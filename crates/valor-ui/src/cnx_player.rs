@@ -107,7 +107,8 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>) 
     let stage_cx = (video.left() + stage_right) * 0.5;
     let center_cluster = Rect::from_center_size(pos2(stage_cx, ctrl_y), vec2(center_w, 54.0 * s));
 
-    let right_cnt = if stage_narrow { 3.0 } else { 4.0 };
+    let has_quality_btn = true;
+    let right_cnt = if stage_narrow { 3.0 } else { 4.0 } + if has_quality_btn { 1.0 } else { 0.0 };
     let right_w = right_cnt * 36.0 * s + (right_cnt - 1.0) * 2.0 * s + 10.0 * s;
     let right_pill = Rect::from_min_size(
         pos2((stage_right - 16.0 * s - right_w).max(video.left() + 8.0), ctrl_y - 23.0 * s),
@@ -702,9 +703,10 @@ pub fn show_cnx_player(
             action.leave = true;
         }
 
-        let title_str = snapshot
-            .title
+        let title_str = state
+            .remote_title
             .clone()
+            .or_else(|| snapshot.title.clone())
             .or_else(|| snapshot.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()))
             .unwrap_or_else(|| "Playing".to_string());
         let title_galley = layout_single_line(
@@ -1005,47 +1007,139 @@ pub fn show_cnx_player(
         }
 
         ui.painter().rect_filled(layout.right_pill, CornerRadius::same(14), PILL_BG);
+        let qual_pop_id = Id::new("cnx_quality_pop_open");
+        let mut qual_pop_open: bool = ui.data(|d| d.get_temp(qual_pop_id)).unwrap_or(false);
         let right_btns: Vec<(CnxIcon, &str, bool, u8)> = if layout.is_narrow {
             vec![
+                (CnxIcon::SpeedGauge, "Stream quality", qual_pop_open, 4),
                 (CnxIcon::Captions, "Subtitles & Audio", state.subtitles_popup_open, 1),
                 (CnxIcon::Sliders, "Viewing options", state.panel == Some(PlayerPanel::Viewing), 2),
                 (if state.is_fullscreen { CnxIcon::ExitFullscreen } else { CnxIcon::Fullscreen }, "Fullscreen (F)", false, 3),
             ]
         } else {
             vec![
+                (CnxIcon::SpeedGauge, "Stream quality", qual_pop_open, 4),
                 (CnxIcon::Bookmark, "Bookmarks (K / Ctrl+B)", state.panel == Some(PlayerPanel::Bookmarks), 0),
                 (CnxIcon::Captions, "Subtitles & Audio (V / B)", state.subtitles_popup_open, 1),
                 (CnxIcon::Sliders, "Viewing options", state.panel == Some(PlayerPanel::Viewing), 2),
                 (if state.is_fullscreen { CnxIcon::ExitFullscreen } else { CnxIcon::Fullscreen }, "Fullscreen (F)", false, 3),
             ]
         };
+        let mut qual_anchor_rect = layout.right_pill;
         for (idx, (ico, tip, act, kind)) in right_btns.iter().enumerate() {
             let br = Rect::from_min_size(pos2(layout.right_pill.left() + 5.0 + idx as f32 * 38.0, layout.right_pill.top() + 5.0), vec2(36.0, 36.0));
+            if *kind == 4 {
+                qual_anchor_rect = br;
+            }
             if cnx_icon_button(ui, Id::new(("rp", *kind)), br, *ico, 20.0, *act, *act, overlay_alpha, tip).clicked() {
                 match kind {
                     0 => {
                         state.panel = if state.panel == Some(PlayerPanel::Bookmarks) { None } else { Some(PlayerPanel::Bookmarks) };
                         state.subtitles_popup_open = false;
+                        qual_pop_open = false;
                         panel_just_opened = true;
                     }
                     1 => {
                         state.subtitles_popup_open = !state.subtitles_popup_open;
                         if state.subtitles_popup_open { state.panel = None; }
+                        qual_pop_open = false;
                         panel_just_opened = true;
                     }
                     2 => {
                         state.panel = if state.panel == Some(PlayerPanel::Viewing) { None } else { Some(PlayerPanel::Viewing) };
                         state.subtitles_popup_open = false;
+                        qual_pop_open = false;
                         panel_just_opened = true;
                     }
                     3 => {
                         state.is_fullscreen = !state.is_fullscreen;
                         action.toggle_fullscreen = Some(state.is_fullscreen);
                     }
+                    4 => {
+                        qual_pop_open = !qual_pop_open;
+                        if qual_pop_open {
+                            state.panel = None;
+                            state.subtitles_popup_open = false;
+                        }
+                        panel_just_opened = true;
+                    }
                     _ => {}
                 }
             }
         }
+        if qual_pop_open {
+            let items: Vec<(String, usize)> = if !state.remote_resolutions.is_empty() {
+                state
+                    .remote_resolutions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (lbl, _))| (lbl.clone(), i))
+                    .collect()
+            } else {
+                vec![(
+                    if snapshot.video_height > 0 {
+                        format!("{}p (Original)", snapshot.video_height)
+                    } else {
+                        "Original".to_string()
+                    },
+                    0,
+                )]
+            };
+            let qp_w = 136.0_f32;
+            let qp_h = 34.0 + items.len() as f32 * 30.0 + 8.0;
+            let qp_pos = pos2(
+                (qual_anchor_rect.center().x - qp_w * 0.5).clamp(layout.video.left() + 8.0, layout.video.right() - qp_w - 8.0),
+                layout.right_pill.top() - qp_h - 10.0,
+            );
+            let qp_rect = Rect::from_min_size(qp_pos, vec2(qp_w, qp_h));
+            if !panel_just_opened && ui.input(|i| i.pointer.any_click()) {
+                if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                    if !qp_rect.contains(p) {
+                        qual_pop_open = false;
+                    }
+                }
+            }
+            egui::Area::new(Id::new("cnx_quality_pop"))
+                .order(Order::Foreground)
+                .fixed_pos(qp_pos)
+                .show(ui.ctx(), |ui| {
+                    ui.painter().rect_filled(qp_rect, CornerRadius::same(12), PILL_BG_SOLID);
+                    ui.painter().rect_stroke(qp_rect, CornerRadius::same(12), Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
+                    ui.painter().text(
+                        pos2(qp_rect.left() + 12.0, qp_rect.top() + 16.0),
+                        Align2::LEFT_CENTER,
+                        "Quality",
+                        font_outfit_semibold(12.0),
+                        TEXT_SECONDARY,
+                    );
+                    for (idx, (lbl, opt_idx)) in items.iter().enumerate() {
+                        let br = Rect::from_min_size(pos2(qp_rect.left() + 6.0, qp_rect.top() + 30.0 + idx as f32 * 30.0), vec2(qp_w - 12.0, 26.0));
+                        let resp = ui.allocate_rect(br, Sense::click());
+                        let act = state.active_remote_resolution_idx == *opt_idx;
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(br, CornerRadius::same(7), Color32::from_white_alpha(18));
+                        }
+                        if act {
+                            ui.painter().rect_filled(br, CornerRadius::same(7), ACCENT_TINT);
+                        }
+                        ui.painter().text(
+                            pos2(br.left() + 10.0, br.center().y),
+                            Align2::LEFT_CENTER,
+                            lbl,
+                            font_outfit_medium(12.0),
+                            if act { ACCENT } else { TEXT_PRIMARY },
+                        );
+                        if resp.clicked() {
+                            if state.remote_resolutions.len() > 1 {
+                                action.switch_remote_resolution = Some(*opt_idx);
+                            }
+                            qual_pop_open = false;
+                        }
+                    }
+                });
+        }
+        ui.data_mut(|d| d.insert_temp(qual_pop_id, qual_pop_open));
     }
 
     if let (Some(pk), Some(p_rect)) = (active_panel, layout.panel) {

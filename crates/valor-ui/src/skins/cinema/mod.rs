@@ -576,7 +576,22 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    if let Some((start, Some(end))) = series_opt.as_ref().and_then(|s| s.intro_marker) {
+    let intro_range: Option<(f64, f64)> = series_opt
+        .as_ref()
+        .and_then(|s| s.intro_marker.and_then(|(st, en)| en.map(|e| (st, e))))
+        .or_else(|| {
+            controller
+                .ui_state()
+                .bookmarks
+                .iter()
+                .find(|bm| {
+                    let cat = bm.category.to_ascii_lowercase();
+                    cat == "intro" || cat == "recap"
+                })
+                .and_then(|bm| bm.end_secs.map(|e| (bm.start_secs, e)))
+        });
+
+    if let Some((start, end)) = intro_range {
         let dismissed = state.dismissed_intro_for_item.as_deref() == Some(&item_id_str);
         if !dismissed && controller.current_time >= start && controller.current_time < end - 0.5 {
             let btn_rect = Rect::from_min_size(
@@ -598,6 +613,45 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             if accessible_button(ui, btn_rect, Id::new("cinema_skip_intro_btn"), "Skip Intro", &tk).clicked() {
                 controller.seek(end);
                 state.dismissed_intro_for_item = Some(item_id_str.clone());
+            }
+        }
+    }
+
+    let outro_end: Option<Option<f64>> = controller
+        .ui_state()
+        .bookmarks
+        .iter()
+        .find(|bm| {
+            let cat = bm.category.to_ascii_lowercase();
+            (cat == "outro" || cat == "credits") && controller.current_time >= bm.start_secs
+        })
+        .map(|bm| bm.end_secs);
+    if let Some(bm_end) = outro_end {
+        let can_next = next_ep_opt.is_some();
+        let lbl = if can_next { "Next Episode" } else { "Skip Credits" };
+        let btn_rect = Rect::from_min_size(
+            Pos2::new(
+                win_rect.right() - tk.px(250.0),
+                win_rect.bottom() - tk.panel_bottom_anchor - tk.px(80.0),
+            ),
+            Vec2::new(tk.px(200.0), tk.px(56.0)),
+        );
+        ui.painter().rect_filled(btn_rect, tk.panel_radius, Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 230));
+        ui.painter().rect_stroke(btn_rect, tk.panel_radius, Stroke::new(1.5, tk.outline_white), egui::StrokeKind::Inside);
+        ui.painter().text(
+            btn_rect.center(),
+            Align2::CENTER_CENTER,
+            lbl,
+            FontId::proportional(tk.px(22.0)),
+            tk.text_primary,
+        );
+        if accessible_button(ui, btn_rect, Id::new("cinema_skip_outro_btn"), lbl, &tk).clicked() {
+            if can_next {
+                controller.next();
+            } else if let Some(end) = bm_end {
+                controller.seek(end);
+            } else if controller.duration > 1.0 {
+                controller.seek((controller.duration - 0.5).max(0.0));
             }
         }
     }

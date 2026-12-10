@@ -807,7 +807,17 @@ impl eframe::App for ValorShellApp {
                     self.state.active_server_lib_id = first_lib_id;
                     self.state.server_items = items.clone();
                     self.state.all_remote_items.retain(|r| r.server_id != server.id);
-                    self.state.all_remote_items.extend(items);
+                    let mut seen_keys = std::collections::HashSet::new();
+                    for it in items {
+                        let k = if !it.fingerprint.is_empty() {
+                            it.fingerprint.clone()
+                        } else {
+                            it.stream_url.clone()
+                        };
+                        if seen_keys.insert(k) {
+                            self.state.all_remote_items.push(it);
+                        }
+                    }
                     if let Ok(json) = serde_json::to_string(&self.state.all_remote_items) {
                         let _ = self.db.set_kv("cached_remote_items", &json);
                     }
@@ -1335,6 +1345,47 @@ impl eframe::App for ValorShellApp {
                 self.player_ui.bookmarks.len(),
                 self.state.tmdb_series_cache.len(),
             );
+            let cur_path_str = snapshot
+                .path
+                .as_ref()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let base_stream_url = cur_path_str
+                .split("&quality=")
+                .next()
+                .and_then(|s| s.split("?quality=").next())
+                .unwrap_or(&cur_path_str);
+            let matched_remote = self.state.all_remote_items.iter().find(|r| {
+                r.stream_url == cur_path_str
+                    || r.stream_url == base_stream_url
+                    || (!r.fingerprint.is_empty() && cur_path_str.contains(&r.fingerprint))
+            });
+            self.player_ui.remote_title = matched_remote.map(|r| {
+                let ep = match (r.season_number, r.episode_number) {
+                    (Some(s), Some(e)) => format!(" · S{s:02}E{e:02}"),
+                    (None, Some(e)) => format!(" · E{e:02}"),
+                    _ => String::new(),
+                };
+                let yr = r.year.map(|y| format!(" ({y})")).unwrap_or_default();
+                format!("{}{ep}{yr}", r.title)
+            });
+            if let Some(rm) = matched_remote {
+                if rm.stream_url.contains("/api/valor/stream/") {
+                    let base_u = rm.stream_url.clone();
+                    let sep = if base_u.contains('?') { '&' } else { '?' };
+                    self.player_ui.remote_resolutions = vec![
+                        ("Original".to_string(), base_u.clone()),
+                        ("1080p".to_string(), format!("{base_u}{sep}quality=1080p")),
+                        ("720p".to_string(), format!("{base_u}{sep}quality=720p")),
+                        ("480p".to_string(), format!("{base_u}{sep}quality=480p")),
+                        ("360p".to_string(), format!("{base_u}{sep}quality=360p")),
+                    ];
+                } else {
+                    self.player_ui.remote_resolutions = rm.resolutions.clone();
+                }
+            } else {
+                self.player_ui.remote_resolutions.clear();
+            }
             let ser_sig_id = egui::Id::new("valor_player_series_sig");
             let prev_ser_sig: Option<(u64, Option<PathBuf>, u64, usize, usize)> =
                 ctx.data(|d| d.get_temp(ser_sig_id));
@@ -1404,6 +1455,17 @@ impl eframe::App for ValorShellApp {
                     &mut self.state,
                     tokens,
                 );
+            }
+            if let Some(q_idx) = action.switch_remote_resolution {
+                if let Some((_, next_url)) = self.player_ui.remote_resolutions.get(q_idx).cloned() {
+                    self.player_ui.active_remote_resolution_idx = q_idx;
+                    let _ = self.player.send(PlayerCommand::Open {
+                        paths: vec![PathBuf::from(next_url)],
+                        start_index: 0,
+                        start_position_secs: snapshot.position_secs.max(0.0),
+                        origin: valor_player::OpenOrigin::default(),
+                    });
+                }
             }
             if let Some(item_id) = action.play_item_id {
                 if let Some(path) = snapshot.path.as_deref() {
@@ -1735,6 +1797,7 @@ impl eframe::App for ValorShellApp {
             self.state.share_clients_connected = share_stats.clients_connected;
             self.state.share_active_streams = share_stats.active_streams;
             self.state.share_outgoing_mbps = (share_stats.bytes_sent as f64 / 125_000.0) as f32;
+            self.state.share_stream_detail = share_stats.active_stream_detail;
         }
         if let Some(ref rx) = self.ipc_rx {
             while let Ok(path) = rx.try_recv() {

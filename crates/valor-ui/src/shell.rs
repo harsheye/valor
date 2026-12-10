@@ -8446,9 +8446,25 @@ impl<'a> ShellRenderer<'a> {
                                     Rect::from_center_size(Pos2::new(rx + 15.0, rr.center().y), vec2(14.0, 14.0)),
                                     self.tokens.accent,
                                 );
+                                let ep_suffix = match (item.season_number, item.episode_number) {
+                                    (Some(s), Some(e)) => format!(" · S{s:02}E{e:02}"),
+                                    (None, Some(e)) => format!(" · E{e:02}"),
+                                    _ => String::new(),
+                                };
+                                let year_suffix = state
+                                    .all_remote_items
+                                    .iter()
+                                    .find(|r| {
+                                        r.stream_url == item.file_path
+                                            || (!item.fingerprint.is_empty() && r.fingerprint == item.fingerprint)
+                                    })
+                                    .and_then(|r| r.year)
+                                    .map(|y| format!(" ({y})"))
+                                    .unwrap_or_default();
+                                let full_name = format!("{}{ep_suffix}{year_suffix}", item.title);
                                 let name_txt = crate::ui_helpers::truncate_text_exact(
                                     ui.painter(),
-                                    &item.title,
+                                    &full_name,
                                     FontId::proportional(13.0),
                                     (w[0] - 40.0).max(20.0),
                                 );

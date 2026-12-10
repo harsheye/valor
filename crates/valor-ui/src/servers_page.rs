@@ -985,26 +985,63 @@ fn render_transcoding_section(
                     && (snap.device.is_some() || !snap.media_title.is_empty());
 
                 if !active {
-                    Frame::new()
-                        .fill(tokens.control_track)
-                        .stroke(Stroke::new(1.0, tokens.card_border))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(egui::Margin::symmetric(16, 16))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(
-                                RichText::new("No active outgoing stream")
-                                    .size(13.5)
-                                    .strong()
-                                    .color(tokens.text_secondary),
-                            );
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new("Start casting or streaming to a device to inspect live codec, resolution, and encoder metrics.")
+                    if let Some((ref title, ref client, height, ref mode)) = state.share_stream_detail {
+                        let res_lbl = if height >= 2160 {
+                            "4K".to_string()
+                        } else if height > 0 {
+                            format!("{height}p")
+                        } else {
+                            "Original".to_string()
+                        };
+                        Frame::new()
+                            .fill(tokens.control_track)
+                            .stroke(Stroke::new(1.0, tokens.accent.gamma_multiply(0.55)))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(16, 14))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    tag_chip(ui, "LIVE STREAM", tokens.accent);
+                                    ui.add_space(8.0);
+                                    ui.label(
+                                        RichText::new(title)
+                                            .size(13.5)
+                                            .strong()
+                                            .color(tokens.text_primary),
+                                    );
+                                });
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Client: {client}  ·  {res_lbl}  ·  {mode}  ·  {:.1} Mbps sent",
+                                        state.share_outgoing_mbps
+                                    ))
                                     .size(12.5)
-                                    .color(tokens.text_muted),
-                            );
-                        });
+                                    .color(tokens.text_secondary),
+                                );
+                            });
+                    } else {
+                        Frame::new()
+                            .fill(tokens.control_track)
+                            .stroke(Stroke::new(1.0, tokens.card_border))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(egui::Margin::symmetric(16, 16))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    RichText::new("No active outgoing stream")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(tokens.text_secondary),
+                                );
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new("Start casting or streaming to a device to inspect live codec, resolution, and encoder metrics.")
+                                        .size(12.5)
+                                        .color(tokens.text_muted),
+                                );
+                            });
+                    }
                 } else {
                     let target_name = snap
                         .device

@@ -94,13 +94,16 @@ pub struct ValorShareSnapshot {
     pub pending_invites: Vec<SyncPlayInviteDto>,
     pub active_streams: Arc<AtomicUsize>,
     pub bytes_sent: Arc<AtomicU64>,
+    pub recent_clients: Arc<Mutex<HashMap<String, i64>>>,
+    pub active_stream_detail: Arc<Mutex<Option<(String, String, u32, String, std::time::Instant)>>>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ValorShareStats {
     pub clients_connected: usize,
     pub active_streams: usize,
     pub bytes_sent: u64,
+    pub active_stream_detail: Option<(String, String, u32, String)>,
 }
 
 impl Default for ValorShareSnapshot {
@@ -118,6 +121,8 @@ impl Default for ValorShareSnapshot {
             pending_invites: Vec::new(),
             active_streams: Arc::new(AtomicUsize::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
+            recent_clients: Arc::new(Mutex::new(HashMap::new())),
+            active_stream_detail: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -241,15 +246,36 @@ impl ValorShareManager {
     pub fn stats(&self) -> ValorShareStats {
         let now_unix = chrono::Utc::now().timestamp();
         let snap = self.snapshot.read();
-        let clients_connected = snap
+        let session_clients = snap
             .sessions
             .values()
             .filter(|s| s.expires_at > now_unix)
             .count();
+        let recent_count = {
+            let mut rc = snap.recent_clients.lock();
+            rc.retain(|_, ts| now_unix - *ts <= 15);
+            rc.len()
+        };
+        let detail = {
+            let mut d = snap.active_stream_detail.lock();
+            if let Some((ref title, ref client, h, ref enc, ts)) = *d {
+                if ts.elapsed() <= Duration::from_secs(6) {
+                    Some((title.clone(), client.clone(), h, enc.clone()))
+                } else {
+                    *d = None;
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let raw_active = snap.active_streams.load(Ordering::Relaxed);
+        let active_streams = if detail.is_some() { raw_active.max(1) } else { raw_active };
         ValorShareStats {
-            clients_connected,
-            active_streams: snap.active_streams.load(Ordering::Relaxed),
+            clients_connected: session_clients.max(recent_count),
+            active_streams,
             bytes_sent: snap.bytes_sent.load(Ordering::Relaxed),
+            active_stream_detail: detail,
         }
     }
 }
@@ -1215,12 +1241,16 @@ fn handle_http_client(
             )
             .into_iter()
             .find(|(it, _)| it.fingerprint == fp)
-            .map(|(it, _)| (PathBuf::from(&it.file_path), it.height, snap.settings.clone()))
+            .map(|(it, _)| (PathBuf::from(&it.file_path), it.title.clone(), it.height, snap.settings.clone()))
         };
-        let Some((file_path, src_height, share_cfg)) = target_info else {
+        let Some((file_path, media_title, src_height, share_cfg)) = target_info else {
             write_simple(&mut stream, "403 Forbidden", "text/plain", b"Unauthorized or expired share");
             return;
         };
+        let peer_ip = stream
+            .peer_addr()
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "LAN peer".to_string());
         let quality = query.get("quality").map(|s| s.as_str()).unwrap_or("original");
         let bw_kbps = query.get("bw_kbps").and_then(|s| s.parse::<u32>().ok());
         let start_secs = query
@@ -1228,15 +1258,28 @@ fn handle_http_client(
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|t| *t > 0.0 && t.is_finite())
             .unwrap_or(0.0);
-        let (active_streams, bytes_sent) = {
+        let (active_streams, bytes_sent, recent_clients, stream_detail) = {
             let snap = snapshot.read();
-            (snap.active_streams.clone(), snap.bytes_sent.clone())
+            (
+                snap.active_streams.clone(),
+                snap.bytes_sent.clone(),
+                snap.recent_clients.clone(),
+                snap.active_stream_detail.clone(),
+            )
         };
+        recent_clients.lock().insert(peer_ip.clone(), now_unix);
         if method == "GET" && share_cfg.allow_transcoding {
             if let Some(mut target_h) = resolve_transcode_height(quality, src_height, bw_kbps) {
                 if share_cfg.max_stream_height > 0 {
                     target_h = target_h.min(share_cfg.max_stream_height);
                 }
+                *stream_detail.lock() = Some((
+                    media_title.clone(),
+                    peer_ip.clone(),
+                    target_h,
+                    format!("Transcode ({})", share_cfg.stream_encoder),
+                    std::time::Instant::now(),
+                ));
                 if serve_transcoded_stream(
                     &mut stream,
                     &file_path,
@@ -1250,6 +1293,13 @@ fn handle_http_client(
                 }
             }
         }
+        *stream_detail.lock() = Some((
+            media_title,
+            peer_ip,
+            src_height.unwrap_or(1080),
+            "Direct Play".to_string(),
+            std::time::Instant::now(),
+        ));
         let range_hdr = headers.get("range").map(|s| s.as_str());
         serve_file_range(
             &mut stream,
@@ -1614,7 +1664,11 @@ fn serve_transcoded_stream(
     }
     cmd.arg("-hide_banner")
         .arg("-loglevel")
-        .arg("error");
+        .arg("error")
+        .arg("-fflags")
+        .arg("+nobuffer")
+        .arg("-flags")
+        .arg("low_delay");
     if start_secs > 0.5 {
         cmd.arg("-ss").arg(format!("{start_secs:.2}"));
     }
@@ -1634,7 +1688,12 @@ fn serve_transcoded_stream(
     };
     cmd.arg("-c:v").arg(vcodec);
     if vcodec == "libx264" {
-        cmd.arg("-preset").arg("veryfast").arg("-crf").arg("23");
+        cmd.arg("-preset")
+            .arg("ultrafast")
+            .arg("-tune")
+            .arg("zerolatency")
+            .arg("-crf")
+            .arg("23");
     }
     if cfg.max_stream_bitrate_mbps > 0 {
         let br = format!("{}M", cfg.max_stream_bitrate_mbps);
@@ -1646,9 +1705,13 @@ fn serve_transcoded_stream(
         cmd.arg("-ac").arg("2");
     }
     if cfg.stream_normalize_loudness {
-        cmd.arg("-af").arg("loudnorm");
+        cmd.arg("-af").arg("dynaudnorm");
     }
-    cmd.arg("-f")
+    cmd.arg("-cluster_time_limit")
+        .arg("1000")
+        .arg("-live")
+        .arg("1")
+        .arg("-f")
         .arg("matroska")
         .arg("pipe:1")
         .stdout(std::process::Stdio::piped())
@@ -2095,6 +2158,8 @@ mod tests {
             pending_invites: Vec::new(),
             active_streams: Arc::new(AtomicUsize::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
+            recent_clients: Arc::new(Mutex::new(HashMap::new())),
+            active_stream_detail: Arc::new(Mutex::new(None)),
         };
 
         let anon = authorized_items_for(&snap, 1000, None);
