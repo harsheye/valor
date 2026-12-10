@@ -578,19 +578,17 @@ pub fn show_cnx_player(
                 } else {
                     let delta = state.skip_secs.max(1.0);
                     issue_smooth_seek_rel(state, snapshot, -delta, command_sender);
-                    state.seek_edge_anim = Some((false, delta, Instant::now()));
                     let new_pos = (snapshot.position_secs - delta).max(0.0);
                     let dur_s = fmt_time_hms(snapshot.duration_secs, false);
-                    push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(new_pos, false), dur_s));
+                    push_osd_island(state, "info", &format!("-{:.0}s  ·  {} / {}", delta, fmt_time_hms(new_pos, false), dur_s));
                 }
             }
             if i.key_pressed(Key::ArrowRight) {
                 let delta = state.skip_secs.max(1.0);
                 issue_smooth_seek_rel(state, snapshot, delta, command_sender);
-                state.seek_edge_anim = Some((true, delta, Instant::now()));
                 let new_pos = (snapshot.position_secs + delta).min(snapshot.duration_secs.max(0.0));
                 let dur_s = fmt_time_hms(snapshot.duration_secs, false);
-                push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(new_pos, false), dur_s));
+                push_osd_island(state, "info", &format!("+{:.0}s  ·  {} / {}", delta, fmt_time_hms(new_pos, false), dur_s));
             }
             if i.key_pressed(Key::ArrowUp) {
                 let vol = (snapshot.volume + 5.0).clamp(0.0, 100.0);
@@ -987,16 +985,14 @@ pub fn show_cnx_player(
                     1 => {
                         let d = state.skip_secs.max(1.0);
                         issue_smooth_seek_rel(state, snapshot, -d, command_sender);
-                        state.seek_edge_anim = Some((false, d, Instant::now()));
                         let new_pos = (snapshot.position_secs - d).max(0.0);
-                        push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
+                        push_osd_island(state, "info", &format!("-{:.0}s  ·  {} / {}", d, fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
                     }
                     2 => {
                         let d = state.skip_secs.max(1.0);
                         issue_smooth_seek_rel(state, snapshot, d, command_sender);
-                        state.seek_edge_anim = Some((true, d, Instant::now()));
                         let new_pos = (snapshot.position_secs + d).min(snapshot.duration_secs.max(0.0));
-                        push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
+                        push_osd_island(state, "info", &format!("+{:.0}s  ·  {} / {}", d, fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
                     }
                     3 => command_sender(PlayerCommand::Next { token: snapshot.token }),
                     4 => {
@@ -2645,7 +2641,7 @@ fn handle_cnx_segment_skip(
     command_sender: &mut dyn FnMut(PlayerCommand),
     theme_accent: Color32,
 ) {
-    draw_cnx_edge_seek_anim(ui, layout.video, state, theme_accent);
+    let _ = (layout, theme_accent);
 
     let mut prompt_rendered = false;
     let mut matched_seg: Option<(String, String, f64, bool, bool)> = None;

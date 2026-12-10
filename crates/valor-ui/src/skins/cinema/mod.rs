@@ -142,52 +142,59 @@ fn draw_cinema_edge_seek_anim(
     win_rect: Rect,
     tk: &CinemaTokens,
     state: &mut CinemaState,
-    prefers_reduced: bool,
+    controller: &PlayerController<'_>,
+    _prefers_reduced: bool,
 ) {
     let Some((forward, total_delta, ts)) = state.seek_edge_anim else {
         return;
     };
-    let elapsed = ts.elapsed().as_secs_f32();
-    let total_dur = 0.65_f32;
-    if elapsed >= total_dur {
+    if ts.elapsed() >= Duration::from_millis(1400) {
         state.seek_edge_anim = None;
         return;
     }
-    let alpha = if prefers_reduced {
-        1.0
-    } else {
-        (1.0 - (elapsed / total_dur)).clamp(0.0, 1.0)
-    };
-    let a_bg = (alpha * 110.0) as u8;
-    let a_fg = (alpha * 255.0) as u8;
-    let center = if forward {
-        Pos2::new(win_rect.left() + win_rect.width() * 0.78, win_rect.center().y)
-    } else {
-        Pos2::new(win_rect.left() + win_rect.width() * 0.22, win_rect.center().y)
-    };
-    let r = tk.px(64.0) * (1.0 + if prefers_reduced { 0.0 } else { elapsed * 0.25 });
-    ui.painter().circle_filled(center, r, Color32::from_rgba_unmultiplied(0, 0, 0, a_bg));
-    ui.painter().circle_stroke(
-        center,
-        r,
-        Stroke::new(tk.px(2.5), Color32::from_rgba_unmultiplied(tk.accent.r(), tk.accent.g(), tk.accent.b(), a_fg)),
-    );
     let secs = total_delta.round() as i64;
-    let lbl = if forward {
-        format!("{secs}s »")
+    let cur = state
+        .seek_hold
+        .filter(|(_, hts)| hts.elapsed() < Duration::from_millis(1200))
+        .map(|(t, _)| t)
+        .unwrap_or(controller.current_time);
+    let cur_str = fmt_time(cur);
+    let dur_str = fmt_time(controller.duration.max(0.0));
+    let prefix = if forward { format!("+{secs}s") } else { format!("-{secs}s") };
+    let text = if controller.duration > 0.0 {
+        format!("{prefix}  ·  {cur_str} / {dur_str}")
     } else {
-        format!("« {secs}s")
+        format!("{prefix}  ·  {cur_str}")
     };
-    ui.painter().text(
-        center,
-        Align2::CENTER_CENTER,
-        lbl,
-        FontId::proportional(tk.px(28.0)),
-        Color32::from_rgba_unmultiplied(255, 255, 255, a_fg),
+    let font = FontId::proportional(tk.px(18.0));
+    let galley = ui.painter().layout_no_wrap(text, font, tk.text_primary);
+    let pill_w = galley.size().x + tk.px(38.0);
+    let pill_h = tk.px(40.0);
+    let pill_rect = Rect::from_center_size(
+        Pos2::new(win_rect.center().x, win_rect.top() + tk.px(56.0)),
+        Vec2::new(pill_w, pill_h),
     );
-    if !prefers_reduced {
-        ui.ctx().request_repaint();
-    }
+    ui.painter().rect_filled(
+        pill_rect,
+        CornerRadius::same(20),
+        Color32::from_rgba_unmultiplied(16, 17, 22, 220),
+    );
+    ui.painter().rect_stroke(
+        pill_rect,
+        CornerRadius::same(20),
+        Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 34)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().circle_filled(
+        Pos2::new(pill_rect.left() + tk.px(16.0), pill_rect.center().y),
+        tk.px(4.5),
+        tk.accent,
+    );
+    ui.painter().galley(
+        Pos2::new(pill_rect.left() + tk.px(28.0), pill_rect.center().y - galley.size().y * 0.5),
+        galley,
+        tk.text_primary,
+    );
 }
 
 fn draw_cinema_volume_osd(
@@ -493,7 +500,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         render_subtitles(ui.painter(), win_rect, &tk, &controller.cues, controller);
     }
 
-    draw_cinema_edge_seek_anim(ui, win_rect, &tk, &mut state, prefers_reduced);
+    draw_cinema_edge_seek_anim(ui, win_rect, &tk, &mut state, controller, prefers_reduced);
     draw_cinema_volume_osd(ui, win_rect, &tk, &mut state, prefers_reduced);
 
     if controller.buffering {

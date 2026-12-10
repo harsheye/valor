@@ -78,8 +78,8 @@ impl PlayerService {
             let _ = init.set_option("vd-lavc-film-grain", "yes");
             let _ = init.set_option("vd-lavc-dr", "yes");
             let _ = init.set_option("fbo-format", "rgba16f");
-            let _ = init.set_option("demuxer-max-bytes", "512MiB");
-            let _ = init.set_option("demuxer-max-back-bytes", "256MiB");
+            let _ = init.set_option("demuxer-max-bytes", "128MiB");
+            let _ = init.set_option("demuxer-max-back-bytes", "64MiB");
             let _ = init.set_option("scale", "spline36");
             let _ = init.set_option("dscale", "mitchell");
             let _ = init.set_option("scale-antiring", 0.7_f64);
@@ -117,10 +117,11 @@ impl PlayerService {
             let _ = init.set_option("stop-screensaver", "yes");
             let _ = init.set_option("video-sync", "audio");
             let _ = init.set_option("cache", "yes");
-            let _ = init.set_option("cache-secs", 150.0_f64);
+            let _ = init.set_option("cache-secs", 30.0_f64);
             let _ = init.set_option("cache-pause", "no");
             let _ = init.set_option("cache-pause-initial", "no");
-            let _ = init.set_option("demuxer-readahead-secs", 150.0_f64);
+            let _ = init.set_option("demuxer-readahead-secs", 20.0_f64);
+            let _ = init.set_option("demuxer-seekable-cache", "yes");
             let _ = init.set_option("audio-buffer", 0.2_f64);
             let _ = init.set_option("hr-seek", "no");
             let _ = init.set_option("hr-seek-framedrop", "yes");
@@ -225,6 +226,44 @@ impl PlayerService {
 
     pub fn send(&self, command: PlayerCommand) -> Result<(), String> {
         match command {
+            PlayerCommand::Open {
+                paths,
+                start_index,
+                start_position_secs,
+                origin,
+            } => {
+                if let Some(path) = paths.get(start_index).cloned() {
+                    let title = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let mut snap = self.snapshot.write();
+                    snap.state = PlaybackState::Loading;
+                    snap.path = Some(path);
+                    snap.title = Some(title);
+                    snap.position_secs = start_position_secs.max(0.0);
+                    snap.duration_secs = 0.0;
+                    snap.tracks.clear();
+                }
+                *self.seek_guard.lock() = None;
+                let (lock, _) = &*self.seek_slot;
+                if let Ok(mut guard) = lock.lock() {
+                    guard.pending = None;
+                }
+                let core = Arc::clone(&self.core);
+                std::thread::Builder::new()
+                    .name("valor-player-open".into())
+                    .spawn(move || {
+                        let _ = core.lock().handle_command(PlayerCommand::Open {
+                            paths,
+                            start_index,
+                            start_position_secs,
+                            origin,
+                        });
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            }
             PlayerCommand::Seek { token, seconds, exact } => {
                 let target = {
                     let mut snap = self.snapshot.write();
@@ -273,7 +312,7 @@ impl PlayerService {
                 }
                 Ok(())
             }
-            PlayerCommand::Open { .. } | PlayerCommand::Stop { .. } | PlayerCommand::Shutdown => {
+            PlayerCommand::Stop { .. } | PlayerCommand::Shutdown => {
                 *self.seek_guard.lock() = None;
                 let (lock, cv) = &*self.seek_slot;
                 if let Ok(mut guard) = lock.lock() {

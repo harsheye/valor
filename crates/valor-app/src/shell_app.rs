@@ -384,10 +384,7 @@ impl ValorShellApp {
 
     fn start_playback(&mut self, selected_path: PathBuf) {
         self.state.mini_bar_dismissed_fingerprint = None;
-        self.opening_media = selected_path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .or_else(|| Some("media".to_string()));
+        self.opening_media = None;
         let mut paths: Vec<PathBuf> = if let Some(ref folder) = self.state.selected_folder {
             // If in Folders view, queue only the items within the active folder scope
             let mut folder_items: Vec<PathBuf> = self
@@ -1914,10 +1911,7 @@ impl eframe::App for ValorShellApp {
                 audio_only,
             } => {
                 self.player_ui.audio_only = audio_only;
-                self.opening_media = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .or_else(|| Some("media".to_string()));
+                self.opening_media = None;
                 self.playback_started_at = chrono::Utc::now();
                 let _ = self.player.send(PlayerCommand::Open {
                     paths: vec![path],
@@ -2392,9 +2386,9 @@ impl eframe::App for ValorShellApp {
                     self.state.server_items.clear();
                 }
             }
-            ShellAction::PlayServerStream { title, url } => {
+            ShellAction::PlayServerStream { title: _, url } => {
                 self.player_ui.audio_only = false;
-                self.opening_media = Some(title);
+                self.opening_media = None;
                 self.playback_started_at = chrono::Utc::now();
                 let _ = self.player.send(PlayerCommand::Open {
                     paths: vec![PathBuf::from(url)],
