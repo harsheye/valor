@@ -2412,7 +2412,10 @@ impl eframe::App for ValorShellApp {
             }
             ShellAction::QuitApplication => {
                 self.valor_share.stop();
+                self.player.shutdown(std::time::Duration::from_millis(300));
+                let _ = self.state.settings.save();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                std::process::exit(0);
             }
             ShellAction::CastMedia(path) => {
                 self.state.cast_target_path = Some(path);
@@ -2512,7 +2515,16 @@ impl eframe::App for ValorShellApp {
                 one_play_only,
             } => {
                 let now_unix = chrono::Utc::now().timestamp();
-                let hashed_pw = if access_mode == "password" && !password.trim().is_empty() {
+                let is_private = access_mode == "private";
+                if is_private {
+                    self.state.settings.valor_share.private_sharing = true;
+                }
+                let effective_access = if is_private {
+                    "open".to_string()
+                } else {
+                    access_mode
+                };
+                let hashed_pw = if effective_access == "password" && !password.trim().is_empty() {
                     valor_core::settings::ValorShareRule::hash_password(&password)
                 } else {
                     String::new()
@@ -2526,7 +2538,7 @@ impl eframe::App for ValorShellApp {
                     } else {
                         label
                     },
-                    access_mode,
+                    access_mode: effective_access,
                     username,
                     password: hashed_pw,
                     active_from_unix: None,
@@ -2540,6 +2552,7 @@ impl eframe::App for ValorShellApp {
                     enabled: true,
                 };
                 self.state.settings.valor_share.rules.push(rule);
+                self.state.settings.valor_share.enabled = true;
                 let _ = self.state.settings.save();
                 self.state.data_revision = self.state.data_revision.wrapping_add(1);
                 self.state.status_toast = Some(("Share rule created".to_string(), std::time::Instant::now()));
@@ -2555,6 +2568,18 @@ impl eframe::App for ValorShellApp {
                 {
                     rule.enabled = !rule.enabled;
                     let paused = !rule.enabled;
+                    let now_unix = chrono::Utc::now().timestamp();
+                    let any_active = self
+                        .state
+                        .settings
+                        .valor_share
+                        .rules
+                        .iter()
+                        .any(|r| r.is_active_at(now_unix));
+                    if !any_active && self.state.active_sync_room.is_none() {
+                        self.state.settings.valor_share.enabled = false;
+                        self.valor_share.stop();
+                    }
                     let _ = self.state.settings.save();
                     self.state.data_revision = self.state.data_revision.wrapping_add(1);
                     self.state.status_toast = Some((
@@ -2571,6 +2596,18 @@ impl eframe::App for ValorShellApp {
                     .rules
                     .retain(|r| r.id != rule_id);
                 if self.state.settings.valor_share.rules.len() != before {
+                    let now_unix = chrono::Utc::now().timestamp();
+                    let any_active = self
+                        .state
+                        .settings
+                        .valor_share
+                        .rules
+                        .iter()
+                        .any(|r| r.is_active_at(now_unix));
+                    if !any_active && self.state.active_sync_room.is_none() {
+                        self.state.settings.valor_share.enabled = false;
+                        self.valor_share.stop();
+                    }
                     let _ = self.state.settings.save();
                     self.state.data_revision = self.state.data_revision.wrapping_add(1);
                     self.state.status_toast = Some(("Share rule removed".to_string(), std::time::Instant::now()));

@@ -325,6 +325,33 @@ pub fn render_servers_page(
 
                 ui.add_space(32.0);
 
+                let two_col = ui.available_width() >= 740.0;
+                section_tops[4] = ui.cursor().top();
+                section_tops[5] = ui.cursor().top();
+                if two_col {
+                    let total_w = ui.available_width().max(320.0);
+                    let col_gap = 16.0;
+                    let col_w = ((total_w - col_gap) * 0.5).max(260.0);
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = col_gap;
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+                            render_connected_servers_section(ui, state, tokens, textures, action);
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(col_w);
+                            render_share_rules_section(ui, state, tokens, action);
+                        });
+                    });
+                } else {
+                    render_connected_servers_section(ui, state, tokens, textures, action);
+                    ui.add_space(28.0);
+                    section_tops[5] = ui.cursor().top();
+                    render_share_rules_section(ui, state, tokens, action);
+                }
+
+                ui.add_space(32.0);
+
                 section_tops[1] = ui.cursor().top();
                 render_this_pc_server_section(ui, state, tokens, action);
 
@@ -337,16 +364,6 @@ pub fn render_servers_page(
 
                 section_tops[3] = ui.cursor().top();
                 render_sync_play_section(ui, state, tokens, action);
-
-                ui.add_space(32.0);
-
-                section_tops[4] = ui.cursor().top();
-                render_connected_servers_section(ui, state, tokens, textures, action);
-
-                ui.add_space(32.0);
-
-                section_tops[5] = ui.cursor().top();
-                render_share_rules_section(ui, state, tokens, action);
                     });
                 });
             });

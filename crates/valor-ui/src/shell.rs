@@ -6574,10 +6574,12 @@ impl<'a> ShellRenderer<'a> {
                                 .color(self.tokens.text_secondary),
                         );
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                             for (val, lbl) in [
                                 ("open", "Open (Anyone on LAN)"),
                                 ("password", "Password Protected (Encrypted)"),
+                                ("private", "Private (Direct Requests Only)"),
                             ] {
                                 let sel = modal.access == val;
                                 if ui
@@ -6595,7 +6597,7 @@ impl<'a> ShellRenderer<'a> {
                                             self.tokens.field_fill
                                         })
                                         .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(130.0, 30.0)),
+                                        .min_size(vec2(120.0, 30.0)),
                                     )
                                     .clicked()
                                 {
@@ -7213,35 +7215,57 @@ impl<'a> ShellRenderer<'a> {
                 if let Some((srv_id, maybe_lib_id)) =
                     crate::shell_state::parse_server_folder_path(&folder)
                 {
+                    let to_media_item = |r: &crate::shell_state::ServerMediaItem| MediaItem {
+                        id: format!("remote:{}:{}", r.server_id, r.id),
+                        fingerprint: if r.fingerprint.is_empty() {
+                            r.stream_url.clone()
+                        } else {
+                            r.fingerprint.clone()
+                        },
+                        file_path: r.stream_url.clone(),
+                        title: r.title.clone(),
+                        duration: r.duration_secs,
+                        size_bytes: r.size_bytes,
+                        width: r.width,
+                        height: r.height,
+                        is_hdr: false,
+                        video_codec: r.video_codec.clone(),
+                        audio_codec: r.audio_codec.clone(),
+                        series_id: r.series_name.clone(),
+                        season_number: r.season_number,
+                        episode_number: r.episode_number,
+                        is_missing: false,
+                        created_at: chrono::Utc::now(),
+                        updated_at: chrono::Utc::now(),
+                    };
+                    let remote_matches: Vec<(&crate::shell_state::ServerMediaItem, MediaItem)> =
+                        state
+                            .all_remote_items
+                            .iter()
+                            .filter(|r| {
+                                r.server_id == srv_id
+                                    && maybe_lib_id.as_ref().is_none_or(|lid| &r.lib_id == lid)
+                            })
+                            .map(|r| (r, to_media_item(r)))
+                            .collect();
+
                     if maybe_lib_id.is_none() {
                         let mut lib_map: std::collections::BTreeMap<
                             String,
                             (String, Vec<MediaItem>, u64),
                         > = std::collections::BTreeMap::new();
-                        for item in gallery_items {
+                        for (r, item) in &remote_matches {
                             total_bytes = total_bytes.saturating_add(item.size_bytes);
-                            let (lid, lname) = state
-                                .all_remote_items
-                                .iter()
-                                .find(|r| {
-                                    r.server_id == srv_id
-                                        && (r.fingerprint == item.fingerprint
-                                            || r.stream_url == item.file_path)
-                                })
-                                .map(|r| {
-                                    let lid = if r.lib_id.is_empty() {
-                                        "default".to_string()
-                                    } else {
-                                        r.lib_id.clone()
-                                    };
-                                    let lname = if r.lib_name.is_empty() {
-                                        lid.clone()
-                                    } else {
-                                        r.lib_name.clone()
-                                    };
-                                    (lid, lname)
-                                })
-                                .unwrap_or_else(|| ("default".to_string(), "Shared".to_string()));
+                            let lid = if r.lib_id.is_empty() {
+                                "default".to_string()
+                            } else {
+                                r.lib_id.clone()
+                            };
+                            let lname = if r.lib_name.is_empty() {
+                                lid.clone()
+                            } else {
+                                r.lib_name.clone()
+                            };
                             let entry = lib_map
                                 .entry(lid)
                                 .or_insert_with(|| (lname, Vec::new(), 0));
@@ -7259,12 +7283,12 @@ impl<'a> ShellRenderer<'a> {
                                 });
                             }
                         } else {
-                            visible_videos = gallery_items.to_vec();
+                            visible_videos = remote_matches.into_iter().map(|(_, it)| it).collect();
                         }
                     } else {
-                        for item in gallery_items {
+                        for (_, item) in remote_matches {
                             total_bytes = total_bytes.saturating_add(item.size_bytes);
-                            visible_videos.push(item.clone());
+                            visible_videos.push(item);
                         }
                     }
                 } else {
@@ -7323,14 +7347,32 @@ impl<'a> ShellRenderer<'a> {
                 for srv in &state.settings.media_servers {
                     let mut kids = Vec::new();
                     let mut bytes = 0u64;
-                    for item in gallery_items {
-                        if state.all_remote_items.iter().any(|r| {
-                            r.server_id == srv.id
-                                && (r.fingerprint == item.fingerprint
-                                    || r.stream_url == item.file_path)
-                        }) {
-                            kids.push(item.clone());
-                            bytes = bytes.saturating_add(item.size_bytes);
+                    for r in &state.all_remote_items {
+                        if r.server_id == srv.id {
+                            bytes = bytes.saturating_add(r.size_bytes);
+                            kids.push(MediaItem {
+                                id: format!("remote:{}:{}", r.server_id, r.id),
+                                fingerprint: if r.fingerprint.is_empty() {
+                                    r.stream_url.clone()
+                                } else {
+                                    r.fingerprint.clone()
+                                },
+                                file_path: r.stream_url.clone(),
+                                title: r.title.clone(),
+                                duration: r.duration_secs,
+                                size_bytes: r.size_bytes,
+                                width: r.width,
+                                height: r.height,
+                                is_hdr: false,
+                                video_codec: r.video_codec.clone(),
+                                audio_codec: r.audio_codec.clone(),
+                                series_id: r.series_name.clone(),
+                                season_number: r.season_number,
+                                episode_number: r.episode_number,
+                                is_missing: false,
+                                created_at: chrono::Utc::now(),
+                                updated_at: chrono::Utc::now(),
+                            });
                         }
                     }
                     folder_cards.push(crate::shell_state::CachedFolderCard {
