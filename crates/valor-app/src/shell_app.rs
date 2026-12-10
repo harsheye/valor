@@ -1691,16 +1691,27 @@ impl eframe::App for ValorShellApp {
             }
         }
         let os_is_light = matches!(ctx.system_theme(), Some(egui::Theme::Light));
+        let enabled_rules_count = self
+            .state
+            .settings
+            .valor_share
+            .rules
+            .iter()
+            .filter(|r| r.enabled)
+            .count();
         let share_sig = (
             self.state.data_revision,
             self.state.settings.valor_share.enabled,
+            self.state.settings.valor_share.private_sharing,
             self.state.settings.valor_share.port,
-            self.state.settings.valor_share.rules.len(),
+            (self.state.settings.valor_share.rules.len(), enabled_rules_count),
             self.items.len(),
             self.positions.len(),
         );
         let share_sig_id = egui::Id::new("valor_share_sync_sig");
-        let prev_share_sig = ctx.data_mut(|d| d.get_temp::<(u64, bool, u16, usize, usize, usize)>(share_sig_id));
+        let prev_share_sig = ctx.data_mut(|d| {
+            d.get_temp::<(u64, bool, bool, u16, (usize, usize), usize, usize)>(share_sig_id)
+        });
         if prev_share_sig != Some(share_sig) {
             ctx.data_mut(|d| d.insert_temp(share_sig_id, share_sig));
             self.valor_share
@@ -2456,6 +2467,27 @@ impl eframe::App for ValorShellApp {
                     &self.state.settings.valor_share.instance_id,
                     port,
                 );
+                let mut updated_saved_ip = false;
+                for p in &peers {
+                    if p.device_id.is_empty() {
+                        continue;
+                    }
+                    if let Some(saved) = self
+                        .state
+                        .settings
+                        .media_servers
+                        .iter_mut()
+                        .find(|s| !s.device_id.is_empty() && s.device_id == p.device_id)
+                    {
+                        if saved.base_url.trim_end_matches('/') != p.base_url.trim_end_matches('/') {
+                            saved.base_url = p.base_url.clone();
+                            updated_saved_ip = true;
+                        }
+                    }
+                }
+                if updated_saved_ip {
+                    let _ = self.state.settings.save();
+                }
                 self.state.discovered_valor_peers = peers
                     .into_iter()
                     .map(|p| valor_ui::shell_state::DiscoveredValorPeer {

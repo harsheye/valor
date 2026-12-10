@@ -2072,7 +2072,13 @@ impl<'a> ShellRenderer<'a> {
         );
         y += 30.0;
 
+        let is_server_selected = state
+            .selected_folder
+            .as_deref()
+            .and_then(crate::shell_state::parse_server_folder_path)
+            .is_some();
         let is_devices = (state.selected_folder.is_some() || this_pc_active)
+            && !is_server_selected
             && state.selected_nav != NavItem::Servers;
         if paint_rail_btn(ui, y, "computer", "This PC · Devices & Folders", is_devices) {
             state.selected_nav = NavItem::Library;

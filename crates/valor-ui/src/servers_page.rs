@@ -385,35 +385,51 @@ fn render_this_pc_server_section(
     tokens: &ShellTokens,
     action: &mut ShellAction,
 ) {
-    section_header(
-        ui,
-        "This PC server",
-        "X25519 + ChaCha20-Poly1305, end-to-end encryption on shared streams",
-        tokens,
-        None,
-    );
-
     let is_on = state.settings.valor_share.enabled;
-    let endpoint = state
-        .share_server_url
-        .clone()
-        .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.settings.valor_share.port));
     let cast_active = !matches!(
         state.cast_snapshot.stage,
         CastPrepStage::Idle | CastPrepStage::Error
     ) && state.cast_snapshot.device.is_some();
     let total_streams = state.share_active_streams + usize::from(cast_active);
 
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new("This PC server")
+                    .size(16.5)
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            ui.add_space(2.0);
+            ui.label(
+                RichText::new("X25519 + ChaCha20-Poly1305, end-to-end encryption on shared streams")
+                    .size(12.5)
+                    .color(tokens.text_tertiary),
+            );
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if is_on {
+                if action_button(ui, "Stop server", ButtonVariant::Danger, tokens).clicked() {
+                    if state.share_clients_connected > 0 || total_streams > 0 {
+                        state.network_confirm_stop_open = true;
+                    } else {
+                        state.settings.valor_share.enabled = false;
+                        *action = ShellAction::SaveValorShareSettings;
+                    }
+                }
+            } else if action_button(ui, "Start server", ButtonVariant::Primary, tokens).clicked() {
+                state.settings.valor_share.enabled = true;
+                *action = ShellAction::SaveValorShareSettings;
+            }
+        });
+    });
+    ui.add_space(10.0);
+
     section_card(ui, tokens, |ui| {
         Frame::new()
             .inner_margin(egui::Margin::symmetric(22, 20))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let endpoint_color = if is_on {
-                    tokens.accent
-                } else {
-                    tokens.accent.gamma_multiply(0.45)
-                };
                 let stat_primary = if is_on {
                     tokens.text_primary
                 } else {
@@ -424,42 +440,6 @@ fn render_this_pc_server_section(
                 } else {
                     tokens.text_secondary.gamma_multiply(0.45)
                 };
-
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                    ui.label(
-                        RichText::new(&endpoint)
-                            .font(FontId::new(16.5, FontFamily::Monospace))
-                            .strong()
-                            .color(endpoint_color),
-                    );
-                    if action_button(ui, "Copy", ButtonVariant::Default, tokens).clicked() {
-                        ui.ctx().copy_text(endpoint.clone());
-                        state.status_toast = Some((
-                            "Server URL copied to clipboard".to_string(),
-                            std::time::Instant::now(),
-                        ));
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if is_on {
-                            if action_button(ui, "Stop server", ButtonVariant::Danger, tokens)
-                                .clicked()
-                            {
-                                if state.share_clients_connected > 0 || total_streams > 0 {
-                                    state.network_confirm_stop_open = true;
-                                } else {
-                                    state.settings.valor_share.enabled = false;
-                                    *action = ShellAction::SaveValorShareSettings;
-                                }
-                            }
-                        } else if action_button(ui, "Start server", ButtonVariant::Primary, tokens)
-                            .clicked()
-                        {
-                            state.settings.valor_share.enabled = true;
-                            *action = ShellAction::SaveValorShareSettings;
-                        }
-                    });
-                });
 
                 if is_on {
                     let mut preferred_lan = Vec::new();
@@ -668,6 +648,32 @@ fn render_this_pc_server_section(
                         ui.label(RichText::new(err).size(12.0).color(tokens.danger_text));
                     }
                 });
+            },
+        );
+
+        row_divider(ui, tokens);
+
+        setting_row(
+            ui,
+            tokens,
+            "Private sharing",
+            "Hide this device from LAN discovery; only accept direct connection requests",
+            "",
+            false,
+            |ui| {
+                let mut priv_share = state.settings.valor_share.private_sharing;
+                if toggle(
+                    ui,
+                    egui::Id::new("net_private_sharing"),
+                    &mut priv_share,
+                    "Private sharing",
+                    tokens,
+                )
+                .changed()
+                {
+                    state.settings.valor_share.private_sharing = priv_share;
+                    *action = ShellAction::SaveValorShareSettings;
+                }
             },
         );
 
@@ -1973,20 +1979,38 @@ fn render_connect_server_section(
 
                     ui.add_space(10.0);
 
+                    let unconnected_peers: Vec<_> = state
+                        .discovered_valor_peers
+                        .iter()
+                        .filter(|p| {
+                            !state.settings.media_servers.iter().any(|s| {
+                                (!p.device_id.is_empty() && s.device_id == p.device_id)
+                                    || s.base_url.trim_end_matches('/')
+                                        == p.base_url.trim_end_matches('/')
+                            })
+                        })
+                        .cloned()
+                        .collect();
+
                     if state.network_scanning_lan {
                         ui.label(
                             RichText::new("Scanning local network for Valor peers…")
                                 .size(12.5)
                                 .color(tokens.text_muted),
                         );
-                    } else if state.discovered_valor_peers.is_empty() {
+                    } else if unconnected_peers.is_empty() {
+                        let empty_msg = if state.discovered_valor_peers.is_empty() {
+                            "No Valor peers discovered yet. Click Scan LAN to search your local network."
+                        } else {
+                            "All discovered Valor peers are already connected."
+                        };
                         ui.label(
-                            RichText::new("No Valor peers discovered yet. Click Scan LAN to search your local network.")
+                            RichText::new(empty_msg)
                                 .size(12.5)
                                 .color(tokens.text_muted),
                         );
                     } else {
-                        let peers = state.discovered_valor_peers.clone();
+                        let peers = unconnected_peers;
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 8.0;
                             for (p_idx, peer) in peers.into_iter().enumerate() {

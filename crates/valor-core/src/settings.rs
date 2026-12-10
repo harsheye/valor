@@ -264,6 +264,8 @@ pub struct ValorShareSettings {
     pub stream_force_stereo: bool,
     #[serde(default)]
     pub stream_normalize_loudness: bool,
+    #[serde(default)]
+    pub private_sharing: bool,
     pub rules: Vec<ValorShareRule>,
 }
 
@@ -287,6 +289,7 @@ impl Default for ValorShareSettings {
             stream_force_sdr: false,
             stream_force_stereo: false,
             stream_normalize_loudness: false,
+            private_sharing: false,
             rules: Vec::new(),
         }
     }

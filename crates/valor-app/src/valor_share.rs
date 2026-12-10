@@ -173,7 +173,10 @@ impl ValorShareManager {
             snap.positions = positions.clone();
         }
 
-        if !settings.enabled {
+        let now_unix = chrono::Utc::now().timestamp();
+        let has_active_rule = settings.rules.iter().any(|r| r.is_active_at(now_unix));
+        let has_sync_room = !self.snapshot.read().sync_rooms.is_empty();
+        if !settings.enabled || (!has_active_rule && !has_sync_room) {
             self.stop();
             return;
         }
@@ -412,8 +415,9 @@ fn start_share_server(
                     if let Ok((n, src)) = udp.recv_from(&mut buf) {
                         if &buf[..n] == VALOR_DISCOVER_MAGIC {
                             let snap = snap_udp.read();
-                            if snap.settings.enabled {
-                                let now = chrono::Utc::now().timestamp();
+                            let now = chrono::Utc::now().timestamp();
+                            let has_active_rule = snap.settings.rules.iter().any(|r| r.is_active_at(now));
+                            if snap.settings.enabled && !snap.settings.private_sharing && has_active_rule {
                                 let open_count = count_items_by_mode(&snap, now, "open");
                                 let protected_count = count_items_by_mode(&snap, now, "password");
                                 let reply = ValorDiscoveryReply {
