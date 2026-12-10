@@ -2,7 +2,6 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkinTokens {
-    // Primary Colors
     pub bg: String,
     pub surface: String,
     pub surface_2: String,
@@ -11,7 +10,6 @@ pub struct SkinTokens {
     pub border: String,
     pub control_border: String,
 
-    // Accents & Semantic States
     pub accent: String,
     pub accent_2: String,
     pub on_accent: String,
@@ -27,36 +25,30 @@ pub struct SkinTokens {
     pub focus_ring: String,
     pub scrim: String,
 
-    // Heatmap Tokens
     pub heat_0: String,
     pub heat_1: String,
     pub heat_2: String,
     pub heat_3: String,
     pub heat_4: String,
 
-    // Radii & Spacing
     pub radius_sm: String,
     pub radius_md: String,
     pub radius_lg: String,
     pub radius_full: String,
     pub spacing_unit: String,
 
-    // Glass & Elevation
     pub blur_strength: String,
     pub shadow_level: String,
     pub border_alpha: f64,
     pub panel_opacity: f64,
 
-    // Typography
     pub font_family: String,
     pub font_mono: String,
     pub peek_time_size: String,
 
-    // Player Elements
     pub progress_thickness: String,
     pub icon_stroke_width: f64,
 
-    // Motion
     pub duration_fast: String,
     pub duration_normal: String,
     pub ease_default: String,
@@ -69,7 +61,6 @@ impl Default for SkinTokens {
 }
 
 impl SkinTokens {
-    /// 1. Midnight Slate: Production Default - Cool, quiet dark
     pub fn midnight_slate() -> Self {
         Self {
             bg: "#0F1217".to_string(),
@@ -127,7 +118,6 @@ impl SkinTokens {
         }
     }
 
-    /// 2. Ember Night: Warm, low-blue amber
     pub fn ember_night() -> Self {
         let mut s = Self::midnight_slate();
         s.bg = "#100C09".to_string();
@@ -149,7 +139,6 @@ impl SkinTokens {
         s
     }
 
-    /// 3. Forest Mist: Muted green-grey sage
     pub fn forest_mist() -> Self {
         let mut s = Self::midnight_slate();
         s.bg = "#08100D".to_string();
@@ -170,7 +159,6 @@ impl SkinTokens {
         s
     }
 
-    /// 4. Valor Crimson: Softened red brand
     pub fn valor_crimson() -> Self {
         let mut s = Self::midnight_slate();
         s.bg = "#0F0A0B".to_string();
@@ -191,7 +179,6 @@ impl SkinTokens {
         s
     }
 
-    /// 5. Black-Ops: Calibrated OLED Pure Black
     pub fn black_ops() -> Self {
         let mut s = Self::midnight_slate();
         s.bg = "#000000".to_string();
@@ -212,7 +199,6 @@ impl SkinTokens {
         s
     }
 
-    /// 6. Soft Paper: Warm paper light theme
     pub fn soft_paper() -> Self {
         let mut s = Self::midnight_slate();
         s.bg = "#F1EBE0".to_string();
@@ -233,7 +219,6 @@ impl SkinTokens {
         s
     }
 
-    /// 7. Valor Cyber Dark: Modern canvas #0B0C10 with coral #FF6B7A
     pub fn valor_cyber_dark() -> Self {
         let mut s = Self::midnight_slate();
         s.bg = "#07090D".to_string();
@@ -254,7 +239,6 @@ impl SkinTokens {
         s
     }
 
-    /// 8. Studio Light: Crisp pure white #FFFFFF with crimson #C4263A
     pub fn studio_light() -> Self {
         let mut s = Self::midnight_slate();
         s.bg = "#F6F7FA".to_string();
@@ -275,7 +259,6 @@ impl SkinTokens {
         s
     }
 
-    /// 9. Auto (System): Dynamically adapts to OS light/dark scheme
     pub fn auto(is_dark_mode: bool) -> Self {
         if is_dark_mode {
             Self::midnight_slate()

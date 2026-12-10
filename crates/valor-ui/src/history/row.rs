@@ -1,12 +1,11 @@
-//! Flat dense History row renderer (no thumbnails, no decorative icons).
 
 use crate::cnx_theme::{font_mono, font_outfit_medium, font_outfit_regular, font_outfit_semibold};
-use crate::history::data::{elide_left, format_duration_short, HistoryItem};
+use crate::history::data::{elide_right, format_duration_short, HistoryItem};
 use crate::history::trakt::{is_trakt_disabled, TraktMarkPayload};
 use crate::ui_kit::{
     layout_single_line_ellipsis, IconButton, LinkLabel, ProgressBar, TextButton,
 };
-use egui::{pos2, vec2, CornerRadius, Rect, Sense, Ui};
+use egui::{pos2, vec2, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui};
 use std::path::PathBuf;
 
 pub enum RowOutcome {
@@ -18,8 +17,7 @@ pub enum RowOutcome {
 }
 
 pub fn measure_row_height(scale: f32) -> f32 {
-    // 12px top + 3 lines (20 + 18 + 18) + 12px bottom = ~80px at 1x
-    (12.0 + 20.0 + 4.0 + 18.0 + 4.0 + 18.0 + 12.0) * scale
+    (14.0 + 22.0 + 8.0 + 24.0 + 10.0 + 20.0 + 14.0) * scale
 }
 
 pub fn render_history_row(
@@ -37,14 +35,13 @@ pub fn render_history_row(
     if pointer_in_row {
         ui.painter().rect_filled(row_rect, CornerRadius::ZERO, pal.card);
     }
-    // 1px bottom divider
     ui.painter().hline(
         row_rect.min.x..=row_rect.max.x,
         row_rect.max.y - 0.5,
         egui::Stroke::new(1.0, pal.line),
     );
 
-    let pad_v = 12.0 * scale;
+    let pad_v = 14.0 * scale;
     let pad_h = 10.0 * scale;
     let col_gap = 20.0 * scale;
     let inner = Rect::from_min_max(
@@ -52,7 +49,6 @@ pub fn render_history_row(
         pos2(row_rect.max.x - pad_h, row_rect.max.y - pad_v),
     );
 
-    // 1. Measure actions column on the right
     let btn_h = 32.0 * scale;
     let act_gap = 6.0 * scale;
     let cross_w = 32.0 * scale;
@@ -125,7 +121,6 @@ pub fn render_history_row(
         };
     }
 
-    // 2. Progress column (150px) if visible
     let prog_w = if show_progress_col { 150.0 * scale } else { 0.0 };
     let text_right = if show_progress_col {
         let prog_x = (actions_x - col_gap - prog_w).max(inner.min.x + 120.0 * scale);
@@ -154,15 +149,12 @@ pub fn render_history_row(
         actions_x - col_gap
     };
 
-    // 3. Text column (1fr, 3 single-line ellipsized lines)
     let text_w = (text_right - inner.min.x).max(40.0 * scale);
     let mut y = inner.min.y;
 
-    // Line 1: Title + Episode badge + ×N + Rating (baseline-aligned, gap 8)
-    let line1_h = 20.0 * scale;
+    let line1_h = 22.0 * scale;
     let gap8 = 8.0 * scale;
 
-    // Pre-measure non-shrinkable trailing badges so title shrinks cleanly
     let mut trailing_w = 0.0f32;
     let ep_galley = item.episode.as_deref().map(|ep| {
         let g = layout_single_line_ellipsis(
@@ -265,34 +257,76 @@ pub fn render_history_row(
         let _ = ui.allocate_rect(rat_rect, Sense::hover()).on_hover_text("Rating");
     }
 
-    y += line1_h + 4.0 * scale;
+    y += line1_h + 8.0 * scale;
 
-    // Line 2: Meta line "Watched 1m of 50m · paused at 1m"
-    let line2_h = 18.0 * scale;
-    let meta = format!(
-        "Watched {} of {} · paused at {}",
+    let line2_h = 24.0 * scale;
+    let chip_h = 22.0 * scale;
+    let chip_pad_x = 9.0 * scale;
+    let chip_gap = 12.0 * scale;
+    let chip_radius = CornerRadius::same((6.0 * scale).round() as u8);
+    let line2_cy = y + line2_h * 0.5;
+    let mut cx = inner.min.x;
+    let chip_max_x = inner.min.x + text_w;
+
+    let watched_text = format!(
+        "Watched {} of {}",
         format_duration_short(item.watched_secs),
         format_duration_short(item.duration_secs),
-        format_duration_short(item.paused_at_secs),
     );
-    let g_meta = layout_single_line_ellipsis(
-        ui.ctx(),
-        &meta,
-        font_outfit_regular(12.5 * scale),
-        pal.text_2,
-        text_w,
-    );
-    ui.painter().galley(
-        pos2(inner.min.x, y + (line2_h - g_meta.size().y) * 0.5),
-        g_meta,
-        pal.text_2,
-    );
-    y += line2_h + 4.0 * scale;
+    let paused_text = format!("Paused at {}", format_duration_short(item.paused_at_secs));
+    let info_text = if item.progress >= 0.90 {
+        Some("Completed".to_string())
+    } else if item.duration_secs > item.paused_at_secs {
+        Some(format!(
+            "{} remaining",
+            format_duration_short(item.duration_secs - item.paused_at_secs)
+        ))
+    } else {
+        None
+    };
 
-    // Line 3: Parent folder ONLY, left-ellipsized, clickable
+    let mut chips: Vec<(String, egui::Color32)> = vec![
+        (watched_text, pal.text_2),
+        (paused_text, pal.text),
+    ];
+    if let Some(extra) = info_text {
+        chips.push((extra, pal.text_3));
+    }
+
+    for (label, text_col) in chips {
+        let avail_chip_w = (chip_max_x - cx).max(0.0);
+        if avail_chip_w <= chip_pad_x * 2.0 + 18.0 * scale {
+            break;
+        }
+        let g = layout_single_line_ellipsis(
+            ui.ctx(),
+            &label,
+            font_outfit_regular(12.0 * scale),
+            text_col,
+            (avail_chip_w - chip_pad_x * 2.0).max(12.0 * scale),
+        );
+        let cw = (g.size().x + chip_pad_x * 2.0).min(avail_chip_w);
+        let cr = Rect::from_min_size(pos2(cx, line2_cy - chip_h * 0.5), vec2(cw, chip_h));
+        ui.painter().rect(
+            cr,
+            chip_radius,
+            pal.subtle_btn_bg,
+            Stroke::new(1.0, pal.line),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            pos2(cr.min.x + chip_pad_x, cr.center().y - g.size().y * 0.5),
+            g,
+            text_col,
+        );
+        cx += cw + chip_gap;
+    }
+
+    y += line2_h + 10.0 * scale;
+
     if !item.parent_folder_str.is_empty() {
-        let line3_h = 18.0 * scale;
-        let g_path = elide_left(
+        let line3_h = 20.0 * scale;
+        let g_path = elide_right(
             ui.ctx(),
             &item.parent_folder_str,
             font_mono(11.5 * scale),

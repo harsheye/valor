@@ -15,7 +15,6 @@ fn test_v5_fts5_triggers_sync_and_20k_row_timing() {
 
     let now = Utc::now();
 
-    // 1. Verify Triggers Sync: INSERT, UPDATE, DELETE
     println!("--- Testing FTS5 Automatic Triggers Sync ---");
     let test_item = MediaItem {
         id: "item_trg_1".into(),
@@ -37,13 +36,11 @@ fn test_v5_fts5_triggers_sync_and_20k_row_timing() {
         updated_at: now,
     };
 
-    // A. INSERT Trigger (trg_items_ai)
     db.upsert_item(&test_item).expect("upsert item failed");
     let hits = db.search_items("Blade").expect("search Blade failed");
     assert_eq!(hits.len(), 1, "INSERT trigger must add item to library_fts");
     assert_eq!(hits[0].id, "item_trg_1");
 
-    // Prefix search test
     let prefix_hits = db.search_items("Bla").expect("prefix search Bla failed");
     assert_eq!(
         prefix_hits.len(),
@@ -51,7 +48,6 @@ fn test_v5_fts5_triggers_sync_and_20k_row_timing() {
         "Prefix search 'Bla*' must match 'Blade'"
     );
 
-    // B. UPDATE Trigger (trg_items_au)
     let mut updated_item = test_item.clone();
     updated_item.title = "Cyberpunk 2077 Edgerunners".into();
     db.upsert_item(&updated_item).expect("update item failed");
@@ -69,7 +65,6 @@ fn test_v5_fts5_triggers_sync_and_20k_row_timing() {
         "New title must be indexed in library_fts on update"
     );
 
-    // C. DELETE Trigger (trg_items_ad)
     let writer_del = Database::open(&db_path).expect("writer");
     writer_del
         .delete_item("item_trg_1")
@@ -81,14 +76,11 @@ fn test_v5_fts5_triggers_sync_and_20k_row_timing() {
         "DELETE trigger must remove item from library_fts"
     );
 
-    // 2. 20,000 Rows Bulk Population and FTS5 Timing
     println!("\n--- Populating 20,000 Media Items for FTS5 Performance Timing ---");
     let start_pop = Instant::now();
 
-    // We insert 20,000 items in a single transaction for high throughput
     {
         let db_writer = Database::open(&db_path).expect("open writer");
-        // Access underlying connection through a batch of items
         for chunk_idx in 0..20 {
             for i in 0..1000 {
                 let id_num = chunk_idx * 1000 + i;
@@ -128,7 +120,6 @@ fn test_v5_fts5_triggers_sync_and_20k_row_timing() {
         pop_time
     );
 
-    // 3. FTS5 Query Benchmark on 20,000 Rows
     println!("\n--- Benchmarking FTS5 Prefix and Exact Queries on 20,000 Rows ---");
     let test_queries = [
         "Quantum",
@@ -151,7 +142,6 @@ fn test_v5_fts5_triggers_sync_and_20k_row_timing() {
             q_dur.as_micros()
         );
         assert!(!results.is_empty(), "Query '{}' should yield matches", q);
-        // Requirement: FTS5 query must be sub-millisecond to a few milliseconds on 20k rows
         assert!(q_dur.as_millis() < 50, "FTS5 query too slow: {:?}", q_dur);
     }
 }
@@ -166,7 +156,6 @@ fn test_v6_sqlite_wal_busy_timeout_concurrent_readers_during_scan() {
     let write_count = Arc::new(AtomicUsize::new(0));
     let read_count = Arc::new(AtomicUsize::new(0));
 
-    // Writer thread: continuously inserts/updates items (simulating an ongoing library scan)
     let writer_db = db.clone();
     let is_running_writer = is_running.clone();
     let write_count_clone = write_count.clone();
@@ -202,7 +191,6 @@ fn test_v6_sqlite_wal_busy_timeout_concurrent_readers_during_scan() {
         }
     });
 
-    // Reader threads: multiple reader threads opening separate read connections with busy_timeout
     let mut reader_handles = Vec::new();
     for _thread_idx in 0..4 {
         let reader_db = db.clone();
@@ -212,13 +200,11 @@ fn test_v6_sqlite_wal_busy_timeout_concurrent_readers_during_scan() {
         let handle = thread::spawn(move || {
             let reader_conn = reader_db.open_reader().expect("open_reader must succeed");
             while is_running_reader.load(Ordering::Relaxed) {
-                // Execute a read query across items or FTS5
                 let mut stmt = reader_conn
                     .prepare_cached("SELECT COUNT(*) FROM items;")
                     .expect("prepare read");
                 let _count: i64 = stmt.query_row([], |row| row.get(0)).expect("read row");
 
-                // Read from FTS5 as well
                 let mut fts_stmt = reader_conn
                     .prepare_cached(
                         "SELECT COUNT(*) FROM library_fts WHERE library_fts MATCH 'Scanning*';",
@@ -233,7 +219,6 @@ fn test_v6_sqlite_wal_busy_timeout_concurrent_readers_during_scan() {
         reader_handles.push(handle);
     }
 
-    // Run concurrency test for 1.5 seconds
     thread::sleep(Duration::from_millis(1500));
     is_running.store(false, Ordering::Relaxed);
 
@@ -266,7 +251,6 @@ fn test_persistent_analysis_queue_prioritization_and_recovery() {
     let db_path = dir.path().join("queue_eval.db");
     let db = Database::open(&db_path).expect("open db failed");
 
-    // 1. Enqueue 5 background tasks (priority = 0)
     let queue_items: Vec<AnalysisQueueItem> = (0..5)
         .map(|i| AnalysisQueueItem {
             file_id: format!("file_{}", i),
@@ -279,11 +263,9 @@ fn test_persistent_analysis_queue_prioritization_and_recovery() {
     let enqueued = db.enqueue_analysis(&queue_items).expect("enqueue failed");
     assert_eq!(enqueued, 5);
 
-    // 2. User views item 3 in UI -> Boost item 3 priority to 100
     db.boost_analysis_priority("fp_3", 100)
         .expect("boost failed");
 
-    // 3. Fetch next task -> Must be item 3 due to priority 100!
     let next_task = db
         .fetch_next_analysis_task()
         .expect("fetch failed")
@@ -295,8 +277,6 @@ fn test_persistent_analysis_queue_prioritization_and_recovery() {
     assert_eq!(next_task.priority, 100);
     assert_eq!(next_task.status, "processing");
 
-    // 4. Simulate application crash / restart while task 3 was processing
-    // Re-opening the database:
     let reopened_db = Database::open(&db_path).expect("reopen failed");
     let recovered = reopened_db
         .reset_processing_tasks_to_pending()
@@ -306,14 +286,12 @@ fn test_persistent_analysis_queue_prioritization_and_recovery() {
         "Tasks left processing on shutdown must be recovered to pending"
     );
 
-    // 5. Fetch next task again after restart -> Must still be item 3!
     let recovered_task = reopened_db
         .fetch_next_analysis_task()
         .expect("fetch failed")
         .expect("some task");
     assert_eq!(recovered_task.fingerprint, "fp_3");
 
-    // Complete task 3
     reopened_db
         .update_analysis_status(recovered_task.id, "completed", None)
         .expect("complete task");

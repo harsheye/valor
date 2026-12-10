@@ -1,7 +1,6 @@
 use regex::Regex;
 
 pub fn sanitize_css(css: &str) -> String {
-    // Strip @import, remote url(), expressions
     let mut clean = css.to_string();
     clean = clean.replace("@import", "/* blocked @import */");
     clean = clean.replace("expression(", "/* blocked expression */(");
@@ -11,20 +10,16 @@ pub fn sanitize_css(css: &str) -> String {
 pub fn sanitize_svg(svg: &str) -> String {
     let mut clean = svg.to_string();
 
-    // 1. Remove script tags and contents
     let re_script = Regex::new(r"(?is)<script\b[^>]*>.*?</script>").unwrap();
     clean = re_script.replace_all(&clean, "").to_string();
 
-    // 2. Remove dangerous elements
     let re_elements =
         Regex::new(r"(?i)<(/?(?:foreignObject|iframe|embed|object|meta|link))\b[^>]*>").unwrap();
     clean = re_elements.replace_all(&clean, "").to_string();
 
-    // 3. Remove inline javascript handlers (on*)
     let re_handlers = Regex::new(r#"(?i)\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).unwrap();
     clean = re_handlers.replace_all(&clean, "").to_string();
 
-    // 4. Remove javascript: pseudo-protocols
     let re_js = Regex::new(r#"(?i)href\s*=\s*["']?\s*javascript:[^"'>]*["']?"#).unwrap();
     clean = re_js.replace_all(&clean, "").to_string();
 

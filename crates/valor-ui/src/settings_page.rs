@@ -1,25 +1,70 @@
-//! CnX-styled Settings page with top segmented tabs, unlocked HDR/Picture/Audio/Subtitles,
-//! Library folder management (including grayed-out excluded folders), 3rd Party Integration,
-//! and a Keyboard Shortcuts modal.
 
 #![allow(unused_must_use)]
 
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Pos2, Rect, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id,
+    Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
+use std::time::{Duration, Instant};
 
 use crate::{
+    cnx_kit::cnx_select,
     icons::IconRegistry,
+    settings_components::{
+        action_button, color_swatch_group, folder_row, paint_focus_ring, percentage_slider,
+        row_divider, section_card, segmented_control, setting_row, theme_card_grid, toggle,
+        ButtonVariant, ThemeOption, CONTROL_RADIUS, MIN_HIT_TARGET, ROW_PAD_X, ROW_PAD_Y,
+    },
     shell::ShellAction,
     shell_state::ShellState,
     shell_tokens::ShellTokens,
-    ui_helpers::{setting_card, setting_row, sub_divider, toggle_switch},
 };
+
+const AUDIO_LANG_OPTIONS: &[(&str, &str)] = &[
+    ("auto", "Auto"),
+    ("eng", "English"),
+    ("hin", "Hindi"),
+    ("jpn", "Japanese"),
+    ("kor", "Korean"),
+    ("spa", "Spanish"),
+    ("fre", "French"),
+    ("ger", "German"),
+];
+
+const SUB_LANG_OPTIONS: &[(&str, &str)] = &[
+    ("off", "Off"),
+    ("auto", "Auto"),
+    ("eng", "English"),
+    ("hin", "Hindi"),
+    ("jpn", "Japanese"),
+    ("kor", "Korean"),
+    ("spa", "Spanish"),
+    ("fre", "French"),
+    ("ger", "German"),
+];
+
+fn render_lang_select(
+    ui: &mut Ui,
+    id: Id,
+    options: &[(&'static str, &'static str)],
+    current_code: &str,
+    fallback_label: &str,
+) -> Option<&'static str> {
+    let cur_label = options
+        .iter()
+        .find(|(code, _)| code.eq_ignore_ascii_case(current_code))
+        .map(|(_, label)| *label)
+        .unwrap_or(fallback_label);
+    let labels: Vec<&str> = options.iter().map(|(_, label)| *label).collect();
+    let w = ui.available_width().clamp(160.0, 220.0);
+    cnx_select(ui, id, w, 34.0, cur_label, &labels, false)
+        .and_then(|idx| options.get(idx).map(|(code, _)| *code))
+}
 
 pub struct SettingsCategory {
     pub id: &'static str,
     pub title: &'static str,
+    pub icon: &'static str,
     pub description: &'static str,
 }
 
@@ -27,39 +72,110 @@ pub const SETTINGS_CATEGORIES: &[SettingsCategory] = &[
     SettingsCategory {
         id: "playback",
         title: "Playback",
+        icon: "play",
         description: "How videos start, continue and move to the next one.",
     },
     SettingsCategory {
         id: "picture",
         title: "Picture",
-        description: "Colour, 10-bit HDR tone-mapping and hardware decoding.",
+        icon: "settings.picture",
+        description: "Colour, 10-bit HDR tone-mapping, hardware decoding and visual effects.",
     },
     SettingsCategory {
         id: "audio",
         title: "Audio",
-        description: "Volume, boost and preferred audio language.",
+        icon: "transport.volume",
+        description: "Default volume, mute state, output device and preferred audio language.",
     },
     SettingsCategory {
         id: "subtitles",
         title: "Subtitles",
-        description: "How subtitles look and which language loads first.",
+        icon: "transport.subtitles",
+        description: "Live subtitle appearance, language, size, colour and font.",
+    },
+    SettingsCategory {
+        id: "casting",
+        title: "Casting",
+        icon: "nav.stream",
+        description: "Resolution caps, hardware encoding, HDR tone-mapping and subtitle burning for TV casting.",
     },
     SettingsCategory {
         id: "library",
         title: "Library",
+        icon: "folder",
         description: "Watched folders, exclusions and library scanning.",
     },
     SettingsCategory {
         id: "integrations",
-        title: "3rd Party Integration",
+        title: "Integrations",
+        icon: "settings.integrations",
         description: "Trakt.tv, TMDB, TheIntroDB, OpenSubtitles and Discord.",
     },
     SettingsCategory {
         id: "general",
         title: "General",
-        description: "Theme, display scaling, privacy and app info.",
+        icon: "settings",
+        description: "Theme, interface text size, privacy and application info.",
     },
 ];
+
+pub const SETTINGS_THEMES: &[ThemeOption] = &[
+    ThemeOption {
+        id: "cnx",
+        name: "CnX",
+        bg: Color32::from_rgb(0x18, 0x16, 0x14),
+        accent: Color32::from_rgb(0xF0, 0x8A, 0x3C),
+    },
+    ThemeOption {
+        id: "cloudflare-docs",
+        name: "Cloudflare Docs",
+        bg: Color32::from_rgb(0x16, 0x1B, 0x22),
+        accent: Color32::from_rgb(0x2F, 0x81, 0xF7),
+    },
+    ThemeOption {
+        id: "oled-black",
+        name: "OLED Black",
+        bg: Color32::from_rgb(0x0A, 0x0A, 0x0C),
+        accent: Color32::from_rgb(0xF6, 0x82, 0x1F),
+    },
+    ThemeOption {
+        id: "vlc",
+        name: "VLC Classic",
+        bg: Color32::from_rgb(0x25, 0x25, 0x26),
+        accent: Color32::from_rgb(0xFF, 0x88, 0x00),
+    },
+    ThemeOption {
+        id: "netflix",
+        name: "Netflix",
+        bg: Color32::from_rgb(0x14, 0x14, 0x14),
+        accent: Color32::from_rgb(0xE5, 0x09, 0x14),
+    },
+    ThemeOption {
+        id: "youtube",
+        name: "YouTube",
+        bg: Color32::from_rgb(0x16, 0x16, 0x16),
+        accent: Color32::from_rgb(0xFF, 0x00, 0x33),
+    },
+    ThemeOption {
+        id: "valor-purple",
+        name: "Obsidian Violet",
+        bg: Color32::from_rgb(0x1A, 0x1A, 0x1E),
+        accent: Color32::from_rgb(0xA8, 0x55, 0xF7),
+    },
+    ThemeOption {
+        id: "github-midnight",
+        name: "GitHub Midnight",
+        bg: Color32::from_rgb(0x16, 0x1B, 0x22),
+        accent: Color32::from_rgb(0x1F, 0x6F, 0xEB),
+    },
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfirmDialogKind {
+    ClearWatchHistory,
+    ClearResumePositions,
+    ResetDefaults,
+}
 
 pub fn render(
     ui: &mut Ui,
@@ -67,986 +183,2399 @@ pub fn render(
     tokens: &ShellTokens,
     icons: &IconRegistry,
 ) -> ShellAction {
+    render_modal(ui, ui.max_rect(), state, tokens, icons)
+}
+
+pub fn render_modal(
+    ui: &mut Ui,
+    window_rect: Rect,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    icons: &IconRegistry,
+) -> ShellAction {
+    crate::cnx_theme::install_cnx_fonts(ui.ctx());
+
     let mut action = ShellAction::None;
+    let before_settings = state.settings.clone();
 
-    let available = ui.max_rect();
-    let pad_x = if available.width() >= 1200.0 { 36.0 } else { 20.0 };
-    let content_rect = Rect::from_min_max(
-        egui::pos2(available.min.x + pad_x, available.min.y + 16.0),
-        egui::pos2(available.max.x - pad_x, available.max.y - 12.0),
-    );
-    let mut page = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-    page.set_clip_rect(content_rect);
+    let scope_id = ui.scope_id();
+    let shortcuts_open_id = scope_id.with("settings_shortcuts_modal");
+    let confirm_dialog_id = scope_id.with("settings_confirm_dialog");
+    let saved_toast_id = scope_id.with("settings_saved_toast_until");
+    let slider_dragging_id = scope_id.with("settings_slider_dragging");
+    let pending_save_id = scope_id.with("settings_pending_save");
 
-    let max_w = content_rect.width().min(960.0);
-    let current = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
+    let mut shortcuts_open: bool = ui.data(|d| d.get_temp(shortcuts_open_id)).unwrap_or(false);
+    let mut confirm_dialog: Option<ConfirmDialogKind> =
+        ui.data(|d| d.get_temp(confirm_dialog_id)).unwrap_or(None);
+    let mut saved_until: Option<Instant> =
+        ui.data(|d| d.get_temp(saved_toast_id)).unwrap_or(None);
+    let mut temp_changed = false;
+    let mut slider_is_dragging = false;
 
-    let accent_container = tokens.accent;
-    let on_accent_container = crate::ui_kit::contrast_on_accent(tokens.accent);
-    let accent_button = tokens.accent;
-
-    let shortcuts_open_id = page.scope_id().with("settings_shortcuts_modal");
-    let mut shortcuts_open: bool = page.data(|d| d.get_temp(shortcuts_open_id)).unwrap_or(false);
-
-    // Top Segmented Tabs
-    page.horizontal_wrapped(|ui| {
-        Frame::new()
-            .fill(tokens.field_fill)
-            .stroke(Stroke::new(1.0, tokens.divider))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::same(3))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (idx, cat) in SETTINGS_CATEGORIES.iter().enumerate() {
-                    let active = current == idx;
-                    let text_col = if active {
-                        on_accent_container
-                    } else {
-                        tokens.text_secondary
-                    };
-                    let w = (cat.title.len() as f32 * 7.6 + 24.0).max(76.0);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if active {
-                        ui.painter().rect_filled(r, CornerRadius::same(8), accent_container);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(r, CornerRadius::same(8), tokens.hover_fill);
-                    }
-                    ui.painter().text(
-                        r.center(),
-                        Align2::CENTER_CENTER,
-                        cat.title,
-                        FontId::proportional(12.5),
-                        text_col,
-                    );
-                    if resp.clicked() {
-                        state.settings_section = idx;
-                    }
-                }
-            });
-    });
-
-    page.add_space(10.0);
-    let cat = &SETTINGS_CATEGORIES[current];
-
-    let mouse_on_window = page.ctx().input(|i| i.pointer.latest_pos().is_some());
-    page.style_mut().spacing.scroll = egui::style::ScrollStyle::floating();
-
-    egui::ScrollArea::vertical()
-        .id_salt("settings_main_scroll")
-        .auto_shrink([false; 2])
-        .scroll_bar_visibility(if mouse_on_window {
-            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-        } else {
-            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-        })
-        .show(&mut page, |ui| {
-            ui.set_width(max_w);
-            match cat.id {
-                "playback" => {
-                    setting_card(ui, tokens, "Playback defaults", "", |ui| {
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Playback starts",
-                            "Where a video opens — from the start or where you left off",
-                            |ui| {
-                                segmented_choice(
-                                    ui,
-                                    tokens,
-                                    &[("Start over", false), ("Resume", true)],
-                                    &mut state.settings.pause_info_card,
-                                );
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "When a video ends",
-                            "Applied to new sessions",
-                            |ui| {
-                                let opts = [
-                                    ("home", "Play next"),
-                                    ("replay", "Repeat"),
-                                    ("stay", "Stop"),
-                                ];
-                                segmented_str(ui, tokens, &opts, &mut state.settings.end_of_collection_action);
-                                state.settings.auto_next =
-                                    state.settings.end_of_collection_action == "home";
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Skip step",
-                            "Seconds jumped on forward / backward skip",
-                            |ui| {
-                                let opts = [(5u32, "5s"), (10, "10s"), (15, "15s"), (30, "30s")];
-                                segmented_u32(ui, tokens, &opts, &mut state.settings.skip_secs);
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Auto-skip intro & outro",
-                            "Automatically skip detected intro and credits segments",
-                            |ui| {
-                                let mut both = state.settings.auto_skip_intro;
-                                if toggle_switch(ui, &mut both, tokens).changed() {
-                                    state.settings.auto_skip_intro = both;
-                                    state.settings.auto_skip_outro = both;
-                                }
-                            },
-                        );
-                    });
-
-                    ui.add_space(12.0);
-                    setting_card(ui, tokens, "Mouse and keyboard", "", |ui| {
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Media keys",
-                            "Control playback with keyboard media keys",
-                            |ui| {
-                                toggle_switch(ui, &mut state.settings.system_media_controls, tokens);
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Confirm quit while playing",
-                            "Ask before closing while a video is active",
-                            |ui| {
-                                toggle_switch(ui, &mut state.settings.confirm_quit_while_playing, tokens);
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Keyboard shortcuts",
-                            "Press ? anywhere in the player to see them",
-                            |ui| {
-                                if pill_btn(ui, tokens, "View", false).clicked() {
-                                    shortcuts_open = true;
-                                }
-                            },
-                        );
-                    });
-                }
-
-                "picture" => {
-                    setting_card(ui, tokens, "Picture and decoding", "", |ui| {
-                        setting_row(
-                            ui,
-                            tokens,
-                            "HDR tone-mapping (10-bit HDR)",
-                            "Algorithm used to map 10-bit HDR onto an SDR display",
-                            |ui| {
-                                let opts = [
-                                    ("auto", "Auto"),
-                                    ("bt.2446a", "BT.2446a"),
-                                    ("mobius", "Mobius"),
-                                    ("hable", "Hable"),
-                                    ("clip", "Clip"),
-                                ];
-                                segmented_str(ui, tokens, &opts, &mut state.settings.tone_mapping_mode);
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Hardware decode",
-                            "Use the GPU to decode video, or fall back to CPU",
-                            |ui| {
-                                let opts = [
-                                    ("auto-safe", "Auto"),
-                                    ("d3d11va", "D3D11VA"),
-                                    ("nvdec", "NVDEC"),
-                                    ("software", "Software"),
-                                ];
-                                segmented_str(ui, tokens, &opts, &mut state.settings.decoding_mode);
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Timeline peek thumbnails",
-                            "Show frame previews when hovering the seek bar",
-                            |ui| {
-                                toggle_switch(ui, &mut state.settings.timeline_peek, tokens);
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Ambiance glow",
-                            "Subtle warm frame glow around the video surface",
-                            |ui| {
-                                toggle_switch(ui, &mut state.settings.ambiance_glow, tokens);
-                            },
-                        );
-                    });
-                }
-
-                "audio" => {
-                    setting_card(ui, tokens, "Sound", "", |ui| {
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Default volume",
-                            "Starting audio level for new playback sessions",
-                            |ui| {
-                                ui.horizontal(|ui| {
-                                    let mut pct = (state.settings.volume * 100.0).round() as i32;
-                                    if ui
-                                        .add(egui::Slider::new(&mut pct, 0..=100).show_value(false))
-                                        .changed()
-                                    {
-                                        state.settings.volume = (pct as f64) / 100.0;
-                                    }
-                                    ui.label(
-                                        RichText::new(format!("{pct}%"))
-                                            .size(12.0)
-                                            .color(tokens.accent),
-                                    );
-                                });
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Start muted",
-                            "Begin playback with audio muted",
-                            |ui| {
-                                toggle_switch(ui, &mut state.settings.is_muted, tokens);
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Preferred audio language",
-                            "Auto-select this track when a file offers it",
-                            |ui| {
-                                let opts = [
-                                    ("eng", "English"),
-                                    ("jpn", "Japanese"),
-                                    ("kor", "Korean"),
-                                    ("spa", "Spanish"),
-                                ];
-                                segmented_str(ui, tokens, &opts, &mut state.settings.default_audio_lang);
-                            },
-                        );
-                    });
-                }
-
-                "subtitles" => {
-                    let font_id_key = ui.scope_id().with("sub_font_family");
-                    let scale_id_key = ui.scope_id().with("sub_scale_pct");
-                    let fg_id_key = ui.scope_id().with("sub_fg_idx");
-                    let bg_id_key = ui.scope_id().with("sub_bg_idx");
-
-                    let mut font_name: String = ui
-                        .data(|d| d.get_temp(font_id_key))
-                        .unwrap_or_else(|| "Outfit".to_string());
-                    let mut scale_pct: i32 = ui.data(|d| d.get_temp(scale_id_key)).unwrap_or(100);
-                    let mut fg_idx: usize = ui.data(|d| d.get_temp(fg_id_key)).unwrap_or(0);
-                    let mut bg_idx: usize = ui.data(|d| d.get_temp(bg_id_key)).unwrap_or(0);
-
-                    let fg_colors = [
-                        ("White", Color32::WHITE),
-                        ("Yellow", Color32::from_rgb(253, 224, 71)),
-                        ("Green", Color32::from_rgb(134, 239, 172)),
-                        ("Blue", Color32::from_rgb(147, 197, 253)),
-                        ("Red", Color32::from_rgb(252, 165, 165)),
-                    ];
-                    let bg_options = [
-                        ("Box", Color32::from_black_alpha(185)),
-                        ("Dim", Color32::from_black_alpha(110)),
-                        ("Clear", Color32::TRANSPARENT),
-                    ];
-
-                    // Live Subtitle Preview Banner
-                    Frame::new()
-                        .fill(Color32::from_rgb(18, 28, 38))
-                        .corner_radius(CornerRadius::same(12))
-                        .stroke(Stroke::new(1.0, tokens.divider))
-                        .inner_margin(egui::Margin::symmetric(20, 34))
-                        .show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                let preview_size = 14.0 * (scale_pct as f32 / 100.0);
-                                let fg_col = fg_colors[fg_idx].1;
-                                let bg_col = bg_options[bg_idx].1;
-                                let family = if font_name == "Mono" {
-                                    egui::FontFamily::Monospace
-                                } else {
-                                    egui::FontFamily::Proportional
-                                };
-                                Frame::new()
-                                    .fill(bg_col)
-                                    .corner_radius(CornerRadius::same(6))
-                                    .inner_margin(egui::Margin::symmetric(14, 6))
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("This is how your subtitles will look.")
-                                                .font(FontId::new(preview_size, family))
-                                                .strong()
-                                                .color(fg_col),
-                                        );
-                                    });
-                            });
-                        });
-
-                    ui.add_space(12.0);
-                    setting_card(ui, tokens, "Subtitles", "", |ui| {
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Show subtitles",
-                            "Show subtitles when a video starts",
-                            |ui| {
-                                toggle_switch(ui, &mut state.settings.subtitles_overlay, tokens);
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Subtitle language",
-                            "Preferred subtitle track language",
-                            |ui| {
-                                let opts = [
-                                    ("eng", "English"),
-                                    ("jpn", "Japanese"),
-                                    ("spa", "Spanish"),
-                                    ("off", "Off"),
-                                ];
-                                segmented_str(ui, tokens, &opts, &mut state.settings.default_sub_lang);
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Text size",
-                            "Subtitle scale (75%–150%)",
-                            |ui| {
-                                ui.horizontal(|ui| {
-                                    for (pct, lbl) in [(80, "S"), (100, "M"), (125, "L"), (150, "XL")] {
-                                        if pill_btn(ui, tokens, lbl, scale_pct == pct).clicked() {
-                                            scale_pct = pct;
-                                        }
-                                    }
-                                });
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Text colour",
-                            "Colour for subtitle lettering",
-                            |ui| {
-                                ui.horizontal(|ui| {
-                                    for (idx, (name, col)) in fg_colors.iter().enumerate() {
-                                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                                        if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        }
-                                        ui.painter().rect_filled(r, CornerRadius::same(12), *col);
-                                        ui.painter().rect_stroke(
-                                            r,
-                                            CornerRadius::same(12),
-                                            Stroke::new(
-                                                if fg_idx == idx { 2.0 } else { 1.0 },
-                                                if fg_idx == idx {
-                                                    tokens.accent
-                                                } else {
-                                                    tokens.divider
-                                                },
-                                            ),
-                                            StrokeKind::Inside,
-                                        );
-                                        if resp.clicked() {
-                                            fg_idx = idx;
-                                        }
-                                        resp.on_hover_text(*name);
-                                    }
-                                });
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Text style",
-                            "Backdrop box or clear outline",
-                            |ui| {
-                                ui.horizontal(|ui| {
-                                    for (idx, (lbl, _)) in bg_options.iter().enumerate() {
-                                        if pill_btn(ui, tokens, lbl, bg_idx == idx).clicked() {
-                                            bg_idx = idx;
-                                        }
-                                    }
-                                });
-                            },
-                        );
-                        sub_divider(ui, tokens);
-                        setting_row(
-                            ui,
-                            tokens,
-                            "Font",
-                            "Typeface for rendered subtitles",
-                            |ui| {
-                                ui.horizontal(|ui| {
-                                    for f in ["Outfit", "Segoe UI", "Mono"] {
-                                        if pill_btn(ui, tokens, f, font_name == f).clicked() {
-                                            font_name = f.to_string();
-                                        }
-                                    }
-                                });
-                            },
-                        );
-                    });
-
-                    ui.data_mut(|d| {
-                        d.insert_temp(font_id_key, font_name);
-                        d.insert_temp(scale_id_key, scale_pct);
-                        d.insert_temp(fg_id_key, fg_idx);
-                        d.insert_temp(bg_id_key, bg_idx);
-                    });
-                }
-
-                "library" => {
-                    setting_card(ui, tokens, "Library folders", "Watched folders and excluded subfolders.", |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let add_btn = egui::Button::new(
-                                RichText::new("+ Add a folder...")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(accent_button)
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(132.0, 32.0));
-                            if ui.add(add_btn).clicked() {
-                                action = ShellAction::AddFolderPicker;
-                            }
-                            if action_pill_btn(ui, tokens, "Rescan all").clicked() {
-                                action = ShellAction::ScanAllFolders;
-                            }
-                            if action_pill_btn(ui, tokens, "Exclude subfolder...").clicked() {
-                                action = ShellAction::ExcludeSubfolderPicker;
-                            }
-                        });
-                        ui.add_space(10.0);
-
-                        if state.root_folders.is_empty() {
-                            ui.label(
-                                RichText::new("No folders added yet.")
-                                    .size(12.5)
-                                    .color(tokens.text_secondary),
-                            );
-                        }
-                        for folder in &state.root_folders {
-                            Frame::new()
-                                .fill(tokens.field_fill)
-                                .stroke(Stroke::new(1.0, tokens.divider))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(12.0)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        icons.paint_icon(
-                                            ui,
-                                            "folder",
-                                            Rect::from_min_size(ui.cursor().min, Vec2::splat(18.0)),
-                                            tokens.accent,
-                                        );
-                                        ui.add_space(24.0);
-                                        ui.vertical(|ui| {
-                                            ui.label(
-                                                RichText::new(&folder.name)
-                                                    .size(13.0)
-                                                    .strong()
-                                                    .color(tokens.text_primary),
-                                            );
-                                            ui.label(
-                                                RichText::new(folder.path.display().to_string())
-                                                    .size(11.5)
-                                                    .color(tokens.text_secondary),
-                                            );
-                                        });
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if pill_btn(ui, tokens, "Remove", false).clicked() {
-                                                action = ShellAction::RemoveFolder(folder.path.clone());
-                                            }
-                                            if pill_btn(ui, tokens, "Rescan", false).clicked() {
-                                                action = ShellAction::ScanFolder(folder.path.clone());
-                                            }
-                                        });
-                                    });
-                                });
-                            ui.add_space(6.0);
-                        }
-
-                        // Excluded folders shown inline in gray/disabled style
-                        if !state.excluded_paths.is_empty() {
-                            ui.add_space(8.0);
-                            ui.label(
-                                RichText::new("Excluded folders (disabled)")
-                                    .size(12.5)
-                                    .color(tokens.text_tertiary),
-                            );
-                            ui.add_space(6.0);
-                            for excluded in &state.excluded_paths {
-                                let ex_name = excluded
-                                    .file_name()
-                                    .map(|s| s.to_string_lossy().into_owned())
-                                    .unwrap_or_else(|| excluded.display().to_string());
-                                Frame::new()
-                                    .fill(Color32::from_white_alpha(6))
-                                    .stroke(Stroke::new(1.0, tokens.divider))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(10.0)
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            icons.paint_icon(
-                                                ui,
-                                                "folder",
-                                                Rect::from_min_size(ui.cursor().min, Vec2::splat(16.0)),
-                                                tokens.text_tertiary,
-                                            );
-                                            ui.add_space(22.0);
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!("{ex_name}  (Excluded)"))
-                                                        .size(12.5)
-                                                        .color(tokens.text_tertiary),
-                                                );
-                                                ui.label(
-                                                    RichText::new(excluded.display().to_string())
-                                                        .size(11.0)
-                                                        .color(tokens.text_tertiary),
-                                                );
-                                            });
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if pill_btn(ui, tokens, "Restore", false).clicked() {
-                                                    action = ShellAction::IncludeSubfolder(excluded.clone());
-                                                }
-                                            });
-                                        });
-                                    });
-                                ui.add_space(5.0);
-                            }
-                        }
-                    });
-                }
-
-                "integrations" => {
-                    setting_card(ui, tokens, "Trakt.tv", "Sync playback progress, scrobble watched items, and sync ratings.", |ui| {
-                        setting_row(ui, tokens, "Scrobble watched items", "Automatically mark movies & episodes watched on Trakt", |ui| {
-                            toggle_switch(ui, &mut state.settings.trakt_scrobble, tokens);
-                        });
-                        sub_divider(ui, tokens);
-                        setting_row(ui, tokens, "Sync ratings", "Keep ratings in sync with your Trakt account", |ui| {
-                            toggle_switch(ui, &mut state.settings.trakt_sync_ratings, tokens);
-                        });
-                        sub_divider(ui, tokens);
-                        setting_row(ui, tokens, "Trakt username", "Connected Trakt profile", |ui| {
-                            ui.add_sized(
-                                [220.0, 28.0],
-                                egui::TextEdit::singleline(&mut state.settings.trakt_username)
-                                    .hint_text("Username (optional)"),
-                            );
-                        });
-                    });
-
-                    ui.add_space(12.0);
-                    setting_card(ui, tokens, "The Movie Database (TMDB)", "Enrich local media with posters, backdrops, and episode counts.", |ui| {
-                        setting_row(ui, tokens, "Enable TMDB metadata", "Fetch artwork and episode metadata automatically", |ui| {
-                            toggle_switch(ui, &mut state.settings.tmdb_enabled, tokens);
-                        });
-                        sub_divider(ui, tokens);
-                        setting_row(ui, tokens, "TMDB API Key", "Your v3 API key", |ui| {
-                            ui.add_sized(
-                                [260.0, 28.0],
-                                egui::TextEdit::singleline(&mut state.settings.tmdb_api_key)
-                                    .password(true)
-                                    .hint_text("Enter TMDB API key..."),
-                            );
-                        });
-                    });
-
-                    ui.add_space(12.0);
-                    setting_card(ui, tokens, "TheIntroDB", "Skip intro and outro timestamps from community databases.", |ui| {
-                        setting_row(ui, tokens, "TheIntroDB API Key", "Optional API key for intro/outro timestamps", |ui| {
-                            ui.add_sized(
-                                [260.0, 28.0],
-                                egui::TextEdit::singleline(&mut state.settings.theintrodb_api_key)
-                                    .password(true)
-                                    .hint_text("Enter TheIntroDB key..."),
-                            );
-                        });
-                    });
-
-                    ui.add_space(12.0);
-                    let osub_key_id = ui.scope_id().with("osub_api_key");
-                    let osub_lang_id = ui.scope_id().with("osub_lang");
-                    let osub_auto_id = ui.scope_id().with("osub_auto_dl");
-                    let osub_hash_id = ui.scope_id().with("osub_hash");
-                    let discord_id = ui.scope_id().with("discord_rpc");
-
-                    let mut osub_key: String = ui.data(|d| d.get_temp(osub_key_id)).unwrap_or_default();
-                    let mut osub_lang: String = ui
-                        .data(|d| d.get_temp(osub_lang_id))
-                        .unwrap_or_else(|| "English (en)".to_string());
-                    let mut osub_auto_dl: bool = ui.data(|d| d.get_temp(osub_auto_id)).unwrap_or(true);
-                    let mut osub_hash: bool = ui.data(|d| d.get_temp(osub_hash_id)).unwrap_or(true);
-                    let mut discord_rpc: bool = ui.data(|d| d.get_temp(discord_id)).unwrap_or(false);
-
-                    setting_card(ui, tokens, "OpenSubtitles.com", "Automatic multi-language subtitle search, hash matching, and downloading.", |ui| {
-                        setting_row(ui, tokens, "API Key", "Your OpenSubtitles.com REST API key", |ui| {
-                            ui.add_sized(
-                                [260.0, 28.0],
-                                egui::TextEdit::singleline(&mut osub_key)
-                                    .password(true)
-                                    .hint_text("Enter OpenSubtitles API key..."),
-                            );
-                        });
-                        sub_divider(ui, tokens);
-                        setting_row(ui, tokens, "Preferred language", "Default subtitle download language", |ui| {
-                            let langs = [("English (en)", "English"), ("Japanese (ja)", "Japanese"), ("Spanish (es)", "Spanish")];
-                            egui::Frame::new()
-                                .fill(tokens.field_fill)
-                                .stroke(Stroke::new(1.0, tokens.divider))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::same(2))
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    for &(val, lbl) in &langs {
-                                        if pill_btn(ui, tokens, lbl, osub_lang == val).clicked() {
-                                            osub_lang = val.to_string();
-                                        }
-                                    }
-                                });
-                        });
-                        sub_divider(ui, tokens);
-                        setting_row(ui, tokens, "Auto-download subtitles", "Automatically fetch missing subtitles on playback", |ui| {
-                            toggle_switch(ui, &mut osub_auto_dl, tokens);
-                        });
-                        sub_divider(ui, tokens);
-                        setting_row(ui, tokens, "Hash matching", "Prefer exact file-hash subtitle matches", |ui| {
-                            toggle_switch(ui, &mut osub_hash, tokens);
-                        });
-                    });
-
-                    ui.add_space(12.0);
-                    setting_card(ui, tokens, "Discord & Presence Tools", "Share currently playing media and elapsed time in Discord.", |ui| {
-                        setting_row(ui, tokens, "Discord Rich Presence", "Show active movie or episode in your Discord status", |ui| {
-                            toggle_switch(ui, &mut discord_rpc, tokens);
-                        });
-                    });
-
-                    ui.data_mut(|d| {
-                        d.insert_temp(osub_key_id, osub_key);
-                        d.insert_temp(osub_lang_id, osub_lang);
-                        d.insert_temp(osub_auto_id, osub_auto_dl);
-                        d.insert_temp(osub_hash_id, osub_hash);
-                        d.insert_temp(discord_id, discord_rpc);
-                    });
-                }
-
-                "general" => {
-                    setting_card(ui, tokens, "Appearance", "Choose a theme and display scaling.", |ui| {
-                        let themes = [
-                            ("cnx", "CnX", Color32::from_rgb(26, 22, 19), Color32::from_rgb(235, 140, 52)),
-                            ("cloudflare-docs", "Cloudflare Docs", Color32::from_rgb(13, 17, 23), Color32::from_rgb(47, 129, 247)),
-                            ("oled-black", "OLED Black", Color32::BLACK, Color32::from_rgb(246, 130, 31)),
-                            ("vlc", "VLC Classic", Color32::from_rgb(37, 37, 38), Color32::from_rgb(255, 136, 0)),
-                            ("netflix", "Netflix", Color32::from_rgb(20, 20, 20), Color32::from_rgb(229, 9, 20)),
-                            ("youtube", "YouTube", Color32::from_rgb(15, 15, 15), Color32::from_rgb(62, 166, 255)),
-                            ("valor-purple", "Obsidian Violet", Color32::from_rgb(16, 16, 16), Color32::from_rgb(168, 85, 247)),
-                            ("github-midnight", "GitHub Midnight", Color32::from_rgb(13, 17, 23), Color32::from_rgb(31, 111, 235)),
-                        ];
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                            for (id, label, bg_col, accent_col) in themes {
-                                let active = state.settings.skin_id == id;
-                                let (r, resp) = ui.allocate_exact_size(Vec2::new(142.0, 44.0), Sense::click());
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                ui.painter().rect(
-                                    r,
-                                    CornerRadius::same(10),
-                                    bg_col,
-                                    Stroke::new(
-                                        if active { 1.5 } else { 1.0 },
-                                        if active { accent_col } else { tokens.divider },
-                                    ),
-                                    StrokeKind::Inside,
-                                );
-                                ui.painter().circle_filled(Pos2::new(r.left() + 16.0, r.center().y), 6.0, accent_col);
-                                ui.painter().text(
-                                    Pos2::new(r.left() + 30.0, r.center().y),
-                                    Align2::LEFT_CENTER,
-                                    label,
-                                    FontId::proportional(12.5),
-                                    if active { Color32::WHITE } else { tokens.text_secondary },
-                                );
-                                if resp.clicked() {
-                                    state.settings.skin_id = id.to_string();
-                                    state.settings.custom_skin_path.clear();
-                                }
-                            }
-                        });
-                        sub_divider(ui, tokens);
-                        setting_row(ui, tokens, "Text size", "Interface font scaling", |ui| {
-                            let opts = [(90u8, "90%"), (100, "100%"), (110, "110%"), (120, "120%")];
-                            segmented_u8(ui, tokens, &opts, &mut state.settings.text_scale_pct);
-                        });
-                    });
-
-                    ui.add_space(12.0);
-                    setting_card(ui, tokens, "Privacy", "", |ui| {
-                        setting_row(ui, tokens, "Clear watch history", "Removes resume points and recents", |ui| {
-                            if danger_btn(ui, "Clear").clicked() {
-                                action = ShellAction::ClearHistory { reset_positions: false };
-                            }
-                        });
-                        sub_divider(ui, tokens);
-                        setting_row(ui, tokens, "Clear all resume positions", "Reset every video to start from the beginning", |ui| {
-                            if danger_btn(ui, "Clear").clicked() {
-                                action = ShellAction::ClearHistory { reset_positions: true };
-                            }
-                        });
-                    });
-
-                    ui.add_space(12.0);
-                    setting_card(ui, tokens, "About", "", |ui| {
-                        setting_row(ui, tokens, "Valor", "Version 0.1.0", |ui| {
-                            if danger_btn(ui, "Reset defaults").clicked() {
-                                state.settings = valor_core::settings::Settings::default();
-                            }
-                        });
-                    });
-                }
-
-                _ => {}
-            }
-        });
-
-    if shortcuts_open {
-        let screen = page.ctx().content_rect();
-        let modal_w = 660.0_f32.min(screen.width() - 32.0);
-        let modal_h = 430.0_f32.min(screen.height() - 32.0);
-        let modal_r = Rect::from_center_size(screen.center(), Vec2::new(modal_w, modal_h));
-        let mut close_req = false;
-        egui::Area::new(egui::Id::new("cnx_shortcuts_modal"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(modal_r.min)
-            .show(page.ctx(), |ui| {
-                Frame::new()
-                    .fill(tokens.window_bg)
-                    .stroke(Stroke::new(1.0, tokens.divider))
-                    .corner_radius(CornerRadius::same(16))
-                    .inner_margin(20.0)
-                    .show(ui, |ui| {
-                        ui.set_width(modal_w - 40.0);
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new("Keyboard shortcuts").size(16.0).strong().color(tokens.text_primary));
-                                ui.label(RichText::new("Press ? anywhere in the player to open this list.").size(12.0).color(tokens.text_secondary));
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if pill_btn(ui, tokens, "✕", false).clicked() {
-                                    close_req = true;
-                                }
-                            });
-                        });
-                        ui.add_space(14.0);
-                        ui.columns(2, |cols| {
-                            shortcut_group(
-                                &mut cols[0],
-                                tokens,
-                                "Playing",
-                                &[
-                                    ("Play / pause", &["Space"]),
-                                    ("Seek", &["←", "→"]),
-                                    ("Slower / faster", &["[", "]"]),
-                                    ("Normal speed", &["="]),
-                                    ("Next / previous", &["N", "P"]),
-                                    ("Next / prev chapter", &["PgUp", "PgDn"]),
-                                    ("A-B loop", &["L"]),
-                                ],
-                            );
-                            shortcut_group(
-                                &mut cols[1],
-                                tokens,
-                                "Sound and subtitles",
-                                &[
-                                    ("Volume", &["↑", "↓"]),
-                                    ("Mute / unmute", &["M"]),
-                                    ("Audio track", &["A", "B"]),
-                                    ("Subtitle track", &["J", "V"]),
-                                ],
-                            );
-                            cols[1].add_space(12.0);
-                            shortcut_group(
-                                &mut cols[1],
-                                tokens,
-                                "Picture and window",
-                                &[
-                                    ("Fullscreen", &["F"]),
-                                    ("Exit fullscreen", &["Esc"]),
-                                    ("Picture-in-picture", &["Ctrl", "Shift", "P"]),
-                                    ("Reset view", &["R"]),
-                                    ("Snapshot", &["S"]),
-                                ],
-                            );
-                        });
-                    });
-            });
-        if close_req || page.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
+        if confirm_dialog.is_some() {
+            confirm_dialog = None;
+        } else if shortcuts_open {
             shortcuts_open = false;
+        } else {
+            state.settings_modal_open = false;
         }
     }
-    page.data_mut(|d| d.insert_temp(shortcuts_open_id, shortcuts_open));
+
+    let modal_w = (window_rect.width() - 48.0).clamp(360.0, 940.0);
+    let modal_h = (window_rect.height() - 56.0).clamp(360.0, 740.0);
+    let modal_rect = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
+    let sub_dialog_active = confirm_dialog.is_some() || shortcuts_open;
+
+    if state.settings_section >= SETTINGS_CATEGORIES.len() {
+        state.settings_section = 0;
+    }
+
+    egui::Area::new(scope_id.with("settings_central_modal"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(window_rect.min)
+        .show(ui.ctx(), |ui| {
+            let backdrop_resp = ui.allocate_rect(window_rect, Sense::click());
+            ui.painter().rect_filled(
+                window_rect,
+                CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+            );
+            if backdrop_resp.clicked() && !sub_dialog_active {
+                if let Some(pos) = backdrop_resp.interact_pointer_pos() {
+                    if !modal_rect.contains(pos) {
+                        state.settings_modal_open = false;
+                        return;
+                    }
+                }
+            }
+
+            ui.allocate_rect(modal_rect, Sense::click());
+
+            ui.painter().rect(
+                modal_rect,
+                CornerRadius::same(18),
+                tokens.content_surface,
+                Stroke::new(1.0, tokens.card_border),
+                StrokeKind::Inside,
+            );
+
+            let pad_x = if modal_w < 640.0 { 18.0 } else { 28.0 };
+            let pad_top = 22.0;
+            let pad_bottom = 20.0;
+            let content_rect = Rect::from_min_max(
+                pos2(modal_rect.min.x + pad_x, modal_rect.min.y + pad_top),
+                pos2(modal_rect.max.x - pad_x, modal_rect.max.y - pad_bottom),
+            );
+
+            let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+            inner_ui.set_clip_rect(content_rect);
+
+            render_modal_header(&mut inner_ui, state, tokens, icons);
+            inner_ui.add_space(12.0);
+
+            render_tab_strip(&mut inner_ui, state, tokens, icons);
+            inner_ui.add_space(12.0);
+
+            let active_idx = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
+            let cat = &SETTINGS_CATEGORIES[active_idx];
+            let body_w = inner_ui.available_width();
+            let stack_controls = body_w < 620.0;
+            let (cue_opacity, cue_dy) = crate::ui_helpers::arke_cue_transition(
+                &inner_ui,
+                egui::Id::new("valor_settings_body_cue"),
+                active_idx,
+                state.settings_reduce_motion,
+            );
+            crate::ui_helpers::slim_vscroll(
+                &mut inner_ui,
+                ("settings_modal_body", active_idx),
+                |ui| {
+                    if cue_opacity < 0.999 {
+                        ui.set_opacity(cue_opacity);
+                    }
+                    if cue_dy > 0.01 {
+                        ui.add_space(cue_dy);
+                    }
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 14,
+                            top: 2,
+                            bottom: 16,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            match cat.id {
+                        "playback" => render_playback_tab(
+                            ui,
+                            state,
+                            tokens,
+                            stack_controls,
+                            &mut shortcuts_open,
+                        ),
+                        "picture" => render_picture_tab(ui, state, tokens, stack_controls),
+                        "audio" => render_audio_tab(
+                            ui,
+                            state,
+                            tokens,
+                            stack_controls,
+                            &mut slider_is_dragging,
+                        ),
+                        "subtitles" => {
+                            if render_subtitles_tab(ui, state, tokens, stack_controls) {
+                                temp_changed = true;
+                            }
+                        }
+                        "casting" => render_casting_tab(ui, state, tokens, stack_controls),
+                        "library" => {
+                            if let Some(act) = render_library_tab(ui, state, tokens, icons) {
+                                action = act;
+                            }
+                        }
+                        "integrations" => {
+                            if render_integrations_tab(ui, state, tokens, stack_controls) {
+                                temp_changed = true;
+                            }
+                        }
+                        "general" => {
+                            if let Some(act) = render_general_tab(
+                                ui,
+                                state,
+                                tokens,
+                                stack_controls,
+                                &mut confirm_dialog,
+                            ) {
+                                action = act;
+                            }
+                        }
+                        _ => {}
+                    }
+                    ui.add_space(8.0);
+                        });
+                });
+        });
+
+    let mut pending_save: bool = ui.data(|d| d.get_temp(pending_save_id)).unwrap_or(false);
+    let was_dragging: bool = ui.data(|d| d.get_temp(slider_dragging_id)).unwrap_or(false);
+    let settings_changed = state.settings != before_settings;
+    if settings_changed {
+        pending_save = true;
+        saved_until = Some(Instant::now() + Duration::from_millis(1600));
+        if state.settings.valor_share != before_settings.valor_share && action == ShellAction::None {
+            action = ShellAction::SaveValorShareSettings;
+        }
+    } else if temp_changed {
+        saved_until = Some(Instant::now() + Duration::from_millis(1600));
+    }
+
+    if pending_save && (!slider_is_dragging || (was_dragging && !slider_is_dragging)) {
+        let _ = state.settings.save();
+        pending_save = false;
+    }
+
+    ui.data_mut(|d| {
+        d.insert_temp(slider_dragging_id, slider_is_dragging);
+        d.insert_temp(pending_save_id, pending_save);
+    });
+
+    if shortcuts_open {
+        render_shortcuts_dialog(ui, tokens, &mut shortcuts_open);
+    }
+    if let Some(kind) = confirm_dialog {
+        if let Some(act) = render_confirmation_dialog(
+            ui,
+            state,
+            tokens,
+            kind,
+            &mut confirm_dialog,
+            &mut saved_until,
+        ) {
+            action = act;
+        }
+    }
+
+    if let Some(until) = saved_until {
+        if Instant::now() < until {
+            render_saved_toast(ui, modal_rect, tokens, until);
+        } else {
+            saved_until = None;
+        }
+    }
+
+    ui.data_mut(|d| {
+        d.insert_temp(shortcuts_open_id, shortcuts_open);
+        d.insert_temp(confirm_dialog_id, confirm_dialog);
+        d.insert_temp(saved_toast_id, saved_until);
+    });
+
     action
 }
 
-fn pill_btn(ui: &mut Ui, tokens: &ShellTokens, label: &str, active: bool) -> egui::Response {
-    let accent_container = tokens.accent;
-    let on_accent_container = crate::ui_kit::contrast_on_accent(tokens.accent);
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(12.0)
-            .color(if active { on_accent_container } else { tokens.text_primary }),
-    )
-    .fill(if active { accent_container } else { tokens.field_fill })
-    .stroke(Stroke::new(1.0, if active { accent_container } else { tokens.divider }))
-    .corner_radius(CornerRadius::same(8))
-    .min_size(Vec2::new(48.0, 28.0));
-    let resp = ui.add(btn);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+fn render_modal_header(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    icons: &IconRegistry,
+) {
+    let header_h = 34.0;
+    let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), header_h), Sense::hover());
+
+    ui.painter().text(
+        pos2(row_rect.left(), row_rect.center().y),
+        Align2::LEFT_CENTER,
+        "Settings",
+        FontId::new(21.0, FontFamily::Proportional),
+        tokens.text_primary,
+    );
+
+    let close_rect = Rect::from_min_size(
+        pos2(row_rect.right() - 32.0, row_rect.center().y - 16.0),
+        vec2(32.0, 32.0),
+    );
+    let close_resp = ui
+        .allocate_rect(close_rect, Sense::click())
+        .on_hover_text("Close settings (Esc)");
+    if close_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    resp
-}
-
-fn action_pill_btn(ui: &mut Ui, tokens: &ShellTokens, label: &str) -> egui::Response {
-    let w = (label.len() as f32 * 7.2 + 24.0).max(88.0);
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(12.5)
-            .color(tokens.text_primary),
-    )
-    .fill(tokens.hover_fill)
-    .stroke(Stroke::new(1.0, tokens.divider_strong))
-    .corner_radius(CornerRadius::same(8))
-    .min_size(Vec2::new(w, 32.0));
-    let resp = ui.add(btn);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    ui.painter().rect(
+        close_rect,
+        CornerRadius::same(8),
+        if close_resp.hovered() {
+            tokens.hover_fill
+        } else {
+            tokens.control_track
+        },
+        Stroke::new(1.0, tokens.card_border),
+        StrokeKind::Inside,
+    );
+    icons.paint_icon(
+        ui,
+        "close",
+        Rect::from_center_size(close_rect.center(), vec2(14.0, 14.0)),
+        if close_resp.hovered() {
+            tokens.text_primary
+        } else {
+            tokens.text_secondary
+        },
+    );
+    if close_resp.clicked() {
+        state.settings_modal_open = false;
     }
-    resp
 }
 
-fn danger_btn(ui: &mut Ui, label: &str) -> egui::Response {
-    let w = (label.len() as f32 * 7.2 + 24.0).max(74.0);
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .size(12.0)
-            .strong()
-            .color(Color32::WHITE),
-    )
-    .fill(Color32::from_rgb(0xC4, 0x2B, 0x1C))
-    .stroke(Stroke::new(1.0, Color32::from_rgb(0xE0, 0x43, 0x33)))
-    .corner_radius(CornerRadius::same(8))
-    .min_size(Vec2::new(w, 28.0));
-    let resp = ui.add(btn);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+fn render_tab_strip(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    icons: &IconRegistry,
+) {
+    let active_idx = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
+
+    Frame::new()
+        .fill(tokens.control_track)
+        .stroke(Stroke::new(1.0, tokens.card_border))
+        .corner_radius(CornerRadius::same(11))
+        .inner_margin(4.0)
+        .show(ui, |ui| {
+            let mut slots: Vec<(usize, &SettingsCategory, FontId, Rect, Rect, egui::Response, bool)> =
+                Vec::with_capacity(SETTINGS_CATEGORIES.len());
+            let mut active_tab_rect = None;
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for (idx, cat) in SETTINGS_CATEGORIES.iter().enumerate() {
+                    let selected = idx == active_idx;
+                    let font = FontId::new(13.0, FontFamily::Proportional);
+                    let galley = ui.ctx().fonts_mut(|f| {
+                        f.layout_no_wrap(cat.title.to_string(), font.clone(), tokens.text_primary)
+                    });
+                    let icon_sz = 14.0;
+                    let gap = 7.0;
+                    let pad_x = 12.0;
+                    let tab_w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
+                    let tab_h = 32.0;
+
+                    let (tab_rect, resp) =
+                        ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+
+                    if selected {
+                        active_tab_rect = Some(tab_rect);
+                    } else if resp.hovered() {
+                        ui.painter()
+                            .rect_filled(tab_rect, CornerRadius::same(8), tokens.hover_fill);
+                    }
+
+                    let icon_rect = Rect::from_min_size(
+                        pos2(tab_rect.left() + pad_x, tab_rect.center().y - icon_sz * 0.5),
+                        vec2(icon_sz, icon_sz),
+                    );
+                    slots.push((idx, cat, font, tab_rect, icon_rect, resp, selected));
+                }
+            });
+
+            if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
+                ui,
+                egui::Id::new("valor_settings_tab_glide"),
+                Some(active_idx),
+                active_tab_rect,
+                state.settings_reduce_motion,
+            ) {
+                ui.painter()
+                    .rect_filled(glide_r, CornerRadius::same(8), tokens.accent);
+            }
+
+            let gap = 7.0;
+            for (idx, cat, font, tab_rect, icon_rect, resp, selected) in slots {
+                let fg = if selected {
+                    tokens.text_on_accent
+                } else if resp.hovered() {
+                    tokens.text_primary
+                } else {
+                    tokens.text_secondary
+                };
+
+                icons.paint_icon(ui, cat.icon, icon_rect, fg);
+                ui.painter().text(
+                    pos2(icon_rect.right() + gap, tab_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    cat.title,
+                    font,
+                    fg,
+                );
+
+                if resp.has_focus() {
+                    paint_focus_ring(ui, tab_rect, 8, tokens.accent);
+                    if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                        state.settings_section = (idx + 1) % SETTINGS_CATEGORIES.len();
+                    } else if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                        state.settings_section =
+                            (idx + SETTINGS_CATEGORIES.len() - 1) % SETTINGS_CATEGORIES.len();
+                    }
+                }
+                if resp.clicked() {
+                    state.settings_section = idx;
+                }
+            }
+        });
+}
+
+fn group_heading(_ui: &mut Ui, _title: &str, _tokens: &ShellTokens) {}
+
+fn render_playback_tab(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    stack_controls: bool,
+    shortcuts_open: &mut bool,
+) {
+    group_heading(ui, "Playback defaults", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Playback starts",
+            "Where a video opens — from the start or where you left off",
+            "",
+            stack_controls,
+            |ui| {
+                let mut idx = usize::from(state.settings.pause_info_card);
+                if segmented_control(
+                    ui,
+                    Id::new("set_playback_starts"),
+                    &["Start over", "Resume"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.pause_info_card = idx == 1;
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "When a video ends",
+            "Applied to new sessions",
+            "",
+            stack_controls,
+            |ui| {
+                let keys = ["home", "replay", "stay"];
+                let mut idx = keys
+                    .iter()
+                    .position(|k| *k == state.settings.end_of_collection_action)
+                    .unwrap_or(0);
+                if segmented_control(
+                    ui,
+                    Id::new("set_when_ends"),
+                    &["Play next", "Repeat", "Stop"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.end_of_collection_action = keys[idx].to_string();
+                    state.settings.auto_next = keys[idx] == "home";
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Skip step",
+            "Seconds jumped on forward / backward skip",
+            "",
+            stack_controls,
+            |ui| {
+                let vals = [30u32, 15, 10, 5];
+                let mut idx = vals
+                    .iter()
+                    .position(|v| *v == state.settings.skip_secs)
+                    .unwrap_or(2);
+                if segmented_control(
+                    ui,
+                    Id::new("set_skip_step"),
+                    &["30s", "15s", "10s", "5s"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.skip_secs = vals[idx];
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Auto-skip intro & outro",
+            "Automatically skip detected intro and credits segments",
+            "",
+            false,
+            |ui| {
+                let mut both = state.settings.auto_skip_intro;
+                if toggle(
+                    ui,
+                    Id::new("set_auto_skip"),
+                    &mut both,
+                    "Auto-skip intro and outro",
+                    tokens,
+                )
+                .changed()
+                {
+                    state.settings.auto_skip_intro = both;
+                    state.settings.auto_skip_outro = both;
+                }
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Default tracks", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Default audio track",
+            "Preferred audio language when opening a video",
+            "",
+            stack_controls,
+            |ui| {
+                if let Some(code) = render_lang_select(
+                    ui,
+                    Id::new("set_playback_default_audio"),
+                    AUDIO_LANG_OPTIONS,
+                    &state.settings.default_audio_lang,
+                    "English",
+                ) {
+                    state.settings.default_audio_lang = code.to_string();
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Default subtitle track",
+            "Preferred subtitle language (or Off to start disabled)",
+            "",
+            stack_controls,
+            |ui| {
+                let cur = if !state.settings.subtitles_overlay
+                    || state.settings.default_sub_lang.eq_ignore_ascii_case("off")
+                {
+                    "off"
+                } else {
+                    state.settings.default_sub_lang.as_str()
+                };
+                if let Some(code) = render_lang_select(
+                    ui,
+                    Id::new("set_playback_default_sub"),
+                    SUB_LANG_OPTIONS,
+                    cur,
+                    "Auto",
+                ) {
+                    state.settings.default_sub_lang = code.to_string();
+                    state.settings.subtitles_overlay = code != "off";
+                }
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Controls & shortcuts", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Media keys",
+            "Control playback with keyboard media keys",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_media_keys"),
+                    &mut state.settings.system_media_controls,
+                    "Media keys",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Confirm quit while playing",
+            "Ask before closing while a video is active",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_confirm_quit"),
+                    &mut state.settings.confirm_quit_while_playing,
+                    "Confirm quit while playing",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Keyboard shortcuts",
+            "Press ? anywhere in the player to see them",
+            "",
+            false,
+            |ui| {
+                if action_button(ui, "View", ButtonVariant::Default, tokens).clicked() {
+                    *shortcuts_open = true;
+                }
+            },
+        );
+    });
+}
+
+fn render_picture_tab(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    stack_controls: bool,
+) {
+    group_heading(ui, "Video processing", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "HDR tone-mapping",
+            "Algorithm used to map 10-bit HDR onto an SDR display",
+            "",
+            stack_controls || ui.available_width() < 740.0,
+            |ui| {
+                let keys = ["clip", "hable", "mobius", "bt.2446a", "auto"];
+                let mut idx = keys
+                    .iter()
+                    .position(|k| *k == state.settings.tone_mapping_mode)
+                    .unwrap_or(4);
+                if segmented_control(
+                    ui,
+                    Id::new("set_hdr_tone_map"),
+                    &["Clip", "Hable", "Mobius", "BT.2446a", "Auto"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.tone_mapping_mode = keys[idx].to_string();
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Hardware decode",
+            "Use the GPU to decode video, or fall back to CPU",
+            "",
+            stack_controls || ui.available_width() < 700.0,
+            |ui| {
+                let keys = ["software", "nvdec", "d3d11va", "auto-safe"];
+                let mut idx = if state.settings.decoding_mode == "auto" {
+                    3
+                } else {
+                    keys.iter()
+                        .position(|k| *k == state.settings.decoding_mode)
+                        .unwrap_or(3)
+                };
+                if segmented_control(
+                    ui,
+                    Id::new("set_hw_decode"),
+                    &["Software", "NVDEC", "D3D11VA", "Auto"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.decoding_mode = keys[idx].to_string();
+                }
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Visual effects", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Timeline peek thumbnails",
+            "Show frame previews when hovering the seek bar",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_timeline_peek"),
+                    &mut state.settings.timeline_peek,
+                    "Timeline peek thumbnails",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Ambiance glow",
+            "Subtle warm frame glow around the video surface",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_ambiance_glow"),
+                    &mut state.settings.ambiance_glow,
+                    "Ambiance glow",
+                    tokens,
+                );
+            },
+        );
+    });
+}
+
+fn render_audio_tab(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    stack_controls: bool,
+    slider_is_dragging: &mut bool,
+) {
+    group_heading(ui, "Volume & output", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Default volume",
+            "Starting audio level for new playback sessions",
+            "",
+            stack_controls,
+            |ui| {
+                let mut pct = (state.settings.volume * 100.0).round() as i32;
+                let resp = percentage_slider(
+                    ui,
+                    Id::new("set_default_volume"),
+                    &mut pct,
+                    0..=100,
+                    "Default volume",
+                    tokens,
+                );
+                if resp.dragged() {
+                    *slider_is_dragging = true;
+                }
+                if resp.changed() {
+                    state.settings.volume = (pct as f64) / 100.0;
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Start muted",
+            "Begin playback with audio muted",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_start_muted"),
+                    &mut state.settings.is_muted,
+                    "Start muted",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Output device",
+            "Choose which audio output device Valor sends sound to",
+            "",
+            stack_controls || ui.available_width() < 700.0,
+            |ui| {
+                let mut entries: Vec<(String, String)> = Vec::new();
+                if !state.available_audio_devices.iter().any(|(n, _)| n == "auto") {
+                    entries.push(("auto".into(), "Autoselect device".into()));
+                }
+                for (name, desc) in &state.available_audio_devices {
+                    let label = if desc.trim().is_empty() {
+                        name.clone()
+                    } else {
+                        desc.clone()
+                    };
+                    entries.push((name.clone(), label));
+                }
+                let cur_dev = if state.settings.audio_device.is_empty() {
+                    "auto"
+                } else {
+                    state.settings.audio_device.as_str()
+                };
+                let cur_label = entries
+                    .iter()
+                    .find(|(n, _)| n == cur_dev)
+                    .map(|(_, d)| d.as_str())
+                    .unwrap_or("Autoselect device");
+                let labels: Vec<&str> = entries.iter().map(|(_, d)| d.as_str()).collect();
+                let w = ui.available_width().clamp(180.0, 280.0);
+                if let Some(idx) = cnx_select(
+                    ui,
+                    Id::new("set_audio_device"),
+                    w,
+                    34.0,
+                    cur_label,
+                    &labels,
+                    false,
+                ) {
+                    if let Some((dev_name, _)) = entries.get(idx) {
+                        state.settings.audio_device = dev_name.clone();
+                    }
+                }
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Language", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Preferred audio language",
+            "Auto-select this track when a file offers it",
+            "",
+            stack_controls || ui.available_width() < 700.0,
+            |ui| {
+                if let Some(code) = render_lang_select(
+                    ui,
+                    Id::new("set_audio_lang"),
+                    AUDIO_LANG_OPTIONS,
+                    &state.settings.default_audio_lang,
+                    "English",
+                ) {
+                    state.settings.default_audio_lang = code.to_string();
+                }
+            },
+        );
+    });
+}
+
+fn render_subtitles_tab(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    stack_controls: bool,
+) -> bool {
+    let font_id_key = ui.scope_id().with("sub_font_family");
+    let scale_id_key = ui.scope_id().with("sub_scale_pct");
+    let fg_id_key = ui.scope_id().with("sub_fg_idx");
+    let bg_id_key = ui.scope_id().with("sub_bg_idx");
+
+    let mut font_name: String = ui
+        .data(|d| d.get_temp(font_id_key))
+        .unwrap_or_else(|| "Outfit".to_string());
+    let mut scale_pct: i32 = ui.data(|d| d.get_temp(scale_id_key)).unwrap_or(100);
+    let mut fg_idx: usize = ui.data(|d| d.get_temp(fg_id_key)).unwrap_or(0);
+    let mut bg_idx: usize = ui.data(|d| d.get_temp(bg_id_key)).unwrap_or(0);
+
+    let prev_temp = (font_name.clone(), scale_pct, fg_idx, bg_idx);
+
+    let fg_colors = [
+        ("White", Color32::WHITE),
+        ("Yellow", Color32::from_rgb(253, 224, 71)),
+        ("Green", Color32::from_rgb(134, 239, 172)),
+        ("Blue", Color32::from_rgb(147, 197, 253)),
+        ("Red", Color32::from_rgb(252, 165, 165)),
+    ];
+    let bg_options = [
+        ("Clear", Color32::TRANSPARENT),
+        ("Dim", Color32::from_black_alpha(120)),
+        ("Box", Color32::from_black_alpha(200)),
+    ];
+
+    group_heading(ui, "Preview & language", tokens);
+    section_card(ui, tokens, |ui| {
+        Frame::new()
+            .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, 18))
+            .show(ui, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgb(16, 22, 30))
+                    .stroke(Stroke::new(1.0, tokens.card_border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(20, 24))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.vertical_centered(|ui| {
+                            let preview_size = 15.0 * (scale_pct as f32 / 100.0);
+                            let fg_col = fg_colors.get(fg_idx).map(|c| c.1).unwrap_or(Color32::WHITE);
+                            let bg_col = bg_options
+                                .get(bg_idx)
+                                .map(|b| b.1)
+                                .unwrap_or(Color32::TRANSPARENT);
+                            let font = match font_name.as_str() {
+                                "Mono" => crate::cnx_theme::font_mono(preview_size),
+                                "Segoe UI" => FontId::new(preview_size, FontFamily::Proportional),
+                                _ => crate::cnx_theme::font_outfit_semibold(preview_size),
+                            };
+                            Frame::new()
+                                .fill(bg_col)
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(14, 6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("This is how your subtitles will look.")
+                                            .font(font)
+                                            .color(fg_col),
+                                    );
+                                });
+                        });
+                    });
+            });
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Show subtitles",
+            "Show subtitles when a video starts",
+            "",
+            false,
+            |ui| {
+                if toggle(
+                    ui,
+                    Id::new("set_show_subtitles"),
+                    &mut state.settings.subtitles_overlay,
+                    "Show subtitles",
+                    tokens,
+                )
+                .changed()
+                    && state.settings.subtitles_overlay
+                    && state.settings.default_sub_lang.eq_ignore_ascii_case("off")
+                {
+                    state.settings.default_sub_lang = "auto".to_string();
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Subtitle language",
+            "Preferred subtitle track language",
+            "",
+            stack_controls || ui.available_width() < 700.0,
+            |ui| {
+                let cur = if !state.settings.subtitles_overlay
+                    || state.settings.default_sub_lang.eq_ignore_ascii_case("off")
+                {
+                    "off"
+                } else {
+                    state.settings.default_sub_lang.as_str()
+                };
+                if let Some(code) = render_lang_select(
+                    ui,
+                    Id::new("set_sub_lang"),
+                    SUB_LANG_OPTIONS,
+                    cur,
+                    "Auto",
+                ) {
+                    state.settings.default_sub_lang = code.to_string();
+                    state.settings.subtitles_overlay = code != "off";
+                }
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Appearance", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Text size",
+            "Subtitle scale (75%–150%)",
+            "",
+            stack_controls,
+            |ui| {
+                let pcts = [150, 125, 100, 80];
+                let mut idx = pcts.iter().position(|p| *p == scale_pct).unwrap_or(2);
+                if segmented_control(
+                    ui,
+                    Id::new("set_sub_size"),
+                    &["XL", "L", "M", "S"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    scale_pct = pcts[idx];
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Text colour",
+            "Colour for subtitle lettering",
+            "",
+            stack_controls,
+            |ui| {
+                color_swatch_group(
+                    ui,
+                    Id::new("set_sub_colour"),
+                    &fg_colors,
+                    &mut fg_idx,
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Text style",
+            "Backdrop box or clear outline",
+            "",
+            stack_controls,
+            |ui| {
+                let mut idx = bg_idx.min(2);
+                if segmented_control(
+                    ui,
+                    Id::new("set_sub_style"),
+                    &["Clear", "Dim", "Box"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    bg_idx = idx;
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Font",
+            "Typeface for rendered subtitles",
+            "",
+            stack_controls,
+            |ui| {
+                let fonts = ["Mono", "Segoe UI", "Outfit"];
+                let mut idx = fonts.iter().position(|f| *f == font_name).unwrap_or(2);
+                if segmented_control(
+                    ui,
+                    Id::new("set_sub_font"),
+                    &fonts,
+                    &mut idx,
+                    tokens,
+                ) {
+                    font_name = fonts[idx].to_string();
+                }
+            },
+        );
+    });
+
+    let changed = (font_name.clone(), scale_pct, fg_idx, bg_idx) != prev_temp;
+    ui.data_mut(|d| {
+        d.insert_temp(font_id_key, font_name);
+        d.insert_temp(scale_id_key, scale_pct);
+        d.insert_temp(fg_id_key, fg_idx);
+        d.insert_temp(bg_id_key, bg_idx);
+    });
+    changed
+}
+
+fn render_casting_tab(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    stack_controls: bool,
+) {
+    group_heading(ui, "Transcoding & quality", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Max resolution",
+            "Cap transcoded cast stream height to match TV / network speed",
+            "",
+            stack_controls || ui.available_width() < 640.0,
+            |ui| {
+                let vals = [0u32, 2160, 1080, 720, 480];
+                let mut idx = vals
+                    .iter()
+                    .position(|v| *v == state.settings.cast.max_height)
+                    .unwrap_or(2);
+                if segmented_control(
+                    ui,
+                    Id::new("set_cast_max_height"),
+                    &["Original", "4K", "1080p", "720p", "480p"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.cast.max_height = vals[idx];
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Max bitrate",
+            "Target video bitrate cap when transcoding",
+            "",
+            stack_controls || ui.available_width() < 640.0,
+            |ui| {
+                let vals = [0u32, 20, 12, 8, 4];
+                let mut idx = vals
+                    .iter()
+                    .position(|v| *v == state.settings.cast.max_bitrate_mbps)
+                    .unwrap_or(0);
+                if segmented_control(
+                    ui,
+                    Id::new("set_cast_max_bitrate"),
+                    &["Auto", "20M", "12M", "8M", "4M"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.cast.max_bitrate_mbps = vals[idx];
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Video encoder",
+            "Hardware or software H.264 encoder for cast HLS transcoding",
+            "",
+            stack_controls || ui.available_width() < 640.0,
+            |ui| {
+                let opts = [
+                    ("auto", "Auto"),
+                    ("nvenc", "NVENC"),
+                    ("qsv", "QSV"),
+                    ("amf", "AMF"),
+                    ("mf", "Win MF"),
+                    ("software", "x264"),
+                ];
+                let cur = opts
+                    .iter()
+                    .find(|(c, _)| c.eq_ignore_ascii_case(&state.settings.cast.preferred_encoder))
+                    .map(|(_, l)| *l)
+                    .unwrap_or("Auto");
+                let labels: Vec<&str> = opts.iter().map(|(_, l)| *l).collect();
+                let w = ui.available_width().clamp(160.0, 220.0);
+                if let Some(i) = cnx_select(ui, Id::new("set_cast_encoder"), w, 34.0, cur, &labels, false) {
+                    state.settings.cast.preferred_encoder = opts[i].0.to_string();
+                    state.settings.cast.force_software_encode = opts[i].0 == "software";
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Force SDR tone-mapping",
+            "Convert 10-bit HDR (PQ/HLG) to BT.709 SDR during cast transcodes",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_cast_force_sdr"),
+                    &mut state.settings.cast.force_sdr,
+                    "Force SDR tone-mapping",
+                    tokens,
+                );
+            },
+        );
+    });
+
+    ui.add_space(18.0);
+    group_heading(ui, "Subtitles & audio", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Start with subtitles",
+            "Automatically select preferred subtitle track when casting starts",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_cast_start_sub"),
+                    &mut state.settings.cast.start_subtitle,
+                    "Start with subtitles",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Always burn subtitles",
+            "Burn subtitles into the video stream for TVs with limited caption support",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_cast_burn_sub"),
+                    &mut state.settings.cast.always_burn_subtitles,
+                    "Always burn subtitles",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Burned subtitle backdrop",
+            "Draw a dark translucent backdrop behind burned-in subtitles",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_cast_burn_bg"),
+                    &mut state.settings.cast.burned_subtitle_background,
+                    "Burned subtitle backdrop",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Force stereo audio",
+            "Downmix multi-channel surround audio to 2.0 AAC during cast",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_cast_stereo"),
+                    &mut state.settings.cast.force_stereo,
+                    "Force stereo audio",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Normalize audio loudness",
+            "Apply EBU R128 loudness normalization when casting",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_cast_loudnorm"),
+                    &mut state.settings.cast.normalize_loudness,
+                    "Normalize audio loudness",
+                    tokens,
+                );
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Network Streaming & Transcoding", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Allow adaptive transcoding",
+            "Transcode shared streams on the fly when clients select a lower quality",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_stream_allow_tx"),
+                    &mut state.settings.valor_share.allow_transcoding,
+                    "Allow adaptive transcoding",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Max streaming resolution",
+            "Upper resolution limit for remote Valor peer transcodes",
+            "",
+            stack_controls || ui.available_width() < 640.0,
+            |ui| {
+                let vals = [0u32, 2160, 1080, 720, 480, 360];
+                let mut idx = vals
+                    .iter()
+                    .position(|v| *v == state.settings.valor_share.max_stream_height)
+                    .unwrap_or(0);
+                if segmented_control(
+                    ui,
+                    Id::new("set_stream_max_height"),
+                    &["Original", "4K", "1080p", "720p", "480p", "360p"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.valor_share.max_stream_height = vals[idx];
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Max streaming bitrate",
+            "Video bitrate cap when transcoding over LAN",
+            "",
+            stack_controls || ui.available_width() < 640.0,
+            |ui| {
+                let vals = [0u32, 20, 12, 8, 4];
+                let mut idx = vals
+                    .iter()
+                    .position(|v| *v == state.settings.valor_share.max_stream_bitrate_mbps)
+                    .unwrap_or(0);
+                if segmented_control(
+                    ui,
+                    Id::new("set_stream_max_bitrate"),
+                    &["Auto", "20M", "12M", "8M", "4M"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.valor_share.max_stream_bitrate_mbps = vals[idx];
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Streaming encoder",
+            "H.264 encoder used when transcoding shared Valor streams",
+            "",
+            stack_controls || ui.available_width() < 640.0,
+            |ui| {
+                let opts = [
+                    ("auto", "Auto"),
+                    ("nvenc", "NVENC"),
+                    ("qsv", "QSV"),
+                    ("amf", "AMF"),
+                    ("software", "x264"),
+                ];
+                let cur = opts
+                    .iter()
+                    .find(|(c, _)| c.eq_ignore_ascii_case(&state.settings.valor_share.stream_encoder))
+                    .map(|(_, l)| *l)
+                    .unwrap_or("Auto");
+                let labels: Vec<&str> = opts.iter().map(|(_, l)| *l).collect();
+                let w = ui.available_width().clamp(160.0, 220.0);
+                if let Some(i) = cnx_select(ui, Id::new("set_stream_encoder"), w, 34.0, cur, &labels, false) {
+                    state.settings.valor_share.stream_encoder = opts[i].0.to_string();
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Force SDR tone-mapping",
+            "Convert 10-bit HDR to BT.709 SDR during remote transcodes",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_stream_force_sdr"),
+                    &mut state.settings.valor_share.stream_force_sdr,
+                    "Force SDR tone-mapping",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Force stereo audio",
+            "Downmix surround audio to 2.0 AAC during remote transcodes",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_stream_stereo"),
+                    &mut state.settings.valor_share.stream_force_stereo,
+                    "Force stereo audio",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Normalize streaming loudness",
+            "Apply EBU R128 loudness normalization to transcoded streams",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_stream_loudnorm"),
+                    &mut state.settings.valor_share.stream_normalize_loudness,
+                    "Normalize streaming loudness",
+                    tokens,
+                );
+            },
+        );
+    });
+}
+
+fn render_library_tab(
+    ui: &mut Ui,
+    state: &ShellState,
+    tokens: &ShellTokens,
+    icons: &IconRegistry,
+) -> Option<ShellAction> {
+    let mut out = None;
+
+    group_heading(ui, "Watched folders", tokens);
+    section_card(ui, tokens, |ui| {
+        Frame::new()
+            .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                    if action_button(ui, "+ Add folder", ButtonVariant::Primary, tokens).clicked() {
+                        out = Some(ShellAction::AddFolderPicker);
+                    }
+                    if action_button(ui, "Rescan all", ButtonVariant::Default, tokens).clicked() {
+                        out = Some(ShellAction::ScanAllFolders);
+                    }
+                    if action_button(ui, "Exclude subfolder", ButtonVariant::Default, tokens)
+                        .clicked()
+                    {
+                        out = Some(ShellAction::ExcludeSubfolderPicker);
+                    }
+                });
+            });
+
+        row_divider(ui, tokens);
+
+        Frame::new()
+            .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
+            .show(ui, |ui| {
+                if state.root_folders.is_empty() {
+                    ui.label(
+                        RichText::new("No folders added yet.")
+                            .size(13.0)
+                            .color(tokens.text_secondary),
+                    );
+                } else {
+                    for (idx, folder) in state.root_folders.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(8.0);
+                        }
+                        let path_str = folder.path.display().to_string();
+                        folder_row(ui, &folder.name, &path_str, false, tokens, icons, |ui| {
+                            if action_button(ui, "Remove", ButtonVariant::Default, tokens).clicked()
+                            {
+                                out = Some(ShellAction::RemoveFolder(folder.path.clone()));
+                            }
+                            if action_button(ui, "Exclude...", ButtonVariant::Default, tokens)
+                                .clicked()
+                            {
+                                out = Some(ShellAction::ExcludeSubfolderInRoot(folder.path.clone()));
+                            }
+                            if action_button(ui, "Rescan", ButtonVariant::Default, tokens).clicked()
+                            {
+                                out = Some(ShellAction::ScanFolder(folder.path.clone()));
+                            }
+                        });
+                    }
+                }
+            });
+    });
+
+    if !state.excluded_paths.is_empty() {
+        ui.add_space(20.0);
+        group_heading(ui, "Excluded folders", tokens);
+        section_card(ui, tokens, |ui| {
+            Frame::new()
+                .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
+                .show(ui, |ui| {
+                    for (idx, excluded) in state.excluded_paths.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(8.0);
+                        }
+                        let ex_path = excluded.display().to_string();
+                        let ex_name = excluded
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| ex_path.clone());
+                        folder_row(ui, &ex_name, &ex_path, true, tokens, icons, |ui| {
+                            if action_button(ui, "Restore", ButtonVariant::Default, tokens)
+                                .clicked()
+                            {
+                                out = Some(ShellAction::IncludeSubfolder(excluded.clone()));
+                            }
+                        });
+                    }
+                });
+        });
     }
-    resp
+
+    out
 }
 
-fn segmented_choice(ui: &mut Ui, tokens: &ShellTokens, opts: &[(&str, bool)], val: &mut bool) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for &(lbl, v) in opts {
-            if pill_btn(ui, tokens, lbl, *val == v).clicked() {
-                *val = v;
-            }
-        }
+fn render_integrations_tab(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    stack_controls: bool,
+) -> bool {
+    let prev = (
+        state.settings.opensubtitles_api_key.clone(),
+        state.settings.opensubtitles_language.clone(),
+        state.settings.opensubtitles_auto_download,
+        state.settings.opensubtitles_hash_match,
+        state.settings.discord_rpc_enabled,
+    );
+
+    group_heading(ui, "Trakt.tv", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Scrobble watched items",
+            "Automatically mark movies & episodes watched on Trakt",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_trakt_scrobble"),
+                    &mut state.settings.trakt_scrobble,
+                    "Scrobble watched items",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Sync ratings",
+            "Keep ratings in sync with your Trakt account",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_trakt_ratings"),
+                    &mut state.settings.trakt_sync_ratings,
+                    "Sync ratings",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Trakt username",
+            "Connected Trakt profile",
+            "",
+            stack_controls,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    styled_text_input(
+                        ui,
+                        Id::new("set_trakt_username"),
+                        &mut state.settings.trakt_username,
+                        "Username (optional)",
+                        false,
+                        200.0,
+                        tokens,
+                    );
+                    if !state.settings.trakt_access_token.trim().is_empty() {
+                        Frame::new()
+                            .fill(tokens.active_nav_tint)
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Connected")
+                                        .size(12.0)
+                                        .color(tokens.accent),
+                                );
+                            });
+                    }
+                });
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Metadata", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Enable TMDB metadata",
+            "Fetch artwork and episode metadata automatically",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_tmdb_enabled"),
+                    &mut state.settings.tmdb_enabled,
+                    "Enable TMDB metadata",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "TMDB API Key",
+            "Your v3 API key or v4 Read Access Token (masked and stored locally)",
+            "",
+            stack_controls,
+            |ui| {
+                styled_text_input(
+                    ui,
+                    Id::new("set_tmdb_api_key"),
+                    &mut state.settings.tmdb_api_key,
+                    "Enter TMDB key or read token...",
+                    true,
+                    250.0,
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "OMDb API Key",
+            "Optional OMDb API key for IMDb ratings (stored locally)",
+            "",
+            stack_controls,
+            |ui| {
+                styled_text_input(
+                    ui,
+                    Id::new("set_omdb_api_key"),
+                    &mut state.settings.omdb_api_key,
+                    "Enter OMDb API key...",
+                    true,
+                    250.0,
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "TheIntroDB API Key",
+            "Optional API key for reading & submitting intro/outro timestamps",
+            "",
+            stack_controls,
+            |ui| {
+                styled_text_input(
+                    ui,
+                    Id::new("set_introdb_api_key"),
+                    &mut state.settings.theintrodb_api_key,
+                    "Enter TheIntroDB key...",
+                    true,
+                    250.0,
+                    tokens,
+                );
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "OpenSubtitles & Discord", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "OpenSubtitles API Key",
+            "Your OpenSubtitles.com REST API key (stored locally)",
+            "",
+            stack_controls,
+            |ui| {
+                styled_text_input(
+                    ui,
+                    Id::new("set_osub_api_key"),
+                    &mut state.settings.opensubtitles_api_key,
+                    "Enter OpenSubtitles API key...",
+                    true,
+                    250.0,
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "OpenSubtitles language",
+            "Default subtitle download language",
+            "",
+            stack_controls,
+            |ui| {
+                let langs = ["English (en)", "Japanese (ja)", "Spanish (es)"];
+                let mut idx = langs
+                    .iter()
+                    .position(|l| *l == state.settings.opensubtitles_language)
+                    .unwrap_or(0);
+                if segmented_control(
+                    ui,
+                    Id::new("set_osub_lang"),
+                    &["English", "Japanese", "Spanish"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.opensubtitles_language = langs[idx].to_string();
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Auto-download subtitles",
+            "Automatically fetch missing subtitles on playback",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_osub_auto_dl"),
+                    &mut state.settings.opensubtitles_auto_download,
+                    "Auto-download subtitles",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Hash matching",
+            "Prefer exact file-hash subtitle matches",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_osub_hash"),
+                    &mut state.settings.opensubtitles_hash_match,
+                    "Hash matching",
+                    tokens,
+                );
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Discord Rich Presence",
+            "Show active movie or episode in your Discord status",
+            "",
+            false,
+            |ui| {
+                toggle(
+                    ui,
+                    Id::new("set_discord_rpc"),
+                    &mut state.settings.discord_rpc_enabled,
+                    "Discord Rich Presence",
+                    tokens,
+                );
+            },
+        );
+    });
+
+    (
+        &state.settings.opensubtitles_api_key,
+        &state.settings.opensubtitles_language,
+        state.settings.opensubtitles_auto_download,
+        state.settings.opensubtitles_hash_match,
+        state.settings.discord_rpc_enabled,
+    ) != (&prev.0, &prev.1, prev.2, prev.3, prev.4)
+}
+
+fn render_general_tab(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    stack_controls: bool,
+    confirm_dialog: &mut Option<ConfirmDialogKind>,
+) -> Option<ShellAction> {
+    let mut out_action = None;
+    group_heading(ui, "Appearance", tokens);
+    section_card(ui, tokens, |ui| {
+        Frame::new()
+            .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new("Theme")
+                        .size(15.0)
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Choose a colour theme for the player")
+                        .size(13.0)
+                        .color(tokens.text_secondary),
+                );
+                ui.add_space(14.0);
+                if let Some(picked_id) =
+                    theme_card_grid(ui, SETTINGS_THEMES, &state.settings.skin_id, tokens)
+                {
+                    state.settings.skin_id = picked_id;
+                    state.settings.custom_skin_path.clear();
+                    state.settings.accent_color.clear();
+                }
+            });
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Interface text size",
+            "Interface font scaling",
+            "",
+            stack_controls,
+            |ui| {
+                let vals = [120u8, 110, 100, 90];
+                let mut idx = vals
+                    .iter()
+                    .position(|v| *v == state.settings.text_scale_pct)
+                    .unwrap_or(2);
+                if segmented_control(
+                    ui,
+                    Id::new("set_interface_text_size"),
+                    &["120%", "110%", "100%", "90%"],
+                    &mut idx,
+                    tokens,
+                ) {
+                    state.settings.text_scale_pct = vals[idx];
+                }
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Privacy", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Clear watch history",
+            "Removes watch history and recents",
+            "",
+            stack_controls,
+            |ui| {
+                if action_button(ui, "Clear watch history", ButtonVariant::Danger, tokens).clicked()
+                {
+                    *confirm_dialog = Some(ConfirmDialogKind::ClearWatchHistory);
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Clear all resume positions",
+            "Reset every video to start from the beginning",
+            "",
+            stack_controls,
+            |ui| {
+                if action_button(
+                    ui,
+                    "Clear all resume positions",
+                    ButtonVariant::Danger,
+                    tokens,
+                )
+                .clicked()
+                {
+                    *confirm_dialog = Some(ConfirmDialogKind::ClearResumePositions);
+                }
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Windows Integration", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Run in background",
+            "Keep Valor Share Server active when you close the window",
+            "",
+            false,
+            |ui| {
+                let mut bg = state.settings.valor_share.run_in_background;
+                if toggle(
+                    ui,
+                    Id::new("set_run_in_background"),
+                    &mut bg,
+                    "Run in background",
+                    tokens,
+                ).clicked() {
+                    state.settings.valor_share.run_in_background = bg;
+                    out_action = Some(ShellAction::SaveValorShareSettings);
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Start at sign-in",
+            "Launch Valor silently in background when you sign in to Windows",
+            "",
+            false,
+            |ui| {
+                let mut autostart = state.settings.valor_share.start_at_sign_in;
+                if toggle(
+                    ui,
+                    Id::new("set_start_at_sign_in"),
+                    &mut autostart,
+                    "Start at sign-in",
+                    tokens,
+                ).clicked() {
+                    state.settings.valor_share.start_at_sign_in = autostart;
+                    out_action = Some(ShellAction::SaveValorShareSettings);
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Open with Valor",
+            "Bind Windows 'Open with' and media formats to the native Rust player",
+            "",
+            stack_controls,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if action_button(ui, "Repair Open With", ButtonVariant::Primary, tokens).clicked() {
+                        out_action = Some(ShellAction::RegisterFileAssociations);
+                    }
+                    if action_button(ui, "Default Apps…", ButtonVariant::Default, tokens).clicked() {
+                        out_action = Some(ShellAction::OpenDefaultAppsSettings);
+                    }
+                    if state.settings.valor_share.run_in_background
+                        && action_button(ui, "Quit Valor", ButtonVariant::Danger, tokens).clicked()
+                    {
+                        out_action = Some(ShellAction::QuitApplication);
+                    }
+                });
+            },
+        );
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "About", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Valor",
+            "Version 0.1.0",
+            "",
+            false,
+            |ui| {
+                if action_button(ui, "Reset defaults", ButtonVariant::Danger, tokens).clicked() {
+                    *confirm_dialog = Some(ConfirmDialogKind::ResetDefaults);
+                }
+            },
+        );
+    });
+    out_action
+}
+
+fn styled_text_input(
+    ui: &mut Ui,
+    id: Id,
+    value: &mut String,
+    hint: &str,
+    masked: bool,
+    width: f32,
+    tokens: &ShellTokens,
+) {
+    let w = width.min(ui.available_width()).max(160.0);
+    let (rect, box_resp) = ui.allocate_exact_size(vec2(w, MIN_HIT_TARGET), Sense::hover());
+    if box_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::Text);
+    }
+    if box_resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    let has_focus = ui.memory(|m| m.has_focus(id));
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(CONTROL_RADIUS),
+        tokens.field_fill,
+        Stroke::new(
+            if has_focus { 1.5 } else { 1.0 },
+            if has_focus {
+                tokens.accent
+            } else {
+                tokens.card_border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let font_id = FontId::new(13.5, FontFamily::Proportional);
+    let line_h = ui
+        .ctx()
+        .fonts_mut(|f| f.row_height(&font_id))
+        .ceil()
+        .max(18.0);
+    let inner = Rect::from_min_size(
+        pos2(rect.min.x + 12.0, rect.center().y - line_h * 0.5),
+        vec2((rect.width() - 24.0).max(40.0), line_h),
+    );
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    child.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
+        ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
+        ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
+        ui.visuals_mut().selection.bg_fill = tokens.active_nav_tint;
+        ui.visuals_mut().override_text_color = Some(tokens.text_primary);
+        ui.add_sized(
+            inner.size(),
+            egui::TextEdit::singleline(value)
+                .id(id)
+                .frame(Frame::NONE)
+                .password(masked)
+                .font(font_id)
+                .hint_text(RichText::new(hint).size(13.0).color(tokens.text_secondary)),
+        );
     });
 }
 
-fn segmented_str(ui: &mut Ui, tokens: &ShellTokens, opts: &[(&str, &str)], val: &mut String) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for &(k, lbl) in opts {
-            if pill_btn(ui, tokens, lbl, val == k).clicked() {
-                *val = k.to_string();
+fn render_confirmation_dialog(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    kind: ConfirmDialogKind,
+    confirm_dialog: &mut Option<ConfirmDialogKind>,
+    saved_until: &mut Option<Instant>,
+) -> Option<ShellAction> {
+    let mut out = None;
+    let screen = ui.ctx().content_rect();
+
+    let (title, body, confirm_label) = match kind {
+        ConfirmDialogKind::ClearWatchHistory => (
+            "Clear watch history?",
+            "This permanently deletes your watch history and recent sessions. Resume positions will be kept.",
+            "Clear watch history",
+        ),
+        ConfirmDialogKind::ClearResumePositions => (
+            "Clear all resume positions?",
+            "This resets playback progress for every video so each one starts from the beginning.",
+            "Clear resume positions",
+        ),
+        ConfirmDialogKind::ResetDefaults => (
+            "Reset settings to defaults?",
+            "All playback, picture, audio, subtitle and appearance settings will return to their default values.",
+            "Reset defaults",
+        ),
+    };
+
+    egui::Area::new(Id::new("settings_confirm_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ui.ctx(), |ui| {
+            let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(165));
+            if resp.clicked() {
+                *confirm_dialog = None;
             }
-        }
-    });
+        });
+
+    let modal_w = 440.0_f32.min(screen.width() - 32.0);
+    egui::Area::new(Id::new("settings_confirm_modal"))
+        .order(egui::Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(tokens.card_fill)
+                .stroke(Stroke::new(1.0, tokens.card_border))
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(24.0)
+                .show(ui, |ui| {
+                    ui.set_width(modal_w - 48.0);
+                    ui.label(
+                        RichText::new(title)
+                            .size(18.0)
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(body)
+                            .size(13.5)
+                            .color(tokens.text_secondary),
+                    );
+                    ui.add_space(22.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if action_button(ui, confirm_label, ButtonVariant::Danger, tokens).clicked()
+                        {
+                            match kind {
+                                ConfirmDialogKind::ClearWatchHistory => {
+                                    out = Some(ShellAction::ClearHistory {
+                                        reset_positions: false,
+                                    });
+                                }
+                                ConfirmDialogKind::ClearResumePositions => {
+                                    out = Some(ShellAction::ClearHistory {
+                                        reset_positions: true,
+                                    });
+                                }
+                                ConfirmDialogKind::ResetDefaults => {
+                                    state.settings = valor_core::settings::Settings::default();
+                                    let _ = state.settings.save();
+                                    *saved_until =
+                                        Some(Instant::now() + Duration::from_millis(1600));
+                                }
+                            }
+                            *confirm_dialog = None;
+                        }
+                        if action_button(ui, "Cancel", ButtonVariant::Default, tokens).clicked() {
+                            *confirm_dialog = None;
+                        }
+                    });
+                });
+        });
+
+    out
 }
 
-fn segmented_u32(ui: &mut Ui, tokens: &ShellTokens, opts: &[(u32, &str)], val: &mut u32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for &(k, lbl) in opts {
-            if pill_btn(ui, tokens, lbl, *val == k).clicked() {
-                *val = k;
-            }
-        }
-    });
-}
+fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, shortcuts_open: &mut bool) {
+    let screen = ui.ctx().content_rect();
+    let modal_w = 680.0_f32.min(screen.width() - 32.0);
 
-fn segmented_u8(ui: &mut Ui, tokens: &ShellTokens, opts: &[(u8, &str)], val: &mut u8) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for &(k, lbl) in opts {
-            if pill_btn(ui, tokens, lbl, *val == k).clicked() {
-                *val = k;
+    egui::Area::new(Id::new("cnx_shortcuts_backdrop"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .show(ui.ctx(), |ui| {
+            let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+            ui.painter()
+                .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(165));
+            if resp.clicked() {
+                *shortcuts_open = false;
             }
-        }
-    });
+        });
+
+    egui::Area::new(Id::new("cnx_shortcuts_modal"))
+        .order(egui::Order::Tooltip)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ui.ctx(), |ui| {
+            Frame::new()
+                .fill(tokens.card_fill)
+                .stroke(Stroke::new(1.0, tokens.card_border))
+                .corner_radius(CornerRadius::same(18))
+                .inner_margin(24.0)
+                .show(ui, |ui| {
+                    ui.set_width(modal_w - 48.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Keyboard shortcuts")
+                                    .size(18.0)
+                                    .strong()
+                                    .color(tokens.text_primary),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                RichText::new("Press ? anywhere in the player to open this list.")
+                                    .size(13.0)
+                                    .color(tokens.text_secondary),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if action_button(ui, "Close", ButtonVariant::Default, tokens).clicked() {
+                                *shortcuts_open = false;
+                            }
+                        });
+                    });
+                    ui.add_space(18.0);
+                    ui.columns(2, |cols| {
+                        shortcut_group(
+                            &mut cols[0],
+                            tokens,
+                            "Playing",
+                            &[
+                                ("Play / pause", &["Space"]),
+                                ("Seek", &["←", "→"]),
+                                ("Slower / faster", &["[", "]"]),
+                                ("Normal speed", &["="]),
+                                ("Next / previous", &["N", "P"]),
+                                ("Next / prev chapter", &["PgUp", "PgDn"]),
+                                ("A-B loop", &["L"]),
+                            ],
+                        );
+                        shortcut_group(
+                            &mut cols[1],
+                            tokens,
+                            "Sound and subtitles",
+                            &[
+                                ("Volume", &["↑", "↓"]),
+                                ("Mute / unmute", &["M"]),
+                                ("Audio track", &["A", "B"]),
+                                ("Subtitle track", &["J", "V"]),
+                            ],
+                        );
+                        cols[1].add_space(14.0);
+                        shortcut_group(
+                            &mut cols[1],
+                            tokens,
+                            "Picture and window",
+                            &[
+                                ("Fullscreen", &["F"]),
+                                ("Exit fullscreen", &["Esc"]),
+                                ("Lock / unlock controls", &["W"]),
+                                ("Picture-in-picture", &["Ctrl", "Shift", "P"]),
+                                ("Reset view", &["R"]),
+                                ("Snapshot", &["S"]),
+                            ],
+                        );
+                    });
+                });
+        });
 }
 
 fn shortcut_group(ui: &mut Ui, tokens: &ShellTokens, title: &str, rows: &[(&str, &[&str])]) {
-    ui.label(RichText::new(title).size(13.0).strong().color(tokens.accent));
-    ui.add_space(6.0);
+    ui.label(
+        RichText::new(title)
+            .size(13.5)
+            .strong()
+            .color(tokens.accent),
+    );
+    ui.add_space(8.0);
     for &(label, keys) in rows {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(label).size(12.5).color(tokens.text_primary));
+            ui.label(RichText::new(label).size(13.0).color(tokens.text_primary));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for &k in keys.iter().rev() {
                     Frame::new()
                         .fill(tokens.field_fill)
-                        .stroke(Stroke::new(1.0, tokens.divider))
+                        .stroke(Stroke::new(1.0, tokens.card_border))
                         .corner_radius(CornerRadius::same(6))
                         .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(k).size(11.0).monospace().color(tokens.text_primary));
+                            ui.label(
+                                RichText::new(k)
+                                    .size(11.5)
+                                    .monospace()
+                                    .color(tokens.text_primary),
+                            );
                         });
                 }
             });
         });
-        ui.add_space(4.0);
+        ui.add_space(6.0);
+    }
+}
+
+fn render_saved_toast(ui: &Ui, bounds: Rect, tokens: &ShellTokens, until: Instant) {
+    let remaining = until.saturating_duration_since(Instant::now());
+    ui.ctx()
+        .request_repaint_after(remaining.min(Duration::from_millis(120)));
+
+    let toast_w = 108.0_f32;
+    let toast_h = 38.0_f32;
+    let pos = pos2(
+        bounds.max.x - toast_w - 24.0,
+        bounds.max.y - toast_h - 24.0,
+    );
+
+    egui::Area::new(Id::new("settings_saved_toast"))
+        .order(egui::Order::Tooltip)
+        .fixed_pos(pos)
+        .show(ui.ctx(), |ui| {
+            let (r, _) = ui.allocate_exact_size(vec2(toast_w, toast_h), Sense::hover());
+            ui.painter().rect(
+                r,
+                CornerRadius::same(CONTROL_RADIUS),
+                tokens.card_fill,
+                Stroke::new(1.0, tokens.card_border),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pos2(r.left() + 18.0, r.center().y),
+                Align2::LEFT_CENTER,
+                "Saved",
+                FontId::new(13.0, FontFamily::Proportional),
+                tokens.text_primary,
+            );
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::{ShellAction, ShellRenderer};
+    use crate::shell_state::NavItem;
+
+    #[test]
+    fn cnx_tokens_and_all_eight_themes_meet_contrast() {
+        let cnx = ShellTokens::from_skin_id("cnx");
+        assert_eq!(cnx.content_surface, Color32::from_rgb(0x0F, 0x0E, 0x0D));
+        assert_eq!(cnx.card_fill, Color32::from_rgb(0x18, 0x16, 0x14));
+        assert_eq!(cnx.card_border, Color32::from_rgb(0x26, 0x23, 0x1F));
+        assert_eq!(cnx.row_divider, Color32::from_rgb(0x24, 0x21, 0x1E));
+        assert_eq!(cnx.text_primary, Color32::from_rgb(0xF3, 0xEF, 0xE9));
+        assert_eq!(cnx.text_secondary, Color32::from_rgb(0xA8, 0xA2, 0x9A));
+        assert_eq!(cnx.accent, Color32::from_rgb(0xF0, 0x8A, 0x3C));
+        assert_eq!(cnx.text_on_accent, Color32::from_rgb(0x1A, 0x0F, 0x05));
+        assert_eq!(cnx.active_nav_tint, Color32::from_rgb(0x24, 0x1C, 0x15));
+        assert_eq!(cnx.danger_bg, Color32::from_rgb(0x2A, 0x15, 0x12));
+        assert_eq!(cnx.danger_border, Color32::from_rgb(0x4A, 0x24, 0x20));
+        assert_eq!(cnx.danger_text, Color32::from_rgb(0xFF, 0x8F, 0x82));
+
+        for theme in SETTINGS_THEMES {
+            let t = ShellTokens::from_skin_id(theme.id);
+            let cr_card = ShellTokens::contrast_ratio(t.text_secondary, t.card_fill);
+            let cr_bg = ShellTokens::contrast_ratio(t.text_secondary, t.content_surface);
+            assert!(
+                cr_card >= 4.5,
+                "Theme {} muted text contrast on card_fill too low: {:.2}",
+                theme.id,
+                cr_card
+            );
+            assert!(
+                cr_bg >= 4.5,
+                "Theme {} muted text contrast on content_surface too low: {:.2}",
+                theme.id,
+                cr_bg
+            );
+        }
+    }
+
+    #[test]
+    fn modal_categories_preserve_all_seven_tabs() {
+        let ids: Vec<&str> = SETTINGS_CATEGORIES.iter().map(|c| c.id).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "playback",
+                "picture",
+                "audio",
+                "subtitles",
+                "library",
+                "integrations",
+                "general"
+            ]
+        );
+    }
+
+    #[test]
+    fn headless_settings_modal_renders_all_tabs_and_sizes() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("cnx");
+        let icons = IconRegistry::new();
+
+        for (w, h, zoom, tab) in [
+            (1280.0, 800.0, 1.0, 0),
+            (820.0, 700.0, 1.0, 1),
+            (1280.0, 800.0, 1.2, 2),
+            (1280.0, 800.0, 1.0, 3),
+            (1280.0, 800.0, 1.0, 4),
+            (1280.0, 800.0, 1.0, 5),
+            (1280.0, 800.0, 1.0, 6),
+        ] {
+            ctx.set_zoom_factor(zoom);
+            let mut state = ShellState::new();
+            state.selected_nav = NavItem::Home;
+            state.settings_modal_open = true;
+            state.settings_section = tab;
+
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w / zoom, h / zoom))),
+                ..Default::default()
+            };
+            let renderer = ShellRenderer::new(&tokens, &icons);
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let act = renderer.show(ui, &mut state, 0, 0);
+                assert_eq!(act, ShellAction::None);
+            });
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+        }
     }
 }

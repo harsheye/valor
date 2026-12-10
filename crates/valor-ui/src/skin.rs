@@ -197,7 +197,6 @@ pub struct ValorSkin {
     pub colors: SkinColors,
     pub shell_layout: ShellLayoutConfig,
     pub player_layout: PlayerLayoutConfig,
-    /// Optional custom icon overrides: icon_id -> relative path inside the skin bundle (PNG/SVG)
     pub icons: HashMap<String, String>,
     #[serde(skip)]
     pub bundle_dir: Option<PathBuf>,
@@ -281,7 +280,6 @@ impl ValorSkin {
             if candidate.exists() {
                 (candidate, Some(dest_dir))
             } else {
-                // Find first .json in extracted bundle
                 let first_json = std::fs::read_dir(&dest_dir)
                     .ok()
                     .and_then(|rd| {

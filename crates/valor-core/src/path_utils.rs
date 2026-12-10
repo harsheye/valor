@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 
-/// Normalize persisted filesystem paths without resolving symlinks or requiring existence.
 pub fn normalize_path(path: &Path) -> PathBuf {
     PathBuf::from(normalize_path_string(&path.to_string_lossy()))
 }
@@ -58,7 +57,6 @@ pub fn path_is_within(path: &Path, root: &Path) -> bool {
     })
 }
 
-/// Case-insensitive natural (numeric-aware) string comparison so "Episode 2" < "Episode 10".
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut ai = a.chars().peekable();
     let mut bi = b.chars().peekable();

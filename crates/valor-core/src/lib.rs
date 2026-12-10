@@ -1,6 +1,7 @@
 pub mod db;
 pub mod fingerprint;
 pub mod models;
+pub mod net;
 pub mod path_utils;
 pub mod settings;
 pub mod tracks;

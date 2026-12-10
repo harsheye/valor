@@ -50,6 +50,9 @@ impl PosterCard {
     ) -> Response {
         let resp = ui.allocate_rect(rect, Sense::click());
         let is_hovered = resp.hovered();
+        if is_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
         let poster_h = (rect.height() - 58.0).max(60.0);
         let poster_rect = Rect::from_min_size(rect.min, Vec2::new(rect.width(), poster_h));
@@ -224,6 +227,12 @@ impl ListRow {
     pub fn show(ui: &mut Ui, theme: &ValorTheme, rect: Rect, props: ListRowProps) -> Response {
         let resp = ui.allocate_rect(rect, Sense::click());
         let is_hovered = resp.hovered();
+        if is_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if is_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
 
         let bg = if props.is_focused {
             Color32::from_rgba_premultiplied(37, 99, 235, 35)

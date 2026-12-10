@@ -1,87 +1,138 @@
 use egui::{ColorImage, Context, TextureHandle, TextureOptions};
-use parking_lot::Mutex;
-use std::collections::{HashMap, VecDeque};
-use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use parking_lot::{Condvar, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
 
-const MAX_GPU_TEXTURES: usize = 256; // Capped to maintain ~50 MB VRAM ceiling
+const MAX_GPU_TEXTURES: usize = 512;
+const WORKER_THREADS: usize = 3;
+const REJECT_COOLDOWN: Duration = Duration::from_secs(4);
+const UPLOAD_BUDGET: Duration = Duration::from_millis(3);
 
 struct DecodedImage {
     fingerprint: String,
-    image: ColorImage,
+    image: Option<ColorImage>,
+}
+
+struct QueueState {
+    queue: VecDeque<(String, PathBuf)>,
+    queued_keys: HashSet<String>,
+    in_flight: HashSet<String>,
+}
+
+struct SharedLoader {
+    state: Mutex<QueueState>,
+    ready: Condvar,
 }
 
 pub struct LruTextureCache {
     gpu_textures: HashMap<String, TextureHandle>,
     access_order: VecDeque<String>,
-    pending_requests: Arc<Mutex<HashMap<String, bool>>>,
-    request_tx: Sender<(String, PathBuf)>,
+    loader: Arc<SharedLoader>,
     result_rx: Receiver<DecodedImage>,
+    rejected_at: HashMap<String, Instant>,
     max_textures: usize,
 }
 
 impl LruTextureCache {
     pub fn new() -> Self {
-        let (request_tx, request_rx) = channel::<(String, PathBuf)>();
         let (result_tx, result_rx) = channel::<DecodedImage>();
-        let pending = Arc::new(Mutex::new(HashMap::<String, bool>::new()));
-        let pending_clone = pending.clone();
+        let loader = Arc::new(SharedLoader {
+            state: Mutex::new(QueueState {
+                queue: VecDeque::new(),
+                queued_keys: HashSet::new(),
+                in_flight: HashSet::new(),
+            }),
+            ready: Condvar::new(),
+        });
 
-        // Background worker thread for decoding image files off the UI thread
-        thread::Builder::new()
-            .name("valor-thumb-decoder".into())
-            .spawn(move || {
-                while let Ok((fp, path)) = request_rx.recv() {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        // Attempt JPEG or WebP decode via image crate or basic RGBA
-                        if let Ok(img) = image::load_from_memory(&bytes) {
-                            let rgba = img.to_rgba8();
-                            let (w, h) = rgba.dimensions();
-                            let color_img = ColorImage::from_rgba_unmultiplied(
-                                [w as usize, h as usize],
-                                &rgba.into_raw(),
-                            );
-                            let _ = result_tx.send(DecodedImage {
-                                fingerprint: fp.clone(),
-                                image: color_img,
-                            });
+        for idx in 0..WORKER_THREADS {
+            let shared = Arc::clone(&loader);
+            let tx = result_tx.clone();
+            thread::Builder::new()
+                .name(format!("valor-thumb-decoder-{idx}"))
+                .spawn(move || loop {
+                    let item = {
+                        let mut st = shared.state.lock();
+                        loop {
+                            if let Some((fp, path)) = st.queue.pop_front() {
+                                st.queued_keys.remove(&fp);
+                                if st.in_flight.insert(fp.clone()) {
+                                    break (fp, path);
+                                }
+                                continue;
+                            }
+                            shared.ready.wait(&mut st);
                         }
+                    };
+                    let (fp, path) = item;
+                    let decoded = decode_disk_thumbnail(&path);
+                    {
+                        let mut st = shared.state.lock();
+                        st.in_flight.remove(&fp);
                     }
-                    pending_clone.lock().remove(&fp);
-                }
-            })
-            .expect("Failed to spawn thumbnail decoder thread");
+                    let _ = tx.send(DecodedImage {
+                        fingerprint: fp,
+                        image: decoded,
+                    });
+                })
+                .expect("Failed to spawn thumbnail decoder thread");
+        }
 
         Self {
             gpu_textures: HashMap::new(),
             access_order: VecDeque::new(),
-            pending_requests: pending,
-            request_tx,
+            loader,
             result_rx,
+            rejected_at: HashMap::new(),
             max_textures: MAX_GPU_TEXTURES,
         }
     }
 
-    /// Pumps newly decoded images from worker thread and uploads them to GPU
     pub fn pump_uploads(&mut self, ctx: &Context) {
+        let started = Instant::now();
         let mut pumped = false;
+        let mut more_waiting = false;
         while let Ok(decoded) = self.result_rx.try_recv() {
-            let handle = ctx.load_texture(
-                format!("thumb_{}", decoded.fingerprint),
-                decoded.image,
-                TextureOptions::LINEAR,
-            );
-            self.insert_texture(decoded.fingerprint, handle);
-            pumped = true;
+            match decoded.image {
+                Some(img) => {
+                    self.rejected_at.remove(&decoded.fingerprint);
+                    let handle = ctx.load_texture(
+                        format!("thumb_{}", decoded.fingerprint),
+                        img,
+                        TextureOptions::LINEAR,
+                    );
+                    self.insert_texture(decoded.fingerprint, handle);
+                    pumped = true;
+                }
+                None => {
+                    self.rejected_at.insert(decoded.fingerprint, Instant::now());
+                }
+            }
+            if started.elapsed() >= UPLOAD_BUDGET {
+                more_waiting = true;
+                break;
+            }
         }
         if pumped {
             ctx.request_repaint();
+        } else if more_waiting {
+            ctx.request_repaint_after(Duration::from_millis(8));
         }
     }
 
     fn insert_texture(&mut self, fingerprint: String, handle: TextureHandle) {
+        if self.gpu_textures.contains_key(&fingerprint) {
+            if let Some(pos) = self.access_order.iter().position(|k| k == &fingerprint) {
+                self.access_order.remove(pos);
+            }
+            self.access_order.push_back(fingerprint.clone());
+            self.gpu_textures.insert(fingerprint, handle);
+            return;
+        }
         if self.gpu_textures.len() >= self.max_textures {
             if let Some(oldest_fp) = self.access_order.pop_front() {
                 self.gpu_textures.remove(&oldest_fp);
@@ -91,7 +142,42 @@ impl LruTextureCache {
         self.gpu_textures.insert(fingerprint, handle);
     }
 
-    /// Gets an existing GPU texture or schedules background decoding if not loaded
+    fn enqueue_decode(&mut self, ctx: &Context, fingerprint: &str, path: &Path, high_priority: bool) {
+        if let Some(ts) = self.rejected_at.get(fingerprint) {
+            if ts.elapsed() < REJECT_COOLDOWN {
+                return;
+            }
+        }
+        let mut st = self.loader.state.lock();
+        if st.in_flight.contains(fingerprint) {
+            return;
+        }
+        if st.queued_keys.contains(fingerprint) {
+            if high_priority {
+                if let Some(pos) = st.queue.iter().position(|(k, _)| k == fingerprint) {
+                    if let Some(pair) = st.queue.remove(pos) {
+                        st.queue.push_front(pair);
+                    }
+                }
+            }
+            return;
+        }
+        while st.queue.len() >= 192 {
+            if let Some((old_fp, _)) = st.queue.pop_back() {
+                st.queued_keys.remove(&old_fp);
+            }
+        }
+        st.queued_keys.insert(fingerprint.to_string());
+        if high_priority {
+            st.queue.push_front((fingerprint.to_string(), path.to_path_buf()));
+        } else {
+            st.queue.push_back((fingerprint.to_string(), path.to_path_buf()));
+        }
+        drop(st);
+        self.loader.ready.notify_one();
+        ctx.request_repaint_after(Duration::from_millis(32));
+    }
+
     pub fn get_or_request(
         &mut self,
         ctx: &Context,
@@ -101,7 +187,6 @@ impl LruTextureCache {
         self.pump_uploads(ctx);
 
         if self.gpu_textures.contains_key(fingerprint) {
-            // Touch access order (move to back of LRU queue)
             if let Some(pos) = self.access_order.iter().position(|k| k == fingerprint) {
                 self.access_order.remove(pos);
             }
@@ -109,20 +194,21 @@ impl LruTextureCache {
             return self.gpu_textures.get(fingerprint);
         }
 
-        // Not on GPU: request background load if disk path exists
         if let Some(p) = disk_path {
-            let mut pending = self.pending_requests.lock();
-            if !pending.contains_key(fingerprint) && p.exists() {
-                pending.insert(fingerprint.to_string(), true);
-                let _ = self.request_tx.send((fingerprint.to_string(), p.clone()));
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-            }
+            self.enqueue_decode(ctx, fingerprint, p, true);
         }
 
         None
     }
 
-    /// Convenience getter for `Path`
+    pub fn prefetch(&mut self, ctx: &Context, items: &[(&str, PathBuf)]) {
+        for (fp, path) in items {
+            if !self.gpu_textures.contains_key(*fp) {
+                self.enqueue_decode(ctx, fp, path, false);
+            }
+        }
+    }
+
     pub fn get(
         &mut self,
         fingerprint: &str,
@@ -133,15 +219,29 @@ impl LruTextureCache {
         self.get_or_request(ctx, fingerprint, Some(&pb))
     }
 
-    /// Number of textures currently allocated in GPU VRAM
     pub fn loaded_gpu_count(&self) -> usize {
         self.gpu_textures.len()
     }
 
-    /// Estimated GPU VRAM usage in megabytes (assuming 320x180 RGBA average)
     pub fn estimated_vram_mb(&self) -> f32 {
         (self.gpu_textures.len() as f32 * 320.0 * 180.0 * 4.0) / (1024.0 * 1024.0)
     }
+}
+
+fn decode_disk_thumbnail(path: &std::path::Path) -> Option<ColorImage> {
+    let meta = std::fs::metadata(path).ok()?;
+    let len = meta.len();
+    if len == 6146 || len == 6479 || len == 14276 || len < 1200 {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let img = image::load_from_memory(&bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some(ColorImage::from_rgba_unmultiplied(
+        [w as usize, h as usize],
+        &rgba.into_raw(),
+    ))
 }
 
 impl Default for LruTextureCache {
@@ -159,7 +259,6 @@ mod tests {
         let mut cache = LruTextureCache::new();
         cache.max_textures = 3;
 
-        // Dummy textures
         let dummy_img = ColorImage::example();
         let ctx = Context::default();
 

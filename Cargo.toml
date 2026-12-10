@@ -6,6 +6,7 @@ members = [
     "crates/valor-ui",
     "crates/valor-app",
     "crates/valor-player",
+    "crates/valor-cast",
 ]
 resolver = "2"
 

@@ -1,4 +1,3 @@
-//! Owns native playback commands, state snapshots, and queue behavior.
 
 pub mod audio_graph;
 pub mod queue;
@@ -8,7 +7,6 @@ pub use service::PlayerService;
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 
-/// Describes the current playback state exposed to the application.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaybackState {
     #[default]
@@ -24,7 +22,6 @@ pub enum PlaybackState {
     Error,
 }
 
-/// Contains the current player values without exposing the mpv handle.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerSnapshot {
     pub token: u64,
@@ -54,16 +51,22 @@ pub struct PlayerSnapshot {
     pub video_height: i64,
     pub video_fps: f64,
     pub file_size_bytes: u64,
+    pub audio_devices: Vec<PlayerAudioDevice>,
+    pub audio_device: String,
 }
 
-/// One chapter marker reported by mpv.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlayerAudioDevice {
+    pub name: String,
+    pub description: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerChapter {
     pub title: String,
     pub start_secs: f64,
 }
 
-/// One audio or subtitle stream reported by mpv.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerTrack {
     pub id: i64,
@@ -84,13 +87,11 @@ pub struct PlayerQueueEntry {
     pub duration_secs: Option<u64>,
 }
 
-/// Identifies where an open request originated for collection selection.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct OpenOrigin {
     pub collection_id: Option<String>,
 }
 
-/// Carries playback operations to the sole mpv owner thread.
 #[derive(Debug, Clone)]
 pub enum PlayerCommand {
     Open {
@@ -255,6 +256,10 @@ pub enum PlayerCommand {
         enabled: bool,
         strength: u8,
     },
+    SetCrop {
+        token: u64,
+        crop: String,
+    },
     SetAudioDownmix {
         token: u64,
         mode: String,
@@ -267,10 +272,19 @@ pub enum PlayerCommand {
         token: u64,
         margin_y: i64,
     },
+    SetAudioDevice {
+        token: u64,
+        device: String,
+    },
+    SetTrackPreferences {
+        default_audio_lang: String,
+        default_sub_lang: String,
+        subtitles_enabled: bool,
+        audio_device: String,
+    },
     Shutdown,
 }
 
-/// Reports playback state and backend failures to the application.
 #[derive(Debug, Clone)]
 pub enum PlayerEvent {
     StateChanged {
@@ -311,5 +325,4 @@ pub enum PlayerEvent {
     ShutdownComplete,
 }
 
-/// Shares a read-only player snapshot with the UI layer.
 pub type SharedSnapshot = Arc<parking_lot::RwLock<PlayerSnapshot>>;

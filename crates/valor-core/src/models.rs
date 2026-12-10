@@ -26,7 +26,7 @@ pub struct MediaItem {
 pub struct Collection {
     pub id: String,
     pub name: String,
-    pub collection_type: String, // "single", "playlist", "series"
+    pub collection_type: String,
     pub item_ids: Vec<String>,
     pub current_index: usize,
     pub last_played_at: Option<DateTime<Utc>>,
@@ -75,7 +75,7 @@ pub struct WatchSession {
 pub struct FolderRecord {
     pub id: String,
     pub path: String,
-    pub folder_type: String, // "Movies", "Shows", "Music", "Other"
+    pub folder_type: String,
     pub enabled: bool,
     pub ignore_globs: Option<String>,
     pub last_scanned_at: Option<DateTime<Utc>>,
@@ -85,7 +85,7 @@ pub struct FolderRecord {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrackItem {
     pub id: i64,
-    pub track_type: String, // "audio" | "sub" | "video"
+    pub track_type: String,
     pub title: Option<String>,
     pub lang: Option<String>,
     pub codec: Option<String>,
@@ -97,7 +97,6 @@ pub struct TrackItem {
 }
 
 impl TrackItem {
-    /// Formats a complete, informative track label displaying language, codec, channels, and flags.
     pub fn display_label(&self) -> String {
         let mut parts = Vec::new();
         if let Some(l) = &self.lang {
@@ -148,7 +147,7 @@ pub struct Bookmark {
     pub title: String,
     pub start_secs: f64,
     pub end_secs: Option<f64>,
-    pub category: String, // "intro", "credits", "scene", "custom"
+    pub category: String,
     pub created_at: DateTime<Utc>,
 }
 

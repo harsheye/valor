@@ -1,11 +1,15 @@
-//! Native History and Library page content rendered inside the existing shell.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, OnceLock};
+use std::time::{Duration, Instant};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Frame, Layout, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, Ui, Vec2,
 };
+use parking_lot::RwLock;
 use valor_core::models::{HistoryEntry, MediaItem, PlaybackPosition, WatchSession};
 
 use crate::shell::ShellAction;
@@ -14,32 +18,92 @@ use crate::shell_tokens::{spacing, typography, ShellTokens};
 use crate::texture_cache::LruTextureCache;
 use crate::ui_helpers::sub_divider;
 use crate::view_models::{
-    build_movie_card_view_models, build_other_media_card_view_models, build_series_card_view_models,
     FilterPill, LibraryTab, MovieCardViewModel, SeriesCardViewModel,
 };
 
-pub(crate) fn thumbnail_path(fingerprint: &str) -> Option<std::path::PathBuf> {
+fn cached_thumbnail_dir() -> Option<&'static PathBuf> {
+    static THUMB_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    THUMB_DIR
+        .get_or_init(|| {
+            directories::ProjectDirs::from("com", "valor", "Valor")
+                .map(|d| d.cache_dir().join("thumbnails"))
+        })
+        .as_ref()
+}
+
+struct ThumbDirIndex {
+    valid_stems: HashSet<String>,
+    initialized: bool,
+    last_refresh: Instant,
+}
+
+static THUMB_INDEX: LazyLock<RwLock<ThumbDirIndex>> = LazyLock::new(|| {
+    RwLock::new(ThumbDirIndex {
+        valid_stems: HashSet::new(),
+        initialized: false,
+        last_refresh: Instant::now() - Duration::from_secs(60),
+    })
+});
+static THUMB_SCAN_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn scan_thumbnail_dir_into_index(dir: &PathBuf) {
+    let mut stems = HashSet::new();
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("jpg")) {
+                if let Ok(meta) = entry.metadata() {
+                    let len = meta.len();
+                    if len != 6146 && len != 6479 && len != 14276 && len >= 1200 {
+                        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                            stems.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut guard = THUMB_INDEX.write();
+    guard.valid_stems = stems;
+    guard.initialized = true;
+    guard.last_refresh = Instant::now();
+    THUMB_SCAN_RUNNING.store(false, Ordering::Release);
+}
+
+pub fn register_thumbnail_ready(fingerprint: &str) {
+    if fingerprint.is_empty() {
+        return;
+    }
+    THUMB_INDEX
+        .write()
+        .valid_stems
+        .insert(fingerprint.to_string());
+}
+
+pub fn thumbnail_path(fingerprint: &str) -> Option<PathBuf> {
     if fingerprint.is_empty() {
         return None;
     }
-    let dirs = directories::ProjectDirs::from("com", "valor", "Valor")?;
-    let path = dirs
-        .cache_dir()
-        .join("thumbnails")
-        .join(format!("{fingerprint}.jpg"));
-    if path.is_file() {
-        if let Ok(meta) = path.metadata() {
-            // 6146, 6479, and 14276 bytes are VLC cone icon files. Reject so it displays as named card.
-            if meta.len() == 6146 || meta.len() == 6479 || meta.len() == 14276 || meta.len() < 1200 {
-                return None;
-            }
+    let dir = cached_thumbnail_dir()?;
+    {
+        let idx = THUMB_INDEX.read();
+        if idx.valid_stems.contains(fingerprint) {
+            return Some(dir.join(format!("{fingerprint}.jpg")));
         }
-        Some(path)
-    } else {
-        None
+        if idx.initialized && idx.last_refresh.elapsed() < Duration::from_secs(5) {
+            return None;
+        }
     }
+    if !THUMB_SCAN_RUNNING.swap(true, Ordering::AcqRel) {
+        let dir_clone = dir.clone();
+        let _ = std::thread::Builder::new()
+            .name("valor-thumb-index".into())
+            .spawn(move || scan_thumbnail_dir_into_index(&dir_clone));
+    }
+    None
 }
 
+#[allow(dead_code)]
 fn card_frame(tokens: &ShellTokens) -> Frame {
     Frame::new()
         .fill(tokens.card_fill)
@@ -109,6 +173,7 @@ fn title_color(title: &str, tokens: &ShellTokens) -> Color32 {
     tokens.avatar_palette[hash % tokens.avatar_palette.len()]
 }
 
+#[allow(dead_code)]
 fn avatar(ui: &mut Ui, title: &str, size: f32, tokens: &ShellTokens) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     ui.painter()
@@ -184,31 +249,84 @@ fn truncate_text(ui: &Ui, text: &str, font: FontId, max_width: f32) -> String {
     "…".to_string()
 }
 
-fn movie_matches(movie: &MovieCardViewModel, filter: FilterPill, query: &str) -> bool {
+fn movie_matches(
+    movie: &MovieCardViewModel,
+    filter: FilterPill,
+    choice: &crate::shell_state::FilterChoice,
+    query: &str,
+) -> bool {
     let matches_query = query.trim().is_empty()
         || movie
             .display_title
             .to_lowercase()
             .contains(&query.to_lowercase());
-    let matches_filter = match filter {
+    let matches_pill = match filter {
         FilterPill::All => true,
         FilterPill::InProgress => movie.progress.is_some(),
         FilterPill::Unwatched => !movie.is_watched && movie.progress.is_none(),
         FilterPill::Watched => movie.is_watched,
     };
-    matches_query && matches_filter
+    let matches_choice_progress = match choice.progress {
+        crate::shell_state::ProgressFilter::All => true,
+        crate::shell_state::ProgressFilter::InProgress => {
+            movie.progress.is_some_and(|p| p > 0.0 && p < 1.0)
+        }
+        crate::shell_state::ProgressFilter::Unwatched => {
+            !movie.is_watched && movie.progress.is_none_or(|p| p <= 0.0)
+        }
+        crate::shell_state::ProgressFilter::Watched => movie.is_watched,
+    };
+    let h = movie.height.unwrap_or(0);
+    let matches_res = match choice.resolution {
+        crate::view_models::ResolutionFilter::All => true,
+        crate::view_models::ResolutionFilter::Res4K => h >= 2100,
+        crate::view_models::ResolutionFilter::Res1080p => h >= 1000 && h < 2100,
+        crate::view_models::ResolutionFilter::Res720p => h > 0 && h < 1000,
+    };
+    let matches_hdr = !choice.hdr_only || movie.is_hdr;
+    matches_query && matches_pill && matches_choice_progress && matches_res && matches_hdr
 }
 
-fn series_matches(series: &SeriesCardViewModel, filter: FilterPill, query: &str) -> bool {
+fn series_matches(
+    series: &SeriesCardViewModel,
+    filter: FilterPill,
+    choice: &crate::shell_state::FilterChoice,
+    query: &str,
+) -> bool {
     let matches_query =
         query.trim().is_empty() || series.title.to_lowercase().contains(&query.to_lowercase());
-    let matches_filter = match filter {
+    let matches_pill = match filter {
         FilterPill::All => true,
         FilterPill::InProgress => series.progress > 0.0 && !series.is_completed,
         FilterPill::Unwatched => series.watched_count == 0,
         FilterPill::Watched => series.is_completed,
     };
-    matches_query && matches_filter
+    let matches_choice_progress = match choice.progress {
+        crate::shell_state::ProgressFilter::All => true,
+        crate::shell_state::ProgressFilter::InProgress => series.progress > 0.0 && !series.is_completed,
+        crate::shell_state::ProgressFilter::Unwatched => series.watched_count == 0,
+        crate::shell_state::ProgressFilter::Watched => series.is_completed,
+    };
+    let matches_res = match choice.resolution {
+        crate::view_models::ResolutionFilter::All => true,
+        crate::view_models::ResolutionFilter::Res4K => {
+            series.episodes.iter().any(|e| e.height.unwrap_or(0) >= 2100)
+        }
+        crate::view_models::ResolutionFilter::Res1080p => {
+            series.episodes.iter().any(|e| {
+                let h = e.height.unwrap_or(0);
+                h >= 1000 && h < 2100
+            })
+        }
+        crate::view_models::ResolutionFilter::Res720p => {
+            series.episodes.iter().any(|e| {
+                let h = e.height.unwrap_or(0);
+                h > 0 && h < 1000
+            })
+        }
+    };
+    let matches_hdr = !choice.hdr_only || series.episodes.iter().any(|e| e.is_hdr);
+    matches_query && matches_pill && matches_choice_progress && matches_res && matches_hdr
 }
 
 fn paint_play_triangle(painter: &egui::Painter, c: Pos2, r: f32, col: Color32) {
@@ -223,7 +341,7 @@ fn paint_play_triangle(painter: &egui::Painter, c: Pos2, r: f32, col: Color32) {
     ));
 }
 
-fn render_named_poster_card(
+pub(crate) fn render_named_poster_card(
     ui: &mut Ui,
     rect: Rect,
     title: &str,
@@ -232,11 +350,10 @@ fn render_named_poster_card(
     is_hovered: bool,
     tokens: &ShellTokens,
 ) {
-    let radius = CornerRadius::same(12);
+    let radius = CornerRadius::same(10);
     let base_color = title_color(title, tokens);
     ui.painter().rect_filled(rect, radius, base_color);
 
-    // Subtle dark gradient bottom for readability
     let dark_overlay = Rect::from_min_max(
         egui::pos2(rect.left(), rect.top() + rect.height() * 0.45),
         rect.max,
@@ -246,13 +363,12 @@ fn render_named_poster_card(
         CornerRadius {
             nw: 0,
             ne: 0,
-            sw: 12,
-            se: 12,
+            sw: 10,
+            se: 10,
         },
         Color32::from_rgba_unmultiplied(12, 10, 9, 195),
     );
 
-    // Avatar circle with letter in center
     let circle_center = rect.center() - Vec2::new(0.0, 8.0);
     ui.painter().circle_filled(circle_center, 24.0, Color32::from_black_alpha(110));
     ui.painter().circle_stroke(circle_center, 24.0, Stroke::new(1.25, Color32::from_white_alpha(70)));
@@ -296,9 +412,6 @@ fn render_named_poster_card(
             Stroke::new(1.5, tokens.accent),
             egui::StrokeKind::Inside,
         );
-        let play_center = rect.center();
-        ui.painter().circle_filled(play_center, 24.0, tokens.accent);
-        paint_play_triangle(ui.painter(), play_center, 8.0, Color32::WHITE);
     } else {
         ui.painter().rect_stroke(
             rect,
@@ -318,35 +431,51 @@ pub(crate) fn attach_media_context_menu(
 ) {
     resp.context_menu(|ui| {
         ui.set_min_width(170.0);
-        if ui.button("Play in Valor").clicked() {
+        if ui.button("Play in Valor").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             *action = ShellAction::PlayMedia(std::path::PathBuf::from(file_path));
             ui.close();
         }
-        if ui.button("Add to Queue").clicked() {
+        if ui.button("Cast to device...").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            *action = ShellAction::CastMedia(std::path::PathBuf::from(file_path));
+            ui.close();
+        }
+        if ui.button("Add to Queue").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             *action = ShellAction::EnqueueMedia(vec![std::path::PathBuf::from(file_path)]);
             ui.close();
         }
-        if ui.button("Add to Playlist...").clicked() {
+        if ui.button("Add to Playlist...").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             *action = ShellAction::OpenAddToPlaylistModal(file_path.to_string());
             ui.close();
         }
-        if ui.button("Open with...").clicked() {
+        if !fingerprint.is_empty() && ui.button("Toggle Favourite").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            *action = ShellAction::ToggleFavourite(fingerprint.to_string());
+            ui.close();
+        }
+        if !file_path.starts_with("http://") && !file_path.starts_with("https://") {
+            if ui.button("Share to Network…").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                *action = ShellAction::QuickSharePath {
+                    scope_kind: "item".to_string(),
+                    target_path: file_path.to_string(),
+                };
+                ui.close();
+            }
+        }
+        if ui.button("Open with...").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             *action = ShellAction::OpenWithApp(std::path::PathBuf::from(file_path));
             ui.close();
         }
-        if ui.button("Show in Explorer").clicked() {
+        if ui.button("Show in Explorer").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             *action = ShellAction::OpenInExplorer(std::path::PathBuf::from(file_path));
             ui.close();
         }
         ui.separator();
-        if ui.button("File information").clicked() {
+        if ui.button("File information").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             *selected_media_info = Some(fingerprint.to_string());
             ui.close();
         }
     });
 }
 
-/// Global unified media card descriptor used across Home, Library, and This PC folder views.
 pub(crate) struct UnifiedMediaCard<'a> {
     pub id: &'a str,
     pub title: &'a str,
@@ -362,7 +491,6 @@ pub(crate) struct UnifiedMediaCard<'a> {
     pub tooltip: Option<String>,
 }
 
-/// Global CnX-style Card Options Popover opened by the `•••` button on any media card.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_card_options_popover(
     ui: &mut Ui,
@@ -387,7 +515,8 @@ pub(crate) fn render_card_options_popover(
     let pop_w = 276.0;
     let screen = ui.ctx().content_rect();
     let pop_x = (a_rect.right() - pop_w).clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0));
-    let pop_y = (a_rect.bottom() + 6.0).min((screen.bottom() - 290.0).max(8.0));
+    let is_remote = file_path.starts_with("http://") || file_path.starts_with("https://");
+    let pop_y = (a_rect.bottom() + 6.0).min((screen.bottom() - if is_remote { 290.0 } else { 320.0 }).max(8.0));
     let pop_pos = egui::pos2(pop_x, pop_y);
     let pop_area = egui::Area::new(ui.scope_id().with(("card_more_area", key)))
         .order(egui::Order::Foreground)
@@ -485,17 +614,28 @@ pub(crate) fn render_card_options_popover(
                     ui.add_space(10.0);
                     sub_divider(ui, tokens);
                     ui.add_space(6.0);
-                    for (ri, lbl) in [
-                        "Play in Valor",
-                        "Add to Queue",
-                        "Add to Playlist...",
-                        "Open with...",
-                        "Show in Explorer",
-                        "File information",
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    {
+                    let is_fav = !fingerprint.is_empty() && state.favourites.contains(fingerprint);
+                    let fav_label = if is_fav {
+                        "Remove from Favourites"
+                    } else {
+                        "Add to Favourites"
+                    };
+                    let mut rows: Vec<(u8, &str)> = vec![
+                        (0, "Play in Valor"),
+                        (1, "Cast to device..."),
+                        (2, "Add to Queue"),
+                        (3, "Add to Playlist..."),
+                        (4, fav_label),
+                    ];
+                    if !is_remote {
+                        rows.push((8, "Share to Network…"));
+                    }
+                    rows.extend_from_slice(&[
+                        (5, "Open with..."),
+                        (6, "Show in Explorer"),
+                        (7, "File information"),
+                    ]);
+                    for (act_id, lbl) in rows {
                         let (rr, r_resp) = ui.allocate_exact_size(Vec2::new(pop_w - 28.0, 28.0), Sense::click());
                         if r_resp.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -509,12 +649,24 @@ pub(crate) fn render_card_options_popover(
                             tokens.text_primary,
                         );
                         if r_resp.clicked() {
-                            match ri {
+                            match act_id {
                                 0 => *action = ShellAction::PlayMedia(std::path::PathBuf::from(file_path)),
-                                1 => *action = ShellAction::EnqueueMedia(vec![std::path::PathBuf::from(file_path)]),
-                                2 => *action = ShellAction::OpenAddToPlaylistModal(file_path.to_string()),
-                                3 => *action = ShellAction::OpenWithApp(std::path::PathBuf::from(file_path)),
-                                4 => *action = ShellAction::OpenInExplorer(std::path::PathBuf::from(file_path)),
+                                1 => *action = ShellAction::CastMedia(std::path::PathBuf::from(file_path)),
+                                2 => *action = ShellAction::EnqueueMedia(vec![std::path::PathBuf::from(file_path)]),
+                                3 => *action = ShellAction::OpenAddToPlaylistModal(file_path.to_string()),
+                                4 => {
+                                    if !fingerprint.is_empty() {
+                                        *action = ShellAction::ToggleFavourite(fingerprint.to_string());
+                                    }
+                                }
+                                8 => {
+                                    *action = ShellAction::QuickSharePath {
+                                        scope_kind: "item".to_string(),
+                                        target_path: file_path.to_string(),
+                                    };
+                                }
+                                5 => *action = ShellAction::OpenWithApp(std::path::PathBuf::from(file_path)),
+                                6 => *action = ShellAction::OpenInExplorer(std::path::PathBuf::from(file_path)),
                                 _ => state.selected_media_info = Some(fingerprint.to_string()),
                             }
                             ui.data_mut(|d| d.insert_temp::<Option<String>>(menu_id, None));
@@ -527,7 +679,6 @@ pub(crate) fn render_card_options_popover(
     }
 }
 
-/// Global unified media card container rendered identically across Home, Library, and This PC.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_unified_media_card(
     ui: &mut Ui,
@@ -553,7 +704,7 @@ pub(crate) fn render_unified_media_card(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let tile_radius = CornerRadius::same(12);
+    let tile_radius = CornerRadius::same(10);
     let thumb = thumbnail_path(card.fingerprint);
     if let Some(tex) = thumb
         .as_ref()
@@ -561,13 +712,13 @@ pub(crate) fn render_unified_media_card(
     {
         ui.painter().rect_filled(thumb_rect, tile_radius, tokens.content_surface);
         egui::Image::new(egui::load::SizedTexture::from_handle(tex))
-            .corner_radius(12.0)
+            .corner_radius(10.0)
             .paint_at(ui, thumb_rect);
         if let Some(p) = card.progress {
             if p > 0.0 {
                 let track = Rect::from_min_size(
-                    egui::pos2(thumb_rect.left() + 10.0, thumb_rect.bottom() - 8.0),
-                    Vec2::new((thumb_rect.width() - 20.0).max(4.0), 3.0),
+                    egui::pos2(thumb_rect.left() + 8.0, thumb_rect.bottom() - 7.0),
+                    Vec2::new((thumb_rect.width() - 16.0).max(4.0), 3.0),
                 );
                 ui.painter().rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(60));
                 let bar = Rect::from_min_size(track.min, Vec2::new(track.width() * p.clamp(0.0, 1.0), 3.0));
@@ -578,7 +729,7 @@ pub(crate) fn render_unified_media_card(
             thumb_rect,
             tile_radius,
             Stroke::new(
-                if response.hovered() { 1.5 } else { 1.0 },
+                1.0,
                 if response.hovered() { tokens.accent } else { tokens.divider },
             ),
             StrokeKind::Inside,
@@ -604,7 +755,6 @@ pub(crate) fn render_unified_media_card(
         );
     }
 
-    // Top-left container + HDR badges
     let ext = std::path::Path::new(card.file_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -642,7 +792,6 @@ pub(crate) fn render_unified_media_card(
         );
     }
 
-    // Top-right episode badge
     if let Some(ep) = &card.episode_tag {
         let ep_w = (ep.len() as f32 * 7.2 + 12.0).max(46.0);
         let badge = Rect::from_min_size(
@@ -659,7 +808,6 @@ pub(crate) fn render_unified_media_card(
         );
     }
 
-    // Bottom-right duration badge
     if card.duration_secs > 0.0 {
         let dur_txt = crate::shell::format_gallery_duration(card.duration_secs);
         let dur_w = 42.0 + (dur_txt.len().saturating_sub(5) as f32 * 6.5);
@@ -681,7 +829,6 @@ pub(crate) fn render_unified_media_card(
         );
     }
 
-    // Select-mode indicator
     let selected = state.selected_media.contains(card.id);
     if state.select_mode && (response.hovered() || selected) {
         let cb = Rect::from_min_size(thumb_rect.min + Vec2::new(8.0, 8.0), Vec2::new(20.0, 20.0));
@@ -712,12 +859,51 @@ pub(crate) fn render_unified_media_card(
         }
     }
 
-    // Title row + ••• More options button
+    let key = if card.fingerprint.is_empty() { card.id } else { card.fingerprint };
+    let is_fav = !key.is_empty() && state.favourites.contains(key);
+
     let title_y = thumb_rect.bottom() + 6.0;
     let dots_rect = Rect::from_min_size(
         egui::pos2(card_rect.max.x - 26.0, title_y - 1.0),
         Vec2::new(26.0, 20.0),
     );
+    let fav_rect = Rect::from_min_size(
+        egui::pos2(dots_rect.min.x - 24.0, title_y - 1.0),
+        Vec2::new(22.0, 20.0),
+    );
+    let f_resp = ui
+        .interact(
+            fav_rect,
+            ui.scope_id().with((scope_salt, "fav", card.id)),
+            Sense::click(),
+        )
+        .on_hover_text(if is_fav {
+            "Remove from Favourites"
+        } else {
+            "Add to Favourites"
+        });
+    if f_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(fav_rect, CornerRadius::same(6), tokens.hover_fill);
+    }
+    ui.painter().text(
+        fav_rect.center(),
+        Align2::CENTER_CENTER,
+        if is_fav { "★" } else { "☆" },
+        FontId::proportional(14.0),
+        if is_fav {
+            tokens.accent
+        } else if f_resp.hovered() || response.hovered() {
+            tokens.text_primary
+        } else {
+            tokens.text_muted
+        },
+    );
+    if f_resp.clicked() && !key.is_empty() {
+        *action = ShellAction::ToggleFavourite(key.to_string());
+    }
+
     let d_resp = ui
         .interact(
             dots_rect,
@@ -737,7 +923,7 @@ pub(crate) fn render_unified_media_card(
         );
     }
 
-    let title_max_w = (card_rect.width() - 32.0).max(24.0);
+    let title_max_w = (card_rect.width() - 56.0).max(24.0);
     let disp_title = crate::ui_helpers::truncate_text_exact(
         ui.painter(),
         card.title,
@@ -752,7 +938,6 @@ pub(crate) fn render_unified_media_card(
         if response.hovered() { tokens.accent } else { tokens.text_primary },
     );
 
-    let key = if card.fingerprint.is_empty() { card.id } else { card.fingerprint };
     let menu_id = egui::Id::new("global_media_card_more_fp");
     let anchor_id = egui::Id::new("global_media_card_more_pos");
     let dots_clicked = d_resp.clicked();
@@ -783,7 +968,6 @@ pub(crate) fn render_unified_media_card(
         action,
     );
 
-    // Metadata + Resume/Watched line
     let meta_y = title_y + 22.0;
     if !card.meta_line.is_empty() {
         let disp_meta = crate::ui_helpers::truncate_text_exact(
@@ -820,115 +1004,802 @@ pub(crate) fn render_unified_media_card(
     }
 }
 
+fn render_library_empty_state(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    action: &mut ShellAction,
+) {
+    let has_active_filter = state.library_filter != FilterPill::All
+        || state.filter_choice.progress != crate::shell_state::ProgressFilter::All
+        || state.filter_choice.resolution != crate::view_models::ResolutionFilter::All
+        || state.filter_choice.hdr_only
+        || state.timeline_year.is_some();
+    let msg = if has_active_filter {
+        "No items match your active search or filters."
+    } else {
+        "No media indexed here yet. Manage your watched folders or scan a directory."
+    };
+
+    ui.add_space(36.0);
+    egui::Frame::new()
+        .fill(tokens.chrome_bg)
+        .stroke(Stroke::new(1.0, tokens.divider))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(24.0)
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(msg)
+                    .size(14.5)
+                    .color(tokens.text_secondary),
+            );
+            ui.add_space(14.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
+                let mf = egui::Button::new(
+                    RichText::new("Manage Folders")
+                        .size(13.0)
+                        .strong()
+                        .color(crate::ui_kit::contrast_on_accent(tokens.accent)),
+                )
+                .fill(tokens.accent)
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(136.0, 36.0));
+                if ui.add(mf).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    *action = ShellAction::SelectNav(crate::shell_state::NavItem::Scans);
+                }
+                let af = egui::Button::new(
+                    RichText::new("Add Folder...")
+                        .size(13.0)
+                        .color(tokens.text_primary),
+                )
+                .fill(tokens.field_fill)
+                .stroke(Stroke::new(1.0, tokens.divider))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(112.0, 36.0));
+                if ui.add(af).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    *action = ShellAction::AddFolderPicker;
+                }
+                if has_active_filter {
+                    let cf = egui::Button::new(
+                        RichText::new("Clear Filters")
+                            .size(13.0)
+                            .color(tokens.text_primary),
+                    )
+                    .fill(tokens.field_fill)
+                    .stroke(Stroke::new(1.0, tokens.divider))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(104.0, 36.0));
+                    if ui.add(cf).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        state.search_query.clear();
+                        state.library_filter = FilterPill::All;
+                        state.filter_choice.progress = crate::shell_state::ProgressFilter::All;
+                        state.filter_choice.resolution = crate::view_models::ResolutionFilter::All;
+                        state.filter_choice.hdr_only = false;
+                        state.timeline_year = None;
+                    }
+                }
+            });
+        });
+}
+
+fn collect_distinct_years<I>(iter: I) -> Vec<i32>
+where
+    I: IntoIterator<Item = Option<u32>>,
+{
+    let mut years: Vec<i32> = iter
+        .into_iter()
+        .flatten()
+        .filter(|&y| y > 1900 && y < 2100)
+        .map(|y| y as i32)
+        .collect();
+    years.sort_by(|a, b| b.cmp(a));
+    years.dedup();
+    years
+}
+
+fn render_favourites_view(
+    ui: &mut Ui,
+    active_items: &[MediaItem],
+    positions: &HashMap<String, PlaybackPosition>,
+    right_pad: f32,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    textures: &mut LruTextureCache,
+    action: &mut ShellAction,
+) -> usize {
+    let mut catalog: Vec<&MediaItem> = Vec::new();
+    let mut seen_fp = std::collections::HashSet::new();
+    for it in active_items {
+        if !it.fingerprint.is_empty() && seen_fp.insert(it.fingerprint.clone()) {
+            catalog.push(it);
+        }
+    }
+    catalog.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase()));
+
+    let fav_raw: Vec<MediaItem> = active_items
+        .iter()
+        .filter(|i| !i.fingerprint.is_empty() && state.favourites.contains(&i.fingerprint))
+        .cloned()
+        .collect();
+    let mut fav_cards: Vec<MovieCardViewModel> =
+        crate::view_models::build_movie_card_view_models_from_items(
+            &fav_raw,
+            positions,
+            &HashMap::new(),
+        )
+        .into_iter()
+        .filter(|m| movie_matches(m, state.library_filter, &state.filter_choice, ""))
+        .collect();
+
+    if let Some(target_year) = state.timeline_year {
+        fav_cards.retain(|m| m.year.map(|y| y as i32) == Some(target_year));
+    }
+    sort_movie_cards(&mut fav_cards, state.library_sort);
+
+    let hdr_w = (ui.available_width() - right_pad).max(200.0);
+    let search_id = ui.make_persistent_id("fav_library_search_input");
+    if state.focus_favourites_search {
+        ui.memory_mut(|m| m.request_focus(search_id));
+        state.focus_favourites_search = false;
+        state.favourites_dropdown_open = true;
+    }
+
+    let search_rect: Rect;
+    if hdr_w >= 680.0 {
+        let (bar_r, _) = ui.allocate_exact_size(Vec2::new(hdr_w, 38.0), Sense::hover());
+        let title_font = crate::cnx_theme::font_outfit_semibold(20.0);
+        let title_galley = ui
+            .painter()
+            .layout_no_wrap("★ Favourites".to_string(), title_font, tokens.text_primary);
+        let count_str = format!(
+            "{} item{}",
+            fav_cards.len(),
+            if fav_cards.len() == 1 { "" } else { "s" }
+        );
+        let count_font = crate::cnx_theme::font_outfit_regular(13.0);
+        let count_galley = ui
+            .painter()
+            .layout_no_wrap(count_str, count_font, tokens.text_secondary);
+
+        let left_end = bar_r.left() + title_galley.size().x + 12.0 + count_galley.size().x + 16.0;
+        ui.painter().galley(
+            egui::pos2(bar_r.left(), bar_r.center().y - title_galley.size().y * 0.5),
+            title_galley,
+            tokens.text_primary,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                left_end - count_galley.size().x - 16.0,
+                bar_r.center().y - count_galley.size().y * 0.5 + 1.0,
+            ),
+            count_galley,
+            tokens.text_secondary,
+        );
+
+        let btn_w = 122.0;
+        let btn_rect = Rect::from_min_size(
+            egui::pos2(bar_r.right() - btn_w, bar_r.center().y - 16.0),
+            Vec2::new(btn_w, 32.0),
+        );
+        let mut btn_ui = ui.new_child(egui::UiBuilder::new().max_rect(btn_rect));
+        let show_all_btn = egui::Button::new(
+            RichText::new("Show all library")
+                .size(12.5)
+                .color(tokens.text_secondary),
+        )
+        .fill(tokens.field_fill)
+        .stroke(Stroke::new(1.0, tokens.divider))
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::new(btn_w, 32.0));
+        if btn_ui.add(show_all_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            state.library_subview = crate::shell_state::LibrarySubView::Category;
+        }
+
+        let avail_mid = (btn_rect.left() - 12.0 - left_end).max(200.0);
+        let s_w = avail_mid.min(440.0);
+        search_rect = Rect::from_min_size(
+            egui::pos2(left_end, bar_r.center().y - 18.0),
+            Vec2::new(s_w, 36.0),
+        );
+    } else {
+        ui.allocate_ui_with_layout(Vec2::new(hdr_w, 34.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(hdr_w);
+            ui.label(
+                RichText::new("★ Favourites")
+                    .size(20.0)
+                    .strong()
+                    .color(tokens.text_primary),
+            );
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} item{}",
+                    fav_cards.len(),
+                    if fav_cards.len() == 1 { "" } else { "s" }
+                ))
+                .size(13.0)
+                .color(tokens.text_secondary),
+            );
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let show_all_btn = egui::Button::new(
+                    RichText::new("Show all library")
+                        .size(12.5)
+                        .color(tokens.text_secondary),
+                )
+                .fill(tokens.field_fill)
+                .stroke(Stroke::new(1.0, tokens.divider))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(0.0, 32.0));
+                if ui.add(show_all_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    state.library_subview = crate::shell_state::LibrarySubView::Category;
+                }
+            });
+        });
+        ui.add_space(10.0);
+        let search_w = hdr_w.min(480.0).max(220.0);
+        search_rect = ui.allocate_exact_size(Vec2::new(search_w, 36.0), Sense::hover()).0;
+    }
+
+    let has_focus = ui.memory(|m| m.has_focus(search_id));
+    let pointer_in_search = ui
+        .input(|i| i.pointer.hover_pos())
+        .is_some_and(|p| search_rect.contains(p));
+    if has_focus {
+        ui.painter().rect_stroke(
+            search_rect.expand(1.5),
+            CornerRadius::same(11),
+            Stroke::new(2.0, tokens.accent.gamma_multiply(0.28)),
+            StrokeKind::Outside,
+        );
+    }
+    ui.painter().rect(
+        search_rect,
+        CornerRadius::same(10),
+        tokens.field_fill,
+        Stroke::new(
+            if has_focus { 1.4 } else { 1.0 },
+            if has_focus {
+                tokens.accent
+            } else if pointer_in_search {
+                tokens.divider_strong
+            } else {
+                tokens.card_border
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let mag_c = egui::pos2(search_rect.left() + 18.0, search_rect.center().y);
+    ui.painter().circle_stroke(
+        egui::pos2(mag_c.x - 1.5, mag_c.y - 1.5),
+        5.0,
+        Stroke::new(1.5, tokens.text_tertiary),
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(mag_c.x + 2.0, mag_c.y + 2.0),
+            egui::pos2(mag_c.x + 5.5, mag_c.y + 5.5),
+        ],
+        Stroke::new(1.6, tokens.text_tertiary),
+    );
+
+    let has_clear = !state.favourites_search.is_empty();
+    let clear_reserve = if has_clear { 32.0 } else { 10.0 };
+    let edit_rect = Rect::from_min_max(
+        egui::pos2(search_rect.left() + 34.0, search_rect.top() + 4.0),
+        egui::pos2(search_rect.right() - clear_reserve, search_rect.bottom() - 4.0),
+    );
+    let mut edit_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(edit_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let prev_query = state.favourites_search.clone();
+    let edit_resp = edit_ui.add_sized(
+        edit_rect.size(),
+        egui::TextEdit::singleline(&mut state.favourites_search)
+            .id(search_id)
+            .hint_text(RichText::new("Search your library to add favourites…").color(tokens.text_tertiary))
+            .font(crate::cnx_theme::font_outfit_regular(13.0))
+            .text_color(tokens.text_primary)
+            .margin(egui::Margin::ZERO)
+            .align(Align2::LEFT_CENTER)
+            .frame(egui::Frame::NONE),
+    );
+    if edit_resp.gained_focus() || (state.favourites_search != prev_query) {
+        state.favourites_dropdown_open = true;
+    }
+    if has_clear {
+        let clr_rect = Rect::from_center_size(
+            egui::pos2(search_rect.right() - 16.0, search_rect.center().y),
+            Vec2::new(22.0, 22.0),
+        );
+        let clr_resp = ui.interact(
+            clr_rect,
+            ui.make_persistent_id("fav_search_clear_btn"),
+            Sense::click(),
+        );
+        if clr_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(clr_rect, CornerRadius::same(6), tokens.hover_fill);
+        }
+        crate::cnx_kit::draw_cnx_icon(
+            ui.painter(),
+            Rect::from_center_size(clr_rect.center(), Vec2::new(10.0, 10.0)),
+            crate::cnx_kit::CnxIcon::CloseX,
+            tokens.text_secondary,
+            1.6,
+        );
+        if clr_resp.clicked() {
+            state.favourites_search.clear();
+            state.favourites_dropdown_open = false;
+        }
+    }
+
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        state.favourites_dropdown_open = false;
+    }
+
+    ui.add_space(14.0);
+
+    if fav_cards.is_empty() {
+        let total_starred = state.favourites.len();
+        let card_wrap_w = (ui.available_width() - right_pad).max(200.0);
+        ui.allocate_ui_with_layout(Vec2::new(card_wrap_w, 0.0), Layout::top_down(Align::Min), |ui| {
+            egui::Frame::new()
+                .fill(tokens.chrome_bg)
+                .stroke(Stroke::new(1.0, tokens.divider))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(28.0)
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new(if total_starred == 0 {
+                            "No favourites yet"
+                        } else {
+                            "No favourites match your active search or filters"
+                        })
+                        .size(17.0)
+                        .strong()
+                        .color(tokens.text_primary),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(if total_starred == 0 {
+                            "Use the search box above to find and star videos from your library, or click ☆ on any card."
+                        } else {
+                            "Try clearing filters or add more videos to Favourites above."
+                        })
+                        .size(13.5)
+                        .color(tokens.text_secondary),
+                    );
+                    ui.add_space(16.0);
+                    let browse_btn = egui::Button::new(
+                        RichText::new("Browse Library")
+                            .size(13.0)
+                            .color(tokens.text_primary),
+                    )
+                    .fill(tokens.field_fill)
+                    .stroke(Stroke::new(1.0, tokens.divider))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(124.0, 36.0));
+                    if ui.add(browse_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        state.library_subview = crate::shell_state::LibrarySubView::Category;
+                    }
+                });
+        });
+    } else {
+        render_movie_grid(ui, &fav_cards, right_pad, state, tokens, textures, action);
+    }
+
+    let typed = state.favourites_search.trim().to_lowercase();
+    if state.favourites_dropdown_open && !typed.is_empty() {
+        let matches: Vec<&MediaItem> = catalog
+            .iter()
+            .copied()
+            .filter(|it| {
+                it.title.to_lowercase().contains(&typed)
+                    || it.file_path.to_lowercase().contains(&typed)
+            })
+            .take(15)
+            .collect();
+
+        let pop_w = search_rect.width().max(420.0).min(hdr_w);
+        let pop_pos = egui::pos2(
+            search_rect.left().min((ui.max_rect().right() - pop_w - 8.0).max(search_rect.left())),
+            search_rect.bottom() + 6.0,
+        );
+        let pop_area = egui::Area::new(egui::Id::new("fav_search_dropdown"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pop_pos)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(tokens.chrome_bg)
+                    .stroke(Stroke::new(1.0, tokens.card_border))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(150),
+                    })
+                    .inner_margin(egui::Margin::symmetric(8, 8))
+                    .show(ui, |ui| {
+                        ui.set_width((pop_w - 16.0).max(220.0));
+                        if matches.is_empty() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(format!("No library videos matching \"{}\"", state.favourites_search.trim()))
+                                    .size(12.5)
+                                    .color(tokens.text_secondary),
+                            );
+                            ui.add_space(6.0);
+                        } else {
+                            let orig_vis = ui.visuals().clone();
+                            crate::ui_helpers::apply_slim_dark_scrollbar_style(ui.style_mut());
+                            egui::ScrollArea::vertical()
+                                .id_salt("fav_search_dropdown_scroll")
+                                .max_height(320.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    *ui.visuals_mut() = orig_vis;
+                                    let row_w = ui.available_width();
+                                    for (idx, it) in matches.iter().enumerate() {
+                                        let starred = state.favourites.contains(&it.fingerprint);
+                                        let (rr, r_resp) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 54.0),
+                                            Sense::hover(),
+                                        );
+                                        if r_resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rr,
+                                                CornerRadius::same(8),
+                                                tokens.hover_fill,
+                                            );
+                                        }
+
+                                        let thumb_r = Rect::from_min_size(
+                                            egui::pos2(rr.left() + 6.0, rr.center().y - 18.0),
+                                            Vec2::new(64.0, 36.0),
+                                        );
+                                        ui.painter().rect_filled(
+                                            thumb_r,
+                                            CornerRadius::same(6),
+                                            tokens.field_fill,
+                                        );
+                                        if let Some(tex) = thumbnail_path(&it.fingerprint)
+                                            .as_ref()
+                                            .and_then(|p| textures.get_or_request(ui.ctx(), &it.fingerprint, Some(p)))
+                                        {
+                                            crate::design_tokens::paint_cover_image(
+                                                ui,
+                                                tex,
+                                                thumb_r,
+                                                CornerRadius::same(6),
+                                            );
+                                        } else {
+                                            ui.painter().text(
+                                                thumb_r.center(),
+                                                Align2::CENTER_CENTER,
+                                                it.title.chars().next().unwrap_or('▶').to_string(),
+                                                FontId::proportional(14.0),
+                                                tokens.text_secondary,
+                                            );
+                                        }
+
+                                        let btn_w = 88.0;
+                                        let btn_r = Rect::from_min_size(
+                                            egui::pos2(rr.right() - btn_w - 6.0, rr.center().y - 15.0),
+                                            Vec2::new(btn_w, 30.0),
+                                        );
+                                        let btn_resp = ui.interact(
+                                            btn_r,
+                                            ui.make_persistent_id(("fav_drop_btn", &it.fingerprint)),
+                                            Sense::click(),
+                                        );
+                                        if btn_resp.hovered() {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        let (btn_bg, btn_border, btn_fg, btn_lbl) = if starred {
+                                            (
+                                                if btn_resp.hovered() {
+                                                    tokens.accent.gamma_multiply(0.28)
+                                                } else {
+                                                    tokens.soft_accent
+                                                },
+                                                tokens.accent.gamma_multiply(0.55),
+                                                tokens.accent,
+                                                "★ Added",
+                                            )
+                                        } else {
+                                            (
+                                                if btn_resp.hovered() {
+                                                    tokens.accent
+                                                } else {
+                                                    tokens.control_track
+                                                },
+                                                if btn_resp.hovered() {
+                                                    tokens.accent
+                                                } else {
+                                                    tokens.card_border
+                                                },
+                                                if btn_resp.hovered() {
+                                                    crate::ui_kit::contrast_on_accent(tokens.accent)
+                                                } else {
+                                                    tokens.text_primary
+                                                },
+                                                "☆ Add",
+                                            )
+                                        };
+                                        ui.painter().rect(
+                                            btn_r,
+                                            CornerRadius::same(8),
+                                            btn_bg,
+                                            Stroke::new(1.0, btn_border),
+                                            StrokeKind::Inside,
+                                        );
+                                        ui.painter().text(
+                                            btn_r.center(),
+                                            Align2::CENTER_CENTER,
+                                            btn_lbl,
+                                            crate::cnx_theme::font_outfit_semibold(12.0),
+                                            btn_fg,
+                                        );
+                                        if btn_resp.clicked() {
+                                            *action = ShellAction::ToggleFavourite(
+                                                it.fingerprint.clone(),
+                                            );
+                                        }
+
+                                        let text_left = thumb_r.right() + 10.0;
+                                        let text_w = (btn_r.left() - 10.0 - text_left).max(60.0);
+                                        let disp_title = crate::shell::format_home_title(it);
+                                        let title_g = crate::ui_kit::layout_single_line_ellipsis(
+                                            ui.ctx(),
+                                            &disp_title,
+                                            crate::cnx_theme::font_outfit_semibold(13.0),
+                                            tokens.text_primary,
+                                            text_w,
+                                        );
+                                        ui.painter().galley(
+                                            egui::pos2(text_left, rr.top() + 8.0),
+                                            title_g,
+                                            tokens.text_primary,
+                                        );
+                                        let folder_str = std::path::Path::new(&it.file_path)
+                                            .parent()
+                                            .map(|p| p.display().to_string())
+                                            .unwrap_or_default();
+                                        let size_str = crate::shell::format_file_size(it.size_bytes);
+                                        let sub = if !folder_str.is_empty() && !size_str.is_empty() {
+                                            format!("{folder_str} · {size_str}")
+                                        } else if !size_str.is_empty() {
+                                            size_str
+                                        } else {
+                                            folder_str
+                                        };
+                                        let sub_g = crate::ui_kit::layout_single_line_ellipsis(
+                                            ui.ctx(),
+                                            &sub,
+                                            crate::cnx_theme::font_outfit_regular(11.5),
+                                            tokens.text_secondary,
+                                            text_w,
+                                        );
+                                        ui.painter().galley(
+                                            egui::pos2(text_left, rr.top() + 28.0),
+                                            sub_g,
+                                            tokens.text_secondary,
+                                        );
+
+                                        if idx + 1 < matches.len() {
+                                            ui.painter().hline(
+                                                (rr.left() + 6.0)..=(rr.right() - 6.0),
+                                                rr.bottom(),
+                                                Stroke::new(1.0, tokens.row_divider),
+                                            );
+                                        }
+                                    }
+                                });
+                        }
+                    });
+            });
+
+        if ui.input(|i| i.pointer.any_click())
+            && !pop_area.response.contains_pointer()
+            && !ui
+                .input(|i| i.pointer.interact_pos())
+                .is_some_and(|p| search_rect.contains(p))
+        {
+            state.favourites_dropdown_open = false;
+        }
+    }
+
+    fav_cards.len()
+}
+
+pub(crate) fn render_explorer_table_header(
+    ui: &mut Ui,
+    id_prefix: &str,
+    titles: &[&str],
+    widths: &mut [f32],
+    sort_col: &mut usize,
+    sort_asc: &mut bool,
+    total_table_w: f32,
+    tokens: &ShellTokens,
+) {
+    let (header_rect, _) = ui.allocate_exact_size(Vec2::new(total_table_w, 28.0), Sense::hover());
+    ui.painter()
+        .rect_filled(header_rect, CornerRadius::same(4), tokens.field_fill);
+
+    let mut col_x = header_rect.left();
+    for (i, &header_text) in titles.iter().enumerate() {
+        let col_w = widths[i];
+        let cell_rect = Rect::from_min_size(
+            egui::pos2(col_x, header_rect.top()),
+            Vec2::new((col_w - 6.0).max(20.0), header_rect.height()),
+        );
+        let cell_resp = ui.interact(
+            cell_rect,
+            ui.scope_id().with((id_prefix, "sort", i)),
+            Sense::click(),
+        );
+        let is_active = *sort_col == i;
+        if cell_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter()
+                .rect_filled(cell_rect, CornerRadius::ZERO, tokens.hover_fill);
+        } else if is_active {
+            ui.painter()
+                .rect_filled(cell_rect, CornerRadius::ZERO, tokens.selected_fill);
+        }
+
+        let galley = ui.painter().layout_no_wrap(
+            header_text.to_string(),
+            FontId::proportional(11.5),
+            if is_active {
+                tokens.text_primary
+            } else {
+                tokens.text_tertiary
+            },
+        );
+        let t_pos = egui::pos2(col_x + 10.0, header_rect.center().y - galley.size().y * 0.5);
+        let icon_x = t_pos.x + galley.size().x + 8.0;
+        ui.painter().galley(t_pos, galley, tokens.text_tertiary);
+        if is_active {
+            let cy = header_rect.center().y;
+            let dir = if *sort_asc { -1.0 } else { 1.0 };
+            ui.painter().line_segment(
+                [egui::pos2(icon_x - 3.5, cy - 1.5 * dir), egui::pos2(icon_x, cy + 2.0 * dir)],
+                Stroke::new(1.5, tokens.accent),
+            );
+            ui.painter().line_segment(
+                [egui::pos2(icon_x, cy + 2.0 * dir), egui::pos2(icon_x + 3.5, cy - 1.5 * dir)],
+                Stroke::new(1.5, tokens.accent),
+            );
+        }
+        if cell_resp.clicked() {
+            if *sort_col == i {
+                *sort_asc = !*sort_asc;
+            } else {
+                *sort_col = i;
+                *sort_asc = true;
+            }
+        }
+
+        let right_x = col_x + col_w;
+        ui.painter()
+            .vline(right_x, header_rect.y_range(), Stroke::new(1.0, tokens.divider));
+        let handle_rect =
+            Rect::from_x_y_ranges((right_x - 5.0)..=(right_x + 5.0), header_rect.y_range());
+        let handle_resp = ui.interact(
+            handle_rect,
+            ui.scope_id().with((id_prefix, "res", i)),
+            Sense::drag(),
+        );
+        if handle_resp.hovered() || handle_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            ui.painter()
+                .vline(right_x, header_rect.y_range(), Stroke::new(2.0, tokens.accent));
+        }
+        if handle_resp.dragged() {
+            widths[i] = (widths[i] + handle_resp.drag_delta().x).max(40.0);
+        }
+        col_x = right_x;
+    }
+}
+
 fn render_movie_grid(
     ui: &mut Ui,
     movies: &[MovieCardViewModel],
+    right_pad: f32,
     state: &mut ShellState,
     tokens: &ShellTokens,
     textures: &mut LruTextureCache,
     action: &mut ShellAction,
 ) {
+    if movies.is_empty() {
+        render_library_empty_state(ui, state, tokens, action);
+        return;
+    }
+
     if state.library_view == crate::view_models::ViewMode::List {
-        let avail_w = ui.available_width();
+        let avail_w = (ui.available_width() - right_pad).max(260.0);
         let total_table_w: f32 = state.movie_list_col_widths.iter().sum::<f32>().max(avail_w);
-
-        // Windows Explorer-like Table Header with interactive draggable dividers
-        let header_titles = ["Name", "Date", "Type", "Size", "Length", "Quality", "Last Played", "Time Spent", "Skips"];
-        let (header_rect, _) = ui.allocate_exact_size(Vec2::new(total_table_w, 28.0), Sense::hover());
-        ui.painter().rect_filled(header_rect, CornerRadius::ZERO, tokens.field_fill);
-
-        let mut col_x = header_rect.left();
-        for i in 0..9 {
-            let col_w = state.movie_list_col_widths[i];
-            let header_text = header_titles[i];
-            let cell_rect = Rect::from_min_size(
-                Pos2::new(col_x, header_rect.top()),
-                Vec2::new((col_w - 6.0).max(20.0), header_rect.height()),
-            );
-            let cell_resp = ui.interact(cell_rect, ui.scope_id().with(("movie_col_sort", i)), Sense::click());
-            let is_active = state.list_sort_col == i;
-            if cell_resp.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                ui.painter().rect_filled(cell_rect, CornerRadius::ZERO, tokens.hover_fill);
-            } else if is_active {
-                ui.painter().rect_filled(cell_rect, CornerRadius::ZERO, tokens.selected_fill);
-            }
-
-            let galley = ui.painter().layout_no_wrap(
-                header_text.to_string(),
-                FontId::proportional(11.5),
-                if is_active { Color32::WHITE } else { tokens.text_tertiary },
-            );
-            let t_pos = Pos2::new(col_x + 10.0, header_rect.center().y - galley.size().y * 0.5);
-            let icon_x = t_pos.x + galley.size().x + 8.0;
-            ui.painter().galley(t_pos, galley, tokens.text_tertiary);
-            if is_active {
-                let cy = header_rect.center().y;
-                let dir = if state.list_sort_asc { -1.0 } else { 1.0 };
-                ui.painter().line_segment(
-                    [Pos2::new(icon_x - 3.5, cy - 1.5 * dir), Pos2::new(icon_x, cy + 2.0 * dir)],
-                    Stroke::new(1.5, tokens.accent),
-                );
-                ui.painter().line_segment(
-                    [Pos2::new(icon_x, cy + 2.0 * dir), Pos2::new(icon_x + 3.5, cy - 1.5 * dir)],
-                    Stroke::new(1.5, tokens.accent),
-                );
-            }
-            if cell_resp.clicked() {
-                if state.list_sort_col == i {
-                    state.list_sort_asc = !state.list_sort_asc;
-                } else {
-                    state.list_sort_col = i;
-                    state.list_sort_asc = true;
-                }
-            }
-
-            let right_x = col_x + col_w;
-            ui.painter().vline(right_x, header_rect.y_range(), Stroke::new(1.0, tokens.divider));
-
-            // Resize handle on divider (drag left/right to resize column)
-            let handle_rect = Rect::from_x_y_ranges((right_x - 5.0)..=(right_x + 5.0), header_rect.y_range());
-            let handle_resp = ui.interact(handle_rect, ui.scope_id().with(("col_res_movie", i)), Sense::drag());
-            if handle_resp.hovered() || handle_resp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                ui.painter().vline(right_x, header_rect.y_range(), Stroke::new(2.0, tokens.accent));
-            }
-            if handle_resp.dragged() {
-                let delta = handle_resp.drag_delta().x;
-                state.movie_list_col_widths[i] = (state.movie_list_col_widths[i] + delta).max(40.0);
-            }
-
-            col_x = right_x;
-        }
-
-        ui.add_space(2.0);
+        let header_titles = [
+            "Name",
+            "Date",
+            "Type",
+            "Size",
+            "Length",
+            "Quality",
+            "Last Played",
+            "Time Spent",
+            "Skips",
+        ];
 
         let mut sorted_movies: Vec<&MovieCardViewModel> = movies.iter().collect();
         sorted_movies.sort_by(|a, b| {
             let ord = match state.list_sort_col {
-                0 => a.display_title.to_lowercase().cmp(&b.display_title.to_lowercase()),
+                0 => valor_core::path_utils::natural_cmp(&a.display_title, &b.display_title),
                 1 => a.created_at.cmp(&b.created_at),
                 2 => {
-                    let ea = std::path::Path::new(&a.primary_file_path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-                    let eb = std::path::Path::new(&b.primary_file_path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                    let ea = std::path::Path::new(&a.primary_file_path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let eb = std::path::Path::new(&b.primary_file_path)
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
                     ea.cmp(&eb)
                 }
-                3 => a.versions.first().map(|v| v.size_bytes).unwrap_or(0).cmp(&b.versions.first().map(|v| v.size_bytes).unwrap_or(0)),
+                3 => a
+                    .versions
+                    .first()
+                    .map(|v| v.size_bytes)
+                    .unwrap_or(0)
+                    .cmp(&b.versions.first().map(|v| v.size_bytes).unwrap_or(0)),
                 4 => a.duration_secs.total_cmp(&b.duration_secs),
                 5 => a.height.unwrap_or(0).cmp(&b.height.unwrap_or(0)),
                 6 => {
-                    let ta = state.media_telemetry.get(&a.primary_fingerprint).and_then(|t| t.last_played_at);
-                    let tb = state.media_telemetry.get(&b.primary_fingerprint).and_then(|t| t.last_played_at);
+                    let ta = state
+                        .media_telemetry
+                        .get(&a.primary_fingerprint)
+                        .and_then(|t| t.last_played_at);
+                    let tb = state
+                        .media_telemetry
+                        .get(&b.primary_fingerprint)
+                        .and_then(|t| t.last_played_at);
                     ta.cmp(&tb)
                 }
                 7 => {
-                    let sa = state.media_telemetry.get(&a.primary_fingerprint).map(|t| t.time_spent_secs).unwrap_or(0.0);
-                    let sb = state.media_telemetry.get(&b.primary_fingerprint).map(|t| t.time_spent_secs).unwrap_or(0.0);
+                    let sa = state
+                        .media_telemetry
+                        .get(&a.primary_fingerprint)
+                        .map(|t| t.time_spent_secs)
+                        .unwrap_or(0.0);
+                    let sb = state
+                        .media_telemetry
+                        .get(&b.primary_fingerprint)
+                        .map(|t| t.time_spent_secs)
+                        .unwrap_or(0.0);
                     sa.total_cmp(&sb)
                 }
                 8 => {
-                    let ka = state.media_telemetry.get(&a.primary_fingerprint).map(|t| t.skips_used).unwrap_or(0);
-                    let kb = state.media_telemetry.get(&b.primary_fingerprint).map(|t| t.skips_used).unwrap_or(0);
+                    let ka = state
+                        .media_telemetry
+                        .get(&a.primary_fingerprint)
+                        .map(|t| t.skips_used)
+                        .unwrap_or(0);
+                    let kb = state
+                        .media_telemetry
+                        .get(&b.primary_fingerprint)
+                        .map(|t| t.skips_used)
+                        .unwrap_or(0);
                     ka.cmp(&kb)
                 }
                 _ => std::cmp::Ordering::Equal,
@@ -936,167 +1807,226 @@ fn render_movie_grid(
             if state.list_sort_asc { ord } else { ord.reverse() }
         });
 
-        // Table Rows (Windows Explorer style: clickable rows, play button removed)
-        egui::ScrollArea::both()
-            .id_salt("library_movie_list_table")
+        egui::ScrollArea::horizontal()
+            .id_salt("library_movie_list_hscroll")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                for movie in sorted_movies {
-                    let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(total_table_w, 32.0), Sense::click());
-                    let hover = row_resp.hovered();
-                    if hover {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_filled(row_rect, CornerRadius::same(3), tokens.hover_fill);
-                    }
+                ui.set_min_width(total_table_w);
+                render_explorer_table_header(
+                    ui,
+                    "lib_movie_col",
+                    &header_titles,
+                    &mut state.movie_list_col_widths,
+                    &mut state.list_sort_col,
+                    &mut state.list_sort_asc,
+                    total_table_w,
+                    tokens,
+                );
+                ui.add_space(2.0);
+                crate::ui_helpers::slim_vscroll_rows(
+                    ui,
+                    "library_movie_list_table",
+                    32.0,
+                    sorted_movies.len(),
+                    |ui, visible| {
+                        let w = &state.movie_list_col_widths;
+                        for (idx, movie) in sorted_movies
+                            .iter()
+                            .enumerate()
+                            .skip(visible.start)
+                            .take(visible.len())
+                        {
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                Vec2::new(total_table_w, 30.0),
+                                Sense::click(),
+                            );
+                            let hover = row_resp.hovered();
+                            if hover {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter()
+                                    .rect_filled(row_rect, CornerRadius::same(3), tokens.hover_fill);
+                            } else if idx % 2 == 1 {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    CornerRadius::same(3),
+                                    Color32::from_white_alpha(4),
+                                );
+                            }
 
-                    let mut rx = row_rect.left();
+                            let mut rx = row_rect.left();
+                            let ext = std::path::Path::new(&movie.primary_file_path)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("MKV")
+                                .to_ascii_uppercase();
+                            let size_bytes = movie.versions.first().map(|v| v.size_bytes).unwrap_or(0);
+                            let size_str = if size_bytes > 0 {
+                                crate::shell::format_file_size(size_bytes)
+                            } else {
+                                "-".into()
+                            };
+                            let dur_str = if movie.duration_secs > 1.0 {
+                                crate::shell::format_gallery_duration(movie.duration_secs)
+                            } else {
+                                "-".into()
+                            };
+                            let (qual, qual_col) = match movie.height.unwrap_or(0) {
+                                h if h >= 2160 => ("4K", Color32::from_rgb(251, 191, 36)),
+                                h if h >= 1080 => ("1080p", Color32::from_rgb(96, 165, 250)),
+                                h if h >= 720 => ("720p", Color32::from_rgb(45, 212, 191)),
+                                h if h > 0 => ("SD", tokens.text_secondary),
+                                _ => ("-", tokens.text_tertiary),
+                            };
+                            let type_col = match ext.as_str() {
+                                "MKV" => Color32::from_rgb(96, 165, 250),
+                                "MP4" | "M4V" => Color32::from_rgb(74, 222, 128),
+                                "AVI" | "WMV" | "MOV" => Color32::from_rgb(251, 191, 36),
+                                _ => tokens.text_secondary,
+                            };
+                            let tele = state.media_telemetry.get(&movie.primary_fingerprint);
+                            let last_played = tele
+                                .and_then(|t| t.last_played_at)
+                                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                                .unwrap_or_else(|| "-".to_string());
+                            let time_secs = tele.map(|t| t.time_spent_secs as u64).unwrap_or(0);
+                            let time_spent = if time_secs >= 60 {
+                                format!("{}m", time_secs / 60)
+                            } else if time_secs > 0 {
+                                format!("{time_secs}s")
+                            } else {
+                                "-".to_string()
+                            };
+                            let skips_cnt = tele.map(|t| t.skips_used).unwrap_or(0);
+                            let skips = skips_cnt.to_string();
+                            let date_str = movie.created_at.format("%Y-%m-%d").to_string();
 
-                    // Column 0: Name (with icon)
-                    let col0_w = state.movie_list_col_widths[0];
-                    let icon_color = title_color(&movie.display_title, tokens);
-                    let icon_rect = Rect::from_center_size(Pos2::new(rx + 16.0, row_rect.center().y), Vec2::splat(18.0));
-                    ui.painter().rect_filled(icon_rect, CornerRadius::same(3), icon_color);
-                    ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, title_letter(&movie.display_title), FontId::proportional(10.0), Color32::WHITE);
+                            let icon_rect = Rect::from_center_size(
+                                egui::pos2(rx + 15.0, row_rect.center().y),
+                                Vec2::splat(17.0),
+                            );
+                            ui.painter().rect_filled(
+                                icon_rect,
+                                CornerRadius::same(3),
+                                title_color(&movie.display_title, tokens),
+                            );
+                            ui.painter().text(
+                                icon_rect.center(),
+                                Align2::CENTER_CENTER,
+                                title_letter(&movie.display_title),
+                                FontId::proportional(9.5),
+                                Color32::WHITE,
+                            );
+                            let disp_title = truncate_text(
+                                ui,
+                                &movie.display_title,
+                                FontId::proportional(13.0),
+                                (w[0] - 40.0).max(16.0),
+                            );
+                            ui.painter().text(
+                                egui::pos2(rx + 32.0, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                disp_title,
+                                FontId::proportional(13.0),
+                                if hover { tokens.accent } else { tokens.text_primary },
+                            );
+                            rx += w[0];
 
-                    let title_text_pos = Pos2::new(rx + 32.0, row_rect.center().y);
-                    let title_font = FontId::proportional(13.0);
-                    let max_t_w = (col0_w - 40.0).max(10.0);
-                    let disp_title = truncate_text(ui, &movie.display_title, title_font.clone(), max_t_w);
-                    ui.painter().text(title_text_pos, Align2::LEFT_CENTER, disp_title, title_font, if hover { tokens.accent } else { tokens.text_primary });
+                            let cells: [(&str, Color32); 8] = [
+                                (&date_str, tokens.text_secondary),
+                                (&ext, type_col),
+                                (&size_str, tokens.text_secondary),
+                                (&dur_str, tokens.text_secondary),
+                                (qual, qual_col),
+                                (&last_played, tokens.text_secondary),
+                                (
+                                    &time_spent,
+                                    if time_secs > 0 {
+                                        Color32::from_rgb(74, 222, 128)
+                                    } else {
+                                        tokens.text_tertiary
+                                    },
+                                ),
+                                (
+                                    &skips,
+                                    if skips_cnt > 0 {
+                                        Color32::from_rgb(251, 191, 36)
+                                    } else {
+                                        tokens.text_tertiary
+                                    },
+                                ),
+                            ];
+                            for (ci, (val, col)) in cells.iter().enumerate() {
+                                let cw = w[ci + 1];
+                                ui.painter().vline(
+                                    rx,
+                                    row_rect.y_range(),
+                                    Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
+                                );
+                                let txt = truncate_text(
+                                    ui,
+                                    val,
+                                    FontId::proportional(12.0),
+                                    (cw - 14.0).max(10.0),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rx + 9.0, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    txt,
+                                    FontId::proportional(12.0),
+                                    *col,
+                                );
+                                rx += cw;
+                            }
+                            ui.painter().hline(
+                                row_rect.x_range(),
+                                row_rect.bottom(),
+                                Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
+                            );
 
-                    rx += col0_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 1: Date
-                    let col1_w = state.movie_list_col_widths[1];
-                    let date_str = if movie.created_at.timestamp() > 86400 {
-                        movie.created_at.with_timezone(&chrono::Local).format("%m/%d/%Y %I:%M %p").to_string()
-                    } else if let Some(y) = movie.year {
-                        y.to_string()
-                    } else {
-                        "--".to_string()
-                    };
-                    let disp_date = truncate_text(ui, &date_str, FontId::proportional(12.0), (col1_w - 16.0).max(10.0));
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, disp_date, FontId::proportional(12.0), tokens.text_secondary);
-
-                    rx += col1_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 2: Type (Format)
-                    let col2_w = state.movie_list_col_widths[2];
-                    let ext = std::path::Path::new(&movie.primary_file_path)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .unwrap_or("MKV")
-                        .to_uppercase();
-                    let type_str = format!("{ext} Video File");
-                    let disp_type = truncate_text(ui, &type_str, FontId::proportional(11.5), (col2_w - 16.0).max(10.0));
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, disp_type, FontId::proportional(11.5), tokens.text_secondary);
-
-                    rx += col2_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 3: Size
-                    let col3_w = state.movie_list_col_widths[3];
-                    let size_str = if let Some(v) = movie.versions.first() {
-                        crate::shell::format_file_size(v.size_bytes)
-                    } else {
-                        String::new()
-                    };
-                    let disp_size = truncate_text(ui, &size_str, FontId::proportional(12.0), (col3_w - 16.0).max(10.0));
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, disp_size, FontId::proportional(12.0), tokens.text_secondary);
-
-                    rx += col3_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 4: Length (Duration)
-                    let col4_w = state.movie_list_col_widths[4];
-                    let dur_str = format_hms(movie.duration_secs);
-                    let disp_dur = truncate_text(ui, &dur_str, FontId::proportional(12.0), (col4_w - 16.0).max(10.0));
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, disp_dur, FontId::proportional(12.0), tokens.text_secondary);
-
-                    rx += col4_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 5: Quality
-                    let col5_w = state.movie_list_col_widths[5];
-                    let res_str = movie.height.map(|h| format!("{h}p")).unwrap_or_else(|| "HD".into());
-                    let disp_res = truncate_text(ui, &res_str, FontId::proportional(12.0), (col5_w - 16.0).max(10.0));
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, disp_res, FontId::proportional(12.0), tokens.text_secondary);
-                    rx += col5_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    let tele = state.media_telemetry.get(&movie.primary_fingerprint);
-                    // Column 6: Last Played
-                    let col6_w = state.movie_list_col_widths[6];
-                    let last_txt = tele
-                        .and_then(|t| t.last_played_at)
-                        .map(|dt| dt.with_timezone(&chrono::Local).format("%m/%d %I:%M %p").to_string())
-                        .unwrap_or_else(|| "--".to_string());
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, &last_txt, FontId::proportional(11.5), tokens.text_secondary);
-                    rx += col6_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 7: Time Spent
-                    let col7_w = state.movie_list_col_widths[7];
-                    let spent_secs = tele.map(|t| t.time_spent_secs).unwrap_or(0.0);
-                    let spent_txt = if spent_secs >= 60.0 {
-                        format!("{}m {:02}s", (spent_secs / 60.0) as u64, (spent_secs as u64) % 60)
-                    } else if spent_secs >= 1.0 {
-                        format!("{}s", spent_secs as u64)
-                    } else {
-                        "--".to_string()
-                    };
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, &spent_txt, FontId::proportional(11.5), tokens.text_secondary);
-                    rx += col7_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 8: Skips
-                    let skips_txt = tele.map(|t| t.skips_used.to_string()).unwrap_or_else(|| "0".to_string());
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, &skips_txt, FontId::proportional(11.5), tokens.text_secondary);
-
-                    // Clicking row plays media; right-click opens context menu
-                    if row_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if row_resp.clicked() {
-                        *action = ShellAction::PlayMedia(std::path::PathBuf::from(&movie.primary_file_path));
-                    }
-                    attach_media_context_menu(
-                        &row_resp,
-                        &movie.primary_file_path,
-                        &movie.primary_fingerprint,
-                        &mut state.selected_media_info,
-                        action,
-                    );
-
-                    // Bottom divider line
-                    ui.painter().hline(row_rect.x_range(), row_rect.bottom(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-                }
+                            if row_resp.clicked() {
+                                *action = ShellAction::PlayMedia(std::path::PathBuf::from(
+                                    &movie.primary_file_path,
+                                ));
+                            }
+                            attach_media_context_menu(
+                                &row_resp,
+                                &movie.primary_file_path,
+                                &movie.primary_fingerprint,
+                                &mut state.selected_media_info,
+                                action,
+                            );
+                        }
+                    },
+                );
             });
         return;
     }
+
     let avail_w = ui.available_width();
-    let gap = 20.0;
-    let target_w = 260.0;
-    let columns = (((avail_w + gap) / (target_w + gap)).floor() as usize).max(1);
-    let card_w = ((avail_w - (columns - 1) as f32 * gap) / columns as f32).clamp(240.0, 320.0);
+    let grid_w = (avail_w - right_pad).max(190.0);
+    let gap = 16.0;
+    let min_w = 190.0;
+    let columns = (((grid_w + gap) / (min_w + gap)).floor() as usize).max(1);
+    let card_w = ((grid_w - (columns - 1) as f32 * gap) / columns as f32).clamp(190.0, 400.0);
     let poster_h = (card_w / 16.0 * 9.0).round();
     let row_h = poster_h + 74.0;
     let rows = movies.len().div_ceil(columns);
+    let total_rows = if rows > 0 { rows + 1 } else { 0 };
 
-    let mouse_on_window = ui.ctx().input(|i| i.pointer.latest_pos().is_some());
-    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::floating();
-    egui::ScrollArea::vertical()
-        .id_salt("library_movie_grid")
-        .auto_shrink([false; 2])
-        .scroll_bar_visibility(if mouse_on_window {
-            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-        } else {
-            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-        })
-        .show_rows(ui, row_h + gap, rows, |ui, visible| {
-            for row in visible {
+    crate::ui_helpers::slim_vscroll_rows(
+        ui,
+        "library_movie_grid",
+        row_h + gap,
+        total_rows,
+        |ui, visible| {
+            let page_rows = visible.len().max(1);
+            let prefetch_end_row = (visible.end + page_rows).min(rows);
+            let prefetch_start_row = visible.start.saturating_sub(page_rows);
+            for row in visible.clone() {
+                if row >= rows {
+                    ui.allocate_space(Vec2::new(grid_w, 48.0));
+                    continue;
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for movie in movies.iter().skip(row * columns).take(columns) {
@@ -1153,6 +2083,17 @@ fn render_movie_grid(
                 });
                 ui.add_space(gap);
             }
+            let mut prefetch_list: Vec<(&str, PathBuf)> = Vec::new();
+            for row in (visible.end..prefetch_end_row).chain((prefetch_start_row..visible.start).rev()) {
+                for movie in movies.iter().skip(row * columns).take(columns) {
+                    if let Some(p) = thumbnail_path(&movie.primary_fingerprint) {
+                        prefetch_list.push((movie.primary_fingerprint.as_str(), p));
+                    }
+                }
+            }
+            if !prefetch_list.is_empty() {
+                textures.prefetch(ui.ctx(), &prefetch_list);
+            }
         });
 }
 
@@ -1169,7 +2110,6 @@ fn render_timeline_scrubber(
     let center_x = rect.center().x;
     let top_y = rect.top() + 10.0;
 
-    // Up arrow ▲ - click to reset year filter
     let up_rect = Rect::from_center_size(egui::pos2(center_x, top_y), Vec2::splat(18.0));
     let up_resp = ui.interact(up_rect, ui.scope_id().with("timeline_up_arrow"), Sense::click());
     if up_resp.clicked() {
@@ -1212,7 +2152,6 @@ fn render_timeline_scrubber(
             tokens.text_secondary
         };
 
-        // Year text
         ui.painter().text(
             year_rect.center(),
             Align2::CENTER_CENTER,
@@ -1221,7 +2160,6 @@ fn render_timeline_scrubber(
             color,
         );
 
-        // Active underline indicator
         if is_selected || (i == 0 && state.timeline_year.is_none()) {
             ui.painter().line_segment(
                 [
@@ -1232,7 +2170,6 @@ fn render_timeline_scrubber(
             );
         }
 
-        // Dots between years
         if i + 1 < years.len() && step >= 24.0 {
             let dot_y1 = y + step * 0.35;
             let dot_y2 = y + step * 0.65;
@@ -1240,7 +2177,6 @@ fn render_timeline_scrubber(
             ui.painter().circle_filled(egui::pos2(center_x, dot_y2), 1.5, tokens.text_muted);
         }
 
-        // Floating tooltip bubble when hovered
         if hover {
             let bubble_rect = Rect::from_min_size(
                 egui::pos2(year_rect.left() - 88.0, year_rect.center().y - 12.0),
@@ -1268,7 +2204,6 @@ fn render_timeline_scrubber(
         }
     }
 
-    // Down arrow ▼
     let down_rect = Rect::from_center_size(egui::pos2(center_x, rect.bottom() - 15.0), Vec2::splat(18.0));
     ui.painter().text(
         down_rect.center(),
@@ -1282,151 +2217,213 @@ fn render_timeline_scrubber(
 fn render_series_grid(
     ui: &mut Ui,
     series: &[SeriesCardViewModel],
+    right_pad: f32,
     tokens: &ShellTokens,
     state: &mut ShellState,
     textures: &mut LruTextureCache,
     _action: &mut ShellAction,
 ) {
+    if series.is_empty() {
+        render_library_empty_state(ui, state, tokens, _action);
+        return;
+    }
+
     if state.library_view == crate::view_models::ViewMode::List {
-        let avail_w = ui.available_width();
+        let avail_w = (ui.available_width() - right_pad).max(260.0);
         let total_table_w: f32 = state.series_list_col_widths.iter().sum::<f32>().max(avail_w);
-
-        // Windows Explorer-like Table Header with interactive draggable dividers
         let header_titles = ["Name", "Seasons", "Episodes", "Status", "Year"];
-        let (header_rect, _) = ui.allocate_exact_size(Vec2::new(total_table_w, 28.0), Sense::hover());
-        ui.painter().rect_filled(header_rect, CornerRadius::same(4), tokens.field_fill);
 
-        let mut col_x = header_rect.left();
-        for i in 0..5 {
-            let col_w = state.series_list_col_widths[i];
-            let header_text = header_titles[i];
+        let mut sorted_series: Vec<&SeriesCardViewModel> = series.iter().collect();
+        sorted_series.sort_by(|a, b| {
+            let ord = match state.list_sort_col {
+                1 => a.season_count.cmp(&b.season_count),
+                2 => a.episode_count.cmp(&b.episode_count),
+                3 => a
+                    .episode_count
+                    .saturating_sub(a.watched_count)
+                    .cmp(&b.episode_count.saturating_sub(b.watched_count)),
+                4 => a.year.unwrap_or(0).cmp(&b.year.unwrap_or(0)),
+                _ => valor_core::path_utils::natural_cmp(&a.title, &b.title),
+            };
+            if state.list_sort_asc { ord } else { ord.reverse() }
+        });
 
-            ui.painter().text(
-                Pos2::new(col_x + 10.0, header_rect.center().y),
-                Align2::LEFT_CENTER,
-                header_text,
-                FontId::proportional(11.5),
-                tokens.text_tertiary,
-            );
-
-            let right_x = col_x + col_w;
-            ui.painter().vline(right_x, header_rect.y_range(), Stroke::new(1.0, tokens.divider));
-
-            // Resize handle on divider (drag left/right to resize column)
-            let handle_rect = Rect::from_x_y_ranges((right_x - 5.0)..=(right_x + 5.0), header_rect.y_range());
-            let handle_resp = ui.interact(handle_rect, ui.scope_id().with(("col_res_series", i)), Sense::drag());
-            if handle_resp.hovered() || handle_resp.dragged() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-                ui.painter().vline(right_x, header_rect.y_range(), Stroke::new(2.0, tokens.accent));
-            }
-            if handle_resp.dragged() {
-                let delta = handle_resp.drag_delta().x;
-                state.series_list_col_widths[i] = (state.series_list_col_widths[i] + delta).max(40.0);
-            }
-
-            col_x = right_x;
-        }
-
-        ui.add_space(2.0);
-
-        // Table Rows (Windows Explorer style: clickable rows, play button removed)
-        egui::ScrollArea::both()
-            .id_salt("library_series_list_table")
+        egui::ScrollArea::horizontal()
+            .id_salt("library_series_list_hscroll")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                for item in series {
-                    let (row_rect, row_resp) = ui.allocate_exact_size(Vec2::new(total_table_w, 32.0), Sense::click());
-                    let hover = row_resp.hovered();
-                    if hover {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        ui.painter().rect_filled(row_rect, CornerRadius::same(3), tokens.hover_fill);
-                    }
+                ui.set_min_width(total_table_w);
+                render_explorer_table_header(
+                    ui,
+                    "lib_series_col",
+                    &header_titles,
+                    &mut state.series_list_col_widths,
+                    &mut state.list_sort_col,
+                    &mut state.list_sort_asc,
+                    total_table_w,
+                    tokens,
+                );
+                ui.add_space(2.0);
+                crate::ui_helpers::slim_vscroll_rows(
+                    ui,
+                    "library_series_list_table",
+                    32.0,
+                    sorted_series.len(),
+                    |ui, visible| {
+                        let w = &state.series_list_col_widths;
+                        for (idx, item) in sorted_series
+                            .iter()
+                            .enumerate()
+                            .skip(visible.start)
+                            .take(visible.len())
+                        {
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                Vec2::new(total_table_w, 30.0),
+                                Sense::click(),
+                            );
+                            let hover = row_resp.hovered();
+                            if hover {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter()
+                                    .rect_filled(row_rect, CornerRadius::same(3), tokens.hover_fill);
+                            } else if idx % 2 == 1 {
+                                ui.painter().rect_filled(
+                                    row_rect,
+                                    CornerRadius::same(3),
+                                    Color32::from_white_alpha(4),
+                                );
+                            }
 
-                    let mut rx = row_rect.left();
+                            let mut rx = row_rect.left();
+                            let icon_rect = Rect::from_center_size(
+                                egui::pos2(rx + 15.0, row_rect.center().y),
+                                Vec2::splat(17.0),
+                            );
+                            ui.painter().rect_filled(
+                                icon_rect,
+                                CornerRadius::same(3),
+                                title_color(&item.title, tokens),
+                            );
+                            ui.painter().text(
+                                icon_rect.center(),
+                                Align2::CENTER_CENTER,
+                                title_letter(&item.title),
+                                FontId::proportional(9.5),
+                                Color32::WHITE,
+                            );
+                            let disp_title = truncate_text(
+                                ui,
+                                &item.title,
+                                FontId::proportional(13.0),
+                                (w[0] - 40.0).max(16.0),
+                            );
+                            ui.painter().text(
+                                egui::pos2(rx + 32.0, row_rect.center().y),
+                                Align2::LEFT_CENTER,
+                                disp_title,
+                                FontId::proportional(13.0),
+                                if hover { tokens.accent } else { tokens.text_primary },
+                            );
+                            rx += w[0];
 
-                    // Column 0: Name (with icon)
-                    let col0_w = state.series_list_col_widths[0];
-                    let icon_color = title_color(&item.title, tokens);
-                    let icon_rect = Rect::from_center_size(Pos2::new(rx + 16.0, row_rect.center().y), Vec2::splat(18.0));
-                    ui.painter().rect_filled(icon_rect, CornerRadius::same(3), icon_color);
-                    ui.painter().text(icon_rect.center(), Align2::CENTER_CENTER, title_letter(&item.title), FontId::proportional(10.0), Color32::WHITE);
+                            let seasons_str = format!(
+                                "{} Season{}",
+                                item.season_count,
+                                if item.season_count == 1 { "" } else { "s" }
+                            );
+                            let eps_str = format!("{} Eps", item.episode_count);
+                            let unwatched = item.episode_count.saturating_sub(item.watched_count);
+                            let status_str = if item.is_completed {
+                                "Completed".into()
+                            } else if unwatched > 0 {
+                                format!("{unwatched} left")
+                            } else {
+                                "All watched".into()
+                            };
+                            let year_str = item
+                                .year
+                                .filter(|&y| y > 0)
+                                .map(|y| y.to_string())
+                                .unwrap_or_else(|| "-".into());
 
-                    let title_text_pos = Pos2::new(rx + 32.0, row_rect.center().y);
-                    let title_font = FontId::proportional(13.0);
-                    let max_t_w = (col0_w - 40.0).max(10.0);
-                    let disp_title = truncate_text(ui, &item.title, title_font.clone(), max_t_w);
-                    ui.painter().text(title_text_pos, Align2::LEFT_CENTER, disp_title, title_font, if hover { tokens.accent } else { tokens.text_primary });
+                            let cells: [(&str, Color32); 4] = [
+                                (&seasons_str, tokens.text_secondary),
+                                (&eps_str, tokens.text_secondary),
+                                (&status_str, if unwatched > 0 { tokens.accent } else { tokens.success }),
+                                (&year_str, tokens.text_tertiary),
+                            ];
+                            for (ci, (val, col)) in cells.iter().enumerate() {
+                                let cw = w[ci + 1];
+                                ui.painter().vline(
+                                    rx,
+                                    row_rect.y_range(),
+                                    Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
+                                );
+                                let txt = truncate_text(
+                                    ui,
+                                    val,
+                                    FontId::proportional(12.0),
+                                    (cw - 14.0).max(10.0),
+                                );
+                                ui.painter().text(
+                                    egui::pos2(rx + 9.0, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    txt,
+                                    FontId::proportional(12.0),
+                                    *col,
+                                );
+                                rx += cw;
+                            }
+                            ui.painter().hline(
+                                row_rect.x_range(),
+                                row_rect.bottom(),
+                                Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
+                            );
 
-                    rx += col0_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 1: Seasons
-                    let col1_w = state.series_list_col_widths[1];
-                    let seasons_str = format!("{} Season{}", item.season_count, if item.season_count == 1 { "" } else { "s" });
-                    let disp_seasons = truncate_text(ui, &seasons_str, FontId::proportional(12.0), (col1_w - 16.0).max(10.0));
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, disp_seasons, FontId::proportional(12.0), tokens.text_secondary);
-
-                    rx += col1_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 2: Episodes
-                    let col2_w = state.series_list_col_widths[2];
-                    let eps_str = format!("{} Eps", item.episode_count);
-                    let disp_eps = truncate_text(ui, &eps_str, FontId::proportional(12.0), (col2_w - 16.0).max(10.0));
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, disp_eps, FontId::proportional(12.0), tokens.text_secondary);
-
-                    rx += col2_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 3: Status / Unwatched
-                    let col3_w = state.series_list_col_widths[3];
-                    let unwatched = item.episode_count.saturating_sub(item.watched_count);
-                    let status_str = if item.is_completed { "Completed".into() } else if unwatched > 0 { format!("{unwatched} left") } else { "All watched".into() };
-                    let disp_status = truncate_text(ui, &status_str, FontId::proportional(12.0), (col3_w - 16.0).max(10.0));
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, disp_status, FontId::proportional(12.0), if unwatched > 0 { tokens.accent } else { tokens.success });
-
-                    rx += col3_w;
-                    ui.painter().vline(rx, row_rect.y_range(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-
-                    // Column 4: Year
-                    let col4_w = state.series_list_col_widths[4];
-                    let year_str = item.year.map(|y| y.to_string()).unwrap_or_else(|| "--".into());
-                    let disp_year = truncate_text(ui, &year_str, FontId::proportional(12.0), (col4_w - 16.0).max(10.0));
-                    ui.painter().text(Pos2::new(rx + 10.0, row_rect.center().y), Align2::LEFT_CENTER, disp_year, FontId::proportional(12.0), tokens.text_muted);
-
-                    // Row interaction (play button removed)
-                    if row_resp.clicked() {
-                        state.selected_series = Some(item.series_key.clone());
-                    }
-
-                    // Bottom divider line
-                    ui.painter().hline(row_rect.x_range(), row_rect.bottom(), Stroke::new(1.0, tokens.divider.gamma_multiply(0.4)));
-                }
+                            if row_resp.clicked() {
+                                state.selected_series = Some(item.series_key.clone());
+                            }
+                            if let Some(ep) = item.next_episode_item.as_ref().or_else(|| item.episodes.first()) {
+                                attach_media_context_menu(
+                                    &row_resp,
+                                    &ep.file_path,
+                                    &ep.fingerprint,
+                                    &mut state.selected_media_info,
+                                    _action,
+                                );
+                            }
+                        }
+                    },
+                );
             });
         return;
     }
 
     let avail_w = ui.available_width();
-    let gap = 20.0;
-    let target_w = 260.0;
-    let columns = (((avail_w + gap) / (target_w + gap)).floor() as usize).max(1);
-    let card_w = ((avail_w - (columns - 1) as f32 * gap) / columns as f32).clamp(240.0, 320.0);
+    let grid_w = (avail_w - right_pad).max(190.0);
+    let gap = 16.0;
+    let min_w = 190.0;
+    let columns = (((grid_w + gap) / (min_w + gap)).floor() as usize).max(1);
+    let card_w = ((grid_w - (columns - 1) as f32 * gap) / columns as f32).clamp(190.0, 400.0);
     let card_h = (card_w / 16.0 * 9.0).round();
     let rows = series.len().div_ceil(columns);
+    let total_rows = if rows > 0 { rows + 1 } else { 0 };
     let row_pitch = card_h + 74.0;
 
-    let mouse_on_window = ui.ctx().input(|i| i.pointer.latest_pos().is_some());
-    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::floating();
-    egui::ScrollArea::vertical()
-        .id_salt("library_series_grid")
-        .auto_shrink([false; 2])
-        .scroll_bar_visibility(if mouse_on_window {
-            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-        } else {
-            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-        })
-        .show_rows(ui, row_pitch, rows, |ui, visible| {
-            for row in visible {
+    crate::ui_helpers::slim_vscroll_rows(
+        ui,
+        "library_series_grid",
+        row_pitch,
+        total_rows,
+        |ui, visible| {
+            let page_rows = visible.len().max(1);
+            let prefetch_end_row = (visible.end + page_rows).min(rows);
+            let prefetch_start_row = visible.start.saturating_sub(page_rows);
+            for row in visible.clone() {
+                if row >= rows {
+                    ui.allocate_space(Vec2::new(grid_w, 48.0));
+                    continue;
+                }
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for item in series.iter().skip(row * columns).take(columns) {
@@ -1448,59 +2445,65 @@ fn render_series_grid(
                                 );
                             }
 
-                            let thumb_path = thumbnail_path(&item.primary_fingerprint);
+                            let tmdb_poster = state
+                                .tmdb_series_cache
+                                .get(&item.series_key)
+                                .and_then(|i| i.poster_path.clone());
+                            let (tex_key, thumb_path) = if let Some(p) = tmdb_poster {
+                                (format!("series_poster_{}", item.series_key), Some(p))
+                            } else if let Some(p) = thumbnail_path(&item.primary_fingerprint) {
+                                (item.primary_fingerprint.clone(), Some(p))
+                            } else if let Some((fp, p)) = item.episodes.iter().find_map(|e| {
+                                thumbnail_path(&e.fingerprint).map(|p| (e.fingerprint.clone(), p))
+                            }) {
+                                (fp, Some(p))
+                            } else {
+                                (item.primary_fingerprint.clone(), None)
+                            };
 
                             let mut drew_image = false;
-                            if let Some(texture) = textures.get_or_request(ui.ctx(), &item.primary_fingerprint, thumb_path.as_ref()) {
-                                let tile_radius = CornerRadius::same(12);
+                            if let Some(texture) = textures.get_or_request(ui.ctx(), &tex_key, thumb_path.as_ref()) {
+                                let tile_radius = CornerRadius::same(10);
                                 ui.painter().rect_filled(rect, tile_radius, tokens.content_surface);
-                                egui::Image::new(egui::load::SizedTexture::from_handle(texture))
-                                    .corner_radius(12.0)
-                                    .paint_at(ui, rect);
+                                crate::design_tokens::paint_cover_image(ui, texture, rect, tile_radius);
                                 if item.progress > 0.0 {
                                     let track = Rect::from_min_size(
-                                        egui::pos2(rect.left() + 12.0, rect.bottom() - 10.0),
-                                        Vec2::new((rect.width() - 24.0).max(4.0), 3.0),
+                                        egui::pos2(rect.left() + 8.0, rect.bottom() - 7.0),
+                                        Vec2::new((rect.width() - 16.0).max(4.0), 3.0),
                                     );
                                     ui.painter().rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(65));
                                     let bar = Rect::from_min_size(
                                         track.min,
                                         Vec2::new(track.width() * item.progress.clamp(0.0, 1.0), 3.0),
                                     );
-                                    ui.painter().rect_filled(bar, CornerRadius::same(2), tokens.accent);
+                                    ui.painter().rect_filled(bar, CornerRadius::same(2), Color32::from_rgb(0xE8, 0x87, 0x3A));
                                 }
                                 ui.painter().rect_stroke(
                                     rect,
                                     tile_radius,
                                     Stroke::new(
-                                        if response.hovered() { 1.5 } else { 1.0 },
+                                        1.0,
                                         if response.hovered() { tokens.accent } else { tokens.divider },
                                     ),
                                     StrokeKind::Inside,
                                 );
-                                if response.hovered() {
-                                    ui.painter().rect_filled(rect, tile_radius, Color32::from_black_alpha(95));
-                                    let play_circle = Rect::from_center_size(rect.center(), Vec2::splat(44.0));
-                                    ui.painter().circle_filled(
-                                        play_circle.center(),
-                                        22.0,
-                                        tokens.accent,
-                                    );
-                                    paint_play_triangle(ui.painter(), play_circle.center(), 7.5, Color32::WHITE);
-                                }
                                 drew_image = true;
                             }
                             if !drew_image {
-                                let sub_info = format!("{} Season{}", item.season_count, if item.season_count == 1 { "" } else { "s" });
                                 render_named_poster_card(
                                     ui,
                                     rect,
                                     &item.title,
-                                    Some(&sub_info),
+                                    None,
                                     Some(item.progress),
                                     response.hovered(),
                                     tokens,
                                 );
+                            }
+                            if item.episodes.iter().any(|e| e.is_hdr) {
+                                let hdr_badge = Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(34.0, 18.0));
+                                ui.painter().rect_filled(hdr_badge, CornerRadius::same(4), Color32::from_rgba_unmultiplied(210, 150, 20, 220));
+                                ui.painter().text(hdr_badge.center(), Align2::CENTER_CENTER, "HDR", FontId::proportional(10.0), Color32::BLACK);
                             }
 
                             if response.clicked() {
@@ -1540,22 +2543,99 @@ fn render_series_grid(
                                     .size(typography::SECONDARY)
                                     .color(tokens.text_muted),
                             );
-
-                            ui.horizontal(|ui| {
-                                let open_btn = egui::Button::new(RichText::new("Open").size(11.0).color(tokens.text_secondary))
-                                    .fill(tokens.field_fill)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .min_size(Vec2::new(44.0, 20.0));
-                                if ui.add(open_btn).clicked() {
-                                    state.selected_series = Some(item.series_key.clone());
-                                }
-                            });
                         });
                     }
                 });
                 ui.add_space(gap);
             }
+            let mut prefetch_list: Vec<(&str, PathBuf)> = Vec::new();
+            for row in (visible.end..prefetch_end_row).chain((prefetch_start_row..visible.start).rev()) {
+                for item in series.iter().skip(row * columns).take(columns) {
+                    if let Some(p) = thumbnail_path(&item.primary_fingerprint) {
+                        prefetch_list.push((item.primary_fingerprint.as_str(), p));
+                    } else if let Some((fp, p)) = item.episodes.iter().find_map(|e| {
+                        thumbnail_path(&e.fingerprint).map(|p| (e.fingerprint.as_str(), p))
+                    }) {
+                        prefetch_list.push((fp, p));
+                    }
+                }
+            }
+            if !prefetch_list.is_empty() {
+                textures.prefetch(ui.ctx(), &prefetch_list);
+            }
         });
+}
+
+fn sort_movie_cards(filtered: &mut Vec<MovieCardViewModel>, sort: crate::view_models::SortOption) {
+    match sort {
+        crate::view_models::SortOption::TitleAsc => filtered.sort_by(|a, b| {
+            a.display_title
+                .to_lowercase()
+                .cmp(&b.display_title.to_lowercase())
+                .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
+        }),
+        crate::view_models::SortOption::TitleDesc => filtered.sort_by(|a, b| {
+            b.display_title
+                .to_lowercase()
+                .cmp(&a.display_title.to_lowercase())
+                .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
+        }),
+        crate::view_models::SortOption::DateAddedDesc
+        | crate::view_models::SortOption::RecentlyAdded => filtered.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| {
+                    a.display_title
+                        .to_lowercase()
+                        .cmp(&b.display_title.to_lowercase())
+                })
+                .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
+        }),
+        crate::view_models::SortOption::YearDesc => filtered.sort_by(|a, b| {
+            b.year
+                .unwrap_or(0)
+                .cmp(&a.year.unwrap_or(0))
+                .then_with(|| {
+                    a.display_title
+                        .to_lowercase()
+                        .cmp(&b.display_title.to_lowercase())
+                })
+                .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
+        }),
+        crate::view_models::SortOption::YearAsc => filtered.sort_by(|a, b| {
+            a.year
+                .unwrap_or(u32::MAX)
+                .cmp(&b.year.unwrap_or(u32::MAX))
+                .then_with(|| {
+                    a.display_title
+                        .to_lowercase()
+                        .cmp(&b.display_title.to_lowercase())
+                })
+                .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
+        }),
+        crate::view_models::SortOption::DurationDesc => filtered.sort_by(|a, b| {
+            b.duration_secs
+                .total_cmp(&a.duration_secs)
+                .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
+        }),
+        crate::view_models::SortOption::LastWatched => filtered.sort_by(|a, b| {
+            b.last_watched_at
+                .cmp(&a.last_watched_at)
+                .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
+        }),
+        crate::view_models::SortOption::Progress => filtered.sort_by(|a, b| {
+            b.progress
+                .unwrap_or(0.0)
+                .total_cmp(&a.progress.unwrap_or(0.0))
+                .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
+        }),
+        crate::view_models::SortOption::FileSizeDesc => filtered.sort_by(|a, b| {
+            let sa = a.versions.first().map(|v| v.size_bytes).unwrap_or(0);
+            let sb = b.versions.first().map(|v| v.size_bytes).unwrap_or(0);
+            sb.cmp(&sa)
+                .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
+        }),
+    }
 }
 
 pub fn render_library(
@@ -1573,30 +2653,21 @@ pub fn render_library(
         20.0
     };
     let page_rect = Rect::from_min_max(
-        egui::pos2(available.left() + pad_x, available.top() + 14.0),
-        egui::pos2(available.right() - 8.0, available.bottom() - 8.0),
+        egui::pos2(available.left() + pad_x, available.top() + 10.0),
+        egui::pos2(available.right(), available.bottom()),
     );
     let mut page = outer_ui.new_child(egui::UiBuilder::new().max_rect(page_rect));
     page.set_clip_rect(page_rect);
     let ui = &mut page;
-    let active_items: Vec<MediaItem> = items
-        .iter()
-        .filter(|i| {
-            if i.is_missing {
-                return false;
-            }
-            let low = i.file_path.to_lowercase();
-            !low.contains("$recycle.bin") && !low.contains(".trash")
-        })
-        .cloned()
-        .collect();
-    let movies = build_movie_card_view_models(&active_items, positions, &HashMap::new());
-    let series = build_series_card_view_models(&active_items, positions, &HashMap::new());
-    let other_videos = build_other_media_card_view_models(&active_items, positions, &HashMap::new());
+    state.ensure_library_models(items, positions);
+    let active_items = std::sync::Arc::clone(&state.library_cache.active_items);
+    let movies = std::sync::Arc::clone(&state.library_cache.movies);
+    let series = std::sync::Arc::clone(&state.library_cache.series);
+    let other_videos = std::sync::Arc::clone(&state.library_cache.other_videos);
     let mut action = ShellAction::None;
 
-    let accent_container = Color32::from_rgb(0xF8, 0xAC, 0x64);
-    let on_accent_container = Color32::from_rgb(0x2A, 0x17, 0x04);
+    let accent_container = tokens.accent;
+    let on_accent_container = crate::ui_kit::contrast_on_accent(tokens.accent);
     let playlist_count = state
         .playlists
         .iter()
@@ -1604,7 +2675,6 @@ pub fn render_library(
         .count();
 
     let render_left_controls = |ui: &mut Ui, state: &mut ShellState| {
-        // 1. Category segmented pill: Movies | Series | Playlists | Videos
         egui::Frame::new()
             .fill(tokens.field_fill)
             .stroke(Stroke::new(1.0, tokens.divider))
@@ -1612,24 +2682,43 @@ pub fn render_library(
             .inner_margin(egui::Margin::same(3))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                let mut slots: Vec<(LibraryTab, &str, Rect, egui::Response, bool)> = Vec::with_capacity(4);
+                let mut active_tab_key = None;
+                let mut active_tab_rect = None;
                 for (tab, label, count) in [
                     (LibraryTab::Movies, "Movies", movies.len()),
                     (LibraryTab::Series, "Series", series.len()),
                     (LibraryTab::Playlists, "Playlists", playlist_count),
                     (LibraryTab::Videos, "Videos", other_videos.len()),
                 ] {
-                    let active = state.library_tab == tab;
-                    let text_col = if active { on_accent_container } else { tokens.text_secondary };
+                    let active = state.library_tab == tab
+                        && state.library_subview == crate::shell_state::LibrarySubView::Category;
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(66.0, 26.0), Sense::click());
                     let resp = resp.on_hover_text(format!("{label} ({count})"));
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
                     if active {
-                        ui.painter().rect_filled(r, CornerRadius::same(8), accent_container);
+                        active_tab_key = Some(tab);
+                        active_tab_rect = Some(r);
                     } else if resp.hovered() {
                         ui.painter().rect_filled(r, CornerRadius::same(8), tokens.hover_fill);
                     }
+                    slots.push((tab, label, r, resp, active));
+                }
+
+                if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
+                    ui,
+                    egui::Id::new("valor_fallback_lib_tabs_glide"),
+                    active_tab_key,
+                    active_tab_rect,
+                    state.settings_reduce_motion,
+                ) {
+                    ui.painter().rect_filled(glide_r, CornerRadius::same(8), accent_container);
+                }
+
+                for (tab, label, r, resp, active) in slots {
+                    let text_col = if active { on_accent_container } else { tokens.text_secondary };
                     ui.painter().text(
                         r.center(),
                         Align2::CENTER_CENTER,
@@ -1638,6 +2727,7 @@ pub fn render_library(
                         text_col,
                     );
                     if resp.clicked() {
+                        state.library_subview = crate::shell_state::LibrarySubView::Category;
                         state.library_tab = tab;
                         state.selected_series = None;
                     }
@@ -1655,494 +2745,339 @@ pub fn render_library(
             render_left_controls(ui, state);
         });
         ui.add_space(spacing::PAD_8);
-        ui.separator();
     }
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct LibraryCueKey {
+        fav_only: bool,
+        tab: LibraryTab,
+        series: Option<String>,
+    }
+    let fav_only = state.library_subview == crate::shell_state::LibrarySubView::Favourites;
+    let cue_key = LibraryCueKey {
+        fav_only,
+        tab: state.library_tab,
+        series: if fav_only { None } else { state.selected_series.clone() },
+    };
+    let (cue_opacity, cue_dy) = crate::ui_helpers::arke_cue_transition(
+        ui,
+        egui::Id::new("valor_lib_content_cue"),
+        cue_key,
+        state.settings_reduce_motion,
+    );
+
     if let Some(series_key) = state.selected_series.clone() {
-        if let Some(item) = series.iter().find(|s| s.series_key == series_key) {
-            if ui.button("←  All series").clicked() {
-                state.selected_series = None;
+        if let Some(item) = state
+            .library_cache
+            .series_index
+            .get(&series_key)
+            .and_then(|&idx| series.get(idx))
+        {
+            let clip_r = ui.available_rect_before_wrap();
+            let anim_r = clip_r.translate(Vec2::new(0.0, cue_dy));
+            let mut series_ui = ui.new_child(egui::UiBuilder::new().max_rect(anim_r));
+            series_ui.set_clip_rect(clip_r);
+            if cue_opacity < 0.999 {
+                series_ui.set_opacity(cue_opacity);
             }
-            ui.add_space(spacing::PAD_12);
-            let tmdb_info = state.tmdb_series_cache.get(&item.series_key).cloned();
-            card_frame(tokens).show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    avatar(ui, &item.title, 96.0, tokens);
-                    ui.vertical(|ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.heading(&item.title);
-                            if let Some(ref info) = tmdb_info {
-                                if info.vote_average > 0.0 {
-                                    egui::Frame::new()
-                                        .fill(Color32::from_rgba_unmultiplied(250, 204, 21, 28))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgba_unmultiplied(250, 204, 21, 110)))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(egui::Margin::symmetric(8, 2))
-                                        .show(ui, |ui| {
-                                            ui.label(
-                                                RichText::new(format!("★ {:.1} TMDB", info.vote_average))
-                                                    .size(12.0)
-                                                    .strong()
-                                                    .color(Color32::from_rgb(250, 204, 21)),
-                                            );
-                                        });
-                                }
-                                if !info.release_year.is_empty() {
-                                    ui.label(RichText::new(&info.release_year).size(12.5).color(tokens.text_muted));
-                                }
-                                if !info.genres.is_empty() {
-                                    ui.label(RichText::new(info.genres.join(" · ")).size(12.0).color(tokens.text_secondary));
-                                }
-                            }
-                        });
-                        let unwatched = item.episode_count.saturating_sub(item.watched_count);
-                        if let Some(ref info) = tmdb_info {
-                            let missing = (info.total_episodes as usize).saturating_sub(item.episode_count);
-                            ui.label(format!(
-                                "{} / {} seasons · {}/{} episodes ({} missing) · {} watched · {} unwatched",
-                                item.season_count,
-                                info.total_seasons.max(item.season_count as u32),
-                                item.episode_count,
-                                info.total_episodes,
-                                missing,
-                                item.watched_count,
-                                unwatched
-                            ));
-                            if !info.overview.is_empty() {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(&info.overview)
-                                        .size(12.0)
-                                        .color(tokens.text_secondary),
-                                );
-                            }
-                        } else {
-                            ui.label(format!(
-                                "{} season{} · {} of {} watched · {} unwatched",
-                                item.season_count,
-                                if item.season_count == 1 { "" } else { "s" },
-                                item.watched_count,
-                                item.episode_count,
-                                unwatched
-                            ));
-                        }
-                        if let Some(next) = item.next_episode_item.as_ref() {
-                            let _ = next;
-                            if let Some(label) = item.next_episode_text.as_deref() {
-                                ui.label(label);
-                            }
-                        }
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let play_target = item.next_episode_item.as_ref().or_else(|| item.episodes.first());
-                        if let Some(ep) = play_target {
-                            let play_label = if item.watched_count > 0 { "▶ Resume Next" } else { "▶ Play Episode 1" };
-                            let btn = egui::Button::new(RichText::new(play_label).strong().color(Color32::WHITE))
-                                .fill(tokens.accent)
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(130.0, 36.0));
-                            if ui.add(btn).clicked() {
-                                action = ShellAction::PlayMedia(std::path::PathBuf::from(&ep.file_path));
-                            }
-                        }
-                        if !item.episodes.is_empty() {
-                            let q_btn = egui::Button::new(RichText::new("+ Queue All").size(12.5).color(tokens.text_primary))
-                                .fill(tokens.field_fill)
-                                .stroke(Stroke::new(1.0, tokens.divider))
-                                .corner_radius(CornerRadius::same(6))
-                                .min_size(Vec2::new(100.0, 36.0));
-                            if ui.add(q_btn).clicked() {
-                                let mut eps = item.episodes.clone();
-                                eps.sort_by_key(|e| (e.season_number.unwrap_or(0), e.episode_number.unwrap_or(0)));
-                                action = ShellAction::EnqueueMedia(
-                                    eps.into_iter().map(|e| std::path::PathBuf::from(e.file_path)).collect(),
-                                );
-                            }
-                        }
-                    });
-                });
-            });
-            ui.add_space(spacing::PAD_16);
-            ui.label(
-                RichText::new("SEASONS")
-                    .size(typography::SECTION_LABEL)
-                    .strong(),
-            );
-            let mut episodes = item.episodes.clone();
-            episodes.sort_by_key(|e| (e.season_number.unwrap_or(0), e.episode_number.unwrap_or(0)));
-            let mut seasons_present: Vec<u32> = episodes
-                .iter()
-                .map(|e| e.season_number.unwrap_or(1))
-                .collect();
-            if let Some(ref info) = tmdb_info {
-                for &s_num in info.season_episode_counts.keys() {
-                    if s_num > 0 {
-                        seasons_present.push(s_num);
-                    }
-                }
-            }
-            seasons_present.sort_unstable();
-            seasons_present.dedup();
-
-            egui::ScrollArea::vertical().show(ui, |ui| {
-                for season in seasons_present {
-                    let season_eps: Vec<&MediaItem> = episodes
-                        .iter()
-                        .filter(|e| e.season_number.unwrap_or(1) == season)
-                        .collect();
-                    let tmdb_count = tmdb_info
-                        .as_ref()
-                        .and_then(|i| i.season_episode_counts.get(&season).copied())
-                        .unwrap_or(0);
-                    let max_ep = season_eps
-                        .iter()
-                        .filter_map(|e| e.episode_number)
-                        .max()
-                        .unwrap_or(0)
-                        .max(tmdb_count)
-                        .max(1);
-
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(if season == 0 {
-                                "Specials".to_owned()
-                            } else {
-                                format!("Season {season}")
-                            })
-                            .strong()
-                            .size(14.0),
-                        );
-                        if tmdb_count > 0 {
-                            let owned = season_eps.len();
-                            let missing = (tmdb_count as usize).saturating_sub(owned);
-                            ui.label(
-                                RichText::new(format!("({owned}/{tmdb_count} eps · {missing} missing)"))
-                                    .size(12.0)
-                                    .color(if missing > 0 {
-                                        Color32::from_rgb(246, 130, 31)
-                                    } else {
-                                        tokens.text_muted
-                                    }),
-                            );
-                        }
-                    });
-
-                    for ep_num in 1..=max_ep {
-                        if let Some(episode) = season_eps
-                            .iter()
-                            .copied()
-                            .find(|e| e.episode_number.unwrap_or(1) == ep_num)
-                        {
-                    let filename_stem = std::path::Path::new(&episode.file_path)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(&episode.title);
-                    let ep_display_name = if episode.title.is_empty() || episode.title == item.title {
-                        filename_stem.to_string()
-                    } else {
-                        episode.title.clone()
-                    };
-
-                    let res_str = match (episode.width, episode.height) {
-                        (Some(w), Some(h)) if h >= 2160 || w >= 3840 => "4K",
-                        (Some(w), Some(h)) if h >= 1080 || w >= 1920 => "1080p",
-                        (Some(w), Some(h)) if h >= 720 || w >= 1280 => "720p",
-                        (Some(_), Some(_h)) => "SD",
-                        _ => "",
-                    };
-                    let ext_str = std::path::Path::new(&episode.file_path)
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.to_uppercase())
-                        .unwrap_or_default();
-                    let size_str = crate::shell::format_file_size(episode.size_bytes);
-                    let meta_line = [res_str, &ext_str, &size_str]
-                        .into_iter()
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-
-                    let (row_rect, row_resp) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 48.0),
-                        egui::Sense::click(),
-                    );
-                    let hover = row_resp.hovered();
-                    ui.painter().rect_filled(
-                        row_rect,
-                        CornerRadius::same(6),
-                        if hover { tokens.hover_fill } else { tokens.field_fill },
-                    );
-
-                    // Episode badge E01
-                    let badge_rect = Rect::from_min_size(
-                        Pos2::new(row_rect.left() + 10.0, row_rect.center().y - 12.0),
-                        Vec2::new(38.0, 24.0),
-                    );
-                    ui.painter().rect_filled(
-                        badge_rect,
-                        CornerRadius::same(4),
-                        tokens.selected_fill,
-                    );
-                    ui.painter().text(
-                        badge_rect.center(),
-                        Align2::CENTER_CENTER,
-                        format!("E{ep_num:02}"),
-                        FontId::proportional(12.0),
-                        Color32::from_rgb(148, 190, 255),
-                    );
-
-                    // Title
-                    let text_x = badge_rect.right() + 12.0;
-                    ui.painter().text(
-                        Pos2::new(text_x, row_rect.min.y + 8.0),
-                        Align2::LEFT_TOP,
-                        &ep_display_name,
-                        FontId::proportional(typography::BODY),
-                        if hover { tokens.accent } else { tokens.text_primary },
-                    );
-
-                    // Meta line
-                    ui.painter().text(
-                        Pos2::new(text_x, row_rect.min.y + 26.0),
-                        Align2::LEFT_TOP,
-                        meta_line,
-                        FontId::proportional(typography::SECONDARY),
-                        tokens.text_muted,
-                    );
-
-                    // Play button
-                    let play_rect = Rect::from_min_size(
-                        Pos2::new(row_rect.right() - 80.0, row_rect.center().y - 14.0),
-                        Vec2::new(70.0, 28.0),
-                    );
-                    let play_resp = ui.interact(play_rect, ui.scope_id().with(("ep_play", &episode.file_path)), egui::Sense::click());
-                    let play_hover = play_resp.hovered();
-                    ui.painter().rect_filled(
-                        play_rect,
-                        CornerRadius::same(4),
-                        if play_hover { tokens.accent } else { tokens.selected_fill },
-                    );
-                    ui.painter().text(
-                        play_rect.center(),
-                        Align2::CENTER_CENTER,
-                        "▶ Play",
-                        FontId::proportional(12.0),
-                        Color32::WHITE,
-                    );
-
-                    if row_resp.hovered() {
-                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    attach_media_context_menu(
-                        &row_resp,
-                        &episode.file_path,
-                        &episode.fingerprint,
-                        &mut state.selected_media_info,
-                        &mut action,
-                    );
-                    if row_resp.clicked() || play_resp.clicked() {
-                        action = ShellAction::PlayMedia(std::path::PathBuf::from(&episode.file_path));
-                    }
-                    ui.add_space(4.0);
-                        } else if tmdb_count > 0 || !season_eps.is_empty() {
-                            let (row_rect, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 44.0),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect(
-                                row_rect,
-                                CornerRadius::same(6),
-                                tokens.window_bg,
-                                Stroke::new(1.0, tokens.divider),
-                                StrokeKind::Inside,
-                            );
-                            let badge_rect = Rect::from_min_size(
-                                Pos2::new(row_rect.left() + 10.0, row_rect.center().y - 11.0),
-                                Vec2::new(38.0, 22.0),
-                            );
-                            ui.painter().rect_filled(
-                                badge_rect,
-                                CornerRadius::same(4),
-                                Color32::from_rgba_unmultiplied(246, 130, 31, 30),
-                            );
-                            ui.painter().text(
-                                badge_rect.center(),
-                                Align2::CENTER_CENTER,
-                                format!("E{ep_num:02}"),
-                                FontId::proportional(11.5),
-                                Color32::from_rgb(246, 130, 31),
-                            );
-                            let tmdb_ep_title = tmdb_info
-                                .as_ref()
-                                .and_then(|i| i.episode_titles.get(&(season, ep_num)))
-                                .cloned()
-                                .unwrap_or_else(|| format!("Episode {ep_num}"));
-                            ui.painter().text(
-                                Pos2::new(badge_rect.right() + 12.0, row_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                format!("{tmdb_ep_title} · Missing locally"),
-                                FontId::proportional(typography::BODY),
-                                tokens.text_muted,
-                            );
-                            ui.add_space(4.0);
-                        }
-                    }
-                }
-            });
+            action = render_series_detail_page(&mut series_ui, item, state, positions, textures);
         } else {
             state.selected_series = None;
+            state.selected_series_season = None;
         }
     } else {
-        let available_w = ui.available_width();
-        let timeline_w = 48.0;
-        let content_w = (available_w - timeline_w).max(200.0);
-        let content_rect = Rect::from_min_size(
+        #[derive(Clone, PartialEq, Eq)]
+        struct TabFilterKey {
+            sig: Option<crate::shell_state::LibraryModelSig>,
+            fav_only: bool,
+            tab: LibraryTab,
+            filter: FilterPill,
+            choice: crate::shell_state::FilterChoice,
+            search: String,
+            sort: crate::view_models::SortOption,
+            timeline_year: Option<i32>,
+            fav_count: usize,
+        }
+        #[derive(Clone)]
+        struct TabFilterCache {
+            key: TabFilterKey,
+            years: Vec<i32>,
+            movies: std::sync::Arc<Vec<MovieCardViewModel>>,
+            series: std::sync::Arc<Vec<SeriesCardViewModel>>,
+            videos: std::sync::Arc<Vec<MovieCardViewModel>>,
+        }
+
+        let fav_only = state.library_subview == crate::shell_state::LibrarySubView::Favourites;
+        let cur_key = TabFilterKey {
+            sig: state.library_cache.sig.clone(),
+            fav_only,
+            tab: state.library_tab,
+            filter: state.library_filter,
+            choice: state.filter_choice.clone(),
+            search: String::new(),
+            sort: state.library_sort,
+            timeline_year: state.timeline_year,
+            fav_count: state.favourites.len(),
+        };
+        let cache_id = egui::Id::new("valor_lib_tab_filter_cache");
+        let cached_opt: Option<TabFilterCache> = ui
+            .ctx()
+            .data(|d| d.get_temp::<TabFilterCache>(cache_id))
+            .filter(|c| c.key == cur_key);
+
+        let cached = if let Some(c) = cached_opt {
+            c
+        } else {
+            let years: Vec<i32> = if fav_only {
+                let fav_raw: Vec<MediaItem> = active_items
+                    .iter()
+                    .filter(|i| !i.fingerprint.is_empty() && state.favourites.contains(&i.fingerprint))
+                    .cloned()
+                    .collect();
+                let fav_cards = crate::view_models::build_movie_card_view_models_from_items(
+                    &fav_raw,
+                    positions,
+                    &HashMap::new(),
+                );
+                collect_distinct_years(
+                    fav_cards
+                        .iter()
+                        .filter(|m| {
+                            movie_matches(m, state.library_filter, &state.filter_choice, "")
+                        })
+                        .map(|m| m.year),
+                )
+            } else {
+                match state.library_tab {
+                    LibraryTab::Movies => collect_distinct_years(
+                        movies
+                            .iter()
+                            .filter(|m| {
+                                movie_matches(m, state.library_filter, &state.filter_choice, "")
+                            })
+                            .map(|m| m.year),
+                    ),
+                    LibraryTab::Series => collect_distinct_years(
+                        series
+                            .iter()
+                            .filter(|s| {
+                                series_matches(s, state.library_filter, &state.filter_choice, "")
+                            })
+                            .map(|s| s.year),
+                    ),
+                    LibraryTab::Videos => collect_distinct_years(
+                        other_videos
+                            .iter()
+                            .filter(|m| {
+                                movie_matches(m, state.library_filter, &state.filter_choice, "")
+                            })
+                            .map(|m| m.year),
+                    ),
+                    LibraryTab::Playlists => Vec::new(),
+                }
+            };
+            let mut f_movies = Vec::new();
+            let mut f_series = Vec::new();
+            let mut f_videos = Vec::new();
+            if !fav_only {
+                match state.library_tab {
+                    LibraryTab::Movies => {
+                        f_movies = movies
+                            .iter()
+                            .filter(|m| {
+                                movie_matches(m, state.library_filter, &state.filter_choice, "")
+                            })
+                            .cloned()
+                            .collect();
+                        if let Some(target_year) = state.timeline_year {
+                            f_movies.retain(|m| m.year.map(|y| y as i32) == Some(target_year));
+                        }
+                        sort_movie_cards(&mut f_movies, state.library_sort);
+                    }
+                    LibraryTab::Series => {
+                        f_series = series
+                            .iter()
+                            .filter(|s| {
+                                series_matches(s, state.library_filter, &state.filter_choice, "")
+                            })
+                            .cloned()
+                            .collect();
+                        if let Some(target_year) = state.timeline_year {
+                            f_series.retain(|s| s.year.map(|y| y as i32) == Some(target_year));
+                        }
+                        match state.library_sort {
+                            crate::view_models::SortOption::TitleAsc => f_series.sort_by(|a, b| {
+                                a.title
+                                    .to_lowercase()
+                                    .cmp(&b.title.to_lowercase())
+                                    .then_with(|| a.series_key.cmp(&b.series_key))
+                            }),
+                            crate::view_models::SortOption::TitleDesc => f_series.sort_by(|a, b| {
+                                b.title
+                                    .to_lowercase()
+                                    .cmp(&a.title.to_lowercase())
+                                    .then_with(|| a.series_key.cmp(&b.series_key))
+                            }),
+                            crate::view_models::SortOption::DateAddedDesc
+                            | crate::view_models::SortOption::RecentlyAdded => f_series.sort_by(|a, b| {
+                                b.created_at
+                                    .cmp(&a.created_at)
+                                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                                    .then_with(|| a.series_key.cmp(&b.series_key))
+                            }),
+                            crate::view_models::SortOption::YearDesc => f_series.sort_by(|a, b| {
+                                b.year
+                                    .unwrap_or(0)
+                                    .cmp(&a.year.unwrap_or(0))
+                                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                                    .then_with(|| a.series_key.cmp(&b.series_key))
+                            }),
+                            crate::view_models::SortOption::YearAsc => f_series.sort_by(|a, b| {
+                                a.year
+                                    .unwrap_or(u32::MAX)
+                                    .cmp(&b.year.unwrap_or(u32::MAX))
+                                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                                    .then_with(|| a.series_key.cmp(&b.series_key))
+                            }),
+                            crate::view_models::SortOption::DurationDesc => f_series.sort_by(|a, b| {
+                                let da: f64 = a.episodes.iter().map(|e| e.duration).sum();
+                                let db: f64 = b.episodes.iter().map(|e| e.duration).sum();
+                                db.total_cmp(&da).then_with(|| a.series_key.cmp(&b.series_key))
+                            }),
+                            crate::view_models::SortOption::LastWatched => f_series.sort_by(|a, b| {
+                                b.last_watched_at
+                                    .cmp(&a.last_watched_at)
+                                    .then_with(|| a.series_key.cmp(&b.series_key))
+                            }),
+                            crate::view_models::SortOption::Progress => f_series.sort_by(|a, b| {
+                                b.progress
+                                    .total_cmp(&a.progress)
+                                    .then_with(|| a.series_key.cmp(&b.series_key))
+                            }),
+                            crate::view_models::SortOption::FileSizeDesc => f_series.sort_by(|a, b| {
+                                let sa: u64 = a.episodes.iter().map(|e| e.size_bytes).sum();
+                                let sb: u64 = b.episodes.iter().map(|e| e.size_bytes).sum();
+                                sb.cmp(&sa).then_with(|| a.series_key.cmp(&b.series_key))
+                            }),
+                        }
+                    }
+                    LibraryTab::Videos => {
+                        f_videos = other_videos
+                            .iter()
+                            .filter(|m| {
+                                movie_matches(m, state.library_filter, &state.filter_choice, "")
+                            })
+                            .cloned()
+                            .collect();
+                        if let Some(target_year) = state.timeline_year {
+                            f_videos.retain(|m| m.year.map(|y| y as i32) == Some(target_year));
+                        }
+                        sort_movie_cards(&mut f_videos, state.library_sort);
+                    }
+                    LibraryTab::Playlists => {}
+                }
+            }
+            let built = TabFilterCache {
+                key: cur_key,
+                years,
+                movies: std::sync::Arc::new(f_movies),
+                series: std::sync::Arc::new(f_series),
+                videos: std::sync::Arc::new(f_videos),
+            };
+            ui.ctx().data_mut(|d| d.insert_temp(cache_id, built.clone()));
+            built
+        };
+
+        let show_timeline = cached.years.len() >= 2;
+        let timeline_w = if show_timeline { 42.0 } else { 0.0 };
+        let right_pad = if show_timeline { timeline_w + 20.0 } else { pad_x };
+
+        let content_right = ui.max_rect().max.x.max(ui.cursor().min.x + 200.0);
+        let content_rect = Rect::from_min_max(
             ui.cursor().min,
-            Vec2::new(content_w, (ui.max_rect().bottom() - ui.cursor().min.y).max(100.0)),
+            egui::pos2(content_right, ui.max_rect().bottom().max(ui.cursor().min.y + 100.0)),
         );
         let timeline_rect = Rect::from_min_size(
-            egui::pos2(content_rect.max.x + 4.0, content_rect.min.y),
+            egui::pos2(content_rect.max.x - 12.0 - timeline_w, content_rect.min.y),
             Vec2::new(timeline_w, content_rect.height()),
         );
 
-        let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+        let anim_content_rect = content_rect.translate(Vec2::new(0.0, cue_dy));
+        let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(anim_content_rect));
         content_ui.set_clip_rect(content_rect);
-
-        let mut years: Vec<i32> = Vec::new();
-
-        match state.library_tab {
-            LibraryTab::Movies => {
-                let mut filtered: Vec<_> = movies
-                    .iter()
-                    .filter(|m| movie_matches(m, state.library_filter, &state.search_query))
-                    .cloned()
-                    .collect();
-                for m in &filtered {
-                    if let Some(y) = m.year {
-                        if y > 1900 && y < 2100 {
-                            years.push(y as i32);
-                        }
-                    }
-                }
-                if let Some(target_year) = state.timeline_year {
-                    filtered.retain(|m| m.year.map(|y| y as i32) == Some(target_year));
-                }
-                match state.library_sort {
-                    crate::view_models::SortOption::TitleAsc => filtered.sort_by(|a, b| {
-                        a.display_title.to_lowercase().cmp(&b.display_title.to_lowercase())
-                            .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
-                    }),
-                    crate::view_models::SortOption::TitleDesc => filtered.sort_by(|a, b| {
-                        b.display_title.to_lowercase().cmp(&a.display_title.to_lowercase())
-                            .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
-                    }),
-                    crate::view_models::SortOption::DateAddedDesc | crate::view_models::SortOption::RecentlyAdded => filtered.sort_by(|a, b| {
-                        b.created_at.cmp(&a.created_at)
-                            .then_with(|| a.display_title.to_lowercase().cmp(&b.display_title.to_lowercase()))
-                            .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
-                    }),
-                    crate::view_models::SortOption::YearDesc => filtered.sort_by(|a, b| {
-                        b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0))
-                            .then_with(|| a.display_title.to_lowercase().cmp(&b.display_title.to_lowercase()))
-                            .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
-                    }),
-                    _ => {}
-                }
-                render_movie_grid(&mut content_ui, &filtered, state, tokens, textures, &mut action);
-            }
-            LibraryTab::Series => {
-                let mut filtered: Vec<_> = series
-                    .iter()
-                    .filter(|s| series_matches(s, state.library_filter, &state.search_query))
-                    .cloned()
-                    .collect();
-                for s in &filtered {
-                    if let Some(y) = s.year {
-                        if y > 1900 && y < 2100 {
-                            years.push(y as i32);
-                        }
-                    }
-                }
-                if let Some(target_year) = state.timeline_year {
-                    filtered.retain(|s| s.year.map(|y| y as i32) == Some(target_year));
-                }
-                match state.library_sort {
-                    crate::view_models::SortOption::TitleAsc => filtered.sort_by(|a, b| {
-                        a.title.to_lowercase().cmp(&b.title.to_lowercase())
-                            .then_with(|| a.series_key.cmp(&b.series_key))
-                    }),
-                    crate::view_models::SortOption::TitleDesc => filtered.sort_by(|a, b| {
-                        b.title.to_lowercase().cmp(&a.title.to_lowercase())
-                            .then_with(|| a.series_key.cmp(&b.series_key))
-                    }),
-                    crate::view_models::SortOption::DateAddedDesc | crate::view_models::SortOption::RecentlyAdded => filtered.sort_by(|a, b| {
-                        b.created_at.cmp(&a.created_at)
-                            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                            .then_with(|| a.series_key.cmp(&b.series_key))
-                    }),
-                    crate::view_models::SortOption::YearDesc => filtered.sort_by(|a, b| {
-                        b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0))
-                            .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                            .then_with(|| a.series_key.cmp(&b.series_key))
-                    }),
-                    _ => {}
-                }
-                render_series_grid(&mut content_ui, &filtered, tokens, state, textures, &mut action);
-            }
-            LibraryTab::Videos => {
-                let mut filtered: Vec<_> = other_videos
-                    .iter()
-                    .filter(|m| movie_matches(m, state.library_filter, &state.search_query))
-                    .cloned()
-                    .collect();
-                for m in &filtered {
-                    if let Some(y) = m.year {
-                        if y > 1900 && y < 2100 {
-                            years.push(y as i32);
-                        }
-                    }
-                }
-                if let Some(target_year) = state.timeline_year {
-                    filtered.retain(|m| m.year.map(|y| y as i32) == Some(target_year));
-                }
-                match state.library_sort {
-                    crate::view_models::SortOption::TitleAsc => filtered.sort_by(|a, b| {
-                        a.display_title.to_lowercase().cmp(&b.display_title.to_lowercase())
-                            .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
-                    }),
-                    crate::view_models::SortOption::TitleDesc => filtered.sort_by(|a, b| {
-                        b.display_title.to_lowercase().cmp(&a.display_title.to_lowercase())
-                            .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
-                    }),
-                    crate::view_models::SortOption::DateAddedDesc | crate::view_models::SortOption::RecentlyAdded => filtered.sort_by(|a, b| {
-                        b.created_at.cmp(&a.created_at)
-                            .then_with(|| a.display_title.to_lowercase().cmp(&b.display_title.to_lowercase()))
-                            .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
-                    }),
-                    crate::view_models::SortOption::YearDesc => filtered.sort_by(|a, b| {
-                        b.year.unwrap_or(0).cmp(&a.year.unwrap_or(0))
-                            .then_with(|| a.display_title.to_lowercase().cmp(&b.display_title.to_lowercase()))
-                            .then_with(|| a.primary_fingerprint.cmp(&b.primary_fingerprint))
-                    }),
-                    _ => {}
-                }
-                render_movie_grid(&mut content_ui, &filtered, state, tokens, textures, &mut action);
-            }
-            LibraryTab::Playlists => {
-                crate::playlists_tab::render_playlists_view(
-                    &mut content_ui,
-                    state,
-                    items,
-                    tokens,
-                    &mut action,
-                );
-            }
+        if cue_opacity < 0.999 {
+            content_ui.set_opacity(cue_opacity);
         }
 
-        years.sort_by(|a, b| b.cmp(a));
-        years.dedup();
-        if !years.is_empty() {
-            render_timeline_scrubber(ui, timeline_rect, &years, tokens, state);
+        let active_tab_count: usize;
+
+        if fav_only {
+            active_tab_count = render_favourites_view(
+                &mut content_ui,
+                &active_items,
+                positions,
+                right_pad,
+                state,
+                tokens,
+                textures,
+                &mut action,
+            );
+        } else {
+            match state.library_tab {
+                LibraryTab::Movies => {
+                    active_tab_count = cached.movies.len();
+                    render_movie_grid(
+                        &mut content_ui,
+                        &cached.movies,
+                        right_pad,
+                        state,
+                        tokens,
+                        textures,
+                        &mut action,
+                    );
+                }
+                LibraryTab::Series => {
+                    active_tab_count = cached.series.len();
+                    render_series_grid(
+                        &mut content_ui,
+                        &cached.series,
+                        right_pad,
+                        tokens,
+                        state,
+                        textures,
+                        &mut action,
+                    );
+                }
+                LibraryTab::Videos => {
+                    active_tab_count = cached.videos.len();
+                    render_movie_grid(
+                        &mut content_ui,
+                        &cached.videos,
+                        right_pad,
+                        state,
+                        tokens,
+                        textures,
+                        &mut action,
+                    );
+                }
+                LibraryTab::Playlists => {
+                    active_tab_count = playlist_count;
+                    crate::playlists_tab::render_playlists_view(
+                        &mut content_ui,
+                        state,
+                        &active_items,
+                        tokens,
+                        textures,
+                        &mut action,
+                    );
+                }
+            }
+        }
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("valor_library_active_count"), active_tab_count));
+
+        if show_timeline {
+            render_timeline_scrubber(ui, timeline_rect, &cached.years, tokens, state);
         }
     }
     action
@@ -2180,14 +3115,13 @@ pub fn render_history(
     let available = outer_ui.max_rect();
     let page_rect = Rect::from_min_max(
         egui::pos2(available.left(), available.top() + 8.0),
-        egui::pos2(available.right() - 2.0, available.bottom() - 6.0),
+        egui::pos2(available.right(), available.bottom()),
     );
     let mut page = outer_ui.new_child(egui::UiBuilder::new().max_rect(page_rect));
     page.set_clip_rect(page_rect);
     let ui = &mut page;
     let mut action = ShellAction::None;
 
-    // Theme-aware CnX / active shell tokens
     let cf_bg = tokens.content_surface;
     let cf_surface = tokens.window_bg;
     let cf_surface_alt = tokens.field_fill;
@@ -2224,7 +3158,6 @@ pub fn render_history(
                     ui.set_width(container_w);
                     ui.add_space(spacing::PAD_16);
 
-            // 1. Cloudflare-style Hero Header with left vertical rule, subtitle, and pill controls
             let picker_open_id = ui.scope_id().with("gh_date_picker_open");
             let picker_month_id = ui.scope_id().with("gh_date_picker_ym");
             let mut picker_open: bool = ui.data(|d| d.get_temp(picker_open_id)).unwrap_or(false);
@@ -2236,7 +3169,6 @@ pub fn render_history(
             let date_btn_rect_id = ui.scope_id().with("gh_date_btn_rect");
             let mut date_btn_rect: Rect = ui.data(|d| d.get_temp(date_btn_rect_id)).unwrap_or(Rect::NOTHING);
 
-            // Sexy Floating Date Picker Calendar Popover
             if picker_open {
                 let cal_w = 274.0;
                 let cal_pos = Pos2::new(
@@ -2414,7 +3346,6 @@ pub fn render_history(
             let _ = cf_orange_soft;
             let _ = (cf_surface, cf_border, cf_tick, cf_border_subtle, cf_text_dim);
 
-            // 2. Activity Heatmap Card + Year Selector above the graph
             ui.add_space(spacing::PAD_4);
 
             let current_year = chrono::Datelike::year(&chrono::Local::now().date_naive());
@@ -2423,7 +3354,6 @@ pub fn render_history(
             let mut selected_year: Option<i32> = ui.data(|d| d.get_temp(year_state_id)).unwrap_or(Some(current_year));
             let mut visible_groups: usize = ui.data(|d| d.get_temp(limit_state_id)).unwrap_or(6);
 
-            // Collect available years from sessions (plus current year down to current_year - 3)
             let mut years: Vec<i32> = display_sessions
                 .iter()
                 .map(|s| chrono::Datelike::year(&s.start_time.with_timezone(&chrono::Local).date_naive()))
@@ -2434,7 +3364,6 @@ pub fn render_history(
             years.sort_unstable_by(|a, b| b.cmp(a));
             years.dedup();
 
-            // Compute real daily aggregates from sessions
             let mut day_counts: HashMap<chrono::NaiveDate, (usize, f64)> = HashMap::new();
             for s in &display_sessions {
                 let d = s.start_time.with_timezone(&chrono::Local).date_naive();
@@ -2451,7 +3380,6 @@ pub fn render_history(
             let today = chrono::Local::now().date_naive();
             let heatmap_layout = crate::view_models::calculate_heatmap_layout(&aggregates, today);
 
-            // Header + Year Selector pills ABOVE the bordered card
             let count_label = if heatmap_layout.total_sessions_365 == 1 {
                 "1 session in the last year".to_string()
             } else {
@@ -2496,7 +3424,6 @@ pub fn render_history(
             });
             ui.add_space(8.0);
 
-            // Theme-derived heatmap palette
             let gh_card_bg = tokens.window_bg;
             let gh_card_border = tokens.divider;
             let gh_text_muted = tokens.text_secondary;
@@ -2512,7 +3439,6 @@ pub fn render_history(
             let label_w = 26.0;
             let card_target_w = ui.available_width().min(620.0);
             let avail_for_grid = (card_target_w - 28.0 - label_w).max(150.0);
-            // Compact square proportions that always fit inside available width without horizontal scroll
             let step_x = avail_for_grid / total_weeks as f32;
             let col_spacing = (step_x * 0.18).clamp(1.0, 2.5);
             let sq_size = (step_x - col_spacing).clamp(2.2, 9.5);
@@ -2529,7 +3455,6 @@ pub fn render_history(
                 .show(ui, |ui| {
                     ui.set_width(grid_total_w);
 
-                    // Month labels placed directly over each month's first week column (uniform spacing)
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         ui.allocate_exact_size(Vec2::new(label_w, 18.0), Sense::hover());
@@ -2553,7 +3478,6 @@ pub fn render_history(
                         day_cell_map.insert((day.col_index, day.row_index), day);
                     }
 
-                    // 7 Rows (days of week: Sun-Sat, labeled Mon, Wed, Fri like GitHub)
                     let days = ["", "Mon", "", "Wed", "", "Fri", ""];
                     for (day_idx, day_name) in days.iter().enumerate() {
                         ui.horizontal(|ui| {
@@ -2643,7 +3567,6 @@ pub fn render_history(
                         ui.add_space(3.0);
                     }
 
-                    // Bottom row inside card: muted hint on left, "Less [][][][][] More" on right
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.add_space(label_w);
@@ -2672,7 +3595,6 @@ pub fn render_history(
                     });
                 });
 
-            // Instant GitHub-style floating tooltip above the hovered square
             if let Some((cell_rect, tip_text)) = hovered_cell {
                 let tip_font = FontId::proportional(12.0);
                 let tip_galley = ui.painter().layout_no_wrap(
@@ -2697,7 +3619,7 @@ pub fn render_history(
                         ui.painter().rect(
                             tip_rect,
                             CornerRadius::same(6),
-                            Color32::from_rgb(45, 51, 59), // #2D333B
+                            Color32::from_rgb(45, 51, 59),
                             Stroke::new(1.0, Color32::from_rgb(68, 76, 86)),
                             StrokeKind::Inside,
                         );
@@ -2709,7 +3631,6 @@ pub fn render_history(
                     });
             }
 
-            // Filter sessions based on search, filter pill, and day filter
             let filtered_sessions: Vec<_> = display_sessions
                 .iter()
                 .filter(|s| {
@@ -2742,10 +3663,8 @@ pub fn render_history(
                 .cloned()
                 .collect();
 
-            // 5. Watch Activity Timeline (full width)
             ui.add_space(spacing::PAD_16);
 
-            // Apply year filter if selected (and no specific day is clicked)
             let year_filtered_sessions: Vec<_> = filtered_sessions
                 .iter()
                 .filter(|s| {
@@ -2769,11 +3688,9 @@ pub fn render_history(
             let left_col_w = ui.available_width().max(320.0);
 
             ui.horizontal_top(|ui| {
-                // LEFT COLUMN: Watch activity timeline
                 ui.allocate_ui_with_layout(Vec2::new(left_col_w, 0.0), Layout::top_down(Align::Min), |ui| {
                     ui.set_width(left_col_w);
 
-                    // Activity Header + Pick date / Clear history / Search / Filter Pills
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                         ui.label(
@@ -2795,7 +3712,6 @@ pub fn render_history(
                             }
                         }
 
-                        // Pick date + Clear history + Search title
                         let date_label = if let Some(d) = state.history_selected_day {
                             format!("{} ✕", d.format("%d %b %Y"))
                         } else {
@@ -2897,7 +3813,6 @@ pub fn render_history(
                     } else {
                         let total_groups = date_groups.len();
                         for group in date_groups.into_iter().take(visible_groups) {
-                            // Date Header + Horizontal Divider Rule (matching "July 22, 2026 ─────────")
                             let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(left_col_w, 22.0), Sense::hover());
                             let date_galley = ui.painter().layout_no_wrap(
                                 group.date_label.clone(),
@@ -2932,7 +3847,6 @@ pub fn render_history(
                                 );
                             }
 
-                            // Deduplicate same-day accesses of the same file (keep latest accessed, sum watched duration, count accesses)
                             let mut merged_sessions: Vec<(valor_core::models::WatchSession, usize, f64)> = Vec::new();
                             for s in &group.sessions {
                                 let s_dur = (s.end_pos_secs - s.start_pos_secs).abs().max(1.0);
@@ -2944,7 +3858,6 @@ pub fn render_history(
                                 }
                             }
 
-                            // Timeline body with vertical line + circular node + item rows
                             let item_count = merged_sessions.len();
                             let row_h = 42.0;
                             let summary_h = 30.0;
@@ -2952,13 +3865,11 @@ pub fn render_history(
                             let (body_rect, _) = ui.allocate_exact_size(Vec2::new(left_col_w, body_h), Sense::hover());
 
                             let timeline_x = body_rect.left() + 16.0;
-                            // Vertical timeline line (#30363D)
                             ui.painter().line_segment(
                                 [Pos2::new(timeline_x, body_rect.top()), Pos2::new(timeline_x, body_rect.bottom())],
                                 Stroke::new(2.0, gh_card_border),
                             );
 
-                            // Circular node centered on vertical line
                             let node_center = Pos2::new(timeline_x, body_rect.top() + 16.0);
                             ui.painter().circle_filled(node_center, 14.0, gh_node_bg);
                             ui.painter().circle_stroke(node_center, 14.0, Stroke::new(1.0, gh_card_border));
@@ -2984,7 +3895,6 @@ pub fn render_history(
                                 Color32::from_rgb(240, 246, 252),
                             );
 
-                            // Individual session rows underneath
                             let mut max_dur = 1.0_f64;
                             for (_, _, d) in &merged_sessions {
                                 if *d > max_dur {
@@ -3000,7 +3910,6 @@ pub fn render_history(
                                 );
                                 let top_center_y = row_rect.top() + 12.0;
 
-                                // Right controls: [Progress Bar] [Play] [✕]
                                 let del_rect = Rect::from_center_size(
                                     Pos2::new(row_rect.right() - 12.0, top_center_y),
                                     Vec2::splat(20.0),
@@ -3049,7 +3958,6 @@ pub fn render_history(
                                     Color32::from_rgb(240, 246, 252),
                                 );
 
-                                // Horizontal bar
                                 let bar_w = (row_rect.width() * 0.22).clamp(60.0, 140.0);
                                 let bar_right = play_rect.left() - 14.0;
                                 let bar_left = bar_right - bar_w;
@@ -3078,7 +3986,6 @@ pub fn render_history(
                                     if session.completed { gh_green_bar } else { gh_blue },
                                 );
 
-                                // Left: Clickable title + optional SxxEyy badge + ×N count + muted duration/watched
                                 let title_area_max_w = (bar_left - row_rect.left() - 14.0).max(60.0);
                                 let dur_str = format_time(session_dur).unwrap_or_else(|| "1s".into());
                                 let total_media_secs = media_item.map(|m| m.duration).filter(|&d| d > 0.0).unwrap_or(session.end_pos_secs.max(session_dur));
@@ -3122,8 +4029,18 @@ pub fn render_history(
                                 );
                                 let parent_loc = media_item
                                     .and_then(|m| std::path::Path::new(&m.file_path).parent())
-                                    .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_else(|| session.item_title.clone());
+                                    .or_else(|| {
+                                        session
+                                            .fingerprint
+                                            .strip_prefix("file:")
+                                            .and_then(|p| std::path::Path::new(p).parent())
+                                    })
+                                    .map(|p| {
+                                        let s = p.to_string_lossy();
+                                        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+                                    })
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "Local library".to_string());
                                 let link_resp = ui
                                     .interact(link_rect, ui.scope_id().with(("gh_link", session.id.as_str())), Sense::click())
                                     .on_hover_text(&parent_loc);
@@ -3141,12 +4058,11 @@ pub fn render_history(
                                     gh_text_muted,
                                 );
 
-                                // Small tab-indented parent location below the title row
                                 let disp_file = truncate_text(
                                     ui,
                                     &parent_loc,
                                     FontId::proportional(10.5),
-                                    (bar_left - row_rect.left() - 32.0).max(60.0),
+                                    (row_rect.width() - 36.0).max(120.0),
                                 );
                                 ui.painter().text(
                                     Pos2::new(row_rect.left() + 24.0, row_rect.top() + 28.0),
@@ -3168,7 +4084,6 @@ pub fn render_history(
                             ui.add_space(12.0);
                         }
 
-                        // "Show more activity" full-width GitHub button
                         if total_groups > visible_groups {
                             ui.add_space(6.0);
                             let more_btn = egui::Button::new(
@@ -3200,4 +4115,851 @@ pub fn render_history(
         });
 
     action
+}
+
+fn parse_sxxexx_from_filename(file_path: &str) -> Option<(u32, u32)> {
+    let stem = std::path::Path::new(file_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_path);
+    let bytes = stem.as_bytes();
+    let len = bytes.len();
+    for i in 0..len {
+        if (bytes[i] == b's' || bytes[i] == b'S') && i + 3 < len && bytes[i + 1].is_ascii_digit() {
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < len && (bytes[j] == b'e' || bytes[j] == b'E') && j + 1 < len && bytes[j + 1].is_ascii_digit() {
+                let mut k = j + 1;
+                while k < len && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if let (Ok(s), Ok(e)) = (
+                    stem[i + 1..j].parse::<u32>(),
+                    stem[j + 1..k].parse::<u32>(),
+                ) {
+                    return Some((s, e));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_air_date_future(air_date: &str) -> bool {
+    let trimmed = air_date.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(parsed) = chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+        let today = chrono::Local::now().date_naive();
+        return parsed > today;
+    }
+    false
+}
+
+fn render_two_line_synopsis(ui: &mut Ui, text: &str) {
+    use crate::design_tokens::colors;
+    let max_w = 520.0_f32.min(ui.available_width().max(220.0));
+    let font = FontId::proportional(14.0);
+    let make_job = |s: &str| {
+        let mut job = egui::text::LayoutJob::simple(s.to_string(), font.clone(), colors::MUTED, max_w);
+        job.wrap.max_rows = 2;
+        job
+    };
+    let mut display = text.trim().to_string();
+    let mut galley = ui.painter().layout_job(make_job(&display));
+    if galley.rows.len() > 2 || galley.rows.last().is_some_and(|r| r.ends_with_newline) {
+        let mut chars: Vec<char> = display.chars().collect();
+        while chars.len() > 10 {
+            chars.pop();
+            let candidate: String = chars.iter().collect::<String>().trim_end().to_string() + "…";
+            let g = ui.painter().layout_job(make_job(&candidate));
+            if g.rows.len() <= 2 {
+                display = candidate;
+                galley = g;
+                break;
+            }
+        }
+    }
+    let _ = &display;
+    let size = galley.size();
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().galley(rect.min, galley, colors::MUTED);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_series_detail_page(
+    ui: &mut Ui,
+    item: &SeriesCardViewModel,
+    state: &mut ShellState,
+    positions: &HashMap<String, PlaybackPosition>,
+    textures: &mut LruTextureCache,
+) -> ShellAction {
+    use crate::components::{
+        ActionButton, ButtonIcon, Chip, EpisodeRow, EpisodeRowData, EpisodeRowOutcome, IMDbBadge,
+        Poster,
+    };
+    use crate::design_tokens::{
+        clean_episode_title_fallback, colors, format_air_countdown, metrics, paint_cover_image,
+        paint_focus_ring, radii, section_label,
+    };
+
+    let mut action = ShellAction::None;
+    let tmdb_info = state.tmdb_series_cache.get(&item.series_key).cloned();
+
+    let full_rect = ui.max_rect();
+    ui.painter().rect_filled(full_rect, CornerRadius::ZERO, colors::BG);
+
+    crate::ui_helpers::slim_vscroll(
+        ui,
+        ("series_hero_detail_scroll", &item.series_key),
+        |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    right: 24,
+                    bottom: 16,
+                    ..Default::default()
+                })
+                .show(ui, |ui| {
+                    ui.add_space(6.0);
+            let avail_w = ui.available_width().max(340.0);
+            let next_ep_air = tmdb_info.as_ref().and_then(|info| {
+                let ended = info.status.eq_ignore_ascii_case("ended")
+                    || info.status.eq_ignore_ascii_case("canceled")
+                    || info.status.eq_ignore_ascii_case("cancelled");
+                if ended {
+                    return None;
+                }
+                info.next_episode_to_air
+                    .as_ref()
+                    .filter(|n| !n.air_date.trim().is_empty())
+                    .cloned()
+            });
+
+            let stack_hero = avail_w < 780.0;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(24.0, 16.0);
+
+                let poster_cache_key = format!("series_poster_{}", item.series_key);
+                let poster_path = tmdb_info
+                    .as_ref()
+                    .and_then(|i| i.poster_path.as_ref())
+                    .filter(|p| p.is_file())
+                    .cloned()
+                    .or_else(|| thumbnail_path(&item.primary_fingerprint));
+                Poster::show(
+                    ui,
+                    &item.title,
+                    &poster_cache_key,
+                    poster_path.as_ref(),
+                    Vec2::new(metrics::HERO_POSTER_WIDTH, metrics::HERO_POSTER_HEIGHT),
+                    radii::THUMB_LG,
+                    textures,
+                );
+
+                let next_col_w = if next_ep_air.is_some() && !stack_hero && avail_w >= 960.0 {
+                    metrics::NEXT_EP_CARD_WIDTH + 24.0
+                } else {
+                    0.0
+                };
+                let middle_w = (avail_w - metrics::HERO_POSTER_WIDTH - 24.0 - next_col_w).max(260.0);
+
+                ui.allocate_ui_with_layout(
+                    Vec2::new(middle_w, metrics::HERO_POSTER_HEIGHT),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        let back_id = ui.scope_id().with("series_back_link");
+                        let back_font = FontId::proportional(13.5);
+                        let back_galley = ui.painter().layout_no_wrap(
+                            "← All series".to_string(),
+                            back_font,
+                            colors::MUTED,
+                        );
+                        let (back_r, back_resp) = ui.allocate_exact_size(
+                            Vec2::new(back_galley.size().x + 12.0, 28.0),
+                            Sense::click(),
+                        );
+                        if back_resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if back_resp.has_focus() {
+                            paint_focus_ring(ui.painter(), back_r, radii::BTN);
+                        }
+                        ui.painter().text(
+                            Pos2::new(back_r.left() + 2.0, back_r.center().y),
+                            Align2::LEFT_CENTER,
+                            "← All series",
+                            FontId::proportional(13.5),
+                            if back_resp.hovered() || back_resp.has_focus() {
+                                colors::ACCENT
+                            } else {
+                                colors::MUTED
+                            },
+                        );
+                        let _ = back_id;
+                        if back_resp.clicked()
+                            || (back_resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            state.selected_series = None;
+                            state.selected_series_season = None;
+                        }
+
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(&item.title)
+                                .size(40.0)
+                                .strong()
+                                .color(colors::TEXT),
+                        );
+
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            let rating = tmdb_info
+                                .as_ref()
+                                .and_then(|i| i.imdb_rating.or((i.vote_average > 0.0).then_some(i.vote_average)));
+                            if let Some(r) = rating.filter(|&v| v > 0.0) {
+                                IMDbBadge::show(ui, r);
+                            }
+                            if let Some(yr) = tmdb_info
+                                .as_ref()
+                                .map(|i| i.release_year.clone())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| item.year.map(|y| y.to_string()))
+                            {
+                                Chip::show(ui, &yr);
+                            }
+                            let n_seasons = tmdb_info
+                                .as_ref()
+                                .map(|i| i.total_seasons.max(item.season_count as u32))
+                                .unwrap_or(item.season_count as u32);
+                            Chip::show(
+                                ui,
+                                &format!(
+                                    "{n_seasons} {}",
+                                    if n_seasons == 1 { "season" } else { "seasons" }
+                                ),
+                            );
+                            let total_known = tmdb_info
+                                .as_ref()
+                                .map(|i| (i.total_episodes as usize).max(item.episode_count))
+                                .unwrap_or(item.episode_count);
+                            Chip::show_colored(
+                                ui,
+                                &format!("{} of {} local", item.episode_count, total_known),
+                                colors::BTN,
+                                if item.episode_count >= total_known && total_known > 0 {
+                                    colors::SUCCESS
+                                } else {
+                                    colors::TEXT
+                                },
+                                colors::BORDER,
+                            );
+                            Chip::show_muted(ui, &format!("{} watched", item.watched_count));
+                        });
+
+                        ui.add_space(12.0);
+                        let synopsis = tmdb_info
+                            .as_ref()
+                            .map(|i| i.overview.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| {
+                                "Offline library series. Add a TMDB or OMDb API key in Settings to sync synopsis, cast, and episode details."
+                                    .to_string()
+                            });
+                        render_two_line_synopsis(ui, &synopsis);
+
+                        ui.add_space(18.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                            let play_target = item
+                                .next_episode_item
+                                .as_ref()
+                                .or_else(|| item.episodes.first());
+                            if let Some(ep) = play_target {
+                                let ep_num = ep
+                                    .episode_number
+                                    .or_else(|| parse_sxxexx_from_filename(&ep.file_path).map(|(_, e)| e))
+                                    .unwrap_or(1);
+                                let play_lbl = format!("Play Episode {ep_num}");
+                                if ActionButton::primary(
+                                    ui.scope_id().with("series_hero_play"),
+                                    Some(ButtonIcon::Play),
+                                    &play_lbl,
+                                )
+                                .show(ui)
+                                .clicked()
+                                {
+                                    action = ShellAction::PlayMedia(std::path::PathBuf::from(&ep.file_path));
+                                }
+                            }
+                            if !item.episodes.is_empty()
+                                && ActionButton::secondary(
+                                    ui.scope_id().with("series_hero_queue_all"),
+                                    Some(ButtonIcon::Plus),
+                                    "Queue all",
+                                )
+                                .show(ui)
+                                .clicked()
+                            {
+                                let mut eps = item.episodes.clone();
+                                eps.sort_by_key(|e| (e.season_number.unwrap_or(0), e.episode_number.unwrap_or(0)));
+                                action = ShellAction::EnqueueMedia(
+                                    eps.into_iter()
+                                        .map(|e| std::path::PathBuf::from(e.file_path))
+                                        .collect(),
+                                );
+                            }
+                            if !item.episodes.is_empty() {
+                                let mark_lbl = if item.is_completed {
+                                    "Watched"
+                                } else {
+                                    "Mark watched"
+                                };
+                                if ActionButton::secondary(
+                                    ui.scope_id().with("series_hero_mark_watched"),
+                                    Some(ButtonIcon::Check),
+                                    mark_lbl,
+                                )
+                                .show(ui)
+                                .clicked()
+                                {
+                                    action = ShellAction::MarkSeriesWatched {
+                                        series_key: item.series_key.clone(),
+                                        mark_watched: !item.is_completed,
+                                    };
+                                }
+                            }
+                            if let Some(fav_fp) = state
+                                .favourites
+                                .contains(&item.primary_fingerprint)
+                                .then_some(item.primary_fingerprint.as_str())
+                                .or_else(|| {
+                                    item.episodes
+                                        .iter()
+                                        .find(|e| state.favourites.contains(&e.fingerprint))
+                                        .map(|e| e.fingerprint.as_str())
+                                })
+                                .or_else(|| {
+                                    (!item.primary_fingerprint.is_empty())
+                                        .then_some(item.primary_fingerprint.as_str())
+                                })
+                            {
+                                let is_fav = state.favourites.contains(fav_fp);
+                                let fav_lbl = if is_fav { "★ Favourited" } else { "☆ Favourite" };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(fav_lbl).size(13.0).color(if is_fav {
+                                                colors::ACCENT
+                                            } else {
+                                                colors::TEXT
+                                            }),
+                                        )
+                                        .fill(if is_fav {
+                                            colors::ACCENT.gamma_multiply(0.16)
+                                        } else {
+                                            colors::BTN
+                                        })
+                                        .stroke(Stroke::new(
+                                            1.0,
+                                            if is_fav { colors::ACCENT } else { colors::BORDER },
+                                        ))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(Vec2::new(112.0, 38.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = ShellAction::ToggleFavourite(fav_fp.to_string());
+                                }
+                            }
+                        });
+                    },
+                );
+
+                if let Some(ref next_ep) = next_ep_air {
+                    if !stack_hero && avail_w >= 960.0 {
+                        let reminded = state.series_reminders.contains(&item.series_key);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(metrics::NEXT_EP_CARD_WIDTH, 180.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                Frame::new()
+                                    .fill(colors::ACCENT_TINT_BG)
+                                    .stroke(Stroke::new(1.0, colors::ACCENT_TINT_BORDER))
+                                    .corner_radius(radii::CARD)
+                                    .inner_margin(16.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(metrics::NEXT_EP_CARD_WIDTH - 34.0);
+                                        section_label(ui, "Next episode");
+                                        ui.add_space(6.0);
+                                        let next_title = if next_ep.title.trim().is_empty() {
+                                            format!("S{:02}E{:02}", next_ep.season, next_ep.episode)
+                                        } else {
+                                            format!(
+                                                "S{:02}E{:02} · {}",
+                                                next_ep.season, next_ep.episode, next_ep.title
+                                            )
+                                        };
+                                        ui.label(
+                                            RichText::new(next_title)
+                                                .size(15.5)
+                                                .strong()
+                                                .color(colors::TEXT),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            RichText::new(format_air_countdown(&next_ep.air_date))
+                                                .size(13.0)
+                                                .color(colors::MUTED),
+                                        );
+                                        ui.add_space(14.0);
+                                        let rem_lbl = if reminded { "Reminded" } else { "Remind me" };
+                                        let rem_ico = if reminded {
+                                            ButtonIcon::Check
+                                        } else {
+                                            ButtonIcon::Bell
+                                        };
+                                        if ActionButton::secondary(
+                                            ui.scope_id().with("series_remind_btn"),
+                                            Some(rem_ico),
+                                            rem_lbl,
+                                        )
+                                        .show(ui)
+                                        .clicked()
+                                        {
+                                            action = ShellAction::ToggleSeriesReminder(
+                                                item.series_key.clone(),
+                                            );
+                                        }
+                                    });
+                            },
+                        );
+                    }
+                }
+            });
+
+            if let Some(ref info) = tmdb_info {
+                if !info.cast.is_empty() {
+                    ui.add_space(24.0);
+                    section_label(ui, "Cast");
+                    ui.add_space(10.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(18.0, 14.0);
+                        for (idx, member) in info.cast.iter().take(8).enumerate() {
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(88.0, 86.0),
+                                Layout::top_down(Align::Center),
+                                |ui| {
+                                    let (av_rect, av_resp) =
+                                        ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+                                    let av_resp = if member.role.trim().is_empty() {
+                                        av_resp
+                                    } else {
+                                        av_resp.on_hover_text(format!("{} as {}", member.name, member.role))
+                                    };
+                                    let _ = av_resp;
+                                    let cache_key = format!("cast_{}_{}", item.series_key, idx);
+                                    if let Some(tex) = member
+                                        .photo_path
+                                        .as_ref()
+                                        .and_then(|p| textures.get_or_request(ui.ctx(), &cache_key, Some(p)))
+                                    {
+                                        paint_cover_image(ui, tex, av_rect, CornerRadius::same(24));
+                                        ui.painter().circle_stroke(
+                                            av_rect.center(),
+                                            24.0,
+                                            Stroke::new(1.0, colors::BORDER),
+                                        );
+                                    } else {
+                                        ui.painter().circle_filled(av_rect.center(), 24.0, colors::BTN);
+                                        ui.painter().circle_stroke(
+                                            av_rect.center(),
+                                            24.0,
+                                            Stroke::new(1.0, colors::BORDER),
+                                        );
+                                        let initials: String = member
+                                            .name
+                                            .split_whitespace()
+                                            .filter_map(|w| w.chars().next())
+                                            .take(2)
+                                            .collect::<String>()
+                                            .to_uppercase();
+                                        ui.painter().text(
+                                            av_rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            initials,
+                                            FontId::proportional(15.0),
+                                            colors::MUTED,
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    let disp_actor = crate::ui_helpers::truncate_text_exact(
+                                        ui.painter(),
+                                        &member.name,
+                                        FontId::proportional(12.0),
+                                        86.0,
+                                    );
+                                    ui.label(RichText::new(disp_actor).size(12.0).color(colors::TEXT));
+                                },
+                            );
+                        }
+                    });
+                }
+            }
+
+            ui.add_space(24.0);
+
+            let mut local_by_se: HashMap<(u32, u32), MediaItem> = HashMap::new();
+            let mut seasons_present: Vec<u32> = Vec::new();
+            for ep in &item.episodes {
+                let parsed = parse_sxxexx_from_filename(&ep.file_path);
+                let s_num = ep
+                    .season_number
+                    .or_else(|| parsed.map(|(s, _)| s))
+                    .unwrap_or(1);
+                let e_num = ep
+                    .episode_number
+                    .or_else(|| parsed.map(|(_, e)| e))
+                    .unwrap_or(1);
+                if !seasons_present.contains(&s_num) {
+                    seasons_present.push(s_num);
+                }
+                local_by_se.entry((s_num, e_num)).or_insert_with(|| ep.clone());
+            }
+            if let Some(ref info) = tmdb_info {
+                for &s_num in info.season_episode_counts.keys() {
+                    if s_num > 0 && !seasons_present.contains(&s_num) {
+                        seasons_present.push(s_num);
+                    }
+                }
+            }
+            seasons_present.sort_unstable();
+            seasons_present.dedup();
+            if seasons_present.is_empty() {
+                seasons_present.push(1);
+            }
+
+            let default_season = item
+                .next_episode_item
+                .as_ref()
+                .and_then(|e| {
+                    e.season_number
+                        .or_else(|| parse_sxxexx_from_filename(&e.file_path).map(|(s, _)| s))
+                })
+                .filter(|s| seasons_present.contains(s))
+                .unwrap_or(seasons_present[0]);
+
+            let active_season = state
+                .selected_series_season
+                .filter(|s| seasons_present.contains(s))
+                .unwrap_or(default_season);
+
+            if seasons_present.len() > 1 {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    for &s_num in &seasons_present {
+                        let is_active = s_num == active_season;
+                        let lbl = if s_num == 0 {
+                            "Specials".to_string()
+                        } else {
+                            format!("Season {s_num}")
+                        };
+                        let font = FontId::proportional(13.5);
+                        let col = if is_active { colors::ACCENT_TEXT } else { colors::TEXT };
+                        let g = ui.painter().layout_no_wrap(lbl, font, col);
+                        let size = Vec2::new((g.size().x + 28.0).max(88.0), metrics::MIN_BUTTON_HEIGHT);
+                        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        ui.painter().rect(
+                            r,
+                            radii::BTN,
+                            if is_active {
+                                colors::ACCENT
+                            } else if resp.hovered() {
+                                colors::BTN_HOVER
+                            } else {
+                                colors::BTN
+                            },
+                            if is_active {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0, colors::BORDER)
+                            },
+                            StrokeKind::Inside,
+                        );
+                        if resp.has_focus() {
+                            paint_focus_ring(ui.painter(), r, radii::BTN);
+                        }
+                        ui.painter().galley(
+                            Pos2::new(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5),
+                            g,
+                            col,
+                        );
+                        if resp.clicked()
+                            || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
+                            state.selected_series_season = Some(s_num);
+                        }
+                    }
+                });
+                ui.add_space(16.0);
+            }
+
+            let tmdb_season_cnt = tmdb_info
+                .as_ref()
+                .and_then(|i| i.season_episode_counts.get(&active_season).copied())
+                .unwrap_or(0);
+            let local_max_ep = local_by_se
+                .keys()
+                .filter(|&&(s, _)| s == active_season)
+                .map(|&(_, e)| e)
+                .max()
+                .unwrap_or(0);
+            let max_ep = tmdb_season_cnt.max(local_max_ep).max(1);
+
+            let mut available_cnt = 0usize;
+            let mut missing_cnt = 0usize;
+            for ep_num in 1..=max_ep {
+                let local = local_by_se.get(&(active_season, ep_num));
+                let has_file = local.is_some_and(|m| !m.is_missing);
+                let air_date = tmdb_info
+                    .as_ref()
+                    .and_then(|i| i.episode_details.get(&(active_season, ep_num)))
+                    .map(|d| d.air_date.as_str())
+                    .unwrap_or("");
+                if has_file {
+                    available_cnt += 1;
+                } else if !is_air_date_future(air_date) {
+                    missing_cnt += 1;
+                }
+            }
+
+            section_label(
+                ui,
+                &format!(
+                    "{} · {available_cnt} AVAILABLE · {missing_cnt} MISSING",
+                    if active_season == 0 {
+                        "SPECIALS".to_string()
+                    } else {
+                        format!("SEASON {active_season}")
+                    }
+                ),
+            );
+            ui.add_space(10.0);
+
+            for ep_num in 1..=max_ep {
+                let local = local_by_se.get(&(active_season, ep_num));
+                let ep_detail = tmdb_info
+                    .as_ref()
+                    .and_then(|i| i.episode_details.get(&(active_season, ep_num)));
+                let air_date_str = ep_detail
+                    .map(|d| d.air_date.as_str())
+                    .filter(|s| !s.trim().is_empty());
+                let is_unaired = local.is_none() && air_date_str.is_some_and(is_air_date_future);
+
+                let ep_title = ep_detail
+                    .map(|d| d.title.trim())
+                    .filter(|t| !t.is_empty())
+                    .map(String::from)
+                    .or_else(|| {
+                        tmdb_info
+                            .as_ref()
+                            .and_then(|i| i.episode_titles.get(&(active_season, ep_num)))
+                            .filter(|t| !t.trim().is_empty())
+                            .cloned()
+                    })
+                    .or_else(|| local.map(|m| clean_episode_title_fallback(&m.file_path, ep_num)))
+                    .unwrap_or_else(|| format!("Episode {ep_num}"));
+
+                let runtime_mins = ep_detail
+                    .and_then(|d| d.runtime_mins)
+                    .or_else(|| {
+                        local
+                            .filter(|m| m.duration > 0.0)
+                            .map(|m| (m.duration / 60.0).round() as u32)
+                    });
+
+                let ep_rating = ep_detail
+                    .map(|d| d.vote_average)
+                    .filter(|&v| v > 0.0);
+
+                let progress_ratio = local.and_then(|m| {
+                    positions.get(&m.fingerprint).and_then(|p| {
+                        let d = m.duration.max(p.duration_secs).max(1.0);
+                        (!p.completed && p.position_secs > 5.0).then_some((p.position_secs / d) as f32)
+                    })
+                });
+
+                let row_data = EpisodeRowData {
+                    season: active_season,
+                    episode: ep_num,
+                    title: &ep_title,
+                    air_date: air_date_str,
+                    runtime_mins,
+                    imdb_rating: ep_rating,
+                    local_file_path: local.map(|m| m.file_path.as_str()),
+                    local_fingerprint: local.map(|m| m.fingerprint.as_str()),
+                    local_size_bytes: local.map(|m| m.size_bytes).unwrap_or(0),
+                    is_missing_file: local.is_some_and(|m| m.is_missing),
+                    is_unaired,
+                    progress_ratio,
+                };
+
+                match EpisodeRow::show(
+                    ui,
+                    &item.series_key,
+                    &row_data,
+                    &mut state.selected_media_info,
+                    &mut action,
+                ) {
+                    EpisodeRowOutcome::None => {}
+                    EpisodeRowOutcome::Play(path) => {
+                        action = ShellAction::PlayMedia(path);
+                    }
+                    EpisodeRowOutcome::Locate { season, episode } => {
+                        action = ShellAction::LocateEpisodeFile {
+                            series_key: item.series_key.clone(),
+                            season,
+                            episode,
+                        };
+                    }
+                }
+                ui.add_space(8.0);
+            }
+                });
+        });
+
+    action
+}
+
+#[cfg(test)]
+mod series_detail_tests {
+    use super::{is_air_date_future, parse_sxxexx_from_filename};
+
+    #[test]
+    fn parses_sxxexx_from_release_filename() {
+        assert_eq!(
+            parse_sxxexx_from_filename(
+                "F:\\Shows\\Trinity.S01E01.The.Boat.Comes.First.2160p.WEB-DL.x265-4kHdHub.Com.mkv"
+            ),
+            Some((1, 1))
+        );
+        assert_eq!(
+            parse_sxxexx_from_filename("Show.s2e14.1080p.mkv"),
+            Some((2, 14))
+        );
+    }
+
+    #[test]
+    fn detects_future_vs_past_air_dates() {
+        assert!(is_air_date_future("2099-01-15"));
+        assert!(!is_air_date_future("2010-05-01"));
+        assert!(!is_air_date_future(""));
+    }
+
+    #[test]
+    fn headless_library_grid_renders_with_and_without_years() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let mut state = crate::shell_state::ShellState::new();
+        state.library_tab = crate::view_models::LibraryTab::Movies;
+        let tokens = crate::shell_tokens::ShellTokens::from_accent_and_mode("orchid", "dark", false);
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let positions = std::collections::HashMap::new();
+        let now = chrono::Utc::now();
+
+        let items = vec![valor_core::models::MediaItem {
+            id: "m1".into(),
+            file_path: "F:/Movies/RiseOfAnEmpire.mkv".into(),
+            title: "300: Rise of An Empire".into(),
+            size_bytes: 4_900_000_000,
+            duration: 6120.0,
+            width: Some(1920),
+            height: Some(1080),
+            video_codec: None,
+            audio_codec: None,
+            is_hdr: false,
+            fingerprint: "fp_m1".into(),
+            series_id: None,
+            season_number: None,
+            episode_number: None,
+            is_missing: false,
+            created_at: now,
+            updated_at: now,
+        }];
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                super::render_library(ui, &mut state, &items, &positions, &tokens, &mut textures);
+            });
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn headless_favourites_search_dropdown_opens_and_closes_on_escape() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let mut state = crate::shell_state::ShellState::new();
+        state.selected_nav = crate::shell_state::NavItem::Library;
+        state.library_subview = crate::shell_state::LibrarySubView::Favourites;
+        state.favourites_search = "Rise".into();
+        state.favourites_dropdown_open = true;
+
+        let tokens = crate::shell_tokens::ShellTokens::from_accent_and_mode("orchid", "dark", false);
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let positions = std::collections::HashMap::new();
+        let now = chrono::Utc::now();
+
+        let items = vec![valor_core::models::MediaItem {
+            id: "m1".into(),
+            file_path: "F:/Movies/RiseOfAnEmpire.mkv".into(),
+            title: "300: Rise of An Empire".into(),
+            size_bytes: 4_900_000_000,
+            duration: 6120.0,
+            width: Some(1920),
+            height: Some(1080),
+            video_codec: None,
+            audio_codec: None,
+            is_hdr: false,
+            fingerprint: "fp_m1".into(),
+            series_id: None,
+            season_number: None,
+            episode_number: None,
+            is_missing: false,
+            created_at: now,
+            updated_at: now,
+        }];
+
+        let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                super::render_library(ui, &mut state, &items, &positions, &tokens, &mut textures);
+            });
+        });
+        assert!(state.favourites_dropdown_open);
+        out1.textures_delta.clear();
+
+        let esc_input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut out2 = ctx.run_ui(esc_input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                super::render_library(ui, &mut state, &items, &positions, &tokens, &mut textures);
+            });
+        });
+        assert!(!state.favourites_dropdown_open);
+        out2.textures_delta.clear();
+    }
 }

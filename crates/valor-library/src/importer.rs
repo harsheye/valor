@@ -15,7 +15,7 @@ pub struct WebExportBookmark {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WebExportVideo {
-    pub id: String, // legacy fingerprint or id
+    pub id: String,
     pub title: Option<String>,
     pub file_name: Option<String>,
     pub local_file_path: Option<String>,
@@ -128,7 +128,6 @@ impl WebMigrationImporter {
 
                         if !dry_run {
                             let now = Utc::now();
-                            // 1. Restore playback position
                             if let Some(pos) = v.current_time {
                                 if pos > 0.0 {
                                     let duration = v.duration.unwrap_or(item.duration);
@@ -145,7 +144,6 @@ impl WebMigrationImporter {
                                 }
                             }
 
-                            // 2. Restore bookmarks
                             if let Some(bms) = v.bookmarks {
                                 for (idx, bm) in bms.iter().enumerate() {
                                     let bm_id = bm.id.clone().unwrap_or_else(|| {
@@ -214,7 +212,6 @@ impl WebMigrationImporter {
             }
         }
 
-        // 3. Restore playlists
         if let Some(playlists) = export.playlists {
             for pl in playlists {
                 let mut matched_items = Vec::new();
@@ -256,7 +253,6 @@ mod tests {
         let db = Database::in_memory().unwrap();
         let now = Utc::now();
 
-        // Seed 1 item in database
         let item = MediaItem {
             id: "native_item_1".into(),
             fingerprint: "blake3_fp_real".into(),
@@ -278,7 +274,6 @@ mod tests {
         };
         db.upsert_item(&item).unwrap();
 
-        // Also record in media_files
         let record = valor_core::models::ScannedFileRecord {
             id: "file_1".into(),
             path: "C:/Videos/Series.Alpha.S01E06.1080p.mkv".into(),
@@ -321,7 +316,6 @@ mod tests {
             ]
         }"#;
 
-        // 1. Dry run
         let dry_report = WebMigrationImporter::import_json(json_export, &db, true).unwrap();
         assert!(dry_report.dry_run);
         assert_eq!(dry_report.total_exported_videos, 2);
@@ -332,16 +326,13 @@ mod tests {
         assert_eq!(dry_report.bookmarks_imported, 1);
         assert_eq!(dry_report.playlists_imported, 1);
 
-        // Ensure dry run did not mutate DB
         let pos_before = db.get_playback_position("blake3_fp_real").unwrap();
         assert!(pos_before.is_none());
 
-        // 2. Real commit
         let real_report = WebMigrationImporter::import_json(json_export, &db, false).unwrap();
         assert!(!real_report.dry_run);
         assert_eq!(real_report.positions_updated, 1);
 
-        // Verify DB now holds the imported position and bookmark!
         let pos_after = db.get_playback_position("blake3_fp_real").unwrap().unwrap();
         assert_eq!(pos_after.position_secs, 250.0);
 
@@ -356,7 +347,6 @@ mod tests {
         let db = Database::in_memory().unwrap();
         let now = Utc::now();
 
-        // Seed two identical filenames with identical size in DIFFERENT folders
         let item_a = MediaItem {
             id: "item_a".into(),
             fingerprint: "fp_folder_a".into(),
@@ -419,8 +409,6 @@ mod tests {
         }])
         .unwrap();
 
-        // Import payload referencing Inception.2010.mkv with identical size 5,000,000,000 bytes
-        // and unknown web ID
         let json_export = r#"{
             "version": 1,
             "videos": [
@@ -468,7 +456,6 @@ mod tests {
             println!("      - [{}]: '{}' Reason: {}", u.id, u.title, u.reason);
         }
 
-        // V8 Verification Assertions:
         assert_eq!(
             report.ambiguous_matches, 1,
             "Duplicate file across folders must be flagged AMBIGUOUS"
@@ -485,7 +472,6 @@ mod tests {
         assert!(report.unmatched_videos[0].reason.contains("AMBIGUOUS"));
         assert!(report.unmatched_videos[0].reason.contains("Inception.2010.mkv"));
 
-        // Verify neither candidate had its playback position updated
         assert!(db.get_playback_position("fp_folder_a").unwrap().is_none());
         assert!(db.get_playback_position("fp_folder_b").unwrap().is_none());
     }

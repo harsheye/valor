@@ -33,16 +33,19 @@ fn main() -> eframe::Result<()> {
         i += 1;
     }
 
-    // Forward launch requests to an existing library window.
+    let launch_paths = ipc::extract_launch_paths(&args);
+
     if let Ok(true) = ipc::try_forward_to_existing_instance(&args) {
         println!("Forwarded arguments to existing Valor instance and exiting.");
         std::process::exit(0);
     }
 
-    // Start the single-instance listener for supported shell commands.
-    let _ipc_rx = ipc::start_single_instance_ipc_server();
+    if let Err(err) = ipc::register_windows_file_associations(false) {
+        eprintln!("Failed to register Windows file associations: {err}");
+    }
 
-    // Initialize logging.
+    let ipc_rx = ipc::start_single_instance_ipc_server();
+
     let subscriber = FmtSubscriber::builder()
         .with_max_level(Level::INFO)
         .finish();
@@ -73,7 +76,6 @@ fn main() -> eframe::Result<()> {
                 cc.egui_ctx.set_pixels_per_point(scale);
             }
 
-            // Setup bundled crisp Inter font
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "Inter".to_owned(),
@@ -88,8 +90,9 @@ fn main() -> eframe::Result<()> {
                 .insert(0, "Inter".to_owned());
             cc.egui_ctx.set_fonts(fonts);
 
-            let _ = cc;
-            Ok(Box::new(ValorShellApp::new()))
+            let mut app = ValorShellApp::new_with_launch(launch_paths);
+            app.attach_ipc_receiver(ipc_rx, cc.egui_ctx.clone());
+            Ok(Box::new(app))
         }),
     )
 }

@@ -33,9 +33,9 @@ pub enum WatcherProgressEvent {
 #[derive(Debug, Clone)]
 pub struct FolderWatchConfig {
     pub path: PathBuf,
-    pub folder_type: String, // 'Movies', 'Shows', 'Music', 'Other'
+    pub folder_type: String,
     pub ignore_globs: Vec<String>,
-    pub debounce_stability_millis: u64, // e.g. 1000ms
+    pub debounce_stability_millis: u64,
 }
 
 impl Default for FolderWatchConfig {
@@ -88,7 +88,6 @@ impl ActiveWatcher {
         })
     }
 
-    /// Checks if a file path matches any configured ignore globs
     pub fn is_ignored(&self, path: &Path) -> Option<String> {
         let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
         for glob in &self.config.ignore_globs {
@@ -108,17 +107,13 @@ impl ActiveWatcher {
         None
     }
 
-    /// Processes pending file events, enforcing debounce size stability,
-    /// rename/move relinking by fingerprint, and database ingestion.
     pub fn tick<F>(&mut self, db: &Database, mut on_event: F)
     where
         F: FnMut(WatcherProgressEvent),
     {
-        // 1. Drain incoming filesystem notifications
         while let Ok(res) = self.rx.try_recv() {
             if let Ok(event) = res {
                 for path in event.paths {
-                    // Check ignore globs
                     if let Some(glob) = self.is_ignored(&path) {
                         on_event(WatcherProgressEvent::Ignored(path.clone(), glob));
                         continue;
@@ -151,7 +146,6 @@ impl ActiveWatcher {
             }
         }
 
-        // 2. Check size stability for pending files
         let mut ready_to_ingest = Vec::new();
         let mut still_pending = HashMap::new();
         let required_stability = Duration::from_millis(self.config.debounce_stability_millis);
@@ -161,31 +155,28 @@ impl ActiveWatcher {
                 Ok(meta) => {
                     let current_size = meta.len();
                     if current_size != last_size {
-                        // File is still being actively written / appended to!
                         on_event(WatcherProgressEvent::FileStabilizing {
                             path: path.clone(),
                             current_size,
                             elapsed_millis: first_seen.elapsed().as_millis() as u64,
                         });
-                        // Reset timer with new size
                         still_pending.insert(path, (current_size, Instant::now()));
                     } else if first_seen.elapsed() >= required_stability {
-                        // Size has remained completely stable for N duration: Ready to ingest!
                         ready_to_ingest.push((path, current_size));
                     } else {
-                        // Size unchanged but waiting for stability duration to elapse
                         still_pending.insert(path, (last_size, first_seen));
                     }
                 }
                 Err(_) => {
-                    // File disappeared or was transient temp file
                 }
             }
         }
         self.pending_writes = still_pending;
 
-        // 3. Ingest stable files and check for Rename/Move relinking
         for (path, size_bytes) in ready_to_ingest {
+            if db.is_path_excluded(&path).unwrap_or(false) {
+                continue;
+            }
             let path_str = path.to_string_lossy().to_string();
             let fingerprint = match compute_fingerprint(&path) {
                 Ok(fp) => fp,
@@ -195,10 +186,8 @@ impl ActiveWatcher {
                 }
             };
 
-            // Check if this fingerprint already exists in media_files under an old path (Rename/Move)
             if let Ok(Some(existing_item)) = db.find_item_by_fingerprint(&fingerprint) {
                 if existing_item.file_path != path_str {
-                    // RENAME / MOVE RELINKING: Path changed, but fingerprint is identical!
                     info!(
                         "Relinking moved/renamed media: '{}' -> '{}'",
                         existing_item.file_path, path_str
@@ -215,7 +204,6 @@ impl ActiveWatcher {
                 }
             }
 
-            // Fresh file ingestion
             let parsed = parse_media_filename(&path_str);
             let now = Utc::now();
             let path_hash = blake3::hash(path_str.as_bytes()).to_hex();

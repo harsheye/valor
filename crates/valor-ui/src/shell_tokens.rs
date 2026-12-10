@@ -1,13 +1,13 @@
 use egui::Color32;
 
 pub mod dimensions {
-    pub const TITLEBAR_HEIGHT: f32 = 36.0;
-    pub const WINDOW_BUTTON_WIDTH: f32 = 46.0;
-    pub const WINDOW_BUTTON_HEIGHT: f32 = 36.0;
+    pub const TITLEBAR_HEIGHT: f32 = 52.0;
+    pub const WINDOW_BUTTON_WIDTH: f32 = 42.0;
+    pub const WINDOW_BUTTON_HEIGHT: f32 = 52.0;
     pub const TITLEBAR_SETTINGS_WIDTH: f32 = 40.0;
     pub const TOOLBAR_BUTTON_SIZE: f32 = crate::layout::TOOLBAR_BTN_H;
     pub const ICON_SIZE_TITLEBAR: f32 = 16.0;
-    pub const SEARCH_HEIGHT: f32 = 28.0;
+    pub const SEARCH_HEIGHT: f32 = 34.0;
     pub const SEARCH_MIN_WIDTH: f32 = 200.0;
     pub const SEARCH_MAX_WIDTH: f32 = 640.0;
     pub const NAV_WIDTH_DEFAULT: f32 = crate::layout::EXPANDED_W;
@@ -78,6 +78,8 @@ pub struct ShellTokens {
     pub field_border: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
+    pub text_on_accent: Color32,
+    pub active_nav_tint: Color32,
     pub selected_fill: Color32,
     pub hover_fill: Color32,
     pub close_hover: Color32,
@@ -85,7 +87,13 @@ pub struct ShellTokens {
     pub pressed_fill: Color32,
     pub warning: Color32,
     pub card_fill: Color32,
+    pub card_border: Color32,
+    pub row_divider: Color32,
+    pub control_track: Color32,
     pub danger: Color32,
+    pub danger_bg: Color32,
+    pub danger_border: Color32,
+    pub danger_text: Color32,
     pub success: Color32,
     pub avatar_palette: [Color32; 8],
     pub heatmap: [Color32; 5],
@@ -93,8 +101,74 @@ pub struct ShellTokens {
     pub scrubber_fill: Color32,
     pub scrubber_track: Color32,
     pub scrubber_knob: Color32,
+    pub soft_accent: Color32,
+    pub is_light_mode: bool,
     pub theme: crate::theme::ValorTheme,
     pub skin: crate::skin::ValorSkin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccentTheme {
+    Ember,
+    Ocean,
+    Orchid,
+    Rose,
+    Moss,
+}
+
+impl AccentTheme {
+    pub const ALL: [AccentTheme; 5] = [
+        AccentTheme::Ember,
+        AccentTheme::Ocean,
+        AccentTheme::Orchid,
+        AccentTheme::Rose,
+        AccentTheme::Moss,
+    ];
+
+    pub fn from_id(id: &str) -> Self {
+        match id.trim().to_ascii_lowercase().as_str() {
+            "ocean" => Self::Ocean,
+            "orchid" => Self::Orchid,
+            "rose" => Self::Rose,
+            "moss" => Self::Moss,
+            _ => Self::Ember,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Ember => "ember",
+            Self::Ocean => "ocean",
+            Self::Orchid => "orchid",
+            Self::Rose => "rose",
+            Self::Moss => "moss",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ember => "Ember",
+            Self::Ocean => "Ocean",
+            Self::Orchid => "Orchid",
+            Self::Rose => "Rose",
+            Self::Moss => "Moss",
+        }
+    }
+
+    pub fn color(self, light: bool) -> Color32 {
+        match (self, light) {
+            (Self::Ember, false) => Color32::from_rgb(0xE8, 0x87, 0x3A),
+            (Self::Ember, true) => Color32::from_rgb(0xC2, 0x65, 0x1A),
+            (Self::Ocean, false) => Color32::from_rgb(0x35, 0xC4, 0xD2),
+            (Self::Ocean, true) => Color32::from_rgb(0x0D, 0x8A, 0x96),
+            (Self::Orchid, false) => Color32::from_rgb(0xAB, 0x8D, 0xFF),
+            (Self::Orchid, true) => Color32::from_rgb(0x6D, 0x4F, 0xD6),
+            (Self::Rose, false) => Color32::from_rgb(0xF5, 0x6B, 0x8A),
+            (Self::Rose, true) => Color32::from_rgb(0xC9, 0x2F, 0x55),
+            (Self::Moss, false) => Color32::from_rgb(0x95, 0xD4, 0x5F),
+            (Self::Moss, true) => Color32::from_rgb(0x4B, 0x8A, 0x1C),
+        }
+    }
 }
 
 impl Default for ShellTokens {
@@ -105,24 +179,32 @@ impl Default for ShellTokens {
             chrome_bg: Color32::from_rgb(0x10, 0x10, 0x10),
             nav_surface: Color32::from_rgb(0x10, 0x10, 0x10),
             content_surface: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            divider: Color32::from_rgba_unmultiplied(255, 255, 255, 31), // 12% white
-            divider_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 41), // 16% white
+            divider: Color32::from_rgba_unmultiplied(255, 255, 255, 31),
+            divider_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 41),
             text_primary: Color32::from_rgb(0xFF, 0xFF, 0xFF),
             text_secondary: Color32::from_rgb(0xB0, 0xB0, 0xB0),
             text_tertiary: Color32::from_rgb(0x72, 0x72, 0x72),
             text_muted: Color32::from_rgb(0x72, 0x72, 0x72),
             field_fill: Color32::from_rgb(0x12, 0x12, 0x12),
             field_border: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-            accent: Color32::from_rgb(168, 85, 247), // #A855F7 vibrant purple
-            accent_hover: Color32::from_rgb(192, 132, 252), // #C084FC lighter purple
+            accent: Color32::from_rgb(168, 85, 247),
+            accent_hover: Color32::from_rgb(192, 132, 252),
+            text_on_accent: Color32::WHITE,
+            active_nav_tint: Color32::from_rgb(30, 21, 38),
             selected_fill: Color32::from_rgba_unmultiplied(168, 85, 247, 36),
-            hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 15),    // 6% white
+            hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
             close_hover: Color32::from_rgb(0xC4, 0x2B, 0x1C),
             close_pressed: Color32::from_rgb(0xA5, 0x23, 0x13),
             pressed_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 26),
             warning: Color32::from_rgb(0xD0, 0xD0, 0xD0),
             card_fill: Color32::from_rgb(0x21, 0x21, 0x21),
+            card_border: Color32::from_rgb(0x32, 0x32, 0x36),
+            row_divider: Color32::from_rgb(0x2B, 0x2B, 0x2F),
+            control_track: Color32::from_rgb(0x14, 0x14, 0x16),
             danger: Color32::from_rgb(0xD8, 0x8A, 0x8A),
+            danger_bg: Color32::from_rgb(0x2A, 0x15, 0x12),
+            danger_border: Color32::from_rgb(0x4A, 0x24, 0x20),
+            danger_text: Color32::from_rgb(0xFF, 0x8F, 0x82),
             success: Color32::from_rgb(0x9C, 0xC7, 0xA5),
             avatar_palette: [
                 Color32::from_rgb(76, 87, 105),
@@ -135,48 +217,212 @@ impl Default for ShellTokens {
                 Color32::from_rgb(70, 91, 81),
             ],
             heatmap: [
-                Color32::from_rgb(34, 38, 48),    // level 0: dark slate
-                Color32::from_rgb(139, 44, 92),   // level 1: muted rose
-                Color32::from_rgb(190, 48, 108),  // level 2: rose pink
-                Color32::from_rgb(236, 72, 127),  // level 3: bright pink
-                Color32::from_rgb(255, 128, 168), // level 4: vivid rose
+                Color32::from_rgb(34, 38, 48),
+                Color32::from_rgb(139, 44, 92),
+                Color32::from_rgb(190, 48, 108),
+                Color32::from_rgb(236, 72, 127),
+                Color32::from_rgb(255, 128, 168),
             ],
             player_bar_bg: Color32::from_rgba_unmultiplied(16, 16, 18, 220),
-            scrubber_fill: Color32::WHITE,
+            scrubber_fill: Color32::from_rgb(0xE8, 0x87, 0x3A),
             scrubber_track: Color32::from_white_alpha(102),
-            scrubber_knob: Color32::from_rgb(177, 70, 194),
+            scrubber_knob: Color32::from_rgb(0xE8, 0x87, 0x3A),
+            soft_accent: Color32::from_rgba_unmultiplied(0xE8, 0x87, 0x3A, 41),
+            is_light_mode: false,
             skin: crate::skin::ValorSkin::default(),
         }
     }
 }
 
 impl ShellTokens {
-    /// Construct a complete color token palette from a persisted `skin_id`.
+    pub fn from_accent_and_mode(accent_id: &str, mode: &str, os_is_light: bool) -> Self {
+        let light = match mode.trim().to_ascii_lowercase().as_str() {
+            "light" => true,
+            "dark" => false,
+            _ => os_is_light,
+        };
+        let accent = AccentTheme::from_id(accent_id).color(light);
+        let soft = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 41);
+        let mut t = Self::default();
+        t.is_light_mode = light;
+        t.accent = accent;
+        t.accent_hover = Color32::from_rgb(
+            accent.r().saturating_add(16),
+            accent.g().saturating_add(16),
+            accent.b().saturating_add(16),
+        );
+        t.soft_accent = soft;
+        t.selected_fill = soft;
+
+        if light {
+            t.window_bg = Color32::from_rgb(0xF6, 0xF6, 0xF8);
+            t.content_surface = Color32::from_rgb(0xF6, 0xF6, 0xF8);
+            t.chrome_bg = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+            t.nav_surface = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+            t.card_fill = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+            t.field_fill = Color32::from_rgb(0xF0, 0xF0, 0xF3);
+            t.control_track = Color32::from_rgb(0xF0, 0xF0, 0xF3);
+            t.divider = Color32::from_rgb(0xDC, 0xDC, 0xE2);
+            t.divider_strong = Color32::from_rgb(0xC8, 0xC8, 0xD2);
+            t.card_border = Color32::from_rgb(0xDC, 0xDC, 0xE2);
+            t.field_border = Color32::from_rgb(0xDC, 0xDC, 0xE2);
+            t.row_divider = Color32::from_rgb(0xE6, 0xE6, 0xEC);
+            t.hover_fill = Color32::from_rgb(0xE8, 0xE8, 0xEE);
+            t.pressed_fill = Color32::from_rgb(0xDD, 0xDD, 0xE5);
+            t.text_primary = Color32::from_rgb(0x1A, 0x1A, 0x20);
+            t.text_secondary = Color32::from_rgb(0x6B, 0x6B, 0x78);
+            t.text_muted = Color32::from_rgb(0x6B, 0x6B, 0x78);
+            t.text_tertiary = Color32::from_rgb(0x6B, 0x6B, 0x78);
+            t.text_on_accent = Color32::WHITE;
+            t.active_nav_tint = Self::blend_rgb(t.chrome_bg, accent, 0.16);
+        } else {
+            t.window_bg = Color32::from_rgb(0x08, 0x08, 0x0A);
+            t.content_surface = Color32::from_rgb(0x08, 0x08, 0x0A);
+            t.chrome_bg = Color32::from_rgb(0x0E, 0x0E, 0x11);
+            t.nav_surface = Color32::from_rgb(0x0E, 0x0E, 0x11);
+            t.card_fill = Color32::from_rgb(0x0E, 0x0E, 0x11);
+            t.field_fill = Color32::from_rgb(0x14, 0x14, 0x18);
+            t.control_track = Color32::from_rgb(0x14, 0x14, 0x18);
+            t.divider = Color32::from_rgb(0x26, 0x26, 0x2C);
+            t.divider_strong = Color32::from_rgb(0x36, 0x36, 0x3E);
+            t.card_border = Color32::from_rgb(0x26, 0x26, 0x2C);
+            t.field_border = Color32::from_rgb(0x26, 0x26, 0x2C);
+            t.row_divider = Color32::from_rgb(0x20, 0x20, 0x26);
+            t.hover_fill = Color32::from_rgb(0x1C, 0x1C, 0x22);
+            t.pressed_fill = Color32::from_rgb(0x24, 0x24, 0x2C);
+            t.text_primary = Color32::from_rgb(0xEC, 0xEC, 0xF0);
+            t.text_secondary = Color32::from_rgb(0x8D, 0x8D, 0x98);
+            t.text_muted = Color32::from_rgb(0x8D, 0x8D, 0x98);
+            t.text_tertiary = Color32::from_rgb(0x8D, 0x8D, 0x98);
+            t.text_on_accent = Color32::from_rgb(0x10, 0x10, 0x10);
+            t.active_nav_tint = Self::blend_rgb(t.chrome_bg, accent, 0.16);
+        }
+        t.scrubber_fill = accent;
+        t.scrubber_knob = accent;
+        t.theme.accent_blue = accent;
+        t.theme.accent_amber = accent;
+        t.theme.accent_amber_light = t.accent_hover;
+        t
+    }
+
+    fn lerp_c32(a: Color32, b: Color32, t: f32) -> Color32 {
+        let ch = |x: u8, y: u8| -> u8 {
+            ((x as f32) + ((y as f32) - (x as f32)) * t).round().clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgba_unmultiplied(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()), ch(a.a(), b.a()))
+    }
+
+    pub fn animate_toward(&mut self, target: &Self, step: f32) -> bool {
+        if step >= 0.999 {
+            *self = target.clone();
+            return false;
+        }
+        let mut animating = false;
+        let mut step_col = |cur: &mut Color32, dst: Color32| {
+            if *cur != dst {
+                let next = Self::lerp_c32(*cur, dst, step);
+                if next == *cur {
+                    *cur = dst;
+                } else {
+                    *cur = next;
+                    if *cur != dst {
+                        animating = true;
+                    }
+                }
+            }
+        };
+        step_col(&mut self.window_bg, target.window_bg);
+        step_col(&mut self.chrome_bg, target.chrome_bg);
+        step_col(&mut self.nav_surface, target.nav_surface);
+        step_col(&mut self.content_surface, target.content_surface);
+        step_col(&mut self.divider, target.divider);
+        step_col(&mut self.divider_strong, target.divider_strong);
+        step_col(&mut self.text_primary, target.text_primary);
+        step_col(&mut self.text_secondary, target.text_secondary);
+        step_col(&mut self.text_tertiary, target.text_tertiary);
+        step_col(&mut self.text_muted, target.text_muted);
+        step_col(&mut self.field_fill, target.field_fill);
+        step_col(&mut self.field_border, target.field_border);
+        step_col(&mut self.accent, target.accent);
+        step_col(&mut self.accent_hover, target.accent_hover);
+        step_col(&mut self.text_on_accent, target.text_on_accent);
+        step_col(&mut self.active_nav_tint, target.active_nav_tint);
+        step_col(&mut self.selected_fill, target.selected_fill);
+        step_col(&mut self.soft_accent, target.soft_accent);
+        step_col(&mut self.hover_fill, target.hover_fill);
+        step_col(&mut self.pressed_fill, target.pressed_fill);
+        step_col(&mut self.card_fill, target.card_fill);
+        step_col(&mut self.card_border, target.card_border);
+        step_col(&mut self.row_divider, target.row_divider);
+        step_col(&mut self.control_track, target.control_track);
+        self.is_light_mode = target.is_light_mode;
+        self.scrubber_fill = target.scrubber_fill;
+        self.scrubber_knob = target.scrubber_knob;
+        self.theme = target.theme.clone();
+        self.skin = target.skin.clone();
+        animating
+    }
+
     pub fn from_skin_id(skin_id: &str) -> Self {
         Self::from_skin_and_path(skin_id, "")
     }
 
-    /// Construct a complete token palette + layout skin from `skin_id` and optional `custom_skin_path`.
     pub fn from_skin_and_path(skin_id: &str, custom_skin_path: &str) -> Self {
         let mut t = Self::default();
         match skin_id {
             "cnx" => {
-                t.window_bg = Color32::from_rgb(18, 15, 12);
-                t.chrome_bg = Color32::from_rgb(26, 22, 19);
-                t.nav_surface = Color32::from_rgb(22, 18, 15);
-                t.content_surface = Color32::from_rgb(18, 15, 12);
-                t.card_fill = Color32::from_rgb(34, 29, 24);
-                t.field_fill = Color32::from_rgb(28, 24, 20);
-                t.field_border = Color32::from_rgb(51, 43, 36);
-                t.divider = Color32::from_rgb(51, 43, 36);
-                t.divider_strong = Color32::from_rgb(72, 61, 51);
-                t.accent = Color32::from_rgb(235, 140, 52);
-                t.accent_hover = Color32::from_rgb(248, 172, 100);
-                t.selected_fill = Color32::from_rgba_unmultiplied(235, 140, 52, 42);
-                t.text_primary = Color32::from_rgb(242, 237, 232);
-                t.text_secondary = Color32::from_rgb(163, 155, 147);
-                t.text_tertiary = Color32::from_rgb(107, 100, 94);
-                t.theme.accent_blue = Color32::from_rgb(235, 140, 52);
+                t.window_bg = Color32::from_rgb(0x0F, 0x0E, 0x0D);
+                t.chrome_bg = Color32::from_rgb(0x0F, 0x0E, 0x0D);
+                t.nav_surface = Color32::from_rgb(0x0F, 0x0E, 0x0D);
+                t.content_surface = Color32::from_rgb(0x0F, 0x0E, 0x0D);
+                t.card_fill = Color32::from_rgb(0x18, 0x16, 0x14);
+                t.card_border = Color32::from_rgb(0x26, 0x23, 0x1F);
+                t.row_divider = Color32::from_rgb(0x24, 0x21, 0x1E);
+                t.field_fill = Color32::from_rgb(0x12, 0x10, 0x0E);
+                t.control_track = Color32::from_rgb(0x12, 0x10, 0x0E);
+                t.field_border = Color32::from_rgb(0x26, 0x23, 0x1F);
+                t.divider = Color32::from_rgb(0x24, 0x21, 0x1E);
+                t.divider_strong = Color32::from_rgb(0x38, 0x33, 0x2D);
+                t.accent = Color32::from_rgb(0xF0, 0x8A, 0x3C);
+                t.accent_hover = Color32::from_rgb(0xF7, 0xA4, 0x62);
+                t.text_on_accent = Color32::from_rgb(0x1A, 0x0F, 0x05);
+                t.active_nav_tint = Color32::from_rgb(0x24, 0x1C, 0x15);
+                t.selected_fill = Color32::from_rgb(0x24, 0x1C, 0x15);
+                t.text_primary = Color32::from_rgb(0xF3, 0xEF, 0xE9);
+                t.text_secondary = Color32::from_rgb(0xA8, 0xA2, 0x9A);
+                t.text_tertiary = Color32::from_rgb(0x78, 0x71, 0x6A);
+                t.text_muted = Color32::from_rgb(0xA8, 0xA2, 0x9A);
+                t.danger_bg = Color32::from_rgb(0x2A, 0x15, 0x12);
+                t.danger_border = Color32::from_rgb(0x4A, 0x24, 0x20);
+                t.danger_text = Color32::from_rgb(0xFF, 0x8F, 0x82);
+                t.theme.accent_blue = Color32::from_rgb(0xF0, 0x8A, 0x3C);
+            }
+            "netflix" => {
+                t.window_bg = Color32::from_rgb(0x14, 0x14, 0x14);
+                t.chrome_bg = Color32::from_rgb(0x0E, 0x0E, 0x0E);
+                t.nav_surface = Color32::from_rgb(0x14, 0x14, 0x14);
+                t.content_surface = Color32::from_rgb(0x14, 0x14, 0x14);
+                t.card_fill = Color32::from_rgb(0x1E, 0x1E, 0x1E);
+                t.card_border = Color32::from_rgb(0x2E, 0x2E, 0x2E);
+                t.row_divider = Color32::from_rgb(0x28, 0x28, 0x28);
+                t.field_fill = Color32::from_rgb(0x22, 0x22, 0x22);
+                t.control_track = Color32::from_rgb(0x24, 0x24, 0x24);
+                t.field_border = Color32::from_rgb(0x38, 0x38, 0x38);
+                t.divider = Color32::from_rgb(0x2A, 0x2A, 0x2A);
+                t.divider_strong = Color32::from_rgb(0x3E, 0x3E, 0x3E);
+                t.hover_fill = Color32::from_rgb(0x2C, 0x2C, 0x2C);
+                t.pressed_fill = Color32::from_rgb(0x36, 0x36, 0x36);
+                t.accent = Color32::from_rgb(0xE5, 0x09, 0x14);
+                t.accent_hover = Color32::from_rgb(0xF4, 0x06, 0x12);
+                t.text_on_accent = Color32::WHITE;
+                t.active_nav_tint = Color32::from_rgba_unmultiplied(0xE5, 0x09, 0x14, 34);
+                t.selected_fill = Color32::from_rgba_unmultiplied(0xE5, 0x09, 0x14, 38);
+                t.soft_accent = Color32::from_rgba_unmultiplied(0xE5, 0x09, 0x14, 24);
+                t.text_primary = Color32::WHITE;
+                t.text_secondary = Color32::from_rgb(0xC8, 0xC8, 0xC8);
+                t.text_tertiary = Color32::from_rgb(0x88, 0x88, 0x88);
+                t.text_muted = Color32::from_rgb(0x9E, 0x9E, 0x9E);
+                t.theme.accent_blue = Color32::from_rgb(0xE5, 0x09, 0x14);
             }
             "cloudflare-docs" => {
                 t.window_bg = Color32::from_rgb(13, 17, 23);
@@ -184,16 +430,22 @@ impl ShellTokens {
                 t.nav_surface = Color32::from_rgb(17, 22, 30);
                 t.content_surface = Color32::from_rgb(13, 17, 23);
                 t.card_fill = Color32::from_rgb(22, 27, 34);
+                t.card_border = Color32::from_rgb(48, 54, 61);
+                t.row_divider = Color32::from_rgb(38, 44, 51);
                 t.field_fill = Color32::from_rgb(13, 17, 23);
+                t.control_track = Color32::from_rgb(13, 17, 23);
                 t.field_border = Color32::from_rgb(48, 54, 61);
                 t.divider = Color32::from_rgb(48, 54, 61);
                 t.divider_strong = Color32::from_rgb(68, 76, 86);
                 t.accent = Color32::from_rgb(47, 129, 247);
                 t.accent_hover = Color32::from_rgb(88, 166, 255);
+                t.text_on_accent = Color32::WHITE;
+                t.active_nav_tint = Color32::from_rgb(22, 34, 54);
                 t.selected_fill = Color32::from_rgba_unmultiplied(47, 129, 247, 36);
                 t.text_primary = Color32::from_rgb(240, 246, 252);
-                t.text_secondary = Color32::from_rgb(139, 148, 158);
+                t.text_secondary = Color32::from_rgb(149, 158, 168);
                 t.text_tertiary = Color32::from_rgb(110, 118, 129);
+                t.text_muted = t.text_secondary;
                 t.theme.accent_blue = Color32::from_rgb(47, 129, 247);
             }
             "oled-black" => {
@@ -201,31 +453,64 @@ impl ShellTokens {
                 t.chrome_bg = Color32::BLACK;
                 t.nav_surface = Color32::BLACK;
                 t.content_surface = Color32::BLACK;
-                t.card_fill = Color32::from_rgb(8, 8, 10);
+                t.card_fill = Color32::from_rgb(12, 12, 14);
+                t.card_border = Color32::from_rgb(34, 34, 38);
+                t.row_divider = Color32::from_rgb(28, 28, 32);
                 t.field_fill = Color32::from_rgb(10, 10, 12);
-                t.field_border = Color32::from_rgb(32, 32, 36);
+                t.control_track = Color32::from_rgb(6, 6, 8);
+                t.field_border = Color32::from_rgb(34, 34, 38);
                 t.divider = Color32::from_rgb(28, 28, 32);
                 t.divider_strong = Color32::from_rgb(52, 52, 58);
                 t.accent = Color32::from_rgb(246, 130, 31);
                 t.accent_hover = Color32::from_rgb(255, 152, 67);
+                t.text_on_accent = Color32::from_rgb(0x1A, 0x0F, 0x05);
+                t.active_nav_tint = Color32::from_rgb(31, 20, 10);
                 t.selected_fill = Color32::from_rgba_unmultiplied(246, 130, 31, 36);
+                t.text_primary = Color32::from_rgb(245, 245, 245);
+                t.text_secondary = Color32::from_rgb(168, 168, 174);
+                t.text_muted = t.text_secondary;
                 t.theme = crate::theme::Theme::oled_black();
             }
             "github-midnight" => {
                 t.window_bg = Color32::from_rgb(13, 17, 23);
                 t.chrome_bg = Color32::from_rgb(13, 17, 23);
                 t.nav_surface = Color32::from_rgb(13, 17, 23);
-                t.content_surface = Color32::from_rgb(22, 27, 34);
+                t.content_surface = Color32::from_rgb(13, 17, 23);
                 t.card_fill = Color32::from_rgb(22, 27, 34);
+                t.card_border = Color32::from_rgb(48, 54, 61);
+                t.row_divider = Color32::from_rgb(38, 44, 51);
                 t.field_fill = Color32::from_rgb(13, 17, 23);
+                t.control_track = Color32::from_rgb(13, 17, 23);
                 t.field_border = Color32::from_rgb(48, 54, 61);
                 t.divider = Color32::from_rgb(48, 54, 61);
                 t.divider_strong = Color32::from_rgb(68, 76, 86);
                 t.accent = Color32::from_rgb(31, 111, 235);
                 t.accent_hover = Color32::from_rgb(88, 166, 255);
+                t.text_on_accent = Color32::WHITE;
+                t.active_nav_tint = Color32::from_rgb(20, 32, 52);
                 t.selected_fill = Color32::from_rgba_unmultiplied(31, 111, 235, 45);
-                t.text_secondary = Color32::from_rgb(139, 148, 158);
+                t.text_primary = Color32::from_rgb(240, 246, 252);
+                t.text_secondary = Color32::from_rgb(149, 158, 168);
+                t.text_muted = t.text_secondary;
                 t.theme.accent_blue = Color32::from_rgb(88, 166, 255);
+            }
+            "valor-purple" => {
+                t.window_bg = Color32::from_rgb(16, 16, 18);
+                t.chrome_bg = Color32::from_rgb(16, 16, 18);
+                t.nav_surface = Color32::from_rgb(16, 16, 18);
+                t.content_surface = Color32::from_rgb(18, 18, 20);
+                t.card_fill = Color32::from_rgb(26, 26, 30);
+                t.card_border = Color32::from_rgb(44, 44, 52);
+                t.row_divider = Color32::from_rgb(38, 38, 44);
+                t.field_fill = Color32::from_rgb(18, 18, 22);
+                t.control_track = Color32::from_rgb(16, 16, 20);
+                t.accent = Color32::from_rgb(168, 85, 247);
+                t.accent_hover = Color32::from_rgb(192, 132, 252);
+                t.text_on_accent = Color32::WHITE;
+                t.active_nav_tint = Color32::from_rgb(34, 24, 46);
+                t.selected_fill = Color32::from_rgb(34, 24, 46);
+                t.text_secondary = Color32::from_rgb(176, 176, 184);
+                t.text_muted = t.text_secondary;
             }
             "cyber-crimson" => {
                 t.window_bg = Color32::from_rgb(12, 10, 15);
@@ -233,11 +518,16 @@ impl ShellTokens {
                 t.nav_surface = Color32::from_rgb(14, 11, 18);
                 t.content_surface = Color32::from_rgb(22, 18, 28);
                 t.card_fill = Color32::from_rgb(26, 21, 34);
+                t.card_border = Color32::from_rgb(54, 34, 48);
+                t.row_divider = Color32::from_rgb(42, 32, 46);
                 t.field_fill = Color32::from_rgb(16, 13, 21);
+                t.control_track = Color32::from_rgb(14, 11, 19);
                 t.field_border = Color32::from_rgba_unmultiplied(244, 63, 94, 55);
                 t.divider = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
                 t.accent = Color32::from_rgb(244, 63, 94);
                 t.accent_hover = Color32::from_rgb(251, 113, 133);
+                t.text_on_accent = Color32::WHITE;
+                t.active_nav_tint = Color32::from_rgb(44, 20, 30);
                 t.selected_fill = Color32::from_rgba_unmultiplied(244, 63, 94, 42);
                 t.theme.accent_blue = Color32::from_rgb(244, 63, 94);
             }
@@ -247,11 +537,16 @@ impl ShellTokens {
                 t.nav_surface = Color32::from_rgb(13, 20, 16);
                 t.content_surface = Color32::from_rgb(18, 27, 23);
                 t.card_fill = Color32::from_rgb(22, 33, 28);
+                t.card_border = Color32::from_rgb(32, 56, 46);
+                t.row_divider = Color32::from_rgb(30, 46, 38);
                 t.field_fill = Color32::from_rgb(14, 21, 18);
+                t.control_track = Color32::from_rgb(12, 18, 15);
                 t.field_border = Color32::from_rgba_unmultiplied(16, 185, 129, 55);
                 t.divider = Color32::from_rgba_unmultiplied(255, 255, 255, 28);
                 t.accent = Color32::from_rgb(16, 185, 129);
                 t.accent_hover = Color32::from_rgb(52, 211, 153);
+                t.text_on_accent = Color32::from_rgb(4, 24, 16);
+                t.active_nav_tint = Color32::from_rgb(16, 40, 31);
                 t.selected_fill = Color32::from_rgba_unmultiplied(16, 185, 129, 42);
                 t.theme.accent_blue = Color32::from_rgb(16, 185, 129);
             }
@@ -263,7 +558,22 @@ impl ShellTokens {
         t
     }
 
-    /// Overrides the active theme accent color from a `#RRGGBB` hex string.
+    fn best_on_accent(accent: Color32) -> Color32 {
+        let dark = Color32::from_rgb(0x1A, 0x0F, 0x05);
+        let light = Color32::WHITE;
+        if Self::contrast_ratio(dark, accent) >= Self::contrast_ratio(light, accent) {
+            dark
+        } else {
+            light
+        }
+    }
+
+    fn blend_rgb(bg: Color32, fg: Color32, alpha: f32) -> Color32 {
+        let a = alpha.clamp(0.0, 1.0);
+        let mix = |b: u8, f: u8| -> u8 { ((b as f32) * (1.0 - a) + (f as f32) * a).round() as u8 };
+        Color32::from_rgb(mix(bg.r(), fg.r()), mix(bg.g(), fg.g()), mix(bg.b(), fg.b()))
+    }
+
     pub fn apply_accent_hex(&mut self, hex: &str) {
         let trimmed = hex.trim().trim_start_matches('#');
         if trimmed.len() != 6 {
@@ -280,6 +590,8 @@ impl ShellTokens {
         );
         self.accent = base;
         self.accent_hover = hover;
+        self.text_on_accent = Self::best_on_accent(base);
+        self.active_nav_tint = Self::blend_rgb(self.content_surface, base, 0.14);
         self.selected_fill = Color32::from_rgba_unmultiplied(r, g, b, 38);
         self.scrubber_fill = base;
         self.scrubber_knob = hover;
@@ -308,9 +620,12 @@ impl ShellTokens {
         }
         if let Some(col) = c.field_fill.as_deref().and_then(parse_hex_color) {
             self.field_fill = col;
+            self.control_track = Self::blend_rgb(self.content_surface, col, 0.65);
         }
         if let Some(col) = c.accent.as_deref().and_then(parse_hex_color) {
             self.accent = col;
+            self.text_on_accent = Self::best_on_accent(col);
+            self.active_nav_tint = Self::blend_rgb(self.content_surface, col, 0.14);
             self.selected_fill = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 40);
             self.theme.accent_blue = col;
         }
@@ -322,14 +637,17 @@ impl ShellTokens {
         }
         if let Some(col) = c.text_secondary.as_deref().and_then(parse_hex_color) {
             self.text_secondary = col;
+            self.text_muted = col;
         }
         if let Some(col) = c.text_tertiary.as_deref().and_then(parse_hex_color) {
             self.text_tertiary = col;
-            self.text_muted = col;
         }
         if let Some(col) = c.divider.as_deref().and_then(parse_hex_color) {
             self.divider = col;
             self.divider_strong = col;
+            self.card_border = col;
+            self.field_border = col;
+            self.row_divider = Self::blend_rgb(self.card_fill, col, 0.8);
         }
         if let Some(col) = c.player_bar_bg.as_deref().and_then(parse_hex_color) {
             self.player_bar_bg = col;
@@ -345,7 +663,6 @@ impl ShellTokens {
         }
     }
 
-    /// Calculate relative luminance for WCAG contrast calculation
     pub fn relative_luminance(c: Color32) -> f32 {
         let channel = |v: u8| -> f32 {
             let s = v as f32 / 255.0;
@@ -358,7 +675,6 @@ impl ShellTokens {
         0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
     }
 
-    /// Calculate WCAG contrast ratio between two colors
     pub fn contrast_ratio(c1: Color32, c2: Color32) -> f32 {
         let l1 = Self::relative_luminance(c1);
         let l2 = Self::relative_luminance(c2);
@@ -366,7 +682,6 @@ impl ShellTokens {
         (lighter + 0.05) / (darker + 0.05)
     }
 
-    /// Calculate HSL lightness percentage (0.0 to 100.0)
     pub fn lightness_hsl(c: Color32) -> f32 {
         let r = c.r() as f32 / 255.0;
         let g = c.g() as f32 / 255.0;
@@ -374,5 +689,55 @@ impl ShellTokens {
         let max = r.max(g).max(b);
         let min = r.min(g).min(b);
         ((max + min) / 2.0) * 100.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_accents_and_dark_light_neutrals_match_spec() {
+        assert_eq!(AccentTheme::Ember.color(false), Color32::from_rgb(0xE8, 0x87, 0x3A));
+        assert_eq!(AccentTheme::Ember.color(true), Color32::from_rgb(0xC2, 0x65, 0x1A));
+        assert_eq!(AccentTheme::Ocean.color(false), Color32::from_rgb(0x35, 0xC4, 0xD2));
+        assert_eq!(AccentTheme::Ocean.color(true), Color32::from_rgb(0x0D, 0x8A, 0x96));
+        assert_eq!(AccentTheme::Orchid.color(false), Color32::from_rgb(0xAB, 0x8D, 0xFF));
+        assert_eq!(AccentTheme::Orchid.color(true), Color32::from_rgb(0x6D, 0x4F, 0xD6));
+        assert_eq!(AccentTheme::Rose.color(false), Color32::from_rgb(0xF5, 0x6B, 0x8A));
+        assert_eq!(AccentTheme::Rose.color(true), Color32::from_rgb(0xC9, 0x2F, 0x55));
+        assert_eq!(AccentTheme::Moss.color(false), Color32::from_rgb(0x95, 0xD4, 0x5F));
+        assert_eq!(AccentTheme::Moss.color(true), Color32::from_rgb(0x4B, 0x8A, 0x1C));
+
+        let dark = ShellTokens::from_accent_and_mode("ocean", "dark", false);
+        assert!(!dark.is_light_mode);
+        assert_eq!(dark.window_bg, Color32::from_rgb(0x08, 0x08, 0x0A));
+        assert_eq!(dark.chrome_bg, Color32::from_rgb(0x0E, 0x0E, 0x11));
+        assert_eq!(dark.field_fill, Color32::from_rgb(0x14, 0x14, 0x18));
+        assert_eq!(dark.divider, Color32::from_rgb(0x26, 0x26, 0x2C));
+        assert_eq!(dark.text_primary, Color32::from_rgb(0xEC, 0xEC, 0xF0));
+        assert_eq!(dark.text_on_accent, Color32::from_rgb(0x10, 0x10, 0x10));
+        assert_eq!(dark.soft_accent.a(), 41);
+
+        let light = ShellTokens::from_accent_and_mode("rose", "light", false);
+        assert!(light.is_light_mode);
+        assert_eq!(light.window_bg, Color32::from_rgb(0xF6, 0xF6, 0xF8));
+        assert_eq!(light.chrome_bg, Color32::WHITE);
+        assert_eq!(light.field_fill, Color32::from_rgb(0xF0, 0xF0, 0xF3));
+        assert_eq!(light.divider, Color32::from_rgb(0xDC, 0xDC, 0xE2));
+        assert_eq!(light.text_primary, Color32::from_rgb(0x1A, 0x1A, 0x20));
+        assert_eq!(light.text_on_accent, Color32::WHITE);
+
+        let sys_light = ShellTokens::from_accent_and_mode("ember", "system", true);
+        assert!(sys_light.is_light_mode);
+    }
+
+    #[test]
+    fn animate_toward_interpolates_smoothly() {
+        let mut cur = ShellTokens::from_accent_and_mode("ember", "dark", false);
+        let dst = ShellTokens::from_accent_and_mode("ocean", "light", true);
+        let changed = cur.animate_toward(&dst, 0.5);
+        assert!(changed);
+        assert!(cur.window_bg.r() > 0x08 && cur.window_bg.r() < 0xF6);
     }
 }

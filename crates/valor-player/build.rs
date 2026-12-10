@@ -1,4 +1,3 @@
-//! Configures platform-specific linking for the bundled libmpv distribution.
 
 use std::path::PathBuf;
 

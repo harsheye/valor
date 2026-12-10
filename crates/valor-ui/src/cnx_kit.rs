@@ -1,5 +1,3 @@
-//! Custom-painted CnX Player UI kit widgets and Lucide/Phosphor-style vector icons.
-//! Zero default egui Button/Slider/ComboBox/Checkbox styling is used.
 
 use egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Id, Order, Painter, Rect, Response,
@@ -39,6 +37,8 @@ pub enum CnxIcon {
     Camera,
     Doc,
     ChevronDown,
+    ChevronRight,
+    Folder,
     LockSmall,
     Trash,
     VideoTab,
@@ -47,7 +47,6 @@ pub enum CnxIcon {
     InfoTab,
 }
 
-/// Custom Lucide/Phosphor-style vector icon painter (rounded caps & joins).
 pub fn draw_cnx_icon(
     painter: &Painter,
     rect: Rect,
@@ -180,14 +179,12 @@ pub fn draw_cnx_icon(
         CnxIcon::Replay10 => {
             let ar = r * 0.78;
             let mut pts = Vec::new();
-            // Open arc from top-left (-115 deg) counter-clockwise around bottom to top (+90 deg)
             for i in 0..=18 {
                 let deg = -20.0 + 275.0 * (i as f32 / 18.0);
                 let a = deg.to_radians();
                 pts.push(pos2(c.x + ar * a.cos(), c.y + ar * a.sin()));
             }
             painter.add(Shape::line(pts, st));
-            // Arrowhead at top pointing left
             let tip = pos2(c.x - ar * 0.25, c.y - ar * 0.96);
             painter.line_segment([tip, pos2(tip.x + 4.0, tip.y - 3.0)], st);
             painter.line_segment([tip, pos2(tip.x + 4.0, tip.y + 3.5)], st);
@@ -202,14 +199,12 @@ pub fn draw_cnx_icon(
         CnxIcon::Forward10 => {
             let ar = r * 0.78;
             let mut pts = Vec::new();
-            // Open arc from top (-90 deg) clockwise around bottom to top-left (+200 deg)
             for i in 0..=18 {
                 let deg = -75.0 + 275.0 * (i as f32 / 18.0);
                 let a = deg.to_radians();
                 pts.push(pos2(c.x + ar * a.cos(), c.y + ar * a.sin()));
             }
             painter.add(Shape::line(pts, st));
-            // Arrowhead at top pointing right
             let tip = pos2(c.x + ar * 0.25, c.y - ar * 0.96);
             painter.line_segment([tip, pos2(tip.x - 4.0, tip.y - 3.0)], st);
             painter.line_segment([tip, pos2(tip.x - 4.0, tip.y + 3.5)], st);
@@ -373,6 +368,27 @@ pub fn draw_cnx_icon(
                 [pos2(c.x, c.y + r * 0.26), pos2(c.x + r * 0.48, c.y - r * 0.18)],
                 st,
             );
+        }
+        CnxIcon::ChevronRight => {
+            painter.line_segment(
+                [pos2(c.x - r * 0.18, c.y - r * 0.48), pos2(c.x + r * 0.26, c.y)],
+                st,
+            );
+            painter.line_segment(
+                [pos2(c.x + r * 0.26, c.y), pos2(c.x - r * 0.18, c.y + r * 0.48)],
+                st,
+            );
+        }
+        CnxIcon::Folder => {
+            let pts = vec![
+                pos2(c.x - r * 0.72, c.y - r * 0.48),
+                pos2(c.x - r * 0.18, c.y - r * 0.48),
+                pos2(c.x - r * 0.02, c.y - r * 0.26),
+                pos2(c.x + r * 0.72, c.y - r * 0.26),
+                pos2(c.x + r * 0.72, c.y + r * 0.52),
+                pos2(c.x - r * 0.72, c.y + r * 0.52),
+            ];
+            painter.add(Shape::closed_line(pts, st));
         }
         CnxIcon::Trash => {
             let box_r = Rect::from_center_size(pos2(c.x, c.y + r * 0.15), vec2(r * 0.95, r * 1.0));
@@ -580,7 +596,6 @@ pub fn cnx_segmented(
     let n = items.len().max(1);
     let seg_w = inner.width() / n as f32;
 
-    // 180ms animated sliding indicator
     let anim_x = ui.ctx().animate_value_with_time(
         id.with("seg_x"),
         inner.left() + seg_w * selected as f32,
@@ -685,7 +700,7 @@ pub fn cnx_bipolar_slider(
 
     if !locked {
         if resp.double_clicked() {
-            *value = 0;
+            *value = if min <= 0 && max >= 0 { 0 } else { max };
             changed = true;
         } else if resp.dragged() || resp.clicked() {
             if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
@@ -787,11 +802,24 @@ pub fn cnx_select(
         Stroke::new(1.0, BORDER_HAIRLINE),
         StrokeKind::Inside,
     );
-    ui.painter().text(
-        pos2(rect.left() + 12.0, rect.center().y),
-        Align2::LEFT_CENTER,
-        current_label,
-        font_outfit_medium(13.0),
+    let mut cur_job = egui::text::LayoutJob::single_section(
+        current_label.to_owned(),
+        egui::text::TextFormat {
+            font_id: font_outfit_medium(13.0),
+            color: if disabled { TEXT_DISABLED } else { TEXT_PRIMARY },
+            ..Default::default()
+        },
+    );
+    cur_job.wrap = egui::text::TextWrapping {
+        max_width: (width - 38.0).max(20.0),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let cur_galley = ui.ctx().fonts_mut(|f| f.layout_job(cur_job));
+    ui.painter().galley(
+        pos2(rect.left() + 12.0, rect.center().y - cur_galley.size().y * 0.5),
+        cur_galley,
         if disabled { TEXT_DISABLED } else { TEXT_PRIMARY },
     );
     let chev_r = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(14.0, 14.0));
@@ -805,8 +833,16 @@ pub fn cnx_select(
 
     let mut picked = None;
     if is_open && !disabled {
-        let pop_h = (options.len() as f32 * 34.0 + 8.0).min(220.0);
-        let pop_pos = pos2(rect.left(), rect.bottom() + 4.0);
+        let pop_h = (options.len() as f32 * 34.0 + 8.0).min(240.0);
+        let screen = ui.ctx().content_rect();
+        let fits_below = rect.bottom() + 4.0 + pop_h <= screen.bottom() - 8.0;
+        let fits_above = rect.top() - 4.0 - pop_h >= screen.top() + 8.0;
+        let pop_y = if fits_below || !fits_above {
+            (rect.bottom() + 4.0).min((screen.bottom() - pop_h - 8.0).max(8.0))
+        } else {
+            (rect.top() - pop_h - 4.0).max(8.0)
+        };
+        let pop_pos = pos2(rect.left(), pop_y);
         let pop_rect = Rect::from_min_size(pop_pos, vec2(width, pop_h));
         if ui.input(|i| i.pointer.any_click()) {
             if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
@@ -827,28 +863,48 @@ pub fn cnx_select(
                     .inner_margin(4.0)
                     .show(ui, |ui| {
                         ui.set_width(width - 8.0);
-                        for (idx, opt) in options.iter().enumerate() {
-                            let (r, r_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-                            if r_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                ui.painter().rect_filled(r, CornerRadius::same(6), SURFACE_HOVER);
-                            }
-                            let is_cur = *opt == current_label;
-                            if is_cur {
-                                ui.painter().rect_filled(r, CornerRadius::same(6), ACCENT_TINT);
-                            }
-                            ui.painter().text(
-                                pos2(r.left() + 10.0, r.center().y),
-                                Align2::LEFT_CENTER,
-                                *opt,
-                                font_outfit_medium(12.5),
-                                if is_cur { ACCENT } else { TEXT_PRIMARY },
-                            );
-                            if r_resp.clicked() {
-                                picked = Some(idx);
-                                ui.data_mut(|d| d.insert_temp(open_id, false));
-                            }
-                        }
+                        egui::ScrollArea::vertical()
+                            .id_salt(id.with("scroll"))
+                            .max_height((pop_h - 8.0).max(32.0))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (idx, opt) in options.iter().enumerate() {
+                                    let (r, r_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
+                                    if r_resp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        ui.painter().rect_filled(r, CornerRadius::same(6), SURFACE_HOVER);
+                                    }
+                                    let is_cur = *opt == current_label;
+                                    if is_cur {
+                                        ui.painter().rect_filled(r, CornerRadius::same(6), ACCENT_TINT);
+                                    }
+                                    let fg = if is_cur { ACCENT } else { TEXT_PRIMARY };
+                                    let mut opt_job = egui::text::LayoutJob::single_section(
+                                        (*opt).to_owned(),
+                                        egui::text::TextFormat {
+                                            font_id: font_outfit_medium(12.5),
+                                            color: fg,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    opt_job.wrap = egui::text::TextWrapping {
+                                        max_width: (r.width() - 18.0).max(20.0),
+                                        max_rows: 1,
+                                        break_anywhere: true,
+                                        overflow_character: Some('…'),
+                                    };
+                                    let opt_galley = ui.ctx().fonts_mut(|f| f.layout_job(opt_job));
+                                    ui.painter().galley(
+                                        pos2(r.left() + 10.0, r.center().y - opt_galley.size().y * 0.5),
+                                        opt_galley,
+                                        fg,
+                                    );
+                                    if r_resp.clicked() {
+                                        picked = Some(idx);
+                                        ui.data_mut(|d| d.insert_temp(open_id, false));
+                                    }
+                                }
+                            });
                     });
             });
     }

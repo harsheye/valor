@@ -12,12 +12,13 @@ use egui::{
 use std::path::PathBuf;
 use valor_core::models::{HistoryEntry, MediaItem};
 
-/// Action emitted by the shell to be handled by the application runner
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShellAction {
     None,
     CloseWindow,
+    QuitApplication,
     PlayMedia(PathBuf),
+    CastMedia(PathBuf),
     EnqueueMedia(Vec<PathBuf>),
     PlayMediaFromMiniBar {
         path: PathBuf,
@@ -25,10 +26,25 @@ pub enum ShellAction {
         audio_only: bool,
     },
     OpenWithApp(PathBuf),
+    LocateEpisodeFile {
+        series_key: String,
+        season: u32,
+        episode: u32,
+    },
+    MarkSeriesWatched {
+        series_key: String,
+        mark_watched: bool,
+    },
+    ToggleSeriesReminder(String),
+    ToggleFavourite(String),
+    ShufflePlay(Vec<PathBuf>),
+    ShufflePlaylist(String),
+    OpenAddFolderToPlaylistModal(PathBuf),
     MinimizeWindow,
     ToggleMaximizeWindow,
     AddFolderPicker,
     ExcludeSubfolderPicker,
+    ExcludeSubfolderInRoot(PathBuf),
     SelectNav(NavItem),
     SelectFolder(PathBuf),
     RescanFolder(PathBuf),
@@ -62,9 +78,17 @@ pub enum ShellAction {
     PollTraktDeviceToken,
     DisconnectTrakt,
     CreatePlaylist(String),
+    CreatePlaylistWithItems {
+        name: String,
+        item_paths: Vec<String>,
+    },
     RenamePlaylist { playlist_id: String, name: String },
     DeletePlaylist(String),
     AddToPlaylist { playlist_id: String, item_path: String },
+    AddItemsToPlaylist {
+        playlist_id: String,
+        item_paths: Vec<String>,
+    },
     RemoveFromPlaylist { playlist_id: String, item_id: String },
     PlayPlaylist(String),
     OpenAddToPlaylistModal(String),
@@ -73,9 +97,50 @@ pub enum ShellAction {
     SelectServerLibrary { server_id: String, lib_id: String },
     DeleteServer(String),
     PlayServerStream { title: String, url: String },
+    SyncAllServers,
+    DiscoverValorPeers,
+    SaveValorShareSettings,
+    AddValorShareRule {
+        scope_kind: String,
+        target_path: String,
+        label: String,
+        access_mode: String,
+        username: String,
+        password: String,
+        duration_mins: u64,
+        one_play_only: bool,
+    },
+    ToggleValorShareRule(String),
+    DeleteValorShareRule(String),
+    QuickSharePath {
+        scope_kind: String,
+        target_path: String,
+    },
+    StartSyncPlay {
+        title: String,
+        media_fp: String,
+        stream_path: String,
+    },
+    JoinSyncPlay {
+        host_base_url: String,
+        room_code: String,
+    },
+    InvitePeerToSyncPlay {
+        peer_base_url: String,
+    },
+    AcceptSyncInvite,
+    DeclineSyncInvite,
+    LeaveSyncPlay,
+    CreateSyncPlayRoom,
+    AddRemoteItemsToLibrary {
+        server_id: String,
+        item_ids: Vec<String>,
+    },
+    SaveTranscodeSettings,
+    RegisterFileAssociations,
+    OpenDefaultAppsSettings,
 }
 
-/// The App Shell renderer
 pub struct ShellRenderer<'a> {
     pub tokens: &'a ShellTokens,
     pub icons: &'a IconRegistry,
@@ -133,7 +198,6 @@ pub(crate) fn paint_curved_skip_arrow(
     color: Color32,
 ) {
     use std::f32::consts::PI;
-    // Top-half curved arc (like Image 3: <-arc-> above the number)
     let steps = 14;
     let arc_center = Pos2::new(center.x, center.y - 1.0);
     let (start_a, end_a) = if forward {
@@ -179,7 +243,7 @@ pub fn format_file_size(bytes: u64) -> String {
     }
 }
 
-fn format_resolution(width: Option<u32>, height: Option<u32>) -> &'static str {
+pub(crate) fn format_resolution(width: Option<u32>, height: Option<u32>) -> &'static str {
     match height.or(width) {
         Some(h) if h >= 2160 => "4K",
         Some(h) if h >= 1440 => "1440p",
@@ -207,7 +271,7 @@ fn extract_year_from_path(path: &str) -> Option<String> {
     None
 }
 
-fn format_home_title(item: &MediaItem) -> String {
+pub(crate) fn format_home_title(item: &MediaItem) -> String {
     let mut title = item.title.trim().to_string();
     if let (Some(s), Some(e)) = (item.season_number, item.episode_number) {
         let tag = format!("S{s:02}E{e:02}");
@@ -228,8 +292,6 @@ impl<'a> ShellRenderer<'a> {
         Self { tokens, icons }
     }
 
-    /// Render only the native-style title bar so existing full-page views can
-    /// share the same spacing and working window controls as the new shell.
     pub fn show_titlebar(&self, ui: &mut Ui, state: &mut ShellState) -> ShellAction {
         crate::cnx_theme::install_cnx_fonts(ui.ctx());
         crate::ui_kit::install_palette(ui.ctx(), &self.tokens);
@@ -245,7 +307,6 @@ impl<'a> ShellRenderer<'a> {
         action
     }
 
-    /// Render the entire shell frame into egui::Ui
     pub fn show(
         &self,
         ui: &mut Ui,
@@ -283,11 +344,7 @@ impl<'a> ShellRenderer<'a> {
         crate::cnx_theme::install_cnx_fonts(ui.ctx());
         crate::ui_kit::install_palette(ui.ctx(), &self.tokens);
         ui.ctx().all_styles_mut(|style| {
-            let mut scroll_style = egui::style::ScrollStyle::solid();
-            scroll_style.bar_width = 7.0;
-            scroll_style.bar_inner_margin = 4.0;
-            scroll_style.bar_outer_margin = 4.0;
-            style.spacing.scroll = scroll_style;
+            crate::ui_helpers::apply_slim_dark_scrollbar_style(style);
         });
         state.poll_worker();
 
@@ -297,44 +354,132 @@ impl<'a> ShellRenderer<'a> {
             state.is_nav_collapsed = true;
         }
 
-        // 1. Fill entire window canvas with window_bg
         ui.painter()
             .rect_filled(available_rect, CornerRadius::ZERO, self.tokens.chrome_bg);
 
-        // Handle global search focus shortcut '/'
-        if ui.input(|i| i.key_pressed(Key::Slash) && !state.search_focused) {
-            state.request_search_focus = true;
+        if !state.settings_modal_open
+            && !state.theme_modal_open
+            && state.exclude_modal_root.is_none()
+            && ui.input(|i| {
+                (i.key_pressed(Key::Slash) && !state.search_focused)
+                    || ((i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::K))
+            })
+        {
+            if available_rect.width() < 720.0 {
+                state.active_popup = Some(ActivePopupMenu::SmallSearch);
+                state.request_search_focus = true;
+            } else {
+                state.request_search_focus = true;
+            }
         }
 
-        // Close popups on Esc
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
+        if !state.settings_modal_open && ui.input(|i| i.key_pressed(Key::Escape)) {
             state.close_popup();
             state.context_menu = None;
             state.theme_modal_open = false;
+            state.exclude_modal_root = None;
         }
 
-        // 2. Title Bar (40px)
         let titlebar_rect = Rect::from_min_size(
             available_rect.min,
             vec2(available_rect.width(), dimensions::TITLEBAR_HEIGHT),
         );
+        state.ensure_library_models(items, positions);
+        let active_items = std::sync::Arc::clone(&state.library_cache.active_items);
+        let visible_total_videos = if items.is_empty() {
+            total_videos
+        } else {
+            active_items.len()
+        };
+        let this_pc_active: bool = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
+            .unwrap_or(false);
+        let library_active_count: usize = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new("valor_library_active_count")))
+            .unwrap_or(visible_total_videos);
+
         let title_summary_owned: Option<String> = if let Some(folder) = &state.selected_folder {
-            let cnt = items
-                .iter()
-                .filter(|item| {
-                    !item.is_missing
-                        && valor_core::path_utils::path_is_within(
+            let cnt = if let Some((srv_id, maybe_lib_id)) =
+                crate::shell_state::parse_server_folder_path(folder)
+            {
+                active_items
+                    .iter()
+                    .filter(|item| {
+                        state.all_remote_items.iter().any(|r| {
+                            r.server_id == srv_id
+                                && maybe_lib_id.as_ref().is_none_or(|lid| &r.lib_id == lid)
+                                && (r.fingerprint == item.fingerprint
+                                    || r.stream_url == item.file_path)
+                        })
+                    })
+                    .count()
+            } else {
+                active_items
+                    .iter()
+                    .filter(|item| {
+                        valor_core::path_utils::path_is_within(
                             PathBuf::from(&item.file_path).as_path(),
                             folder,
                         )
+                    })
+                    .count()
+            };
+            Some(format!("{cnt} items"))
+        } else if this_pc_active {
+            Some(format!("{visible_total_videos} items"))
+        } else {
+            let local_cnt = active_items
+                .iter()
+                .filter(|i| {
+                    !i.file_path.starts_with("http://") && !i.file_path.starts_with("https://")
                 })
                 .count();
-            Some(format!("{cnt} videos"))
-        } else {
+            let remote_cnt = active_items.len().saturating_sub(local_cnt);
             match state.selected_nav {
-                NavItem::Home => Some(format!("{total_videos} videos")),
-                NavItem::Library => Some(format!("{} items", items.len())),
+                NavItem::Home => {
+                    if remote_cnt > 0 {
+                        Some(format!("{local_cnt} local · {remote_cnt} remote"))
+                    } else {
+                        Some(format!("{visible_total_videos} items"))
+                    }
+                }
+                NavItem::Library => match state.library_subview {
+                    crate::shell_state::LibrarySubView::Folders => {
+                        let srv_cnt = state.settings.media_servers.len();
+                        if srv_cnt > 0 {
+                            Some(format!("{} folders · {srv_cnt} servers", state.root_folders.len()))
+                        } else {
+                            Some(format!("{} folders", state.root_folders.len()))
+                        }
+                    }
+                    crate::shell_state::LibrarySubView::Favourites => {
+                        let fav_cnt = active_items
+                            .iter()
+                            .filter(|i| state.favourites.contains(&i.fingerprint))
+                            .count();
+                        Some(format!("{fav_cnt} items"))
+                    }
+                    crate::shell_state::LibrarySubView::Category => {
+                        if remote_cnt > 0 {
+                            Some(format!("{local_cnt} local · {remote_cnt} remote"))
+                        } else {
+                            Some(format!("{library_active_count} items"))
+                        }
+                    }
+                },
+                NavItem::Playlists => {
+                    let pc = state
+                        .playlists
+                        .iter()
+                        .filter(|c| c.collection_type == "playlist")
+                        .count();
+                    Some(format!("{pc} playlists"))
+                }
                 NavItem::History => Some(format!("{} sessions", history.len())),
+                NavItem::Scans => Some(format!("{} folders", state.root_folders.len())),
+                NavItem::Servers => None,
                 _ => None,
             }
         };
@@ -354,101 +499,38 @@ impl<'a> ShellRenderer<'a> {
             action = titlebar_action;
         }
 
-        // Find latest Continue Watching item (prefer latest WatchSession, fall back to HistoryEntry)
-        let mini_bar_item: Option<(f64, f64, &MediaItem)> = if state.mini_bar_dismissed_fingerprint.is_some() {
-            None
-        } else {
-            sessions
-                .iter()
-                .filter(|s| {
-                    let low = s.item_title.to_lowercase();
-                    !low.contains("$recycle.bin") && !low.starts_with("$r")
-                })
-                .find_map(|s| {
-                    items
-                        .iter()
-                        .find(|item| {
-                            item.fingerprint == s.fingerprint
-                                && !item.file_path.is_empty()
-                                && !item.is_missing
-                        })
-                        .map(|item| {
-                            let pos = positions
-                                .get(&item.fingerprint)
-                                .map(|p| p.position_secs)
-                                .unwrap_or(s.end_pos_secs);
-                            let dur = item
-                                .duration
-                                .max(positions.get(&item.fingerprint).map(|p| p.duration_secs).unwrap_or(0.0))
-                                .max(s.end_pos_secs);
-                            (pos, dur, item)
-                        })
-                })
-                .or_else(|| {
-                    history
-                        .iter()
-                        .filter(|e| {
-                            let s = e.collection_name.to_lowercase();
-                            !s.contains("$recycle.bin") && !s.starts_with("$r")
-                        })
-                        .find_map(|entry| {
-                            items
-                                .iter()
-                                .find(|item| {
-                                    item.fingerprint == entry.current_item_fingerprint
-                                        && !item.file_path.is_empty()
-                                        && !item.is_missing
-                                })
-                                .map(|item| (entry.position_secs, entry.duration_secs.max(item.duration), item))
-                        })
-                })
-        };
-        let mini_bar_h = 0.0;
-        let body_bottom = available_rect.max.y - mini_bar_h;
+        let _ = (sessions, history, positions);
+        let active_mini = state.now_playing.as_ref().filter(|np| {
+            state.mini_bar_dismissed_fingerprint.as_deref() != Some(np.fingerprint.as_str())
+        }).cloned();
 
-        // Body area below titlebar and above Continue Watching bar
+        let is_narrow_shell = available_rect.width() < 760.0;
+        let bottom_bar_h = if is_narrow_shell { 56.0 } else { 0.0 };
+        let body_bottom = available_rect.max.y - bottom_bar_h;
+
         let body_top = available_rect.min.y + dimensions::TITLEBAR_HEIGHT;
         let body_rect = Rect::from_min_max(
             Pos2::new(available_rect.min.x, body_top),
             Pos2::new(available_rect.max.x, body_bottom),
         );
 
-        // 3. Left Navigation Rail
-        let current_nav_w = if state.is_nav_collapsed {
-            dimensions::NAV_WIDTH_COLLAPSED
+        let content_rect = if is_narrow_shell {
+            body_rect
         } else {
-            state.nav_width
-        };
-        let nav_rect = Rect::from_min_size(body_rect.min, vec2(current_nav_w, body_rect.height()));
-
-        let nav_action = self.render_sidebar(ui, nav_rect, state);
-        if nav_action != ShellAction::None {
-            action = nav_action;
-        }
-
-        // Nav Resizer Handle (if not collapsed)
-        if !state.is_nav_collapsed {
-            let resizer_rect = Rect::from_min_size(
-                Pos2::new(nav_rect.max.x - 2.0, nav_rect.min.y),
-                vec2(4.0, nav_rect.height()),
+            let nav_rect = Rect::from_min_size(
+                body_rect.min,
+                vec2(dimensions::NAV_WIDTH_COLLAPSED, body_rect.height()),
             );
-            let resizer_resp = ui.allocate_rect(resizer_rect, Sense::click_and_drag());
-            if resizer_resp.hovered() || resizer_resp.dragged() {
-                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+            let nav_action = self.render_sidebar(ui, nav_rect, state);
+            if nav_action != ShellAction::None {
+                action = nav_action;
             }
-            if resizer_resp.dragged() {
-                let delta_x = resizer_resp.drag_delta().x;
-                state.clamp_nav_width(state.nav_width + delta_x);
-            }
-        }
+            Rect::from_min_max(
+                Pos2::new(nav_rect.max.x, body_top),
+                Pos2::new(available_rect.max.x, body_bottom),
+            )
+        };
 
-        // 4. Content Area
-        let content_rect = Rect::from_min_max(
-            Pos2::new(nav_rect.max.x, body_top),
-            Pos2::new(available_rect.max.x, body_bottom),
-        );
-
-        // Content surface fill with 8px rounded top-left corner
         ui.painter().rect_filled(
             content_rect,
             CornerRadius {
@@ -478,19 +560,27 @@ impl<'a> ShellRenderer<'a> {
             action = content_action;
         }
 
-        // 4b. CnX Floating Bottom-Right Mini-Player Card (isolates clicks from pages underneath)
-        if let Some((pos_secs, dur_secs, item)) = mini_bar_item {
-            let mut mini_action = ShellAction::None;
-            let card_w = 320.0_f32.min((available_rect.width() - 32.0).max(240.0));
-            let card_h = 276.0_f32;
-            let card_rect = Rect::from_min_size(
-                Pos2::new(
-                    (available_rect.right() - card_w - 16.0).max(available_rect.left() + 16.0),
-                    (available_rect.bottom() - card_h - 16.0).max(available_rect.top() + 16.0),
-                ),
-                vec2(card_w, card_h),
+        if is_narrow_shell {
+            let bottom_rect = Rect::from_min_max(
+                Pos2::new(available_rect.min.x, body_bottom),
+                Pos2::new(available_rect.max.x, available_rect.max.y),
             );
-            self.render_continue_watching_bar(ui, available_rect, state, pos_secs, dur_secs, item, textures, &mut mini_action);
+            let bottom_action = self.render_bottom_nav_bar(ui, bottom_rect, state);
+            if bottom_action != ShellAction::None {
+                action = bottom_action;
+            }
+        }
+
+        if let Some(ref np) = active_mini {
+            let mut mini_action = ShellAction::None;
+            let card_w = 290.0_f32.min((available_rect.width() - 32.0).max(220.0));
+            let card_h = 84.0_f32;
+            let card_pos = Pos2::new(
+                (available_rect.right() - card_w - 16.0).max(available_rect.left() + 16.0),
+                (body_bottom - card_h - 16.0).max(available_rect.top() + 16.0),
+            );
+            let card_rect = Rect::from_min_size(card_pos, vec2(card_w, card_h));
+            self.render_floating_mini_player(ui, card_rect, state, np, &mut mini_action);
             let pointer_in_mini = ui.input(|i| {
                 i.pointer.hover_pos().or(i.pointer.interact_pos()).is_some_and(|p| card_rect.contains(p))
             });
@@ -499,12 +589,139 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        // 5. Active Popups / Context Menu / Modals
         self.render_popups_and_context(ui, state, items, history, &mut action);
-        self.render_tree_flyout(ui, available_rect, nav_rect, state, &mut action);
         if state.theme_modal_open {
             self.render_theme_modal(ui, available_rect, state);
         }
+        if state.exclude_modal_root.is_some() {
+            self.render_exclude_subfolder_modal(ui, available_rect, state, &mut action);
+        }
+        if state.settings_modal_open {
+            let settings_action =
+                crate::settings_page::render_modal(ui, available_rect, state, self.tokens, self.icons);
+            if settings_action != ShellAction::None {
+                action = settings_action;
+            }
+        }
+        if let Some((ref msg, ts)) = state.status_toast.clone() {
+            if ts.elapsed().as_secs_f32() < 4.5 {
+                let toast_w = (msg.len() as f32 * 7.5 + 32.0).clamp(220.0, 540.0);
+                let toast_r = Rect::from_center_size(
+                    Pos2::new(available_rect.center().x, available_rect.bottom() - 32.0),
+                    vec2(toast_w, 36.0),
+                );
+                egui::Area::new(ui.scope_id().with("valor_status_toast"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(toast_r.min)
+                    .show(ui.ctx(), |ui| {
+                        let (r, _) = ui.allocate_exact_size(toast_r.size(), Sense::hover());
+                        ui.painter().rect(
+                            r,
+                            CornerRadius::same(10),
+                            self.tokens.chrome_bg,
+                            Stroke::new(1.0, self.tokens.accent),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            msg,
+                            FontId::proportional(13.0),
+                            self.tokens.text_primary,
+                        );
+                    });
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+            } else {
+                state.status_toast = None;
+            }
+        }
+        crate::cast_ui::render_active_cast_bar(ui, available_rect, state, self.tokens);
+        crate::cast_ui::render_cast_picker_modal(ui, available_rect, state, self.tokens);
+        crate::playlists_tab::render_add_to_playlist_modal(
+            ui.ctx(),
+            state,
+            items,
+            self.tokens,
+            &mut action,
+        );
+        self.render_share_modal(ui, available_rect, state, &mut action);
+        if let Some(inv) = state.pending_sync_invite.clone() {
+            let bw = (available_rect.width() - 40.0).clamp(320.0, 520.0);
+            let br = Rect::from_min_size(
+                Pos2::new(available_rect.center().x - bw * 0.5, available_rect.top() + 58.0),
+                vec2(bw, 56.0),
+            );
+            egui::Area::new(ui.scope_id().with("sync_play_invite_banner"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(br.min)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(Color32::from_rgb(0x16, 0x18, 0x24))
+                        .stroke(Stroke::new(1.5, Color32::from_rgb(0x2D, 0xD4, 0xBF)))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(14, 10))
+                        .show(ui, |ui| {
+                            ui.set_width(bw - 28.0);
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("Sync Play Invite from {}", inv.from_name))
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::from_rgb(0x2D, 0xD4, 0xBF)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("{} · Room {}", inv.title, inv.room_code))
+                                            .size(11.5)
+                                            .color(self.tokens.text_primary),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Decline")
+                                                    .size(11.5)
+                                                    .color(self.tokens.text_secondary),
+                                            )
+                                            .fill(self.tokens.field_fill)
+                                            .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = ShellAction::DeclineSyncInvite;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("Accept & Sync")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(Color32::WHITE),
+                                            )
+                                            .fill(Color32::from_rgb(0x0D, 0x94, 0x88))
+                                            .corner_radius(CornerRadius::same(7)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = ShellAction::AcceptSyncInvite;
+                                    }
+                                });
+                            });
+                        });
+                });
+        }
+        self.render_search_results_dropdown(
+            ui,
+            available_rect,
+            state,
+            &active_items,
+            positions,
+            history,
+            textures,
+            &mut action,
+        );
         self.render_resize_edges(ui, available_rect);
 
         action
@@ -869,16 +1086,26 @@ impl<'a> ShellRenderer<'a> {
             });
     }
 
-    /// Render the title bar and its native window controls.
     fn render_titlebar(
         &self,
         ui: &mut Ui,
         rect: Rect,
         state: &mut ShellState,
         title_summary: Option<&str>,
-        history_stats: Option<&(String, usize)>,
+        _history_stats: Option<&(String, usize)>,
     ) -> ShellAction {
         let mut action = ShellAction::None;
+        let paint_focus = |painter: &egui::Painter, r: Rect, cr: CornerRadius, focused: bool| {
+            if focused {
+                painter.rect_stroke(
+                    r.expand(2.0),
+                    cr,
+                    Stroke::new(2.0, self.tokens.accent),
+                    StrokeKind::Outside,
+                );
+            }
+        };
+
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, self.tokens.chrome_bg);
         ui.painter().hline(
@@ -887,181 +1114,159 @@ impl<'a> ShellRenderer<'a> {
             Stroke::new(1.0, self.tokens.divider),
         );
 
-        let left = rect.min.x + 8.0;
-        let sidebar_button =
-            Rect::from_min_size(Pos2::new(left, rect.min.y + 4.0), vec2(32.0, 28.0));
-        let sidebar_response = ui
-            .allocate_rect(sidebar_button, Sense::click())
-            .on_hover_text("Toggle sidebar");
-        if sidebar_response.hovered() {
-            ui.painter().rect_filled(
-                sidebar_button,
-                CornerRadius::same(radii::CONTROLS),
-                self.tokens.hover_fill,
+        let cy = rect.center().y;
+        let mut left_cursor = rect.min.x + 12.0;
+
+        let ham_r = Rect::from_min_size(Pos2::new(left_cursor, cy - 17.0), vec2(34.0, 34.0));
+        let ham_open = state.active_popup == Some(ActivePopupMenu::Hamburger);
+        let ham_resp = ui
+            .allocate_rect(ham_r, Sense::click())
+            .on_hover_text("Menu")
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if ham_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if ham_open {
+            ui.painter()
+                .rect_filled(ham_r, CornerRadius::same(8), self.tokens.soft_accent);
+        } else if ham_resp.hovered() {
+            ui.painter()
+                .rect_filled(ham_r, CornerRadius::same(8), self.tokens.hover_fill);
+        }
+        paint_focus(ui.painter(), ham_r, CornerRadius::same(8), ham_resp.has_focus());
+        let h_col = if ham_open {
+            self.tokens.accent
+        } else if ham_resp.hovered() {
+            self.tokens.text_primary
+        } else {
+            self.tokens.text_secondary
+        };
+        for dy in [-4.5_f32, 0.0, 4.5] {
+            ui.painter().line_segment(
+                [Pos2::new(ham_r.center().x - 6.5, cy + dy), Pos2::new(ham_r.center().x + 6.5, cy + dy)],
+                Stroke::new(1.7, h_col),
             );
         }
-        self.icons.paint_icon(
-            ui,
-            "hamburger",
-            sidebar_button.shrink(7.0),
-            self.tokens.text_secondary,
-        );
-        if sidebar_response.clicked() {
-            state.toggle_nav_collapsed();
+        if ham_resp.clicked() {
+            state.theme_modal_open = false;
+            state.file_menu_pos = Pos2::new(ham_r.min.x, rect.max.y + 4.0);
+            state.toggle_popup(ActivePopupMenu::Hamburger);
         }
-        let menu_left = left + 40.0;
-        for (idx, label) in ["File"].into_iter().enumerate() {
-            let btn_rect = Rect::from_min_size(
-                Pos2::new(menu_left + idx as f32 * 48.0 - 6.0, rect.min.y + 4.0),
-                vec2(42.0, rect.height() - 8.0),
-            );
-            let is_file_open = idx == 0 && state.active_popup == Some(ActivePopupMenu::File);
-            let resp = ui.allocate_rect(btn_rect, Sense::click());
-            if resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
+        left_cursor = ham_r.max.x + 6.0;
+
+        let file_r = Rect::from_min_size(Pos2::new(left_cursor, cy - 16.0), vec2(42.0, 32.0));
+        let is_file_open = state.active_popup == Some(ActivePopupMenu::File);
+        let file_resp = ui
+            .allocate_rect(file_r, Sense::click())
+            .on_hover_text("File")
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if file_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if is_file_open {
+            ui.painter()
+                .rect_filled(file_r, CornerRadius::same(8), self.tokens.soft_accent);
+        } else if file_resp.hovered() {
+            ui.painter()
+                .rect_filled(file_r, CornerRadius::same(8), self.tokens.hover_fill);
+        }
+        paint_focus(ui.painter(), file_r, CornerRadius::same(8), file_resp.has_focus());
+        ui.painter().text(
+            file_r.center(),
+            Align2::CENTER_CENTER,
+            "File",
+            FontId::proportional(13.0),
             if is_file_open {
-                ui.painter().rect_filled(
-                    btn_rect,
-                    CornerRadius::same(radii::CONTROLS),
-                    self.tokens.selected_fill,
-                );
-            } else if resp.hovered() {
-                ui.painter().rect_filled(
-                    btn_rect,
-                    CornerRadius::same(radii::CONTROLS),
-                    self.tokens.hover_fill,
-                );
-            }
-            ui.painter().text(
-                btn_rect.center(),
-                Align2::CENTER_CENTER,
-                label,
-                FontId::proportional(13.0),
-                if is_file_open || resp.hovered() {
-                    self.tokens.text_primary
-                } else {
-                    self.tokens.text_secondary
-                },
-            );
-            if idx == 0 && resp.clicked() {
-                state.file_menu_pos = Pos2::new(btn_rect.min.x, rect.max.y);
-                state.recent_submenu_open = false;
-                state.toggle_popup(ActivePopupMenu::File);
-            }
+                self.tokens.accent
+            } else if file_resp.hovered() {
+                self.tokens.text_primary
+            } else {
+                self.tokens.text_secondary
+            },
+        );
+        if file_resp.clicked() {
+            state.theme_modal_open = false;
+            state.file_menu_pos = Pos2::new(file_r.min.x, rect.max.y + 4.0);
+            state.recent_submenu_open = false;
+            state.toggle_popup(ActivePopupMenu::File);
         }
-        let page_title = if state.selected_folder.is_some() {
-            "This PC".to_string()
+        left_cursor = file_r.max.x + 8.0;
+
+        let this_pc_active: bool = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
+            .unwrap_or(false);
+        let page_title = if state.selected_folder.is_some() || this_pc_active {
+            "Folders"
         } else {
             match state.selected_nav {
-                NavItem::Home => "Home".to_string(),
-                NavItem::Library => "Library".to_string(),
-                NavItem::Playlists => "Playlists".to_string(),
-                NavItem::Servers => "Servers".to_string(),
-                NavItem::History => "History".to_string(),
-                NavItem::Scans => "Scans".to_string(),
-                NavItem::Stats => "Stats".to_string(),
-                NavItem::Theme => "Themes".to_string(),
-                NavItem::Settings => "Settings".to_string(),
+                NavItem::Home => "Home",
+                NavItem::Library => match state.library_subview {
+                    crate::shell_state::LibrarySubView::Category => "Library",
+                    crate::shell_state::LibrarySubView::Folders => "Folders",
+                    crate::shell_state::LibrarySubView::Favourites => "Favourites",
+                },
+                NavItem::Playlists => "Playlists",
+                NavItem::Servers => "Network",
+                NavItem::History => "History",
+                NavItem::Scans => "Scans",
+                NavItem::Stats => "Stats",
+                NavItem::Theme => "Themes",
+                NavItem::Settings => "Settings",
             }
         };
-        let title_x = menu_left + 48.0;
-        let title_galley = ui.painter().layout_no_wrap(
-            page_title.clone(),
-            FontId::proportional(14.0),
-            self.tokens.text_primary,
-        );
-        let title_w = title_galley.size().x;
-        ui.painter().galley(
-            Pos2::new(title_x, rect.center().y - title_galley.size().y * 0.5),
-            title_galley,
-            self.tokens.text_primary,
-        );
-        let mut left_end = title_x + title_w;
-        if history_stats.is_none() {
-            if let Some(summary) = title_summary {
-                let sum_galley = ui.painter().layout_no_wrap(
-                    summary.to_string(),
-                    FontId::proportional(12.0),
-                    self.tokens.text_secondary,
-                );
-                let sum_w = sum_galley.size().x;
-                ui.painter().galley(
-                    Pos2::new(left_end + 12.0, rect.center().y - sum_galley.size().y * 0.5),
-                    sum_galley,
-                    self.tokens.text_secondary,
-                );
-                left_end += 12.0 + sum_w;
-            }
-        }
-        if let Some((watch_time, titles_logged)) = history_stats {
-            if rect.width() >= 760.0 {
-                let mut px = left_end + 12.0;
-                let pill_h = 28.0;
-                let py = rect.center().y - pill_h * 0.5;
-                let gap = 8.0;
+        if rect.width() >= 520.0 {
+            let tg = ui.painter().layout_no_wrap(
+                page_title.to_string(),
+                FontId::proportional(14.0),
+                self.tokens.text_primary,
+            );
+            let tw = tg.size().x;
+            let tp = Pos2::new(left_cursor, cy - tg.size().y * 0.5);
+            ui.painter().galley(tp, tg.clone(), self.tokens.text_primary);
+            ui.painter().galley(Pos2::new(tp.x + 0.35, tp.y), tg, self.tokens.text_primary);
+            left_cursor += tw + 10.0;
 
+            if rect.width() >= 900.0 {
                 if let Some(summary) = title_summary {
-                    let p1 = crate::ui_kit::Pill::new(summary);
-                    let w1 = p1.measure_width(ui.ctx(), 1.0);
-                    p1.show(ui, Rect::from_min_size(Pos2::new(px, py), vec2(w1, pill_h)), 1.0);
-                    px += w1 + gap;
+                    let sg = ui.painter().layout_no_wrap(
+                        summary.to_string(),
+                        FontId::proportional(12.5),
+                        self.tokens.text_secondary,
+                    );
+                    let sw = sg.size().x;
+                    ui.painter().galley(
+                        Pos2::new(left_cursor, cy - sg.size().y * 0.5),
+                        sg,
+                        self.tokens.text_secondary,
+                    );
+                    left_cursor += sw + 14.0;
                 }
-
-                let p2 = crate::ui_kit::Pill::new("Immersion")
-                    .value(watch_time, self.tokens.accent);
-                let w2 = p2.measure_width(ui.ctx(), 1.0);
-                p2.show(ui, Rect::from_min_size(Pos2::new(px, py), vec2(w2, pill_h)), 1.0);
-                px += w2 + gap;
-
-                let logged_str = titles_logged.to_string();
-                let p3 = crate::ui_kit::Pill::new("Logged")
-                    .value(&logged_str, self.tokens.text_primary);
-                let w3 = p3.measure_width(ui.ctx(), 1.0);
-                p3.show(ui, Rect::from_min_size(Pos2::new(px, py), vec2(w3, pill_h)), 1.0);
-                px += w3 + gap;
-
-                let trakt_connected = !state.settings.trakt_access_token.is_empty();
-                let trakt_status = if trakt_connected { "Connected" } else { "Not connected" };
-                let p4 = crate::ui_kit::Pill::new("Trakt")
-                    .value(trakt_status, self.tokens.accent)
-                    .clickable(true)
-                    .tooltip("Open Trakt settings");
-                let w4 = p4.measure_width(ui.ctx(), 1.0);
-                let r4 = Rect::from_min_size(Pos2::new(px, py), vec2(w4, pill_h));
-                if p4.show(ui, r4, 1.0).clicked() {
-                    state.selected_nav = NavItem::Settings;
-                    state.selected_folder = None;
-                    action = ShellAction::SelectNav(NavItem::Settings);
-                }
-                left_end = r4.max.x;
             }
         }
-        let left_controls_right = (left_end + 16.0).max(title_x + 96.0);
 
         let btn_w = dimensions::WINDOW_BUTTON_WIDTH;
-        let right_edge = rect.max.x;
         let close_rect = Rect::from_min_size(
-            Pos2::new(right_edge - btn_w, rect.min.y),
+            Pos2::new(rect.max.x - btn_w, rect.min.y),
             vec2(btn_w, rect.height()),
         );
         let max_rect = close_rect.translate(vec2(-btn_w, 0.0));
         let min_rect = max_rect.translate(vec2(-btn_w, 0.0));
+        let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
 
         let min_resp = ui
             .allocate_rect(min_rect, Sense::click())
-            .on_hover_text("Minimize");
-        let max_resp = ui.allocate_rect(max_rect, Sense::click()).on_hover_text(
-            if ui.input(|i| i.viewport().maximized.unwrap_or(false)) {
-                "Restore"
-            } else {
-                "Maximize"
-            },
-        );
-        let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            .on_hover_text("Minimize")
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let max_resp = ui
+            .allocate_rect(max_rect, Sense::click())
+            .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
+            .on_hover_cursor(CursorIcon::PointingHand);
         let close_resp = ui
             .allocate_rect(close_rect, Sense::click())
-            .on_hover_text("Close");
+            .on_hover_text("Close")
+            .on_hover_cursor(CursorIcon::PointingHand);
+
         for (response, area) in [(&min_resp, min_rect), (&max_resp, max_rect)] {
             if response.hovered() || response.is_pointer_button_down_on() {
                 ui.painter().rect_filled(
@@ -1074,6 +1279,7 @@ impl<'a> ShellRenderer<'a> {
                     },
                 );
             }
+            paint_focus(ui.painter(), area.shrink(4.0), CornerRadius::same(6), response.has_focus());
         }
         if min_resp.clicked() {
             action = ShellAction::MinimizeWindow;
@@ -1095,180 +1301,243 @@ impl<'a> ShellRenderer<'a> {
         if close_resp.clicked() {
             action = ShellAction::CloseWindow;
         }
-        let icon_color = |hovered: bool| {
-            if hovered {
+        let win_col = |hov: bool| {
+            if hov {
                 self.tokens.text_primary
             } else {
                 self.tokens.text_secondary
             }
         };
-        let mid = min_rect.center();
+        let mm = min_rect.center();
         ui.painter().hline(
-            (mid.x - 5.0)..=(mid.x + 5.0),
-            mid.y.floor() + 0.5,
-            Stroke::new(1.0, icon_color(min_resp.hovered())),
+            (mm.x - 5.0)..=(mm.x + 5.0),
+            mm.y.floor() + 0.5,
+            Stroke::new(1.5, win_col(min_resp.hovered())),
         );
-        let mid = max_rect.center();
+        let xm = max_rect.center();
         if is_maximized {
             ui.painter().rect_stroke(
-                Rect::from_min_size(Pos2::new(mid.x - 3.0, mid.y - 5.0), vec2(8.0, 8.0)),
+                Rect::from_min_size(Pos2::new(xm.x - 3.0, xm.y - 5.0), vec2(8.0, 8.0)),
                 CornerRadius::ZERO,
-                Stroke::new(1.0, icon_color(max_resp.hovered())),
+                Stroke::new(1.3, win_col(max_resp.hovered())),
                 StrokeKind::Inside,
             );
             ui.painter().line_segment(
-                [
-                    Pos2::new(mid.x - 5.0, mid.y - 3.0),
-                    Pos2::new(mid.x - 5.0, mid.y + 5.0),
-                ],
-                Stroke::new(1.0, icon_color(max_resp.hovered())),
+                [Pos2::new(xm.x - 5.0, xm.y - 3.0), Pos2::new(xm.x - 5.0, xm.y + 5.0)],
+                Stroke::new(1.3, win_col(max_resp.hovered())),
             );
             ui.painter().line_segment(
-                [
-                    Pos2::new(mid.x - 5.0, mid.y + 5.0),
-                    Pos2::new(mid.x + 3.0, mid.y + 5.0),
-                ],
-                Stroke::new(1.0, icon_color(max_resp.hovered())),
+                [Pos2::new(xm.x - 5.0, xm.y + 5.0), Pos2::new(xm.x + 3.0, xm.y + 5.0)],
+                Stroke::new(1.3, win_col(max_resp.hovered())),
             );
         } else {
             ui.painter().rect_stroke(
-                Rect::from_center_size(mid, vec2(10.0, 10.0)),
+                Rect::from_center_size(xm, vec2(9.0, 9.0)),
                 CornerRadius::ZERO,
-                Stroke::new(1.0, icon_color(max_resp.hovered())),
+                Stroke::new(1.3, win_col(max_resp.hovered())),
                 StrokeKind::Inside,
             );
         }
-        let mid = close_rect.center();
-        let close_color = if close_resp.hovered() {
+        let cm = close_rect.center();
+        let ccol = if close_resp.hovered() {
             Color32::WHITE
         } else {
             self.tokens.text_secondary
         };
-        ui.painter().line_segment(
-            [mid + vec2(-5.0, -5.0), mid + vec2(5.0, 5.0)],
-            Stroke::new(1.0, close_color),
-        );
-        ui.painter().line_segment(
-            [mid + vec2(5.0, -5.0), mid + vec2(-5.0, 5.0)],
-            Stroke::new(1.0, close_color),
-        );
+        ui.painter()
+            .line_segment([cm + vec2(-4.5, -4.5), cm + vec2(4.5, 4.5)], Stroke::new(1.5, ccol));
+        ui.painter()
+            .line_segment([cm + vec2(4.5, -4.5), cm + vec2(-4.5, 4.5)], Stroke::new(1.5, ccol));
 
-        // Titlebar Right Controls (left of window minimize button): Settings, Theme, and View/Sort/Filter on Home/Library
-        let mut right_cursor = min_rect.min.x - 6.0;
-
-        // Settings button
-        let settings_rect = Rect::from_min_size(
-            Pos2::new(right_cursor - 32.0, rect.center().y - 14.0),
-            vec2(32.0, 28.0),
+        let mut right_cursor = min_rect.min.x - 8.0;
+        ui.painter().vline(
+            right_cursor,
+            (cy - 10.0)..=(cy + 10.0),
+            Stroke::new(1.0, self.tokens.divider),
         );
-        let settings_active = state.selected_nav == NavItem::Settings && state.selected_folder.is_none();
-        let settings_resp = ui.allocate_rect(settings_rect, Sense::click()).on_hover_text("Settings");
+        right_cursor -= 8.0;
+
+        let settings_r = Rect::from_min_size(Pos2::new(right_cursor - 34.0, cy - 17.0), vec2(34.0, 34.0));
+        let settings_active = state.settings_modal_open;
+        let settings_resp = ui
+            .allocate_rect(settings_r, Sense::click())
+            .on_hover_text("Settings");
         if settings_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if settings_active {
-            ui.painter().rect_filled(settings_rect, CornerRadius::same(radii::CONTROLS), self.tokens.selected_fill);
+            ui.painter()
+                .rect_filled(settings_r, CornerRadius::same(8), self.tokens.soft_accent);
         } else if settings_resp.hovered() {
-            ui.painter().rect_filled(settings_rect, CornerRadius::same(radii::CONTROLS), self.tokens.hover_fill);
+            ui.painter()
+                .rect_filled(settings_r, CornerRadius::same(8), self.tokens.hover_fill);
         }
+        paint_focus(ui.painter(), settings_r, CornerRadius::same(8), settings_resp.has_focus());
         self.icons.paint_icon(
             ui,
             "settings",
-            Rect::from_center_size(settings_rect.center(), vec2(16.0, 16.0)),
-            if settings_active { self.tokens.accent } else if settings_resp.hovered() { self.tokens.text_primary } else { self.tokens.text_secondary },
+            Rect::from_center_size(settings_r.center(), vec2(17.0, 17.0)),
+            if settings_active {
+                self.tokens.accent
+            } else if settings_resp.hovered() {
+                self.tokens.text_primary
+            } else {
+                self.tokens.text_secondary
+            },
         );
         if settings_resp.clicked() {
             state.theme_modal_open = false;
             state.close_popup();
-            if settings_active {
-                state.selected_nav = NavItem::Home;
-                action = ShellAction::SelectNav(NavItem::Home);
+            state.settings_modal_open = !state.settings_modal_open;
+        }
+        right_cursor = settings_r.min.x - 4.0;
+
+        let cast_active = state.cast_modal_open
+            || state.cast_snapshot.stage != valor_cast::CastPrepStage::Idle;
+        let cast_r = Rect::from_min_size(Pos2::new(right_cursor - 34.0, cy - 17.0), vec2(34.0, 34.0));
+        let cast_tip = if let Some(ref dev) = state.cast_snapshot.device {
+            if state.cast_snapshot.stage != valor_cast::CastPrepStage::Idle {
+                format!("Casting to {} ({})", dev.name, dev.protocol.label())
             } else {
-                state.selected_nav = NavItem::Settings;
-                state.selected_folder = None;
-                action = ShellAction::SelectNav(NavItem::Settings);
+                "Casting Devices".to_string()
+            }
+        } else {
+            "Casting Devices".to_string()
+        };
+        let cast_resp = ui
+            .allocate_rect(cast_r, Sense::click())
+            .on_hover_text(cast_tip)
+            .on_hover_cursor(CursorIcon::PointingHand);
+        if cast_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        if cast_active {
+            ui.painter()
+                .rect_filled(cast_r, CornerRadius::same(8), self.tokens.soft_accent);
+        } else if cast_resp.hovered() {
+            ui.painter()
+                .rect_filled(cast_r, CornerRadius::same(8), self.tokens.hover_fill);
+        }
+        paint_focus(ui.painter(), cast_r, CornerRadius::same(8), cast_resp.has_focus());
+        crate::cnx_kit::draw_cnx_icon(
+            ui.painter(),
+            Rect::from_center_size(cast_r.center(), vec2(17.0, 17.0)),
+            crate::cnx_kit::CnxIcon::Cast,
+            if cast_active {
+                self.tokens.accent
+            } else if cast_resp.hovered() {
+                self.tokens.text_primary
+            } else {
+                self.tokens.text_secondary
+            },
+            1.7,
+        );
+        if cast_resp.clicked() {
+            state.settings_modal_open = false;
+            state.theme_modal_open = false;
+            state.close_popup();
+            state.cast_target_path = None;
+            state.cast_modal_open = !state.cast_modal_open;
+            if state.cast_modal_open {
+                state.cast_actions.push(crate::cast_ui::CastUiAction::Rescan);
             }
         }
-        right_cursor = settings_rect.min.x - 2.0;
+        right_cursor = cast_r.min.x - 4.0;
 
-        // Theme button (opens central modal)
-        let theme_rect = Rect::from_min_size(
-            Pos2::new(right_cursor - 32.0, rect.center().y - 14.0),
-            vec2(32.0, 28.0),
-        );
+        let theme_r = Rect::from_min_size(Pos2::new(right_cursor - 34.0, cy - 17.0), vec2(34.0, 34.0));
         let theme_active = state.theme_modal_open;
-        let theme_resp = ui.allocate_rect(theme_rect, Sense::click()).on_hover_text("Themes");
+        let theme_resp = ui
+            .allocate_rect(theme_r, Sense::click())
+            .on_hover_text("Accent theme & mode");
         if theme_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if theme_active {
-            ui.painter().rect_filled(theme_rect, CornerRadius::same(radii::CONTROLS), self.tokens.selected_fill);
+            ui.painter()
+                .rect_filled(theme_r, CornerRadius::same(8), self.tokens.soft_accent);
         } else if theme_resp.hovered() {
-            ui.painter().rect_filled(theme_rect, CornerRadius::same(radii::CONTROLS), self.tokens.hover_fill);
+            ui.painter()
+                .rect_filled(theme_r, CornerRadius::same(8), self.tokens.hover_fill);
         }
+        paint_focus(ui.painter(), theme_r, CornerRadius::same(8), theme_resp.has_focus());
         self.icons.paint_icon(
             ui,
             "nav.theme",
-            Rect::from_center_size(theme_rect.center(), vec2(16.0, 16.0)),
-            if theme_active { self.tokens.accent } else if theme_resp.hovered() { self.tokens.text_primary } else { self.tokens.text_secondary },
+            Rect::from_center_size(theme_r.center(), vec2(17.0, 17.0)),
+            if theme_active {
+                self.tokens.accent
+            } else if theme_resp.hovered() {
+                self.tokens.text_primary
+            } else {
+                self.tokens.text_secondary
+            },
         );
         if theme_resp.clicked() {
+            state.settings_modal_open = false;
             state.close_popup();
+            state.titlebar_popup_anchor = Pos2::new(theme_r.max.x, rect.max.y + 6.0);
             state.theme_modal_open = !state.theme_modal_open;
         }
-        right_cursor = theme_rect.min.x - 6.0;
+        right_cursor = theme_r.min.x - 8.0;
 
-        let show_media_pills = state.selected_folder.is_some()
-            || matches!(state.selected_nav, NavItem::Home | NavItem::Library);
-        if show_media_pills {
+        let show_titlebar_view_sort = state.selected_nav == NavItem::Library
+            && state.selected_folder.is_none()
+            && !this_pc_active
+            && state.selected_series.is_none();
+
+        if show_titlebar_view_sort {
             ui.painter().vline(
                 right_cursor,
-                (rect.center().y - 9.0)..=(rect.center().y + 9.0),
+                (cy - 10.0)..=(cy + 10.0),
                 Stroke::new(1.0, self.tokens.divider),
             );
-            right_cursor -= 9.0;
+            right_cursor -= 8.0;
 
-            let accent_container = Color32::from_rgb(0xF8, 0xAC, 0x64);
-            let on_accent_container = Color32::from_rgb(0x2A, 0x17, 0x04);
-
-            // Grid / List segmented pill
-            let gl_track = Rect::from_min_size(
-                Pos2::new(right_cursor - 62.0, rect.center().y - 14.0),
-                vec2(62.0, 28.0),
-            );
+            let gl_w = 72.0;
+            let gl_r = Rect::from_min_size(Pos2::new(right_cursor - gl_w, cy - 17.0), vec2(gl_w, 34.0));
             ui.painter().rect(
-                gl_track,
-                CornerRadius::same(9),
+                gl_r,
+                CornerRadius::same(10),
                 self.tokens.field_fill,
                 Stroke::new(1.0, self.tokens.divider),
                 StrokeKind::Inside,
             );
-            for (idx, (is_list, ico_name, tip)) in [
-                (false, "view-grid", "Grid view"),
-                (true, "view-list", "List view"),
-            ]
-            .into_iter()
-            .enumerate()
+            for (idx, (is_list, ico_name, tip)) in
+                [(false, "view-grid", "Grid view"), (true, "view-list", "List view")]
+                    .into_iter()
+                    .enumerate()
             {
                 let active = (state.library_view == crate::view_models::ViewMode::List) == is_list;
                 let br = Rect::from_min_size(
-                    Pos2::new(gl_track.min.x + 3.0 + idx as f32 * 29.0, gl_track.min.y + 3.0),
-                    vec2(27.0, 22.0),
+                    Pos2::new(gl_r.min.x + 3.0 + idx as f32 * 33.0, gl_r.min.y + 3.0),
+                    vec2(32.0, 28.0),
                 );
-                let b_resp = ui.allocate_rect(br, Sense::click()).on_hover_text(tip);
+                let b_resp = ui
+                    .allocate_rect(br, Sense::click())
+                    .on_hover_text(tip)
+                    .on_hover_cursor(CursorIcon::PointingHand);
                 if b_resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
                 if active {
-                    ui.painter().rect_filled(br, CornerRadius::same(6), accent_container);
+                    ui.painter()
+                        .rect_filled(br, CornerRadius::same(7), self.tokens.soft_accent);
                 } else if b_resp.hovered() {
-                    ui.painter().rect_filled(br, CornerRadius::same(6), self.tokens.hover_fill);
+                    ui.painter()
+                        .rect_filled(br, CornerRadius::same(7), self.tokens.hover_fill);
                 }
+                paint_focus(ui.painter(), br, CornerRadius::same(7), b_resp.has_focus());
                 self.icons.paint_icon(
                     ui,
                     ico_name,
-                    Rect::from_center_size(br.center(), vec2(13.5, 13.5)),
-                    if active { on_accent_container } else { self.tokens.text_secondary },
+                    Rect::from_center_size(br.center(), vec2(15.0, 15.0)),
+                    if active {
+                        self.tokens.accent
+                    } else if b_resp.hovered() {
+                        self.tokens.text_primary
+                    } else {
+                        self.tokens.text_secondary
+                    },
                 );
                 if b_resp.clicked() {
                     state.library_view = if is_list {
@@ -1276,36 +1545,52 @@ impl<'a> ShellRenderer<'a> {
                     } else {
                         crate::view_models::ViewMode::Grid
                     };
+                    state.this_pc_view = if is_list {
+                        crate::shell_state::ThisPcViewMode::Details
+                    } else {
+                        crate::shell_state::ThisPcViewMode::Icons
+                    };
+                    state.settings.library_view_mode = if is_list {
+                        "list".to_string()
+                    } else {
+                        "grid".to_string()
+                    };
+                    let _ = state.settings.save();
                 }
             }
-            right_cursor = gl_track.min.x - 6.0;
+            right_cursor = gl_r.min.x - 8.0;
 
-            // Sort + Filter segmented pill
-            let sf_track = Rect::from_min_size(
-                Pos2::new(right_cursor - 62.0, rect.center().y - 14.0),
-                vec2(62.0, 28.0),
-            );
+            let sf_w = 72.0;
+            let sf_r = Rect::from_min_size(Pos2::new(right_cursor - sf_w, cy - 17.0), vec2(sf_w, 34.0));
             ui.painter().rect(
-                sf_track,
-                CornerRadius::same(9),
+                sf_r,
+                CornerRadius::same(10),
                 self.tokens.field_fill,
                 Stroke::new(1.0, self.tokens.divider),
                 StrokeKind::Inside,
             );
-            let sort_r = Rect::from_min_size(
-                Pos2::new(sf_track.min.x + 3.0, sf_track.min.y + 3.0),
-                vec2(27.0, 22.0),
-            );
-            let sort_resp = ui.allocate_rect(sort_r, Sense::click()).on_hover_text("Sort");
+            let sort_r = Rect::from_min_size(Pos2::new(sf_r.min.x + 3.0, sf_r.min.y + 3.0), vec2(32.0, 28.0));
+            let sort_open = state.active_popup == Some(ActivePopupMenu::Sort);
+            let sort_resp = ui
+                .allocate_rect(sort_r, Sense::click())
+                .on_hover_text("Sort")
+                .on_hover_cursor(CursorIcon::PointingHand);
             if sort_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().rect_filled(sort_r, CornerRadius::same(6), self.tokens.hover_fill);
             }
+            if sort_open {
+                ui.painter()
+                    .rect_filled(sort_r, CornerRadius::same(7), self.tokens.soft_accent);
+            } else if sort_resp.hovered() {
+                ui.painter()
+                    .rect_filled(sort_r, CornerRadius::same(7), self.tokens.hover_fill);
+            }
+            paint_focus(ui.painter(), sort_r, CornerRadius::same(7), sort_resp.has_focus());
             self.icons.paint_icon(
                 ui,
                 "sort",
-                Rect::from_center_size(sort_r.center(), vec2(14.0, 14.0)),
-                if state.active_popup == Some(ActivePopupMenu::Sort) {
+                Rect::from_center_size(sort_r.center(), vec2(15.0, 15.0)),
+                if sort_open {
                     self.tokens.accent
                 } else {
                     self.tokens.text_secondary
@@ -1313,24 +1598,35 @@ impl<'a> ShellRenderer<'a> {
             );
             if sort_resp.clicked() {
                 state.theme_modal_open = false;
-                state.titlebar_popup_anchor = Pos2::new(sort_r.min.x, rect.max.y + 4.0);
+                state.titlebar_popup_anchor = Pos2::new(sort_r.min.x, rect.max.y + 6.0);
                 state.toggle_popup(ActivePopupMenu::Sort);
             }
 
             let filter_r = Rect::from_min_size(
-                Pos2::new(sort_r.max.x + 2.0, sf_track.min.y + 3.0),
-                vec2(27.0, 22.0),
+                Pos2::new(sort_r.max.x + 2.0, sf_r.min.y + 3.0),
+                vec2(32.0, 28.0),
             );
-            let filter_resp = ui.allocate_rect(filter_r, Sense::click()).on_hover_text("Filter");
+            let filter_open = state.active_popup == Some(ActivePopupMenu::Filter);
+            let filter_active = filter_open || state.filter_choice.is_active();
+            let filter_resp = ui
+                .allocate_rect(filter_r, Sense::click())
+                .on_hover_text("Filter & tools");
             if filter_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().rect_filled(filter_r, CornerRadius::same(6), self.tokens.hover_fill);
             }
+            if filter_active {
+                ui.painter()
+                    .rect_filled(filter_r, CornerRadius::same(7), self.tokens.soft_accent);
+            } else if filter_resp.hovered() {
+                ui.painter()
+                    .rect_filled(filter_r, CornerRadius::same(7), self.tokens.hover_fill);
+            }
+            paint_focus(ui.painter(), filter_r, CornerRadius::same(7), filter_resp.has_focus());
             self.icons.paint_icon(
                 ui,
                 "filter",
-                Rect::from_center_size(filter_r.center(), vec2(14.0, 14.0)),
-                if state.filter_choice.is_active() || state.active_popup == Some(ActivePopupMenu::Filter) {
+                Rect::from_center_size(filter_r.center(), vec2(15.0, 15.0)),
+                if filter_active {
                     self.tokens.accent
                 } else {
                     self.tokens.text_secondary
@@ -1338,99 +1634,85 @@ impl<'a> ShellRenderer<'a> {
             );
             if filter_resp.clicked() {
                 state.theme_modal_open = false;
-                state.titlebar_popup_anchor = Pos2::new(filter_r.min.x, rect.max.y + 4.0);
+                state.titlebar_popup_anchor = Pos2::new(filter_r.min.x, rect.max.y + 6.0);
                 state.toggle_popup(ActivePopupMenu::Filter);
             }
-            right_cursor = sf_track.min.x - 6.0;
+            right_cursor = sf_r.min.x - 10.0;
+        } else {
+            right_cursor -= 2.0;
         }
-        let right_controls_left = right_cursor;
 
-        let show_titlebar_search = true;
+        let compact_search = rect.width() < 740.0;
+        let search_w = if compact_search {
+            34.0
+        } else if rect.width() < 960.0 {
+            170.0_f32.min((right_cursor - left_cursor - 20.0).max(34.0))
+        } else {
+            ((right_cursor - left_cursor) * 0.42).clamp(170.0, 320.0)
+        };
+        let search_r = Rect::from_min_size(
+            Pos2::new((right_cursor - search_w).max(left_cursor + 4.0), cy - 17.0),
+            vec2(search_w, dimensions::SEARCH_HEIGHT),
+        );
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("valor_search_bar_rect"), search_r));
 
-        let mut drew_lib_tabs = false;
-        if show_titlebar_search {
-            // Right-aligned search bar + optional Library category tabs in freed left-center space
-            let avail_left = left_controls_right + 8.0;
-            let avail_right = (right_controls_left - 8.0).max(avail_left + 120.0);
-            let max_search = (avail_right - avail_left).max(120.0);
-            let want_lib_tabs =
-                state.selected_folder.is_none() && state.selected_nav == NavItem::Library;
-            let search_target_w = if want_lib_tabs {
-                (rect.width() * 0.16).clamp(120.0, 190.0).min(max_search)
-            } else {
-                (rect.width() * 0.20).clamp(150.0, 220.0).min(max_search)
-            };
-            let search_x = (avail_right - search_target_w).max(avail_left);
-            let search_rect = Rect::from_min_size(
-                Pos2::new(search_x, rect.min.y + 4.0),
-                vec2(search_target_w, dimensions::SEARCH_HEIGHT),
-            );
-
-            // Library tabs (Movies | Series | Playlists | Videos) in the top titlebar when space allows
-            let mut drag_left_start = avail_left;
-            if want_lib_tabs && (search_x - avail_left) >= 246.0 {
-                drew_lib_tabs = true;
-                let track_w = 240.0;
-                let track_r = Rect::from_min_size(
-                    Pos2::new(avail_left, rect.center().y - 14.0),
-                    vec2(track_w, 28.0),
-                );
-                ui.painter().rect(
-                    track_r,
-                    CornerRadius::same(9),
-                    self.tokens.field_fill,
-                    Stroke::new(1.0, self.tokens.divider),
-                    StrokeKind::Inside,
-                );
-                let accent_container = self.tokens.accent;
-                let on_accent_container = crate::ui_kit::contrast_on_accent(self.tokens.accent);
-                let tabs = [
-                    (crate::view_models::LibraryTab::Movies, "Movies"),
-                    (crate::view_models::LibraryTab::Series, "Series"),
-                    (crate::view_models::LibraryTab::Playlists, "Playlists"),
-                    (crate::view_models::LibraryTab::Videos, "Videos"),
-                ];
-                let seg_w = (track_w - 6.0) / 4.0;
-                for (idx, (tab, lbl)) in tabs.into_iter().enumerate() {
-                    let sr = Rect::from_min_size(
-                        Pos2::new(track_r.min.x + 3.0 + idx as f32 * seg_w, track_r.min.y + 3.0),
-                        vec2(seg_w, 22.0),
-                    );
-                    let resp = ui.allocate_rect(sr, Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    let active = state.library_tab == tab;
-                    if active {
-                        ui.painter().rect_filled(sr, CornerRadius::same(7), accent_container);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(sr, CornerRadius::same(7), self.tokens.hover_fill);
-                    }
-                    ui.painter().text(
-                        sr.center(),
-                        Align2::CENTER_CENTER,
-                        lbl,
-                        FontId::proportional(11.5),
-                        if active { on_accent_container } else { self.tokens.text_secondary },
-                    );
-                    if resp.clicked() {
-                        state.library_tab = tab;
-                        state.selected_series = None;
-                    }
-                }
-                drag_left_start = track_r.max.x + 8.0;
+        if search_w <= 42.0 {
+            let s_open = state.active_popup == Some(ActivePopupMenu::SmallSearch)
+                || !state.search_query.is_empty();
+            let s_resp = ui
+                .allocate_rect(search_r, Sense::click())
+                .on_hover_text("Search (Ctrl+K)");
+            if s_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-
-            // Allocate search bar
-            let _search_resp = ui.allocate_rect(search_rect, Sense::click());
+            ui.painter().rect(
+                search_r,
+                CornerRadius::same(10),
+                if s_open {
+                    self.tokens.soft_accent
+                } else {
+                    self.tokens.field_fill
+                },
+                Stroke::new(
+                    1.0,
+                    if s_open {
+                        self.tokens.accent
+                    } else {
+                        self.tokens.divider
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+            paint_focus(ui.painter(), search_r, CornerRadius::same(10), s_resp.has_focus());
+            self.icons.paint_icon(
+                ui,
+                "search",
+                Rect::from_center_size(search_r.center(), vec2(15.0, 15.0)),
+                if s_open {
+                    self.tokens.accent
+                } else {
+                    self.tokens.text_secondary
+                },
+            );
+            if s_resp.clicked() {
+                state.theme_modal_open = false;
+                state.titlebar_popup_anchor = Pos2::new(search_r.min.x, rect.max.y + 6.0);
+                state.toggle_popup(ActivePopupMenu::SmallSearch);
+                if state.active_popup == Some(ActivePopupMenu::SmallSearch) {
+                    state.request_search_focus = true;
+                }
+            }
+        } else {
+            let _ = ui.allocate_rect(search_r, Sense::click());
             ui.painter().rect_filled(
-                search_rect,
-                CornerRadius::same(radii::CONTROLS),
+                search_r,
+                CornerRadius::same(10),
                 self.tokens.field_fill,
             );
             ui.painter().rect_stroke(
-                search_rect,
-                CornerRadius::same(radii::CONTROLS),
+                search_r,
+                CornerRadius::same(10),
                 Stroke::new(
                     if state.search_focused { 2.0 } else { 1.0 },
                     if state.search_focused {
@@ -1441,84 +1723,225 @@ impl<'a> ShellRenderer<'a> {
                 ),
                 StrokeKind::Inside,
             );
-
-            let search_icon_rect = Rect::from_min_size(
-                Pos2::new(search_rect.min.x + 10.0, search_rect.center().y - 7.5),
+            let search_icon_r = Rect::from_min_size(
+                Pos2::new(search_r.min.x + 10.0, cy - 7.5),
                 vec2(15.0, 15.0),
             );
             self.icons
-                .paint_icon(ui, "search", search_icon_rect, self.tokens.text_tertiary);
+                .paint_icon(ui, "search", search_icon_r, self.tokens.text_tertiary);
 
+            let show_ctrl_k = rect.width() >= 900.0 && search_w >= 210.0;
+            let right_inset = if !state.search_query.is_empty() {
+                26.0
+            } else if show_ctrl_k && !state.search_focused {
+                54.0
+            } else {
+                10.0
+            };
             let text_input_rect = Rect::from_min_max(
-                Pos2::new(search_icon_rect.max.x + 7.0, search_rect.center().y - 10.0),
-                Pos2::new(search_rect.max.x - 46.0, search_rect.center().y + 10.0),
+                Pos2::new(search_icon_r.max.x + 7.0, cy - 10.0),
+                Pos2::new((search_r.max.x - right_inset).max(search_icon_r.max.x + 30.0), cy + 10.0),
             );
-
             let mut text_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(text_input_rect)
                     .layout(Layout::left_to_right(Align::Center)),
             );
             let edit_id = text_ui.scope_id().with("titlebar_search");
-            if ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::K)) {
-                state.request_search_focus = true;
-            }
             if state.request_search_focus {
                 text_ui.memory_mut(|m| m.request_focus(edit_id));
                 state.request_search_focus = false;
             }
-
             let edit_resp = text_ui.add(
                 egui::TextEdit::singleline(&mut state.search_query)
                     .id(edit_id)
-                    .hint_text("Search library")
+                    .hint_text("Search")
                     .font(FontId::proportional(13.0))
                     .text_color(self.tokens.text_primary)
                     .margin(egui::Margin::ZERO)
                     .align(egui::Align2::LEFT_CENTER)
                     .frame(egui::Frame::NONE),
             );
-            if state.search_query.is_empty() && !edit_resp.has_focus() {
+            if !state.search_query.is_empty() {
+                let clear_r = Rect::from_min_size(
+                    Pos2::new(search_r.right() - 24.0, cy - 9.0),
+                    vec2(18.0, 18.0),
+                );
+                let clear_resp = ui
+                    .allocate_rect(clear_r, Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
                 ui.painter().text(
-                    Pos2::new(search_rect.right() - 10.0, search_rect.center().y),
-                    Align2::RIGHT_CENTER,
+                    clear_r.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::proportional(14.0),
+                    if clear_resp.hovered() {
+                        self.tokens.text_primary
+                    } else {
+                        self.tokens.text_secondary
+                    },
+                );
+                if clear_resp.clicked() {
+                    state.search_query.clear();
+                    state.search_dropdown_dismissed = false;
+                }
+            } else if show_ctrl_k && state.search_query.is_empty() && !edit_resp.has_focus() {
+                let chip_r = Rect::from_min_size(
+                    Pos2::new(search_r.right() - 48.0, cy - 9.0),
+                    vec2(40.0, 18.0),
+                );
+                ui.painter().rect(
+                    chip_r,
+                    CornerRadius::same(4),
+                    self.tokens.chrome_bg,
+                    Stroke::new(1.0, self.tokens.divider),
+                    StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    chip_r.center(),
+                    Align2::CENTER_CENTER,
                     "Ctrl K",
-                    FontId::monospace(10.5),
-                    self.tokens.text_tertiary,
+                    FontId::proportional(10.0),
+                    self.tokens.text_secondary,
                 );
             }
             if edit_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Escape)) {
                 state.search_query.clear();
+                state.search_dropdown_dismissed = true;
                 edit_resp.surrender_focus();
             }
+            if edit_resp.gained_focus() || edit_resp.changed() {
+                state.search_dropdown_dismissed = false;
+            }
             state.search_focused = edit_resp.has_focus() && !ui.input(|i| i.key_pressed(Key::Escape));
-
             if edit_resp.changed() {
                 action = ShellAction::Search(state.search_query.clone());
             }
+        }
 
-            // Drag window area (any click-drag on titlebar outside interactive controls)
-            let drag_rect_left = Rect::from_min_max(
-                Pos2::new(drag_left_start, rect.min.y),
-                Pos2::new(search_rect.min.x, rect.max.y),
+        let gap_for_tabs = (search_r.min.x - 10.0 - left_cursor).max(0.0);
+        let mut drew_lib_tabs = false;
+        let this_pc_active: bool = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
+            .unwrap_or(false);
+        let on_library_or_this_pc = !state.settings_modal_open
+            && !state.theme_modal_open
+            && state.selected_nav == NavItem::Library
+            && state.library_subview != crate::shell_state::LibrarySubView::Favourites
+            && (state.library_subview == crate::shell_state::LibrarySubView::Category
+                || state.library_subview == crate::shell_state::LibrarySubView::Folders
+                || state.selected_folder.is_some()
+                || this_pc_active);
+        let tabs = [
+            (crate::view_models::LibraryTab::Movies, "Movies"),
+            (crate::view_models::LibraryTab::Series, "Series"),
+            (crate::view_models::LibraryTab::Playlists, "Playlists"),
+            (crate::view_models::LibraryTab::Videos, "Videos"),
+        ];
+        if on_library_or_this_pc && gap_for_tabs >= 216.0 {
+            drew_lib_tabs = true;
+            let track_w = gap_for_tabs.min(268.0);
+            let track_r = Rect::from_min_size(
+                Pos2::new(left_cursor, cy - 17.0),
+                vec2(track_w, 34.0),
             );
-            let drag_rect_right = Rect::from_min_max(
-                Pos2::new(search_rect.max.x, rect.min.y),
-                Pos2::new(right_controls_left.max(search_rect.max.x), rect.max.y),
+            ui.painter().rect(
+                track_r,
+                CornerRadius::same(10),
+                self.tokens.field_fill,
+                Stroke::new(1.0, self.tokens.divider),
+                StrokeKind::Inside,
             );
+            let seg_w = (track_w - 6.0) / 4.0;
+            let is_category_mode = state.selected_nav == NavItem::Library
+                && state.library_subview == crate::shell_state::LibrarySubView::Category
+                && state.selected_folder.is_none();
+            let mut seg_slots: Vec<(crate::view_models::LibraryTab, &str, Rect, egui::Response, bool)> =
+                Vec::with_capacity(tabs.len());
+            let mut active_tab_key = None;
+            let mut active_tab_rect = None;
 
-            let drag_resp_left = ui.allocate_rect(drag_rect_left, Sense::click_and_drag());
-            let drag_resp_right = ui.allocate_rect(drag_rect_right, Sense::click_and_drag());
-            if drag_resp_left.drag_started() || drag_resp_right.drag_started() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            for (idx, (tab, lbl)) in tabs.into_iter().enumerate() {
+                let sr = Rect::from_min_size(
+                    Pos2::new(track_r.min.x + 3.0 + idx as f32 * seg_w, track_r.min.y + 3.0),
+                    vec2(seg_w, 28.0),
+                );
+                let resp = ui.allocate_rect(sr, Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let active = is_category_mode && state.library_tab == tab;
+                if active {
+                    active_tab_key = Some(tab);
+                    active_tab_rect = Some(sr);
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(sr, CornerRadius::same(7), self.tokens.hover_fill);
+                }
+                seg_slots.push((tab, lbl, sr, resp, active));
             }
-            if drag_resp_left.double_clicked() || drag_resp_right.double_clicked() {
-                action = ShellAction::ToggleMaximizeWindow;
+
+            if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
+                ui,
+                egui::Id::new("valor_titlebar_lib_tabs_glide"),
+                active_tab_key,
+                active_tab_rect,
+                state.settings_reduce_motion,
+            ) {
+                ui.painter()
+                    .rect_filled(glide_r, CornerRadius::same(7), self.tokens.accent);
             }
-        } else {
+
+            for (idx, (tab, lbl, sr, resp, active)) in seg_slots.into_iter().enumerate() {
+                paint_focus(ui.painter(), sr, CornerRadius::same(7), resp.has_focus());
+                ui.painter().text(
+                    sr.center(),
+                    Align2::CENTER_CENTER,
+                    lbl,
+                    FontId::proportional(12.5),
+                    if active {
+                        self.tokens.text_on_accent
+                    } else if resp.hovered() {
+                        self.tokens.text_primary
+                    } else {
+                        self.tokens.text_secondary
+                    },
+                );
+                if resp.has_focus() {
+                    if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                        let next_idx = (idx + 1) % tabs.len();
+                        state.selected_nav = NavItem::Library;
+                        state.library_subview = crate::shell_state::LibrarySubView::Category;
+                        state.selected_folder = None;
+                        state.library_tab = tabs[next_idx].0;
+                        state.selected_series = None;
+                    } else if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                        let prev_idx = (idx + tabs.len() - 1) % tabs.len();
+                        state.selected_nav = NavItem::Library;
+                        state.library_subview = crate::shell_state::LibrarySubView::Category;
+                        state.selected_folder = None;
+                        state.library_tab = tabs[prev_idx].0;
+                        state.selected_series = None;
+                    }
+                }
+                if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    state.selected_nav = NavItem::Library;
+                    state.library_subview = crate::shell_state::LibrarySubView::Category;
+                    state.selected_folder = None;
+                    state.library_tab = tab;
+                    state.selected_series = None;
+                    ui.ctx()
+                        .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+                }
+            }
+            left_cursor = track_r.max.x + 8.0;
+        }
+
+        if search_r.min.x > left_cursor + 4.0 {
             let drag_rect = Rect::from_min_max(
-                Pos2::new(left_controls_right + 8.0, rect.min.y),
-                Pos2::new(min_rect.min.x, rect.max.y),
+                Pos2::new(left_cursor, rect.min.y),
+                Pos2::new(search_r.min.x, rect.max.y),
             );
             let drag_resp = ui.allocate_rect(drag_rect, Sense::click_and_drag());
             if drag_resp.drag_started() {
@@ -1529,11 +1952,11 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_titlebar_has_lib_tabs"), drew_lib_tabs));
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("valor_titlebar_has_lib_tabs"), drew_lib_tabs));
         action
     }
 
-    /// Render the sidebar as fixed top and bottom regions around the clipped folder tree.
     fn render_sidebar(&self, ui: &mut Ui, rect: Rect, state: &mut ShellState) -> ShellAction {
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, self.tokens.chrome_bg);
@@ -1542,523 +1965,162 @@ impl<'a> ShellRenderer<'a> {
             rect.min.y..=rect.max.y,
             Stroke::new(1.0, self.tokens.divider),
         );
-        let top_group_end = rect.min.y + layout::PANE_TOP_PAD + 3.0 * layout::ROW_PITCH;
-        let first_divider_y = top_group_end + layout::GROUP_GAP;
-        let middle_top = first_divider_y + layout::GROUP_GAP + layout::DIVIDER_H;
-        let middle_rect = Rect::from_min_max(
-            Pos2::new(rect.min.x, middle_top),
-            Pos2::new(rect.max.x, rect.max.y - layout::PANE_BOTTOM_PAD),
-        );
-        let collapsed = state.is_nav_collapsed;
-        let fill_x = if collapsed {
-            rect.min.x + layout::RAIL_ROW_INSET_X
-        } else {
-            rect.min.x + layout::ROW_INSET_X
-        };
-        let fill_w = if collapsed {
-            40.0
-        } else {
-            (rect.width() - layout::ROW_INSET_X * 2.0).max(0.0)
-        };
+
         let mut action = ShellAction::None;
+        let this_pc_active: bool = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
+            .unwrap_or(false);
 
-        let draw_divider = |ui: &Ui, y: f32| {
-            let snapped = layout::snap_to_pixel(y, ui.ctx().pixels_per_point());
-            ui.painter().hline(
-                (rect.min.x + layout::ROW_INSET_X)..=(rect.max.x - layout::ROW_INSET_X),
-                snapped,
-                Stroke::new(layout::DIVIDER_H, self.tokens.divider),
+        let paint_rail_btn = |ui: &mut Ui,
+                              slot_y: f32,
+                              icon: &str,
+                              tooltip: &str,
+                              selected: bool|
+         -> bool {
+            let btn_size = 40.0;
+            let hit = Rect::from_center_size(
+                Pos2::new(rect.center().x, slot_y),
+                vec2(btn_size, btn_size),
             );
-        };
-
-        // Region A: fixed primary destinations. The sidebar toggle lives in the title bar.
-        let nav_items = [
-            (NavItem::Home, "home", "Home"),
-            (NavItem::Library, "nav.library", "Library"),
-            (NavItem::History, "history", "History"),
-        ];
-        for (index, (item, icon, label)) in nav_items.into_iter().enumerate() {
-            let pitch = Rect::from_min_size(
-                Pos2::new(
-                    fill_x,
-                    rect.min.y + layout::PANE_TOP_PAD + index as f32 * layout::ROW_PITCH,
-                ),
-                vec2(fill_w, layout::ROW_PITCH),
-            );
-            let fill = Rect::from_min_size(
-                Pos2::new(
-                    pitch.min.x,
-                    pitch.min.y + (layout::ROW_PITCH - layout::ROW_FILL_H) * 0.5,
-                ),
-                vec2(pitch.width(), layout::ROW_FILL_H),
-            );
-            let response = ui.allocate_rect(pitch, Sense::click()).on_hover_text(label);
-            let selected = state.selected_nav == item && state.selected_folder.is_none();
-            if response.hovered() && !selected {
-                ui.painter().rect_filled(
-                    fill,
-                    CornerRadius::same(radii::CONTROLS),
-                    if response.is_pointer_button_down_on() {
-                        self.tokens.pressed_fill
-                    } else {
-                        self.tokens.hover_fill
-                    },
-                );
+            let resp = ui.allocate_rect(hit, Sense::click()).on_hover_text(tooltip);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             if selected {
-                ui.painter().rect_filled(
-                    fill,
-                    CornerRadius::same(radii::CONTROLS),
-                    self.tokens.selected_fill,
+                ui.painter()
+                    .rect_filled(hit, CornerRadius::same(10), self.tokens.soft_accent);
+                let bar = Rect::from_min_size(
+                    Pos2::new(rect.min.x, hit.center().y - 10.0),
+                    vec2(3.0, 20.0),
                 );
-                let pill_x = if collapsed {
-                    rect.min.x + layout::RAIL_PILL_LEFT
-                } else {
-                    fill.min.x + layout::PILL_LEFT
-                };
-                ui.painter().rect_filled(
-                    Rect::from_center_size(
-                        Pos2::new(pill_x + layout::PILL_W * 0.5, fill.center().y),
-                        vec2(layout::PILL_W, layout::PILL_H),
-                    ),
-                    CornerRadius::same(2),
-                    self.tokens.accent,
+                ui.painter()
+                    .rect_filled(bar, CornerRadius::same(2), self.tokens.accent);
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(hit, CornerRadius::same(10), self.tokens.hover_fill);
+            }
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    hit.expand(2.0),
+                    CornerRadius::same(10),
+                    Stroke::new(2.0, self.tokens.accent),
+                    StrokeKind::Outside,
                 );
             }
-            let icon_rect = if collapsed {
-                Rect::from_center_size(fill.center(), vec2(layout::ICON_BOX, layout::ICON_BOX))
-            } else {
-                Rect::from_min_size(
-                    Pos2::new(
-                        fill.min.x + layout::ROW_PAD_X,
-                        fill.center().y - layout::ICON_BOX * 0.5,
-                    ),
-                    vec2(layout::ICON_BOX, layout::ICON_BOX),
-                )
-            };
             self.icons.paint_icon(
                 ui,
                 icon,
-                icon_rect,
+                Rect::from_center_size(hit.center(), vec2(20.0, 20.0)),
                 if selected {
                     self.tokens.accent
+                } else if resp.hovered() {
+                    self.tokens.text_primary
                 } else {
                     self.tokens.text_secondary
                 },
             );
-            if !collapsed {
-                ui.painter().text(
-                    Pos2::new(rect.min.x + layout::LABEL_X, fill.center().y),
-                    Align2::LEFT_CENTER,
-                    label,
-                    FontId::proportional(typography::NAV_ITEM),
-                    if selected {
-                        self.tokens.text_primary
-                    } else {
-                        self.tokens.text_secondary
-                    },
-                );
-                if item == NavItem::History && state.history_count > 0 {
-                    let count = state.history_count.to_string();
-                    let chip_w = (count.chars().count() as f32 * 7.0
-                        + layout::COUNT_CHIP_PAD_X * 2.0)
-                        .max(layout::COUNT_CHIP_H);
-                    let chip = Rect::from_min_size(
-                        Pos2::new(
-                            fill.max.x - layout::ROW_PAD_X - chip_w,
-                            fill.center().y - layout::COUNT_CHIP_H * 0.5,
-                        ),
-                        vec2(chip_w, layout::COUNT_CHIP_H),
-                    );
-                    ui.painter().rect_filled(
-                        chip,
-                        CornerRadius::same(radii::PILL),
-                        self.tokens.hover_fill,
-                    );
-                    ui.painter().text(
-                        chip.center(),
-                        Align2::CENTER_CENTER,
-                        count,
-                        FontId::proportional(typography::SECONDARY),
-                        if selected {
-                            self.tokens.text_primary
-                        } else {
-                            self.tokens.text_secondary
-                        },
-                    );
-                }
-            }
-            if response.clicked() {
-                state.selected_nav = item;
-                state.selected_folder = None;
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
-                action = ShellAction::SelectNav(item);
-            }
+            resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+        };
+
+        let mut y = rect.min.y + 30.0;
+        let pitch = 48.0;
+
+        let is_home = state.selected_nav == NavItem::Home
+            && state.selected_folder.is_none()
+            && !this_pc_active;
+        if paint_rail_btn(ui, y, "home", "Home", is_home) {
+            state.selected_nav = NavItem::Home;
+            state.selected_folder = None;
+            state.selected_series = None;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+            action = ShellAction::SelectNav(NavItem::Home);
         }
+        y += pitch;
 
-        let middle_visible = middle_rect.height() >= layout::ROW_PITCH;
-        if middle_visible {
-            draw_divider(ui, first_divider_y);
+        let is_library = (state.selected_nav == NavItem::Library
+            || state.selected_nav == NavItem::Playlists)
+            && state.selected_folder.is_none()
+            && !this_pc_active;
+        if paint_rail_btn(ui, y, "nav.library", "Library", is_library) {
+            state.selected_nav = NavItem::Library;
+            state.library_subview = crate::shell_state::LibrarySubView::Category;
+            state.selected_folder = None;
+            state.selected_series = None;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+            action = ShellAction::SelectNav(NavItem::Library);
         }
+        y += pitch;
 
-        // Region B: pinned header, independently scrollable and virtualized children.
-        if collapsed && middle_visible {
-            let pitch = Rect::from_min_size(
-                Pos2::new(fill_x, middle_rect.min.y),
-                vec2(fill_w, layout::ROW_PITCH),
-            );
-            let fill = Rect::from_min_size(
-                pitch.min + vec2(0.0, layout::ROW_FILL_V_MARGIN),
-                vec2(pitch.width(), layout::ROW_FILL_H),
-            );
-            let response = ui
-                .allocate_rect(pitch, Sense::click())
-                .on_hover_text("This PC");
-            if response.hovered() {
-                ui.painter().rect_filled(
-                    fill,
-                    CornerRadius::same(radii::CONTROLS),
-                    self.tokens.hover_fill,
-                );
-                state.tree_flyout_open = true;
-            }
-            if response.clicked() {
-                state.selected_nav = NavItem::Home;
-                state.selected_folder = None;
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
-                action = ShellAction::SelectNav(NavItem::Home);
-            }
-            self.icons.paint_icon(
-                ui,
-                "computer",
-                Rect::from_center_size(fill.center(), vec2(layout::ICON_BOX, layout::ICON_BOX)),
-                self.tokens.text_secondary,
-            );
-        } else if !collapsed && middle_visible {
-            let header_pitch = Rect::from_min_size(
-                middle_rect.min,
-                vec2(middle_rect.width(), layout::ROW_PITCH),
-            );
-            let header = Rect::from_min_size(
-                header_pitch.min + vec2(layout::ROW_INSET_X, layout::ROW_FILL_V_MARGIN),
-                vec2(
-                    header_pitch.width() - 2.0 * layout::ROW_INSET_X,
-                    layout::ROW_FILL_H,
-                ),
-            );
-            let header_response = ui.allocate_rect(header_pitch, Sense::click());
-            if header_response.hovered() {
-                ui.painter().rect_filled(
-                    header,
-                    CornerRadius::same(radii::CONTROLS),
-                    self.tokens.hover_fill,
-                );
-            }
-            self.icons.paint_icon(
-                ui,
-                "computer",
-                Rect::from_min_size(
-                    Pos2::new(
-                        header.min.x + layout::ROW_PAD_X,
-                        header.center().y - layout::ICON_BOX * 0.5,
-                    ),
-                    vec2(layout::ICON_BOX, layout::ICON_BOX),
-                ),
-                self.tokens.text_secondary,
-            );
-            ui.painter().text(
-                Pos2::new(rect.min.x + layout::LABEL_X, header.center().y),
-                Align2::LEFT_CENTER,
-                "This PC",
-                FontId::proportional(typography::NAV_ITEM),
-                self.tokens.text_primary,
-            );
-            let chevron = if state.this_pc_expanded {
-                "chevron-up"
-            } else {
-                "chevron-down"
-            };
-            let add = Rect::from_min_size(
-                Pos2::new(
-                    header.max.x - layout::ROW_PAD_X - 32.0,
-                    header.center().y - 16.0,
-                ),
-                vec2(32.0, 32.0),
-            );
-            let chevron_rect = Rect::from_min_size(
-                Pos2::new(add.min.x - 4.0 - 16.0, header.center().y - 8.0),
-                vec2(16.0, 16.0),
-            );
-            self.icons
-                .paint_icon(ui, chevron, chevron_rect, self.tokens.text_secondary);
-            let add_response = ui
-                .allocate_rect(add, Sense::click())
-                .on_hover_text("Add a folder");
-            if add_response.hovered() {
-                ui.painter().rect_filled(
-                    add,
-                    CornerRadius::same(radii::CONTROLS),
-                    self.tokens.hover_fill,
-                );
-            }
-            self.icons.paint_icon(
-                ui,
-                "folder-plus",
-                Rect::from_center_size(add.center(), vec2(layout::ICON_BOX, layout::ICON_BOX)),
-                self.tokens.text_secondary,
-            );
-            if add_response.clicked() {
-                action = ShellAction::AddFolderPicker;
-            }
-            if header_response.clicked() && !add_response.clicked() {
-                state.toggle_this_pc();
-                state.selected_nav = NavItem::Home;
-                state.selected_folder = None;
-                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
-                action = ShellAction::SelectNav(NavItem::Home);
-            }
+        let is_history = state.selected_nav == NavItem::History && state.selected_folder.is_none();
+        if paint_rail_btn(ui, y, "history", "History", is_history) {
+            state.selected_nav = NavItem::History;
+            state.selected_folder = None;
+            state.selected_series = None;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+            action = ShellAction::SelectNav(NavItem::History);
+        }
+        y += 32.0;
 
-            if state.this_pc_expanded {
-                let tree_rect = Rect::from_min_max(
-                    Pos2::new(middle_rect.min.x, header_pitch.max.y),
-                    middle_rect.max,
-                );
-                let mut tree_ui = ui.new_child(egui::UiBuilder::new().max_rect(tree_rect));
-                tree_ui.set_clip_rect(tree_rect);
-                tree_ui.style_mut().spacing.scroll.floating = true;
-                tree_ui.style_mut().spacing.scroll.bar_width = 8.0;
-                tree_ui.style_mut().spacing.scroll.handle_min_length = 24.0;
-                tree_ui.style_mut().spacing.scroll.floating_width = 2.0;
-                tree_ui.style_mut().spacing.scroll.floating_allocated_width = 0.0;
-                let rows = flatten_tree(&state.root_folders);
-                if rows.is_empty() {
-                    tree_ui.allocate_ui_with_layout(
-                        vec2(tree_rect.width(), layout::ROW_PITCH),
-                        Layout::left_to_right(Align::Center),
-                        |row_ui| {
-                            row_ui.add_space(layout::LABEL_X);
-                            row_ui.label(
-                                egui::RichText::new("No folders added")
-                                    .size(typography::SECONDARY)
-                                    .color(self.tokens.text_secondary),
-                            );
-                        },
-                    );
-                } else {
-                    let tree_output = egui::ScrollArea::vertical()
-                        .id_salt("this_pc_tree")
-                        .auto_shrink([false, false])
-                        .show_rows(
-                            &mut tree_ui,
-                            layout::ROW_PITCH,
-                            rows.len(),
-                            |tree_ui, visible| {
-                                for index in visible {
-                                    let node = &rows[index];
-                                    let (pitch, response) = tree_ui.allocate_exact_size(
-                                        vec2(tree_ui.available_width(), layout::ROW_PITCH),
-                                        Sense::click(),
-                                    );
-                                    let row_rect = Rect::from_min_size(
-                                        pitch.min
-                                            + vec2(layout::ROW_INSET_X, layout::ROW_FILL_V_MARGIN),
-                                        vec2(
-                                            (pitch.width() - layout::ROW_INSET_X * 2.0).max(0.0),
-                                            layout::ROW_FILL_H,
-                                        ),
-                                    );
-                                    let selected =
-                                        state.selected_folder.as_ref() == Some(&node.path);
-                                    if response.hovered() && !selected {
-                                        tree_ui.painter().rect_filled(
-                                            row_rect,
-                                            CornerRadius::same(radii::CONTROLS),
-                                            if response.is_pointer_button_down_on() {
-                                                self.tokens.pressed_fill
-                                            } else {
-                                                self.tokens.hover_fill
-                                            },
-                                        );
-                                    }
-                                    if selected {
-                                        tree_ui.painter().rect_filled(
-                                            row_rect,
-                                            CornerRadius::same(radii::CONTROLS),
-                                            self.tokens.selected_fill,
-                                        );
-                                        tree_ui.painter().rect_stroke(
-                                            row_rect.shrink(0.5),
-                                            CornerRadius::same(radii::CONTROLS),
-                                            Stroke::new(1.0, self.tokens.accent),
-                                            StrokeKind::Inside,
-                                        );
-                                        let indent_x = node.depth as f32 * layout::TREE_INDENT;
-                                        let indicator = Rect::from_min_size(
-                                            Pos2::new(
-                                                (row_rect.min.x + layout::ROW_PAD_X + indent_x - 8.0).max(row_rect.min.x + 2.0),
-                                                row_rect.center().y - 8.0,
-                                            ),
-                                            vec2(3.0, 16.0),
-                                        );
-                                        tree_ui.painter().rect_filled(indicator, CornerRadius::same(1), self.tokens.accent);
-                                    }
-                                    let mut chevron_clicked = false;
-                                    if node.has_subfolders {
-                                        let chevron = if node.is_expanded {
-                                            "chevron-up"
-                                        } else {
-                                            "chevron-down"
-                                        };
-                                        let chev = Rect::from_min_size(
-                                            Pos2::new(
-                                                row_rect.max.x - layout::ROW_PAD_X - 16.0,
-                                                row_rect.center().y - 8.0,
-                                            ),
-                                            vec2(16.0, 16.0),
-                                        );
-                                        let chevron_response = tree_ui.interact(
-                                            chev,
-                                            tree_ui.scope_id().with(("tree-chevron", &node.path)),
-                                            Sense::click(),
-                                        );
-                                        self.icons.paint_icon(
-                                            tree_ui,
-                                            chevron,
-                                            chev,
-                                            self.tokens.text_secondary,
-                                        );
-                                        if chevron_response.clicked() {
-                                            state.toggle_node_expansion(&node.path);
-                                            chevron_clicked = true;
-                                        }
-                                    }
-                                    let indent_x = node.depth as f32 * layout::TREE_INDENT;
-                                    let icon_rect = Rect::from_min_size(
-                                        Pos2::new(
-                                            row_rect.min.x + layout::ROW_PAD_X + indent_x,
-                                            row_rect.center().y - layout::ICON_BOX * 0.5,
-                                        ),
-                                        vec2(layout::ICON_BOX, layout::ICON_BOX),
-                                    );
-                                    self.icons.paint_icon(
-                                        tree_ui,
-                                        if node.is_missing {
-                                            "warning"
-                                        } else if node.is_expanded {
-                                            "folder-open"
-                                        } else {
-                                            "folder"
-                                        },
-                                        icon_rect,
-                                        if selected {
-                                            self.tokens.text_primary
-                                        } else {
-                                            self.tokens.text_secondary
-                                        },
-                                    );
-                                    let reserve_right = if node.has_subfolders {
-                                        layout::ROW_PAD_X + 16.0 + 8.0
-                                    } else {
-                                        layout::ROW_PAD_X
-                                    };
-                                    let label_rect = Rect::from_min_max(
-                                        Pos2::new(
-                                            rect.min.x + layout::LABEL_X + indent_x,
-                                            row_rect.min.y,
-                                        ),
-                                        Pos2::new(row_rect.max.x - reserve_right, row_rect.max.y),
-                                    );
-                                    let font = FontId::proportional(typography::BODY);
-                                    let count_key = valor_core::path_utils::normalize_path_string(
-                                        &node.path.to_string_lossy(),
-                                    );
-                                    let mut label = state
-                                        .folder_counts
-                                        .get(&count_key)
-                                        .map(|count| format!("{}  ({count})", node.name))
-                                        .unwrap_or_else(|| node.name.clone());
-                                    while !label.is_empty()
-                                        && tree_ui
-                                            .painter()
-                                            .layout_no_wrap(
-                                                label.clone(),
-                                                font.clone(),
-                                                self.tokens.text_secondary,
-                                            )
-                                            .size()
-                                            .x
-                                            > label_rect.width()
-                                    {
-                                        label.pop();
-                                    }
-                                    if label.len() < node.name.len() {
-                                        label.push('…');
-                                    }
-                                    let galley = tree_ui.painter().layout_no_wrap(
-                                        label,
-                                        font,
-                                        self.tokens.text_secondary,
-                                    );
-                                    tree_ui.painter().galley(
-                                        Pos2::new(
-                                            label_rect.min.x,
-                                            row_rect.center().y - galley.size().y * 0.5,
-                                        ),
-                                        galley,
-                                        if selected {
-                                            self.tokens.text_primary
-                                        } else {
-                                            self.tokens.text_secondary
-                                        },
-                                    );
-                                    let response =
-                                        response.on_hover_text(node.path.display().to_string());
-                                    if (response.clicked() || response.double_clicked()) && !chevron_clicked {
-                                        state.selected_folder = Some(node.path.clone());
-                                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
-                                        action = ShellAction::SelectFolder(node.path.clone());
-                                    }
-                                    if response.secondary_clicked() {
-                                        state.context_menu =
-                                            Some(crate::shell_state::FolderContextMenu {
-                                                path: node.path.clone(),
-                                                position: response
-                                                    .interact_pointer_pos()
-                                                    .unwrap_or(row_rect.center()),
-                                                is_root: node.depth == 0,
-                                            });
-                                    }
-                                }
-                            },
-                        );
-                    let max_scroll =
-                        (tree_output.content_size.y - tree_output.inner_rect.height()).max(0.0);
-                    if max_scroll > 0.0 && tree_output.state.clamped_offset().y < max_scroll - 1.0 {
-                        let fade_top =
-                            (tree_output.inner_rect.max.y - 24.0).max(tree_output.inner_rect.min.y);
-                        for (index, alpha) in
-                            [24_u8, 56, 104, 160, 220, 255].into_iter().enumerate()
-                        {
-                            let band = 4.0;
-                            let y = fade_top + index as f32 * band;
-                            let color = Color32::from_rgba_unmultiplied(
-                                self.tokens.chrome_bg.r(),
-                                self.tokens.chrome_bg.g(),
-                                self.tokens.chrome_bg.b(),
-                                alpha,
-                            );
-                            ui.painter().rect_filled(
-                                Rect::from_min_size(
-                                    Pos2::new(tree_output.inner_rect.min.x, y),
-                                    vec2(tree_output.inner_rect.width(), band),
-                                ),
-                                CornerRadius::ZERO,
-                                color,
-                            );
-                        }
-                    }
-                }
+        ui.painter().hline(
+            (rect.min.x + 14.0)..=(rect.max.x - 14.0),
+            layout::snap_to_pixel(y, ui.ctx().pixels_per_point()),
+            Stroke::new(1.0, self.tokens.divider),
+        );
+        y += 30.0;
+
+        let is_devices = (state.selected_folder.is_some() || this_pc_active)
+            && state.selected_nav != NavItem::Servers;
+        if paint_rail_btn(ui, y, "computer", "This PC · Devices & Folders", is_devices) {
+            state.selected_nav = NavItem::Library;
+            state.library_subview = crate::shell_state::LibrarySubView::Folders;
+            state.selected_folder = None;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
+        }
+        y += pitch;
+
+        let is_network = state.selected_nav == NavItem::Servers && state.selected_folder.is_none();
+        if paint_rail_btn(ui, y, "globe", "Network (Valor / Jellyfin / Plex)", is_network) {
+            state.selected_nav = NavItem::Servers;
+            state.selected_folder = None;
+            state.selected_series = None;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+            action = ShellAction::SelectNav(NavItem::Servers);
+        }
+        y += pitch;
+
+        let servers_snapshot: Vec<(String, String, String)> = state
+            .settings
+            .media_servers
+            .iter()
+            .map(|s| (s.id.clone(), s.name.clone(), s.kind.clone()))
+            .collect();
+        for (srv_id, srv_name, srv_kind) in servers_snapshot {
+            if y + 24.0 > rect.max.y - 8.0 {
+                break;
             }
+            let srv_path = PathBuf::from(format!("valor-server://{srv_id}"));
+            let is_srv_active = state.selected_nav != NavItem::Servers
+                && state
+                    .selected_folder
+                    .as_deref()
+                    .and_then(crate::shell_state::parse_server_folder_path)
+                    .is_some_and(|(sid, _)| sid == srv_id);
+            let tooltip = format!("{srv_name} ({})", srv_kind.to_uppercase());
+            if paint_rail_btn(ui, y, "folder", &tooltip, is_srv_active) {
+                state.selected_nav = NavItem::Library;
+                state.library_subview = crate::shell_state::LibrarySubView::Folders;
+                state.selected_series = None;
+                state.navigate_this_pc(Some(srv_path));
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
+            }
+            y += pitch;
         }
 
         action
@@ -2068,18 +2130,18 @@ impl<'a> ShellRenderer<'a> {
     fn render_nav_legacy(&self, ui: &mut Ui, rect: Rect, state: &mut ShellState) -> ShellAction {
         let mut action = ShellAction::None;
 
-        // Nav Background Fill
         ui.painter()
             .rect_filled(rect, CornerRadius::ZERO, self.tokens.nav_surface);
 
         let mut current_y = rect.min.y + 8.0;
 
-        // 1. Hamburger Button (32x32) at top
         let hamburger_rect = Rect::from_min_size(
             Pos2::new(rect.min.x + 8.0, current_y),
             vec2(dimensions::HAMBURGER_SIZE, dimensions::HAMBURGER_SIZE),
         );
-        let ham_resp = ui.allocate_rect(hamburger_rect, Sense::click());
+        let ham_resp = ui
+            .allocate_rect(hamburger_rect, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
         if ham_resp.hovered() {
             ui.painter().rect_filled(
                 hamburger_rect,
@@ -2103,12 +2165,10 @@ impl<'a> ShellRenderer<'a> {
 
         current_y += dimensions::HAMBURGER_SIZE + 8.0;
 
-        // 2. Main navigation destinations
         let nav_items = [
             (NavItem::Home, "home", "Home"),
             (NavItem::Library, "nav.library", "Library"),
             (NavItem::Playlists, "folder-plus", "Playlists"),
-            (NavItem::Servers, "globe", "Servers"),
             (NavItem::History, "history", "History"),
             (NavItem::Scans, "folder-open", "Scans"),
             (NavItem::Stats, "dock.studio", "Stats"),
@@ -2120,7 +2180,9 @@ impl<'a> ShellRenderer<'a> {
                 Pos2::new(rect.min.x + 8.0, current_y),
                 vec2(rect.width() - 16.0, dimensions::NAV_ROW_HEIGHT),
             );
-            let row_resp = ui.allocate_rect(row_rect, Sense::click());
+            let row_resp = ui
+                .allocate_rect(row_rect, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
 
             if row_resp.hovered() {
                 ui.painter().rect_filled(
@@ -2135,7 +2197,6 @@ impl<'a> ShellRenderer<'a> {
                     CornerRadius::same(radii::CONTROLS),
                     self.tokens.selected_fill,
                 );
-                // 3x16 vertical accent pill on far left
                 let pill_rect = Rect::from_min_size(
                     Pos2::new(
                         row_rect.min.x,
@@ -2150,7 +2211,6 @@ impl<'a> ShellRenderer<'a> {
                     .rect_filled(pill_rect, CornerRadius::same(2), self.tokens.accent);
             }
 
-            // Nav Icon (20x20)
             let icon_rect = Rect::from_min_size(
                 Pos2::new(
                     row_rect.min.x + 10.0,
@@ -2169,7 +2229,6 @@ impl<'a> ShellRenderer<'a> {
                 },
             );
 
-            // Label (if not collapsed)
             if !state.is_nav_collapsed {
                 let text_label = if item == NavItem::History && state.history_count > 0 {
                     format!("{} ({})", label, state.history_count)
@@ -2198,7 +2257,6 @@ impl<'a> ShellRenderer<'a> {
             current_y += dimensions::NAV_ROW_HEIGHT + 4.0;
         }
 
-        // Thin divider before "This PC"
         current_y += 4.0;
         ui.painter().hline(
             (rect.min.x + 8.0)..=(rect.max.x - 8.0),
@@ -2207,7 +2265,6 @@ impl<'a> ShellRenderer<'a> {
         );
         current_y += 8.0;
 
-        // 3. "This PC" Section Header (Only visible if expanded nav)
         if !state.is_nav_collapsed {
             let this_pc_row = Rect::from_min_size(
                 Pos2::new(rect.min.x + 8.0, current_y),
@@ -2222,7 +2279,6 @@ impl<'a> ShellRenderer<'a> {
                 );
             }
 
-            // Computer icon
             let pc_icon_rect = Rect::from_min_size(
                 Pos2::new(
                     this_pc_row.min.x + 10.0,
@@ -2233,7 +2289,6 @@ impl<'a> ShellRenderer<'a> {
             self.icons
                 .paint_icon(ui, "computer", pc_icon_rect, self.tokens.text_secondary);
 
-            // Label "This PC"
             ui.painter().text(
                 Pos2::new(pc_icon_rect.max.x + 12.0, this_pc_row.center().y),
                 Align2::LEFT_CENTER,
@@ -2242,7 +2297,6 @@ impl<'a> ShellRenderer<'a> {
                 self.tokens.text_primary,
             );
 
-            // Rotating chevron on right of This PC
             let chevron_icon = if state.this_pc_expanded {
                 "chevron-up"
             } else {
@@ -2255,7 +2309,6 @@ impl<'a> ShellRenderer<'a> {
             self.icons
                 .paint_icon(ui, chevron_icon, chevron_rect, self.tokens.text_secondary);
 
-            // Folder-plus button on the far right of "This PC" row
             let add_btn_rect = Rect::from_min_size(
                 Pos2::new(this_pc_row.max.x - 30.0, this_pc_row.center().y - 12.0),
                 vec2(24.0, 24.0),
@@ -2288,10 +2341,8 @@ impl<'a> ShellRenderer<'a> {
 
             current_y += dimensions::NAV_ROW_HEIGHT + 4.0;
 
-            // Child folders in This PC
             if state.this_pc_expanded {
                 if state.root_folders.is_empty() {
-                    // Empty state row with inline "Add a folder" button
                     let empty_row = Rect::from_min_size(
                         Pos2::new(rect.min.x + 24.0, current_y),
                         vec2(rect.width() - 32.0, dimensions::NAV_ROW_HEIGHT),
@@ -2346,7 +2397,6 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        // 4. Pinned Bottom Navigation: Theme and Settings
         let bottom_pad = 8.0;
         let settings_row = Rect::from_min_size(
             Pos2::new(
@@ -2363,15 +2413,15 @@ impl<'a> ShellRenderer<'a> {
             vec2(rect.width() - 16.0, dimensions::NAV_ROW_HEIGHT),
         );
 
-        // Divider above bottom rows
         ui.painter().hline(
             (rect.min.x + 8.0)..=(rect.max.x - 8.0),
             theme_row.min.y - 8.0,
             Stroke::new(1.0, self.tokens.divider),
         );
 
-        // Theme Row
-        let theme_resp = ui.allocate_rect(theme_row, Sense::click());
+        let theme_resp = ui
+            .allocate_rect(theme_row, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
         if theme_resp.hovered() {
             ui.painter().rect_filled(
                 theme_row,
@@ -2402,8 +2452,9 @@ impl<'a> ShellRenderer<'a> {
             action = ShellAction::SelectNav(NavItem::Theme);
         }
 
-        // Settings Row
-        let set_resp = ui.allocate_rect(settings_row, Sense::click());
+        let set_resp = ui
+            .allocate_rect(settings_row, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
         if set_resp.hovered() {
             ui.painter().rect_filled(
                 settings_row,
@@ -2430,14 +2481,14 @@ impl<'a> ShellRenderer<'a> {
             );
         }
         if set_resp.clicked() {
-            state.selected_nav = NavItem::Settings;
-            action = ShellAction::SelectNav(NavItem::Settings);
+            state.theme_modal_open = false;
+            state.close_popup();
+            state.settings_modal_open = true;
         }
 
         action
     }
 
-    /// Render a tree row in "This PC"
     #[allow(clippy::too_many_arguments)]
     fn render_tree_node(
         &self,
@@ -2477,7 +2528,6 @@ impl<'a> ShellRenderer<'a> {
                 Stroke::new(1.0, self.tokens.accent),
                 StrokeKind::Inside,
             );
-            // Vertical accent pill indicator on left edge (matching Image 9)
             let indicator = Rect::from_min_size(
                 Pos2::new(row_rect.min.x + indent - 10.0, row_rect.center().y - 8.0),
                 vec2(3.0, 16.0),
@@ -2485,7 +2535,6 @@ impl<'a> ShellRenderer<'a> {
             ui.painter().rect_filled(indicator, CornerRadius::same(1), self.tokens.accent);
         }
 
-        // Folder Icon
         let folder_icon_rect = Rect::from_min_size(
             Pos2::new(
                 row_rect.min.x + indent,
@@ -2515,7 +2564,6 @@ impl<'a> ShellRenderer<'a> {
             );
         }
 
-        // Folder Name
         let name_pos = Pos2::new(folder_icon_rect.max.x + 8.0, row_rect.center().y);
         let count_key = valor_core::path_utils::normalize_path_string(&node.path.to_string_lossy());
         let count_suffix = state
@@ -2544,7 +2592,6 @@ impl<'a> ShellRenderer<'a> {
             self.tokens.text_primary,
         );
 
-        // Chevron if subfolders exist
         let mut chevron_toggled = false;
         if node.has_subfolders {
             let chevron_icon = if node.is_expanded {
@@ -2565,7 +2612,6 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        // Context menu on right click
         if row_resp.secondary_clicked() {
             state.context_menu = Some(crate::shell_state::FolderContextMenu {
                 path: node.path.clone(),
@@ -2581,7 +2627,6 @@ impl<'a> ShellRenderer<'a> {
 
         *current_y += dimensions::TREE_ROW_HEIGHT;
 
-        // Render children recursively if expanded
         if node.is_expanded {
             for child in &node.children {
                 self.render_tree_node(ui, nav_rect, child, depth + 1, current_y, state, actions);
@@ -2589,7 +2634,6 @@ impl<'a> ShellRenderer<'a> {
         }
     }
 
-    /// Render Content Area Header Toolbar and Minimal Home Page
     #[allow(clippy::too_many_arguments)]
     fn render_content(
         &self,
@@ -2609,7 +2653,10 @@ impl<'a> ShellRenderer<'a> {
         if state.selected_folder.is_none() && state.selected_nav == NavItem::History {
             return crate::history::render_history_page(ui, state, sessions, items);
         }
-        if state.selected_folder.is_none() && state.selected_nav == NavItem::Library {
+        if state.selected_folder.is_none()
+            && state.selected_nav == NavItem::Library
+            && state.library_subview != crate::shell_state::LibrarySubView::Folders
+        {
             return crate::media_pages::render_library(
                 ui,
                 state,
@@ -2620,7 +2667,8 @@ impl<'a> ShellRenderer<'a> {
             );
         }
         if state.selected_folder.is_none() && state.selected_nav == NavItem::Settings {
-            return crate::settings_page::render(ui, state, self.tokens, self.icons);
+            state.selected_nav = NavItem::Home;
+            state.settings_modal_open = true;
         }
 
         let content_pad_x = if ui.ctx().content_rect().width() >= layout::PAGE_PAD_WIDE_THRESHOLD {
@@ -2629,11 +2677,9 @@ impl<'a> ShellRenderer<'a> {
             layout::PAGE_PAD_X_NARROW
         };
 
-        // 1. Content Header & Toolbar Row
         let header_top = rect.min.y + layout::PAGE_PAD_TOP;
         let header_left = rect.min.x + content_pad_x;
 
-        // Determine Page Title and Icon
         let (page_title, page_icon) = if let Some(path) = &state.selected_folder {
             let name = path
                 .file_name()
@@ -2654,13 +2700,22 @@ impl<'a> ShellRenderer<'a> {
             }
         };
 
-        let is_compact_home =
-            state.selected_nav == NavItem::Home || state.selected_folder.is_some();
+        let this_pc_main_view_top: bool = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
+            .unwrap_or(false)
+            || (state.selected_nav == NavItem::Library
+                && state.library_subview == crate::shell_state::LibrarySubView::Folders);
+        let is_compact_home = state.selected_nav == NavItem::Home
+            || state.selected_folder.is_some()
+            || (this_pc_main_view_top && !state.root_folders.is_empty())
+            || (state.selected_nav == NavItem::Playlists && state.selected_folder.is_none())
+            || (state.selected_nav == NavItem::Servers && state.selected_folder.is_none())
+            || (state.selected_nav == NavItem::Scans && state.selected_folder.is_none());
 
         let divider_y = if is_compact_home {
             rect.min.y + 4.0
         } else {
-            // Title Icon + Name
             let title_icon_rect = Rect::from_min_size(
                 Pos2::new(header_left, header_top + 4.0),
                 vec2(layout::TITLE_ICON_SIZE, layout::TITLE_ICON_SIZE),
@@ -2731,7 +2786,6 @@ impl<'a> ShellRenderer<'a> {
                 );
             }
 
-            // Right-aligned Toolbar Controls (only on folder views):
             let toolbar_h = dimensions::TOOLBAR_HEIGHT;
             let mut tb_right = rect.max.x - content_pad_x;
             let show_gallery_toolbar = state.selected_folder.is_some();
@@ -2762,9 +2816,7 @@ impl<'a> ShellRenderer<'a> {
                 state.select_mode = false;
             }
         } else if !show_gallery_toolbar {
-            // Non-gallery views (Themes, History, Scans, Playlists) do not render the Home toolbar.
         } else {
-            // Overflow More Button [...]
             let more_rect = Rect::from_min_size(
                 Pos2::new(tb_right - dimensions::TOOLBAR_BUTTON_SIZE, header_top),
                 vec2(dimensions::TOOLBAR_BUTTON_SIZE, toolbar_h),
@@ -2788,7 +2840,6 @@ impl<'a> ShellRenderer<'a> {
             }
             tb_right -= dimensions::TOOLBAR_BUTTON_SIZE + spacing::TOOLBAR_GAP;
 
-            // View Mode Button [View v]
             let view_w = layout::TOOLBAR_DROPDOWN_W;
             let view_rect = Rect::from_min_size(
                 Pos2::new(tb_right - view_w, header_top),
@@ -2838,7 +2889,6 @@ impl<'a> ShellRenderer<'a> {
             }
             tb_right -= view_w + spacing::TOOLBAR_GAP;
 
-            // Direct Grid / List compact icon-only toggle buttons
             for (is_list, ico_name, tip) in [(true, "view-list", "List view"), (false, "view-grid", "Grid view")] {
                 let active = (state.library_view == crate::view_models::ViewMode::List) == is_list;
                 let bw = 30.0;
@@ -2880,7 +2930,6 @@ impl<'a> ShellRenderer<'a> {
             }
             tb_right -= spacing::TOOLBAR_GAP;
 
-            // Filter Button [Filter v] with accent dot when active
             let filter_w = view_w;
             let filter_rect = Rect::from_min_size(
                 Pos2::new(tb_right - filter_w, header_top),
@@ -2924,20 +2973,11 @@ impl<'a> ShellRenderer<'a> {
                 ),
                 self.tokens.text_secondary,
             );
-            if state.filter_choice.is_active() {
-                // Blue dot indicator
-                ui.painter().circle_filled(
-                    Pos2::new(filter_rect.min.x + 8.0, filter_rect.min.y + 8.0),
-                    3.0,
-                    self.tokens.accent,
-                );
-            }
             if filter_resp.clicked() {
                 state.toggle_popup(ActivePopupMenu::Filter);
             }
             tb_right -= filter_w + spacing::TOOLBAR_GAP;
 
-            // Sort Button [Sort v]
             let sort_w = view_w;
             let sort_rect = Rect::from_min_size(
                 Pos2::new(tb_right - sort_w, header_top),
@@ -2982,7 +3022,6 @@ impl<'a> ShellRenderer<'a> {
             }
             tb_right -= sort_w + spacing::TOOLBAR_GAP;
 
-            // Select Button [Select]
             let select_w = 84.0;
             let select_rect = Rect::from_min_size(
                 Pos2::new(tb_right - select_w, header_top),
@@ -3041,7 +3080,6 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-            // Section divider under toolbar
             let dy = summary_pos.y + layout::SUMMARY_LINE_H + layout::SUMMARY_TO_FIRST_HEADING;
             ui.painter().hline(
                 (rect.min.x + content_pad_x)..=(rect.max.x - content_pad_x),
@@ -3051,127 +3089,692 @@ impl<'a> ShellRenderer<'a> {
             dy
         };
 
-        // Gallery is shared by Home, Library, and folder-scoped views.
         let body_y = divider_y + if is_compact_home { 12.0 } else { layout::HEADING_TO_CONTENT };
         if state.selected_nav == NavItem::Scans && state.selected_folder.is_none() {
             let body_rect = Rect::from_min_max(
                 Pos2::new(header_left, body_y),
-                Pos2::new(rect.max.x - content_pad_x, rect.max.y - 16.0),
+                Pos2::new(rect.max.x, rect.max.y),
             );
             let mut body = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
-            egui::ScrollArea::vertical().show(&mut body, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("Folder scans");
-                    if ui.button("Scan all folders").clicked() {
-                        action = ShellAction::ScanAllFolders;
-                    }
-                    if ui.button("Add folder").clicked() {
-                        action = ShellAction::AddFolderPicker;
-                    }
-                });
-                ui.label(
-                    "Start or rerun a scan for any watched folder. Scans run in the background.",
-                );
-                ui.add_space(16.0);
-                for root in &state.root_folders {
-                    ui.group(|ui| {
-                        ui.set_min_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.vertical(|ui| {
-                                ui.label(egui::RichText::new(&root.name).strong());
-                                ui.label(
-                                    egui::RichText::new(root.path.display().to_string())
-                                        .color(self.tokens.text_secondary),
-                                );
+            crate::ui_helpers::slim_vscroll(&mut body, "scans_redesign_scroll", |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: content_pad_x as i8,
+                        top: 4,
+                        bottom: 18,
+                    })
+                    .show(ui, |ui| {
+                        let valid_scanned = state.dedupe_visible_items(items);
+
+                        let total_scanned_bytes: u64 = valid_scanned.iter().map(|i| i.size_bytes).sum();
+                        let on_accent = crate::ui_kit::contrast_on_accent(self.tokens.accent);
+                        let avail_w = ui.available_width().max(280.0);
+
+                        let render_scan_header_buttons = |ui: &mut Ui, action: &mut ShellAction| {
+                            let rescan_btn = egui::Button::new(
+                                egui::RichText::new("↻ Rescan all")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(self.tokens.text_primary),
+                            )
+                            .fill(self.tokens.field_fill)
+                            .stroke(Stroke::new(1.0, self.tokens.divider))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(112.0, 36.0));
+                            let r_resp = ui.add(rescan_btn).on_hover_cursor(CursorIcon::PointingHand);
+                            if r_resp.has_focus() {
+                                ui.painter().rect_stroke(r_resp.rect.expand(1.5), CornerRadius::same(9), Stroke::new(2.0, self.tokens.accent), StrokeKind::Outside);
+                            }
+                            if r_resp.clicked() {
+                                *action = ShellAction::ScanAllFolders;
+                            }
+
+                            let add_btn = egui::Button::new(
+                                egui::RichText::new("+ Add folder")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(on_accent),
+                            )
+                            .fill(self.tokens.accent)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(vec2(120.0, 36.0));
+                            let a_resp = ui.add(add_btn).on_hover_cursor(CursorIcon::PointingHand);
+                            if a_resp.has_focus() {
+                                ui.painter().rect_stroke(a_resp.rect.expand(1.5), CornerRadius::same(9), Stroke::new(2.0, self.tokens.accent), StrokeKind::Outside);
+                            }
+                            if a_resp.clicked() {
+                                *action = ShellAction::AddFolderPicker;
+                            }
+                        };
+
+                        if avail_w >= 620.0 {
+                            let right_btns_w = 248.0;
+                            let left_hdr_w = (avail_w - right_btns_w - 16.0).max(220.0);
+                            let hdr_h = 54.0;
+                            ui.allocate_ui_with_layout(vec2(avail_w, hdr_h), Layout::left_to_right(Align::Center), |ui| {
+                                ui.allocate_ui_with_layout(vec2(left_hdr_w, hdr_h), Layout::top_down(Align::Min), |ui| {
+                                    ui.set_min_width(left_hdr_w);
+                                    ui.set_max_width(left_hdr_w);
+                                    ui.label(
+                                        egui::RichText::new("Folder Scans")
+                                            .size(26.0)
+                                            .strong()
+                                            .color(self.tokens.text_primary),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new("Manage watched folders, monitor scan results, and restore excluded subfolders.")
+                                            .size(13.0)
+                                            .color(self.tokens.text_secondary),
+                                    );
+                                });
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                                    let add_btn = egui::Button::new(
+                                        egui::RichText::new("+ Add folder")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(on_accent),
+                                    )
+                                    .fill(self.tokens.accent)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(vec2(120.0, 36.0));
+                                    let a_resp = ui.add(add_btn).on_hover_cursor(CursorIcon::PointingHand);
+                                    if a_resp.has_focus() {
+                                        ui.painter().rect_stroke(a_resp.rect.expand(1.5), CornerRadius::same(9), Stroke::new(2.0, self.tokens.accent), StrokeKind::Outside);
+                                    }
+                                    if a_resp.clicked() {
+                                        action = ShellAction::AddFolderPicker;
+                                    }
+
+                                    let rescan_btn = egui::Button::new(
+                                        egui::RichText::new("↻ Rescan all")
+                                            .size(13.0)
+                                            .strong()
+                                            .color(self.tokens.text_primary),
+                                    )
+                                    .fill(self.tokens.field_fill)
+                                    .stroke(Stroke::new(1.0, self.tokens.divider))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(vec2(112.0, 36.0));
+                                    let r_resp = ui.add(rescan_btn).on_hover_cursor(CursorIcon::PointingHand);
+                                    if r_resp.has_focus() {
+                                        ui.painter().rect_stroke(r_resp.rect.expand(1.5), CornerRadius::same(9), Stroke::new(2.0, self.tokens.accent), StrokeKind::Outside);
+                                    }
+                                    if r_resp.clicked() {
+                                        action = ShellAction::ScanAllFolders;
+                                    }
+                                });
+                            });
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Folder Scans")
+                                    .size(26.0)
+                                    .strong()
+                                    .color(self.tokens.text_primary),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Manage watched folders, monitor scan results, and restore excluded subfolders.")
+                                    .size(13.0)
+                                    .color(self.tokens.text_secondary),
+                            );
+                            ui.add_space(10.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                                render_scan_header_buttons(ui, &mut action);
+                            });
+                        }
+
+                        ui.add_space(18.0);
+                        let render_stat_card = |ui: &mut Ui, card_w: f32, title: &str, value: &str, sub: &str, accent_col: Color32| {
+                            ui.allocate_ui_with_layout(vec2(card_w, 82.0), Layout::top_down(Align::Min), |ui| {
+                                egui::Frame::new()
+                                    .fill(self.tokens.chrome_bg)
+                                    .stroke(Stroke::new(1.0, self.tokens.divider))
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::symmetric(16, 12))
+                                    .show(ui, |ui| {
+                                        ui.set_width((card_w - 32.0).max(80.0));
+                                        ui.set_min_height(58.0);
+                                        let _ = accent_col;
+                                        ui.label(
+                                            egui::RichText::new(title)
+                                                .size(11.0)
+                                                .strong()
+                                                .color(self.tokens.text_secondary),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.label(
+                                            egui::RichText::new(value)
+                                                .size(20.0)
+                                                .strong()
+                                                .color(self.tokens.text_primary),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(sub)
+                                                .size(12.0)
+                                                .color(self.tokens.text_secondary),
+                                        );
+                                    });
+                            });
+                        };
+
+                        let gap = 12.0;
+                        let stat_cols = if avail_w >= 540.0 { 3 } else { 1 };
+                        let stat_w = if stat_cols == 3 {
+                            ((avail_w - gap * 2.0) / 3.0).max(140.0)
+                        } else {
+                            avail_w
+                        };
+                        let watched_sub = if state.root_folders.len() == 1 {
+                            "Active root directory".to_string()
+                        } else {
+                            "Active root directories".to_string()
+                        };
+                        let lib_val = format!(
+                            "{} video{}",
+                            valid_scanned.len(),
+                            if valid_scanned.len() == 1 { "" } else { "s" }
+                        );
+                        let lib_sub = format_file_size(total_scanned_bytes);
+                        let excl_sub = if state.excluded_paths.is_empty() {
+                            "No hidden subfolders".to_string()
+                        } else if state.excluded_paths.len() == 1 {
+                            "1 hidden subfolder".to_string()
+                        } else {
+                            format!("{} hidden subfolders", state.excluded_paths.len())
+                        };
+                        if stat_cols == 3 {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                render_stat_card(ui, stat_w, "WATCHED FOLDERS", &state.root_folders.len().to_string(), &watched_sub, self.tokens.accent);
+                                render_stat_card(ui, stat_w, "LIBRARY", &lib_val, &lib_sub, self.tokens.success);
+                                render_stat_card(ui, stat_w, "EXCLUDED", &state.excluded_paths.len().to_string(), &excl_sub, self.tokens.warning);
+                            });
+                        } else {
+                            render_stat_card(ui, stat_w, "WATCHED FOLDERS", &state.root_folders.len().to_string(), &watched_sub, self.tokens.accent);
+                            ui.add_space(8.0);
+                            render_stat_card(ui, stat_w, "LIBRARY", &lib_val, &lib_sub, self.tokens.success);
+                            ui.add_space(8.0);
+                            render_stat_card(ui, stat_w, "EXCLUDED", &state.excluded_paths.len().to_string(), &excl_sub, self.tokens.warning);
+                        }
+
+                        ui.add_space(22.0);
+                        ui.label(
+                            egui::RichText::new("WATCHED FOLDERS")
+                                .size(11.5)
+                                .strong()
+                                .color(self.tokens.text_secondary),
+                        );
+                        ui.add_space(8.0);
+
+                        if state.root_folders.is_empty() {
+                            egui::Frame::new()
+                                .fill(self.tokens.chrome_bg)
+                                .stroke(Stroke::new(1.0, self.tokens.divider))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(20.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new("No watched folders yet. Click \"+ Add folder\" above to add your video folders.")
+                                            .size(13.0)
+                                            .color(self.tokens.text_secondary),
+                                    );
+                                });
+                        } else {
+                            for root in &state.root_folders {
                                 let status = state
                                     .scan_status
                                     .get(&root.path)
                                     .map(String::as_str)
-                                    .unwrap_or("Not scanned yet");
-                                ui.label(
-                                    egui::RichText::new(status).color(self.tokens.text_secondary),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Remove").clicked() {
-                                    action = ShellAction::RemoveFolder(root.path.clone());
-                                }
-                                if ui.button("Scan now").clicked() {
-                                    action = ShellAction::ScanFolder(root.path.clone());
-                                }
-                            });
-                        });
-                    });
-                    ui.add_space(8.0);
-                }
-                if !state.excluded_paths.is_empty() {
-                    ui.add_space(8.0);
-                    ui.heading("Excluded subfolders");
-                    for path in &state.excluded_paths {
-                        ui.horizontal(|ui| {
-                            ui.label(path.display().to_string());
-                            if ui.button("Include again").clicked() {
-                                action = ShellAction::IncludeSubfolder(path.clone());
-                            }
-                        });
-                    }
-                }
-                ui.add_space(20.0);
-                let valid_scanned: Vec<&MediaItem> = items
-                    .iter()
-                    .filter(|item| {
-                        item.size_bytes >= 100 * 1024 * 1024
-                            && !state.excluded_paths.iter().any(|ex| {
-                                valor_core::path_utils::path_is_within(std::path::Path::new(&item.file_path), ex)
-                            })
-                    })
-                    .collect();
-                ui.heading(format!("Scanned videos · {}", valid_scanned.len()));
-                ui.add_space(8.0);
-                let width = ui.available_width();
-                let columns = (width / 190.0).floor().max(1.0) as usize;
-                egui::Grid::new("scanned_media_grid")
-                    .num_columns(columns)
-                    .spacing(vec2(12.0, 12.0))
-                    .show(ui, |ui| {
-                        for (index, item) in valid_scanned.iter().enumerate() {
-                            ui.vertical(|ui| {
-                                let (rect, _) =
-                                    ui.allocate_exact_size(vec2(176.0, 116.0), Sense::hover());
-                                ui.painter().rect_filled(
-                                    rect,
-                                    CornerRadius::same(8),
-                                    self.tokens.field_fill,
-                                );
-                                let thumb = crate::media_pages::thumbnail_path(&item.fingerprint);
-                                if let Some(tex) = thumb.as_ref().and_then(|path| {
-                                    textures.get_or_request(ui.ctx(), &item.fingerprint, Some(path))
-                                }) {
-                                    ui.painter().image(
-                                        tex.id(),
-                                        rect,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::WHITE,
-                                    );
+                                    .unwrap_or("Ready");
+                                let status_lower = status.to_lowercase();
+                                let is_scanning = status_lower.contains("scanning");
+                                let is_warn = status_lower.contains("error")
+                                    || status_lower.contains("missing")
+                                    || status_lower.contains("fail");
+                                let folder_items: Vec<&MediaItem> = valid_scanned
+                                    .iter()
+                                    .filter(|i| {
+                                        valor_core::path_utils::path_is_within(
+                                            std::path::Path::new(&i.file_path),
+                                            &root.path,
+                                        )
+                                    })
+                                    .collect();
+                                let folder_count = folder_items.len();
+                                let folder_bytes: u64 = folder_items.iter().map(|i| i.size_bytes).sum();
+
+                                let card_border = if is_scanning {
+                                    Stroke::new(1.5, self.tokens.accent)
+                                } else if is_warn {
+                                    Stroke::new(1.0, self.tokens.warning.gamma_multiply(0.5))
                                 } else {
-                                    ui.painter().text(
-                                        rect.center(),
-                                        Align2::CENTER_CENTER,
-                                        item.title.chars().next().unwrap_or('▶').to_string(),
-                                        FontId::proportional(36.0),
-                                        self.tokens.text_primary,
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                ui.label(egui::RichText::new(&item.title).strong());
-                                ui.label(
-                                    egui::RichText::new(&item.file_path)
-                                        .size(typography::SECONDARY)
-                                        .color(self.tokens.text_secondary),
-                                );
-                            });
-                            if (index + 1) % columns == 0 {
-                                ui.end_row();
+                                    Stroke::new(1.0, self.tokens.divider)
+                                };
+                                let status_col = if is_scanning {
+                                    self.tokens.accent
+                                } else if is_warn {
+                                    self.tokens.warning
+                                } else {
+                                    self.tokens.success
+                                };
+
+                                egui::Frame::new()
+                                    .fill(self.tokens.chrome_bg)
+                                    .stroke(card_border)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(16.0)
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        let inner_w = ui.available_width().max(220.0);
+                                        let actions_min_w = 352.0;
+                                        let side_by_side = inner_w >= 760.0;
+                                        let left_col_w = if side_by_side {
+                                            (inner_w - actions_min_w - 16.0).max(200.0)
+                                        } else {
+                                            inner_w
+                                        };
+
+                                        let render_left_info = |ui: &mut Ui, max_w: f32| {
+                                            ui.set_max_width(max_w);
+                                            ui.horizontal(|ui| {
+                                                let (f_icon_r, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
+                                                ui.painter().rect(
+                                                    f_icon_r,
+                                                    CornerRadius::same(10),
+                                                    self.tokens.soft_accent,
+                                                    Stroke::new(1.0, self.tokens.accent.gamma_multiply(0.35)),
+                                                    StrokeKind::Inside,
+                                                );
+                                                self.icons.paint_icon(
+                                                    ui,
+                                                    "folder",
+                                                    f_icon_r.shrink(9.0),
+                                                    self.tokens.accent,
+                                                );
+                                                ui.add_space(8.0);
+                                                let txt_max_w = (max_w - 50.0).max(120.0);
+                                                ui.vertical(|ui| {
+                                                    ui.set_max_width(txt_max_w);
+                                                    let name_txt = crate::ui_helpers::truncate_text_exact(
+                                                        ui.painter(),
+                                                        &root.name,
+                                                        FontId::proportional(15.5),
+                                                        txt_max_w,
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(name_txt)
+                                                            .size(15.5)
+                                                            .strong()
+                                                            .color(self.tokens.text_primary),
+                                                    );
+                                                    let path_full = root.path.display().to_string();
+                                                    let path_txt = crate::ui_helpers::truncate_text_exact(
+                                                        ui.painter(),
+                                                        &path_full,
+                                                        FontId::proportional(12.0),
+                                                        txt_max_w,
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(path_txt)
+                                                            .size(12.0)
+                                                            .color(self.tokens.text_secondary),
+                                                    );
+                                                });
+                                            });
+
+                                            ui.add_space(10.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                                let paint_chip = |ui: &mut Ui, label: &str, col: Color32, bg: Color32| {
+                                                    let font = FontId::proportional(11.5);
+                                                    let max_txt = (max_w - 28.0).max(60.0);
+                                                    let clipped = crate::ui_helpers::truncate_text_exact(
+                                                        ui.painter(),
+                                                        label,
+                                                        font.clone(),
+                                                        max_txt,
+                                                    );
+                                                    let galley = ui.painter().layout_no_wrap(clipped, font, col);
+                                                    let pill_w = galley.size().x + 18.0;
+                                                    let pill_h = 22.0;
+                                                    let (pr, _) = ui.allocate_exact_size(vec2(pill_w, pill_h), Sense::hover());
+                                                    ui.painter().rect(
+                                                        pr,
+                                                        CornerRadius::same(11),
+                                                        bg,
+                                                        Stroke::new(1.0, col.gamma_multiply(0.38)),
+                                                        StrokeKind::Inside,
+                                                    );
+                                                    ui.painter().galley(
+                                                        Pos2::new(pr.left() + 9.0, pr.center().y - galley.size().y * 0.5),
+                                                        galley,
+                                                        col,
+                                                    );
+                                                };
+
+                                                paint_chip(
+                                                    ui,
+                                                    &format!("{folder_count} videos · {}", format_file_size(folder_bytes)),
+                                                    self.tokens.text_primary,
+                                                    self.tokens.field_fill,
+                                                );
+
+                                                let parts: Vec<&str> = status
+                                                    .split('·')
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect();
+                                                if parts.is_empty() {
+                                                    paint_chip(ui, status, status_col, status_col.gamma_multiply(0.14));
+                                                } else {
+                                                    for (p_idx, part) in parts.iter().enumerate() {
+                                                        let lower = part.to_lowercase();
+                                                        let p_col = if lower.contains("error") && !lower.starts_with("0 ") {
+                                                            self.tokens.warning
+                                                        } else if lower.contains("fail") || lower.contains("missing") {
+                                                            self.tokens.danger_text
+                                                        } else if p_idx == 0 {
+                                                            status_col
+                                                        } else {
+                                                            self.tokens.text_secondary
+                                                        };
+                                                        let p_bg = if p_idx == 0 || (lower.contains("error") && !lower.starts_with("0 ")) || lower.contains("fail") {
+                                                            p_col.gamma_multiply(0.14)
+                                                        } else {
+                                                            self.tokens.field_fill
+                                                        };
+                                                        let text = (*part).to_string();
+                                                        paint_chip(ui, &text, p_col, p_bg);
+                                                    }
+                                                }
+                                            });
+                                        };
+
+                                        let render_folder_buttons = |ui: &mut Ui, action: &mut ShellAction, rtl: bool| {
+                                            let mk_btn = |label: &str, fill: Color32, stroke: Stroke, text_col: Color32, bold: bool| {
+                                                let rt = if bold {
+                                                    egui::RichText::new(label).size(12.5).strong().color(text_col)
+                                                } else {
+                                                    egui::RichText::new(label).size(12.5).color(text_col)
+                                                };
+                                                egui::Button::new(rt)
+                                                    .fill(fill)
+                                                    .stroke(stroke)
+                                                    .corner_radius(CornerRadius::same(8))
+                                                    .min_size(vec2(74.0, 34.0))
+                                            };
+                                            let btn_scan = mk_btn(
+                                                "Scan now",
+                                                self.tokens.accent,
+                                                Stroke::NONE,
+                                                on_accent,
+                                                true,
+                                            );
+                                            let btn_open = mk_btn(
+                                                "Open",
+                                                self.tokens.field_fill,
+                                                Stroke::new(1.0, self.tokens.divider),
+                                                self.tokens.text_primary,
+                                                false,
+                                            );
+                                            let btn_excl = mk_btn(
+                                                "Exclude…",
+                                                self.tokens.warning.gamma_multiply(0.12),
+                                                Stroke::new(1.0, self.tokens.warning.gamma_multiply(0.38)),
+                                                self.tokens.warning,
+                                                false,
+                                            );
+                                            let btn_rm = mk_btn(
+                                                "Remove",
+                                                self.tokens.danger_bg,
+                                                Stroke::new(1.0, self.tokens.danger_border),
+                                                self.tokens.danger_text,
+                                                false,
+                                            );
+
+                                            let focus_paint = |ui: &Ui, resp: &egui::Response| {
+                                                if resp.has_focus() {
+                                                    ui.painter().rect_stroke(resp.rect.expand(1.5), CornerRadius::same(9), Stroke::new(2.0, self.tokens.accent), StrokeKind::Outside);
+                                                }
+                                            };
+
+                                            if rtl {
+                                                let r4 = ui.add(btn_rm);
+                                                focus_paint(ui, &r4);
+                                                if r4.clicked() {
+                                                    *action = ShellAction::RemoveFolder(root.path.clone());
+                                                }
+                                                let r3 = ui.add(btn_excl);
+                                                focus_paint(ui, &r3);
+                                                if r3.clicked() {
+                                                    *action = ShellAction::ExcludeSubfolderInRoot(root.path.clone());
+                                                }
+                                                let r2 = ui.add(btn_open);
+                                                focus_paint(ui, &r2);
+                                                if r2.clicked() {
+                                                    *action = ShellAction::OpenInExplorer(root.path.clone());
+                                                }
+                                                let r1 = ui.add(btn_scan);
+                                                focus_paint(ui, &r1);
+                                                if r1.clicked() {
+                                                    *action = ShellAction::ScanFolder(root.path.clone());
+                                                }
+                                            } else {
+                                                let r1 = ui.add(btn_scan);
+                                                focus_paint(ui, &r1);
+                                                if r1.clicked() {
+                                                    *action = ShellAction::ScanFolder(root.path.clone());
+                                                }
+                                                let r2 = ui.add(btn_open);
+                                                focus_paint(ui, &r2);
+                                                if r2.clicked() {
+                                                    *action = ShellAction::OpenInExplorer(root.path.clone());
+                                                }
+                                                let r3 = ui.add(btn_excl);
+                                                focus_paint(ui, &r3);
+                                                if r3.clicked() {
+                                                    *action = ShellAction::ExcludeSubfolderInRoot(root.path.clone());
+                                                }
+                                                let r4 = ui.add(btn_rm);
+                                                focus_paint(ui, &r4);
+                                                if r4.clicked() {
+                                                    *action = ShellAction::RemoveFolder(root.path.clone());
+                                                }
+                                            }
+                                        };
+
+                                        if side_by_side {
+                                            ui.horizontal_top(|ui| {
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(left_col_w, 0.0),
+                                                    Layout::top_down(Align::Min),
+                                                    |ui| {
+                                                        ui.set_min_width(left_col_w);
+                                                        render_left_info(ui, left_col_w);
+                                                    },
+                                                );
+                                                ui.allocate_ui_with_layout(
+                                                    vec2(actions_min_w, 40.0),
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                                        render_folder_buttons(ui, &mut action, true);
+                                                    },
+                                                );
+                                            });
+                                        } else {
+                                            render_left_info(ui, left_col_w);
+                                            ui.add_space(12.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                                render_folder_buttons(ui, &mut action, false);
+                                            });
+                                        }
+                                    });
+                                ui.add_space(10.0);
+                            }
+                        }
+
+                        if !state.excluded_paths.is_empty() {
+                            ui.add_space(14.0);
+                            ui.label(
+                                egui::RichText::new(format!("EXCLUDED SUBFOLDERS · {}", state.excluded_paths.len()))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(self.tokens.text_secondary),
+                            );
+                            ui.add_space(8.0);
+
+                            egui::Frame::new()
+                                .fill(self.tokens.chrome_bg)
+                                .stroke(Stroke::new(1.0, self.tokens.divider))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(egui::Margin::symmetric(14, 4))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    let row_w = ui.available_width();
+                                    let total_ex = state.excluded_paths.len();
+                                    for (idx, path) in state.excluded_paths.iter().enumerate() {
+                                        let (row_r, _) = ui.allocate_exact_size(vec2(row_w, 42.0), Sense::hover());
+                                        let restore_w = 80.0;
+                                        let path_max_w = (row_w - restore_w - 28.0).max(100.0);
+                                        let full_path = path.display().to_string();
+                                        let disp = crate::ui_helpers::truncate_text_exact(
+                                            ui.painter(),
+                                            &full_path,
+                                            FontId::proportional(13.0),
+                                            path_max_w,
+                                        );
+                                        let mut row_child = ui.new_child(egui::UiBuilder::new().max_rect(row_r));
+                                        row_child.horizontal(|ui| {
+                                            ui.allocate_ui_with_layout(
+                                                vec2(path_max_w + 16.0, 42.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(disp)
+                                                            .size(13.0)
+                                                            .color(self.tokens.text_primary),
+                                                    )
+                                                    .on_hover_text(&full_path);
+                                                },
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                let restore_btn = egui::Button::new(
+                                                    egui::RichText::new("Restore")
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(self.tokens.accent),
+                                                )
+                                                .fill(self.tokens.soft_accent)
+                                                .stroke(Stroke::new(1.0, self.tokens.accent.gamma_multiply(0.42)))
+                                                .corner_radius(CornerRadius::same(7))
+                                                .min_size(vec2(restore_w, 28.0));
+                                                let r_resp = ui.add(restore_btn);
+                                                if r_resp.has_focus() {
+                                                    ui.painter().rect_stroke(r_resp.rect.expand(1.5), CornerRadius::same(8), Stroke::new(2.0, self.tokens.accent), StrokeKind::Outside);
+                                                }
+                                                if r_resp.clicked() {
+                                                    action = ShellAction::IncludeSubfolder(path.clone());
+                                                }
+                                            });
+                                        });
+                                        if idx + 1 < total_ex {
+                                            ui.painter().hline(
+                                                row_r.left()..=row_r.right(),
+                                                row_r.bottom(),
+                                                Stroke::new(1.0, self.tokens.row_divider),
+                                            );
+                                        }
+                                    }
+                                });
+                        }
+
+                        if !valid_scanned.is_empty() {
+                            ui.add_space(20.0);
+                            ui.label(
+                                egui::RichText::new(format!("RECENTLY SCANNED · {}", valid_scanned.len()))
+                                    .size(11.5)
+                                    .strong()
+                                    .color(self.tokens.text_secondary),
+                            );
+                            ui.add_space(10.0);
+                            let width = ui.available_width().max(220.0);
+                            let gap = 14.0;
+                            let cols = (((width + gap) / (196.0 + gap)).floor() as usize).max(1);
+                            let tile_w = ((width - gap * (cols - 1) as f32) / cols as f32).max(140.0);
+                            let thumb_h = (tile_w * 9.0 / 16.0).round();
+                            for chunk in valid_scanned.iter().take(48).collect::<Vec<_>>().chunks(cols) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
+                                    for item in chunk {
+                                        ui.allocate_ui_with_layout(
+                                            vec2(tile_w, thumb_h + 44.0),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                let (tr, resp) =
+                                                    ui.allocate_exact_size(vec2(tile_w, thumb_h), Sense::click());
+                                                if resp.hovered() {
+                                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                                }
+                                                ui.painter().rect(
+                                                    tr,
+                                                    CornerRadius::same(10),
+                                                    self.tokens.field_fill,
+                                                    Stroke::new(
+                                                        1.0,
+                                                        if resp.hovered() {
+                                                            self.tokens.accent
+                                                        } else {
+                                                            self.tokens.divider
+                                                        },
+                                                    ),
+                                                    StrokeKind::Inside,
+                                                );
+                                                if let Some(tex) = crate::media_pages::thumbnail_path(&item.fingerprint)
+                                                    .as_ref()
+                                                    .and_then(|p| textures.get_or_request(ui.ctx(), &item.fingerprint, Some(p)))
+                                                {
+                                                    crate::design_tokens::paint_cover_image(
+                                                        ui,
+                                                        tex,
+                                                        tr.shrink(1.0),
+                                                        CornerRadius::same(10),
+                                                    );
+                                                } else {
+                                                    ui.painter().text(
+                                                        tr.center(),
+                                                        Align2::CENTER_CENTER,
+                                                        item.title.chars().next().unwrap_or('▶').to_string(),
+                                                        FontId::proportional(28.0),
+                                                        self.tokens.text_secondary,
+                                                    );
+                                                }
+                                                if resp.clicked() {
+                                                    action = ShellAction::PlayMedia(PathBuf::from(&item.file_path));
+                                                }
+                                                ui.add_space(6.0);
+                                                let title = crate::ui_helpers::truncate_text_exact(
+                                                    ui.painter(),
+                                                    &item.title,
+                                                    FontId::proportional(13.0),
+                                                    tile_w,
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(title)
+                                                        .size(13.0)
+                                                        .color(self.tokens.text_primary),
+                                                );
+                                            },
+                                        );
+                                    }
+                                });
+                                ui.add_space(8.0);
                             }
                         }
                     });
@@ -3198,45 +3801,47 @@ impl<'a> ShellRenderer<'a> {
         } else if state.selected_nav == NavItem::Playlists && state.selected_folder.is_none() {
             let content_rect = Rect::from_min_max(
                 Pos2::new(header_left, body_y),
-                Pos2::new(rect.max.x - content_pad_x, rect.max.y - 16.0),
+                Pos2::new(rect.max.x, rect.max.y),
             );
             let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-            egui::ScrollArea::vertical()
-                .id_salt("playlists_nav_scroll")
-                .show(&mut sub_ui, |ui| {
-                    crate::playlists_tab::render_playlists_view(
-                        ui,
-                        state,
-                        items,
-                        &self.tokens,
-                        &mut action,
-                    );
-                });
+            crate::playlists_tab::render_playlists_view(
+                &mut sub_ui,
+                state,
+                items,
+                &self.tokens,
+                textures,
+                &mut action,
+            );
         } else if state.selected_nav == NavItem::Servers && state.selected_folder.is_none() {
             let content_rect = Rect::from_min_max(
                 Pos2::new(header_left, body_y),
-                Pos2::new(rect.max.x - content_pad_x, rect.max.y - 16.0),
+                Pos2::new(rect.max.x, rect.max.y),
             );
             let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-            egui::ScrollArea::vertical()
-                .id_salt("servers_nav_scroll")
-                .show(&mut sub_ui, |ui| {
-                    crate::servers_page::render_servers_page(
-                        ui,
-                        state,
-                        &self.tokens,
-                        &mut action,
-                    );
-                });
+            sub_ui.set_clip_rect(content_rect);
+            crate::servers_page::render_servers_page(
+                &mut sub_ui,
+                state,
+                &self.tokens,
+                items,
+                textures,
+                &mut action,
+            );
         } else if state.selected_nav == NavItem::Theme && state.selected_folder.is_none() {
             let content_rect = Rect::from_min_max(
                 Pos2::new(header_left, body_y),
-                Pos2::new(rect.max.x - content_pad_x, rect.max.y - 16.0),
+                Pos2::new(rect.max.x, rect.max.y),
             );
             let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-            egui::ScrollArea::vertical()
-                .id_salt("themes_nav_scroll")
-                .show(&mut sub_ui, |ui| {
+            crate::ui_helpers::slim_vscroll(&mut sub_ui, "themes_nav_scroll", |ui| {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 0,
+                        right: content_pad_x as i8,
+                        top: 0,
+                        bottom: 16,
+                    })
+                    .show(ui, |ui| {
                     let themes = [
                         ("cnx", "CnX", Color32::from_rgb(26, 22, 19), Color32::from_rgb(235, 140, 52)),
                         ("cloudflare-docs", "Cloudflare Docs", Color32::from_rgb(13, 17, 23), Color32::from_rgb(47, 129, 247)),
@@ -3353,95 +3958,159 @@ impl<'a> ShellRenderer<'a> {
                             let _ = state.settings.save();
                         }
                     });
+                    });
                 });
+        } else if state.selected_nav == NavItem::Home
+            && state.selected_folder.is_none()
+            && !this_pc_main_view_top
+        {
+            let content_rect = Rect::from_min_max(
+                Pos2::new(header_left, body_y),
+                Pos2::new(rect.max.x, rect.max.y),
+            );
+            let mut home_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+            action = self.render_home_page(
+                &mut home_ui,
+                content_pad_x,
+                state,
+                items,
+                history,
+                positions,
+                textures,
+            );
         } else if state.selected_nav == NavItem::Home
             || state.selected_nav == NavItem::Library
             || state.selected_folder.is_some()
         {
-            let search_q = state.search_query.trim().to_lowercase();
-            let mut gallery_items: Vec<MediaItem> = items
-                .iter()
-                .filter(|item| {
-                    if item.is_missing || item.size_bytes < 100 * 1024 * 1024 {
-                        return false;
-                    }
-                    let path_low = item.file_path.to_lowercase();
-                    if path_low.contains("$recycle.bin") || path_low.contains(".trash") {
-                        return false;
-                    }
-                    if !search_q.is_empty()
-                        && !item.title.to_lowercase().contains(&search_q)
-                        && !path_low.contains(&search_q)
-                    {
-                        return false;
-                    }
-                    let item_path = PathBuf::from(&item.file_path);
-                    if state.excluded_paths.iter().any(|ex| {
-                        valor_core::path_utils::path_is_within(&item_path, ex)
-                    }) {
-                        return false;
-                    }
-                    state.selected_folder.as_ref().is_none_or(|folder| {
-                        valor_core::path_utils::path_is_within(
-                            &item_path,
-                            folder,
-                        )
+            let gallery_key = crate::shell_state::GalleryCacheKey {
+                data_rev: state.data_revision,
+                items_ptr: items.as_ptr() as usize,
+                items_len: items.len(),
+                excluded_len: state.excluded_paths.len(),
+                selected_folder: state.selected_folder.clone(),
+                search_query: String::new(),
+                filter_progress: state.filter_choice.progress,
+                filter_resolution: state.filter_choice.resolution,
+                filter_hdr: state.filter_choice.hdr_only,
+                sort_field: state.sort_choice.field,
+                sort_asc: state.sort_choice.ascending,
+            };
+            let gallery_items: std::sync::Arc<Vec<MediaItem>> = if state.folder_cache.gallery_key.as_ref() == Some(&gallery_key) {
+                std::sync::Arc::clone(&state.folder_cache.gallery_items)
+            } else {
+                let mut built: Vec<MediaItem> = items
+                    .iter()
+                    .filter(|item| {
+                        let is_remote = item.file_path.starts_with("http://")
+                            || item.file_path.starts_with("https://");
+                        if !state.is_item_visible(item)
+                            || (!is_remote && item.size_bytes < 100 * 1024 * 1024)
+                        {
+                            return false;
+                        }
+                        let item_path = PathBuf::from(&item.file_path);
+                        state.selected_folder.as_ref().is_none_or(|folder| {
+                            if let Some((srv_id, maybe_lib_id)) =
+                                crate::shell_state::parse_server_folder_path(folder)
+                            {
+                                return state.all_remote_items.iter().any(|r| {
+                                    r.server_id == srv_id
+                                        && maybe_lib_id
+                                            .as_ref()
+                                            .is_none_or(|lid| &r.lib_id == lid)
+                                        && (r.fingerprint == item.fingerprint
+                                            || r.stream_url == item.file_path)
+                                });
+                            }
+                            valor_core::path_utils::path_is_within(&item_path, folder)
+                        })
                     })
-                })
-                .cloned()
-                .collect();
-            // Deduplicate by fingerprint and normalized file_path (prefer entry with duration > 0)
-            {
-                let mut dedup: std::collections::HashMap<String, MediaItem> =
-                    std::collections::HashMap::new();
-                let mut seen_paths: std::collections::HashSet<String> =
-                    std::collections::HashSet::new();
-                for item in gallery_items {
-                    let norm_path = item.file_path.replace('/', "\\").to_lowercase();
-                    let fp_key = if item.fingerprint.is_empty() {
-                        norm_path.clone()
-                    } else {
-                        item.fingerprint.clone()
-                    };
-                    if let Some(existing) = dedup.get_mut(&fp_key) {
-                        if existing.duration <= 0.0 && item.duration > 0.0 {
-                            *existing = item;
+                    .cloned()
+                    .collect();
+                {
+                    let mut ordered: Vec<MediaItem> = Vec::with_capacity(built.len());
+                    let mut fp_to_idx: std::collections::HashMap<String, usize> =
+                        std::collections::HashMap::new();
+                    let mut seen_paths: std::collections::HashSet<String> =
+                        std::collections::HashSet::new();
+                    for item in built {
+                        let norm_path = item.file_path.replace('/', "\\").to_lowercase();
+                        let fp_key = if item.fingerprint.is_empty() {
+                            norm_path.clone()
+                        } else {
+                            item.fingerprint.clone()
+                        };
+                        if let Some(&idx) = fp_to_idx.get(&fp_key) {
+                            if ordered[idx].duration <= 0.0 && item.duration > 0.0 {
+                                ordered[idx] = item;
+                            }
+                        } else if seen_paths.insert(norm_path) {
+                            fp_to_idx.insert(fp_key, ordered.len());
+                            ordered.push(item);
                         }
-                    } else if seen_paths.insert(norm_path) {
-                        dedup.insert(fp_key, item);
+                    }
+                    built = ordered;
+                }
+                if state.filter_choice.progress != ProgressFilter::All
+                    || state.filter_choice.resolution != crate::view_models::ResolutionFilter::All
+                    || state.filter_choice.hdr_only
+                {
+                    built.retain(|item| {
+                        let progress = history
+                            .iter()
+                            .find(|entry| entry.current_item_fingerprint == item.fingerprint)
+                            .map(|entry| entry.progress_ratio);
+                        let prog_ok = match state.filter_choice.progress {
+                            ProgressFilter::All => true,
+                            ProgressFilter::InProgress => {
+                                progress.is_some_and(|value| value > 0.0 && value < 1.0)
+                            }
+                            ProgressFilter::Unwatched => progress.is_none_or(|value| value <= 0.0),
+                            ProgressFilter::Watched => progress.is_some_and(|value| value >= 1.0),
+                        };
+                        let h = item.height.unwrap_or(0);
+                        let res_ok = match state.filter_choice.resolution {
+                            crate::view_models::ResolutionFilter::All => true,
+                            crate::view_models::ResolutionFilter::Res4K => h >= 2100,
+                            crate::view_models::ResolutionFilter::Res1080p => h >= 1000 && h < 2100,
+                            crate::view_models::ResolutionFilter::Res720p => h > 0 && h < 1000,
+                        };
+                        let hdr_ok = !state.filter_choice.hdr_only || item.is_hdr;
+                        prog_ok && res_ok && hdr_ok
+                    });
+                }
+                match state.sort_choice.field {
+                    SortField::Name => built.sort_by(|a, b| {
+                        valor_core::path_utils::natural_cmp(&a.title, &b.title)
+                    }),
+                    SortField::DateModified => built.sort_by_key(|item| item.updated_at),
+                    SortField::DateCreated | SortField::DateTaken => {
+                        built.sort_by_key(|item| item.created_at)
                     }
                 }
-                gallery_items = dedup.into_values().collect();
-            }
-            if state.filter_choice.progress != ProgressFilter::All {
-                gallery_items.retain(|item| {
-                    let progress = history
-                        .iter()
-                        .find(|entry| entry.current_item_fingerprint == item.fingerprint)
-                        .map(|entry| entry.progress_ratio);
-                    match state.filter_choice.progress {
-                        ProgressFilter::All => true,
-                        ProgressFilter::InProgress => {
-                            progress.is_some_and(|value| value > 0.0 && value < 1.0)
-                        }
-                        ProgressFilter::Unwatched => progress.is_none_or(|value| value <= 0.0),
-                        ProgressFilter::Watched => progress.is_some_and(|value| value >= 1.0),
-                    }
-                });
-            }
-            match state.sort_choice.field {
-                SortField::Name => gallery_items.sort_by(|a, b| {
-                    valor_core::path_utils::natural_cmp(&a.title, &b.title)
-                }),
-                SortField::DateModified => gallery_items.sort_by_key(|item| item.updated_at),
-                SortField::DateCreated | SortField::DateTaken => {
-                    gallery_items.sort_by_key(|item| item.created_at)
+                if !state.sort_choice.ascending {
+                    built.reverse();
                 }
-            }
-            if !state.sort_choice.ascending {
-                gallery_items.reverse();
-            }
-            if gallery_items.is_empty() {
+                let arc = std::sync::Arc::new(built);
+                if state.filter_choice.progress == ProgressFilter::All {
+                    state.folder_cache.gallery_key = Some(gallery_key);
+                    state.folder_cache.gallery_items = std::sync::Arc::clone(&arc);
+                }
+                arc
+            };
+            let this_pc_main_view: bool = ui
+                .ctx()
+                .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
+                .unwrap_or(false)
+                || (state.selected_nav == NavItem::Library
+                    && state.library_subview == crate::shell_state::LibrarySubView::Folders);
+            let use_this_pc_explorer = (state.selected_folder.is_none()
+                && this_pc_main_view
+                && (!state.root_folders.is_empty()
+                    || !state.settings.media_servers.is_empty()))
+                || state.selected_folder.is_some();
+
+            if gallery_items.is_empty() && !use_this_pc_explorer {
                 let text = if state.selected_folder.is_some() {
                     "No media found here yet"
                 } else if state.root_folders.is_empty() {
@@ -3505,10 +4174,32 @@ impl<'a> ShellRenderer<'a> {
                         Align2::CENTER_CENTER,
                         "Add a folder",
                         FontId::proportional(typography::BODY),
-                        self.tokens.window_bg,
+                        crate::ui_kit::contrast_on_accent(self.tokens.accent),
                     );
                     if response.clicked() {
                         action = ShellAction::AddFolderPicker;
+                    }
+                    let manage = Rect::from_min_size(
+                        Pos2::new(add.max.x + 12.0, body_y + 32.0),
+                        vec2(146.0, 36.0),
+                    );
+                    let m_resp = ui.allocate_rect(manage, Sense::click());
+                    ui.painter().rect(
+                        manage,
+                        CornerRadius::same(radii::CONTROLS),
+                        self.tokens.field_fill,
+                        Stroke::new(1.0, if m_resp.hovered() { self.tokens.accent } else { self.tokens.divider }),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        manage.center(),
+                        Align2::CENTER_CENTER,
+                        "Manage Folders",
+                        FontId::proportional(typography::BODY),
+                        self.tokens.text_primary,
+                    );
+                    if m_resp.clicked() {
+                        action = ShellAction::SelectNav(NavItem::Scans);
                     }
                 }
             } else {
@@ -3518,359 +4209,19 @@ impl<'a> ShellRenderer<'a> {
                     state.selected_media =
                         gallery_items.iter().map(|item| item.id.clone()).collect();
                 }
-                let this_pc_main_view: bool = ui
-                    .ctx()
-                    .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
-                    .unwrap_or(false);
-                let paint_tri = |painter: &egui::Painter, c: Pos2, r: f32, col: Color32| {
-                    painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            Pos2::new(c.x - r * 0.55, c.y - r * 0.85),
-                            Pos2::new(c.x + r * 0.95, c.y),
-                            Pos2::new(c.x - r * 0.55, c.y + r * 0.85),
-                        ],
-                        col,
-                        Stroke::NONE,
-                    ));
-                };
-                if (state.selected_folder.is_none() && this_pc_main_view && !state.root_folders.is_empty())
-                    || state.selected_folder.is_some()
-                {
-                    let mut folder_cards: Vec<(String, PathBuf, usize, u64)> = Vec::new();
-                    let mut visible_videos: Vec<MediaItem> = Vec::new();
-                    let mut top_y = body_y;
-
-                    if let Some(folder) = state.selected_folder.clone() {
-                        let mut sub_map: std::collections::BTreeMap<String, (PathBuf, usize, u64)> =
-                            std::collections::BTreeMap::new();
-                        let mut total_bytes: u64 = 0;
-                        for item in &gallery_items {
-                            total_bytes = total_bytes.saturating_add(item.size_bytes);
-                            let ip = PathBuf::from(&item.file_path);
-                            if let Ok(rel) = ip.strip_prefix(&folder) {
-                                let mut comps = rel.components();
-                                if let Some(first) = comps.next() {
-                                    if comps.next().is_some() {
-                                        let sub_name = first.as_os_str().to_string_lossy().into_owned();
-                                        let entry = sub_map.entry(sub_name.clone()).or_insert_with(|| {
-                                            (folder.join(&sub_name), 0, 0)
-                                        });
-                                        entry.1 += 1;
-                                        entry.2 = entry.2.saturating_add(item.size_bytes);
-                                        continue;
-                                    }
-                                }
-                            }
-                            visible_videos.push(item.clone());
-                        }
-                        folder_cards = sub_map.into_iter().map(|(n, (p, c, b))| (n, p, c, b)).collect();
-                        folder_cards.sort_by(|a, b| valor_core::path_utils::natural_cmp(&a.0, &b.0));
-
-                        // Fixed header: Back + Clickable Breadcrumb + Play all
-                        let folder_hdr = Rect::from_min_size(
-                            Pos2::new(header_left, top_y),
-                            vec2((rect.max.x - content_pad_x - header_left).max(200.0), 40.0),
-                        );
-                        let back_r = Rect::from_min_size(folder_hdr.min, vec2(32.0, 32.0));
-                        let back_resp = ui.allocate_rect(back_r, Sense::click()).on_hover_text("Back");
-                        if back_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        ui.painter().rect(
-                            back_r,
-                            CornerRadius::same(8),
-                            if back_resp.hovered() { self.tokens.hover_fill } else { self.tokens.field_fill },
-                            Stroke::new(1.0, self.tokens.divider),
-                            StrokeKind::Inside,
-                        );
-                        self.icons.paint_icon(ui, "action.back", Rect::from_center_size(back_r.center(), vec2(15.0, 15.0)), self.tokens.text_primary);
-                        if back_resp.clicked() {
-                            let is_root = state.root_folders.iter().any(|r| r.path == folder);
-                            if is_root {
-                                state.selected_folder = None;
-                                ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
-                            } else if let Some(parent) = folder.parent() {
-                                let p = parent.to_path_buf();
-                                state.selected_folder = Some(p.clone());
-                                action = ShellAction::SelectFolder(p);
-                            } else {
-                                state.selected_folder = None;
-                            }
-                        }
-
-                        // Clickable breadcrumb segments: Folders > F:\ > movies > Kdrama
-                        let mut segs: Vec<(String, Option<PathBuf>)> = vec![("Folders".to_string(), None)];
-                        if let Some(root) = state
-                            .root_folders
-                            .iter()
-                            .find(|r| valor_core::path_utils::path_is_within(&folder, &r.path))
-                        {
-                            segs.push((root.name.clone(), Some(root.path.clone())));
-                            if let Ok(rel) = folder.strip_prefix(&root.path) {
-                                let mut acc = root.path.clone();
-                                for c in rel.components() {
-                                    let part = c.as_os_str().to_string_lossy().into_owned();
-                                    acc = acc.join(&part);
-                                    segs.push((part, Some(acc.clone())));
-                                }
-                            }
-                        } else {
-                            segs.push((folder.display().to_string(), Some(folder.clone())));
-                        }
-                        let mut cx = back_r.max.x + 12.0;
-                        let cy = back_r.top() + 8.0;
-                        let max_crumb_x = (folder_hdr.max.x - 140.0).max(cx + 40.0);
-                        let last_idx = segs.len().saturating_sub(1);
-                        for (idx, (lbl, target_path)) in segs.into_iter().enumerate() {
-                            if idx > 0 {
-                                let sep_g = ui.painter().layout_no_wrap(" › ".into(), FontId::proportional(13.5), self.tokens.text_secondary);
-                                let sw = sep_g.size().x;
-                                if cx + sw < max_crumb_x {
-                                    ui.painter().galley(Pos2::new(cx, cy - sep_g.size().y * 0.5), sep_g, self.tokens.text_secondary);
-                                }
-                                cx += sw;
-                            }
-                            let is_last = idx == last_idx;
-                            let avail = (max_crumb_x - cx).max(20.0);
-                            let disp = crate::ui_helpers::truncate_text_exact(ui.painter(), &lbl, FontId::proportional(13.5), avail);
-                            let g = ui.painter().layout_no_wrap(disp, FontId::proportional(13.5), self.tokens.text_primary);
-                            let gw = g.size().x;
-                            let gh = g.size().y;
-                            let seg_r = Rect::from_min_size(Pos2::new(cx, cy - gh * 0.5 - 2.0), vec2(gw, gh + 4.0));
-                            let seg_resp = ui.allocate_rect(seg_r, Sense::click());
-                            if seg_resp.hovered() && !is_last {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            let col = if seg_resp.hovered() && !is_last {
-                                self.tokens.accent
-                            } else if is_last {
-                                self.tokens.text_primary
-                            } else {
-                                self.tokens.text_secondary
-                            };
-                            ui.painter().galley(Pos2::new(cx, cy - gh * 0.5), g, col);
-                            if seg_resp.clicked() && !is_last {
-                                match target_path {
-                                    None => {
-                                        state.selected_folder = None;
-                                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
-                                    }
-                                    Some(p) => {
-                                        state.selected_folder = Some(p.clone());
-                                        action = ShellAction::SelectFolder(p);
-                                    }
-                                }
-                            }
-                            cx += gw;
-                            if cx >= max_crumb_x {
-                                break;
-                            }
-                        }
-
-                        ui.painter().text(
-                            Pos2::new(back_r.max.x + 12.0, back_r.top() + 25.0),
-                            Align2::LEFT_CENTER,
-                            format!("{} videos · {}", gallery_items.len(), format_file_size(total_bytes)),
-                            FontId::proportional(11.5),
-                            self.tokens.text_secondary,
-                        );
-
-                        let play_all_w = 132.0;
-                        let play_all_r = Rect::from_min_size(
-                            Pos2::new(folder_hdr.max.x - play_all_w, folder_hdr.min.y),
-                            vec2(play_all_w, 32.0),
-                        );
-                        let pa_resp = ui.allocate_rect(play_all_r, Sense::click());
-                        if pa_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        ui.painter().rect_filled(play_all_r, CornerRadius::same(8), Color32::from_rgb(0xC4, 0x5F, 0x0C));
-                        paint_tri(ui.painter(), Pos2::new(play_all_r.left() + 18.0, play_all_r.center().y), 5.0, Color32::WHITE);
-                        ui.painter().text(
-                            Pos2::new(play_all_r.left() + 28.0, play_all_r.center().y),
-                            Align2::LEFT_CENTER,
-                            format!("Play all ({})", gallery_items.len()),
-                            FontId::proportional(12.5),
-                            Color32::WHITE,
-                        );
-                        if pa_resp.clicked() {
-                            let paths: Vec<PathBuf> = gallery_items.iter().map(|i| PathBuf::from(&i.file_path)).collect();
-                            action = ShellAction::EnqueueMedia(paths);
-                        }
-                        top_y += 46.0;
-                    } else {
-                        for r in &state.root_folders {
-                            let mut cnt = 0usize;
-                            let mut bytes = 0u64;
-                            for item in &gallery_items {
-                                if valor_core::path_utils::path_is_within(PathBuf::from(&item.file_path).as_path(), &r.path) {
-                                    cnt += 1;
-                                    bytes = bytes.saturating_add(item.size_bytes);
-                                }
-                            }
-                            folder_cards.push((r.name.clone(), r.path.clone(), cnt, bytes));
-                        }
-                        visible_videos = gallery_items.clone();
-                    }
-
-                    // Unified ScrollArea for BOTH Folders and Videos
-                    let scroll_rect = Rect::from_min_max(
-                        Pos2::new(header_left, top_y),
-                        Pos2::new(rect.max.x - 2.0, rect.max.y - 8.0),
+                if use_this_pc_explorer {
+                    let content_rect = Rect::from_min_max(
+                        Pos2::new(header_left, body_y),
+                        Pos2::new(rect.max.x, rect.max.y),
                     );
-                    let mut scroll_ui = ui.new_child(egui::UiBuilder::new().max_rect(scroll_rect));
-                    let mouse_on_window = ui.ctx().input(|i| i.pointer.latest_pos().is_some());
-                    scroll_ui.style_mut().spacing.scroll = egui::style::ScrollStyle::floating();
-                    let avail_w = (rect.max.x - content_pad_x - header_left).max(200.0);
-
-                    egui::ScrollArea::vertical()
-                        .id_salt("folder_browser_unified_scroll")
-                        .auto_shrink([false, false])
-                        .scroll_bar_visibility(if mouse_on_window {
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-                        } else {
-                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-                        })
-                        .show(&mut scroll_ui, |ui| {
-                            if !folder_cards.is_empty() {
-                                ui.label(egui::RichText::new("Folders").size(13.0).color(self.tokens.text_secondary));
-                                ui.add_space(6.0);
-                                let f_gap = 14.0;
-                                let f_cols = (((avail_w + f_gap) / (210.0 + f_gap)).floor() as usize).max(1);
-                                let f_w = ((avail_w - f_gap * (f_cols - 1) as f32) / f_cols as f32).max(140.0);
-                                let f_card_h = 104.0;
-                                let sub_rows = folder_cards.len().div_ceil(f_cols);
-                                let (grid_r, _) = ui.allocate_exact_size(
-                                    vec2(avail_w, sub_rows as f32 * (f_card_h + 44.0)),
-                                    Sense::hover(),
-                                );
-                                for (idx, (sub_name, sub_path, sub_cnt, sub_bytes)) in folder_cards.iter().enumerate() {
-                                    let col = idx % f_cols;
-                                    let row = idx / f_cols;
-                                    let fx = grid_r.min.x + col as f32 * (f_w + f_gap);
-                                    let fy = grid_r.min.y + row as f32 * (f_card_h + 44.0);
-                                    let card_r = Rect::from_min_size(Pos2::new(fx, fy), vec2(f_w, f_card_h));
-                                    let hit_r = Rect::from_min_size(Pos2::new(fx, fy), vec2(f_w, f_card_h + 38.0));
-                                    let f_resp = ui.interact(hit_r, ui.scope_id().with(("fld_card", idx)), Sense::click());
-                                    if f_resp.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    ui.painter().rect(
-                                        card_r,
-                                        CornerRadius::same(12),
-                                        self.tokens.field_fill,
-                                        Stroke::new(
-                                            if f_resp.hovered() { 1.5 } else { 1.0 },
-                                            if f_resp.hovered() { self.tokens.accent } else { self.tokens.divider },
-                                        ),
-                                        StrokeKind::Inside,
-                                    );
-                                    let icon_box = Rect::from_center_size(card_r.center(), vec2(68.0, 52.0));
-                                    let tab_r = Rect::from_min_size(icon_box.min, vec2(26.0, 10.0));
-                                    ui.painter().rect_filled(tab_r, CornerRadius::same(4), Color32::from_rgb(0xE0, 0x9F, 0x45));
-                                    ui.painter().rect_filled(
-                                        Rect::from_min_max(Pos2::new(icon_box.left(), icon_box.top() + 5.0), icon_box.max),
-                                        CornerRadius::same(8),
-                                        Color32::from_rgb(0xF8, 0xC6, 0x6D),
-                                    );
-                                    ui.painter().circle_filled(icon_box.center() + vec2(0.0, 3.0), 11.0, Color32::from_white_alpha(200));
-                                    paint_tri(ui.painter(), icon_box.center() + vec2(0.5, 3.0), 5.0, Color32::from_rgb(0xC4, 0x5F, 0x0C));
-
-                                    let disp_name = crate::ui_helpers::truncate_text_exact(
-                                        ui.painter(),
-                                        sub_name,
-                                        FontId::proportional(13.0),
-                                        f_w - 4.0,
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(fx, card_r.bottom() + 12.0),
-                                        Align2::LEFT_CENTER,
-                                        disp_name,
-                                        FontId::proportional(13.0),
-                                        if f_resp.hovered() { self.tokens.accent } else { self.tokens.text_primary },
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(fx, card_r.bottom() + 28.0),
-                                        Align2::LEFT_CENTER,
-                                        format!("{sub_cnt} videos · {}", format_file_size(*sub_bytes)),
-                                        FontId::proportional(11.0),
-                                        self.tokens.text_secondary,
-                                    );
-                                    if f_resp.clicked() {
-                                        state.selected_folder = Some(sub_path.clone());
-                                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
-                                        action = ShellAction::SelectFolder(sub_path.clone());
-                                    }
-                                }
-                                ui.add_space(10.0);
-                            }
-
-                            if !visible_videos.is_empty() {
-                                ui.label(egui::RichText::new("Videos").size(13.0).color(self.tokens.text_secondary));
-                                ui.add_space(6.0);
-                                let target_tile_w = match state.tile_size {
-                                    TileSize::Small => 240.0,
-                                    TileSize::Medium => 300.0,
-                                    TileSize::Large => 380.0,
-                                };
-                                let gap = 16.0;
-                                let cols = (((avail_w + gap) / (target_tile_w + gap)).floor() as usize).max(1);
-                                let tile_w = ((avail_w - gap * (cols - 1) as f32) / cols as f32).max(120.0);
-                                let thumb_h = (tile_w * 9.0 / 16.0).round();
-                                let card_h = thumb_h + 62.0;
-                                let row_cnt = visible_videos.len().div_ceil(cols);
-                                for row_idx in 0..row_cnt {
-                                    let (_, row_r) = ui.allocate_space(vec2(avail_w, card_h + gap));
-                                    let start = row_idx * cols;
-                                    let end = (start + cols).min(visible_videos.len());
-                                    for (c_idx, item) in visible_videos[start..end].iter().enumerate() {
-                                        let cx = row_r.min.x + c_idx as f32 * (tile_w + gap);
-                                        let card_rect = Rect::from_min_size(Pos2::new(cx, row_r.min.y), vec2(tile_w, card_h));
-                                        let res = format_resolution(item.width, item.height);
-                                        let size = format_file_size(item.size_bytes);
-                                        let ext = std::path::Path::new(&item.file_path)
-                                            .extension()
-                                            .and_then(|e| e.to_str())
-                                            .map(|e| e.to_uppercase())
-                                            .unwrap_or_default();
-                                        let mut parts = Vec::new();
-                                        if !res.is_empty() { parts.push(res.to_string()); }
-                                        if !ext.is_empty() { parts.push(ext); }
-                                        if !size.is_empty() { parts.push(size); }
-                                        let meta_line = parts.join(" · ");
-                                        let ep_tag = match (item.season_number, item.episode_number) {
-                                            (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
-                                            _ => None,
-                                        };
-                                        let card = crate::media_pages::UnifiedMediaCard {
-                                            id: &item.id,
-                                            title: &item.title,
-                                            file_path: &item.file_path,
-                                            fingerprint: &item.fingerprint,
-                                            meta_line: &meta_line,
-                                            duration_secs: item.duration,
-                                            is_hdr: item.is_hdr,
-                                            episode_tag: ep_tag,
-                                            progress: None,
-                                            resume_pos_secs: None,
-                                            is_watched: false,
-                                            tooltip: None,
-                                        };
-                                        crate::media_pages::render_unified_media_card(
-                                            ui,
-                                            card_rect,
-                                            thumb_h,
-                                            &card,
-                                            state,
-                                            &self.tokens,
-                                            textures,
-                                            &mut action,
-                                            "folder",
-                                        );
-                                    }
-                                }
-                            }
-                        });
+                    let mut folder_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                    action = self.render_this_pc_folder_page(
+                        &mut folder_ui,
+                        state,
+                        &gallery_items,
+                        positions,
+                        textures,
+                    );
                 } else if state.library_view == crate::view_models::ViewMode::List {
                     self.render_gallery_list(
                         ui,
@@ -3896,13 +4247,6 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        crate::playlists_tab::render_add_to_playlist_modal(
-            ui.ctx(),
-            state,
-            &self.tokens,
-            &mut action,
-        );
-
         action
     }
 
@@ -3919,10 +4263,10 @@ impl<'a> ShellRenderer<'a> {
     ) {
         let content_rect = Rect::from_min_max(
             Pos2::new(left, top),
-            Pos2::new(right, ui.max_rect().max.y - 16.0),
+            Pos2::new(ui.max_rect().max.x, ui.max_rect().max.y),
         );
         let mut list_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-        let avail_w = list_ui.available_width();
+        let avail_w = (right - left).max(list_ui.available_width() - 20.0);
         let total_table_w = state.movie_list_col_widths.iter().sum::<f32>().max(avail_w);
         let header_titles = [
             "Name",
@@ -4064,10 +4408,12 @@ impl<'a> ShellRenderer<'a> {
                     col_x += col_w;
                 }
 
-                egui::ScrollArea::vertical()
-                    .id_salt("home_list_vscroll")
-                    .auto_shrink([false, false])
-                    .show_rows(ui, 30.0, sorted.len(), |ui, row_range| {
+                crate::ui_helpers::slim_vscroll_rows(
+                    ui,
+                    "home_list_vscroll",
+                    30.0,
+                    sorted.len(),
+                    |ui, row_range| {
                         for idx in row_range {
                             let item = sorted[idx];
                             let (row_rect, row_resp) = ui.allocate_exact_size(
@@ -4248,19 +4594,15 @@ impl<'a> ShellRenderer<'a> {
         let row_count = items.len().div_ceil(columns);
         let grid_rect = Rect::from_min_max(
             Pos2::new(left, top),
-            Pos2::new(ui.max_rect().max.x - 2.0, ui.max_rect().max.y - 8.0),
+            Pos2::new(ui.max_rect().max.x, ui.max_rect().max.y),
         );
         let mut grid_ui = ui.new_child(egui::UiBuilder::new().max_rect(grid_rect));
-        let mouse_on_window = ui.ctx().input(|i| i.pointer.latest_pos().is_some());
-        egui::ScrollArea::vertical()
-            .id_salt("home_video_gallery")
-            .auto_shrink([false, false])
-            .scroll_bar_visibility(if mouse_on_window {
-                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-            } else {
-                egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-            })
-            .show_rows(&mut grid_ui, card_h + gap, row_count, |row_ui, visible| {
+        crate::ui_helpers::slim_vscroll_rows(
+            &mut grid_ui,
+            "home_video_gallery",
+            card_h + gap,
+            row_count,
+            |row_ui, visible| {
                 for row_index in visible {
                     let (_, row_rect) = row_ui.allocate_space(vec2(width, card_h + gap));
                     let start = row_index * columns;
@@ -4385,6 +4727,273 @@ impl<'a> ShellRenderer<'a> {
         }
     }
 
+    fn render_bottom_nav_bar(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        state: &mut ShellState,
+    ) -> ShellAction {
+        let mut action = ShellAction::None;
+        ui.painter()
+            .rect_filled(rect, CornerRadius::ZERO, self.tokens.nav_surface);
+        ui.painter().hline(
+            rect.min.x..=rect.max.x,
+            rect.min.y,
+            Stroke::new(1.0, self.tokens.divider),
+        );
+
+        let this_pc_active: bool = ui
+            .ctx()
+            .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
+            .unwrap_or(false);
+
+        let items = [
+            (
+                "home",
+                "Home",
+                state.selected_nav == NavItem::Home && state.selected_folder.is_none() && !this_pc_active,
+                0usize,
+            ),
+            (
+                "nav.library",
+                "Library",
+                (state.selected_nav == NavItem::Library || state.selected_nav == NavItem::Playlists)
+                    && state.selected_folder.is_none()
+                    && !this_pc_active,
+                1usize,
+            ),
+            (
+                "history",
+                "History",
+                state.selected_nav == NavItem::History && state.selected_folder.is_none(),
+                2usize,
+            ),
+            (
+                "computer",
+                "This PC",
+                (state.selected_folder.is_some() || this_pc_active) && state.selected_nav != NavItem::Servers,
+                3usize,
+            ),
+            (
+                "globe",
+                "Network",
+                state.selected_nav == NavItem::Servers && state.selected_folder.is_none(),
+                4usize,
+            ),
+        ];
+
+        let slot_w = (rect.width() / items.len() as f32).max(48.0);
+        for (idx, (icon, tip, selected, kind)) in items.iter().enumerate() {
+            let cx = rect.min.x + slot_w * (idx as f32 + 0.5);
+            let hit = Rect::from_center_size(Pos2::new(cx, rect.center().y), vec2(44.0, 40.0));
+            let resp = ui.allocate_rect(hit, Sense::click()).on_hover_text(*tip);
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if *selected {
+                ui.painter()
+                    .rect_filled(hit, CornerRadius::same(10), self.tokens.soft_accent);
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(hit, CornerRadius::same(10), self.tokens.hover_fill);
+            }
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    hit.expand(2.0),
+                    CornerRadius::same(10),
+                    Stroke::new(2.0, self.tokens.accent),
+                    StrokeKind::Outside,
+                );
+            }
+            self.icons.paint_icon(
+                ui,
+                icon,
+                Rect::from_center_size(hit.center(), vec2(20.0, 20.0)),
+                if *selected {
+                    self.tokens.accent
+                } else {
+                    self.tokens.text_secondary
+                },
+            );
+            if resp.clicked() {
+                match *kind {
+                    0 => {
+                        state.selected_nav = NavItem::Home;
+                        state.selected_folder = None;
+                        state.selected_series = None;
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+                        action = ShellAction::SelectNav(NavItem::Home);
+                    }
+                    1 => {
+                        state.selected_nav = NavItem::Library;
+                        state.library_subview = crate::shell_state::LibrarySubView::Category;
+                        state.selected_folder = None;
+                        state.selected_series = None;
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+                        action = ShellAction::SelectNav(NavItem::Library);
+                    }
+                    2 => {
+                        state.selected_nav = NavItem::History;
+                        state.selected_folder = None;
+                        state.selected_series = None;
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+                        action = ShellAction::SelectNav(NavItem::History);
+                    }
+                    3 => {
+                        state.selected_nav = NavItem::Library;
+                        state.library_subview = crate::shell_state::LibrarySubView::Folders;
+                        state.selected_folder = None;
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
+                    }
+                    _ => {
+                        state.selected_nav = NavItem::Servers;
+                        state.selected_folder = None;
+                        state.selected_series = None;
+                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+                        action = ShellAction::SelectNav(NavItem::Servers);
+                    }
+                }
+            }
+        }
+        action
+    }
+
+    fn render_floating_mini_player(
+        &self,
+        ui: &mut Ui,
+        card_rect: Rect,
+        state: &mut ShellState,
+        np: &crate::shell_state::NowPlayingMiniState,
+        action: &mut ShellAction,
+    ) {
+        let total_dur = np.duration_secs.max(1.0);
+        let prog_frac = (np.position_secs / total_dur).clamp(0.0, 1.0) as f32;
+
+        egui::Area::new(egui::Id::new("valor_floating_mini_player"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(card_rect.min)
+            .show(ui.ctx(), |ui| {
+                ui.painter().add(
+                    crate::cnx_theme::panel_shadow()
+                        .as_shape(card_rect, CornerRadius::same(14)),
+                );
+                ui.painter().rect_filled(
+                    card_rect,
+                    CornerRadius::same(14),
+                    self.tokens.card_fill,
+                );
+                ui.painter().rect_stroke(
+                    card_rect,
+                    CornerRadius::same(14),
+                    Stroke::new(1.0, self.tokens.card_border),
+                    StrokeKind::Inside,
+                );
+
+                let inner = card_rect.shrink2(vec2(14.0, 12.0));
+                let close_r = Rect::from_min_size(
+                    Pos2::new(inner.right() - 26.0, inner.top()),
+                    vec2(26.0, 26.0),
+                );
+                let exp_r = Rect::from_min_size(
+                    Pos2::new(close_r.left() - 68.0, inner.top()),
+                    vec2(62.0, 26.0),
+                );
+
+                let c_resp = ui
+                    .allocate_rect(close_r, Sense::click())
+                    .on_hover_text("Close mini player");
+                if c_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                ui.painter().rect_filled(
+                    close_r,
+                    CornerRadius::same(7),
+                    if c_resp.hovered() {
+                        self.tokens.hover_fill
+                    } else {
+                        self.tokens.control_track
+                    },
+                );
+                if c_resp.has_focus() {
+                    crate::settings_components::paint_focus_ring(ui, close_r, 7, self.tokens.accent);
+                }
+                crate::cnx_kit::draw_cnx_icon(
+                    ui.painter(),
+                    Rect::from_center_size(close_r.center(), vec2(11.0, 11.0)),
+                    crate::cnx_kit::CnxIcon::CloseX,
+                    self.tokens.text_primary,
+                    1.75,
+                );
+                if c_resp.clicked() {
+                    state.mini_bar_dismissed_fingerprint = Some(np.fingerprint.clone());
+                }
+
+                let exp_resp = ui
+                    .allocate_rect(exp_r, Sense::click())
+                    .on_hover_text("Expand player");
+                if exp_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                ui.painter().rect_filled(
+                    exp_r,
+                    CornerRadius::same(7),
+                    if exp_resp.hovered() {
+                        self.tokens.hover_fill
+                    } else {
+                        self.tokens.control_track
+                    },
+                );
+                if exp_resp.has_focus() {
+                    crate::settings_components::paint_focus_ring(ui, exp_r, 7, self.tokens.accent);
+                }
+                ui.painter().text(
+                    exp_r.center(),
+                    Align2::CENTER_CENTER,
+                    "Expand",
+                    FontId::proportional(11.5),
+                    self.tokens.text_primary,
+                );
+                if exp_resp.clicked() {
+                    *action = ShellAction::PlayMediaFromMiniBar {
+                        path: np.path.clone(),
+                        start_secs: np.position_secs.max(0.0),
+                        audio_only: false,
+                    };
+                }
+
+                let title_w = (exp_r.left() - inner.left() - 8.0).max(60.0);
+                let disp_title = crate::ui_helpers::truncate_text_exact(
+                    ui.painter(),
+                    &np.title,
+                    FontId::proportional(13.5),
+                    title_w,
+                );
+                ui.painter().text(
+                    Pos2::new(inner.left(), inner.top() + 13.0),
+                    Align2::LEFT_CENTER,
+                    disp_title,
+                    FontId::proportional(13.5),
+                    self.tokens.text_primary,
+                );
+
+                let bar_y = inner.bottom() - 6.0;
+                let bar_r = Rect::from_min_max(
+                    Pos2::new(inner.left(), bar_y - 2.0),
+                    Pos2::new(inner.right(), bar_y + 2.0),
+                );
+                ui.painter()
+                    .rect_filled(bar_r, CornerRadius::same(2), self.tokens.control_track);
+                if prog_frac > 0.0 {
+                    ui.painter().rect_filled(
+                        Rect::from_min_size(bar_r.min, vec2(bar_r.width() * prog_frac, 4.0)),
+                        CornerRadius::same(2),
+                        self.tokens.accent,
+                    );
+                }
+            });
+    }
+
+    #[allow(dead_code)]
     fn render_continue_watching_bar(
         &self,
         ui: &mut Ui,
@@ -4417,8 +5026,28 @@ impl<'a> ShellRenderer<'a> {
                 ui.painter().rect_stroke(card_rect, CornerRadius::same(16), Stroke::new(1.0, self.tokens.divider), StrokeKind::Inside);
 
                 let preview_rect = Rect::from_min_size(card_pos, vec2(card_w, 168.0));
-                let thumb_path = crate::media_pages::thumbnail_path(&item.fingerprint);
-                if let Some(tex) = textures.get_or_request(ui.ctx(), &item.fingerprint, thumb_path.as_ref()) {
+                let series_poster = if crate::view_models::classify_media_item(item)
+                    == crate::view_models::MediaCategory::Series
+                {
+                    let sk = crate::view_models::normalize_series_key(&item.title, &item.file_path);
+                    state
+                        .tmdb_series_cache
+                        .get(&sk)
+                        .and_then(|i| i.poster_path.as_ref())
+                        .filter(|p| p.is_file())
+                        .map(|p| (format!("series_poster_{sk}"), p.clone()))
+                } else {
+                    None
+                };
+                let (tex_key, tex_path) = if let Some((sk_key, p)) = series_poster {
+                    (sk_key, Some(p))
+                } else {
+                    (
+                        item.fingerprint.clone(),
+                        crate::media_pages::thumbnail_path(&item.fingerprint),
+                    )
+                };
+                if let Some(tex) = textures.get_or_request(ui.ctx(), &tex_key, tex_path.as_ref()) {
                     ui.painter().rect_filled(preview_rect, CornerRadius { nw: 16, ne: 16, sw: 0, se: 0 }, Color32::BLACK);
                     ui.painter().image(
                         tex.id(),
@@ -4432,7 +5061,6 @@ impl<'a> ShellRenderer<'a> {
                 let close_r = Rect::from_min_size(Pos2::new(preview_rect.right() - 36.0, preview_rect.top() + 10.0), vec2(26.0, 26.0));
                 let exp_r = Rect::from_min_size(Pos2::new(close_r.left() - 72.0, preview_rect.top() + 10.0), vec2(64.0, 26.0));
 
-                // Allocate Expand and Close BEFORE preview_rect so they receive clicks cleanly
                 let c_resp = ui.allocate_rect(close_r, Sense::click());
                 if c_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                 ui.painter().rect_filled(close_r, CornerRadius::same(8), Color32::from_rgba_unmultiplied(16, 18, 22, 220));
@@ -4536,7 +5164,6 @@ impl<'a> ShellRenderer<'a> {
         let total_dur = dur_secs.max(item.duration).max(1.0);
         let prog_frac = (resume_pos / total_dur).clamp(0.0, 1.0) as f32;
 
-        // Left: Thumbnail + Title + Subtitle
         let thumb_rect = Rect::from_min_size(
             Pos2::new(rect.left() + 14.0, rect.center().y - 22.0),
             vec2(76.0, 44.0),
@@ -4613,7 +5240,6 @@ impl<'a> ShellRenderer<'a> {
             self.tokens.text_muted,
         );
 
-        // Center: Spotify-style Transport Controls + Interactive Progress Bar
         let btn_y = rect.top() + 24.0;
         let cx = rect.center().x;
 
@@ -4680,7 +5306,6 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        // Progress bar row underneath buttons
         let bar_y = rect.bottom() - 16.0;
         let bar_left = cx - center_w * 0.5 + 42.0;
         let bar_right = cx + center_w * 0.5 - 42.0;
@@ -4731,7 +5356,6 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        // Right: Sound Only button + Cross (X) dismiss button
         let sound_btn = Rect::from_center_size(
             Pos2::new(rect.right() - 96.0, rect.center().y),
             vec2(96.0, 28.0),
@@ -4774,7 +5398,6 @@ impl<'a> ShellRenderer<'a> {
             };
         }
 
-        // Right: Cross (✕) dismiss button
         let close_btn = Rect::from_center_size(
             Pos2::new(rect.right() - 28.0, rect.center().y),
             vec2(28.0, 28.0),
@@ -4805,7 +5428,6 @@ impl<'a> ShellRenderer<'a> {
         }
     }
 
-    /// Render Popups (File, Sort, Filter, View, Overflow) and Tree Context Menu
     fn render_popups_and_context(
         &self,
         ui: &mut Ui,
@@ -4814,7 +5436,6 @@ impl<'a> ShellRenderer<'a> {
         history: &[HistoryEntry],
         action: &mut ShellAction,
     ) {
-        // Render Active Popup Menu
         if let Some(popup) = state.active_popup {
             let page_pad_x = if ui.ctx().content_rect().width() >= 1100.0 {
                 layout::PAGE_PAD_X_WIDE
@@ -4827,9 +5448,10 @@ impl<'a> ShellRenderer<'a> {
                 + layout::TOOLBAR_BTN_H;
             let right_x = ui.max_rect().max.x - page_pad_x;
             let menu_w = 200.0;
-            let is_titlebar_media_popup = state.selected_folder.is_none()
-                && matches!(state.selected_nav, NavItem::Home | NavItem::Library)
-                && matches!(popup, ActivePopupMenu::Sort | ActivePopupMenu::Filter);
+            let is_titlebar_media_popup = matches!(
+                popup,
+                ActivePopupMenu::Sort | ActivePopupMenu::Filter | ActivePopupMenu::SmallSearch
+            );
             let menu_pos = if is_titlebar_media_popup && state.titlebar_popup_anchor != Pos2::ZERO {
                 Pos2::new(
                     state.titlebar_popup_anchor.x.min(ui.max_rect().max.x - menu_w - 8.0),
@@ -4840,12 +5462,171 @@ impl<'a> ShellRenderer<'a> {
             };
 
             match popup {
+                ActivePopupMenu::Hamburger => {
+                    let h_w = 248.0;
+                    let row_h = 32.0;
+                    let entries: Vec<(&str, &str, u8)> = vec![
+                        ("folder", "Folders (This PC)", 0),
+                        ("check-square", "Favourites", 1),
+                        ("nav.library", "All Library", 2),
+                        ("folder-plus", "Playlists", 3),
+                        ("history", "History", 4),
+                        ("folder-open", "Folder Scans & Exclusions", 5),
+                    ];
+                    let menu_h = entries.len() as f32 * row_h + 16.0;
+                    let pos = if state.file_menu_pos != Pos2::ZERO {
+                        state.file_menu_pos
+                    } else {
+                        Pos2::new(ui.max_rect().min.x + 12.0, ui.max_rect().min.y + 56.0)
+                    };
+                    let menu_rect = Rect::from_min_size(pos, vec2(h_w, menu_h));
+                    let area_resp = egui::Area::new(ui.scope_id().with("hamburger_menu_pop"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(menu_rect.min)
+                        .show(ui.ctx(), |ui| {
+                            let (r, _) = ui.allocate_exact_size(menu_rect.size(), Sense::hover());
+                            ui.painter().rect(
+                                r,
+                                CornerRadius::same(12),
+                                self.tokens.chrome_bg,
+                                Stroke::new(1.0, self.tokens.divider),
+                                StrokeKind::Inside,
+                            );
+                            let mut ry = r.min.y + 8.0;
+                            for (ico, lbl, cmd_id) in entries {
+                                let ir = Rect::from_min_size(
+                                    Pos2::new(r.min.x + 8.0, ry),
+                                    vec2(h_w - 16.0, row_h),
+                                );
+                                let resp = ui.allocate_rect(ir, Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(ir, CornerRadius::same(8), self.tokens.hover_fill);
+                                }
+                                if resp.has_focus() {
+                                    ui.painter().rect_stroke(
+                                        ir,
+                                        CornerRadius::same(8),
+                                        Stroke::new(2.0, self.tokens.accent),
+                                        StrokeKind::Outside,
+                                    );
+                                }
+                                self.icons.paint_icon(
+                                    ui,
+                                    ico,
+                                    Rect::from_min_size(Pos2::new(ir.min.x + 10.0, ir.center().y - 8.0), vec2(16.0, 16.0)),
+                                    if resp.hovered() { self.tokens.accent } else { self.tokens.text_secondary },
+                                );
+                                ui.painter().text(
+                                    Pos2::new(ir.min.x + 34.0, ir.center().y),
+                                    Align2::LEFT_CENTER,
+                                    lbl,
+                                    FontId::proportional(13.0),
+                                    self.tokens.text_primary,
+                                );
+                                if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                                    match cmd_id {
+                                        0 => {
+                                            state.selected_nav = NavItem::Library;
+                                            state.library_subview = crate::shell_state::LibrarySubView::Folders;
+                                            state.selected_folder = None;
+                                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
+                                        }
+                                        1 => {
+                                            state.selected_nav = NavItem::Library;
+                                            state.library_subview = crate::shell_state::LibrarySubView::Favourites;
+                                            state.selected_folder = None;
+                                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+                                        }
+                                        2 => {
+                                            state.selected_nav = NavItem::Library;
+                                            state.library_subview = crate::shell_state::LibrarySubView::Category;
+                                            state.selected_folder = None;
+                                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+                                        }
+                                        3 => {
+                                            state.selected_nav = NavItem::Library;
+                                            state.library_subview = crate::shell_state::LibrarySubView::Category;
+                                            state.library_tab = crate::view_models::LibraryTab::Playlists;
+                                            state.selected_folder = None;
+                                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+                                        }
+                                        4 => {
+                                            state.selected_nav = NavItem::History;
+                                            state.selected_folder = None;
+                                            *action = ShellAction::SelectNav(NavItem::History);
+                                        }
+                                        _ => {
+                                            state.selected_nav = NavItem::Scans;
+                                            state.selected_folder = None;
+                                            *action = ShellAction::SelectNav(NavItem::Scans);
+                                        }
+                                    }
+                                    state.close_popup();
+                                }
+                                ry += row_h;
+                            }
+                        });
+                    if ui.input(|i| i.pointer.any_click())
+                        && !area_resp.response.contains_pointer()
+                        && ui.input(|i| {
+                            i.pointer
+                                .latest_pos()
+                                .is_none_or(|p| p.y >= state.file_menu_pos.y)
+                        })
+                    {
+                        state.close_popup();
+                    }
+                }
+                ActivePopupMenu::SmallSearch => {
+                    let s_w = 240.0;
+                    let pos = Pos2::new(
+                        menu_pos.x.min(ui.max_rect().max.x - s_w - 10.0),
+                        menu_pos.y,
+                    );
+                    let area_resp = egui::Area::new(ui.scope_id().with("small_search_pop"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(pos)
+                        .show(ui.ctx(), |ui| {
+                            egui::Frame::new()
+                                .fill(self.tokens.chrome_bg)
+                                .stroke(Stroke::new(1.0, self.tokens.accent))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    ui.set_width(s_w - 16.0);
+                                    let edit_id = ui.scope_id().with("small_search_edit");
+                                    if state.request_search_focus {
+                                        ui.memory_mut(|m| m.request_focus(edit_id));
+                                        state.request_search_focus = false;
+                                    }
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut state.search_query)
+                                            .id(edit_id)
+                                            .hint_text("Search library...")
+                                            .desired_width(s_w - 20.0),
+                                    );
+                                    state.search_focused = resp.has_focus();
+                                    if resp.gained_focus() || resp.changed() {
+                                        state.search_dropdown_dismissed = false;
+                                    }
+                                    if resp.changed() {
+                                        *action = ShellAction::Search(state.search_query.clone());
+                                    }
+                                });
+                        });
+                    if ui.input(|i| i.pointer.any_click())
+                        && !area_resp.response.contains_pointer()
+                        && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= pos.y))
+                    {
+                        state.close_popup();
+                    }
+                }
                 ActivePopupMenu::File => {
-                    let file_menu_w = 300.0;
+                    let file_menu_w = 290.0;
                     let row_h = 28.0;
                     let sep_h = 9.0;
-                    // 13 items + 2 separators
-                    let menu_h = 13.0 * row_h + 2.0 * sep_h + (dimensions::POPUP_PADDING * 2.0);
+                    let menu_h = 10.0 * row_h + 2.0 * sep_h + (dimensions::POPUP_PADDING * 2.0);
                     let menu_rect = Rect::from_min_size(state.file_menu_pos, vec2(file_menu_w, menu_h));
 
                     egui::Area::new(ui.scope_id().with("file_menu_popup"))
@@ -4881,7 +5662,7 @@ impl<'a> ShellRenderer<'a> {
                                 FileEntry::Item {
                                     label: "Open File...",
                                     shortcut: "Ctrl+O",
-                                    icon: Some("file-video"),
+                                    icon: Some("nav.select_media"),
                                     has_submenu: false,
                                     checked: false,
                                     cmd: Some(ShellAction::OpenFilePicker),
@@ -4889,7 +5670,7 @@ impl<'a> ShellRenderer<'a> {
                                 FileEntry::Item {
                                     label: "Open Multiple Files...",
                                     shortcut: "Ctrl+Shift+O",
-                                    icon: Some("file-video"),
+                                    icon: Some("nav.library"),
                                     has_submenu: false,
                                     checked: false,
                                     cmd: Some(ShellAction::OpenMultipleFilesPicker),
@@ -4903,33 +5684,44 @@ impl<'a> ShellRenderer<'a> {
                                     cmd: Some(ShellAction::OpenFolderPicker),
                                 },
                                 FileEntry::Item {
-                                    label: "Open Disc...",
-                                    shortcut: "Ctrl+D",
-                                    icon: None,
+                                    label: "Manage Folders...",
+                                    shortcut: "",
+                                    icon: Some("folder-plus"),
                                     has_submenu: false,
                                     checked: false,
-                                    cmd: Some(ShellAction::OpenDiscDialog),
+                                    cmd: Some(ShellAction::SelectNav(NavItem::Scans)),
                                 },
+                                FileEntry::Separator,
                                 FileEntry::Item {
                                     label: "Open Network Stream...",
                                     shortcut: "Ctrl+N",
-                                    icon: None,
+                                    icon: Some("nav.stream"),
                                     has_submenu: false,
                                     checked: false,
                                     cmd: Some(ShellAction::OpenNetworkStreamDialog),
                                 },
                                 FileEntry::Item {
-                                    label: "Open Capture Device...",
-                                    shortcut: "Ctrl+C",
-                                    icon: None,
+                                    label: "Share to Network...",
+                                    shortcut: "",
+                                    icon: Some("globe"),
                                     has_submenu: false,
                                     checked: false,
-                                    cmd: Some(ShellAction::OpenCaptureDeviceDialog),
+                                    cmd: Some(if let Some(ref f) = state.selected_folder {
+                                        ShellAction::QuickSharePath {
+                                            scope_kind: "folder".to_string(),
+                                            target_path: f.display().to_string(),
+                                        }
+                                    } else {
+                                        ShellAction::QuickSharePath {
+                                            scope_kind: "all".to_string(),
+                                            target_path: String::new(),
+                                        }
+                                    }),
                                 },
                                 FileEntry::Item {
-                                    label: "Open Location from clipboard",
+                                    label: "Open Location from Clipboard",
                                     shortcut: "Ctrl+V",
-                                    icon: None,
+                                    icon: Some("play"),
                                     has_submenu: false,
                                     checked: false,
                                     cmd: Some(ShellAction::OpenLocationFromClipboard),
@@ -4937,35 +5729,10 @@ impl<'a> ShellRenderer<'a> {
                                 FileEntry::Item {
                                     label: "Open Recent Media",
                                     shortcut: "",
-                                    icon: None,
+                                    icon: Some("history"),
                                     has_submenu: true,
                                     checked: false,
                                     cmd: None,
-                                },
-                                FileEntry::Separator,
-                                FileEntry::Item {
-                                    label: "Save Playlist to File...",
-                                    shortcut: "Ctrl+Y",
-                                    icon: None,
-                                    has_submenu: false,
-                                    checked: false,
-                                    cmd: Some(ShellAction::SavePlaylistToFile),
-                                },
-                                FileEntry::Item {
-                                    label: "Convert / Save...",
-                                    shortcut: "Ctrl+R",
-                                    icon: None,
-                                    has_submenu: false,
-                                    checked: false,
-                                    cmd: Some(ShellAction::ConvertSaveDialog),
-                                },
-                                FileEntry::Item {
-                                    label: "Stream...",
-                                    shortcut: "Ctrl+S",
-                                    icon: None,
-                                    has_submenu: false,
-                                    checked: false,
-                                    cmd: Some(ShellAction::StreamDialog),
                                 },
                                 FileEntry::Separator,
                                 FileEntry::Item {
@@ -4979,7 +5746,7 @@ impl<'a> ShellRenderer<'a> {
                                 FileEntry::Item {
                                     label: "Quit",
                                     shortcut: "Ctrl+Q",
-                                    icon: None,
+                                    icon: Some("close"),
                                     has_submenu: false,
                                     checked: false,
                                     cmd: Some(ShellAction::CloseWindow),
@@ -5092,7 +5859,6 @@ impl<'a> ShellRenderer<'a> {
                                 }
                             }
 
-                            // Render Recent Media Submenu
                             let mut sub_rect = Rect::NOTHING;
                             if state.recent_submenu_open {
                                 let sub_w = 280.0;
@@ -5189,322 +5955,215 @@ impl<'a> ShellRenderer<'a> {
                         });
                 }
                 ActivePopupMenu::Sort => {
-                    if state.selected_nav == NavItem::Library && state.selected_folder.is_none() {
-                        let lib_items = [
-                            (crate::view_models::SortOption::DateAddedDesc, "Recently added"),
-                            (crate::view_models::SortOption::TitleAsc, "Title A–Z"),
-                            (crate::view_models::SortOption::TitleDesc, "Title Z–A"),
-                            (crate::view_models::SortOption::YearDesc, "Year"),
-                        ];
-                        let menu_h = (lib_items.len() as f32 * dimensions::POPUP_ROW_HEIGHT)
-                            + (dimensions::POPUP_PADDING * 2.0);
-                        let menu_rect = Rect::from_min_size(menu_pos, vec2(menu_w, menu_h));
-
-                        ui.painter().rect_filled(
-                            menu_rect,
-                            CornerRadius::same(radii::PANELS),
-                            self.tokens.window_bg,
-                        );
-                        ui.painter().rect_stroke(
-                            menu_rect,
-                            CornerRadius::same(radii::PANELS),
-                            Stroke::new(1.0, self.tokens.divider),
-                            StrokeKind::Inside,
-                        );
-
-                        let mut item_y = menu_rect.min.y + dimensions::POPUP_PADDING;
-                        for (opt, label) in lib_items {
-                            let item_rect = Rect::from_min_size(
-                                Pos2::new(menu_rect.min.x + dimensions::POPUP_PADDING, item_y),
-                                vec2(
-                                    menu_w - (dimensions::POPUP_PADDING * 2.0),
-                                    dimensions::POPUP_ROW_HEIGHT,
-                                ),
-                            );
-                            let item_resp = ui.allocate_rect(item_rect, Sense::click());
-                            let is_active = state.library_sort == opt;
-
-                            if item_resp.hovered() {
-                                ui.painter().rect_filled(
-                                    item_rect,
-                                    CornerRadius::same(radii::CONTROLS),
-                                    self.tokens.hover_fill,
-                                );
-                            }
-                            if is_active {
-                                ui.painter().rect_filled(
-                                    item_rect,
-                                    CornerRadius::same(radii::CONTROLS),
-                                    self.tokens.selected_fill,
-                                );
-                                self.icons.paint_icon(
-                                    ui,
-                                    "check",
-                                    Rect::from_min_size(
-                                        Pos2::new(item_rect.min.x + 8.0, item_rect.center().y - 8.0),
-                                        vec2(16.0, 16.0),
-                                    ),
-                                    self.tokens.accent,
-                                );
-                            }
-
-                            ui.painter().text(
-                                Pos2::new(item_rect.min.x + 32.0, item_rect.center().y),
-                                Align2::LEFT_CENTER,
-                                label,
-                                FontId::proportional(typography::BODY),
-                                if is_active {
-                                    self.tokens.text_primary
-                                } else {
-                                    self.tokens.text_secondary
-                                },
-                            );
-
-                            if item_resp.clicked() {
-                                state.library_sort = opt;
-                                state.close_popup();
-                            }
-                            item_y += dimensions::POPUP_ROW_HEIGHT;
-                        }
-                    } else {
-                    let items = [
-                        (SortField::DateTaken, "Date taken"),
-                        (SortField::DateCreated, "Date created"),
-                        (SortField::DateModified, "Date modified"),
-                        (SortField::Name, "Name"),
+                    use crate::shell_state::ThisPcSortField;
+                    let sort_items = [
+                        (crate::view_models::SortOption::DateAddedDesc, SortField::DateCreated, ThisPcSortField::DateModified, false, "Recently added / Modified"),
+                        (crate::view_models::SortOption::TitleAsc, SortField::Name, ThisPcSortField::Name, true, "Name (A–Z)"),
+                        (crate::view_models::SortOption::TitleDesc, SortField::Name, ThisPcSortField::Name, false, "Name (Z–A)"),
+                        (crate::view_models::SortOption::DurationDesc, SortField::DateTaken, ThisPcSortField::Duration, false, "Length / Duration"),
+                        (crate::view_models::SortOption::FileSizeDesc, SortField::DateModified, ThisPcSortField::Size, false, "File size"),
                     ];
-                    let menu_h = ((items.len() + 2) as f32 * dimensions::POPUP_ROW_HEIGHT)
-                        + (dimensions::POPUP_PADDING * 2.0)
-                        + 1.0;
+                    let menu_w = 224.0;
+                    let menu_h = (sort_items.len() as f32 * dimensions::POPUP_ROW_HEIGHT)
+                        + (dimensions::POPUP_PADDING * 2.0);
                     let menu_rect = Rect::from_min_size(menu_pos, vec2(menu_w, menu_h));
+                    let pop_area = egui::Area::new(ui.scope_id().with("sort_popover_menu"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(menu_rect.min)
+                        .show(ui.ctx(), |ui| {
+                            let (r, _) = ui.allocate_exact_size(menu_rect.size(), Sense::hover());
+                            ui.painter().rect_filled(r, CornerRadius::same(12), self.tokens.chrome_bg);
+                            ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, self.tokens.divider), StrokeKind::Inside);
 
-                    // Background & border
-                    ui.painter().rect_filled(
-                        menu_rect,
-                        CornerRadius::same(radii::PANELS),
-                        self.tokens.window_bg,
-                    );
-                    ui.painter().rect_stroke(
-                        menu_rect,
-                        CornerRadius::same(radii::PANELS),
-                        Stroke::new(1.0, self.tokens.divider),
-                        StrokeKind::Inside,
-                    );
-
-                    let mut item_y = menu_rect.min.y + dimensions::POPUP_PADDING;
-                    for (field, label) in items {
-                        let item_rect = Rect::from_min_size(
-                            Pos2::new(menu_rect.min.x + dimensions::POPUP_PADDING, item_y),
-                            vec2(
-                                menu_w - (dimensions::POPUP_PADDING * 2.0),
-                                dimensions::POPUP_ROW_HEIGHT,
-                            ),
-                        );
-                        let item_resp = ui.allocate_rect(item_rect, Sense::click());
-                        let is_active = state.sort_choice.field == field;
-
-                        if item_resp.hovered() {
-                            ui.painter().rect_filled(
-                                item_rect,
-                                CornerRadius::same(radii::CONTROLS),
-                                self.tokens.hover_fill,
-                            );
-                        }
-                        if is_active {
-                            ui.painter().rect_filled(
-                                item_rect,
-                                CornerRadius::same(radii::CONTROLS),
-                                self.tokens.selected_fill,
-                            );
-                            self.icons.paint_icon(
-                                ui,
-                                "check",
-                                Rect::from_min_size(
-                                    Pos2::new(item_rect.min.x + 8.0, item_rect.center().y - 8.0),
-                                    vec2(16.0, 16.0),
-                                ),
-                                self.tokens.accent,
-                            );
-                        }
-
-                        ui.painter().text(
-                            Pos2::new(item_rect.min.x + 32.0, item_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            label,
-                            FontId::proportional(typography::BODY),
-                            if is_active {
-                                self.tokens.text_primary
-                            } else {
-                                self.tokens.text_secondary
-                            },
-                        );
-
-                        if item_resp.clicked() {
-                            state.sort_choice.field = field;
-                            state.close_popup();
-                        }
-                        item_y += dimensions::POPUP_ROW_HEIGHT;
+                            let mut item_y = r.min.y + dimensions::POPUP_PADDING;
+                            for (lib_opt, fld_opt, pc_opt, asc, label) in sort_items {
+                                let item_rect = Rect::from_min_size(
+                                    Pos2::new(r.min.x + dimensions::POPUP_PADDING, item_y),
+                                    vec2(menu_w - dimensions::POPUP_PADDING * 2.0, dimensions::POPUP_ROW_HEIGHT),
+                                );
+                                let item_resp = ui.allocate_rect(item_rect, Sense::click());
+                                let is_active = state.library_sort == lib_opt
+                                    || (state.library_sort == crate::view_models::SortOption::RecentlyAdded
+                                        && lib_opt == crate::view_models::SortOption::DateAddedDesc);
+                                if item_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(item_rect, CornerRadius::same(8), self.tokens.hover_fill);
+                                }
+                                if item_resp.has_focus() {
+                                    ui.painter().rect_stroke(item_rect, CornerRadius::same(8), Stroke::new(2.0, self.tokens.accent), StrokeKind::Outside);
+                                }
+                                if is_active {
+                                    ui.painter().rect_filled(item_rect, CornerRadius::same(8), self.tokens.soft_accent);
+                                    self.icons.paint_icon(
+                                        ui,
+                                        "check",
+                                        Rect::from_min_size(Pos2::new(item_rect.min.x + 8.0, item_rect.center().y - 7.0), vec2(14.0, 14.0)),
+                                        self.tokens.accent,
+                                    );
+                                }
+                                ui.painter().text(
+                                    Pos2::new(item_rect.min.x + 30.0, item_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    label,
+                                    FontId::proportional(13.0),
+                                    if is_active { self.tokens.text_primary } else { self.tokens.text_secondary },
+                                );
+                                if item_resp.clicked() || (item_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                                    state.library_sort = lib_opt;
+                                    state.sort_choice.field = fld_opt;
+                                    state.sort_choice.ascending = asc;
+                                    state.this_pc_sort = pc_opt;
+                                    state.this_pc_sort_asc = asc;
+                                    state.close_popup();
+                                }
+                                item_y += dimensions::POPUP_ROW_HEIGHT;
+                            }
+                        });
+                    let opened_this_frame = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(egui::Id::new("valor_popup_opened_this_frame")))
+                        .unwrap_or(false);
+                    if !opened_this_frame
+                        && ui.input(|i| i.pointer.any_click())
+                        && !pop_area.response.contains_pointer()
+                        && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= dimensions::TITLEBAR_HEIGHT))
+                    {
+                        state.close_popup();
                     }
-                    ui.painter().hline(
-                        (menu_rect.min.x + 8.0)..=(menu_rect.max.x - 8.0),
-                        item_y,
-                        Stroke::new(1.0, self.tokens.divider),
-                    );
-                    item_y += 2.0;
-                    for (ascending, label, icon) in [
-                        (true, "Ascending", "arrow-up"),
-                        (false, "Descending", "arrow-down"),
-                    ] {
-                        let item_rect = Rect::from_min_size(
-                            Pos2::new(menu_rect.min.x + 8.0, item_y),
-                            vec2(menu_w - 16.0, dimensions::POPUP_ROW_HEIGHT),
-                        );
-                        let response = ui.allocate_rect(item_rect, Sense::click());
-                        let selected = state.sort_choice.ascending == ascending;
-                        if response.hovered() {
-                            ui.painter().rect_filled(
-                                item_rect,
-                                CornerRadius::same(radii::CONTROLS),
-                                self.tokens.hover_fill,
-                            );
-                        }
-                        self.icons.paint_icon(
-                            ui,
-                            icon,
-                            Rect::from_center_size(
-                                Pos2::new(item_rect.min.x + 16.0, item_rect.center().y),
-                                vec2(16.0, 16.0),
-                            ),
-                            if selected {
-                                self.tokens.accent
-                            } else {
-                                self.tokens.text_secondary
-                            },
-                        );
-                        ui.painter().text(
-                            Pos2::new(item_rect.min.x + 32.0, item_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            label,
-                            FontId::proportional(typography::BODY),
-                            self.tokens.text_secondary,
-                        );
-                        if response.clicked() {
-                            state.sort_choice.ascending = ascending;
-                            state.close_popup();
-                        }
-                        item_y += dimensions::POPUP_ROW_HEIGHT;
-                    }
-                    }
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("valor_popup_opened_this_frame"), false);
+                    });
                 }
                 ActivePopupMenu::Filter => {
-                    let items = [
-                        (ProgressFilter::All, "All videos"),
+                    let res_items = [
+                        (crate::view_models::ResolutionFilter::All, "All resolutions"),
+                        (crate::view_models::ResolutionFilter::Res4K, "4K UHD"),
+                        (crate::view_models::ResolutionFilter::Res1080p, "1080p HD"),
+                        (crate::view_models::ResolutionFilter::Res720p, "720p"),
+                    ];
+                    let prog_items = [
+                        (ProgressFilter::All, "All watched states"),
                         (ProgressFilter::InProgress, "In progress"),
                         (ProgressFilter::Unwatched, "Unwatched"),
                         (ProgressFilter::Watched, "Watched"),
                     ];
-                    let menu_h = ((items.len() + 1) as f32 * dimensions::POPUP_ROW_HEIGHT)
-                        + (dimensions::POPUP_PADDING * 2.0)
-                        + 1.0;
-                    let menu_rect = Rect::from_min_size(menu_pos, vec2(menu_w, menu_h));
+                    let f_w = 224.0;
+                    let pos = Pos2::new(menu_pos.x.min(ui.max_rect().max.x - f_w - 8.0), menu_pos.y);
+                    let row_h = 30.0;
+                    let total_rows = res_items.len() + 1 + prog_items.len() + 3;
+                    let menu_h = total_rows as f32 * row_h + 44.0;
+                    let pop_area = egui::Area::new(ui.scope_id().with("filter_popover_menu"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(pos)
+                        .show(ui.ctx(), |ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(f_w, menu_h), Sense::hover());
+                            ui.painter().rect_filled(r, CornerRadius::same(12), self.tokens.chrome_bg);
+                            ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, self.tokens.divider), StrokeKind::Inside);
 
-                    ui.painter().rect_filled(
-                        menu_rect,
-                        CornerRadius::same(radii::PANELS),
-                        self.tokens.window_bg,
-                    );
-                    ui.painter().rect_stroke(
-                        menu_rect,
-                        CornerRadius::same(radii::PANELS),
-                        Stroke::new(1.0, self.tokens.divider),
-                        StrokeKind::Inside,
-                    );
+                            let mut y = r.min.y + 8.0;
+                            let draw_opt = |ui: &mut Ui, lbl: &str, active: bool, y_pos: &mut f32| -> bool {
+                                let ir = Rect::from_min_size(Pos2::new(r.min.x + 8.0, *y_pos), vec2(f_w - 16.0, row_h));
+                                let resp = ui.allocate_rect(ir, Sense::click());
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(ir, CornerRadius::same(7), self.tokens.hover_fill);
+                                }
+                                if active {
+                                    ui.painter().rect_filled(ir, CornerRadius::same(7), self.tokens.soft_accent);
+                                    self.icons.paint_icon(
+                                        ui,
+                                        "check",
+                                        Rect::from_min_size(Pos2::new(ir.min.x + 8.0, ir.center().y - 7.0), vec2(14.0, 14.0)),
+                                        self.tokens.accent,
+                                    );
+                                }
+                                ui.painter().text(
+                                    Pos2::new(ir.min.x + 28.0, ir.center().y),
+                                    Align2::LEFT_CENTER,
+                                    lbl,
+                                    FontId::proportional(12.5),
+                                    if active { self.tokens.text_primary } else { self.tokens.text_secondary },
+                                );
+                                *y_pos += row_h;
+                                resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                            };
 
-                    let mut item_y = menu_rect.min.y + dimensions::POPUP_PADDING;
-                    for (prog, label) in items {
-                        let item_rect = Rect::from_min_size(
-                            Pos2::new(menu_rect.min.x + dimensions::POPUP_PADDING, item_y),
-                            vec2(
-                                menu_w - (dimensions::POPUP_PADDING * 2.0),
-                                dimensions::POPUP_ROW_HEIGHT,
-                            ),
-                        );
-                        let item_resp = ui.allocate_rect(item_rect, Sense::click());
-                        let is_active = state.filter_choice.progress == prog;
-
-                        if item_resp.hovered() {
-                            ui.painter().rect_filled(
-                                item_rect,
-                                CornerRadius::same(radii::CONTROLS),
-                                self.tokens.hover_fill,
-                            );
-                        }
-                        if is_active {
-                            ui.painter().rect_filled(
-                                item_rect,
-                                CornerRadius::same(radii::CONTROLS),
-                                self.tokens.selected_fill,
-                            );
-                            self.icons.paint_icon(
+                            for (rf, lbl) in res_items {
+                                if draw_opt(ui, lbl, state.filter_choice.resolution == rf, &mut y) {
+                                    state.filter_choice.resolution = rf;
+                                }
+                            }
+                            if draw_opt(ui, "HDR only", state.filter_choice.hdr_only, &mut y) {
+                                state.filter_choice.hdr_only = !state.filter_choice.hdr_only;
+                            }
+                            y += 4.0;
+                            ui.painter().hline((r.min.x + 10.0)..=(r.max.x - 10.0), y, Stroke::new(1.0, self.tokens.divider));
+                            y += 6.0;
+                            for (pf, lbl) in prog_items {
+                                if draw_opt(ui, lbl, state.filter_choice.progress == pf, &mut y) {
+                                    state.filter_choice.progress = pf;
+                                    state.library_filter = match pf {
+                                        ProgressFilter::All => crate::view_models::FilterPill::All,
+                                        ProgressFilter::InProgress => crate::view_models::FilterPill::InProgress,
+                                        ProgressFilter::Unwatched => crate::view_models::FilterPill::Unwatched,
+                                        ProgressFilter::Watched => crate::view_models::FilterPill::Watched,
+                                    };
+                                }
+                            }
+                            y += 4.0;
+                            ui.painter().hline((r.min.x + 10.0)..=(r.max.x - 10.0), y, Stroke::new(1.0, self.tokens.divider));
+                            y += 6.0;
+                            if draw_opt(
                                 ui,
-                                "check",
-                                Rect::from_min_size(
-                                    Pos2::new(item_rect.min.x + 8.0, item_rect.center().y - 8.0),
-                                    vec2(16.0, 16.0),
-                                ),
-                                self.tokens.accent,
-                            );
-                        }
-
-                        ui.painter().text(
-                            Pos2::new(item_rect.min.x + 32.0, item_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            label,
-                            FontId::proportional(typography::BODY),
-                            if is_active {
-                                self.tokens.text_primary
-                            } else {
-                                self.tokens.text_secondary
-                            },
-                        );
-
-                        if item_resp.clicked() {
-                            state.filter_choice.progress = prog;
-                            state.close_popup();
-                        }
-                        item_y += dimensions::POPUP_ROW_HEIGHT;
-                    }
-                    ui.painter().hline(
-                        (menu_rect.min.x + 8.0)..=(menu_rect.max.x - 8.0),
-                        item_y,
-                        Stroke::new(1.0, self.tokens.divider),
-                    );
-                    let clear_rect = Rect::from_min_size(
-                        Pos2::new(menu_rect.min.x + 8.0, item_y + 2.0),
-                        vec2(menu_w - 16.0, dimensions::POPUP_ROW_HEIGHT),
-                    );
-                    let clear_response = ui.allocate_rect(clear_rect, Sense::click());
-                    if clear_response.hovered() {
-                        ui.painter().rect_filled(
-                            clear_rect,
-                            CornerRadius::same(radii::CONTROLS),
-                            self.tokens.hover_fill,
-                        );
-                    }
-                    ui.painter().text(
-                        clear_rect.left_center() + vec2(8.0, 0.0),
-                        Align2::LEFT_CENTER,
-                        "Clear filters",
-                        FontId::proportional(typography::BODY),
-                        self.tokens.text_secondary,
-                    );
-                    if clear_response.clicked() {
-                        state.filter_choice.progress = ProgressFilter::All;
+                                if state.select_mode { "Exit Select Mode" } else { "Select items" },
+                                state.select_mode,
+                                &mut y,
+                            ) {
+                                state.select_mode = !state.select_mode;
+                                if !state.select_mode {
+                                    state.selected_media.clear();
+                                }
+                                state.close_popup();
+                            }
+                            if draw_opt(ui, "Rescan library", false, &mut y) {
+                                *action = ShellAction::ScanAllFolders;
+                                state.close_popup();
+                            }
+                            if draw_opt(ui, "Clear filters", false, &mut y) {
+                                state.filter_choice = crate::shell_state::FilterChoice::default();
+                                state.library_filter = crate::view_models::FilterPill::All;
+                                state.close_popup();
+                            }
+                        });
+                    let opened_this_frame = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<bool>(egui::Id::new("valor_popup_opened_this_frame")))
+                        .unwrap_or(false);
+                    if !opened_this_frame
+                        && ui.input(|i| i.pointer.any_click())
+                        && !pop_area.response.contains_pointer()
+                        && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= dimensions::TITLEBAR_HEIGHT))
+                    {
                         state.close_popup();
                     }
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("valor_popup_opened_this_frame"), false);
+                    });
                 }
                 ActivePopupMenu::View => {
-                    let items = ["River", "Square", "Small", "Medium", "Large"];
+                    use crate::shell_state::ThisPcViewMode;
+                    let this_pc_active: bool = ui
+                        .ctx()
+                        .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
+                        .unwrap_or(false)
+                        || (state.selected_nav == NavItem::Library
+                            && (state.library_subview == crate::shell_state::LibrarySubView::Folders
+                                || state.selected_folder.is_some()));
+                    let items: Vec<&str> = if this_pc_active {
+                        vec!["Details", "Icons", "Columns", "Tiles"]
+                    } else {
+                        vec!["River", "Square", "Small", "Medium", "Large"]
+                    };
                     let menu_h = (items.len() as f32 * dimensions::POPUP_ROW_HEIGHT)
                         + (dimensions::POPUP_PADDING * 2.0);
                     let menu_rect = Rect::from_min_size(menu_pos, vec2(menu_w, menu_h));
@@ -5531,12 +6190,21 @@ impl<'a> ShellRenderer<'a> {
                             ),
                         );
                         let item_resp = ui.allocate_rect(item_rect, Sense::click());
-                        let is_active = match index {
-                            0 => state.gallery_layout == GalleryLayout::River,
-                            1 => state.gallery_layout == GalleryLayout::Square,
-                            2 => state.tile_size == TileSize::Small,
-                            3 => state.tile_size == TileSize::Medium,
-                            _ => state.tile_size == TileSize::Large,
+                        let is_active = if this_pc_active {
+                            match index {
+                                0 => state.this_pc_view == ThisPcViewMode::Details,
+                                1 => state.this_pc_view == ThisPcViewMode::Icons,
+                                2 => state.this_pc_view == ThisPcViewMode::Columns,
+                                _ => state.this_pc_view == ThisPcViewMode::Tiles,
+                            }
+                        } else {
+                            match index {
+                                0 => state.gallery_layout == GalleryLayout::River,
+                                1 => state.gallery_layout == GalleryLayout::Square,
+                                2 => state.tile_size == TileSize::Small,
+                                3 => state.tile_size == TileSize::Medium,
+                                _ => state.tile_size == TileSize::Large,
+                            }
                         };
 
                         if item_resp.hovered() {
@@ -5576,12 +6244,27 @@ impl<'a> ShellRenderer<'a> {
                         );
 
                         if item_resp.clicked() {
-                            match index {
-                                0 => state.gallery_layout = GalleryLayout::River,
-                                1 => state.gallery_layout = GalleryLayout::Square,
-                                2 => state.tile_size = TileSize::Small,
-                                3 => state.tile_size = TileSize::Medium,
-                                _ => state.tile_size = TileSize::Large,
+                            if this_pc_active {
+                                state.this_pc_view = match index {
+                                    0 => {
+                                        state.library_view = crate::view_models::ViewMode::List;
+                                        ThisPcViewMode::Details
+                                    }
+                                    1 => {
+                                        state.library_view = crate::view_models::ViewMode::Grid;
+                                        ThisPcViewMode::Icons
+                                    }
+                                    2 => ThisPcViewMode::Columns,
+                                    _ => ThisPcViewMode::Tiles,
+                                };
+                            } else {
+                                match index {
+                                    0 => state.gallery_layout = GalleryLayout::River,
+                                    1 => state.gallery_layout = GalleryLayout::Square,
+                                    2 => state.tile_size = TileSize::Small,
+                                    3 => state.tile_size = TileSize::Medium,
+                                    _ => state.tile_size = TileSize::Large,
+                                }
                             }
                             state.close_popup();
                         }
@@ -5605,42 +6288,63 @@ impl<'a> ShellRenderer<'a> {
                         StrokeKind::Inside,
                     );
 
-                    let item1_rect = Rect::from_min_size(
-                        Pos2::new(
-                            menu_rect.min.x + dimensions::POPUP_PADDING,
-                            menu_rect.min.y + dimensions::POPUP_PADDING,
-                        ),
-                        vec2(
-                            menu_w - (dimensions::POPUP_PADDING * 2.0),
-                            dimensions::POPUP_ROW_HEIGHT,
-                        ),
-                    );
-                    let item1_resp = ui.allocate_rect(item1_rect, Sense::click());
-                    if item1_resp.hovered() {
-                        ui.painter().rect_filled(
-                            item1_rect,
-                            CornerRadius::same(radii::CONTROLS),
-                            self.tokens.hover_fill,
+                    for (idx, lbl) in ["Rescan all", "Share to Network…"].into_iter().enumerate() {
+                        let item_rect = Rect::from_min_size(
+                            Pos2::new(
+                                menu_rect.min.x + dimensions::POPUP_PADDING,
+                                menu_rect.min.y
+                                    + dimensions::POPUP_PADDING
+                                    + idx as f32 * dimensions::POPUP_ROW_HEIGHT,
+                            ),
+                            vec2(
+                                menu_w - (dimensions::POPUP_PADDING * 2.0),
+                                dimensions::POPUP_ROW_HEIGHT,
+                            ),
                         );
-                    }
-                    ui.painter().text(
-                        Pos2::new(item1_rect.min.x + 12.0, item1_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        "Rescan all",
-                        FontId::proportional(typography::BODY),
-                        self.tokens.text_primary,
-                    );
-                    if item1_resp.clicked() {
-                        state.close_popup();
+                        let item_resp = ui.allocate_rect(item_rect, Sense::click());
+                        if item_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            ui.painter().rect_filled(
+                                item_rect,
+                                CornerRadius::same(radii::CONTROLS),
+                                self.tokens.hover_fill,
+                            );
+                        }
+                        ui.painter().text(
+                            Pos2::new(item_rect.min.x + 12.0, item_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            lbl,
+                            FontId::proportional(typography::BODY),
+                            self.tokens.text_primary,
+                        );
+                        if item_resp.clicked() {
+                            if idx == 0 {
+                                *action = ShellAction::ScanAllFolders;
+                            } else if let Some(ref folder) = state.selected_folder {
+                                *action = ShellAction::QuickSharePath {
+                                    scope_kind: "folder".to_string(),
+                                    target_path: folder.display().to_string(),
+                                };
+                            } else {
+                                *action = ShellAction::QuickSharePath {
+                                    scope_kind: "all".to_string(),
+                                    target_path: String::new(),
+                                };
+                            }
+                            state.close_popup();
+                        }
                     }
                 }
             }
         }
 
-        // Render Folder Context Menu if open
         if let Some(ctx_menu) = state.context_menu.clone() {
-            let menu_w = 210.0;
-            let mut items = vec![("Scan this folder", 1), ("Open in Explorer", 2)];
+            let menu_w = 216.0;
+            let mut items = vec![
+                ("Scan this folder", 1),
+                ("Share to Network…", 5),
+                ("Open in Explorer", 2),
+            ];
             if ctx_menu.is_root {
                 items.push(("Remove from library", 3));
             } else {
@@ -5673,6 +6377,7 @@ impl<'a> ShellRenderer<'a> {
                 );
                 let item_resp = ui.allocate_rect(item_rect, Sense::click());
                 if item_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     ui.painter().rect_filled(
                         item_rect,
                         CornerRadius::same(radii::CONTROLS),
@@ -5691,228 +6396,4667 @@ impl<'a> ShellRenderer<'a> {
                     match id {
                         1 => *action = ShellAction::ScanFolder(ctx_menu.path.clone()),
                         2 => *action = ShellAction::OpenInExplorer(ctx_menu.path.clone()),
-                        3 => {
-                            *action = ShellAction::RemoveFolder(ctx_menu.path.clone());
-                        }
+                        3 => *action = ShellAction::RemoveFolder(ctx_menu.path.clone()),
                         4 => *action = ShellAction::ExcludeSubfolder(ctx_menu.path.clone()),
+                        5 => {
+                            *action = ShellAction::QuickSharePath {
+                                scope_kind: "folder".to_string(),
+                                target_path: ctx_menu.path.display().to_string(),
+                            };
+                        }
                         _ => {}
                     }
                     state.context_menu = None;
                 }
                 item_y += dimensions::POPUP_ROW_HEIGHT;
             }
+            if ui.input(|i| i.pointer.any_click())
+                && !ui
+                    .input(|i| i.pointer.latest_pos())
+                    .is_some_and(|p| menu_rect.contains(p))
+            {
+                state.context_menu = None;
+            }
         }
     }
 
-    fn render_theme_modal(&self, ui: &mut Ui, window_rect: Rect, state: &mut ShellState) {
-        let modal_w = (window_rect.width() - 48.0).clamp(320.0, 640.0);
-        let modal_h = (window_rect.height() - 64.0).clamp(320.0, 480.0);
-        let modal_rect = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
+    fn render_share_modal(
+        &self,
+        ui: &mut Ui,
+        window_rect: Rect,
+        state: &mut ShellState,
+        action: &mut ShellAction,
+    ) {
+        let Some(mut modal) = state.share_modal.clone() else {
+            return;
+        };
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            state.share_modal = None;
+            return;
+        }
+        let backdrop_r = window_rect;
+        let bg_resp = ui.allocate_rect(backdrop_r, Sense::click());
+        ui.painter()
+            .rect_filled(backdrop_r, CornerRadius::ZERO, Color32::from_black_alpha(165));
 
-        egui::Area::new(ui.scope_id().with("theme_central_modal"))
+        let mw = (window_rect.width() - 32.0).clamp(320.0, 460.0);
+        let mh = if modal.access == "password" { 456.0 } else { 360.0 };
+        let modal_rect = Rect::from_center_size(window_rect.center(), vec2(mw, mh));
+        let mut keep_open = true;
+
+        egui::Area::new(ui.scope_id().with("valor_direct_share_modal"))
             .order(egui::Order::Foreground)
-            .fixed_pos(window_rect.min)
+            .fixed_pos(modal_rect.min)
             .show(ui.ctx(), |ui| {
-                // Dimmed backdrop covering the window; clicking outside the card closes the modal
-                let backdrop_resp = ui.allocate_rect(window_rect, Sense::click());
-                ui.painter().rect_filled(
-                    window_rect,
-                    CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(0, 0, 0, 150),
-                );
-                if backdrop_resp.clicked() {
-                    if let Some(pos) = backdrop_resp.interact_pointer_pos() {
-                        if !modal_rect.contains(pos) {
-                            state.theme_modal_open = false;
-                            return;
-                        }
-                    }
-                }
-
-                // Modal card
-                ui.painter().rect(
-                    modal_rect,
-                    CornerRadius::same(12),
-                    self.tokens.window_bg,
-                    Stroke::new(1.0, self.tokens.divider_strong),
-                    StrokeKind::Inside,
-                );
-
-                // Header
-                let header_h = 54.0;
-                ui.painter().text(
-                    Pos2::new(modal_rect.min.x + 20.0, modal_rect.min.y + 22.0),
-                    Align2::LEFT_CENTER,
-                    "Themes",
-                    FontId::proportional(16.0),
-                    self.tokens.text_primary,
-                );
-                ui.painter().text(
-                    Pos2::new(modal_rect.min.x + 20.0, modal_rect.min.y + 40.0),
-                    Align2::LEFT_CENTER,
-                    "Choose a color theme and optional accent override",
-                    FontId::proportional(11.5),
-                    self.tokens.text_secondary,
-                );
-                let close_btn = Rect::from_min_size(
-                    Pos2::new(modal_rect.max.x - 42.0, modal_rect.min.y + 13.0),
-                    vec2(28.0, 28.0),
-                );
-                let close_resp = ui.allocate_rect(close_btn, Sense::click()).on_hover_text("Close");
-                if close_resp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    ui.painter().rect_filled(
-                        close_btn,
-                        CornerRadius::same(radii::CONTROLS),
-                        self.tokens.hover_fill,
-                    );
-                }
-                let cmid = close_btn.center();
-                let c_col = if close_resp.hovered() {
-                    self.tokens.text_primary
-                } else {
-                    self.tokens.text_secondary
-                };
-                ui.painter().line_segment([cmid + vec2(-5.0, -5.0), cmid + vec2(5.0, 5.0)], Stroke::new(1.3, c_col));
-                ui.painter().line_segment([cmid + vec2(5.0, -5.0), cmid + vec2(-5.0, 5.0)], Stroke::new(1.3, c_col));
-                if close_resp.clicked() {
-                    state.theme_modal_open = false;
-                    return;
-                }
-
-                ui.painter().hline(
-                    (modal_rect.min.x + 1.0)..=(modal_rect.max.x - 1.0),
-                    modal_rect.min.y + header_h,
-                    Stroke::new(1.0, self.tokens.divider),
-                );
-
-                // Body
-                let body_rect = Rect::from_min_max(
-                    Pos2::new(modal_rect.min.x + 20.0, modal_rect.min.y + header_h + 14.0),
-                    Pos2::new(modal_rect.max.x - 20.0, modal_rect.max.y - 16.0),
-                );
-                let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
-                body_ui.set_clip_rect(body_rect);
-                egui::ScrollArea::vertical()
-                    .id_salt("theme_modal_scroll")
-                    .show(&mut body_ui, |ui| {
-                        let themes = [
-                            ("cnx", "CnX", Color32::from_rgb(26, 22, 19), Color32::from_rgb(235, 140, 52)),
-                            ("cloudflare-docs", "Cloudflare Docs", Color32::from_rgb(13, 17, 23), Color32::from_rgb(47, 129, 247)),
-                            ("oled-black", "OLED Super Black", Color32::BLACK, Color32::from_rgb(246, 130, 31)),
-                            ("github-midnight", "GitHub Midnight", Color32::from_rgb(13, 17, 23), Color32::from_rgb(31, 111, 235)),
-                            ("vlc", "VLC Classic", Color32::from_rgb(37, 37, 38), Color32::from_rgb(255, 136, 0)),
-                            ("netflix", "Netflix", Color32::from_rgb(20, 20, 20), Color32::from_rgb(229, 9, 20)),
-                            ("youtube", "YouTube Player", Color32::from_rgb(15, 15, 15), Color32::from_rgb(62, 166, 255)),
-                            ("valor-purple", "Obsidian Violet", Color32::from_rgb(16, 16, 16), Color32::from_rgb(168, 85, 247)),
-                            ("cyber-crimson", "Cyber Crimson", Color32::from_rgb(12, 10, 15), Color32::from_rgb(244, 63, 94)),
-                            ("emerald-studio", "Emerald Studio", Color32::from_rgb(11, 17, 14), Color32::from_rgb(16, 185, 129)),
-                        ];
-                        ui.label(
-                            egui::RichText::new("COLOR THEMES")
-                                .size(11.0)
-                                .strong()
-                                .color(self.tokens.text_tertiary),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                            for (id, label, bg_col, accent_col) in themes {
-                                let active = state.settings.skin_id == id;
-                                let (card_rect, resp) = ui.allocate_exact_size(vec2(188.0, 62.0), Sense::click());
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                ui.painter().rect(
-                                    card_rect,
-                                    CornerRadius::same(8),
-                                    if active { self.tokens.selected_fill } else { bg_col },
-                                    Stroke::new(
-                                        if active { 2.0 } else { 1.0 },
-                                        if active { accent_col } else if resp.hovered() { self.tokens.text_secondary } else { self.tokens.divider },
-                                    ),
-                                    StrokeKind::Inside,
-                                );
-                                let swatch = Rect::from_min_size(
-                                    Pos2::new(card_rect.left() + 12.0, card_rect.center().y - 9.0),
-                                    vec2(18.0, 18.0),
-                                );
-                                ui.painter().rect_filled(swatch, CornerRadius::same(4), accent_col);
-                                ui.painter().text(
-                                    Pos2::new(swatch.right() + 10.0, card_rect.center().y - 7.0),
-                                    Align2::LEFT_CENTER,
-                                    label,
-                                    FontId::proportional(12.5),
-                                    self.tokens.text_primary,
-                                );
-                                ui.painter().text(
-                                    Pos2::new(swatch.right() + 10.0, card_rect.center().y + 8.0),
-                                    Align2::LEFT_CENTER,
-                                    if active { "Active" } else { "Click to apply" },
-                                    FontId::proportional(10.5),
-                                    if active { accent_col } else { self.tokens.text_tertiary },
-                                );
-                                if resp.clicked() {
-                                    state.settings.skin_id = id.to_string();
-                                    state.settings.accent_color.clear();
-                                    let _ = state.settings.save();
-                                }
-                            }
-                        });
-                        ui.add_space(16.0);
-                        ui.label(
-                            egui::RichText::new("ACCENT COLOR OVERRIDE")
-                                .size(11.0)
-                                .strong()
-                                .color(self.tokens.text_tertiary),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            for (hex, name, col) in [
-                                ("#2F81F7", "Cloudflare Blue", Color32::from_rgb(47, 129, 247)),
-                                ("#1F6FEB", "GitHub Blue", Color32::from_rgb(31, 111, 235)),
-                                ("#10B981", "Emerald", Color32::from_rgb(16, 185, 129)),
-                                ("#A855F7", "Violet", Color32::from_rgb(168, 85, 247)),
-                                ("#F43F5E", "Crimson", Color32::from_rgb(244, 63, 94)),
-                                ("#F6821F", "Amber", Color32::from_rgb(246, 130, 31)),
-                            ] {
-                                let is_cur = state.settings.accent_color.eq_ignore_ascii_case(hex);
+                egui::Frame::new()
+                    .fill(self.tokens.window_bg)
+                    .stroke(Stroke::new(1.0, self.tokens.divider))
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(20.0)
+                    .show(ui, |ui| {
+                        ui.set_width(mw - 40.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("Share to Local Network")
+                                    .size(17.0)
+                                    .strong()
+                                    .color(self.tokens.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new(format!("■  {name}"))
-                                                .size(12.0)
-                                                .color(if is_cur { Color32::WHITE } else { self.tokens.text_primary }),
+                                            egui::RichText::new("✕")
+                                                .size(13.0)
+                                                .color(self.tokens.text_secondary),
                                         )
-                                        .fill(if is_cur { col } else { self.tokens.card_fill })
-                                        .stroke(Stroke::new(1.0, if is_cur { col } else { self.tokens.divider }))
+                                        .fill(self.tokens.field_fill)
                                         .corner_radius(CornerRadius::same(6)),
                                     )
                                     .clicked()
                                 {
-                                    state.settings.accent_color = hex.to_string();
-                                    let _ = state.settings.save();
+                                    keep_open = false;
+                                }
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Share directly over LAN using X25519 + ChaCha20-Poly1305 & PBKDF2-HMAC-SHA256.",
+                            )
+                            .size(11.5)
+                            .color(self.tokens.text_secondary),
+                        );
+                        ui.add_space(12.0);
+
+                        let target_name = if modal.scope_kind == "all" {
+                            "Entire Library".to_string()
+                        } else if modal.target_path.trim().is_empty() {
+                            "Selected path".to_string()
+                        } else {
+                            std::path::Path::new(&modal.target_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| modal.target_path.clone())
+                        };
+                        let scope_badge = match modal.scope_kind.as_str() {
+                            "item" => "Single File",
+                            "folder" => "Folder Tree",
+                            _ => "All Media",
+                        };
+                        egui::Frame::new()
+                            .fill(self.tokens.chrome_bg)
+                            .stroke(Stroke::new(1.0, self.tokens.divider))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(scope_badge.to_uppercase())
+                                            .size(10.5)
+                                            .strong()
+                                            .color(self.tokens.accent),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(&target_name)
+                                            .size(13.0)
+                                            .strong()
+                                            .color(self.tokens.text_primary),
+                                    );
+                                });
+                                if !modal.target_path.is_empty() {
+                                    let clip = crate::ui_helpers::truncate_text_exact(
+                                        ui.painter(),
+                                        &modal.target_path,
+                                        FontId::proportional(11.0),
+                                        mw - 76.0,
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(clip)
+                                            .size(11.0)
+                                            .color(self.tokens.text_muted),
+                                    );
+                                }
+                            });
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new("Access Control")
+                                .size(12.0)
+                                .strong()
+                                .color(self.tokens.text_secondary),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            for (val, lbl) in [
+                                ("open", "Open (Anyone on LAN)"),
+                                ("password", "Password Protected (Encrypted)"),
+                            ] {
+                                let sel = modal.access == val;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(lbl).size(12.0).color(if sel {
+                                                Color32::WHITE
+                                            } else {
+                                                self.tokens.text_secondary
+                                            }),
+                                        )
+                                        .fill(if sel {
+                                            self.tokens.accent
+                                        } else {
+                                            self.tokens.field_fill
+                                        })
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(130.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    modal.access = val.to_string();
+                                    modal.error_msg = None;
                                 }
                             }
+                        });
+
+                        if modal.access == "password" {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                let half = ((ui.available_width() - 10.0) * 0.5).max(110.0);
+                                ui.vertical(|ui| {
+                                    ui.set_width(half);
+                                    ui.label(
+                                        egui::RichText::new("Username (optional)")
+                                            .size(11.0)
+                                            .color(self.tokens.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut modal.username)
+                                            .hint_text("guest")
+                                            .desired_width(half),
+                                    );
+                                });
+                                ui.add_space(10.0);
+                                ui.vertical(|ui| {
+                                    ui.set_width(half);
+                                    ui.label(
+                                        egui::RichText::new("Password *")
+                                            .size(11.0)
+                                            .color(self.tokens.text_muted),
+                                    );
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut modal.password)
+                                            .password(true)
+                                            .hint_text("Required")
+                                            .desired_width(half),
+                                    );
+                                });
+                            });
+                        }
+
+                        ui.add_space(12.0);
+                        ui.label(
+                            egui::RichText::new("Active Window")
+                                .size(12.0)
+                                .strong()
+                                .color(self.tokens.text_secondary),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal_wrapped(|ui| {
+                            let one_sel = modal.one_play_only;
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        egui::RichText::new("Reset Accent")
-                                            .size(12.0)
-                                            .color(self.tokens.text_secondary),
+                                        egui::RichText::new("Till 1 Play (30m + len)").size(11.5).color(if one_sel {
+                                            Color32::WHITE
+                                        } else {
+                                            self.tokens.text_secondary
+                                        }),
                                     )
-                                    .fill(self.tokens.field_fill)
-                                    .stroke(Stroke::new(1.0, self.tokens.divider))
-                                    .corner_radius(CornerRadius::same(6)),
+                                    .fill(if one_sel {
+                                        Color32::from_rgb(0x0D, 0x94, 0x88)
+                                    } else {
+                                        self.tokens.field_fill
+                                    })
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(vec2(126.0, 26.0)),
                                 )
                                 .clicked()
                             {
-                                state.settings.accent_color.clear();
-                                let _ = state.settings.save();
+                                modal.one_play_only = true;
+                                modal.duration_mins = 0;
                             }
+                            for (mins, lbl) in [
+                                (0u64, "Always"),
+                                (60, "1 hour"),
+                                (360, "6 hours"),
+                                (1440, "24 hours"),
+                                (10080, "7 days"),
+                            ] {
+                                let sel = !modal.one_play_only && modal.duration_mins == mins;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(lbl).size(11.5).color(if sel {
+                                                Color32::WHITE
+                                            } else {
+                                                self.tokens.text_secondary
+                                            }),
+                                        )
+                                        .fill(if sel {
+                                            self.tokens.accent
+                                        } else {
+                                            self.tokens.field_fill
+                                        })
+                                        .corner_radius(CornerRadius::same(7))
+                                        .min_size(vec2(58.0, 26.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    modal.one_play_only = false;
+                                    modal.duration_mins = mins;
+                                }
+                            }
+                        });
+
+                        if let Some(ref err) = modal.error_msg {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .size(12.0)
+                                    .color(self.tokens.danger_text),
+                            );
+                        }
+
+                        if let Some(ref url) = modal.created_url {
+                            ui.add_space(10.0);
+                            egui::Frame::new()
+                                .fill(self.tokens.field_fill)
+                                .stroke(Stroke::new(1.0, self.tokens.accent.gamma_multiply(0.5)))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(url)
+                                                .size(11.5)
+                                                .color(self.tokens.text_primary),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.small_button("Copy").clicked() {
+                                                ui.ctx().copy_text(url.clone());
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+
+                        ui.add_space(16.0);
+                        ui.horizontal(|ui| {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let btn_lbl = if modal.created_url.is_some() {
+                                    "Update & Share"
+                                } else {
+                                    "Start Sharing"
+                                };
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(btn_lbl)
+                                                .size(13.0)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(self.tokens.accent)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(128.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    if modal.access == "password" && modal.password.trim().is_empty()
+                                    {
+                                        modal.error_msg =
+                                            Some("Enter a password for protected sharing.".into());
+                                    } else {
+                                        modal.error_msg = None;
+                                        *action = ShellAction::AddValorShareRule {
+                                            scope_kind: modal.scope_kind.clone(),
+                                            target_path: modal.target_path.clone(),
+                                            label: target_name.clone(),
+                                            access_mode: modal.access.clone(),
+                                            username: modal.username.clone(),
+                                            password: modal.password.clone(),
+                                            duration_mins: modal.duration_mins,
+                                            one_play_only: modal.one_play_only,
+                                        };
+                                        let base = state
+                                            .share_server_url
+                                            .clone()
+                                            .unwrap_or_else(|| {
+                                                format!("http://127.0.0.1:{}", state.settings.valor_share.port)
+                                            });
+                                        ui.ctx().copy_text(base.clone());
+                                        modal.created_url = Some(base);
+                                    }
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(if modal.created_url.is_some() {
+                                                "Done"
+                                            } else {
+                                                "Cancel"
+                                            })
+                                            .size(13.0)
+                                            .color(self.tokens.text_secondary),
+                                        )
+                                        .fill(self.tokens.field_fill)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(82.0, 34.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    keep_open = false;
+                                }
+                            });
                         });
                     });
             });
+
+        if bg_resp.clicked() && !modal_rect.contains(bg_resp.interact_pointer_pos().unwrap_or_default()) {
+            keep_open = false;
+        }
+        state.share_modal = if keep_open { Some(modal) } else { None };
+    }
+
+    fn render_theme_modal(&self, ui: &mut Ui, window_rect: Rect, state: &mut ShellState) {
+        use crate::shell_tokens::AccentTheme;
+
+        let pop_w = 248.0;
+        let pop_h = 152.0;
+        let anchor = if state.titlebar_popup_anchor != Pos2::ZERO {
+            state.titlebar_popup_anchor
+        } else {
+            Pos2::new(window_rect.right() - 120.0, window_rect.top() + 58.0)
+        };
+        let pop_pos = Pos2::new(
+            (anchor.x - pop_w).clamp(window_rect.left() + 12.0, (window_rect.right() - pop_w - 12.0).max(12.0)),
+            anchor.y.min((window_rect.bottom() - pop_h - 12.0).max(12.0)),
+        );
+        let pop_rect = Rect::from_min_size(pop_pos, vec2(pop_w, pop_h));
+
+        let area_resp = egui::Area::new(ui.scope_id().with("theme_accent_popover"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pop_pos)
+            .show(ui.ctx(), |ui| {
+                ui.painter().rect_filled(
+                    pop_rect.translate(vec2(0.0, 6.0)),
+                    CornerRadius::same(14),
+                    Color32::from_black_alpha(95),
+                );
+                let (card, _) = ui.allocate_exact_size(pop_rect.size(), Sense::hover());
+                ui.painter().rect(
+                    card,
+                    CornerRadius::same(12),
+                    self.tokens.chrome_bg,
+                    Stroke::new(1.0, self.tokens.divider),
+                    StrokeKind::Inside,
+                );
+
+                let pad = 16.0;
+                ui.painter().text(
+                    Pos2::new(card.min.x + pad, card.min.y + 20.0),
+                    Align2::LEFT_CENTER,
+                    "Accent theme",
+                    FontId::proportional(12.5),
+                    self.tokens.text_secondary,
+                );
+
+                let cur_accent = AccentTheme::from_id(&state.settings.theme_accent);
+                let sw_y = card.min.y + 52.0;
+                let sw_gap = 40.0;
+                let sw_x0 = card.min.x + pad + 14.0;
+                for (idx, theme) in AccentTheme::ALL.into_iter().enumerate() {
+                    let cx = sw_x0 + idx as f32 * sw_gap;
+                    let hit = Rect::from_center_size(Pos2::new(cx, sw_y), vec2(32.0, 32.0));
+                    let resp = ui
+                        .allocate_rect(hit, Sense::click())
+                        .on_hover_text(theme.label());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let selected = theme == cur_accent;
+                    let col = theme.color(self.tokens.is_light_mode);
+                    if selected {
+                        ui.painter().circle_stroke(
+                            hit.center(),
+                            14.0,
+                            Stroke::new(2.0, self.tokens.text_primary),
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().circle_stroke(
+                            hit.center(),
+                            14.0,
+                            Stroke::new(1.5, self.tokens.text_secondary),
+                        );
+                    }
+                    if resp.has_focus() {
+                        ui.painter().circle_stroke(
+                            hit.center(),
+                            16.5,
+                            Stroke::new(2.0, self.tokens.accent),
+                        );
+                        if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                            let next = AccentTheme::ALL[(idx + 1) % AccentTheme::ALL.len()];
+                            state.settings.theme_accent = next.id().to_string();
+                            state.settings.skin_id = "amber-dark".to_string();
+                            state.settings.custom_skin_path.clear();
+                            state.settings.accent_color.clear();
+                            let _ = state.settings.save();
+                        } else if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                            let prev = AccentTheme::ALL[(idx + AccentTheme::ALL.len() - 1) % AccentTheme::ALL.len()];
+                            state.settings.theme_accent = prev.id().to_string();
+                            state.settings.skin_id = "amber-dark".to_string();
+                            state.settings.custom_skin_path.clear();
+                            state.settings.accent_color.clear();
+                            let _ = state.settings.save();
+                        }
+                    }
+                    ui.painter().circle_filled(hit.center(), 11.5, col);
+
+                    if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                        state.settings.theme_accent = theme.id().to_string();
+                        state.settings.skin_id = "amber-dark".to_string();
+                        state.settings.custom_skin_path.clear();
+                        state.settings.accent_color.clear();
+                        let _ = state.settings.save();
+                    }
+                }
+
+                ui.painter().text(
+                    Pos2::new(card.min.x + pad, card.min.y + 88.0),
+                    Align2::LEFT_CENTER,
+                    "Mode",
+                    FontId::proportional(12.5),
+                    self.tokens.text_secondary,
+                );
+
+                let mode_r = Rect::from_min_size(
+                    Pos2::new(card.min.x + pad, card.min.y + 102.0),
+                    vec2(pop_w - pad * 2.0, 34.0),
+                );
+                ui.painter().rect(
+                    mode_r,
+                    CornerRadius::same(10),
+                    self.tokens.field_fill,
+                    Stroke::new(1.0, self.tokens.divider),
+                    StrokeKind::Inside,
+                );
+                let half_w = (mode_r.width() - 6.0) * 0.5;
+                let cur_light = self.tokens.is_light_mode;
+                for (m_idx, (mode_val, label, is_light_btn)) in
+                    [("dark", "Dark", false), ("light", "Light", true)]
+                        .into_iter()
+                        .enumerate()
+                {
+                    let sr = Rect::from_min_size(
+                        Pos2::new(mode_r.min.x + 3.0 + m_idx as f32 * half_w, mode_r.min.y + 3.0),
+                        vec2(half_w, 28.0),
+                    );
+                    let resp = ui.allocate_rect(sr, Sense::click());
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    let active = cur_light == is_light_btn;
+                    if active {
+                        ui.painter().rect(
+                            sr,
+                            CornerRadius::same(7),
+                            self.tokens.chrome_bg,
+                            Stroke::new(1.0, self.tokens.divider),
+                            StrokeKind::Inside,
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(sr, CornerRadius::same(7), self.tokens.hover_fill);
+                    }
+                    if resp.has_focus() {
+                        ui.painter().rect_stroke(
+                            sr,
+                            CornerRadius::same(7),
+                            Stroke::new(2.0, self.tokens.accent),
+                            StrokeKind::Outside,
+                        );
+                    }
+                    ui.painter().text(
+                        sr.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(13.0),
+                        if active {
+                            self.tokens.text_primary
+                        } else {
+                            self.tokens.text_secondary
+                        },
+                    );
+                    if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                        state.settings.theme_mode = mode_val.to_string();
+                        state.settings.skin_id = "amber-dark".to_string();
+                        state.settings.custom_skin_path.clear();
+                        let _ = state.settings.save();
+                    }
+                }
+            });
+
+        if ui.input(|i| i.pointer.any_click())
+            && !area_resp.response.contains_pointer()
+            && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= dimensions::TITLEBAR_HEIGHT))
+        {
+            state.theme_modal_open = false;
+        }
+    }
+
+    fn render_exclude_subfolder_modal(
+        &self,
+        ui: &mut Ui,
+        window_rect: Rect,
+        state: &mut ShellState,
+        action: &mut ShellAction,
+    ) {
+        let Some(root) = state.exclude_modal_root.clone() else {
+            return;
+        };
+        let mut current = state
+            .exclude_modal_current
+            .clone()
+            .filter(|c| valor_core::path_utils::path_is_within(c, &root))
+            .unwrap_or_else(|| root.clone());
+
+        let modal_w = (window_rect.width() - 48.0).clamp(360.0, 560.0);
+        let modal_h = (window_rect.height() - 80.0).clamp(320.0, 500.0);
+        let modal_r = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
+
+        egui::Area::new(ui.scope_id().with("exclude_subfolder_restricted_modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(window_rect.min)
+            .show(ui.ctx(), |ui| {
+                let bg_resp = ui.allocate_rect(window_rect, Sense::click());
+                ui.painter().rect_filled(window_rect, CornerRadius::ZERO, Color32::from_black_alpha(150));
+                if bg_resp.clicked() && bg_resp.interact_pointer_pos().is_some_and(|p| !modal_r.contains(p)) {
+                    state.exclude_modal_root = None;
+                    return;
+                }
+
+                ui.painter().rect(
+                    modal_r,
+                    CornerRadius::same(14),
+                    self.tokens.chrome_bg,
+                    Stroke::new(1.0, self.tokens.divider),
+                    StrokeKind::Inside,
+                );
+
+                let body_r = modal_r.shrink(20.0);
+                let mut m_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_r));
+                m_ui.set_clip_rect(body_r);
+
+                m_ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("Exclude subfolder")
+                                .size(17.0)
+                                .strong()
+                                .color(self.tokens.text_primary),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("Restricted within parent: {}", root.display()))
+                                .size(12.0)
+                                .color(self.tokens.text_secondary),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            state.exclude_modal_root = None;
+                        }
+                    });
+                });
+
+                m_ui.add_space(10.0);
+                if state.root_folders.len() > 1 {
+                    m_ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Parent:")
+                                .size(12.0)
+                                .color(self.tokens.text_secondary),
+                        );
+                        for rf in &state.root_folders {
+                            let active = rf.path == root;
+                            if ui.selectable_label(active, &rf.name).clicked() {
+                                state.exclude_modal_root = Some(rf.path.clone());
+                                state.exclude_modal_current = Some(rf.path.clone());
+                                return;
+                            }
+                        }
+                    });
+                    m_ui.add_space(8.0);
+                }
+
+                m_ui.horizontal(|ui| {
+                    let at_root = current == root;
+                    if !at_root && ui.button("↑ Parent").clicked() {
+                        if let Some(p) = current.parent() {
+                            let pb = p.to_path_buf();
+                            if valor_core::path_utils::path_is_within(&pb, &root) {
+                                current = pb.clone();
+                                state.exclude_modal_current = Some(pb);
+                            }
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(current.display().to_string())
+                            .size(12.5)
+                            .strong()
+                            .color(self.tokens.accent),
+                    );
+                });
+
+                m_ui.add_space(10.0);
+                let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&current)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && valor_core::path_utils::path_is_within(p, &root)
+                            && !p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n.starts_with('.') || n.eq_ignore_ascii_case("$recycle.bin") || n.eq_ignore_ascii_case("System Volume Information"))
+                    })
+                    .collect();
+                subdirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+
+                egui::ScrollArea::vertical()
+                    .id_salt("exclude_modal_dirs")
+                    .max_height((modal_h - 190.0).max(140.0))
+                    .show(&mut m_ui, |ui| {
+                        if subdirs.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No subfolders inside this directory.")
+                                    .size(13.0)
+                                    .color(self.tokens.text_secondary),
+                            );
+                        } else {
+                            for dir in subdirs {
+                                let name = dir
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("Folder")
+                                    .to_string();
+                                let already = state.is_path_excluded(&dir);
+                                egui::Frame::new()
+                                    .fill(self.tokens.field_fill)
+                                    .stroke(Stroke::new(1.0, self.tokens.divider))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            if ui
+                                                .selectable_label(false, egui::RichText::new(format!("📁  {name}")).color(self.tokens.text_primary))
+                                                .clicked()
+                                            {
+                                                state.exclude_modal_current = Some(dir.clone());
+                                            }
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if already {
+                                                    if ui.button("Restore").clicked() {
+                                                        *action = ShellAction::IncludeSubfolder(dir.clone());
+                                                    }
+                                                } else if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("Exclude")
+                                                                .color(self.tokens.text_on_accent),
+                                                        )
+                                                        .fill(self.tokens.accent)
+                                                        .corner_radius(CornerRadius::same(6)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    *action = ShellAction::ExcludeSubfolder(dir.clone());
+                                                    state.exclude_modal_root = None;
+                                                }
+                                            });
+                                        });
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        }
+                    });
+            });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_this_pc_folder_page(
+        &self,
+        ui: &mut Ui,
+        state: &mut ShellState,
+        gallery_items: &[MediaItem],
+        positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
+        textures: &mut crate::texture_cache::LruTextureCache,
+    ) -> ShellAction {
+        use crate::components::{
+            ActionButton, ButtonIcon, FolderCard, FolderCardData, FolderCardOutcome,
+        };
+        use crate::design_tokens::{colors, metrics, paint_focus_ring, radii, section_label};
+
+        let mut action = ShellAction::None;
+        let full_rect = ui.max_rect();
+        ui.painter().rect_filled(full_rect, CornerRadius::ZERO, self.tokens.window_bg);
+
+        state.ensure_this_pc_tabs();
+        if let Some(tab) = state.this_pc_tabs.get_mut(state.active_this_pc_tab) {
+            if tab.folder != state.selected_folder {
+                tab.folder = state.selected_folder.clone();
+                tab.title = crate::shell_state::ThisPcTab::folder_title(tab.folder.as_deref());
+            }
+        }
+
+        let pc_key = crate::shell_state::ThisPcCacheKey {
+            gallery_key: state
+                .folder_cache
+                .gallery_key
+                .clone()
+                .unwrap_or(crate::shell_state::GalleryCacheKey {
+                    data_rev: state.data_revision,
+                    items_ptr: gallery_items.as_ptr() as usize,
+                    items_len: gallery_items.len(),
+                    excluded_len: state.excluded_paths.len(),
+                    selected_folder: state.selected_folder.clone(),
+                    search_query: String::new(),
+                    filter_progress: state.filter_choice.progress,
+                    filter_resolution: state.filter_choice.resolution,
+                    filter_hdr: state.filter_choice.hdr_only,
+                    sort_field: state.sort_choice.field,
+                    sort_asc: state.sort_choice.ascending,
+                }),
+            root_count: state.root_folders.len(),
+            server_count: state.settings.media_servers.len(),
+            remote_count: state.all_remote_items.len(),
+            pc_sort: state.this_pc_sort,
+            pc_sort_asc: state.this_pc_sort_asc,
+        };
+
+        if state.folder_cache.pc_key.as_ref() != Some(&pc_key) {
+            let mut folder_cards: Vec<crate::shell_state::CachedFolderCard> = Vec::new();
+            let mut visible_videos: Vec<MediaItem> = Vec::new();
+            let mut total_bytes: u64 = 0;
+
+            if let Some(folder) = state.selected_folder.clone() {
+                if let Some((srv_id, maybe_lib_id)) =
+                    crate::shell_state::parse_server_folder_path(&folder)
+                {
+                    if maybe_lib_id.is_none() {
+                        let mut lib_map: std::collections::BTreeMap<
+                            String,
+                            (String, Vec<MediaItem>, u64),
+                        > = std::collections::BTreeMap::new();
+                        for item in gallery_items {
+                            total_bytes = total_bytes.saturating_add(item.size_bytes);
+                            let (lid, lname) = state
+                                .all_remote_items
+                                .iter()
+                                .find(|r| {
+                                    r.server_id == srv_id
+                                        && (r.fingerprint == item.fingerprint
+                                            || r.stream_url == item.file_path)
+                                })
+                                .map(|r| {
+                                    let lid = if r.lib_id.is_empty() {
+                                        "default".to_string()
+                                    } else {
+                                        r.lib_id.clone()
+                                    };
+                                    let lname = if r.lib_name.is_empty() {
+                                        lid.clone()
+                                    } else {
+                                        r.lib_name.clone()
+                                    };
+                                    (lid, lname)
+                                })
+                                .unwrap_or_else(|| ("default".to_string(), "Shared".to_string()));
+                            let entry = lib_map
+                                .entry(lid)
+                                .or_insert_with(|| (lname, Vec::new(), 0));
+                            entry.1.push(item.clone());
+                            entry.2 = entry.2.saturating_add(item.size_bytes);
+                        }
+                        if lib_map.len() > 1 {
+                            for (lid, (lname, kids, b)) in lib_map {
+                                folder_cards.push(crate::shell_state::CachedFolderCard {
+                                    name: lname,
+                                    path: PathBuf::from(format!("valor-server://{srv_id}/{lid}")),
+                                    is_root: false,
+                                    kids,
+                                    bytes: b,
+                                });
+                            }
+                        } else {
+                            visible_videos = gallery_items.to_vec();
+                        }
+                    } else {
+                        for item in gallery_items {
+                            total_bytes = total_bytes.saturating_add(item.size_bytes);
+                            visible_videos.push(item.clone());
+                        }
+                    }
+                } else {
+                    let mut sub_map: std::collections::BTreeMap<String, (PathBuf, Vec<MediaItem>, u64)> =
+                        std::collections::BTreeMap::new();
+                    for item in gallery_items {
+                        total_bytes = total_bytes.saturating_add(item.size_bytes);
+                        let ip = PathBuf::from(&item.file_path);
+                        if let Ok(rel) = ip.strip_prefix(&folder) {
+                            let mut comps = rel.components();
+                            if let Some(first) = comps.next() {
+                                if comps.next().is_some() {
+                                    let sub_name = first.as_os_str().to_string_lossy().into_owned();
+                                    let entry = sub_map
+                                        .entry(sub_name.clone())
+                                        .or_insert_with(|| (folder.join(&sub_name), Vec::new(), 0));
+                                    entry.1.push(item.clone());
+                                    entry.2 = entry.2.saturating_add(item.size_bytes);
+                                    continue;
+                                }
+                            }
+                        }
+                        visible_videos.push(item.clone());
+                    }
+                    for (name, (p, kids, b)) in sub_map {
+                        folder_cards.push(crate::shell_state::CachedFolderCard {
+                            name,
+                            path: p,
+                            is_root: false,
+                            kids,
+                            bytes: b,
+                        });
+                    }
+                }
+            } else {
+                for r in &state.root_folders {
+                    let mut kids = Vec::new();
+                    let mut bytes = 0u64;
+                    for item in gallery_items {
+                        if valor_core::path_utils::path_is_within(
+                            PathBuf::from(&item.file_path).as_path(),
+                            &r.path,
+                        ) {
+                            kids.push(item.clone());
+                            bytes = bytes.saturating_add(item.size_bytes);
+                        }
+                    }
+                    folder_cards.push(crate::shell_state::CachedFolderCard {
+                        name: r.name.clone(),
+                        path: r.path.clone(),
+                        is_root: true,
+                        kids,
+                        bytes,
+                    });
+                }
+                for srv in &state.settings.media_servers {
+                    let mut kids = Vec::new();
+                    let mut bytes = 0u64;
+                    for item in gallery_items {
+                        if state.all_remote_items.iter().any(|r| {
+                            r.server_id == srv.id
+                                && (r.fingerprint == item.fingerprint
+                                    || r.stream_url == item.file_path)
+                        }) {
+                            kids.push(item.clone());
+                            bytes = bytes.saturating_add(item.size_bytes);
+                        }
+                    }
+                    folder_cards.push(crate::shell_state::CachedFolderCard {
+                        name: srv.name.clone(),
+                        path: PathBuf::from(format!("valor-server://{}", srv.id)),
+                        is_root: true,
+                        kids,
+                        bytes,
+                    });
+                }
+                for item in gallery_items {
+                    if !item.file_path.starts_with("http://")
+                        && !item.file_path.starts_with("https://")
+                    {
+                        total_bytes = total_bytes.saturating_add(item.size_bytes);
+                        visible_videos.push(item.clone());
+                    }
+                }
+            }
+
+            folder_cards.sort_by(|a, b| {
+                use crate::shell_state::ThisPcSortField;
+                let ord = match state.this_pc_sort {
+                    ThisPcSortField::DateModified => {
+                        let da = a.kids.iter().map(|m| m.updated_at).max();
+                        let db = b.kids.iter().map(|m| m.updated_at).max();
+                        da.cmp(&db)
+                    }
+                    ThisPcSortField::Size => a.bytes.cmp(&b.bytes),
+                    ThisPcSortField::Duration => {
+                        let da: f64 = a.kids.iter().map(|m| m.duration).sum();
+                        let db: f64 = b.kids.iter().map(|m| m.duration).sum();
+                        da.total_cmp(&db)
+                    }
+                    ThisPcSortField::Quality => {
+                        let qa = a.kids.iter().filter_map(|m| m.height).max().unwrap_or(0);
+                        let qb = b.kids.iter().filter_map(|m| m.height).max().unwrap_or(0);
+                        qa.cmp(&qb)
+                    }
+                    ThisPcSortField::Name | ThisPcSortField::Type => {
+                        valor_core::path_utils::natural_cmp(&a.name, &b.name)
+                    }
+                };
+                if state.this_pc_sort_asc { ord } else { ord.reverse() }
+            });
+            visible_videos.sort_by(|a, b| {
+                use crate::shell_state::ThisPcSortField;
+                let ord = match state.this_pc_sort {
+                    ThisPcSortField::Name => valor_core::path_utils::natural_cmp(&a.title, &b.title),
+                    ThisPcSortField::DateModified => a.updated_at.cmp(&b.updated_at),
+                    ThisPcSortField::Type => {
+                        let ea = std::path::Path::new(&a.file_path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                        let eb = std::path::Path::new(&b.file_path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                        ea.cmp(&eb).then_with(|| valor_core::path_utils::natural_cmp(&a.title, &b.title))
+                    }
+                    ThisPcSortField::Size => a.size_bytes.cmp(&b.size_bytes),
+                    ThisPcSortField::Duration => a.duration.total_cmp(&b.duration),
+                    ThisPcSortField::Quality => a.height.unwrap_or(0).cmp(&b.height.unwrap_or(0)),
+                };
+                if state.this_pc_sort_asc { ord } else { ord.reverse() }
+            });
+
+            let all_scope_paths: Vec<PathBuf> = gallery_items
+                .iter()
+                .map(|i| PathBuf::from(&i.file_path))
+                .collect();
+            state.folder_cache.pc_key = Some(pc_key);
+            state.folder_cache.folder_cards = std::sync::Arc::new(folder_cards);
+            state.folder_cache.visible_videos = std::sync::Arc::new(visible_videos);
+            state.folder_cache.total_bytes = total_bytes;
+            state.folder_cache.all_scope_paths = std::sync::Arc::new(all_scope_paths);
+        }
+
+        let folder_cards = std::sync::Arc::clone(&state.folder_cache.folder_cards);
+        let visible_videos = std::sync::Arc::clone(&state.folder_cache.visible_videos);
+        let total_bytes = state.folder_cache.total_bytes;
+        let all_scope_paths = std::sync::Arc::clone(&state.folder_cache.all_scope_paths);
+
+        let page_title = match state.selected_folder.as_ref() {
+            Some(folder) => {
+                if crate::shell_state::parse_server_folder_path(folder).is_some() {
+                    state.server_folder_title(Some(folder.as_path()))
+                } else if state.root_folders.iter().any(|r| r.path == *folder) {
+                    "This PC".to_string()
+                } else {
+                    folder
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "This PC".to_string())
+                }
+            }
+            None => "This PC".to_string(),
+        };
+
+        let mut segs: Vec<(String, Option<PathBuf>)> = vec![("This PC".to_string(), None)];
+        if let Some(folder) = state.selected_folder.as_ref() {
+            if let Some((srv_id, maybe_lib_id)) =
+                crate::shell_state::parse_server_folder_path(folder)
+            {
+                let srv_path = PathBuf::from(format!("valor-server://{srv_id}"));
+                let srv_name = state.server_folder_title(Some(srv_path.as_path()));
+                segs.push((srv_name, Some(srv_path)));
+                if let Some(lib_id) = maybe_lib_id {
+                    let lib_path = PathBuf::from(format!("valor-server://{srv_id}/{lib_id}"));
+                    let lib_name = state.server_folder_title(Some(lib_path.as_path()));
+                    segs.push((lib_name, Some(lib_path)));
+                }
+            } else if let Some(root) = state
+                .root_folders
+                .iter()
+                .find(|r| valor_core::path_utils::path_is_within(folder, &r.path))
+            {
+                let root_label = {
+                    let trimmed = root.name.trim_end_matches(&['\\', '/'][..]);
+                    if !trimmed.is_empty() {
+                        trimmed.to_string()
+                    } else {
+                        root.path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| root.path.display().to_string())
+                    }
+                };
+                segs.push((root_label, Some(root.path.clone())));
+                if let Ok(rel) = folder.strip_prefix(&root.path) {
+                    let mut acc = root.path.clone();
+                    for c in rel.components() {
+                        let part = c.as_os_str().to_string_lossy().into_owned();
+                        acc = acc.join(&part);
+                        segs.push((part, Some(acc.clone())));
+                    }
+                }
+            } else {
+                for c in folder.components() {
+                    let part = c.as_os_str().to_string_lossy().into_owned();
+                    let trimmed = part.trim_end_matches(&['\\', '/'][..]);
+                    if !trimmed.is_empty() {
+                        segs.push((trimmed.to_string(), Some(folder.clone())));
+                    }
+                }
+            }
+        }
+
+        ui.add_space(6.0);
+
+                let mut tab_switch: Option<usize> = None;
+                let mut tab_close: Option<usize> = None;
+                let mut open_new_tab = false;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+                    for (t_idx, tab) in state.this_pc_tabs.iter().enumerate() {
+                        let active = t_idx == state.active_this_pc_tab;
+                        let title_txt = crate::ui_helpers::truncate_text_exact(
+                            ui.painter(),
+                            &tab.title,
+                            FontId::proportional(12.5),
+                            132.0,
+                        );
+                        let tw = (ui.painter().layout_no_wrap(title_txt.clone(), FontId::proportional(12.5), Color32::WHITE).size().x + 56.0).clamp(112.0, 196.0);
+                        let (tr, tresp) = ui.allocate_exact_size(vec2(tw, 30.0), Sense::click());
+                        if tresp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let close_r = Rect::from_center_size(
+                            Pos2::new(tr.right() - 14.0, tr.center().y),
+                            vec2(18.0, 18.0),
+                        );
+                        let close_resp = ui.interact(
+                            close_r,
+                            ui.scope_id().with(("pc_tab_close", tab.id)),
+                            Sense::click(),
+                        );
+                        ui.painter().rect(
+                            tr,
+                            CornerRadius::same(8),
+                            if active {
+                                self.tokens.chrome_bg
+                            } else if tresp.hovered() {
+                                self.tokens.hover_fill
+                            } else {
+                                self.tokens.field_fill
+                            },
+                            Stroke::new(
+                                if active { 1.3 } else { 1.0 },
+                                if active {
+                                    self.tokens.accent.gamma_multiply(0.75)
+                                } else {
+                                    self.tokens.divider
+                                },
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        self.icons.paint_icon(
+                            ui,
+                            if tab.folder.is_none() { "computer" } else { "folder" },
+                            Rect::from_center_size(
+                                Pos2::new(tr.left() + 14.0, tr.center().y),
+                                vec2(13.0, 13.0),
+                            ),
+                            if tab.folder.is_none() {
+                                if active { self.tokens.accent } else { self.tokens.text_secondary }
+                            } else {
+                                Color32::from_rgb(245, 196, 81)
+                            },
+                        );
+                        ui.painter().text(
+                            Pos2::new(tr.left() + 26.0, tr.center().y),
+                            Align2::LEFT_CENTER,
+                            title_txt,
+                            FontId::proportional(12.5),
+                            if active {
+                                self.tokens.text_primary
+                            } else {
+                                self.tokens.text_secondary
+                            },
+                        );
+                        let show_close = tresp.hovered() || close_resp.hovered();
+                        if show_close {
+                            if close_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(close_r, CornerRadius::same(4), self.tokens.hover_fill);
+                            }
+                            let xc = close_r.center();
+                            let x_col = if close_resp.hovered() {
+                                self.tokens.text_primary
+                            } else {
+                                self.tokens.text_muted
+                            };
+                            ui.painter().line_segment(
+                                [Pos2::new(xc.x - 3.0, xc.y - 3.0), Pos2::new(xc.x + 3.0, xc.y + 3.0)],
+                                Stroke::new(1.3, x_col),
+                            );
+                            ui.painter().line_segment(
+                                [Pos2::new(xc.x + 3.0, xc.y - 3.0), Pos2::new(xc.x - 3.0, xc.y + 3.0)],
+                                Stroke::new(1.3, x_col),
+                            );
+                        }
+                        if show_close && close_resp.clicked() {
+                            tab_close = Some(t_idx);
+                        } else if tresp.clicked() {
+                            tab_switch = Some(t_idx);
+                        }
+                    }
+
+                    let (add_r, add_resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                    let add_resp = add_resp.on_hover_text("New Explorer tab");
+                    if add_resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    ui.painter().rect(
+                        add_r,
+                        CornerRadius::same(8),
+                        if add_resp.hovered() { self.tokens.hover_fill } else { self.tokens.field_fill },
+                        Stroke::new(1.0, self.tokens.divider),
+                        StrokeKind::Inside,
+                    );
+                    let ac = add_r.center();
+                    let acol = if add_resp.hovered() { self.tokens.text_primary } else { self.tokens.text_secondary };
+                    ui.painter().line_segment([Pos2::new(ac.x - 4.5, ac.y), Pos2::new(ac.x + 4.5, ac.y)], Stroke::new(1.5, acol));
+                    ui.painter().line_segment([Pos2::new(ac.x, ac.y - 4.5), Pos2::new(ac.x, ac.y + 4.5)], Stroke::new(1.5, acol));
+                    if add_resp.clicked() {
+                        open_new_tab = true;
+                    }
+                });
+                if let Some(ci) = tab_close {
+                    state.close_this_pc_tab(ci);
+                    let sel = state.selected_folder.clone();
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("valor_this_pc_main_view"), sel.is_none());
+                    });
+                    if let Some(p) = sel {
+                        action = ShellAction::SelectFolder(p);
+                    }
+                } else if let Some(si) = tab_switch {
+                    state.switch_this_pc_tab(si);
+                    let sel = state.selected_folder.clone();
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("valor_this_pc_main_view"), sel.is_none());
+                    });
+                    if let Some(p) = sel {
+                        action = ShellAction::SelectFolder(p);
+                    }
+                } else if open_new_tab {
+                    state.open_this_pc_tab(None);
+                    ui.ctx().data_mut(|d| {
+                        d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true);
+                    });
+                }
+
+                ui.add_space(6.0);
+
+                let can_back = state
+                    .this_pc_tabs
+                    .get(state.active_this_pc_tab)
+                    .is_some_and(|t| !t.back_stack.is_empty());
+                let can_fwd = state
+                    .this_pc_tabs
+                    .get(state.active_this_pc_tab)
+                    .is_some_and(|t| !t.forward_stack.is_empty());
+                let can_up = state.can_go_up_this_pc();
+                let cur_path_text = segs
+                    .iter()
+                    .map(|(lbl, _)| lbl.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\\");
+
+                let bar_w = ui.available_width().max(300.0);
+                egui::Frame::new()
+                    .fill(self.tokens.chrome_bg)
+                    .stroke(Stroke::new(1.0, self.tokens.divider))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .show(ui, |ui| {
+                        ui.set_width((bar_w - 18.0).max(260.0));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6.0, 4.0);
+
+                            let nav_btn = |ui: &mut Ui, icon: &str, tip: &str, enabled: bool| -> bool {
+                                let (r, resp) = ui
+                                    .allocate_exact_size(vec2(28.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
+                                let resp = resp.on_hover_text(tip);
+                                if enabled && resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(r, CornerRadius::same(6), self.tokens.hover_fill);
+                                }
+                                let col = if !enabled {
+                                    self.tokens.text_muted.gamma_multiply(0.45)
+                                } else if resp.hovered() {
+                                    self.tokens.text_primary
+                                } else {
+                                    self.tokens.text_secondary
+                                };
+                                self.icons.paint_icon(
+                                    ui,
+                                    icon,
+                                    Rect::from_center_size(r.center(), vec2(14.0, 14.0)),
+                                    col,
+                                );
+                                enabled && resp.clicked()
+                            };
+
+                            if nav_btn(ui, "chevron-left", "Back", can_back) {
+                                if let Some(target) = state.go_back_this_pc() {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("valor_this_pc_main_view"), target.is_none());
+                                    });
+                                    if let Some(p) = target {
+                                        action = ShellAction::SelectFolder(p);
+                                    }
+                                }
+                            }
+                            if nav_btn(ui, "chevron-right", "Forward", can_fwd) {
+                                if let Some(target) = state.go_forward_this_pc() {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("valor_this_pc_main_view"), target.is_none());
+                                    });
+                                    if let Some(p) = target {
+                                        action = ShellAction::SelectFolder(p);
+                                    }
+                                }
+                            }
+                            if nav_btn(ui, "chevron-up", "Up one level", can_up) {
+                                if let Some(target) = state.go_up_this_pc() {
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("valor_this_pc_main_view"), target.is_none());
+                                    });
+                                    if let Some(p) = target {
+                                        action = ShellAction::SelectFolder(p);
+                                    }
+                                }
+                            }
+
+                            let right_controls_w = 356.0;
+                            let loc_w = (ui.available_width() - right_controls_w).max(140.0);
+                            let (loc_r, _) = ui.allocate_exact_size(vec2(loc_w, 30.0), Sense::hover());
+                            let is_editing = state.this_pc_editing_path.is_some();
+                            ui.painter().rect(
+                                loc_r,
+                                CornerRadius::same(8),
+                                self.tokens.field_fill,
+                                Stroke::new(
+                                    1.0,
+                                    if is_editing {
+                                        self.tokens.accent
+                                    } else {
+                                        self.tokens.divider
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            if let Some(mut edit_txt) = state.this_pc_editing_path.clone() {
+                                let edit_rect = loc_r.shrink2(vec2(8.0, 3.0));
+                                let resp = ui.put(
+                                    edit_rect,
+                                    egui::TextEdit::singleline(&mut edit_txt)
+                                        .id_salt("valor_this_pc_loc_input")
+                                        .frame(egui::Frame::NONE)
+                                        .hint_text("Type location (e.g. This PC\\Folder)...")
+                                        .desired_width(edit_rect.width()),
+                                );
+                                let need_focus = ui
+                                    .ctx()
+                                    .data(|d| d.get_temp::<bool>(egui::Id::new("valor_pc_loc_focus_once")))
+                                    .unwrap_or(false);
+                                if need_focus {
+                                    resp.request_focus();
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("valor_pc_loc_focus_once"), false);
+                                    });
+                                }
+                                state.this_pc_editing_path = Some(edit_txt.clone());
+                                if ui.input(|i| i.key_pressed(Key::Escape)) {
+                                    state.this_pc_editing_path = None;
+                                } else if resp.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    if ui.input(|i| i.key_pressed(Key::Enter)) {
+                                        let trimmed = edit_txt.trim();
+                                        let mut resolved: Option<Option<PathBuf>> = None;
+                                        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("This PC") {
+                                            resolved = Some(None);
+                                        } else if let Some(rest) = trimmed
+                                            .strip_prefix("This PC\\")
+                                            .or_else(|| trimmed.strip_prefix("This PC/"))
+                                            .or_else(|| trimmed.strip_prefix("this pc\\"))
+                                            .or_else(|| trimmed.strip_prefix("this pc/"))
+                                        {
+                                            let parts: Vec<&str> = rest
+                                                .split(['\\', '/'])
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .collect();
+                                            if let Some(first) = parts.first() {
+                                                if let Some(srv) = state.settings.media_servers.iter().find(|s| s.name.eq_ignore_ascii_case(first)) {
+                                                    let p = if parts.len() > 1 {
+                                                        PathBuf::from(format!("valor-server://{}/{}", srv.id, parts[1]))
+                                                    } else {
+                                                        PathBuf::from(format!("valor-server://{}", srv.id))
+                                                    };
+                                                    resolved = Some(Some(p));
+                                                } else if let Some(root) = state.root_folders.iter().find(|r| {
+                                                    r.name.trim_end_matches(&['\\', '/'][..]).eq_ignore_ascii_case(first)
+                                                }) {
+                                                    let mut acc = root.path.clone();
+                                                    for sub in &parts[1..] {
+                                                        acc = acc.join(sub);
+                                                    }
+                                                    if acc.exists() {
+                                                        resolved = Some(Some(acc));
+                                                    }
+                                                }
+                                            }
+                                        } else if trimmed.starts_with("valor-server://") {
+                                            resolved = Some(Some(PathBuf::from(trimmed)));
+                                        } else {
+                                            let cand = PathBuf::from(trimmed);
+                                            if cand.exists() {
+                                                resolved = Some(Some(cand));
+                                            }
+                                        }
+                                        if let Some(target) = resolved {
+                                            state.navigate_this_pc(target.clone());
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(egui::Id::new("valor_this_pc_main_view"), target.is_none());
+                                            });
+                                            if let Some(p) = target {
+                                                action = ShellAction::SelectFolder(p);
+                                            }
+                                        }
+                                    }
+                                    state.this_pc_editing_path = None;
+                                }
+                            } else {
+                                let inner_r = loc_r.shrink2(vec2(8.0, 2.0));
+                                self.icons.paint_icon(
+                                    ui,
+                                    "computer",
+                                    Rect::from_center_size(
+                                        Pos2::new(inner_r.left() + 8.0, inner_r.center().y),
+                                        vec2(13.0, 13.0),
+                                    ),
+                                    self.tokens.accent,
+                                );
+                                let edit_btn_r = Rect::from_center_size(
+                                    Pos2::new(inner_r.right() - 10.0, inner_r.center().y),
+                                    vec2(22.0, 22.0),
+                                );
+                                let edit_resp = ui
+                                    .interact(edit_btn_r, ui.scope_id().with("pc_loc_edit_btn"), Sense::click())
+                                    .on_hover_text("Edit location");
+                                if edit_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(edit_btn_r, CornerRadius::same(5), self.tokens.hover_fill);
+                                }
+                                let ec = edit_btn_r.center();
+                                let ecol = if edit_resp.hovered() { self.tokens.text_primary } else { self.tokens.text_muted };
+                                ui.painter().line_segment([Pos2::new(ec.x - 4.0, ec.y - 2.0), Pos2::new(ec.x, ec.y + 2.5)], Stroke::new(1.4, ecol));
+                                ui.painter().line_segment([Pos2::new(ec.x, ec.y + 2.5), Pos2::new(ec.x + 4.0, ec.y - 2.0)], Stroke::new(1.4, ecol));
+
+                                let mut bx = inner_r.left() + 22.0;
+                                let max_bx = edit_btn_r.left() - 6.0;
+                                let last_idx = segs.len().saturating_sub(1);
+                                let mut enter_edit = edit_resp.clicked();
+                                for (idx, (lbl, target_path)) in segs.iter().enumerate() {
+                                    if bx >= max_bx {
+                                        break;
+                                    }
+                                    if idx > 0 {
+                                        let arrow_r = Rect::from_min_size(Pos2::new(bx, inner_r.top()), vec2(12.0, inner_r.height()));
+                                        ui.painter().text(
+                                            arrow_r.center(),
+                                            Align2::CENTER_CENTER,
+                                            "›",
+                                            FontId::proportional(13.0),
+                                            self.tokens.text_muted,
+                                        );
+                                        bx += 12.0;
+                                    }
+                                    let is_last = idx == last_idx;
+                                    let font = FontId::proportional(12.5);
+                                    let avail_seg = (max_bx - bx - 4.0).max(18.0);
+                                    let clip_lbl = crate::ui_helpers::truncate_text_exact(
+                                        ui.painter(),
+                                        lbl,
+                                        font.clone(),
+                                        avail_seg,
+                                    );
+                                    let gw = ui.painter().layout_no_wrap(clip_lbl.clone(), font.clone(), Color32::WHITE).size().x + 10.0;
+                                    let seg_r = Rect::from_min_size(Pos2::new(bx, inner_r.top() + 2.0), vec2(gw.min(max_bx - bx), inner_r.height() - 4.0));
+                                    let sresp = ui.interact(seg_r, ui.scope_id().with(("pc_crumb", idx)), Sense::click());
+                                    if sresp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        ui.painter().rect_filled(seg_r, CornerRadius::same(5), self.tokens.hover_fill);
+                                    }
+                                    ui.painter().text(
+                                        seg_r.center(),
+                                        Align2::CENTER_CENTER,
+                                        clip_lbl,
+                                        font,
+                                        if sresp.hovered() && !is_last {
+                                            self.tokens.accent
+                                        } else if is_last {
+                                            self.tokens.text_primary
+                                        } else {
+                                            self.tokens.text_secondary
+                                        },
+                                    );
+                                    if sresp.clicked() {
+                                        if is_last {
+                                            enter_edit = true;
+                                        } else {
+                                            state.navigate_this_pc(target_path.clone());
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(egui::Id::new("valor_this_pc_main_view"), target_path.is_none());
+                                            });
+                                            if let Some(p) = target_path {
+                                                action = ShellAction::SelectFolder(p.clone());
+                                            }
+                                        }
+                                    }
+                                    bx += seg_r.width() + 2.0;
+                                }
+
+                                if bx < edit_btn_r.left() {
+                                    let empty_r = Rect::from_min_max(
+                                        Pos2::new(bx, loc_r.top()),
+                                        Pos2::new(edit_btn_r.left(), loc_r.bottom()),
+                                    );
+                                    let eresp = ui.interact(empty_r, ui.scope_id().with("pc_loc_empty"), Sense::click());
+                                    if eresp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::Text);
+                                    }
+                                    if eresp.clicked() {
+                                        enter_edit = true;
+                                    }
+                                }
+                                if enter_edit {
+                                    state.this_pc_editing_path = Some(cur_path_text.clone());
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("valor_pc_loc_focus_once"), true);
+                                    });
+                                }
+                            }
+
+                            let (ref_r, ref_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                            let ref_resp = ref_resp.on_hover_text("Refresh / Rescan");
+                            if ref_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(ref_r, CornerRadius::same(6), self.tokens.hover_fill);
+                            }
+                            {
+                                let c = ref_r.center();
+                                let col = if ref_resp.hovered() { self.tokens.text_primary } else { self.tokens.text_secondary };
+                                let st = Stroke::new(1.5, col);
+                                let rad = 5.5;
+                                let mut pts = Vec::with_capacity(14);
+                                for i in 0..14 {
+                                    let ang = -0.3 + (i as f32 / 13.0) * std::f32::consts::PI * 1.55;
+                                    pts.push(Pos2::new(c.x + ang.cos() * rad, c.y + ang.sin() * rad));
+                                }
+                                ui.painter().add(egui::Shape::line(pts, st));
+                                ui.painter().line_segment([Pos2::new(c.x + rad - 0.5, c.y - 2.0), Pos2::new(c.x + rad + 2.5, c.y - 4.5)], st);
+                                ui.painter().line_segment([Pos2::new(c.x + rad - 0.5, c.y - 2.0), Pos2::new(c.x + rad - 3.5, c.y - 4.0)], st);
+                            }
+                            if ref_resp.clicked() {
+                                if let Some(ref f) = state.selected_folder {
+                                    if let Some((srv_id, _)) =
+                                        crate::shell_state::parse_server_folder_path(f)
+                                    {
+                                        action = ShellAction::BrowseServer(srv_id);
+                                    } else {
+                                        action = ShellAction::ScanFolder(f.clone());
+                                    }
+                                } else {
+                                    action = ShellAction::ScanAllFolders;
+                                }
+                            }
+
+                            let (shr_r, shr_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                            let shr_resp = shr_resp.on_hover_text("Share this location to Network");
+                            if shr_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(shr_r, CornerRadius::same(6), self.tokens.hover_fill);
+                            }
+                            self.icons.paint_icon(
+                                ui,
+                                "globe",
+                                Rect::from_center_size(shr_r.center(), vec2(14.0, 14.0)),
+                                if shr_resp.hovered() { self.tokens.accent } else { self.tokens.text_secondary },
+                            );
+                            if shr_resp.clicked() {
+                                action = if let Some(ref folder) = state.selected_folder {
+                                    ShellAction::QuickSharePath {
+                                        scope_kind: "folder".to_string(),
+                                        target_path: folder.display().to_string(),
+                                    }
+                                } else {
+                                    ShellAction::QuickSharePath {
+                                        scope_kind: "all".to_string(),
+                                        target_path: String::new(),
+                                    }
+                                };
+                            }
+
+                            use crate::shell_state::ThisPcViewMode;
+                            let sort_label = match state.this_pc_sort {
+                                crate::shell_state::ThisPcSortField::Name => "Name",
+                                crate::shell_state::ThisPcSortField::DateModified => "Date",
+                                crate::shell_state::ThisPcSortField::Type => "Type",
+                                crate::shell_state::ThisPcSortField::Size => "Size",
+                                crate::shell_state::ThisPcSortField::Duration => "Length",
+                                crate::shell_state::ThisPcSortField::Quality => "Quality",
+                            };
+                            let dir_arrow = if state.this_pc_sort_asc { "↑" } else { "↓" };
+                            let sort_open = state.active_popup == Some(ActivePopupMenu::Sort);
+                            let (sort_btn_r, sort_btn_resp) = ui.allocate_exact_size(vec2(88.0, 30.0), Sense::click());
+                            let sort_btn_resp = sort_btn_resp.on_hover_text("Sort folders and videos");
+                            if sort_btn_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect(
+                                sort_btn_r,
+                                CornerRadius::same(8),
+                                if sort_open {
+                                    self.tokens.soft_accent
+                                } else if sort_btn_resp.hovered() {
+                                    self.tokens.hover_fill
+                                } else {
+                                    self.tokens.field_fill
+                                },
+                                Stroke::new(1.0, if sort_open { self.tokens.accent } else { self.tokens.divider }),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                sort_btn_r.center(),
+                                Align2::CENTER_CENTER,
+                                format!("⇅ {sort_label} {dir_arrow}"),
+                                FontId::proportional(12.0),
+                                if sort_open { self.tokens.accent } else { self.tokens.text_primary },
+                            );
+                            if sort_btn_resp.clicked() {
+                                state.theme_modal_open = false;
+                                state.titlebar_popup_anchor = Pos2::new(sort_btn_r.left(), sort_btn_r.bottom() + 6.0);
+                                state.toggle_popup(ActivePopupMenu::Sort);
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("valor_popup_opened_this_frame"), true);
+                                });
+                            }
+
+                            let filt_open = state.active_popup == Some(ActivePopupMenu::Filter);
+                            let filt_active = filt_open || state.filter_choice.is_active();
+                            let (filt_btn_r, filt_btn_resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+                            let filt_btn_resp = filt_btn_resp.on_hover_text("Filter by resolution, HDR, watched");
+                            if filt_btn_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect(
+                                filt_btn_r,
+                                CornerRadius::same(8),
+                                if filt_active {
+                                    self.tokens.soft_accent
+                                } else if filt_btn_resp.hovered() {
+                                    self.tokens.hover_fill
+                                } else {
+                                    self.tokens.field_fill
+                                },
+                                Stroke::new(1.0, if filt_active { self.tokens.accent } else { self.tokens.divider }),
+                                StrokeKind::Inside,
+                            );
+                            self.icons.paint_icon(
+                                ui,
+                                "filter",
+                                Rect::from_center_size(filt_btn_r.center(), vec2(14.0, 14.0)),
+                                if filt_active { Color32::from_rgb(0x2D, 0xD4, 0xBF) } else { self.tokens.text_secondary },
+                            );
+                            if filt_btn_resp.clicked() {
+                                state.theme_modal_open = false;
+                                state.titlebar_popup_anchor = Pos2::new(filt_btn_r.left() - 120.0, filt_btn_r.bottom() + 6.0);
+                                state.toggle_popup(ActivePopupMenu::Filter);
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("valor_popup_opened_this_frame"), true);
+                                });
+                            }
+
+                            let modes = [
+                                (ThisPcViewMode::Details, "Details (List)"),
+                                (ThisPcViewMode::Icons, "Icons (Grid)"),
+                                (ThisPcViewMode::Columns, "Columns (Miller)"),
+                                (ThisPcViewMode::Tiles, "Large Tiles"),
+                            ];
+                            let pill_w = modes.len() as f32 * 30.0 + 6.0;
+                            let (pill_r, _) = ui.allocate_exact_size(vec2(pill_w, 30.0), Sense::hover());
+                            ui.painter().rect(
+                                pill_r,
+                                CornerRadius::same(8),
+                                self.tokens.field_fill,
+                                Stroke::new(1.0, self.tokens.divider),
+                                StrokeKind::Inside,
+                            );
+                            for (idx, (mode, tip)) in modes.iter().enumerate() {
+                                let br = Rect::from_min_size(
+                                    Pos2::new(pill_r.left() + 3.0 + idx as f32 * 30.0, pill_r.top() + 3.0),
+                                    vec2(28.0, 24.0),
+                                );
+                                let resp = ui.allocate_rect(br, Sense::click()).on_hover_text(*tip);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                let active = state.this_pc_view == *mode;
+                                if active {
+                                    ui.painter().rect_filled(br, CornerRadius::same(6), self.tokens.accent);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(br, CornerRadius::same(6), self.tokens.hover_fill);
+                                }
+                                let ic = if active { Color32::WHITE } else { self.tokens.text_secondary };
+                                let c = br.center();
+                                let st = Stroke::new(1.3, ic);
+                                match mode {
+                                    ThisPcViewMode::Details => {
+                                        for row in [-4.0_f32, 0.0, 4.0] {
+                                            ui.painter().rect_filled(
+                                                Rect::from_center_size(Pos2::new(c.x - 4.5, c.y + row), vec2(2.2, 2.2)),
+                                                CornerRadius::ZERO,
+                                                ic,
+                                            );
+                                            ui.painter().line_segment(
+                                                [Pos2::new(c.x - 1.0, c.y + row), Pos2::new(c.x + 6.0, c.y + row)],
+                                                st,
+                                            );
+                                        }
+                                    }
+                                    ThisPcViewMode::Icons => {
+                                        for (dx, dy) in [(-3.2, -3.2), (3.2, -3.2), (-3.2, 3.2), (3.2, 3.2)] {
+                                            ui.painter().rect_stroke(
+                                                Rect::from_center_size(Pos2::new(c.x + dx, c.y + dy), vec2(4.6, 4.6)),
+                                                CornerRadius::same(1),
+                                                st,
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+                                    ThisPcViewMode::Columns => {
+                                        ui.painter().rect_stroke(
+                                            Rect::from_center_size(c, vec2(12.0, 10.5)),
+                                            CornerRadius::same(1),
+                                            st,
+                                            StrokeKind::Inside,
+                                        );
+                                        ui.painter().line_segment([Pos2::new(c.x - 2.0, c.y - 5.0), Pos2::new(c.x - 2.0, c.y + 5.0)], st);
+                                        ui.painter().line_segment([Pos2::new(c.x + 2.0, c.y - 5.0), Pos2::new(c.x + 2.0, c.y + 5.0)], st);
+                                    }
+                                    ThisPcViewMode::Tiles => {
+                                        ui.painter().rect_stroke(
+                                            Rect::from_center_size(Pos2::new(c.x - 3.2, c.y), vec2(5.2, 10.0)),
+                                            CornerRadius::same(1),
+                                            st,
+                                            StrokeKind::Inside,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            Rect::from_center_size(Pos2::new(c.x + 3.2, c.y), vec2(5.2, 10.0)),
+                                            CornerRadius::same(1),
+                                            st,
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                }
+                                if resp.clicked() {
+                                    state.this_pc_view = *mode;
+                                    match mode {
+                                        ThisPcViewMode::Details => {
+                                            state.library_view = crate::view_models::ViewMode::List;
+                                        }
+                                        ThisPcViewMode::Icons | ThisPcViewMode::Tiles => {
+                                            state.library_view = crate::view_models::ViewMode::Grid;
+                                        }
+                                        ThisPcViewMode::Columns => {}
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(10.0);
+                crate::ui_helpers::slim_vscroll(ui, "this_pc_redesign_scroll", |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 16,
+                            top: 0,
+                            bottom: 48,
+                        })
+                        .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new(&page_title)
+                                .size(24.0)
+                                .strong()
+                                .color(colors::TEXT),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} folder{} · {} video{} · {}",
+                                folder_cards.len(),
+                                if folder_cards.len() == 1 { "" } else { "s" },
+                                gallery_items.len(),
+                                if gallery_items.len() == 1 { "" } else { "s" },
+                                format_file_size(total_bytes)
+                            ))
+                            .size(12.5)
+                            .color(colors::MUTED),
+                        );
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        let play_lbl = format!("Play all ({})", all_scope_paths.len());
+                        if ActionButton::primary(
+                            ui.scope_id().with("this_pc_play_all"),
+                            Some(ButtonIcon::Play),
+                            &play_lbl,
+                        )
+                        .show(ui)
+                        .clicked()
+                            && !all_scope_paths.is_empty()
+                        {
+                            if let Some((first, rest)) = all_scope_paths.split_first() {
+                                if rest.is_empty() {
+                                    action = ShellAction::PlayMedia(first.clone());
+                                } else {
+                                    action = ShellAction::EnqueueMedia((*all_scope_paths).clone());
+                                }
+                            }
+                        }
+                        if ActionButton::secondary(
+                            ui.scope_id().with("this_pc_queue_all"),
+                            Some(ButtonIcon::Queue),
+                            "Queue all",
+                        )
+                        .show(ui)
+                        .clicked()
+                            && !all_scope_paths.is_empty()
+                        {
+                            action = ShellAction::EnqueueMedia((*all_scope_paths).clone());
+                        }
+                        if ActionButton::secondary(
+                            ui.scope_id().with("this_pc_shuffle"),
+                            Some(ButtonIcon::Shuffle),
+                            "Shuffle",
+                        )
+                        .show(ui)
+                        .clicked()
+                            && !all_scope_paths.is_empty()
+                        {
+                            action = ShellAction::ShufflePlay((*all_scope_paths).clone());
+                        }
+                    });
+                });
+
+                let avail_w = ui.available_width().max(300.0);
+
+                if state.this_pc_view == crate::shell_state::ThisPcViewMode::Details {
+                    ui.add_space(12.0);
+                    use crate::shell_state::ThisPcSortField;
+                    let total_table_w = state.this_pc_col_widths.iter().sum::<f32>().max(avail_w);
+                    let headers = [
+                        "Name",
+                        "Date modified",
+                        "Type",
+                        "Extension",
+                        "Size",
+                        "Length",
+                        "Quality",
+                    ];
+                    let mut sort_col = match state.this_pc_sort {
+                        ThisPcSortField::Name => 0,
+                        ThisPcSortField::DateModified => 1,
+                        ThisPcSortField::Type => 2,
+                        ThisPcSortField::Size => 4,
+                        ThisPcSortField::Duration => 5,
+                        ThisPcSortField::Quality => 6,
+                    };
+                    let mut sort_asc = state.this_pc_sort_asc;
+                    egui::ScrollArea::horizontal()
+                        .id_salt("this_pc_details_hscroll")
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            ui.set_min_width(total_table_w);
+                            crate::media_pages::render_explorer_table_header(
+                                ui,
+                                "pc_det_col",
+                                &headers,
+                                &mut state.this_pc_col_widths,
+                                &mut sort_col,
+                                &mut sort_asc,
+                                total_table_w,
+                                &self.tokens,
+                            );
+                            state.this_pc_sort = match sort_col {
+                                1 => ThisPcSortField::DateModified,
+                                2 | 3 => ThisPcSortField::Type,
+                                4 => ThisPcSortField::Size,
+                                5 => ThisPcSortField::Duration,
+                                6 => ThisPcSortField::Quality,
+                                _ => ThisPcSortField::Name,
+                            };
+                            state.this_pc_sort_asc = sort_asc;
+                            ui.add_space(2.0);
+                            let w = state.this_pc_col_widths;
+                            let mut row_idx = 0usize;
+
+                            for fc in folder_cards.iter() {
+                                let f_name = &fc.name;
+                                let f_path = &fc.path;
+                                let kids = &fc.kids;
+                                let bytes = &fc.bytes;
+                                let (rr, resp) = ui.allocate_exact_size(vec2(total_table_w, 32.0), Sense::click());
+                                if !ui.is_rect_visible(rr) {
+                                    row_idx += 1;
+                                    continue;
+                                }
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(rr.shrink2(vec2(0.0, 2.0)), CornerRadius::same(8), self.tokens.hover_fill);
+                                } else if row_idx % 2 == 1 {
+                                    ui.painter().rect_filled(rr.shrink2(vec2(0.0, 2.0)), CornerRadius::same(8), Color32::from_white_alpha(4));
+                                }
+                                let mut rx = rr.left();
+                                self.icons.paint_icon(
+                                    ui,
+                                    "folder",
+                                    Rect::from_center_size(Pos2::new(rx + 15.0, rr.center().y), vec2(15.0, 15.0)),
+                                    Color32::from_rgb(245, 196, 81),
+                                );
+                                let name_txt = crate::ui_helpers::truncate_text_exact(
+                                    ui.painter(),
+                                    f_name,
+                                    FontId::proportional(13.0),
+                                    (w[0] - 40.0).max(20.0),
+                                );
+                                ui.painter().text(
+                                    Pos2::new(rx + 32.0, rr.center().y),
+                                    Align2::LEFT_CENTER,
+                                    name_txt,
+                                    FontId::proportional(13.0),
+                                    if resp.hovered() { self.tokens.accent } else { self.tokens.text_primary },
+                                );
+                                rx += w[0];
+                                let date_s = kids.iter().map(|m| m.updated_at).max().map(|d| d.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_else(|| "-".into());
+                                let sz_s = format_file_size(*bytes);
+                                let cnt_s = format!("{} items", kids.len());
+                                for (ci, val) in [date_s.as_str(), "File folder", "-", sz_s.as_str(), cnt_s.as_str(), "-"].iter().enumerate() {
+                                    ui.painter().vline(rx, rr.y_range(), Stroke::new(1.0, self.tokens.divider.gamma_multiply(0.35)));
+                                    ui.painter().text(
+                                        Pos2::new(rx + 9.0, rr.center().y),
+                                        Align2::LEFT_CENTER,
+                                        *val,
+                                        FontId::proportional(12.0),
+                                        self.tokens.text_secondary,
+                                    );
+                                    rx += w[ci + 1];
+                                }
+                                ui.painter().hline(rr.x_range(), rr.bottom(), Stroke::new(1.0, self.tokens.divider.gamma_multiply(0.35)));
+                                if resp.secondary_clicked() {
+                                    if let Some(pos) = resp.interact_pointer_pos() {
+                                        state.context_menu = Some(crate::shell_state::FolderContextMenu {
+                                            path: f_path.clone(),
+                                            position: pos,
+                                            is_root: fc.is_root,
+                                        });
+                                    }
+                                }
+                                if resp.clicked() {
+                                    state.navigate_this_pc(Some(f_path.clone()));
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false);
+                                    });
+                                    action = ShellAction::SelectFolder(f_path.clone());
+                                }
+                                row_idx += 1;
+                            }
+
+                            for item in visible_videos.iter() {
+                                let (rr, resp) = ui.allocate_exact_size(vec2(total_table_w, 32.0), Sense::click());
+                                if !ui.is_rect_visible(rr) {
+                                    row_idx += 1;
+                                    continue;
+                                }
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(rr.shrink2(vec2(0.0, 2.0)), CornerRadius::same(8), self.tokens.hover_fill);
+                                } else if row_idx % 2 == 1 {
+                                    ui.painter().rect_filled(rr.shrink2(vec2(0.0, 2.0)), CornerRadius::same(8), Color32::from_white_alpha(4));
+                                }
+                                let mut rx = rr.left();
+                                let ext = std::path::Path::new(&item.file_path)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.to_ascii_uppercase())
+                                    .unwrap_or_else(|| "VIDEO".into());
+                                let qual = format_resolution(item.width, item.height);
+                                let qual_col = match item.height.unwrap_or(0) {
+                                    h if h >= 2160 => Color32::from_rgb(251, 191, 36),
+                                    h if h >= 1080 => Color32::from_rgb(96, 165, 250),
+                                    h if h >= 720 => Color32::from_rgb(45, 212, 191),
+                                    _ => self.tokens.text_secondary,
+                                };
+                                let icon_name = if item.season_number.is_some() || item.episode_number.is_some() { "tv" } else { "film" };
+                                self.icons.paint_icon(
+                                    ui,
+                                    icon_name,
+                                    Rect::from_center_size(Pos2::new(rx + 15.0, rr.center().y), vec2(14.0, 14.0)),
+                                    self.tokens.accent,
+                                );
+                                let name_txt = crate::ui_helpers::truncate_text_exact(
+                                    ui.painter(),
+                                    &item.title,
+                                    FontId::proportional(13.0),
+                                    (w[0] - 40.0).max(20.0),
+                                );
+                                ui.painter().text(
+                                    Pos2::new(rx + 32.0, rr.center().y),
+                                    Align2::LEFT_CENTER,
+                                    name_txt,
+                                    FontId::proportional(13.0),
+                                    if resp.hovered() { self.tokens.accent } else { self.tokens.text_primary },
+                                );
+                                rx += w[0];
+                                let date_s = item.updated_at.format("%Y-%m-%d %H:%M").to_string();
+                                let ext_dot = format!(".{}", ext.to_ascii_lowercase());
+                                let sz_s = format_file_size(item.size_bytes);
+                                let dur_s = if item.duration > 1.0 { format_gallery_duration(item.duration) } else { "-".into() };
+                                let ftype = if item.series_id.is_some() || item.season_number.is_some() { "Episode" } else { "Video" };
+                                let q_txt = if qual.is_empty() { "-" } else { qual };
+                                let cells: [(&str, Color32); 6] = [
+                                    (&date_s, self.tokens.text_secondary),
+                                    (ftype, self.tokens.text_secondary),
+                                    (&ext_dot, Color32::from_rgb(96, 165, 250)),
+                                    (&sz_s, self.tokens.text_secondary),
+                                    (&dur_s, self.tokens.text_secondary),
+                                    (q_txt, qual_col),
+                                ];
+                                for (ci, (val, col)) in cells.iter().enumerate() {
+                                    ui.painter().vline(rx, rr.y_range(), Stroke::new(1.0, self.tokens.divider.gamma_multiply(0.35)));
+                                    let txt = crate::ui_helpers::truncate_text_exact(
+                                        ui.painter(),
+                                        val,
+                                        FontId::proportional(12.0),
+                                        (w[ci + 1] - 14.0).max(12.0),
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(rx + 9.0, rr.center().y),
+                                        Align2::LEFT_CENTER,
+                                        txt,
+                                        FontId::proportional(12.0),
+                                        *col,
+                                    );
+                                    rx += w[ci + 1];
+                                }
+                                ui.painter().hline(rr.x_range(), rr.bottom(), Stroke::new(1.0, self.tokens.divider.gamma_multiply(0.35)));
+                                crate::media_pages::attach_media_context_menu(
+                                    &resp,
+                                    &item.file_path,
+                                    &item.fingerprint,
+                                    &mut state.selected_media_info,
+                                    &mut action,
+                                );
+                                if resp.clicked() {
+                                    action = ShellAction::PlayMedia(PathBuf::from(&item.file_path));
+                                }
+                                row_idx += 1;
+                            }
+                        });
+                    return;
+                }
+
+                if state.this_pc_view == crate::shell_state::ThisPcViewMode::Columns {
+                    ui.add_space(12.0);
+                    let left_w = (avail_w * 0.30).clamp(180.0, 290.0);
+                    let right_w = (avail_w - left_w - 12.0).max(200.0);
+                    ui.horizontal_top(|ui| {
+                        ui.allocate_ui_with_layout(vec2(left_w, 420.0), Layout::top_down(Align::Min), |ui| {
+                            egui::Frame::new()
+                                .fill(colors::CARD)
+                                .stroke(Stroke::new(1.0, colors::BORDER))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    for fc in folder_cards.iter() {
+                                        let f_name = &fc.name;
+                                        let f_path = &fc.path;
+                                        let kids = &fc.kids;
+                                        let is_sel = state.this_pc_column_selected.as_ref() == Some(f_path);
+                                        let (rr, resp) = ui.allocate_exact_size(vec2(left_w - 20.0, 32.0), Sense::click());
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        }
+                                        if is_sel || resp.hovered() {
+                                            ui.painter().rect_filled(
+                                                rr,
+                                                CornerRadius::same(6),
+                                                if is_sel { self.tokens.soft_accent } else { self.tokens.hover_fill },
+                                            );
+                                        }
+                                        self.icons.paint_icon(
+                                            ui,
+                                            "folder",
+                                            Rect::from_center_size(Pos2::new(rr.left() + 14.0, rr.center().y), vec2(15.0, 15.0)),
+                                            Color32::from_rgb(245, 196, 81),
+                                        );
+                                        let txt = crate::ui_helpers::truncate_text_exact(
+                                            ui.painter(),
+                                            &format!("{f_name} ({})", kids.len()),
+                                            FontId::proportional(13.0),
+                                            (rr.width() - 48.0).max(24.0),
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(rr.left() + 30.0, rr.center().y),
+                                            Align2::LEFT_CENTER,
+                                            txt,
+                                            FontId::proportional(13.0),
+                                            colors::TEXT,
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(rr.right() - 10.0, rr.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            "›",
+                                            FontId::proportional(14.0),
+                                            colors::MUTED,
+                                        );
+                                        if resp.secondary_clicked() {
+                                            if let Some(pos) = resp.interact_pointer_pos() {
+                                                state.context_menu = Some(crate::shell_state::FolderContextMenu {
+                                                    path: f_path.clone(),
+                                                    position: pos,
+                                                    is_root: fc.is_root,
+                                                });
+                                            }
+                                        }
+                                        if resp.double_clicked() {
+                                            state.navigate_this_pc(Some(f_path.clone()));
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false);
+                                            });
+                                            action = ShellAction::SelectFolder(f_path.clone());
+                                        } else if resp.clicked() {
+                                            state.this_pc_column_selected = Some(f_path.clone());
+                                        }
+                                    }
+                                    if folder_cards.is_empty() {
+                                        ui.label(egui::RichText::new("No subfolders").size(12.5).color(colors::MUTED));
+                                    }
+                                });
+                        });
+                        ui.add_space(12.0);
+                        ui.allocate_ui_with_layout(vec2(right_w, 420.0), Layout::top_down(Align::Min), |ui| {
+                            let col_videos: Vec<&MediaItem> = if let Some(ref sel) = state.this_pc_column_selected {
+                                folder_cards
+                                    .iter()
+                                    .find(|fc| &fc.path == sel)
+                                    .map(|fc| fc.kids.iter().collect())
+                                    .unwrap_or_else(|| visible_videos.iter().collect())
+                            } else {
+                                visible_videos.iter().collect()
+                            };
+                            egui::Frame::new()
+                                .fill(colors::CARD)
+                                .stroke(Stroke::new(1.0, colors::BORDER))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(8.0)
+                                .show(ui, |ui| {
+                                    for item in &col_videos {
+                                        let (rr, resp) = ui.allocate_exact_size(vec2(right_w - 20.0, 32.0), Sense::click());
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            ui.painter().rect_filled(rr, CornerRadius::same(6), self.tokens.hover_fill);
+                                        }
+                                        let icon_name = if item.season_number.is_some() || item.episode_number.is_some() { "tv" } else { "film" };
+                                        self.icons.paint_icon(
+                                            ui,
+                                            icon_name,
+                                            Rect::from_center_size(Pos2::new(rr.left() + 14.0, rr.center().y), vec2(14.0, 14.0)),
+                                            self.tokens.accent,
+                                        );
+                                        let meta = format!(
+                                            "{} · {}",
+                                            format_file_size(item.size_bytes),
+                                            if item.duration > 1.0 { format_gallery_duration(item.duration) } else { "".into() }
+                                        );
+                                        let txt = crate::ui_helpers::truncate_text_exact(
+                                            ui.painter(),
+                                            &item.title,
+                                            FontId::proportional(13.0),
+                                            (rr.width() - 160.0).max(40.0),
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(rr.left() + 30.0, rr.center().y),
+                                            Align2::LEFT_CENTER,
+                                            txt,
+                                            FontId::proportional(13.0),
+                                            if resp.hovered() { self.tokens.accent } else { colors::TEXT },
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(rr.right() - 22.0, rr.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            meta,
+                                            FontId::proportional(11.5),
+                                            colors::MUTED,
+                                        );
+                                        ui.painter().text(
+                                            Pos2::new(rr.right() - 8.0, rr.center().y),
+                                            Align2::RIGHT_CENTER,
+                                            "›",
+                                            FontId::proportional(14.0),
+                                            colors::MUTED,
+                                        );
+                                        crate::media_pages::attach_media_context_menu(
+                                            &resp,
+                                            &item.file_path,
+                                            &item.fingerprint,
+                                            &mut state.selected_media_info,
+                                            &mut action,
+                                        );
+                                        if resp.clicked() {
+                                            action = ShellAction::PlayMedia(PathBuf::from(&item.file_path));
+                                        }
+                                    }
+                                    if col_videos.is_empty() {
+                                        ui.label(egui::RichText::new("No videos in this view").size(12.5).color(colors::MUTED));
+                                    }
+                                });
+                        });
+                    });
+                    return;
+                }
+
+                if state.this_pc_view == crate::shell_state::ThisPcViewMode::Tiles {
+                    enum TileEntry<'e> {
+                        Folder(&'e str, &'e PathBuf, usize, u64),
+                        Video(&'e MediaItem),
+                    }
+                    let mut entries: Vec<TileEntry<'_>> = folder_cards
+                        .iter()
+                        .map(|fc| TileEntry::Folder(fc.name.as_str(), &fc.path, fc.kids.len(), fc.bytes))
+                        .collect();
+                    entries.extend(visible_videos.iter().map(TileEntry::Video));
+                    ui.add_space(14.0);
+                    let gap = 14.0;
+                    let min_t = 164.0;
+                    let cols = (((avail_w + gap) / (min_t + gap)).floor() as usize).max(1);
+                    let tile_w = ((avail_w - (cols - 1) as f32 * gap) / cols as f32).clamp(150.0, 210.0);
+                    let tile_h = tile_w * 0.92;
+                    let rows = entries.len().div_ceil(cols);
+                    let mut prefetch_list: Vec<(&str, PathBuf)> = Vec::new();
+                    for row in 0..rows {
+                        let (_, row_r) = ui.allocate_space(vec2(avail_w, tile_h + gap));
+                        let start = row * cols;
+                        let end = (start + cols).min(entries.len());
+                        if !ui.is_rect_visible(row_r) {
+                            if prefetch_list.len() < 32 {
+                                for entry in &entries[start..end] {
+                                    if let TileEntry::Video(item) = entry {
+                                        if let Some(p) = crate::media_pages::thumbnail_path(&item.fingerprint) {
+                                            prefetch_list.push((item.fingerprint.as_str(), p));
+                                        }
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        for (c_idx, entry) in entries[start..end].iter().enumerate() {
+                            let cx = row_r.min.x + c_idx as f32 * (tile_w + gap);
+                            let card_r = Rect::from_min_size(Pos2::new(cx, row_r.min.y), vec2(tile_w, tile_h));
+                            let resp = ui.allocate_rect(card_r, Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect(
+                                card_r,
+                                CornerRadius::same(10),
+                                if resp.hovered() { colors::CARD_HOVER } else { colors::CARD },
+                                Stroke::new(1.0, if resp.hovered() { self.tokens.accent } else { colors::BORDER }),
+                                StrokeKind::Inside,
+                            );
+                            match entry {
+                                TileEntry::Folder(name, path, cnt, bytes) => {
+                                    let dots_r = Rect::from_min_size(Pos2::new(card_r.right() - 28.0, card_r.top() + 6.0), vec2(22.0, 22.0));
+                                    let dots_resp = ui.interact(dots_r, ui.scope_id().with(("tile_folder_dots", *path)), Sense::click());
+                                    self.icons.paint_icon(
+                                        ui,
+                                        "folder",
+                                        Rect::from_center_size(Pos2::new(card_r.center().x, card_r.center().y - 16.0), vec2(58.0, 58.0)),
+                                        Color32::from_rgb(245, 196, 81),
+                                    );
+                                    if resp.hovered() || dots_resp.hovered() {
+                                        if dots_resp.hovered() {
+                                            ui.painter().rect_filled(dots_r, CornerRadius::same(6), self.tokens.hover_fill);
+                                        }
+                                        self.icons.paint_icon(ui, "more-horizontal", dots_r.shrink(4.0), self.tokens.text_secondary);
+                                    }
+                                    let lbl = crate::ui_helpers::truncate_text_exact(ui.painter(), name, FontId::proportional(13.0), tile_w - 18.0);
+                                    ui.painter().text(Pos2::new(card_r.center().x, card_r.bottom() - 30.0), Align2::CENTER_CENTER, lbl, FontId::proportional(13.0), colors::TEXT);
+                                    ui.painter().text(Pos2::new(card_r.center().x, card_r.bottom() - 14.0), Align2::CENTER_CENTER, format!("{cnt} · {}", format_file_size(*bytes)), FontId::proportional(11.0), colors::MUTED);
+                                    if dots_resp.clicked() {
+                                        let is_root = state.root_folders.iter().any(|r| &r.path == *path);
+                                        state.context_menu = Some(crate::shell_state::FolderContextMenu {
+                                            path: (*path).clone(),
+                                            position: Pos2::new(dots_r.right() - 216.0, dots_r.bottom() + 4.0),
+                                            is_root,
+                                        });
+                                    } else if resp.secondary_clicked() {
+                                        if let Some(pos) = resp.interact_pointer_pos() {
+                                            let is_root = state.root_folders.iter().any(|r| &r.path == *path);
+                                            state.context_menu = Some(crate::shell_state::FolderContextMenu {
+                                                path: (*path).clone(),
+                                                position: pos,
+                                                is_root,
+                                            });
+                                        }
+                                    } else if resp.clicked() {
+                                        state.navigate_this_pc(Some((*path).clone()));
+                                        ui.ctx().data_mut(|d| {
+                                            d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false);
+                                        });
+                                        action = ShellAction::SelectFolder((*path).clone());
+                                    }
+                                }
+                                TileEntry::Video(item) => {
+                                    let thumb_r = Rect::from_min_size(Pos2::new(card_r.left() + 10.0, card_r.top() + 10.0), vec2(tile_w - 20.0, (tile_w - 20.0) * 9.0 / 16.0));
+                                    let tp = crate::media_pages::thumbnail_path(&item.fingerprint);
+                                    if let Some(tex) = textures.get_or_request(ui.ctx(), &item.fingerprint, tp.as_ref()) {
+                                        egui::Image::new(egui::load::SizedTexture::from_handle(tex))
+                                            .corner_radius(6.0)
+                                            .paint_at(ui, thumb_r);
+                                    } else {
+                                        ui.painter().rect_filled(thumb_r, CornerRadius::same(6), self.tokens.field_fill);
+                                        self.icons.paint_icon(ui, "film", Rect::from_center_size(thumb_r.center(), vec2(32.0, 32.0)), self.tokens.accent);
+                                    }
+                                    let lbl = crate::ui_helpers::truncate_text_exact(ui.painter(), &item.title, FontId::proportional(12.5), tile_w - 18.0);
+                                    ui.painter().text(Pos2::new(card_r.center().x, card_r.bottom() - 28.0), Align2::CENTER_CENTER, lbl, FontId::proportional(12.5), colors::TEXT);
+                                    ui.painter().text(Pos2::new(card_r.center().x, card_r.bottom() - 13.0), Align2::CENTER_CENTER, format_file_size(item.size_bytes), FontId::proportional(11.0), colors::MUTED);
+                                    crate::media_pages::attach_media_context_menu(
+                                        &resp,
+                                        &item.file_path,
+                                        &item.fingerprint,
+                                        &mut state.selected_media_info,
+                                        &mut action,
+                                    );
+                                    if resp.clicked() {
+                                        action = ShellAction::PlayMedia(PathBuf::from(&item.file_path));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !prefetch_list.is_empty() {
+                        textures.prefetch(ui.ctx(), &prefetch_list);
+                    }
+                    return;
+                }
+
+                if !folder_cards.is_empty() {
+                    ui.add_space(20.0);
+                    section_label(ui, "Folders");
+                    ui.add_space(10.0);
+                    let gap = 16.0;
+                    let min_f_w = 240.0;
+                    let cols = (((avail_w + gap) / (min_f_w + gap)).floor() as usize).max(1);
+                    let f_w = ((avail_w - (cols - 1) as f32 * gap) / cols as f32).clamp(240.0, 420.0);
+                    let f_h = metrics::FOLDER_MOSAIC_HEIGHT + 132.0;
+                    let rows = folder_cards.len().div_ceil(cols);
+                    for row in 0..rows {
+                        let (_, row_r) = ui.allocate_space(vec2(avail_w, f_h + gap));
+                        if !ui.is_rect_visible(row_r) {
+                            continue;
+                        }
+                        let start = row * cols;
+                        let end = (start + cols).min(folder_cards.len());
+                        for (c_idx, fc) in folder_cards[start..end].iter().enumerate() {
+                            let f_name = &fc.name;
+                            let f_path = &fc.path;
+                            let is_root = fc.is_root;
+                            let kids = &fc.kids;
+                            let bytes = fc.bytes;
+                            let cx = row_r.min.x + c_idx as f32 * (f_w + gap);
+                            let card_r = Rect::from_min_size(Pos2::new(cx, row_r.min.y), vec2(f_w, f_h));
+                            let sample_thumbs: Vec<(&str, Option<PathBuf>)> = kids
+                                .iter()
+                                .take(3)
+                                .map(|m| {
+                                    (
+                                        m.fingerprint.as_str(),
+                                        crate::media_pages::thumbnail_path(&m.fingerprint),
+                                    )
+                                })
+                                .collect();
+                            let child_video_paths: Vec<PathBuf> =
+                                kids.iter().map(|m| PathBuf::from(&m.file_path)).collect();
+                            let fdata = FolderCardData {
+                                name: f_name,
+                                path: f_path,
+                                video_count: kids.len(),
+                                total_bytes: bytes,
+                                is_root,
+                                sample_thumbs,
+                                child_video_paths,
+                            };
+                            match FolderCard::show(ui, card_r, &fdata, textures, &mut action) {
+                                FolderCardOutcome::None => {}
+                                FolderCardOutcome::Open(p) => {
+                                    state.navigate_this_pc(Some(p.clone()));
+                                    ui.ctx().data_mut(|d| {
+                                        d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false);
+                                    });
+                                    action = ShellAction::SelectFolder(p);
+                                }
+                                FolderCardOutcome::PlayAll(paths) => {
+                                    if paths.len() == 1 {
+                                        action = ShellAction::PlayMedia(paths[0].clone());
+                                    } else if !paths.is_empty() {
+                                        action = ShellAction::EnqueueMedia(paths);
+                                    }
+                                }
+                                FolderCardOutcome::QueueAll(paths) => {
+                                    if !paths.is_empty() {
+                                        action = ShellAction::EnqueueMedia(paths);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !visible_videos.is_empty() {
+                    ui.add_space(16.0);
+                    section_label(ui, "Videos");
+                    ui.add_space(10.0);
+
+                    if state.library_view == crate::view_models::ViewMode::List {
+                        for item in visible_videos.iter() {
+                            let (row_rect, row_resp) =
+                                ui.allocate_exact_size(vec2(avail_w, 72.0), Sense::click());
+                            if !ui.is_rect_visible(row_rect) {
+                                ui.add_space(8.0);
+                                continue;
+                            }
+                            let res = format_resolution(item.width, item.height);
+                            let size = format_file_size(item.size_bytes);
+                            let ext = std::path::Path::new(&item.file_path)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.to_uppercase())
+                                .unwrap_or_default();
+                            let meta_line = [res, ext.as_str(), size.as_str()]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            let ep_tag = match (item.season_number, item.episode_number) {
+                                (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
+                                _ => None,
+                            };
+                            if row_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect(
+                                row_rect,
+                                radii::ROW,
+                                if row_resp.hovered() {
+                                    colors::CARD_HOVER
+                                } else {
+                                    colors::CARD
+                                },
+                                Stroke::new(
+                                    1.0,
+                                    if row_resp.hovered() || row_resp.has_focus() {
+                                        colors::ACCENT
+                                    } else {
+                                        colors::BORDER
+                                    },
+                                ),
+                                StrokeKind::Inside,
+                            );
+                            if row_resp.has_focus() {
+                                paint_focus_ring(ui.painter(), row_rect, radii::ROW);
+                            }
+
+                            let text_x = row_rect.left() + 16.0;
+                            let mut cur_x = text_x;
+                            if let Some(ref ep) = ep_tag {
+                                ui.painter().text(
+                                    Pos2::new(cur_x, row_rect.center().y),
+                                    Align2::LEFT_CENTER,
+                                    ep,
+                                    FontId::proportional(13.5),
+                                    colors::ACCENT,
+                                );
+                                cur_x += 64.0;
+                            }
+                            let right_reserve = 236.0;
+                            let title_max_w = (row_rect.width() - (cur_x - row_rect.left()) - right_reserve).max(100.0);
+                            let disp_title = crate::ui_helpers::truncate_text_exact(
+                                ui.painter(),
+                                &item.title,
+                                FontId::proportional(15.0),
+                                title_max_w,
+                            );
+                            ui.painter().text(
+                                Pos2::new(cur_x, row_rect.top() + 16.0),
+                                Align2::LEFT_TOP,
+                                disp_title,
+                                FontId::proportional(15.0),
+                                colors::TEXT,
+                            );
+                            ui.painter().text(
+                                Pos2::new(cur_x, row_rect.top() + 41.0),
+                                Align2::LEFT_TOP,
+                                meta_line,
+                                FontId::proportional(12.5),
+                                colors::MUTED,
+                            );
+
+                            let q_r = Rect::from_min_size(
+                                Pos2::new(row_rect.right() - 108.0, row_rect.center().y - 22.0),
+                                vec2(96.0, metrics::MIN_BUTTON_HEIGHT),
+                            );
+                            let p_r = Rect::from_min_size(
+                                Pos2::new(q_r.left() - 106.0, row_rect.center().y - 22.0),
+                                vec2(96.0, metrics::MIN_BUTTON_HEIGHT),
+                            );
+                            let mut p_ui = ui.new_child(egui::UiBuilder::new().max_rect(p_r));
+                            let play_clicked = ActionButton::primary(
+                                ui.scope_id().with(("pc_list_play", &item.id)),
+                                Some(ButtonIcon::Play),
+                                "Play",
+                            )
+                            .min_width(96.0)
+                            .show(&mut p_ui)
+                            .clicked();
+                            let mut q_ui = ui.new_child(egui::UiBuilder::new().max_rect(q_r));
+                            let q_clicked = ActionButton::secondary(
+                                ui.scope_id().with(("pc_list_q", &item.id)),
+                                Some(ButtonIcon::Plus),
+                                "Queue",
+                            )
+                            .min_width(96.0)
+                            .show(&mut q_ui)
+                            .clicked();
+
+                            crate::media_pages::attach_media_context_menu(
+                                &row_resp,
+                                &item.file_path,
+                                &item.fingerprint,
+                                &mut state.selected_media_info,
+                                &mut action,
+                            );
+
+                            let enter_trig =
+                                row_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                            if q_clicked {
+                                action = ShellAction::EnqueueMedia(vec![PathBuf::from(&item.file_path)]);
+                            } else if play_clicked || row_resp.clicked() || enter_trig {
+                                action = ShellAction::PlayMedia(PathBuf::from(&item.file_path));
+                            }
+                            ui.add_space(8.0);
+                        }
+                    } else {
+                        let gap = 16.0;
+                        let min_w = 190.0;
+                        let cols = (((avail_w + gap) / (min_w + gap)).floor() as usize).max(1);
+                        let v_w = ((avail_w - (cols - 1) as f32 * gap) / cols as f32)
+                            .clamp(190.0, 400.0);
+                        let thumb_h = (v_w * 9.0 / 16.0).round();
+                        let v_h = thumb_h + 74.0;
+                        let rows = visible_videos.len().div_ceil(cols);
+                        let mut prefetch_list: Vec<(&str, PathBuf)> = Vec::new();
+                        for row in 0..rows {
+                            let (_, row_r) = ui.allocate_space(vec2(avail_w, v_h + gap));
+                            let start = row * cols;
+                            let end = (start + cols).min(visible_videos.len());
+                            if !ui.is_rect_visible(row_r) {
+                                if prefetch_list.len() < 32 {
+                                    for item in &visible_videos[start..end] {
+                                        if let Some(p) = crate::media_pages::thumbnail_path(&item.fingerprint) {
+                                            prefetch_list.push((item.fingerprint.as_str(), p));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                            for (c_idx, item) in visible_videos[start..end].iter().enumerate() {
+                                let cx = row_r.min.x + c_idx as f32 * (v_w + gap);
+                                let card_r = Rect::from_min_size(Pos2::new(cx, row_r.min.y), vec2(v_w, v_h));
+                                let res = format_resolution(item.width, item.height);
+                                let size = format_file_size(item.size_bytes);
+                                let ext = std::path::Path::new(&item.file_path)
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .map(|e| e.to_uppercase())
+                                    .unwrap_or_default();
+                                let meta_line = [res, ext.as_str(), size.as_str()]
+                                    .into_iter()
+                                    .filter(|s| !s.is_empty())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                let ep_tag = match (item.season_number, item.episode_number) {
+                                    (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
+                                    _ => None,
+                                };
+                                let pos_entry = positions.get(&item.fingerprint);
+                                let prog = pos_entry.and_then(|p| {
+                                    let d = item.duration.max(p.duration_secs).max(1.0);
+                                    (!p.completed && p.position_secs > 5.0)
+                                        .then_some((p.position_secs / d) as f32)
+                                });
+                                let resume_pos_secs = pos_entry.and_then(|p| {
+                                    (!p.completed && p.position_secs > 5.0).then_some(p.position_secs)
+                                });
+                                let is_watched = pos_entry.is_some_and(|p| p.completed);
+                                let card = crate::media_pages::UnifiedMediaCard {
+                                    id: &item.id,
+                                    title: &item.title,
+                                    file_path: &item.file_path,
+                                    fingerprint: &item.fingerprint,
+                                    meta_line: &meta_line,
+                                    duration_secs: item.duration,
+                                    is_hdr: item.is_hdr,
+                                    episode_tag: ep_tag,
+                                    progress: prog,
+                                    resume_pos_secs,
+                                    is_watched,
+                                    tooltip: None,
+                                };
+                                crate::media_pages::render_unified_media_card(
+                                    ui,
+                                    card_r,
+                                    thumb_h,
+                                    &card,
+                                    state,
+                                    &self.tokens,
+                                    textures,
+                                    &mut action,
+                                    "this_pc",
+                                );
+                            }
+                        }
+                        if !prefetch_list.is_empty() {
+                            textures.prefetch(ui.ctx(), &prefetch_list);
+                        }
+                    }
+                }
+                });
+            });
+
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_home_page(
+        &self,
+        ui: &mut Ui,
+        content_pad_x: f32,
+        state: &mut ShellState,
+        items: &[MediaItem],
+        history: &[HistoryEntry],
+        positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
+        textures: &mut crate::texture_cache::LruTextureCache,
+    ) -> ShellAction {
+        use chrono::Timelike as _;
+        let mut action = ShellAction::None;
+        let orange_play = Color32::from_rgb(0xE8, 0x87, 0x3A);
+        let on_orange = Color32::WHITE;
+        let purple = self.tokens.accent;
+
+        state.ensure_library_models(items, positions);
+        let (active_items_arc, series_cards_arc): (
+            std::sync::Arc<Vec<MediaItem>>,
+            std::sync::Arc<Vec<crate::view_models::SeriesCardViewModel>>,
+        ) = (
+            std::sync::Arc::clone(&state.library_cache.active_items),
+            std::sync::Arc::clone(&state.library_cache.series),
+        );
+        let active_items: &[MediaItem] = &active_items_arc;
+        let series_cards: &[crate::view_models::SeriesCardViewModel] = &series_cards_arc;
+
+        let total_videos = active_items.len();
+        let total_bytes: u64 = active_items.iter().map(|i| i.size_bytes).sum();
+
+        enum HomeContinueCard {
+            Movie {
+                item: MediaItem,
+                pos_secs: f64,
+                dur_secs: f64,
+                last_played: chrono::DateTime<chrono::Utc>,
+            },
+            Series {
+                card: crate::view_models::SeriesCardViewModel,
+                active_ep: MediaItem,
+                pos_secs: f64,
+                ep_dur: f64,
+                last_played: chrono::DateTime<chrono::Utc>,
+            },
+        }
+
+        impl HomeContinueCard {
+            fn last_played(&self) -> chrono::DateTime<chrono::Utc> {
+                match self {
+                    Self::Movie { last_played, .. } | Self::Series { last_played, .. } => *last_played,
+                }
+            }
+            fn resume_target(&self) -> (PathBuf, f64, String) {
+                match self {
+                    Self::Movie { item, pos_secs, .. } => {
+                        let title = if !item.title.trim().is_empty() {
+                            item.title.clone()
+                        } else {
+                            std::path::Path::new(&item.file_path)
+                                .file_stem()
+                                .map(|s| s.to_string_lossy().to_string())
+                                .unwrap_or_else(|| "Media".to_string())
+                        };
+                        (PathBuf::from(&item.file_path), *pos_secs, title)
+                    }
+                    Self::Series {
+                        card,
+                        active_ep,
+                        pos_secs,
+                        ..
+                    } => {
+                        let s_num = active_ep.season_number.unwrap_or(1);
+                        let e_num = active_ep.episode_number.unwrap_or(1);
+                        let title = format!("{} · S{s_num:02}E{e_num:02}", card.title);
+                        (PathBuf::from(&active_ep.file_path), *pos_secs, title)
+                    }
+                }
+            }
+        }
+
+        let mut continue_items: Vec<HomeContinueCard> = Vec::new();
+        for sc in series_cards.iter() {
+            let mut best_ep: Option<(MediaItem, f64, f64, chrono::DateTime<chrono::Utc>)> = None;
+            for ep in &sc.episodes {
+                if let Some(pos) = positions.get(&ep.fingerprint) {
+                    let dur = ep.duration.max(pos.duration_secs).max(1.0);
+                    if !pos.completed && pos.position_secs > 5.0 && (pos.position_secs / dur) < 0.96 {
+                        if best_ep.as_ref().is_none_or(|b| pos.updated_at > b.3) {
+                            best_ep = Some((ep.clone(), pos.position_secs, dur, pos.updated_at));
+                        }
+                    }
+                }
+                for entry in history {
+                    if entry.progress_ratio > 0.01
+                        && entry.progress_ratio < 0.96
+                        && !entry.current_item_fingerprint.is_empty()
+                        && entry.current_item_fingerprint == ep.fingerprint
+                    {
+                        let dur = ep.duration.max(entry.duration_secs).max(1.0);
+                        let pos_secs = if entry.position_secs > 5.0 {
+                            entry.position_secs
+                        } else {
+                            dur * entry.progress_ratio
+                        };
+                        if best_ep.as_ref().is_none_or(|b| entry.last_played_at > b.3) {
+                            best_ep = Some((ep.clone(), pos_secs, dur, entry.last_played_at));
+                        }
+                    }
+                }
+            }
+            if let Some((active_ep, pos_secs, ep_dur, last_played)) = best_ep {
+                continue_items.push(HomeContinueCard::Series {
+                    card: sc.clone(),
+                    active_ep,
+                    pos_secs,
+                    ep_dur,
+                    last_played,
+                });
+            }
+        }
+
+        let mut seen_cw_fp: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for item in active_items.iter() {
+            if crate::view_models::classify_media_item(item) == crate::view_models::MediaCategory::Series {
+                continue;
+            }
+            if let Some(pos) = positions.get(&item.fingerprint) {
+                let dur = item.duration.max(pos.duration_secs);
+                if !pos.completed && pos.position_secs > 5.0 && (dur <= 0.0 || pos.position_secs / dur < 0.96) {
+                    if seen_cw_fp.insert(item.fingerprint.clone()) {
+                        continue_items.push(HomeContinueCard::Movie {
+                            item: item.clone(),
+                            pos_secs: pos.position_secs,
+                            dur_secs: dur.max(1.0),
+                            last_played: pos.updated_at,
+                        });
+                    }
+                }
+            }
+        }
+        for entry in history {
+            if entry.progress_ratio > 0.01 && entry.progress_ratio < 0.96 && !entry.current_item_fingerprint.is_empty() {
+                if let Some(item) = active_items
+                    .iter()
+                    .find(|i| i.fingerprint == entry.current_item_fingerprint)
+                {
+                    if crate::view_models::classify_media_item(item) == crate::view_models::MediaCategory::Series {
+                        continue;
+                    }
+                    if seen_cw_fp.insert(item.fingerprint.clone()) {
+                        let dur = item.duration.max(entry.duration_secs).max(1.0);
+                        let pos_secs = if entry.position_secs > 5.0 {
+                            entry.position_secs
+                        } else {
+                            dur * entry.progress_ratio
+                        };
+                        continue_items.push(HomeContinueCard::Movie {
+                            item: item.clone(),
+                            pos_secs,
+                            dur_secs: dur,
+                            last_played: entry.last_played_at,
+                        });
+                    }
+                }
+            }
+        }
+        continue_items.sort_by(|a, b| b.last_played().cmp(&a.last_played()));
+        continue_items.truncate(8);
+
+        let display_name_for_item = |item: &MediaItem| -> String {
+            if let Some(sc) = series_cards
+                .iter()
+                .find(|sc| sc.episodes.iter().any(|ep| ep.fingerprint == item.fingerprint))
+            {
+                let s_num = item.season_number.unwrap_or(1);
+                let e_num = item.episode_number.unwrap_or(1);
+                return format!("{} · S{s_num:02}E{e_num:02}", sc.title);
+            }
+            if !item.title.trim().is_empty() {
+                return item.title.clone();
+            }
+            std::path::Path::new(&item.file_path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Media".to_string())
+        };
+
+        let resume_target: Option<(PathBuf, f64, String)> = continue_items
+            .first()
+            .map(HomeContinueCard::resume_target)
+            .or_else(|| {
+                history.iter().find_map(|entry| {
+                    active_items
+                        .iter()
+                        .find(|i| !entry.current_item_fingerprint.is_empty() && i.fingerprint == entry.current_item_fingerprint)
+                        .map(|i| {
+                            let start = positions
+                                .get(&i.fingerprint)
+                                .filter(|pos| !pos.completed && pos.position_secs > 5.0)
+                                .map(|pos| pos.position_secs)
+                                .unwrap_or(entry.position_secs.max(0.0));
+                            (PathBuf::from(&i.file_path), start, display_name_for_item(i))
+                        })
+                })
+            })
+            .or_else(|| {
+                active_items
+                    .first()
+                    .map(|i| (PathBuf::from(&i.file_path), 0.0, display_name_for_item(i)))
+            });
+
+        enum HomeRecentCard {
+            Movie(MediaItem),
+            Series {
+                card: crate::view_models::SeriesCardViewModel,
+                latest_created: chrono::DateTime<chrono::Utc>,
+            },
+        }
+        let mut recent_items: Vec<HomeRecentCard> = Vec::new();
+        for sc in series_cards.iter() {
+            let latest_created = sc
+                .episodes
+                .iter()
+                .map(|e| e.created_at)
+                .max()
+                .unwrap_or(sc.created_at);
+            recent_items.push(HomeRecentCard::Series {
+                card: sc.clone(),
+                latest_created,
+            });
+        }
+        for item in active_items.iter() {
+            if crate::view_models::classify_media_item(item) != crate::view_models::MediaCategory::Series {
+                recent_items.push(HomeRecentCard::Movie(item.clone()));
+            }
+        }
+        recent_items.sort_by(|a, b| {
+            let (ca, ta) = match a {
+                HomeRecentCard::Movie(m) => (m.created_at, m.title.as_str()),
+                HomeRecentCard::Series { latest_created, card, .. } => (*latest_created, card.title.as_str()),
+            };
+            let (cb, tb) = match b {
+                HomeRecentCard::Movie(m) => (m.created_at, m.title.as_str()),
+                HomeRecentCard::Series { latest_created, card, .. } => (*latest_created, card.title.as_str()),
+            };
+            cb.cmp(&ca).then_with(|| valor_core::path_utils::natural_cmp(ta, tb))
+        });
+        recent_items.truncate(8);
+
+        let fav_items: Vec<MediaItem> = active_items
+            .iter()
+            .filter(|i| !i.fingerprint.is_empty() && state.favourites.contains(&i.fingerprint))
+            .cloned()
+            .collect();
+
+        let all_paths: Vec<PathBuf> = active_items.iter().map(|i| PathBuf::from(&i.file_path)).collect();
+
+        let (scan_val, scan_sub, scan_col) = if state.root_folders.is_empty() {
+            ("No folders".to_string(), "Click to add a folder".to_string(), self.tokens.text_secondary)
+        } else if state.scan_status.values().any(|s| s.to_lowercase().contains("scanning")) {
+            ("Scanning…".to_string(), "Updating library index".to_string(), purple)
+        } else if let Some(err_status) = state.scan_status.values().find(|s| {
+            let l = s.to_lowercase();
+            l.contains("error") && !l.contains("0 errors")
+        }) {
+            (
+                "Needs review".to_string(),
+                err_status.split('·').next().unwrap_or("Check scans").trim().to_string(),
+                self.tokens.warning,
+            )
+        } else if let Some(done) = state.scan_status.values().find(|s| s.to_lowercase().contains("complete")) {
+            let sub = done.split('·').nth(1).map(|s| s.trim().to_string()).unwrap_or_else(|| {
+                format!("{} watched folder{}", state.root_folders.len(), if state.root_folders.len() == 1 { "" } else { "s" })
+            });
+            ("Scan complete".to_string(), sub, self.tokens.success)
+        } else {
+            (
+                format!("{} watched", state.root_folders.len()),
+                "Click to manage scans".to_string(),
+                self.tokens.success,
+            )
+        };
+
+        let hour = chrono::Local::now().hour();
+        let greeting = match hour {
+            5..=11 => "Good morning",
+            12..=16 => "Good afternoon",
+            17..=20 => "Good evening",
+            _ => "Good night",
+        };
+
+        let open_series_page = |ui: &mut Ui, state: &mut ShellState, series_key: String| {
+            state.selected_nav = NavItem::Library;
+            state.library_subview = crate::shell_state::LibrarySubView::Category;
+            state.library_tab = crate::view_models::LibraryTab::Series;
+            state.selected_folder = None;
+            state.selected_series = Some(series_key);
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+        };
+
+        let open_favourites_search = |ui: &mut Ui, state: &mut ShellState| {
+            state.selected_nav = NavItem::Library;
+            state.library_subview = crate::shell_state::LibrarySubView::Favourites;
+            state.selected_folder = None;
+            state.focus_favourites_search = true;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+        };
+
+        let open_all_library = |ui: &mut Ui, state: &mut ShellState| {
+            state.selected_nav = NavItem::Library;
+            state.library_subview = crate::shell_state::LibrarySubView::Category;
+            state.selected_folder = None;
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+        };
+
+        crate::ui_helpers::slim_vscroll(ui, "home_dashboard_scroll", |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: 0,
+                    right: content_pad_x as i8,
+                    top: 4,
+                    bottom: 24,
+                })
+                .show(ui, |ui| {
+                    let avail_w = ui.available_width().max(280.0);
+
+                    let draw_resume_name = |ui: &mut Ui, action: &mut ShellAction, max_w: f32| {
+                        if let Some((path, start_secs, media_name)) = &resume_target {
+                            let font = FontId::proportional(12.5);
+                            let text_max = (max_w - 30.0).max(56.0);
+                            let label = crate::ui_helpers::truncate_text_exact(
+                                ui.painter(),
+                                media_name,
+                                font.clone(),
+                                text_max,
+                            );
+                            let text_w = ui
+                                .painter()
+                                .layout_no_wrap(label.clone(), font.clone(), self.tokens.text_primary)
+                                .size()
+                                .x;
+                            let pill_w = (text_w + 30.0).clamp(96.0, max_w);
+                            let (pill_r, resp) = ui.allocate_exact_size(vec2(pill_w, 38.0), Sense::click());
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect(
+                                pill_r,
+                                CornerRadius::same(9),
+                                if resp.hovered() {
+                                    self.tokens.hover_fill
+                                } else {
+                                    self.tokens.field_fill
+                                },
+                                Stroke::new(1.0, self.tokens.divider),
+                                StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                Pos2::new(pill_r.left() + 12.0, pill_r.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                font,
+                                self.tokens.text_primary,
+                            );
+                            if resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    pill_r.expand(1.5),
+                                    CornerRadius::same(10),
+                                    Stroke::new(2.0, purple),
+                                    StrokeKind::Outside,
+                                );
+                            }
+                            let resp = resp.on_hover_text(format!("Resume: {media_name}"));
+                            if resp.clicked() {
+                                *action = ShellAction::PlayMediaFromMiniBar {
+                                    path: path.clone(),
+                                    start_secs: *start_secs,
+                                    audio_only: false,
+                                };
+                            }
+                        }
+                    };
+
+                    let render_header_buttons =
+                        |ui: &mut Ui, action: &mut ShellAction, rtl: bool, pill_max_w: Option<f32>| {
+                        let resume_enabled = resume_target.is_some();
+                        let shuffle_enabled = !all_paths.is_empty();
+
+                        let draw_resume = |ui: &mut Ui, action: &mut ShellAction| {
+                            let btn = egui::Button::new(
+                                egui::RichText::new("▶  Resume last")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if resume_enabled { on_orange } else { self.tokens.text_tertiary }),
+                            )
+                            .fill(if resume_enabled { orange_play } else { self.tokens.field_fill })
+                            .stroke(if resume_enabled {
+                                Stroke::NONE
+                            } else {
+                                Stroke::new(1.0, self.tokens.divider)
+                            })
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(vec2(132.0, 38.0));
+                            let mut resp = ui.add_enabled(resume_enabled, btn);
+                            if let Some((_, _, media_name)) = &resume_target {
+                                resp = resp.on_hover_text(format!("Resume: {media_name}"));
+                            }
+                            if resp.has_focus() {
+                                ui.painter().rect_stroke(resp.rect.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, purple), StrokeKind::Outside);
+                            }
+                            if resp.clicked() {
+                                if let Some((path, start_secs, _)) = &resume_target {
+                                    *action = ShellAction::PlayMediaFromMiniBar {
+                                        path: path.clone(),
+                                        start_secs: *start_secs,
+                                        audio_only: false,
+                                    };
+                                }
+                            }
+                        };
+
+                        let draw_shuffle = |ui: &mut Ui, action: &mut ShellAction| {
+                            let btn = egui::Button::new(
+                                egui::RichText::new("⇄  Shuffle library")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if shuffle_enabled { self.tokens.text_primary } else { self.tokens.text_tertiary }),
+                            )
+                            .fill(self.tokens.field_fill)
+                            .stroke(Stroke::new(1.0, self.tokens.divider))
+                            .corner_radius(CornerRadius::same(9))
+                            .min_size(vec2(138.0, 38.0));
+                            let resp = ui.add_enabled(shuffle_enabled, btn);
+                            if resp.has_focus() {
+                                ui.painter().rect_stroke(resp.rect.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, purple), StrokeKind::Outside);
+                            }
+                            if resp.clicked() && !all_paths.is_empty() {
+                                *action = ShellAction::ShufflePlay(all_paths.clone());
+                            }
+                        };
+
+                        if rtl {
+                            draw_shuffle(ui, action);
+                            draw_resume(ui, action);
+                            if let Some(mw) = pill_max_w {
+                                draw_resume_name(ui, action, mw);
+                            }
+                        } else {
+                            if let Some(mw) = pill_max_w {
+                                draw_resume_name(ui, action, mw);
+                            }
+                            draw_resume(ui, action);
+                            draw_shuffle(ui, action);
+                        }
+                    };
+
+                    let subtitle = if active_items.is_empty() {
+                        "Add a folder with videos to build your personal media home."
+                    } else if !continue_items.is_empty() {
+                        "Pick up right where you left off or shuffle your collection."
+                    } else {
+                        "Browse recently added titles, favourites, and library health."
+                    };
+
+                    if avail_w >= 640.0 {
+                        let inline_pill_w = if resume_target.is_some() && avail_w >= 760.0 {
+                            Some((avail_w - 300.0 - 296.0 - 20.0).clamp(130.0, 250.0))
+                        } else {
+                            None
+                        };
+                        let right_w = 290.0 + inline_pill_w.map(|w| w + 10.0).unwrap_or(0.0);
+                        let left_w = (avail_w - right_w - 16.0).max(200.0);
+                        let hdr_h = if inline_pill_w.is_some() && avail_w < 860.0 {
+                            64.0
+                        } else {
+                            56.0
+                        };
+                        ui.allocate_ui_with_layout(vec2(avail_w, hdr_h), Layout::left_to_right(Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(vec2(left_w, hdr_h), Layout::top_down(Align::Min), |ui| {
+                                ui.set_min_width(left_w);
+                                ui.set_max_width(left_w);
+                                ui.label(
+                                    egui::RichText::new(greeting)
+                                        .size(28.0)
+                                        .strong()
+                                        .color(self.tokens.text_primary),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(subtitle)
+                                        .size(13.5)
+                                        .color(self.tokens.text_secondary),
+                                );
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                                render_header_buttons(ui, &mut action, true, inline_pill_w);
+                            });
+                        });
+                        if inline_pill_w.is_none() && resume_target.is_some() {
+                            ui.add_space(6.0);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                draw_resume_name(ui, &mut action, (avail_w * 0.6).min(320.0));
+                            });
+                        }
+                    } else {
+                        ui.label(
+                            egui::RichText::new(greeting)
+                                .size(26.0)
+                                .strong()
+                                .color(self.tokens.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(subtitle)
+                                .size(13.0)
+                                .color(self.tokens.text_secondary),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                            render_header_buttons(
+                                ui,
+                                &mut action,
+                                false,
+                                resume_target.as_ref().map(|_| (avail_w - 16.0).min(260.0)),
+                            );
+                        });
+                    }
+
+                    ui.add_space(18.0);
+                    let stat_gap = 12.0;
+                    let stat_cols = if avail_w >= 680.0 { 4 } else { 2 };
+                    let stat_w = ((avail_w - stat_gap * (stat_cols - 1) as f32) / stat_cols as f32).max(130.0);
+                    let stat_h = 84.0;
+
+                    let render_home_stat = |ui: &mut Ui,
+                                            salt: &str,
+                                            w: f32,
+                                            label: &str,
+                                            val: &str,
+                                            sub: &str,
+                                            dot_col: Color32,
+                                            clickable: bool| -> bool {
+                        let (r, resp) = ui.allocate_exact_size(
+                            vec2(w, stat_h),
+                            if clickable { Sense::click() } else { Sense::hover() },
+                        );
+                        if clickable && resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let border_col = if clickable && resp.hovered() {
+                            purple
+                        } else {
+                            self.tokens.divider
+                        };
+                        ui.painter().rect(
+                            r,
+                            CornerRadius::same(12),
+                            if clickable && resp.hovered() {
+                                self.tokens.hover_fill
+                            } else {
+                                self.tokens.chrome_bg
+                            },
+                            Stroke::new(1.0, border_col),
+                            StrokeKind::Inside,
+                        );
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                r.expand(1.0),
+                                CornerRadius::same(13),
+                                Stroke::new(2.0, purple),
+                                StrokeKind::Outside,
+                            );
+                        }
+                        let _ = salt;
+                        let accent_top = if dot_col == Color32::TRANSPARENT {
+                            purple
+                        } else {
+                            dot_col
+                        };
+                        ui.painter().hline(
+                            (r.left() + 14.0)..=(r.left() + 42.0),
+                            r.top() + 2.0,
+                            Stroke::new(2.5, accent_top),
+                        );
+                        ui.painter().text(
+                            Pos2::new(r.left() + 15.0, r.top() + 20.0),
+                            Align2::LEFT_CENTER,
+                            label,
+                            FontId::proportional(11.0),
+                            accent_top.gamma_multiply(0.92),
+                        );
+                        let val_clip = crate::ui_helpers::truncate_text_exact(
+                            ui.painter(),
+                            val,
+                            FontId::proportional(19.0),
+                            (w - 30.0).max(60.0),
+                        );
+                        ui.painter().text(
+                            Pos2::new(r.left() + 15.0, r.top() + 45.0),
+                            Align2::LEFT_CENTER,
+                            val_clip,
+                            FontId::proportional(19.0),
+                            self.tokens.text_primary,
+                        );
+                        let sub_clip = crate::ui_helpers::truncate_text_exact(
+                            ui.painter(),
+                            sub,
+                            FontId::proportional(11.5),
+                            (w - 30.0).max(60.0),
+                        );
+                        ui.painter().text(
+                            Pos2::new(r.left() + 15.0, r.top() + 67.0),
+                            Align2::LEFT_CENTER,
+                            sub_clip,
+                            FontId::proportional(11.5),
+                            self.tokens.text_secondary,
+                        );
+                        resp.clicked() || (clickable && resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    };
+
+                    let local_count = active_items
+                        .iter()
+                        .filter(|i| !i.file_path.starts_with("http://") && !i.file_path.starts_with("https://"))
+                        .count();
+                    let local_bytes: u64 = active_items
+                        .iter()
+                        .filter(|i| !i.file_path.starts_with("http://") && !i.file_path.starts_with("https://"))
+                        .map(|i| i.size_bytes)
+                        .sum();
+                    let remote_count = active_items.len().saturating_sub(local_count);
+                    let remote_bytes: u64 = active_items
+                        .iter()
+                        .filter(|i| i.file_path.starts_with("http://") || i.file_path.starts_with("https://"))
+                        .map(|i| i.size_bytes)
+                        .sum();
+                    let server_count = state.settings.media_servers.len();
+
+                    let local_sub = format!(
+                        "{} · {} folder{}",
+                        format_file_size(local_bytes),
+                        state.root_folders.len(),
+                        if state.root_folders.len() == 1 { "" } else { "s" }
+                    );
+                    let remote_val = if server_count == 0 {
+                        "No servers".to_string()
+                    } else {
+                        format!("{remote_count} videos")
+                    };
+                    let remote_sub = if server_count == 0 {
+                        "Click to add Valor / Jellyfin / Plex".to_string()
+                    } else if remote_bytes > 0 {
+                        format!(
+                            "{server_count} server{} · {}",
+                            if server_count == 1 { "" } else { "s" },
+                            format_file_size(remote_bytes)
+                        )
+                    } else {
+                        format!(
+                            "{} across {server_count} server{}",
+                            state
+                                .settings
+                                .media_servers
+                                .iter()
+                                .map(|s| s.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", "),
+                            if server_count == 1 { "" } else { "s" }
+                        )
+                    };
+                    let fav_sub = if fav_items.is_empty() {
+                        "Click to add favourites".to_string()
+                    } else {
+                        "Click to manage".to_string()
+                    };
+                    let cards_data: [(&str, &str, String, String, Color32, bool, u8); 4] = [
+                        ("stat_videos", "LOCAL STORAGE", format!("{local_count} videos"), local_sub, purple, true, 0),
+                        ("stat_servers", "ONLINE SERVERS", remote_val, remote_sub, Color32::from_rgb(0x2D, 0xD4, 0xBF), true, 1),
+                        ("stat_favs", "FAVOURITES", fav_items.len().to_string(), fav_sub, orange_play, true, 2),
+                        ("stat_scan", "LAST SCAN", scan_val, scan_sub, scan_col, true, 3),
+                    ];
+                    let _ = total_videos;
+                    let _ = total_bytes;
+                    for chunk in cards_data.chunks(stat_cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = stat_gap;
+                            for (salt, lbl, val, sub, dot_col, clickable, kind) in chunk {
+                                if render_home_stat(ui, salt, stat_w, lbl, val, sub, *dot_col, *clickable) {
+                                    match kind {
+                                        0 => open_all_library(ui, state),
+                                        1 => {
+                                            state.selected_nav = NavItem::Servers;
+                                            state.selected_folder = None;
+                                            action = ShellAction::SelectNav(NavItem::Servers);
+                                        }
+                                        2 => open_favourites_search(ui, state),
+                                        3 => {
+                                            state.selected_nav = NavItem::Scans;
+                                            state.selected_folder = None;
+                                            action = ShellAction::SelectNav(NavItem::Scans);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        });
+                        ui.add_space(stat_gap);
+                    }
+
+                    let render_section_header = |ui: &mut Ui, title: &str, link_label: &str| -> bool {
+                        let mut link_clicked = false;
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(title)
+                                    .size(18.0)
+                                    .strong()
+                                    .color(self.tokens.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let galley = ui.painter().layout_no_wrap(
+                                    link_label.to_string(),
+                                    FontId::proportional(13.0),
+                                    purple,
+                                );
+                                let (lr, resp) = ui.allocate_exact_size(
+                                    vec2(galley.size().x + 12.0, 26.0),
+                                    Sense::click(),
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    ui.painter().rect_filled(lr, CornerRadius::same(6), self.tokens.soft_accent);
+                                }
+                                if resp.has_focus() {
+                                    ui.painter().rect_stroke(lr, CornerRadius::same(6), Stroke::new(2.0, purple), StrokeKind::Outside);
+                                }
+                                ui.painter().text(
+                                    lr.center(),
+                                    Align2::CENTER_CENTER,
+                                    link_label,
+                                    FontId::proportional(13.0),
+                                    purple,
+                                );
+                                if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                                    link_clicked = true;
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        link_clicked
+                    };
+
+                    let card_gap = 16.0;
+                    let min_card_w = 210.0;
+                    let cols = (((avail_w + card_gap) / (min_card_w + card_gap)).floor() as usize).max(1);
+                    let card_w = ((avail_w - (cols - 1) as f32 * card_gap) / cols as f32).clamp(190.0, 380.0);
+                    let thumb_h = (card_w * 9.0 / 16.0).round();
+
+                    if !continue_items.is_empty() {
+                        if render_section_header(ui, "Continue watching", "See history →") {
+                            state.selected_nav = NavItem::History;
+                            state.selected_folder = None;
+                            action = ShellAction::SelectNav(NavItem::History);
+                        }
+                        let cw_h = thumb_h + 62.0;
+                        let (_, row_r) = ui.allocate_space(vec2(avail_w, cw_h));
+                        for (c_idx, cw) in continue_items.iter().take(cols).enumerate() {
+                            let cx = row_r.min.x + c_idx as f32 * (card_w + card_gap);
+                            let card_r = Rect::from_min_size(Pos2::new(cx, row_r.min.y), vec2(card_w, cw_h));
+                            let thumb_r = Rect::from_min_size(card_r.min, vec2(card_w, thumb_h));
+
+                            let (salt_key, item_ref, card_title, ep_badge, sub_str, ratio, is_series) = match cw {
+                                HomeContinueCard::Movie { item, pos_secs, dur_secs, .. } => {
+                                    let secs_left = (*dur_secs - *pos_secs).max(0.0);
+                                    let left_str = format!(
+                                        "{} left",
+                                        crate::view_models::format_duration_compact(secs_left)
+                                    );
+                                    let ratio = (*pos_secs / *dur_secs).clamp(0.02, 1.0) as f32;
+                                    (
+                                        format!("cw_m_{}", item.id),
+                                        item,
+                                        item.title.clone(),
+                                        None,
+                                        left_str,
+                                        ratio,
+                                        false,
+                                    )
+                                }
+                                HomeContinueCard::Series { card, active_ep, pos_secs, ep_dur, .. } => {
+                                    let s_num = active_ep.season_number.unwrap_or(1);
+                                    let e_num = active_ep.episode_number.unwrap_or(1);
+                                    let secs_left = (*ep_dur - *pos_secs).max(0.0);
+                                    let ep_tag = format!("S{s_num:02}E{e_num:02}");
+                                    let left_str = format!(
+                                        "Playing {ep_tag} · {} left · {}/{} watched",
+                                        crate::view_models::format_duration_compact(secs_left),
+                                        card.watched_count,
+                                        card.episode_count,
+                                    );
+                                    (
+                                        format!("cw_s_{}", card.series_key),
+                                        active_ep,
+                                        card.title.clone(),
+                                        Some(ep_tag),
+                                        left_str,
+                                        card.progress.clamp(0.02, 1.0),
+                                        true,
+                                    )
+                                }
+                            };
+
+                            let resp = ui.interact(
+                                thumb_r,
+                                ui.scope_id().with(("home_cw_card", &salt_key)),
+                                Sense::click(),
+                            );
+                            let card_hovered = resp.hovered();
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            crate::media_pages::attach_media_context_menu(
+                                &resp,
+                                &item_ref.file_path,
+                                &item_ref.fingerprint,
+                                &mut state.selected_media_info,
+                                &mut action,
+                            );
+
+                            let tile_rad = CornerRadius::same(10);
+                            match cw {
+                                HomeContinueCard::Series { card, active_ep, .. } => {
+                                    let poster_path = state
+                                        .tmdb_series_cache
+                                        .get(&card.series_key)
+                                        .and_then(|i| i.poster_path.as_ref())
+                                        .filter(|p| p.is_file())
+                                        .cloned();
+                                    let (tex_key, img_path) = if let Some(p) = poster_path {
+                                        (format!("series_poster_{}", card.series_key), Some(p))
+                                    } else if let Some(p) = crate::media_pages::thumbnail_path(&active_ep.fingerprint) {
+                                        (active_ep.fingerprint.clone(), Some(p))
+                                    } else if let Some((fp, p)) = card.episodes.iter().find_map(|e| {
+                                        crate::media_pages::thumbnail_path(&e.fingerprint)
+                                            .map(|p| (e.fingerprint.clone(), p))
+                                    }) {
+                                        (fp, Some(p))
+                                    } else {
+                                        (String::new(), None)
+                                    };
+                                    if let Some(tex) = img_path
+                                        .as_ref()
+                                        .and_then(|p| textures.get_or_request(ui.ctx(), &tex_key, Some(p)))
+                                    {
+                                        crate::design_tokens::paint_cover_image(ui, tex, thumb_r, tile_rad);
+                                        ui.painter().rect_stroke(
+                                            thumb_r,
+                                            tile_rad,
+                                            Stroke::new(1.0, if card_hovered { purple } else { self.tokens.divider }),
+                                            StrokeKind::Inside,
+                                        );
+                                    } else {
+                                        crate::media_pages::render_named_poster_card(
+                                            ui,
+                                            thumb_r,
+                                            &card.title,
+                                            None,
+                                            None,
+                                            false,
+                                            &self.tokens,
+                                        );
+                                        if card_hovered {
+                                            ui.painter().rect_stroke(
+                                                thumb_r,
+                                                tile_rad,
+                                                Stroke::new(1.5, purple),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+                                }
+                                HomeContinueCard::Movie { item, .. } => {
+                                    if let Some(tex) = crate::media_pages::thumbnail_path(&item.fingerprint)
+                                        .as_ref()
+                                        .and_then(|p| textures.get_or_request(ui.ctx(), &item.fingerprint, Some(p)))
+                                    {
+                                        crate::design_tokens::paint_cover_image(ui, tex, thumb_r, tile_rad);
+                                    } else {
+                                        ui.painter().rect_filled(thumb_r, tile_rad, self.tokens.chrome_bg);
+                                        let initial = item.title.chars().next().unwrap_or('▶').to_string();
+                                        ui.painter().text(
+                                            thumb_r.center(),
+                                            Align2::CENTER_CENTER,
+                                            initial,
+                                            FontId::proportional(30.0),
+                                            self.tokens.text_secondary,
+                                        );
+                                    }
+                                    ui.painter().rect_stroke(
+                                        thumb_r,
+                                        tile_rad,
+                                        Stroke::new(1.0, if card_hovered { purple } else { self.tokens.divider }),
+                                        StrokeKind::Inside,
+                                    );
+                                }
+                            }
+
+                            if resp.has_focus() {
+                                ui.painter().rect_stroke(
+                                    thumb_r.expand(1.5),
+                                    CornerRadius::same(11),
+                                    Stroke::new(2.0, purple),
+                                    StrokeKind::Outside,
+                                );
+                            }
+
+                            if let Some(badge_txt) = &ep_badge {
+                                let badge_label = format!("SERIES · {badge_txt}");
+                                let bw = (badge_label.len() as f32 * 6.4 + 14.0).min(card_w - 16.0);
+                                let br = Rect::from_min_size(
+                                    Pos2::new(thumb_r.left() + 8.0, thumb_r.top() + 8.0),
+                                    vec2(bw, 20.0),
+                                );
+                                ui.painter().rect_filled(br, CornerRadius::same(6), Color32::from_black_alpha(185));
+                                ui.painter().text(
+                                    br.center(),
+                                    Align2::CENTER_CENTER,
+                                    badge_label,
+                                    FontId::proportional(10.5),
+                                    Color32::WHITE,
+                                );
+                            }
+
+                            let bar_track = Rect::from_min_size(
+                                Pos2::new(thumb_r.left() + 8.0, thumb_r.bottom() - 8.0),
+                                vec2((thumb_r.width() - 16.0).max(10.0), 4.0),
+                            );
+                            ui.painter().rect_filled(bar_track, CornerRadius::same(2), Color32::from_white_alpha(70));
+                            let bar_fill = Rect::from_min_size(
+                                bar_track.min,
+                                vec2(bar_track.width() * ratio, 4.0),
+                            );
+                            ui.painter().rect_filled(bar_fill, CornerRadius::same(2), orange_play);
+
+                            let title_str = crate::ui_helpers::truncate_text_exact(
+                                ui.painter(),
+                                &card_title,
+                                FontId::proportional(13.5),
+                                card_w,
+                            );
+                            ui.painter().text(
+                                Pos2::new(card_r.left(), thumb_r.bottom() + 8.0),
+                                Align2::LEFT_TOP,
+                                title_str,
+                                FontId::proportional(13.5),
+                                self.tokens.text_primary,
+                            );
+                            let sub_clip = crate::ui_helpers::truncate_text_exact(
+                                ui.painter(),
+                                &sub_str,
+                                FontId::proportional(12.0),
+                                card_w,
+                            );
+                            ui.painter().text(
+                                Pos2::new(card_r.left(), thumb_r.bottom() + 29.0),
+                                Align2::LEFT_TOP,
+                                sub_clip,
+                                FontId::proportional(12.0),
+                                self.tokens.text_secondary,
+                            );
+
+                            if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                                if is_series {
+                                    if let HomeContinueCard::Series { card, .. } = cw {
+                                        open_series_page(ui, state, card.series_key.clone());
+                                    }
+                                } else {
+                                    let (path, start_secs, _) = cw.resume_target();
+                                    action = ShellAction::PlayMediaFromMiniBar {
+                                        path,
+                                        start_secs,
+                                        audio_only: false,
+                                    };
+                                }
+                            }
+                        }
+                        ui.add_space(12.0);
+                    }
+
+                    if !recent_items.is_empty() {
+                        if render_section_header(ui, "Recently added", "All library →") {
+                            open_all_library(ui, state);
+                        }
+                        let card_h = thumb_h + 74.0;
+                        let (_, row_r) = ui.allocate_space(vec2(avail_w, card_h));
+                        for (c_idx, entry) in recent_items.iter().take(cols).enumerate() {
+                            let cx = row_r.min.x + c_idx as f32 * (card_w + card_gap);
+                            let card_r = Rect::from_min_size(Pos2::new(cx, row_r.min.y), vec2(card_w, card_h));
+                            match entry {
+                                HomeRecentCard::Series { card: sc, .. } => {
+                                    let thumb_r = Rect::from_min_size(card_r.min, vec2(card_w, thumb_h));
+                                    let next_ep = sc.next_episode_item.as_ref().or_else(|| sc.episodes.first());
+                                    let resp = ui.interact(
+                                        thumb_r,
+                                        ui.scope_id().with(("home_recent_series", &sc.series_key)),
+                                        Sense::click(),
+                                    );
+                                    let card_hovered = resp.hovered();
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    if let Some(ep) = next_ep {
+                                        crate::media_pages::attach_media_context_menu(
+                                            &resp,
+                                            &ep.file_path,
+                                            &ep.fingerprint,
+                                            &mut state.selected_media_info,
+                                            &mut action,
+                                        );
+                                    }
+                                    let tile_rad = CornerRadius::same(10);
+                                    let poster_path = state
+                                        .tmdb_series_cache
+                                        .get(&sc.series_key)
+                                        .and_then(|i| i.poster_path.as_ref())
+                                        .filter(|p| p.is_file())
+                                        .cloned();
+                                    let (tex_key, img_path) = if let Some(p) = poster_path {
+                                        (format!("series_poster_{}", sc.series_key), Some(p))
+                                    } else if let Some(ep) = next_ep {
+                                        if let Some(p) = crate::media_pages::thumbnail_path(&ep.fingerprint) {
+                                            (ep.fingerprint.clone(), Some(p))
+                                        } else if let Some((fp, p)) = sc.episodes.iter().find_map(|e| {
+                                            crate::media_pages::thumbnail_path(&e.fingerprint)
+                                                .map(|p| (e.fingerprint.clone(), p))
+                                        }) {
+                                            (fp, Some(p))
+                                        } else {
+                                            (String::new(), None)
+                                        }
+                                    } else {
+                                        (String::new(), None)
+                                    };
+                                    if let Some(tex) = img_path
+                                        .as_ref()
+                                        .and_then(|p| textures.get_or_request(ui.ctx(), &tex_key, Some(p)))
+                                    {
+                                        crate::design_tokens::paint_cover_image(ui, tex, thumb_r, tile_rad);
+                                        ui.painter().rect_stroke(
+                                            thumb_r,
+                                            tile_rad,
+                                            Stroke::new(1.0, if card_hovered { purple } else { self.tokens.divider }),
+                                            StrokeKind::Inside,
+                                        );
+                                    } else {
+                                        crate::media_pages::render_named_poster_card(
+                                            ui,
+                                            thumb_r,
+                                            &sc.title,
+                                            None,
+                                            None,
+                                            false,
+                                            &self.tokens,
+                                        );
+                                        if card_hovered {
+                                            ui.painter().rect_stroke(
+                                                thumb_r,
+                                                tile_rad,
+                                                Stroke::new(1.5, purple),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+                                    if resp.has_focus() {
+                                        ui.painter().rect_stroke(
+                                            thumb_r.expand(1.5),
+                                            CornerRadius::same(11),
+                                            Stroke::new(2.0, purple),
+                                            StrokeKind::Outside,
+                                        );
+                                    }
+                                    if let Some(next_lbl) = &sc.next_episode_text {
+                                        let bw = (next_lbl.len() as f32 * 6.4 + 14.0).min(card_w - 16.0);
+                                        let br = Rect::from_min_size(
+                                            Pos2::new(thumb_r.left() + 8.0, thumb_r.top() + 8.0),
+                                            vec2(bw, 20.0),
+                                        );
+                                        ui.painter().rect_filled(br, CornerRadius::same(6), Color32::from_black_alpha(185));
+                                        ui.painter().text(
+                                            br.center(),
+                                            Align2::CENTER_CENTER,
+                                            next_lbl,
+                                            FontId::proportional(10.5),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    if sc.progress > 0.0 {
+                                        let bar_track = Rect::from_min_size(
+                                            Pos2::new(thumb_r.left() + 8.0, thumb_r.bottom() - 8.0),
+                                            vec2((thumb_r.width() - 16.0).max(10.0), 4.0),
+                                        );
+                                        ui.painter().rect_filled(bar_track, CornerRadius::same(2), Color32::from_white_alpha(70));
+                                        let bar_fill = Rect::from_min_size(
+                                            bar_track.min,
+                                            vec2(bar_track.width() * sc.progress.clamp(0.0, 1.0), 4.0),
+                                        );
+                                        ui.painter().rect_filled(bar_fill, CornerRadius::same(2), orange_play);
+                                    }
+                                    let title_str = crate::ui_helpers::truncate_text_exact(
+                                        ui.painter(),
+                                        &sc.title,
+                                        FontId::proportional(13.5),
+                                        card_w,
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(card_r.left(), thumb_r.bottom() + 8.0),
+                                        Align2::LEFT_TOP,
+                                        title_str,
+                                        FontId::proportional(13.5),
+                                        self.tokens.text_primary,
+                                    );
+                                    let sub_str = format!(
+                                        "{}/{} watched · {} season{} · {} eps",
+                                        sc.watched_count,
+                                        sc.episode_count,
+                                        sc.season_count,
+                                        if sc.season_count == 1 { "" } else { "s" },
+                                        sc.episode_count,
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(card_r.left(), thumb_r.bottom() + 29.0),
+                                        Align2::LEFT_TOP,
+                                        crate::ui_helpers::truncate_text_exact(ui.painter(), &sub_str, FontId::proportional(12.0), card_w),
+                                        FontId::proportional(12.0),
+                                        self.tokens.text_secondary,
+                                    );
+                                    if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                                        open_series_page(ui, state, sc.series_key.clone());
+                                    }
+                                }
+                                HomeRecentCard::Movie(item) => {
+                                    let res = format_resolution(item.width, item.height);
+                                    let size = format_file_size(item.size_bytes);
+                                    let ext = std::path::Path::new(&item.file_path)
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.to_uppercase())
+                                        .unwrap_or_default();
+                                    let meta_line = [res, ext.as_str(), size.as_str()]
+                                        .into_iter()
+                                        .filter(|s| !s.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join(" · ");
+                                    let pos_entry = positions.get(&item.fingerprint);
+                                    let prog = pos_entry.and_then(|p| {
+                                        let d = item.duration.max(p.duration_secs).max(1.0);
+                                        (!p.completed && p.position_secs > 5.0)
+                                            .then_some((p.position_secs / d) as f32)
+                                    });
+                                    let resume_pos_secs = pos_entry.and_then(|p| {
+                                        (!p.completed && p.position_secs > 5.0).then_some(p.position_secs)
+                                    });
+                                    let is_watched = pos_entry.is_some_and(|p| p.completed);
+                                    let card = crate::media_pages::UnifiedMediaCard {
+                                        id: &item.id,
+                                        title: &item.title,
+                                        file_path: &item.file_path,
+                                        fingerprint: &item.fingerprint,
+                                        meta_line: &meta_line,
+                                        duration_secs: item.duration,
+                                        is_hdr: item.is_hdr,
+                                        episode_tag: None,
+                                        progress: prog,
+                                        resume_pos_secs,
+                                        is_watched,
+                                        tooltip: None,
+                                    };
+                                    crate::media_pages::render_unified_media_card(
+                                        ui,
+                                        card_r,
+                                        thumb_h,
+                                        &card,
+                                        state,
+                                        &self.tokens,
+                                        textures,
+                                        &mut action,
+                                        "home_recent",
+                                    );
+                                }
+                            }
+                        }
+                        ui.add_space(12.0);
+                    }
+
+                    if !fav_items.is_empty() {
+                        if render_section_header(ui, "Favourites", "Manage →") {
+                            open_favourites_search(ui, state);
+                        }
+                        let card_h = thumb_h + 74.0;
+                        let total_fav_slots = if cols > 1 {
+                            (fav_items.len() + 1).min(cols)
+                        } else {
+                            1
+                        };
+                        let fav_cards_shown = if total_fav_slots > 1 {
+                            total_fav_slots - 1
+                        } else {
+                            0
+                        };
+                        let (_, row_r) = ui.allocate_space(vec2(avail_w, card_h));
+                        for slot_idx in 0..total_fav_slots {
+                            let cx = row_r.min.x + slot_idx as f32 * (card_w + card_gap);
+                            let card_r = Rect::from_min_size(Pos2::new(cx, row_r.min.y), vec2(card_w, card_h));
+                            if slot_idx < fav_cards_shown {
+                                    let item = &fav_items[slot_idx];
+                                    let res = format_resolution(item.width, item.height);
+                                    let size = format_file_size(item.size_bytes);
+                                    let ext = std::path::Path::new(&item.file_path)
+                                        .extension()
+                                        .and_then(|e| e.to_str())
+                                        .map(|e| e.to_uppercase())
+                                        .unwrap_or_default();
+                                    let meta_line = [res, ext.as_str(), size.as_str()]
+                                        .into_iter()
+                                        .filter(|s| !s.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join(" · ");
+                                    let ep_tag = match (item.season_number, item.episode_number) {
+                                        (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
+                                        _ => None,
+                                    };
+                                    let pos_entry = positions.get(&item.fingerprint);
+                                    let prog = pos_entry.and_then(|p| {
+                                        let d = item.duration.max(p.duration_secs).max(1.0);
+                                        (!p.completed && p.position_secs > 5.0)
+                                            .then_some((p.position_secs / d) as f32)
+                                    });
+                                    let resume_pos_secs = pos_entry.and_then(|p| {
+                                        (!p.completed && p.position_secs > 5.0).then_some(p.position_secs)
+                                    });
+                                    let is_watched = pos_entry.is_some_and(|p| p.completed);
+                                    let card = crate::media_pages::UnifiedMediaCard {
+                                        id: &item.id,
+                                        title: &item.title,
+                                        file_path: &item.file_path,
+                                        fingerprint: &item.fingerprint,
+                                        meta_line: &meta_line,
+                                        duration_secs: item.duration,
+                                        is_hdr: item.is_hdr,
+                                        episode_tag: ep_tag,
+                                        progress: prog,
+                                        resume_pos_secs,
+                                        is_watched,
+                                        tooltip: None,
+                                    };
+                                    crate::media_pages::render_unified_media_card(
+                                        ui,
+                                        card_r,
+                                        thumb_h,
+                                        &card,
+                                        state,
+                                        &self.tokens,
+                                        textures,
+                                        &mut action,
+                                        "home_fav",
+                                    );
+                                } else {
+                                    let tile_r = Rect::from_min_size(card_r.min, vec2(card_w, thumb_h));
+                                    let resp = ui.interact(
+                                        tile_r,
+                                        ui.scope_id().with("home_add_favourite_tile"),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                    }
+                                    ui.painter().rect(
+                                        tile_r,
+                                        CornerRadius::same(10),
+                                        if resp.hovered() { self.tokens.hover_fill } else { self.tokens.chrome_bg },
+                                        Stroke::new(1.5, if resp.hovered() { purple } else { self.tokens.divider }),
+                                        StrokeKind::Inside,
+                                    );
+                                    if resp.has_focus() {
+                                        ui.painter().rect_stroke(
+                                            tile_r.expand(1.5),
+                                            CornerRadius::same(11),
+                                            Stroke::new(2.0, purple),
+                                            StrokeKind::Outside,
+                                        );
+                                    }
+                                    ui.painter().circle_filled(
+                                        Pos2::new(tile_r.center().x, tile_r.center().y - 12.0),
+                                        16.0,
+                                        self.tokens.soft_accent,
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(tile_r.center().x, tile_r.center().y - 12.0),
+                                        Align2::CENTER_CENTER,
+                                        "+",
+                                        FontId::proportional(20.0),
+                                        purple,
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(tile_r.center().x, tile_r.center().y + 16.0),
+                                        Align2::CENTER_CENTER,
+                                        "+ Add favourite",
+                                        FontId::proportional(13.0),
+                                        self.tokens.text_primary,
+                                    );
+                                    if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                                        open_favourites_search(ui, state);
+                                    }
+                                }
+                        }
+                        ui.add_space(12.0);
+                    }
+
+                    if continue_items.is_empty() && recent_items.is_empty() && fav_items.is_empty() {
+                        ui.add_space(16.0);
+                        egui::Frame::new()
+                            .fill(self.tokens.chrome_bg)
+                            .stroke(Stroke::new(1.0, self.tokens.divider))
+                            .corner_radius(CornerRadius::same(14))
+                            .inner_margin(28.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("Your library has no videos yet")
+                                            .size(18.0)
+                                            .strong()
+                                            .color(self.tokens.text_primary),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(if state.root_folders.is_empty() {
+                                            "Add a local folder containing your movies or shows to populate Home."
+                                        } else {
+                                            "Try scanning your watched folders or clearing the search filter."
+                                        })
+                                        .size(13.5)
+                                        .color(self.tokens.text_secondary),
+                                    );
+                                    ui.add_space(16.0);
+                                    ui.horizontal(|ui| {
+                                        let on_accent = crate::ui_kit::contrast_on_accent(purple);
+                                        let add_btn = egui::Button::new(
+                                            egui::RichText::new("+ Add folder")
+                                                .size(13.0)
+                                                .strong()
+                                                .color(on_accent),
+                                        )
+                                        .fill(purple)
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(120.0, 36.0));
+                                        let a_resp = ui.add(add_btn).on_hover_cursor(CursorIcon::PointingHand);
+                                        if a_resp.has_focus() {
+                                            ui.painter().rect_stroke(a_resp.rect.expand(1.5), CornerRadius::same(9), Stroke::new(2.0, purple), StrokeKind::Outside);
+                                        }
+                                        if a_resp.clicked() {
+                                            action = ShellAction::AddFolderPicker;
+                                        }
+
+                                        let scans_btn = egui::Button::new(
+                                            egui::RichText::new("Folder Scans")
+                                                .size(13.0)
+                                                .color(self.tokens.text_primary),
+                                        )
+                                        .fill(self.tokens.field_fill)
+                                        .stroke(Stroke::new(1.0, self.tokens.divider))
+                                        .corner_radius(CornerRadius::same(8))
+                                        .min_size(vec2(114.0, 36.0));
+                                        let s_resp = ui.add(scans_btn);
+                                        if s_resp.has_focus() {
+                                            ui.painter().rect_stroke(s_resp.rect.expand(1.5), CornerRadius::same(9), Stroke::new(2.0, purple), StrokeKind::Outside);
+                                        }
+                                        if s_resp.clicked() {
+                                            state.selected_nav = NavItem::Scans;
+                                            state.selected_folder = None;
+                                            action = ShellAction::SelectNav(NavItem::Scans);
+                                        }
+                                    });
+                                });
+                            });
+                    }
+                });
+        });
+
+        action
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_search_results_dropdown(
+        &self,
+        ui: &mut Ui,
+        window_rect: Rect,
+        state: &mut ShellState,
+        active_items: &[MediaItem],
+        positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
+        history: &[HistoryEntry],
+        textures: &mut crate::texture_cache::LruTextureCache,
+        action: &mut ShellAction,
+    ) {
+        let q_raw = state.search_query.trim().to_string();
+        if q_raw.is_empty() && !state.search_focused {
+            return;
+        }
+        crate::search_overlay::render_search_overlay(
+            ui,
+            window_rect,
+            state,
+            &self.tokens,
+            active_items,
+            positions,
+            history,
+            action,
+        );
+        let _ = textures;
+    }
+}
+
+#[cfg(test)]
+mod redesign_tests {
+    use super::*;
+    use chrono::Utc;
+    use valor_core::models::PlaybackPosition;
+
+    fn sample_item(id: &str, title: &str, fp: &str, path: &str) -> MediaItem {
+        let now = Utc::now();
+        MediaItem {
+            id: id.into(),
+            file_path: path.into(),
+            title: title.into(),
+            size_bytes: 2_500_000_000,
+            duration: 5400.0,
+            width: Some(1920),
+            height: Some(1080),
+            video_codec: Some("h264".into()),
+            audio_codec: Some("aac".into()),
+            is_hdr: false,
+            fingerprint: fp.into(),
+            series_id: None,
+            season_number: None,
+            episode_number: None,
+            is_missing: false,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn default_landing_page_is_home_and_renders_empty_and_populated() {
+        let mut state = ShellState::new();
+        assert_eq!(state.selected_nav, NavItem::Home);
+
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_accent_and_mode("orchid", "dark", false);
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+
+        let mut out = ctx.run_ui(raw_input.clone(), |ui| {
+            let act = renderer.show_with_data(
+                ui,
+                &mut state,
+                0,
+                0,
+                &[],
+                &[],
+                &[],
+                &std::collections::HashMap::new(),
+                &mut textures,
+            );
+            assert_eq!(act, ShellAction::None);
+        });
+        out.textures_delta.clear();
+
+        state.add_folder(PathBuf::from("F:/Movies"));
+        state.scan_status.insert(
+            PathBuf::from("F:/Movies"),
+            "Scan complete · 126 media files · 0 added/updated · 1 errors".into(),
+        );
+        state.favourites.insert("fp_1".into());
+        let items = vec![
+            sample_item("id1", "Interstellar", "fp_1", "F:/Movies/Interstellar.mkv"),
+            sample_item("id2", "Dune Part Two", "fp_2", "F:/Movies/Dune2.mkv"),
+        ];
+        let mut positions = std::collections::HashMap::new();
+        positions.insert(
+            "fp_2".into(),
+            PlaybackPosition {
+                fingerprint: "fp_2".into(),
+                position_secs: 1800.0,
+                duration_secs: 5400.0,
+                completed: false,
+                updated_at: Utc::now(),
+            },
+        );
+
+        let mut out2 = ctx.run_ui(raw_input, |ui| {
+            let act = renderer.show_with_data(
+                ui,
+                &mut state,
+                items.len(),
+                0,
+                &items,
+                &[],
+                &[],
+                &positions,
+                &mut textures,
+            );
+            assert_eq!(act, ShellAction::None);
+        });
+        assert!(!out2.shapes.is_empty());
+        out2.textures_delta.clear();
+    }
+
+    #[test]
+    fn scans_page_and_hamburger_menu_render_cleanly_at_narrow_and_wide() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_accent_and_mode("orchid", "dark", false);
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+
+        for width in [620.0_f32, 1280.0] {
+            let mut state = ShellState::new();
+            state.selected_nav = NavItem::Scans;
+            state.active_popup = Some(ActivePopupMenu::Hamburger);
+            state.add_folder(PathBuf::from("F:/"));
+            state.scan_status.insert(
+                PathBuf::from("F:/"),
+                "Scan complete · 126 media files · 0 added/updated · 1 errors".into(),
+            );
+            state.excluded_paths.push(PathBuf::from("F:\\!!Gym Stuffs"));
+            state.excluded_paths.push(PathBuf::from("F:\\Chrome"));
+
+            let items = vec![sample_item("id1", "Movie One", "fp_m", "F:/MovieOne.mkv")];
+            let raw_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 760.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let _ = renderer.show_with_data(
+                    ui,
+                    &mut state,
+                    1,
+                    0,
+                    &items,
+                    &[],
+                    &[],
+                    &std::collections::HashMap::new(),
+                    &mut textures,
+                );
+            });
+            assert!(!out.shapes.is_empty());
+            out.textures_delta.clear();
+
+            let esc_input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 760.0))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let mut out_esc = ctx.run_ui(esc_input, |ui| {
+                let _ = renderer.show_with_data(
+                    ui,
+                    &mut state,
+                    1,
+                    0,
+                    &items,
+                    &[],
+                    &[],
+                    &std::collections::HashMap::new(),
+                    &mut textures,
+                );
+            });
+            assert!(state.active_popup.is_none());
+            out_esc.textures_delta.clear();
+        }
+    }
+
+    #[test]
+    fn home_groups_series_episodes_into_poster_and_sums_episode_progress() {
+        let mut ep1 = sample_item("e1", "Trinity S01E01", "fp_e1", "F:/Shows/Trinity.S01E01.mkv");
+        ep1.series_id = Some("trinity".into());
+        ep1.season_number = Some(1);
+        ep1.episode_number = Some(1);
+        ep1.duration = 3000.0;
+
+        let mut ep2 = sample_item("e2", "Trinity S01E02", "fp_e2", "F:/Shows/Trinity.S01E02.mkv");
+        ep2.series_id = Some("trinity".into());
+        ep2.season_number = Some(1);
+        ep2.episode_number = Some(2);
+        ep2.duration = 3000.0;
+
+        let mut ep3 = sample_item("e3", "Trinity S01E03", "fp_e3", "F:/Shows/Trinity.S01E03.mkv");
+        ep3.series_id = Some("trinity".into());
+        ep3.season_number = Some(1);
+        ep3.episode_number = Some(3);
+        ep3.duration = 3000.0;
+
+        let mut ep4 = sample_item("e4", "Trinity S01E04", "fp_e4", "F:/Shows/Trinity.S01E04.mkv");
+        ep4.series_id = Some("trinity".into());
+        ep4.season_number = Some(1);
+        ep4.episode_number = Some(4);
+        ep4.duration = 3000.0;
+
+        let items = vec![ep1, ep2, ep3, ep4];
+        let mut positions = std::collections::HashMap::new();
+        positions.insert(
+            "fp_e1".into(),
+            PlaybackPosition {
+                fingerprint: "fp_e1".into(),
+                position_secs: 2900.0,
+                duration_secs: 3000.0,
+                completed: true,
+                updated_at: Utc::now(),
+            },
+        );
+        positions.insert(
+            "fp_e2".into(),
+            PlaybackPosition {
+                fingerprint: "fp_e2".into(),
+                position_secs: 1500.0,
+                duration_secs: 3000.0,
+                completed: false,
+                updated_at: Utc::now(),
+            },
+        );
+        positions.insert(
+            "fp_e4".into(),
+            PlaybackPosition {
+                fingerprint: "fp_e4".into(),
+                position_secs: 750.0,
+                duration_secs: 3000.0,
+                completed: false,
+                updated_at: Utc::now(),
+            },
+        );
+
+        let cards = crate::view_models::build_series_card_view_models(
+            &items,
+            &positions,
+            &std::collections::HashMap::new(),
+        );
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].watched_count, 1);
+        assert!((cards[0].progress - 0.4375).abs() < 0.001);
+
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_accent_and_mode("orchid", "dark", false);
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut state = ShellState::new();
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw_input, |ui| {
+            let act = renderer.show_with_data(
+                ui,
+                &mut state,
+                items.len(),
+                0,
+                &items,
+                &[],
+                &[],
+                &positions,
+                &mut textures,
+            );
+            assert_eq!(act, ShellAction::None);
+        });
+        assert!(!out.shapes.is_empty());
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn switching_from_this_pc_to_library_nav_shows_library() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_accent_and_mode("orchid", "dark", false);
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut state = ShellState::new();
+        state.selected_nav = NavItem::Library;
+        state.library_subview = crate::shell_state::LibrarySubView::Folders;
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
+
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let screen = Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0)));
+        let mut out0 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: screen,
+                ..Default::default()
+            },
+            |ui| {
+                let _ = renderer.show_with_data(
+                    ui,
+                    &mut state,
+                    0,
+                    0,
+                    &[],
+                    &[],
+                    &[],
+                    &std::collections::HashMap::new(),
+                    &mut textures,
+                );
+            },
+        );
+        out0.textures_delta.clear();
+
+        let click_pos = Pos2::new(
+            crate::shell_tokens::dimensions::NAV_WIDTH_COLLAPSED * 0.5,
+            crate::shell_tokens::dimensions::TITLEBAR_HEIGHT + 30.0 + 48.0,
+        );
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: screen,
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = renderer.show_with_data(
+                        ui,
+                        &mut state,
+                        0,
+                        0,
+                        &[],
+                        &[],
+                        &[],
+                        &std::collections::HashMap::new(),
+                        &mut textures,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.selected_nav, NavItem::Library);
+        assert_eq!(
+            state.library_subview,
+            crate::shell_state::LibrarySubView::Category
+        );
+        let this_pc_flag: bool = ctx
+            .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
+            .unwrap_or(false);
+        assert!(!this_pc_flag);
+    }
+
+    #[test]
+    fn network_page_renders_and_search_dropdown_keeps_library_intact() {
+        let mut state = ShellState::new();
+        state.selected_nav = NavItem::Servers;
+        state.search_query = "Severance".to_string();
+        state.discovered_valor_peers.push(crate::shell_state::DiscoveredValorPeer {
+            device_id: "dev_test_1".into(),
+            name: "LivingRoomPC".into(),
+            base_url: "http://192.168.1.25:9472".into(),
+            open_count: 5,
+            protected_count: 2,
+        });
+
+        let mut ep1 = sample_item("e1", "Good News About Hell", "fp_sev_1", "http://192.168.1.25:9472/api/valor/stream/e1");
+        ep1.series_id = Some("Severance".into());
+        ep1.season_number = Some(1);
+        ep1.episode_number = Some(1);
+        let mov = sample_item("m1", "Heat 1995 Extended Director Cut", "fp_mov_1", "F:\\Movies\\Heat.mkv");
+
+        let mut positions = std::collections::HashMap::new();
+        positions.insert(
+            "fp_sev_1".to_string(),
+            PlaybackPosition {
+                fingerprint: "fp_sev_1".to_string(),
+                position_secs: 640.0,
+                duration_secs: 3200.0,
+                completed: false,
+                updated_at: Utc::now(),
+            },
+        );
+
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer { tokens: &tokens, icons: &icons };
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = renderer.show_with_data(
+                    ui,
+                    &mut state,
+                    2,
+                    0,
+                    &[ep1.clone(), mov.clone()],
+                    &[],
+                    &[],
+                    &positions,
+                    &mut textures,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(out.pixels_per_point > 0.0, true);
+        assert_eq!(state.selected_nav, NavItem::Servers);
+        assert_eq!(state.library_cache.active_items.len(), 2);
+    }
+
+    #[test]
+    fn arke_this_pc_tabs_navigation_and_direct_share_modal_render_cleanly() {
+        let mut state = ShellState::new();
+        state.selected_nav = NavItem::Library;
+        state.library_subview = crate::shell_state::LibrarySubView::Folders;
+        let root_p = PathBuf::from(r"F:\Movies");
+        let sub_p = PathBuf::from(r"F:\Movies\Action");
+        state.root_folders.push(FolderTreeNode::new(root_p.clone()));
+        state.navigate_this_pc(Some(root_p.clone()));
+        state.navigate_this_pc(Some(sub_p.clone()));
+        assert_eq!(state.selected_folder.as_ref(), Some(&sub_p));
+        assert_eq!(state.go_back_this_pc(), Some(Some(root_p.clone())));
+        assert_eq!(state.go_forward_this_pc(), Some(Some(sub_p.clone())));
+        state.open_this_pc_tab(None);
+        assert_eq!(state.this_pc_tabs.len(), 2);
+        state.switch_this_pc_tab(0);
+        assert_eq!(state.selected_folder.as_ref(), Some(&sub_p));
+        state.open_share_modal("folder", r"F:\Movies\Action");
+        assert!(state.share_modal.is_some());
+
+        let mov = sample_item("m1", "Heat", "fp_heat", r"F:\Movies\Action\Heat.mkv");
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer { tokens: &tokens, icons: &icons };
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        for mode in [
+            crate::shell_state::ThisPcViewMode::Details,
+            crate::shell_state::ThisPcViewMode::Icons,
+            crate::shell_state::ThisPcViewMode::Columns,
+            crate::shell_state::ThisPcViewMode::Tiles,
+        ] {
+            state.this_pc_view = mode;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = renderer.show_with_data(
+                        ui,
+                        &mut state,
+                        1,
+                        0,
+                        &[mov.clone()],
+                        &[],
+                        &[],
+                        &std::collections::HashMap::new(),
+                        &mut textures,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert!(state.share_modal.is_some());
+    }
+
+    #[test]
+    fn this_pc_shows_connected_servers_as_folders_and_sidebar_shortcuts() {
+        let mut state = ShellState::new();
+        state.selected_nav = NavItem::Library;
+        state.library_subview = crate::shell_state::LibrarySubView::Folders;
+        state.root_folders.clear();
+        state.settings.media_servers.clear();
+        state.settings.media_servers.push(valor_core::settings::MediaServerConfig {
+            id: "srv1".into(),
+            device_id: String::new(),
+            kind: "valor".into(),
+            name: "Nordic Beacon 22".into(),
+            base_url: "http://192.168.31.10:9472".into(),
+            token: String::new(),
+            user_id: String::new(),
+            username: String::new(),
+            password: String::new(),
+            auto_sync: true,
+        });
+        state.all_remote_items.push(crate::shell_state::ServerMediaItem {
+            id: "e1".into(),
+            server_id: "srv1".into(),
+            server_name: "Nordic Beacon 22".into(),
+            server_kind: "valor".into(),
+            lib_id: "libA".into(),
+            lib_name: "F:\\".into(),
+            title: "Between Steps".into(),
+            kind: "Episode".into(),
+            series_name: Some("Between Steps".into()),
+            season_number: Some(1),
+            episode_number: Some(3),
+            duration_secs: 2400.0,
+            size_bytes: 0,
+            width: Some(1920),
+            height: Some(1080),
+            video_codec: None,
+            audio_codec: None,
+            thumb_url: None,
+            year: None,
+            stream_url: "http://192.168.31.10:9472/api/valor/stream/e1".into(),
+            fingerprint: "fp_remote_1".into(),
+            resolutions: vec![],
+        });
+        let mut remote_mi = sample_item(
+            "srv:srv1:e1",
+            "Between Steps",
+            "srv:srv1:e1",
+            "http://192.168.31.10:9472/api/valor/stream/e1",
+        );
+        remote_mi.size_bytes = 0;
+        remote_mi.duration = 2400.0;
+        remote_mi.height = Some(1080);
+
+        let srv_p = PathBuf::from("valor-server://srv1");
+        let lib_p = PathBuf::from("valor-server://srv1/libA");
+        assert_eq!(
+            crate::shell_state::parse_server_folder_path(&lib_p),
+            Some(("srv1".into(), Some("libA".into())))
+        );
+        assert_eq!(state.server_folder_title(Some(&srv_p)), "Nordic Beacon 22");
+        assert_eq!(state.server_folder_title(Some(&lib_p)), "F:\\");
+
+        state.navigate_this_pc(Some(srv_p.clone()));
+        state.navigate_this_pc(Some(lib_p.clone()));
+        assert_eq!(state.go_up_this_pc(), Some(Some(srv_p.clone())));
+        assert_eq!(state.go_up_this_pc(), Some(None));
+
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer { tokens: &tokens, icons: &icons };
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = renderer.show_with_data(
+                    ui,
+                    &mut state,
+                    1,
+                    0,
+                    &[remote_mi.clone()],
+                    &[],
+                    &[],
+                    &std::collections::HashMap::new(),
+                    &mut textures,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        assert_eq!(state.folder_cache.folder_cards.len(), 1);
+        assert_eq!(state.folder_cache.folder_cards[0].name, "Nordic Beacon 22");
+        assert_eq!(state.folder_cache.visible_videos.len(), 0);
+
+        state.navigate_this_pc(Some(srv_p));
+        let mut out2 = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = renderer.show_with_data(
+                    ui,
+                    &mut state,
+                    1,
+                    0,
+                    &[remote_mi.clone()],
+                    &[],
+                    &[],
+                    &std::collections::HashMap::new(),
+                    &mut textures,
+                );
+            },
+        );
+        out2.textures_delta.clear();
+        assert_eq!(state.folder_cache.visible_videos.len(), 1);
+        assert_eq!(state.folder_cache.visible_videos[0].title, "Between Steps");
     }
 }

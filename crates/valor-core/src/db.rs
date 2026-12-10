@@ -18,14 +18,13 @@ pub enum DbError {
     NotFound(String),
 }
 
-/// Identifies one demo-marked database row for a user review preview.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DemoDataRow {
     pub table: String,
     pub id: String,
 }
 
-pub const MIN_MEDIA_SIZE_BYTES: u64 = 100 * 1024 * 1024; // 100 MB minimum threshold
+pub const MIN_MEDIA_SIZE_BYTES: u64 = 100 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Database {
@@ -34,7 +33,6 @@ pub struct Database {
 }
 
 impl Database {
-    /// Lists the exact demo-marked rows that a confirmed cleanup would remove.
     pub fn preview_demo_data(&self) -> Result<Vec<DemoDataRow>, DbError> {
         let conn = self.conn.lock();
         let mut statement = conn.prepare(
@@ -56,7 +54,6 @@ impl Database {
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
-    /// Deletes only rows marked as demo after the caller has obtained confirmation.
     pub fn remove_demo_data(&self) -> Result<usize, DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
@@ -119,7 +116,6 @@ impl Database {
         Ok(db)
     }
 
-    /// Opens a separate read-only connection with busy_timeout configured (WAL concurrency).
     pub fn open_reader(&self) -> Result<Connection, DbError> {
         if let Some(ref path) = self.path {
             let conn = Connection::open_with_flags(
@@ -340,12 +336,10 @@ impl Database {
 
         if current_version < 3 {
             info!("Applying schema migration v3");
-            // Add legacy_fingerprint if missing (safe on SQLite >= 3.35)
             let _ =
                 conn.execute_batch("ALTER TABLE media_files ADD COLUMN legacy_fingerprint TEXT;");
             let _ = conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_media_files_legacy_fp ON media_files(legacy_fingerprint);");
 
-            // Unified history view: single entry per playlist/collection, joining active item & playback position
             conn.execute_batch(
                 "
                 CREATE VIEW IF NOT EXISTS history_view AS
@@ -551,6 +545,11 @@ impl Database {
                 tmdb_id INTEGER,
                 genres_json TEXT NOT NULL DEFAULT '[]',
                 vote_average REAL NOT NULL DEFAULT 0.0
+            );
+            CREATE TABLE IF NOT EXISTS series_metadata_cache (
+                series_key TEXT PRIMARY KEY,
+                json_data TEXT NOT NULL,
+                fetched_at INTEGER NOT NULL
             );",
         )?;
 
@@ -662,7 +661,21 @@ impl Database {
         Ok(())
     }
 
-    /// Saves or updates a playback position for a given fingerprint.
+    pub fn seed_media_tmdb_if_unset(&self, fingerprint: &str, tmdb_id: u64) -> Result<(), DbError> {
+        if fingerprint.is_empty() || tmdb_id == 0 {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO media_telemetry (fingerprint, tmdb_id)
+             VALUES (?1, ?2)
+             ON CONFLICT(fingerprint) DO UPDATE SET
+                tmdb_id = COALESCE(media_telemetry.tmdb_id, excluded.tmdb_id);",
+            params![fingerprint, tmdb_id as i64],
+        )?;
+        Ok(())
+    }
+
     pub fn save_playback_position(&self, pos: &PlaybackPosition) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -684,7 +697,6 @@ impl Database {
         Ok(())
     }
 
-    /// Records a discrete watch session in the watch_sessions table (Phase 5 session view)
     pub fn record_watch_session(
         &self,
         session: &crate::models::WatchSession,
@@ -709,7 +721,6 @@ impl Database {
         Ok(())
     }
 
-    /// Atomically stores the final playback position and its corresponding watch session.
     pub fn save_playback_session(
         &self,
         position: &PlaybackPosition,
@@ -733,7 +744,6 @@ impl Database {
         Ok(())
     }
 
-    /// Records a batch of watch sessions in a single transaction
     pub fn record_watch_sessions_batch(
         &self,
         sessions: &[crate::models::WatchSession],
@@ -764,7 +774,6 @@ impl Database {
         Ok(())
     }
 
-    /// Retrieves recent watch sessions
     pub fn get_watch_sessions(
         &self,
         limit: usize,
@@ -801,14 +810,12 @@ impl Database {
         Ok(res)
     }
 
-    /// Deletes a watch session by ID
     pub fn delete_watch_session(&self, id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM watch_sessions WHERE id = ?1;", params![id])?;
         Ok(())
     }
 
-    /// Retrieves a single watch session by ID
     pub fn get_watch_session_by_id(
         &self,
         id: &str,
@@ -845,7 +852,6 @@ impl Database {
         }
     }
 
-    /// Aggregates sessions in the trailing 365 days by local date: returns (date_str "YYYY-MM-DD", session_count, total_watched_seconds)
     pub fn get_watch_sessions_heatmap(&self) -> Result<Vec<(String, usize, f64)>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -870,7 +876,6 @@ impl Database {
         Ok(res)
     }
 
-    /// Clear all watch sessions (and optionally reset playback positions)
     pub fn clear_watch_sessions(&self, reset_positions: bool) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM watch_sessions;", [])?;
@@ -880,7 +885,6 @@ impl Database {
         Ok(())
     }
 
-    /// Retrieves total count of watch sessions
     pub fn get_watch_sessions_count(&self) -> Result<usize, DbError> {
         let conn = self.conn.lock();
         let count: i64 =
@@ -888,7 +892,6 @@ impl Database {
         Ok(count as usize)
     }
 
-    /// Retrieves paginated and filtered watch sessions along with total matching count
     pub fn get_watch_sessions_filtered(
         &self,
         search_query: Option<&str>,
@@ -918,7 +921,6 @@ impl Database {
                 conditions.push("completed = 1".to_string());
             }
             "local" => {
-                // All local sessions
             }
             _ => {}
         }
@@ -982,7 +984,6 @@ impl Database {
         Ok((sessions, total_count as usize))
     }
 
-    /// Retrieves all watched library folders
     pub fn get_folders(&self) -> Result<Vec<FolderRecord>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -1095,7 +1096,6 @@ impl Database {
             }
         }
 
-        // Clean up orphaned items
         let _ = conn.execute(
             "DELETE FROM items WHERE file_id NOT IN (SELECT id FROM media_files) 
              AND fingerprint NOT IN (SELECT fingerprint FROM media_files)",
@@ -1197,7 +1197,6 @@ impl Database {
         self.rebuild_folder_media_counts()
     }
 
-    /// Remove a watched root while retaining all item, position, session and bookmark rows.
     pub fn remove_folder_from_library(&self, root: &Path) -> Result<(), DbError> {
         let Some(folder) = self.get_folder_by_path(root)? else {
             return Err(DbError::NotFound(root.display().to_string()));
@@ -1254,7 +1253,6 @@ impl Database {
         Ok(())
     }
 
-    /// Saves or updates a watched library folder
     pub fn save_folder(&self, folder: &FolderRecord) -> Result<(), DbError> {
         let conn = self.conn.lock();
         let normalized_path = normalize_path_string(&folder.path);
@@ -1280,7 +1278,6 @@ impl Database {
         Ok(())
     }
 
-    /// Adds a watched root, restoring previously removed media at the same path.
     pub fn add_folder_path(&self, path: &Path) -> Result<FolderRecord, DbError> {
         if let Some(folder) = self.get_folder_by_path(path)? {
             return Ok(folder);
@@ -1306,14 +1303,12 @@ impl Database {
         Ok(folder)
     }
 
-    /// Deletes a folder and unlinks media files
     pub fn delete_folder(&self, id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM folders WHERE id = ?1;", params![id])?;
         Ok(())
     }
 
-    /// Enables or disables a scan folder
     pub fn set_folder_enabled(&self, id: &str, enabled: bool) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -1323,7 +1318,6 @@ impl Database {
         Ok(())
     }
 
-    /// Relinks a media file path by fingerprint (when a missing file is located or moved)
     pub fn relink_file_by_fingerprint(
         &self,
         fingerprint: &str,
@@ -1332,7 +1326,6 @@ impl Database {
         self.relink_file_path("", new_path, fingerprint)
     }
 
-    /// Marks media items as missing or present
     pub fn mark_items_missing_status(
         &self,
         missing: bool,
@@ -1352,7 +1345,6 @@ impl Database {
         Ok(())
     }
 
-    /// Saves or updates a series record
     pub fn save_series(&self, id: &str, title: &str, year: Option<u32>) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -1363,7 +1355,6 @@ impl Database {
         Ok(())
     }
 
-    /// Computes library-wide statistics: (movies_count, series_count, total_items, total_duration_secs)
     pub fn get_library_stats(&self) -> Result<(usize, usize, usize, f64), DbError> {
         let conn = self.conn.lock();
         let movies_count: i64 = conn
@@ -1400,7 +1391,6 @@ impl Database {
         ))
     }
 
-    /// Computes storage usage breakdown by folder: Vec<(folder_path, total_bytes, file_count)>
     pub fn get_storage_stats(&self) -> Result<Vec<(String, u64, usize)>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -1422,7 +1412,6 @@ impl Database {
         Ok(stats)
     }
 
-    /// Gets a playback position by fingerprint.
     pub fn get_playback_position(
         &self,
         fingerprint: &str,
@@ -1452,7 +1441,6 @@ impl Database {
         Ok(pos)
     }
 
-    /// Retrieves all playback positions as a map keyed by fingerprint
     pub fn get_all_playback_positions(
         &self,
     ) -> Result<std::collections::HashMap<String, PlaybackPosition>, DbError> {
@@ -1521,7 +1509,6 @@ impl Database {
         }
     }
 
-    /// Retrieves all metadata overrides
     pub fn get_metadata_overrides(
         &self,
     ) -> Result<std::collections::HashMap<String, crate::models::MetadataOverride>, DbError> {
@@ -1555,7 +1542,6 @@ impl Database {
         Ok(map)
     }
 
-    /// Saves or updates a metadata override
     pub fn save_metadata_override(
         &self,
         ov: &crate::models::MetadataOverride,
@@ -1584,7 +1570,6 @@ impl Database {
         Ok(())
     }
 
-    /// Marks a series hidden or visible
     pub fn set_series_hidden(&self, series_key: &str, hidden: bool) -> Result<(), DbError> {
         let conn = self.conn.lock();
         if hidden {
@@ -1601,7 +1586,6 @@ impl Database {
         Ok(())
     }
 
-    /// Marks an item hidden or visible
     pub fn set_item_hidden(&self, fingerprint: &str, hidden: bool) -> Result<(), DbError> {
         let conn = self.conn.lock();
         if hidden {
@@ -1618,7 +1602,6 @@ impl Database {
         Ok(())
     }
 
-    /// Deletes a series and its items from the database (files untouched)
     pub fn delete_series(&self, series_key: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -1632,7 +1615,6 @@ impl Database {
         Ok(())
     }
 
-    /// Deletes an item by fingerprint (files untouched)
     pub fn delete_item_by_fingerprint(&self, fingerprint: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -1642,7 +1624,6 @@ impl Database {
         Ok(())
     }
 
-    /// Retrieves history cards: one entry per collection/playlist, sorted by last_played_at.
     pub fn get_history(&self, limit: usize) -> Result<Vec<HistoryEntry>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -1699,7 +1680,6 @@ impl Database {
         Ok(history)
     }
 
-    /// Saves or updates a bookmark
     pub fn save_bookmark(&self, b: &Bookmark) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -1723,7 +1703,6 @@ impl Database {
         Ok(())
     }
 
-    /// Retrieves all bookmarks for a media item
     pub fn get_bookmarks(&self, fingerprint: &str) -> Result<Vec<Bookmark>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -1755,14 +1734,12 @@ impl Database {
         Ok(list)
     }
 
-    /// Deletes a bookmark by ID
     pub fn delete_bookmark(&self, id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
         Ok(())
     }
 
-    /// Queries all cached file records into an in-memory map for instantaneous incremental scanning
     pub fn get_all_cached_file_info(
         &self,
     ) -> Result<std::collections::HashMap<String, CachedFileInfo>, DbError> {
@@ -1792,7 +1769,6 @@ impl Database {
         Ok(map)
     }
 
-    /// High-throughput batched upsert of scanned files, items, and FTS entries in a single transaction
     pub fn batch_upsert_scanned_files(&self, records: &[ScannedFileRecord]) -> Result<(), DbError> {
         if records.is_empty() {
             return Ok(());
@@ -1800,6 +1776,14 @@ impl Database {
 
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+
+        let excluded_paths: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT path FROM excluded_paths")?;
+            let rows = stmt
+                .query_map([], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            rows
+        };
 
         {
             let mut stmt_file = tx.prepare(
@@ -1851,9 +1835,16 @@ impl Database {
             let now = Utc::now().to_rfc3339();
 
             for r in records {
+                let norm_rec_path = normalize_path_string(&r.path);
+                if excluded_paths
+                    .iter()
+                    .any(|ex| path_is_within(Path::new(&norm_rec_path), Path::new(ex)))
+                {
+                    continue;
+                }
                 stmt_file.execute(params![
                     r.id,
-                    normalize_path_string(&r.path),
+                    norm_rec_path,
                     r.size_bytes as i64,
                     r.mtime_secs,
                     r.fingerprint,
@@ -1902,8 +1893,6 @@ impl Database {
         Ok(())
     }
 
-    /// Finds a media item for migration by legacy fingerprint or filename + size.
-    /// If multiple candidate files match in different folders, returns MigrationMatchResult::Ambiguous and NEVER auto-picks.
     pub fn find_item_for_migration(
         &self,
         legacy_fp: Option<&str>,
@@ -1912,7 +1901,6 @@ impl Database {
     ) -> Result<MigrationMatchResult, DbError> {
         let conn = self.conn.lock();
 
-        // 1. Check legacy fingerprint in media_files
         if let Some(lfp) = legacy_fp {
             let mut stmt = conn.prepare(
                 "SELECT i.id, i.fingerprint, mf.path, i.title, i.duration, mf.size_bytes,
@@ -1939,7 +1927,6 @@ impl Database {
             }
         }
 
-        // 2. Check filename + size match (if ambiguous across multiple folders, NEVER auto-pick!)
         let pattern = format!("%{}", filename);
         if let Some(sz) = size_bytes {
             let mut stmt = conn.prepare(
@@ -1962,12 +1949,10 @@ impl Database {
                     MigrationMatchKind::FilenameAndSize,
                 ));
             } else if matches.len() > 1 {
-                // Ambiguous match across folders! Report ambiguous paths, do NOT auto-pick!
                 let paths = matches.into_iter().map(|it| it.file_path).collect();
                 return Ok(MigrationMatchResult::Ambiguous(paths));
             }
         } else if !filename.is_empty() {
-            // Filename only
             let mut stmt = conn.prepare(
                 "SELECT i.id, i.fingerprint, mf.path, i.title, i.duration, mf.size_bytes,
                         i.width, i.height, i.is_hdr, i.video_codec, i.audio_codec, i.series_id,
@@ -2030,7 +2015,6 @@ impl Database {
         })
     }
 
-    /// Upserts a media item and syncs with FTS5
     pub fn upsert_item(&self, item: &MediaItem) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -2068,19 +2052,16 @@ impl Database {
             ],
         )?;
 
-        // Note: FTS5 library_fts is kept in sync via SQLite triggers (trg_items_ai, trg_items_au, trg_items_ad)
 
         Ok(())
     }
 
-    /// Deletes a media item by ID (and triggers trg_items_ad to remove from library_fts).
     pub fn delete_item(&self, item_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM items WHERE id = ?1;", params![item_id])?;
         Ok(())
     }
 
-    /// Marks a media file and its item as missing without permanently deleting them
     pub fn mark_file_missing(&self, path: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         let normalized = normalize_path_string(path);
@@ -2095,7 +2076,6 @@ impl Database {
         Ok(())
     }
 
-    /// Finds a media item by exact BLAKE3 fingerprint
     pub fn find_item_by_fingerprint(
         &self,
         fingerprint: &str,
@@ -2117,7 +2097,6 @@ impl Database {
         Ok(None)
     }
 
-    /// Relinks a renamed or moved media file to its new path, clearing is_missing
     pub fn relink_file_path(
         &self,
         _old_path: &str,
@@ -2136,7 +2115,6 @@ impl Database {
         Ok(())
     }
 
-    /// Enqueues items into the persistent analysis queue using a single high-throughput transaction.
     pub fn enqueue_analysis(&self, items: &[AnalysisQueueItem]) -> Result<usize, DbError> {
         if items.is_empty() {
             return Ok(0);
@@ -2159,8 +2137,6 @@ impl Database {
         Ok(items.len())
     }
 
-    /// Fetches the next pending analysis task with highest priority (visible items boosted to 100 first).
-    /// Atomically marks it as 'processing'.
     pub fn fetch_next_analysis_task(&self) -> Result<Option<AnalysisTask>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -2195,7 +2171,6 @@ impl Database {
         Ok(task)
     }
 
-    /// Updates status of an analysis queue item (completed, failed, etc.).
     pub fn update_analysis_status(
         &self,
         id: i64,
@@ -2210,7 +2185,6 @@ impl Database {
         Ok(())
     }
 
-    /// Boosts analysis priority for a fingerprint (e.g. user scrolled item into viewport -> priority 100).
     pub fn boost_analysis_priority(&self, fingerprint: &str, priority: i32) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -2220,8 +2194,6 @@ impl Database {
         Ok(())
     }
 
-    /// Resets any tasks left in 'processing' when app shut down or crashed back to 'pending'.
-    /// Ensures persistent queue survives restarts without losing work.
     pub fn reset_processing_tasks_to_pending(&self) -> Result<usize, DbError> {
         let conn = self.conn.lock();
         let affected = conn.execute(
@@ -2231,7 +2203,6 @@ impl Database {
         Ok(affected)
     }
 
-    /// Retrieves analysis queue counts: (pending, processing, completed, failed)
     pub fn get_analysis_queue_counts(&self) -> Result<(usize, usize, usize, usize), DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -2248,7 +2219,6 @@ impl Database {
         Ok((p as usize, pr as usize, c as usize, f as usize))
     }
 
-    /// Retrieves all items (at least 100MB and not in excluded folders)
     pub fn get_all_items(&self) -> Result<Vec<MediaItem>, DbError> {
         let excludes = self.get_all_excluded_paths().unwrap_or_default();
         let conn = self.conn.lock();
@@ -2304,7 +2274,6 @@ impl Database {
         Ok(items)
     }
 
-    /// Performs FTS5 instant search over library items
     pub fn search_items(&self, query: &str) -> Result<Vec<MediaItem>, DbError> {
         let clean_query = query.trim().replace('"', "\"\"");
         if clean_query.is_empty() {
@@ -2312,6 +2281,7 @@ impl Database {
         }
         let fts_query = format!("\"{}\"*", clean_query);
 
+        let excludes = self.get_all_excluded_paths().unwrap_or_default();
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT i.id, i.fingerprint, COALESCE(mf.path, ''), i.title, i.duration, COALESCE(mf.size_bytes, 0),
@@ -2358,12 +2328,15 @@ impl Database {
 
         let mut items = Vec::new();
         for r in rows {
-            items.push(r?);
+            let item = r?;
+            let path_p = Path::new(&item.file_path);
+            if !excludes.iter().any(|ex| path_is_within(path_p, Path::new(ex))) {
+                items.push(item);
+            }
         }
         Ok(items)
     }
 
-    /// Saves or updates a Collection
     pub fn save_collection(&self, coll: &Collection) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute(
@@ -2386,7 +2359,6 @@ impl Database {
             ],
         )?;
 
-        // Re-sync collection items
         conn.execute(
             "DELETE FROM collection_items WHERE collection_id = ?1",
             params![coll.id],
@@ -2401,8 +2373,6 @@ impl Database {
         Ok(())
     }
 
-    /// Finds all collections that contain an item matching the given item_id or fingerprint,
-    /// returning the Collection and the item's 0-based position_order index within that collection.
     pub fn find_collections_for_item(
         &self,
         item_id: &str,
@@ -2469,7 +2439,6 @@ impl Database {
         Ok(results)
     }
 
-    /// Retrieves a single media item by ID
     pub fn get_item_by_id(&self, item_id: &str) -> Result<Option<MediaItem>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -2489,7 +2458,6 @@ impl Database {
         }
     }
 
-    /// Retrieves a collection by ID
     pub fn get_collection_by_id(&self, coll_id: &str) -> Result<Option<Collection>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -2530,7 +2498,6 @@ impl Database {
         }
     }
 
-    /// Retrieves all collections
     pub fn get_all_collections(&self) -> Result<Vec<Collection>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -2562,7 +2529,6 @@ impl Database {
         let mut colls = Vec::new();
         for r in coll_rows {
             let (id, name, coll_type, current_index, is_pinned, last_played_at) = r?;
-            // fetch item ids
             let mut item_stmt = conn.prepare(
                 "SELECT item_id FROM collection_items WHERE collection_id = ?1 ORDER BY position_order ASC",
             )?;
@@ -2585,15 +2551,151 @@ impl Database {
         Ok(colls)
     }
 
-    /// Deletes a collection record by ID (metadata-only, never deletes disk files)
     pub fn delete_collection(&self, id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM collections WHERE id = ?1;", params![id])?;
         Ok(())
     }
+
+    pub fn get_series_metadata_cache(&self, series_key: &str) -> Result<Option<(String, i64)>, DbError> {
+        let conn = self.conn.lock();
+        let res = conn
+            .query_row(
+                "SELECT json_data, fetched_at FROM series_metadata_cache WHERE series_key = ?1;",
+                params![series_key],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        Ok(res)
+    }
+
+    pub fn get_all_series_metadata_cache(&self) -> Result<Vec<(String, String, i64)>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT series_key, json_data, fetched_at FROM series_metadata_cache;",
+        )?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn save_series_metadata_cache(
+        &self,
+        series_key: &str,
+        json_data: &str,
+        fetched_at: i64,
+    ) -> Result<(), DbError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO series_metadata_cache (series_key, json_data, fetched_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(series_key) DO UPDATE SET
+                json_data = excluded.json_data,
+                fetched_at = excluded.fetched_at;",
+            params![series_key, json_data, fetched_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_kv(&self, key: &str) -> Result<Option<String>, DbError> {
+        let conn = self.conn.lock();
+        let val = conn
+            .query_row(
+                "SELECT val FROM settings_kv WHERE key = ?1;",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_kv(&self, key: &str, val: &str) -> Result<(), DbError> {
+        let conn = self.conn.lock();
+        conn.execute(
+            "INSERT INTO settings_kv (key, val, updated_at)
+             VALUES (?1, ?2, datetime('now'))
+             ON CONFLICT(key) DO UPDATE SET
+                val = excluded.val,
+                updated_at = excluded.updated_at;",
+            params![key, val],
+        )?;
+        Ok(())
+    }
+
+    pub fn migrate_fingerprint(
+        &self,
+        old_fp: &str,
+        new_fp: &str,
+        new_size: u64,
+        new_mtime: i64,
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+
+        if old_fp == new_fp {
+            tx.execute(
+                "UPDATE media_files SET size_bytes = ?1, mtime_secs = ?2 WHERE fingerprint = ?3;",
+                params![new_size as i64, new_mtime, old_fp],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+
+        tx.execute(
+            "UPDATE media_files
+             SET fingerprint = ?2,
+                 size_bytes = ?3,
+                 mtime_secs = ?4,
+                 legacy_fingerprint = COALESCE(legacy_fingerprint, ?1)
+             WHERE fingerprint = ?1;",
+            params![old_fp, new_fp, new_size as i64, new_mtime],
+        )?;
+        tx.execute(
+            "UPDATE items SET fingerprint = ?2, updated_at = datetime('now') WHERE fingerprint = ?1;",
+            params![old_fp, new_fp],
+        )?;
+        tx.execute(
+            "UPDATE bookmarks SET fingerprint = ?2 WHERE fingerprint = ?1;",
+            params![old_fp, new_fp],
+        )?;
+        tx.execute(
+            "UPDATE watch_sessions SET fingerprint = ?2 WHERE fingerprint = ?1;",
+            params![old_fp, new_fp],
+        )?;
+
+        for table in [
+            "playback_positions",
+            "media_track_prefs",
+            "thumbnails",
+            "media_telemetry",
+            "metadata_overrides",
+        ] {
+            let del_sql = format!(
+                "DELETE FROM {table} WHERE fingerprint = ?2 AND EXISTS (SELECT 1 FROM {table} WHERE fingerprint = ?1);"
+            );
+            tx.execute(&del_sql, params![old_fp, new_fp])?;
+            let upd_sql = format!("UPDATE {table} SET fingerprint = ?2 WHERE fingerprint = ?1;");
+            tx.execute(&upd_sql, params![old_fp, new_fp])?;
+        }
+        tx.execute(
+            "UPDATE thumbnails SET thumbnail_path = REPLACE(thumbnail_path, ?1, ?2) WHERE fingerprint = ?2;",
+            params![old_fp, new_fp],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn rebuild_folder_counts_in_conn(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    let excluded: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT DISTINCT path FROM excluded_paths")?;
+        let rows = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        rows
+    };
     let paths: Vec<String> = {
         let mut statement = conn.prepare("SELECT path FROM media_files WHERE status = 'active'")?;
         let rows = statement
@@ -2605,6 +2707,12 @@ fn rebuild_folder_counts_in_conn(conn: &mut Connection) -> Result<(), rusqlite::
     let mut total = HashMap::<String, i64>::new();
     for path in paths {
         let normalized = normalize_path_string(&path);
+        if excluded
+            .iter()
+            .any(|ex| path_is_within(Path::new(&normalized), Path::new(ex)))
+        {
+            continue;
+        }
         let Some(parent) = Path::new(&normalized).parent() else {
             continue;
         };
@@ -2647,7 +2755,6 @@ mod tests {
         let db = Database::in_memory().expect("in-memory db failed");
         let now = Utc::now();
 
-        // 1. Create items (Episodes 1, 2, 3 of a series)
         for i in 1..=3 {
             let item = MediaItem {
                 id: format!("ep_{}", i),
@@ -2671,19 +2778,17 @@ mod tests {
             db.upsert_item(&item).expect("upsert item failed");
         }
 
-        // 2. Create playlist collection with 3 episodes
         let coll = Collection {
             id: "coll_devs".into(),
             name: "Devs".into(),
             collection_type: "playlist".into(),
             item_ids: vec!["ep_1".into(), "ep_2".into(), "ep_3".into()],
-            current_index: 1, // Currently on Episode 2
+            current_index: 1,
             last_played_at: Some(now),
             is_pinned: true,
         };
         db.save_collection(&coll).expect("save collection failed");
 
-        // 3. Save playback position for Episode 2
         let pos = PlaybackPosition {
             fingerprint: "fp_2".into(),
             position_secs: 140.0,
@@ -2694,7 +2799,6 @@ mod tests {
         db.save_playback_position(&pos)
             .expect("save position failed");
 
-        // 4. Query history: MUST return exactly ONE entry for the collection, not one per episode!
         let history = db.get_history(10).expect("get history failed");
         assert_eq!(
             history.len(),
@@ -2707,7 +2811,6 @@ mod tests {
         assert_eq!(history[0].current_item_fingerprint, "fp_2");
         assert_eq!(history[0].position_secs, 140.0);
 
-        // 5. Bookmarks test
         let bm1 = Bookmark {
             id: "bm_intro".into(),
             fingerprint: "fp_2".into(),
@@ -2740,7 +2843,6 @@ mod tests {
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].title, "Credits");
 
-        // 6. FTS5 Search
         let search_results = db.search_items("Episode").expect("fts search failed");
         assert_eq!(search_results.len(), 3);
     }
@@ -2750,7 +2852,6 @@ mod tests {
         let db = Database::in_memory().expect("in-memory db failed");
         let now = Utc::now();
 
-        // 1. Create series items (Anthology S1E1 to S1E6)
         for i in 1..=6 {
             let item = MediaItem {
                 id: format!("item_anthology_s1e{}", i),
@@ -2774,7 +2875,6 @@ mod tests {
             db.upsert_item(&item).expect("upsert item failed");
         }
 
-        // 2. Saved collection "Anthology" contains all 6 episodes
         let coll = Collection {
             id: "coll_anthology".into(),
             name: "Anthology Series".into(),
@@ -2788,23 +2888,20 @@ mod tests {
         };
         db.save_collection(&coll).expect("save collection failed");
 
-        // 3. User plays Episode 4 directly
         let matches_ep4 = db
             .find_collections_for_item("item_anthology_s1e4", "fp_anthology_s1e4")
             .expect("lookup failed");
         assert_eq!(matches_ep4.len(), 1);
         let (coll_found, pos_idx) = &matches_ep4[0];
         assert_eq!(coll_found.id, "coll_anthology");
-        assert_eq!(*pos_idx, 3); // 0-based index of episode 4 in item_ids
+        assert_eq!(*pos_idx, 3);
 
-        // Update collection current_index and last_played_at as playback proceeds
         let mut coll_update = coll_found.clone();
         coll_update.current_index = *pos_idx;
         coll_update.last_played_at = Some(now + chrono::Duration::seconds(10));
         db.save_collection(&coll_update)
             .expect("update collection failed");
 
-        // Save position for Episode 4
         db.save_playback_position(&PlaybackPosition {
             fingerprint: "fp_anthology_s1e4".into(),
             position_secs: 420.0,
@@ -2814,14 +2911,13 @@ mod tests {
         })
         .expect("save pos failed");
 
-        // 4. Later, user plays Episode 6 directly
         let matches_ep6 = db
             .find_collections_for_item("item_anthology_s1e6", "fp_anthology_s1e6")
             .expect("lookup failed");
         assert_eq!(matches_ep6.len(), 1);
         let (coll_found_6, pos_idx_6) = &matches_ep6[0];
         assert_eq!(coll_found_6.id, "coll_anthology");
-        assert_eq!(*pos_idx_6, 5); // index of episode 6
+        assert_eq!(*pos_idx_6, 5);
 
         let mut coll_update_6 = coll_found_6.clone();
         coll_update_6.current_index = *pos_idx_6;
@@ -2829,7 +2925,6 @@ mod tests {
         db.save_collection(&coll_update_6)
             .expect("update collection failed");
 
-        // 5. Query history: MUST be exactly ONE card for the collection, never duplicate cards!
         let history = db.get_history(10).expect("get history failed");
         assert_eq!(
             history.len(),
@@ -2840,5 +2935,103 @@ mod tests {
         assert_eq!(history[0].total_items, 6);
         assert_eq!(history[0].current_index, 5);
         assert_eq!(history[0].current_item_fingerprint, "fp_anthology_s1e6");
+    }
+
+    #[test]
+    fn test_series_metadata_cache_and_kv_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("meta_test.db")).unwrap();
+
+        assert!(db.get_series_metadata_cache("trinity").unwrap().is_none());
+        db.save_series_metadata_cache("trinity", r#"{"name":"Trinity"}"#, 1_700_000_000)
+            .unwrap();
+        let cached = db.get_series_metadata_cache("trinity").unwrap().unwrap();
+        assert_eq!(cached.0, r#"{"name":"Trinity"}"#);
+        assert_eq!(cached.1, 1_700_000_000);
+
+        let all = db.get_all_series_metadata_cache().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].0, "trinity");
+
+        assert!(db.get_kv("series_reminders").unwrap().is_none());
+        db.set_kv("series_reminders", r#"["trinity"]"#).unwrap();
+        assert_eq!(
+            db.get_kv("series_reminders").unwrap().as_deref(),
+            Some(r#"["trinity"]"#)
+        );
+    }
+
+    #[test]
+    fn test_migrate_fingerprint_across_tables_and_seed_tmdb() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("mig_test.db")).unwrap();
+        let now = Utc::now();
+
+        let rec = crate::models::ScannedFileRecord {
+            id: "f1".into(),
+            path: "F:\\Movies\\Test.mkv".into(),
+            size_bytes: 1000,
+            mtime_secs: 100,
+            fingerprint: "fp_old".into(),
+            legacy_fingerprint: None,
+            item: crate::models::MediaItem {
+                id: "item_1".into(),
+                fingerprint: "fp_old".into(),
+                file_path: "F:\\Movies\\Test.mkv".into(),
+                title: "Test".into(),
+                duration: 120.0,
+                size_bytes: 1000,
+                width: Some(1920),
+                height: Some(1080),
+                is_hdr: false,
+                video_codec: None,
+                audio_codec: None,
+                series_id: None,
+                season_number: None,
+                episode_number: None,
+                is_missing: false,
+                created_at: now,
+                updated_at: now,
+            },
+        };
+        db.batch_upsert_scanned_files(&[rec]).unwrap();
+        db.seed_media_tmdb_if_unset("fp_old", 550).unwrap();
+        db.update_media_tmdb("fp_old", 550, &["Drama".into()], 8.4).unwrap();
+        db.seed_media_tmdb_if_unset("fp_old", 999).unwrap();
+        let t_before = db.get_all_media_telemetry().unwrap().remove("fp_old").unwrap();
+        assert_eq!(t_before.tmdb_id, Some(550));
+        assert_eq!(t_before.genres, vec!["Drama".to_string()]);
+
+        db.save_playback_position(&PlaybackPosition {
+            fingerprint: "fp_old".into(),
+            position_secs: 45.0,
+            duration_secs: 120.0,
+            completed: false,
+            updated_at: now,
+        })
+        .unwrap();
+        db.save_bookmark(&Bookmark {
+            id: "bm_1".into(),
+            fingerprint: "fp_old".into(),
+            title: "Intro".into(),
+            start_secs: 5.0,
+            end_secs: Some(30.0),
+            category: "intro".into(),
+            created_at: now,
+        })
+        .unwrap();
+
+        db.migrate_fingerprint("fp_old", "fp_new", 1256, 200).unwrap();
+
+        assert!(db.get_all_playback_positions().unwrap().contains_key("fp_new"));
+        assert!(!db.get_all_playback_positions().unwrap().contains_key("fp_old"));
+        assert_eq!(db.get_bookmarks("fp_new").unwrap().len(), 1);
+        assert!(db.get_bookmarks("fp_old").unwrap().is_empty());
+        let tele_after = db.get_all_media_telemetry().unwrap();
+        assert_eq!(tele_after.get("fp_new").and_then(|t| t.tmdb_id), Some(550));
+        let cached = db.get_all_cached_file_info().unwrap();
+        let entry = cached.values().next().unwrap();
+        assert_eq!(entry.fingerprint, "fp_new");
+        assert_eq!(entry.size_bytes, 1256);
     }
 }

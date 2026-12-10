@@ -3,11 +3,9 @@ use valor_core::db::Database;
 use valor_core::models::{Collection, MediaItem, PlaybackPosition, WatchSession};
 
 pub fn seed_empty_history(_db: &Database) {
-    // Database is already empty upon creation
 }
 
 pub fn seed_demo_history(db: &Database) {
-    // Reference date: 21 Nov 2026
     let ref_date = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
     let ref_now = Local
         .from_local_datetime(&NaiveDateTime::new(
@@ -17,7 +15,6 @@ pub fn seed_demo_history(db: &Database) {
         .single()
         .unwrap();
 
-    // 1. Seed 3 Collections
     let col1 = Collection {
         id: "col_perfect_lie".into(),
         name: "The Perfect Lie".into(),
@@ -50,13 +47,12 @@ pub fn seed_demo_history(db: &Database) {
     let _ = db.save_collection(&col2);
     let _ = db.save_collection(&col3);
 
-    // 2. Seed Media Items
     let item_tpl = MediaItem {
         id: "item_tpl_s1e8".into(),
         fingerprint: "fp_tpl_s1e8".into(),
         file_path: "The.Perfect.Lie.S01E08.1080p.mkv".into(),
         title: "The Perfect Lie".into(),
-        duration: 3960.0, // 1h 6m
+        duration: 3960.0,
         size_bytes: 2_500_000_000,
         width: Some(1920),
         height: Some(1080),
@@ -75,7 +71,7 @@ pub fn seed_demo_history(db: &Database) {
         fingerprint: "fp_video_1".into(),
         file_path: "Video.mp4".into(),
         title: "Video".into(),
-        duration: 0.0, // Null/0 runtime
+        duration: 0.0,
         size_bytes: 400_000_000,
         width: Some(1920),
         height: Some(1080),
@@ -94,7 +90,7 @@ pub fn seed_demo_history(db: &Database) {
         fingerprint: "fp_fc_1".into(),
         file_path: "Fight.Club.1999.1080p.mkv".into(),
         title: "Fight Club".into(),
-        duration: 8340.0, // 2h 19m
+        duration: 8340.0,
         size_bytes: 4_200_000_000,
         width: Some(1920),
         height: Some(1080),
@@ -113,25 +109,24 @@ pub fn seed_demo_history(db: &Database) {
     let _ = db.upsert_item(&item_video);
     let _ = db.upsert_item(&item_fc);
 
-    // 3. Seed Playback Positions & Resume Cards (Unfinished only)
     let pos_tpl = PlaybackPosition {
         fingerprint: "fp_tpl_s1e8".into(),
-        position_secs: 60.0,   // 1m
-        duration_secs: 3960.0, // 1h 6m
+        position_secs: 60.0,
+        duration_secs: 3960.0,
         completed: false,
         updated_at: ref_now.with_timezone(&Utc),
     };
     let pos_video = PlaybackPosition {
         fingerprint: "fp_video_1".into(),
-        position_secs: 180.0, // 3m
+        position_secs: 180.0,
         duration_secs: 1800.0,
         completed: false,
         updated_at: (ref_now - Duration::hours(1)).with_timezone(&Utc),
     };
     let pos_fc = PlaybackPosition {
         fingerprint: "fp_fc_1".into(),
-        position_secs: 240.0,  // 4m
-        duration_secs: 8340.0, // 2h 19m
+        position_secs: 240.0,
+        duration_secs: 8340.0,
         completed: false,
         updated_at: (ref_now - Duration::hours(2)).with_timezone(&Utc),
     };
@@ -140,9 +135,6 @@ pub fn seed_demo_history(db: &Database) {
     let _ = db.save_playback_position(&pos_video);
     let _ = db.save_playback_position(&pos_fc);
 
-    // 4. Seed Exactly 29 Watch Sessions (Matching production screenshot "29 sessions in the last year")
-    // Today 21 Nov 2026: 3 sessions, total 3m watched
-    // Row 1: The Perfect Lie, 22:22, 1m / 1h 6m watched, Stopped early
     let t1_start = Local
         .from_local_datetime(&NaiveDateTime::new(
             ref_date,
@@ -163,7 +155,6 @@ pub fn seed_demo_history(db: &Database) {
         stopped_early: true,
     });
 
-    // Row 2: Video, 20:54, 3m watched, Stopped early
     let t2_start = Local
         .from_local_datetime(&NaiveDateTime::new(
             ref_date,
@@ -184,7 +175,6 @@ pub fn seed_demo_history(db: &Database) {
         stopped_early: true,
     });
 
-    // Row 3: Fight Club, 20:54, 4m / 2h 19m watched, Stopped early
     let _ = db.record_watch_session(&WatchSession {
         id: "sess_today_3".into(),
         fingerprint: "fp_fc_1".into(),
@@ -198,7 +188,6 @@ pub fn seed_demo_history(db: &Database) {
         stopped_early: true,
     });
 
-    // Nov 20: Session crossing midnight! (Starts at 23:50 on Nov 20, ends at 00:20 on Nov 21)
     let mid_start = Local
         .from_local_datetime(&NaiveDateTime::new(
             ref_date - Duration::days(1),
@@ -219,7 +208,6 @@ pub fn seed_demo_history(db: &Database) {
         stopped_early: false,
     });
 
-    // Finished sessions and varied trailing 30 days sessions to reach exactly 29 sessions total
     let titles = [
         ("The Perfect Lie", "fp_tpl_s1e8", Some("col_perfect_lie")),
         ("Video", "fp_video_1", Some("col_video")),

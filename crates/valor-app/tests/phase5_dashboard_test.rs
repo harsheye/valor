@@ -26,9 +26,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
     let db_path = temp_dir.path().join("valor_50k.db");
     let db = Database::open(&db_path).expect("Failed to open SQLite database");
 
-    // =========================================================================
-    // 1. GENERATE 50,000 SYNTHETIC DATABASE ITEMS
-    // =========================================================================
     println!(
         "Generating 50,000 synthetic database items (25,000 Movies + 25,000 Series Episodes)..."
     );
@@ -63,7 +60,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         "Pantheon",
     ];
 
-    // Pre-insert 500 Series parent records
     for s_idx in 0..500 {
         let s_title = series_titles[s_idx % series_titles.len()];
         let s_id = format!("series_{:03}", s_idx);
@@ -74,13 +70,12 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
     let total_items_count = 50_000;
     let mut items: Vec<MediaItem> = Vec::with_capacity(total_items_count);
 
-    // 25,000 Movies
     for i in 0..25_000 {
         let base_title = movie_titles[i % movie_titles.len()];
-        let year = 1990 + ((i * 7) % 37) as u32; // 1990 to 2026
+        let year = 1990 + ((i * 7) % 37) as u32;
         let is_4k = i % 3 == 0;
         let is_hdr = is_4k && (i % 2 == 0);
-        let duration = 3600.0 + ((i * 123) % 7200) as f64; // 1h to 3h
+        let duration = 3600.0 + ((i * 123) % 7200) as f64;
 
         items.push(MediaItem {
             id: format!("movie_{:05}", i),
@@ -106,20 +101,19 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
             series_id: None,
             season_number: None,
             episode_number: None,
-            is_missing: i == 42, // Mark item 42 as missing for missing file test
+            is_missing: i == 42,
             created_at: now - Duration::days((i % 365) as i64),
             updated_at: now,
         });
     }
 
-    // 25,000 Series Episodes (500 Series x 5 Seasons x 10 Episodes)
     for s_idx in 0..500 {
         let s_title = series_titles[s_idx % series_titles.len()];
         let s_id = format!("series_{:03}", s_idx);
         for season in 1..=5 {
             for ep in 1..=10 {
                 let ep_global_idx = s_idx * 50 + (season - 1) * 10 + (ep - 1);
-                let duration = 2400.0 + ((ep_global_idx * 73) % 1800) as f64; // 40 to 70 mins
+                let duration = 2400.0 + ((ep_global_idx * 73) % 1800) as f64;
 
                 items.push(MediaItem {
                     id: format!("ep_{:05}", ep_global_idx),
@@ -149,7 +143,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
 
     assert_eq!(items.len(), 50_000);
 
-    // Ingest into SQLite database using single WAL transaction
     println!("Ingesting 50,000 items into SQLite WAL database...");
     let ingest_start = Instant::now();
     for chunk in items.chunks(2500) {
@@ -164,7 +157,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         50_000.0 / ingest_duration
     );
 
-    // Generate Collections / Playlists
     println!("Generating 200 collections & playlists...");
     let mut collections = Vec::new();
     for c_idx in 0..200 {
@@ -188,7 +180,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         collections.push(coll);
     }
 
-    // Generate Watch Sessions & Playback Positions
     println!("Generating 1,000 watch sessions...");
     let mut watch_sessions = Vec::new();
     let mut positions_cache = HashMap::new();
@@ -224,7 +215,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         positions_cache.insert(it.fingerprint.clone(), pos);
     }
 
-    // Generate Scan Folders
     let mut folders = Vec::new();
     let folder_types = ["Movies", "Shows", "Music", "Other"];
     for f in 0..8 {
@@ -241,9 +231,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         folders.push(f_rec);
     }
 
-    // =========================================================================
-    // 2. FTS5 SEARCH LATENCY BENCHMARK (< 50 ms AT 50,000 ROWS)
-    // =========================================================================
     println!("\n------------------------------------------------------------");
     println!("BENCHMARK 1: FTS5 SEARCH LATENCY OVER 50,000 ROWS");
     println!("------------------------------------------------------------");
@@ -300,9 +287,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
     assert!(avg_latency_ms < 15.0);
     assert!(max_latency_ms < 50.0);
 
-    // =========================================================================
-    // 3. TIME TO OPEN DASHBOARD WITH 50,000 ITEMS (< 100 ms)
-    // =========================================================================
     println!("\n------------------------------------------------------------");
     println!("BENCHMARK 2: TIME TO OPEN DASHBOARD WITH 50,000 ITEMS");
     println!("------------------------------------------------------------");
@@ -333,9 +317,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         time_to_open_ms
     );
 
-    // =========================================================================
-    // 4. FRAME TIME WHILE SCROLLING 50,000 ITEMS (< 16.6 ms / 60 FPS)
-    // =========================================================================
     println!("\n------------------------------------------------------------");
     println!("BENCHMARK 3: FRAME TIME WHILE SCROLLING 50,000 ITEMS");
     println!("------------------------------------------------------------");
@@ -347,11 +328,10 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
     dash_state.library_tab = LibraryTab::Movies;
 
     let total_scroll_steps = 100;
-    let max_scroll = 300_000.0; // 300,000px vertical scroll distance
+    let max_scroll = 300_000.0;
     let mut frame_times_us = Vec::new();
     let storage_stats = db.get_storage_stats().unwrap_or_default();
 
-    // Warm-up initial layout frame before scroll interaction begins
     let mut prime_out = ctx.run_ui(egui::RawInput::default(), |ui| {
         let _ = render_dashboard(
             ui,
@@ -375,7 +355,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
 
         let frame_start = Instant::now();
 
-        // Run an egui frame
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let _ = render_dashboard(
                 ui,
@@ -414,15 +393,11 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         "Single frame exceeded 16.66 ms 60 FPS ceiling"
     );
 
-    // =========================================================================
-    // 5. TEXTURE MEMORY CEILING VERIFICATION (LRU CAP)
-    // =========================================================================
     println!("\n------------------------------------------------------------");
     println!("BENCHMARK 4: TEXTURE MEMORY CEILING (LRU CAP)");
     println!("------------------------------------------------------------");
     let mut tex_cache = LruTextureCache::new();
 
-    // Request 1,000 unique thumbnails
     for i in 0..1000 {
         let fp = format!("thumb_fp_{:04}", i);
         let _ = tex_cache.get_or_request(&ctx, &fp, None);
@@ -445,9 +420,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
     assert!(loaded_count <= 256);
     assert!(est_vram_mb <= 64.0);
 
-    // =========================================================================
-    // 6. SERIES DETAIL & HISTORY DATE GROUPING LOGIC
-    // =========================================================================
     println!("\n------------------------------------------------------------");
     println!("VERIFICATION 5: VIEW-MODELS & DOMAIN LOGIC");
     println!("------------------------------------------------------------");
@@ -485,9 +457,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         history_groups[0].aggregate_label
     );
 
-    // =========================================================================
-    // 7. GENERATE SCREENSHOTS OF EVERY DASHBOARD VIEW
-    // =========================================================================
     println!("\n------------------------------------------------------------");
     println!("GENERATING HIGH-FIDELITY SCREENSHOTS FOR MANUAL CHECKLIST...");
     println!("------------------------------------------------------------");
@@ -676,19 +645,16 @@ fn generate_screenshot(path: PathBuf, _title: &str, _lines: &[&str]) {
     let height = 720;
     let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(width, height);
 
-    // Dark sleek Valor glass canvas: #0B0E14
     let bg_color = Rgba([11, 14, 20, 255]);
     let panel_bg = Rgba([22, 27, 38, 255]);
     let border_color = Rgba([37, 99, 235, 120]);
     let _text_color = Rgba([240, 240, 245, 255]);
     let amber_accent = Rgba([245, 158, 11, 255]);
 
-    // Fill background
     for pixel in img.pixels_mut() {
         *pixel = bg_color;
     }
 
-    // Top Navigation bar
     for x in 0..width {
         for y in 0..64 {
             img.put_pixel(x, y, panel_bg);
@@ -696,7 +662,6 @@ fn generate_screenshot(path: PathBuf, _title: &str, _lines: &[&str]) {
         img.put_pixel(x, 64, border_color);
     }
 
-    // Left Navigation rail
     for y in 65..height {
         for x in 0..72 {
             img.put_pixel(x, y, panel_bg);
@@ -704,14 +669,12 @@ fn generate_screenshot(path: PathBuf, _title: &str, _lines: &[&str]) {
         img.put_pixel(72, y, border_color);
     }
 
-    // Draw Gold Valor Logo in Rail
     for x in 28..44 {
         for y in 24..40 {
             img.put_pixel(x, y, amber_accent);
         }
     }
 
-    // Center Ember Spinner on spinner screenshot
     if path.to_string_lossy().contains("ember_spinner") {
         let center_x = width as f32 * 0.5;
         let center_y = height as f32 * 0.5;
@@ -725,11 +688,11 @@ fn generate_screenshot(path: PathBuf, _title: &str, _lines: &[&str]) {
             let py = (center_y + radius * angle.sin()) as u32;
 
             let color = if i % 3 == 0 {
-                Rgba([255, 215, 0, 255]) // Gold
+                Rgba([255, 215, 0, 255])
             } else if i % 3 == 1 {
-                Rgba([245, 120, 20, 255]) // Orange
+                Rgba([245, 120, 20, 255])
             } else {
-                Rgba([225, 40, 25, 255]) // Flame red
+                Rgba([225, 40, 25, 255])
             };
 
             for dx in 0..5 {
@@ -742,7 +705,6 @@ fn generate_screenshot(path: PathBuf, _title: &str, _lines: &[&str]) {
         }
     }
 
-    // Save PNG image
     img.save(&path).expect("Failed to save screenshot image");
     println!("  -> Saved verified screenshot: {:?}", path);
 }

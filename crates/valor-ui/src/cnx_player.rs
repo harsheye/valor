@@ -1,4 +1,3 @@
-//! Pixel-perfect, responsive CnX Player UI overlay rendered over libmpv's GL framebuffer.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -43,7 +42,19 @@ pub struct CnxLayout {
     pub is_sheet: bool,
 }
 
-/// Pure per-frame layout function (R2). All coordinates stay inside `win` with zero overlaps.
+pub fn compute_static_sub_margin_y(layout: &CnxLayout) -> i64 {
+    let timeline_top_from_bottom = (layout.video.bottom() - layout.seek_row.top()).max(0.0);
+    let desired_from_bottom = timeline_top_from_bottom + 8.0;
+    let vh = layout.video.height();
+    if vh > 1.0 {
+        ((desired_from_bottom * 720.0) / vh)
+            .round()
+            .clamp(22.0, 240.0) as i64
+    } else {
+        106
+    }
+}
+
 pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>) -> CnxLayout {
     let w = win.width();
     let h = win.height();
@@ -54,51 +65,68 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>) 
     let title_bar = Rect::from_min_size(win.min, vec2(w, 0.0));
     let video = win;
 
+    let queue_w_reserved = if panel == Some(PanelKind::Queue) {
+        (340.0 * s).min((w * 0.48).max(220.0)).min((w - 140.0).max(180.0))
+    } else {
+        0.0
+    };
+    let stage_right = if queue_w_reserved > 0.0 {
+        (video.right() - queue_w_reserved - 8.0 * s).max(video.left() + 140.0)
+    } else {
+        video.right()
+    };
+    let stage_w = (stage_right - video.left()).max(140.0);
+    let stage_narrow = stage_w < 720.0;
+
     let top_scrim_h = if is_fs { 150.0 * s } else { 120.0 * s };
     let top_overlay = Rect::from_min_size(video.min, vec2(w, top_scrim_h.min(video.height())));
 
-    let top_icons_cnt = if is_narrow { 2.0 } else { 4.0 };
+    let top_icons_cnt = if stage_narrow { 2.0 } else { 4.0 };
     let top_pill_w = top_icons_cnt * 34.0 * s + (top_icons_cnt - 1.0) * 4.0 * s + 8.0 * s;
     let top_pill_top = if is_fs { video.top() + 12.0 * s } else { video.top() + 40.0 * s };
     let top_pill = Rect::from_min_size(
-        pos2((video.right() - 27.0 * s - top_pill_w).max(video.left() + 8.0), top_pill_top),
+        pos2((stage_right - 18.0 * s - top_pill_w).max(video.left() + 8.0), top_pill_top),
         vec2(top_pill_w, 42.0 * s),
     );
 
     let title_x = video.left() + 68.0 * s;
-    let title_w = (top_pill.left() - title_x - 24.0 * s).max(80.0);
+    let title_w = (top_pill.left() - title_x - 16.0 * s).max(40.0);
     let title_block = Rect::from_min_size(pos2(title_x, video.top() + 18.0 * s), vec2(title_w, 44.0 * s));
 
     let seek_y = if is_compact { video.bottom() - 96.0 * s } else { video.bottom() - 86.0 * s };
-    let seek_row = Rect::from_min_size(pos2(video.left() + 16.0 * s, seek_y - 12.0 * s), vec2((w - 32.0 * s).max(40.0), 24.0 * s));
+    let seek_row = Rect::from_min_size(pos2(video.left() + 16.0 * s, seek_y - 12.0 * s), vec2((stage_w - 32.0 * s).max(40.0), 24.0 * s));
 
     let ctrl_y = video.bottom() - 42.0 * s;
-    let control_row = Rect::from_min_size(pos2(video.left(), ctrl_y - 27.0 * s), vec2(w, 54.0 * s));
+    let control_row = Rect::from_min_size(pos2(video.left(), ctrl_y - 27.0 * s), vec2(stage_w, 54.0 * s));
 
-    let left_pill_w = if is_narrow { 46.0 * s } else { 184.0 * s };
+    let left_pill_w = if stage_narrow { 46.0 * s } else { 184.0 * s };
     let left_x = if is_compact { video.left() + 12.0 * s } else { (video.left() + 22.0 * s).max(22.0) };
     let left_pill = Rect::from_center_size(pos2(left_x + left_pill_w * 0.5, ctrl_y), vec2(left_pill_w, 46.0 * s));
 
-    let center_w = if is_narrow { 230.0 * s } else { 290.0 * s };
-    let center_cluster = Rect::from_center_size(pos2(video.center().x, ctrl_y), vec2(center_w, 54.0 * s));
+    let center_w = if stage_narrow { 220.0 * s } else { 290.0 * s };
+    let stage_cx = (video.left() + stage_right) * 0.5;
+    let center_cluster = Rect::from_center_size(pos2(stage_cx, ctrl_y), vec2(center_w, 54.0 * s));
 
-    let right_cnt = if is_narrow { 3.0 } else { 4.0 };
+    let right_cnt = if stage_narrow { 3.0 } else { 4.0 };
     let right_w = right_cnt * 36.0 * s + (right_cnt - 1.0) * 2.0 * s + 10.0 * s;
     let right_pill = Rect::from_min_size(
-        pos2((video.right() - 22.0 * s - right_w).max(video.left() + 8.0), ctrl_y - 23.0 * s),
+        pos2((stage_right - 16.0 * s - right_w).max(video.left() + 8.0), ctrl_y - 23.0 * s),
         vec2(right_w, 46.0 * s),
     );
 
     let mut is_sheet = false;
     let panel_rect = panel.map(|pk| {
-        if is_compact {
+        if pk == PanelKind::Queue {
+            let pw = queue_w_reserved.max(200.0);
+            Rect::from_min_size(pos2(video.right() - pw, video.top()), vec2(pw, video.height()))
+        } else if is_compact {
             is_sheet = true;
             let pw = (w - 16.0).max(240.0);
             let ph = (video.height() * 0.70).max(200.0);
             Rect::from_min_size(pos2(video.left() + 8.0, video.bottom() - ph), vec2(pw, ph))
         } else {
             let (ref_w, ref_h) = match pk {
-                PanelKind::Viewing => (480.0 * s, 519.0 * s),
+                PanelKind::Viewing => (480.0 * s, video.height()),
                 PanelKind::SubsAudio => (
                     720.0 * s,
                     if is_fs {
@@ -107,7 +135,7 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>) 
                         620.0 * s
                     },
                 ),
-                PanelKind::Queue => (359.0 * s, 519.0 * s),
+                PanelKind::Queue => (340.0 * s, video.height()),
                 PanelKind::Bookmarks => (285.0 * s, 260.0 * s),
             };
             let pw = ref_w.min((w - 32.0 * s).max(260.0));
@@ -115,11 +143,7 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>) 
             let max_bot = (video.bottom() - 120.0 * s).max(min_top + 120.0);
             let avail_h = (max_bot - min_top).max(120.0);
             let ph = ref_h.min(avail_h);
-            let top = if pk == PanelKind::Queue {
-                min_top
-            } else {
-                (max_bot - ph).max(min_top)
-            };
+            let top = (max_bot - ph).max(min_top);
             let right_m = if pk == PanelKind::Bookmarks { 22.0 * s } else { 16.0 * s };
             Rect::from_min_size(pos2((video.right() - right_m - pw).max(video.left() + 16.0 * s), top), vec2(pw, ph))
         }
@@ -138,7 +162,7 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>) 
         right_pill,
         panel: panel_rect,
         is_compact,
-        is_narrow,
+        is_narrow: stage_narrow,
         is_sheet,
     }
 }
@@ -161,7 +185,6 @@ fn layout_single_line(ctx: &egui::Context, text: &str, font: FontId, color: Colo
     ctx.fonts_mut(|f| f.layout_job(job))
 }
 
-/// Middle ellipsis helper (R1 / Section 1): keeps head & tail of long filenames/paths.
 pub fn elide_middle(ctx: &egui::Context, text: &str, font: FontId, max_w: f32) -> Arc<Galley> {
     let full = layout_single_line(ctx, text, font.clone(), TEXT_PRIMARY, f32::INFINITY);
     if full.size().x <= max_w || text.chars().count() < 12 {
@@ -242,6 +265,64 @@ fn format_track_label(tr: &PlayerTrack, dup_idx: usize) -> String {
     base
 }
 
+fn enter_lock_mode(ui: &Ui, state: &mut PlayerUiState) {
+    state.locked_mode = true;
+    state.panel = None;
+    state.subtitles_popup_open = false;
+    state.licences_dialog_open = false;
+    state.overlays_visible = false;
+    state.is_seeking = false;
+    state.position_preview = None;
+    state.seek_hold = None;
+    state.seek_was_playing = false;
+    state.resume_after_seek_at = None;
+    state.pending_canvas_click = None;
+    state.picture_was_playing_before_drag = false;
+    state.last_activity = Instant::now();
+    ui.data_mut(|d| d.insert_temp(Id::new("cnx_dragging_pic"), false));
+}
+
+fn exit_lock_mode(state: &mut PlayerUiState) {
+    state.locked_mode = false;
+    state.overlays_visible = true;
+    state.last_activity = Instant::now();
+    state.pending_canvas_click = None;
+}
+
+fn issue_smooth_seek(
+    state: &mut PlayerUiState,
+    snapshot: &PlayerSnapshot,
+    seconds: f64,
+    command_sender: &mut dyn FnMut(PlayerCommand),
+) {
+    let max_pos = if snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0 {
+        snapshot.duration_secs
+    } else {
+        f64::MAX
+    };
+    let target = seconds.clamp(0.0, max_pos);
+    state.seek_hold = Some((target, Instant::now()));
+    command_sender(PlayerCommand::Seek {
+        token: snapshot.token,
+        seconds: target,
+        exact: false,
+    });
+}
+
+fn issue_smooth_seek_rel(
+    state: &mut PlayerUiState,
+    snapshot: &PlayerSnapshot,
+    delta: f64,
+    command_sender: &mut dyn FnMut(PlayerCommand),
+) {
+    let base = state
+        .seek_hold
+        .filter(|(_, ts)| ts.elapsed() < Duration::from_millis(900))
+        .map(|(pos, _)| pos)
+        .unwrap_or(snapshot.position_secs);
+    issue_smooth_seek(state, snapshot, base + delta, command_sender);
+}
+
 pub fn show_cnx_player(
     ui: &mut Ui,
     snapshot: &PlayerSnapshot,
@@ -285,9 +366,36 @@ pub fn show_cnx_player(
         state.media_banner_start = Instant::now();
         state.overlays_visible = true;
         state.position_preview = None;
+        state.seek_hold = None;
+        state.seek_was_playing = false;
+        state.resume_after_seek_at = None;
+        state.skipped_segment_ids.clear();
+        state.dismissed_segment_ids.clear();
+        state.active_skip_prompt_started = None;
+        state.osd_island = None;
+        state.seek_edge_anim = None;
+        state.skip_toast = None;
     }
 
-    // --- 1. Black window background + Video Frame ---
+    if let Some((held, ts)) = state.seek_hold {
+        if ts.elapsed() > Duration::from_millis(900)
+            || ((snapshot.position_secs - held).abs() < 1.5 && ts.elapsed() > Duration::from_millis(160))
+        {
+            state.seek_hold = None;
+        }
+    }
+
+    if let Some(resume_at) = state.resume_after_seek_at {
+        if !state.is_seeking {
+            if Instant::now() >= resume_at {
+                state.resume_after_seek_at = None;
+                command_sender(PlayerCommand::Play { token: snapshot.token });
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(16));
+            }
+        }
+    }
+
     ui.painter().rect_filled(win_rect, CornerRadius::same(if state.is_fullscreen { 0 } else { R_WINDOW }), BG_WINDOW);
     if let Some(shape) = video_shape {
         ui.painter().add(shape);
@@ -301,7 +409,81 @@ pub fn show_cnx_player(
         );
     }
 
-    // Compact PiP window overlay (e.g. 420x236): Expand + Close at top-right, Prev | Play/Pause | Next at bottom
+    if state.locked_mode {
+        state.panel = None;
+        state.subtitles_popup_open = false;
+        state.licences_dialog_open = false;
+        state.is_seeking = false;
+        state.position_preview = None;
+        state.pending_canvas_click = None;
+        state.picture_was_playing_before_drag = false;
+        state.overlays_visible = false;
+        ui.memory_mut(|m| m.stop_text_input());
+
+        let pointer_moved = ui.input(|i| i.pointer.delta().length_sq() > 0.5 || i.pointer.any_click());
+        if pointer_moved {
+            state.last_activity = Instant::now();
+        }
+
+        let lock_r = Rect::from_center_size(
+            pos2(layout.video.right() - 60.0, layout.video.top() + 34.0),
+            vec2(88.0, 32.0),
+        );
+        let mut lr_hovered = false;
+        let mut unlock_clicked = false;
+        egui::Area::new(Id::new("cnx_locked_unlock_pill"))
+            .order(Order::Foreground)
+            .fixed_pos(lock_r.min)
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                let (r, lr) = ui.allocate_exact_size(lock_r.size(), Sense::click());
+                lr_hovered = lr.hovered();
+                if lr_hovered {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                let recent_or_hovered = lr_hovered || state.last_activity.elapsed() <= Duration::from_secs(3);
+                let alpha_mul = if recent_or_hovered { 1.0_f32 } else { 0.35_f32 };
+                ui.painter().rect_filled(r, CornerRadius::same(16), ACCENT_TINT.gamma_multiply(alpha_mul));
+                let fg = ACCENT.gamma_multiply(alpha_mul);
+                draw_cnx_icon(
+                    ui.painter(),
+                    Rect::from_center_size(pos2(r.left() + 18.0, r.center().y), vec2(14.0, 14.0)),
+                    CnxIcon::Lock,
+                    fg,
+                    1.75,
+                );
+                ui.painter().text(
+                    pos2(r.left() + 32.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Unlock",
+                    font_outfit_medium(12.0),
+                    fg,
+                );
+                if lr.clicked_by(PointerButton::Primary) {
+                    unlock_clicked = true;
+                }
+            });
+
+        let _shield = ui.allocate_rect(layout.video, Sense::click_and_drag());
+
+        if snapshot.state == PlaybackState::Playing && !lr_hovered {
+            if state.last_activity.elapsed() > Duration::from_secs(3) {
+                ui.ctx().set_cursor_icon(CursorIcon::None);
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+        }
+
+        let w_unlock = !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| {
+                i.key_pressed(Key::W) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command
+            });
+        if unlock_clicked || w_unlock {
+            exit_lock_mode(state);
+        }
+        return action;
+    }
+
     if win_rect.width() <= 520.0 && win_rect.height() <= 320.0 && !state.is_fullscreen {
         state.panel = None;
         let close_r = Rect::from_min_size(pos2(win_rect.right() - 36.0, win_rect.top() + 10.0), vec2(26.0, 26.0));
@@ -343,9 +525,7 @@ pub fn show_cnx_player(
         return action;
     }
 
-    // Corner-hover window actions are drawn in Order::Tooltip after canvas_rect so clicks never pass through.
 
-    // --- 3. Pointer Idle / Auto-hide & Keyboard / Mouse Back Shortcuts ---
     let pointer_moved = ui.input(|i| i.pointer.delta().length_sq() > 0.5 || i.pointer.any_click());
     let any_panel_open = active_panel.is_some() || state.licences_dialog_open || state.is_seeking;
 
@@ -357,7 +537,6 @@ pub fn show_cnx_player(
         ui.ctx().set_cursor_icon(CursorIcon::None);
     }
 
-    // Repaint timer only while playing AND controls are visible (Bug 7)
     if snapshot.state == PlaybackState::Playing && state.overlays_visible && !any_panel_open {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
@@ -368,17 +547,17 @@ pub fn show_cnx_player(
         0.20,
     );
 
-    // Bug 2: Subtitle lift tweened with controls fade
-    let target_sub_margin: i64 = (22.0 + overlay_alpha * 90.0).round() as i64;
+    let target_sub_margin = compute_static_sub_margin_y(&layout);
     let last_margin_id = Id::new("cnx_last_sub_margin");
-    let prev_margin = ui.data(|d| d.get_temp::<i64>(last_margin_id)).unwrap_or(-1);
-    if (target_sub_margin - prev_margin).abs() >= 2 {
-        ui.data_mut(|d| d.insert_temp(last_margin_id, target_sub_margin));
+    let prev_state = ui.data(|d| d.get_temp::<(u64, i64)>(last_margin_id));
+    if prev_state != Some((snapshot.token, target_sub_margin)) {
+        ui.data_mut(|d| d.insert_temp(last_margin_id, (snapshot.token, target_sub_margin)));
         command_sender(PlayerCommand::SetSubMarginY { token: snapshot.token, margin_y: target_sub_margin });
     }
 
     let debug_id = Id::new("cnx_f12_debug");
     if !ui.ctx().egui_wants_keyboard_input() {
+        let mut just_locked = false;
         ui.input(|i| {
             if i.key_pressed(Key::F12) {
                 let cur = ui.data(|d| d.get_temp::<bool>(debug_id)).unwrap_or(false);
@@ -387,44 +566,82 @@ pub fn show_cnx_player(
             if i.key_pressed(Key::Space) {
                 if snapshot.state == PlaybackState::Playing {
                     command_sender(PlayerCommand::Pause { token: snapshot.token });
+                    push_osd_island(state, "pause", "Paused");
                 } else {
                     command_sender(PlayerCommand::Play { token: snapshot.token });
+                    push_osd_island(state, "play", "Playing");
                 }
             }
             if i.key_pressed(Key::ArrowLeft) {
                 if i.modifiers.alt {
                     action.leave = true;
                 } else {
-                    command_sender(PlayerCommand::SeekRel { token: snapshot.token, seconds: -10.0 });
+                    let delta = state.skip_secs.max(1.0);
+                    issue_smooth_seek_rel(state, snapshot, -delta, command_sender);
+                    state.seek_edge_anim = Some((false, delta, Instant::now()));
+                    let new_pos = (snapshot.position_secs - delta).max(0.0);
+                    let dur_s = fmt_time_hms(snapshot.duration_secs, false);
+                    push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(new_pos, false), dur_s));
                 }
             }
             if i.key_pressed(Key::ArrowRight) {
-                command_sender(PlayerCommand::SeekRel { token: snapshot.token, seconds: 10.0 });
+                let delta = state.skip_secs.max(1.0);
+                issue_smooth_seek_rel(state, snapshot, delta, command_sender);
+                state.seek_edge_anim = Some((true, delta, Instant::now()));
+                let new_pos = (snapshot.position_secs + delta).min(snapshot.duration_secs.max(0.0));
+                let dur_s = fmt_time_hms(snapshot.duration_secs, false);
+                push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(new_pos, false), dur_s));
             }
             if i.key_pressed(Key::ArrowUp) {
-                command_sender(PlayerCommand::SetVolume { token: snapshot.token, volume: (snapshot.volume + 5.0).clamp(0.0, 100.0) });
+                let vol = (snapshot.volume + 5.0).clamp(0.0, 100.0);
+                command_sender(PlayerCommand::SetVolume { token: snapshot.token, volume: vol });
+                push_osd_island(state, "vol", &format!("Volume {:.0}%", vol));
             }
             if i.key_pressed(Key::ArrowDown) {
-                command_sender(PlayerCommand::SetVolume { token: snapshot.token, volume: (snapshot.volume - 5.0).clamp(0.0, 100.0) });
+                let vol = (snapshot.volume - 5.0).clamp(0.0, 100.0);
+                command_sender(PlayerCommand::SetVolume { token: snapshot.token, volume: vol });
+                push_osd_island(state, "vol", &format!("Volume {:.0}%", vol));
             }
             if i.key_pressed(Key::F) {
                 state.is_fullscreen = !state.is_fullscreen;
                 action.toggle_fullscreen = Some(state.is_fullscreen);
+                push_osd_island(state, "info", if state.is_fullscreen { "Fullscreen" } else { "Windowed" });
             }
             if i.key_pressed(Key::M) {
-                command_sender(PlayerCommand::SetMute { token: snapshot.token, muted: !snapshot.muted });
+                let next_mute = !snapshot.muted;
+                command_sender(PlayerCommand::SetMute { token: snapshot.token, muted: next_mute });
+                push_osd_island(state, "vol", if next_mute { "Muted" } else { "Audio Unmuted" });
             }
-            if i.key_pressed(Key::B) {
+            if i.key_pressed(Key::W) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
+                just_locked = true;
+            }
+            if i.key_pressed(Key::V) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
+                let label = cycle_subtitle_track(snapshot, command_sender);
+                push_osd_island(state, "sub", &label);
+            }
+            if i.key_pressed(Key::B) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
+                let label = cycle_audio_track(snapshot, command_sender);
+                push_osd_island(state, "audio", &label);
+            }
+            if i.key_pressed(Key::C) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
+                let label = cycle_picture_fit_mode(state, snapshot, command_sender);
+                push_osd_island(state, "crop", &label);
+            }
+            if i.key_pressed(Key::K) || (i.key_pressed(Key::B) && i.modifiers.ctrl) {
                 state.panel = if state.panel == Some(PlayerPanel::Bookmarks) { None } else { Some(PlayerPanel::Bookmarks) };
             }
             if i.key_pressed(Key::Q) && i.modifiers.ctrl {
                 state.panel = if state.panel == Some(PlayerPanel::Queue) { None } else { Some(PlayerPanel::Queue) };
             }
             if i.key_pressed(Key::OpenBracket) {
-                command_sender(PlayerCommand::SetSpeed { token: snapshot.token, speed: (snapshot.speed - 0.25).clamp(0.5, 2.0) });
+                let sp = (snapshot.speed - 0.25).clamp(0.5, 2.0);
+                command_sender(PlayerCommand::SetSpeed { token: snapshot.token, speed: sp });
+                push_osd_island(state, "speed", &format!("Speed {:.2}×", sp));
             }
             if i.key_pressed(Key::CloseBracket) {
-                command_sender(PlayerCommand::SetSpeed { token: snapshot.token, speed: (snapshot.speed + 0.25).clamp(0.5, 2.0) });
+                let sp = (snapshot.speed + 0.25).clamp(0.5, 2.0);
+                command_sender(PlayerCommand::SetSpeed { token: snapshot.token, speed: sp });
+                push_osd_island(state, "speed", &format!("Speed {:.2}×", sp));
             }
             if i.key_pressed(Key::Backspace) || i.pointer.button_clicked(PointerButton::Extra1) {
                 action.leave = true;
@@ -444,21 +661,12 @@ pub fn show_cnx_player(
                 }
             }
         });
+        if just_locked {
+            enter_lock_mode(ui, state);
+            return action;
+        }
     }
 
-    // --- 4. Locked Mode ---
-    if state.locked_mode {
-        let lock_r = Rect::from_center_size(pos2(layout.video.right() - 60.0, layout.video.top() + 34.0), vec2(88.0, 32.0));
-        let lr = ui.allocate_rect(lock_r, Sense::click());
-        if lr.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-        ui.painter().rect_filled(lock_r, CornerRadius::same(16), ACCENT_TINT);
-        draw_cnx_icon(ui.painter(), Rect::from_center_size(pos2(lock_r.left() + 18.0, lock_r.center().y), vec2(14.0, 14.0)), CnxIcon::Lock, ACCENT, 1.75);
-        ui.painter().text(pos2(lock_r.left() + 32.0, lock_r.center().y), Align2::LEFT_CENTER, "Unlock", font_outfit_medium(12.0), ACCENT);
-        if lr.clicked() { state.locked_mode = false; state.overlays_visible = true; }
-        return action;
-    }
-
-    // --- 5. Video Canvas ClickGrace ---
     let canvas_rect = Rect::from_min_max(layout.video.min, pos2(layout.video.right(), layout.seek_row.top() - 6.0));
     let canvas_resp = ui.allocate_rect(canvas_rect, Sense::click());
     if canvas_resp.double_clicked() {
@@ -481,7 +689,6 @@ pub fn show_cnx_player(
         }
     }
 
-    // --- 6. Top & Bottom Overlays (skip painting entirely when hidden, Bug 7) ---
     let mut panel_just_opened = false;
     if overlay_alpha > 0.01 {
         let bot_scrim_h = if state.is_fullscreen { 200.0 } else { 160.0 };
@@ -492,13 +699,11 @@ pub fn show_cnx_player(
             overlay_alpha,
         );
 
-        // Back button right beside the title
         let top_back_r = Rect::from_center_size(pos2(layout.video.left() + 34.0, layout.title_block.center().y), vec2(36.0, 36.0));
         if cnx_icon_button(ui, Id::new("top_back_btn"), top_back_r, CnxIcon::Back, 18.0, false, true, overlay_alpha, "Back to Library (Esc)").clicked() {
             action.leave = true;
         }
 
-        // Bug 1: Single-line ellipsized title (break_anywhere=true) + fixed meta line below
         let title_str = snapshot
             .title
             .clone()
@@ -528,18 +733,18 @@ pub fn show_cnx_player(
         );
         ui.painter().galley(pos2(layout.title_block.left(), layout.title_block.top() + 24.0), sub_galley, TEXT_SECONDARY);
 
-        // Top-Right Pill
+        let cast_active = ui.ctx().data(|d| d.get_temp::<bool>(Id::new("valor_cast_active"))).unwrap_or(false);
         ui.painter().rect_filled(layout.top_pill, CornerRadius::same(12), PILL_BG_SOLID);
         let top_icons: Vec<(CnxIcon, &str, bool)> = if layout.is_narrow {
             vec![
-                (CnxIcon::Cast, "Cast", false),
+                (CnxIcon::Cast, "Cast to device", cast_active),
                 (CnxIcon::Queue, "Queue (Ctrl+Q)", state.panel == Some(PlayerPanel::Queue)),
             ]
         } else {
             vec![
-                (CnxIcon::Cast, "Cast", false),
+                (CnxIcon::Cast, "Cast to device", cast_active),
                 (CnxIcon::Pip, "Picture-in-Picture", false),
-                (CnxIcon::Lock, "Lock controls", state.locked_mode),
+                (CnxIcon::Lock, "Lock controls (W)", state.locked_mode),
                 (CnxIcon::Queue, "Queue (Ctrl+Q)", state.panel == Some(PlayerPanel::Queue)),
             ]
         };
@@ -548,8 +753,9 @@ pub fn show_cnx_player(
             let resp = cnx_icon_button(ui, Id::new(("top_ico", idx)), br, *ico, 18.0, *act, *act, overlay_alpha, tip);
             if resp.clicked() {
                 match ico {
+                    CnxIcon::Cast => action.open_cast_picker = true,
                     CnxIcon::Pip => action.toggle_pip = true,
-                    CnxIcon::Lock => { state.locked_mode = true; state.panel = None; state.subtitles_popup_open = false; }
+                    CnxIcon::Lock => enter_lock_mode(ui, state),
                     CnxIcon::Queue => {
                         state.panel = if state.panel == Some(PlayerPanel::Queue) { None } else { Some(PlayerPanel::Queue) };
                         state.subtitles_popup_open = false;
@@ -560,22 +766,25 @@ pub fn show_cnx_player(
             }
         }
 
-        // --- Seek Row (fixed-width mono timecodes so track never jitters, Section 8) ---
         let has_dur = snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0;
         let max_pos = if has_dur { snapshot.duration_secs } else { 1.0 };
-        let cur_pos = state.position_preview.unwrap_or(snapshot.position_secs).clamp(0.0, max_pos);
+        let cur_pos = state
+            .position_preview
+            .or_else(|| state.seek_hold.map(|(p, _)| p))
+            .unwrap_or(snapshot.position_secs)
+            .clamp(0.0, max_pos);
         let cur_str = fmt_time_hms(cur_pos, false);
         let dur_str = fmt_time_hms(max_pos, false);
 
         let seek_y = layout.seek_row.center().y;
         let (seek_left, seek_right) = if layout.is_compact {
-            (layout.video.left() + 16.0, layout.video.right() - 16.0)
+            (layout.seek_row.left() + 4.0, layout.seek_row.right() - 4.0)
         } else {
-            (layout.video.left() + 100.0, layout.video.right() - 100.0)
+            ((layout.seek_row.left() + 82.0).min(layout.seek_row.center().x - 20.0), (layout.seek_row.right() - 82.0).max(layout.seek_row.center().x + 20.0))
         };
         if !layout.is_compact {
-            ui.painter().text(pos2(layout.video.left() + 26.0, seek_y), Align2::LEFT_CENTER, &cur_str, font_mono(12.0), TEXT_PRIMARY);
-            ui.painter().text(pos2(layout.video.right() - 26.0, seek_y), Align2::RIGHT_CENTER, &dur_str, font_mono(12.0), TEXT_SECONDARY);
+            ui.painter().text(pos2(layout.seek_row.left() + 6.0, seek_y), Align2::LEFT_CENTER, &cur_str, font_mono(12.0), TEXT_PRIMARY);
+            ui.painter().text(pos2(layout.seek_row.right() - 6.0, seek_y), Align2::RIGHT_CENTER, &dur_str, font_mono(12.0), TEXT_SECONDARY);
         } else {
             ui.painter().text(pos2(seek_left, seek_y + 16.0), Align2::LEFT_CENTER, &cur_str, font_mono(11.0), TEXT_PRIMARY);
             ui.painter().text(pos2(seek_right, seek_y + 16.0), Align2::RIGHT_CENTER, &dur_str, font_mono(11.0), TEXT_SECONDARY);
@@ -586,35 +795,53 @@ pub fn show_cnx_player(
         if seek_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
         let last_scrub_id = Id::new("cnx_last_scrub_ts");
         let last_scrub_pos_id = Id::new("cnx_last_scrub_pos");
-        if seek_resp.dragged() || seek_resp.clicked() {
+        if seek_resp.dragged() {
+            if !state.is_seeking {
+                state.seek_was_playing = matches!(
+                    snapshot.state,
+                    PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading
+                );
+                state.is_seeking = true;
+                state.seek_hold = None;
+                state.resume_after_seek_at = None;
+                if state.seek_was_playing {
+                    command_sender(PlayerCommand::Pause { token: snapshot.token });
+                }
+            }
             if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
                 let frac = ((p.x - seek_left) / (seek_right - seek_left).max(1.0)).clamp(0.0, 1.0);
                 let target = f64::from(frac) * max_pos;
                 state.position_preview = Some(target);
-                state.is_seeking = true;
-                if seek_resp.clicked() && !seek_resp.dragged() {
+                push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(target, false), dur_str));
+                let now = ui.input(|i| i.time);
+                let prev_t: f64 = ui.data(|d| d.get_temp(last_scrub_id)).unwrap_or(0.0);
+                let prev_p: f64 = ui.data(|d| d.get_temp(last_scrub_pos_id)).unwrap_or(-100.0);
+                if now - prev_t >= 0.08 && (target - prev_p).abs() >= 0.5 {
                     command_sender(PlayerCommand::Seek { token: snapshot.token, seconds: target, exact: false });
-                    state.is_seeking = false;
-                    state.position_preview = None;
-                } else if seek_resp.dragged() {
-                    let now = ui.input(|i| i.time);
-                    let prev_t: f64 = ui.data(|d| d.get_temp(last_scrub_id)).unwrap_or(0.0);
-                    let prev_p: f64 = ui.data(|d| d.get_temp(last_scrub_pos_id)).unwrap_or(-100.0);
-                    if now - prev_t >= 0.06 && (target - prev_p).abs() >= 0.4 {
-                        command_sender(PlayerCommand::Seek { token: snapshot.token, seconds: target, exact: false });
-                        ui.data_mut(|d| {
-                            d.insert_temp(last_scrub_id, now);
-                            d.insert_temp(last_scrub_pos_id, target);
-                        });
-                    }
+                    ui.data_mut(|d| {
+                        d.insert_temp(last_scrub_id, now);
+                        d.insert_temp(last_scrub_pos_id, target);
+                    });
                 }
             }
-        }
-        if state.is_seeking && seek_resp.drag_stopped() {
-            if let Some(target) = state.position_preview.take() {
-                command_sender(PlayerCommand::Seek { token: snapshot.token, seconds: target, exact: false });
+        } else if seek_resp.clicked() {
+            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                let frac = ((p.x - seek_left) / (seek_right - seek_left).max(1.0)).clamp(0.0, 1.0);
+                let target = f64::from(frac) * max_pos;
+                state.is_seeking = false;
+                state.position_preview = None;
+                issue_smooth_seek(state, snapshot, target, command_sender);
+                push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(target, false), dur_str));
             }
+        }
+        if state.is_seeking && (seek_resp.drag_stopped() || !seek_resp.dragged()) {
+            let target = state.position_preview.take().unwrap_or(snapshot.position_secs);
             state.is_seeking = false;
+            issue_smooth_seek(state, snapshot, target, command_sender);
+            if state.seek_was_playing {
+                state.resume_after_seek_at = Some(Instant::now() + Duration::from_millis(90));
+                state.seek_was_playing = false;
+            }
         }
 
         let frac = (cur_pos / max_pos).clamp(0.0, 1.0) as f32;
@@ -626,20 +853,73 @@ pub fn show_cnx_player(
         }
         if has_dur {
             for bm in &state.bookmarks {
-                let bx = track_r.left() + track_r.width() * (bm.start_secs / max_pos).clamp(0.0, 1.0) as f32;
-                ui.painter().rect_filled(Rect::from_center_size(pos2(bx, seek_y), vec2(3.0, 10.0)), CornerRadius::same(1), theme_accent);
+                let cat_l = bm.category.to_ascii_lowercase();
+                let color = segment_marker_color(&cat_l, theme_accent);
+                let start_x = track_r.left()
+                    + track_r.width() * (bm.start_secs / max_pos).clamp(0.0, 1.0) as f32;
+                let end_time = bm.end_secs.or_else(|| {
+                    if matches!(cat_l.as_str(), "credits" | "outro" | "preview") {
+                        Some(max_pos)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(end_s) = end_time {
+                    if end_s > bm.start_secs + 0.5 {
+                        let end_x = track_r.left()
+                            + track_r.width() * (end_s / max_pos).clamp(0.0, 1.0) as f32;
+                        let span_r = Rect::from_min_max(
+                            pos2(start_x, seek_y - 3.0),
+                            pos2(end_x.max(start_x + 3.0), seek_y + 3.0),
+                        );
+                        ui.painter().rect_filled(span_r, CornerRadius::same(2), color);
+                    }
+                }
+                ui.painter().rect_filled(
+                    Rect::from_center_size(pos2(start_x, seek_y), vec2(3.0, 10.0)),
+                    CornerRadius::same(1),
+                    color,
+                );
+            }
+            for ch in &snapshot.chapters {
+                if ch.start_secs > 1.0 && ch.start_secs < max_pos - 1.0 {
+                    let cx = track_r.left()
+                        + track_r.width() * (ch.start_secs / max_pos).clamp(0.0, 1.0) as f32;
+                    let gap_r = Rect::from_center_size(pos2(cx, seek_y), vec2(3.0, 8.0));
+                    ui.painter().rect_filled(gap_r, CornerRadius::ZERO, BG_WINDOW);
+                }
             }
         }
         let thumb_r = if seek_resp.hovered() || state.is_seeking { 11.0 } else { 10.0 };
         ui.painter().circle_filled(pos2(thumb_x, seek_y), thumb_r, Color32::WHITE);
         ui.painter().circle_stroke(pos2(thumb_x, seek_y), thumb_r, Stroke::new(3.0, theme_accent));
-        if state.is_seeking {
-            let tip_r = Rect::from_center_size(pos2(thumb_x, seek_y - 28.0), vec2(60.0, 24.0));
+        if state.is_seeking || (seek_resp.hovered() && state.timeline_peek && has_dur) {
+            let peek_pos = if state.is_seeking {
+                cur_pos
+            } else {
+                ui.input(|i| i.pointer.hover_pos())
+                    .map(|p| f64::from(((p.x - seek_left) / (seek_right - seek_left).max(1.0)).clamp(0.0, 1.0)) * max_pos)
+                    .unwrap_or(cur_pos)
+            };
+            let px = (track_r.left() + track_r.width() * (peek_pos / max_pos).clamp(0.0, 1.0) as f32)
+                .clamp(track_r.left() + 34.0, (track_r.right() - 34.0).max(track_r.left() + 34.0));
+            let active_ch = snapshot
+                .chapters
+                .iter()
+                .rfind(|c| peek_pos >= c.start_secs)
+                .map(|c| c.title.as_str());
+            let tip_txt = match active_ch {
+                Some(ch_t) if !ch_t.trim().is_empty() => format!("{} · {}", fmt_time_hms(peek_pos, false), ch_t),
+                _ => fmt_time_hms(peek_pos, false),
+            };
+            let g = layout_single_line(ui.ctx(), &tip_txt, font_mono(11.5), TEXT_PRIMARY, 220.0);
+            let tw = (g.size().x + 18.0).max(60.0);
+            let tip_r = Rect::from_center_size(pos2(px, seek_y - 28.0), vec2(tw, 24.0));
             ui.painter().rect_filled(tip_r, CornerRadius::same(8), SURFACE_PANEL);
-            ui.painter().text(tip_r.center(), Align2::CENTER_CENTER, &cur_str, font_mono(12.0), TEXT_PRIMARY);
+            ui.painter().rect_stroke(tip_r, CornerRadius::same(8), Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
+            ui.painter().galley(pos2(tip_r.center().x - g.size().x * 0.5, tip_r.center().y - g.size().y * 0.5), g, TEXT_PRIMARY);
         }
 
-        // --- Control Row ---
         let ctrl_y = layout.control_row.center().y;
         ui.painter().rect_filled(layout.left_pill, CornerRadius::same(14), PILL_BG);
         let vol_btn_r = Rect::from_center_size(pos2(layout.left_pill.left() + 23.0, ctrl_y), vec2(34.0, 34.0));
@@ -676,7 +956,6 @@ pub fn show_cnx_player(
             }
         }
 
-        // Center Transport Cluster (Play glyph nudged +1px right, Pause centered, Section 8)
         let cx = layout.center_cluster.center().x;
         let play_d = if layout.is_narrow { 48.0 } else { 54.0 };
         let play_r = Rect::from_center_size(pos2(cx, ctrl_y), vec2(play_d, play_d));
@@ -705,8 +984,20 @@ pub fn show_cnx_player(
             if cnx_icon_button(ui, Id::new(("ctr", kind)), br, ico, 22.0, false, true, overlay_alpha, tip).clicked() {
                 match kind {
                     0 => command_sender(PlayerCommand::Prev { token: snapshot.token }),
-                    1 => command_sender(PlayerCommand::SeekRel { token: snapshot.token, seconds: -10.0 }),
-                    2 => command_sender(PlayerCommand::SeekRel { token: snapshot.token, seconds: 10.0 }),
+                    1 => {
+                        let d = state.skip_secs.max(1.0);
+                        issue_smooth_seek_rel(state, snapshot, -d, command_sender);
+                        state.seek_edge_anim = Some((false, d, Instant::now()));
+                        let new_pos = (snapshot.position_secs - d).max(0.0);
+                        push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
+                    }
+                    2 => {
+                        let d = state.skip_secs.max(1.0);
+                        issue_smooth_seek_rel(state, snapshot, d, command_sender);
+                        state.seek_edge_anim = Some((true, d, Instant::now()));
+                        let new_pos = (snapshot.position_secs + d).min(snapshot.duration_secs.max(0.0));
+                        push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
+                    }
                     3 => command_sender(PlayerCommand::Next { token: snapshot.token }),
                     4 => {
                         command_sender(PlayerCommand::Pause { token: snapshot.token });
@@ -717,7 +1008,6 @@ pub fn show_cnx_player(
             }
         }
 
-        // Right Pill
         ui.painter().rect_filled(layout.right_pill, CornerRadius::same(14), PILL_BG);
         let right_btns: Vec<(CnxIcon, &str, bool, u8)> = if layout.is_narrow {
             vec![
@@ -727,8 +1017,8 @@ pub fn show_cnx_player(
             ]
         } else {
             vec![
-                (CnxIcon::Bookmark, "Bookmarks (B)", state.panel == Some(PlayerPanel::Bookmarks), 0),
-                (CnxIcon::Captions, "Subtitles & Audio", state.subtitles_popup_open, 1),
+                (CnxIcon::Bookmark, "Bookmarks (K / Ctrl+B)", state.panel == Some(PlayerPanel::Bookmarks), 0),
+                (CnxIcon::Captions, "Subtitles & Audio (V / B)", state.subtitles_popup_open, 1),
                 (CnxIcon::Sliders, "Viewing options", state.panel == Some(PlayerPanel::Viewing), 2),
                 (if state.is_fullscreen { CnxIcon::ExitFullscreen } else { CnxIcon::Fullscreen }, "Fullscreen (F)", false, 3),
             ]
@@ -762,10 +1052,9 @@ pub fn show_cnx_player(
         }
     }
 
-    // --- 7. Panels & Popovers (all from compute_layout, clipped & constrained) ---
     if let (Some(pk), Some(p_rect)) = (active_panel, layout.panel) {
         match pk {
-            PanelKind::Viewing => show_viewing_panel(ui, p_rect, layout.is_sheet, snapshot, state, command_sender, panel_just_opened),
+            PanelKind::Viewing => show_viewing_panel(ui, p_rect, layout.is_sheet, snapshot, state, &mut action, command_sender, panel_just_opened),
             PanelKind::SubsAudio => show_subs_audio_panel(ui, p_rect, layout.is_sheet, snapshot, state, &mut action, command_sender, panel_just_opened),
             PanelKind::Queue => show_queue_panel(ui, p_rect, layout.is_sheet, snapshot, state, command_sender, panel_just_opened),
             PanelKind::Bookmarks => show_bookmarks_popover(ui, p_rect, snapshot, state, &mut action, command_sender, panel_just_opened),
@@ -775,7 +1064,6 @@ pub fn show_cnx_player(
         show_licences_dialog(ui, win_rect, state);
     }
 
-    // --- 7b. Compact Vertical Speed Popover (above Speed button) ---
     if state.panel == Some(PlayerPanel::Speed) {
         let sp_w = 68.0_f32;
         let sp_h = 236.0_f32;
@@ -814,7 +1102,8 @@ pub fn show_cnx_player(
             });
     }
 
-    // --- 7c. 0.5s Corner-Hover Window Actions (Order::Tooltip so clicks never pass through!) ---
+    handle_cnx_segment_skip(ui, win_rect, &layout, snapshot, state, &mut action, command_sender, theme_accent);
+
     if !state.is_fullscreen {
         let corner_zone = Rect::from_min_max(pos2(win_rect.right() - 160.0, win_rect.top()), pos2(win_rect.right(), win_rect.top() + 56.0));
         let in_corner = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| corner_zone.contains(p));
@@ -861,7 +1150,6 @@ pub fn show_cnx_player(
         ui.painter().text(layout.video.center(), Align2::CENTER_CENTER, err, font_outfit_medium(14.0), Color32::from_rgb(248, 113, 113));
     }
 
-    // --- 8. F12 Debug Overlay (R4 + Section 7 frame-time graph) ---
     if ui.data(|d| d.get_temp::<bool>(debug_id)).unwrap_or(false) {
         let ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         let fps = if ms > 0.01 { (1000.0 / ms).min(999.0) } else { 999.0 };
@@ -912,6 +1200,7 @@ fn show_viewing_panel(
     is_sheet: bool,
     snapshot: &PlayerSnapshot,
     state: &mut PlayerUiState,
+    action: &mut PlayerUiAction,
     command_sender: &mut dyn FnMut(PlayerCommand),
     just_opened: bool,
 ) {
@@ -924,7 +1213,6 @@ fn show_viewing_panel(
         }
     }
 
-    // Pause playback while dragging Brightness/Contrast/Saturation/Gamma/Hue (panel stays fully visible)
     let dragging_pic_id = Id::new("cnx_dragging_pic");
     let was_dragging = ui.data(|d| d.get_temp::<bool>(dragging_pic_id)).unwrap_or(false);
     let mut is_dragging_now = false;
@@ -957,8 +1245,10 @@ fn show_viewing_panel(
 
             let mut view_changed = false;
             let mut pic_changed = false;
+            let mut tm_changed = false;
+            let mut crop_changed = false;
+            let mut settings_changed = false;
 
-            // Header (Bug 8: text ends 12px before Reset + Close)
             let header_w = inner.width();
             let btns_w = if state.viewing_tab <= 1 { 104.0 } else { 36.0 };
             let text_max_w = (header_w - btns_w - 12.0).max(80.0);
@@ -987,15 +1277,24 @@ fn show_viewing_panel(
                             state.picture_contrast = 0;
                             state.picture_vibrance = 0;
                             state.picture_shadows = 0;
+                            state.picture_sharpness = 0;
                             state.picture_hue = 0;
+                            state.picture_deband = true;
+                            state.picture_hdr_boost = 0;
                             state.picture_fit_mode = "fill".into();
                             state.view_aspect = "auto".into();
+                            state.view_crop = "auto".into();
                             state.view_zoom = 0.0;
                             state.view_panscan = 1.0;
                             state.view_ab_a = None;
                             state.view_ab_b = None;
+                            state.hdr_tm_enabled = true;
+                            state.hdr_tm_strength = 1;
                             pic_changed = true;
                             view_changed = true;
+                            tm_changed = true;
+                            crop_changed = true;
+                            settings_changed = true;
                         }
                     }
                 });
@@ -1023,7 +1322,31 @@ fn show_viewing_panel(
             egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, false]).show(&mut cui, |ui| {
                 match state.viewing_tab {
                     0 => {
-                        // All presets & sliders UNLOCKED (10-bit restriction removed per user request)
+                        if snapshot.is_dolby_vision || snapshot.is_hdr || snapshot.is_10bit {
+                            ui.horizontal(|ui| {
+                                let badge_txt = if snapshot.is_dolby_vision {
+                                    "Dolby Vision"
+                                } else if snapshot.is_hdr && snapshot.is_10bit {
+                                    "10-bit HDR"
+                                } else if snapshot.is_hdr {
+                                    "HDR10"
+                                } else {
+                                    "10-bit"
+                                };
+                                egui::Frame::new()
+                                    .fill(ACCENT_TINT)
+                                    .stroke(Stroke::new(1.0, ACCENT))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(egui::Margin::symmetric(8, 3))
+                                    .show(ui, |ui| {
+                                        ui.label(RichText::new(badge_txt).font(font_outfit_semibold(10.5)).color(ACCENT));
+                                    });
+                                if let Some(ref pf) = snapshot.pixel_format {
+                                    ui.label(RichText::new(pf).font(font_mono(10.5)).color(TEXT_SECONDARY));
+                                }
+                            });
+                            ui.add_space(10.0);
+                        }
                         ui.label(RichText::new("Preset").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
@@ -1045,7 +1368,7 @@ fn show_viewing_panel(
                                 }
                             }
                         });
-                        ui.add_space(16.0);
+                        ui.add_space(14.0);
 
                         let dragging_any = ui.input(|i| i.pointer.primary_down());
                         ui.columns(2, |cols| {
@@ -1053,13 +1376,18 @@ fn show_viewing_panel(
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
-                            cols[0].add_space(12.0);
+                            cols[0].add_space(10.0);
                             if cnx_bipolar_slider(&mut cols[0], Id::new("sl_sat"), "Saturation", &mut state.picture_vibrance, -100, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
-                            cols[0].add_space(12.0);
+                            cols[0].add_space(10.0);
                             if cnx_bipolar_slider(&mut cols[0], Id::new("sl_hue"), "Hue", &mut state.picture_hue, -100, 100, false) {
+                                pic_changed = true;
+                                if dragging_any { is_dragging_now = true; }
+                            }
+                            cols[0].add_space(10.0);
+                            if cnx_bipolar_slider(&mut cols[0], Id::new("sl_sharp"), "Sharpness", &mut state.picture_sharpness, -100, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
@@ -1068,8 +1396,13 @@ fn show_viewing_panel(
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
-                            cols[1].add_space(12.0);
+                            cols[1].add_space(10.0);
                             if cnx_bipolar_slider(&mut cols[1], Id::new("sl_gam"), "Gamma", &mut state.picture_shadows, -100, 100, false) {
+                                pic_changed = true;
+                                if dragging_any { is_dragging_now = true; }
+                            }
+                            cols[1].add_space(10.0);
+                            if cnx_bipolar_slider(&mut cols[1], Id::new("sl_hdrb"), "HDR Boost", &mut state.picture_hdr_boost, 0, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
@@ -1087,9 +1420,45 @@ fn show_viewing_panel(
                             d.insert_temp(dragging_pic_id, dragging_any && (was_dragging || is_dragging_now));
                         });
 
-                        ui.add_space(16.0);
-                        ui.label(RichText::new("Picture fit").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
-                        ui.add_space(8.0);
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.set_height(36.0);
+                            ui.label(RichText::new("Deband (reduce banding)").font(font_outfit_medium(12.5)).color(TEXT_PRIMARY));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if cnx_toggle(ui, Id::new("deband_tog"), &mut state.picture_deband) {
+                                    pic_changed = true;
+                                }
+                            });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.set_height(36.0);
+                            ui.label(RichText::new("HDR Tone-Mapping").font(font_outfit_medium(12.5)).color(TEXT_PRIMARY));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if cnx_toggle(ui, Id::new("hdr_tm_tog"), &mut state.hdr_tm_enabled) {
+                                    tm_changed = true;
+                                    settings_changed = true;
+                                }
+                            });
+                        });
+                        if state.hdr_tm_enabled {
+                            ui.add_space(4.0);
+                            if let Some(p) = cnx_segmented(
+                                ui,
+                                Id::new("hdr_tm_str_seg"),
+                                &[(None, "Light"), (None, "Medium"), (None, "Strong")],
+                                state.hdr_tm_strength.min(2) as usize,
+                                ui.available_width(),
+                                false,
+                            ) {
+                                state.hdr_tm_strength = p as u8;
+                                tm_changed = true;
+                                settings_changed = true;
+                            }
+                        }
+
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("Picture fit (C)").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
+                        ui.add_space(6.0);
                         let fit_idx = match state.picture_fit_mode.as_str() {
                             "fit" => 0, "fill" => 1, "100" => 2, "150" => 3, _ => 4,
                         };
@@ -1112,8 +1481,65 @@ fn show_viewing_panel(
                             }
                             view_changed = true;
                         }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.set_height(34.0);
+                            ui.label(RichText::new("Zoom").font(font_outfit_medium(12.5)).color(TEXT_PRIMARY));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if cnx_chip_button(ui, "Reset", (state.view_zoom).abs() < 0.01, false) {
+                                    state.view_zoom = 0.0;
+                                    view_changed = true;
+                                }
+                                if cnx_chip_button(ui, "+", false, false) {
+                                    state.view_zoom = (state.view_zoom + 0.1).min(1.5);
+                                    view_changed = true;
+                                }
+                                let zoom_pct = ((2.0_f64).powf(state.view_zoom) * 100.0).round();
+                                ui.label(RichText::new(format!("{:.0}%", zoom_pct)).font(font_mono(11.5)).color(TEXT_SECONDARY));
+                                if cnx_chip_button(ui, "-", false, false) {
+                                    state.view_zoom = (state.view_zoom - 0.1).max(-0.6);
+                                    view_changed = true;
+                                }
+                            });
+                        });
+                        if state.remote_resolutions.len() > 1 {
+                            ui.add_space(12.0);
+                            ui.label(RichText::new("Stream resolution").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for (idx, (lbl, _)) in state.remote_resolutions.clone().iter().enumerate() {
+                                    if cnx_chip_button(ui, lbl, state.active_remote_resolution_idx == idx, false) {
+                                        action.switch_remote_resolution = Some(idx);
+                                    }
+                                }
+                            });
+                        }
                     }
                     1 => {
+                        if state.remote_resolutions.len() > 1 {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Stream resolution").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if let Some((cur_lbl, _)) = state.remote_resolutions.get(state.active_remote_resolution_idx) {
+                                        ui.label(RichText::new(cur_lbl).font(font_mono(11.0)).color(ACCENT));
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                for (idx, (lbl, _)) in state.remote_resolutions.clone().iter().enumerate() {
+                                    if cnx_chip_button(ui, lbl, state.active_remote_resolution_idx == idx, false) {
+                                        action.switch_remote_resolution = Some(idx);
+                                    }
+                                }
+                            });
+                            ui.add_space(12.0);
+                            ui.painter().hline(ui.available_rect_before_wrap().x_range(), round_px(ui, ui.cursor().top()), Stroke::new(1.0, BORDER_HAIRLINE));
+                            ui.add_space(8.0);
+                        }
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Playback speed").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1166,7 +1592,51 @@ fn show_viewing_panel(
                         ui.horizontal(|ui| {
                             ui.set_height(47.0);
                             ui.label(RichText::new("Audio Only").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| { cnx_toggle(ui, Id::new("aud_only_tog"), &mut state.audio_only); });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if cnx_toggle(ui, Id::new("aud_only_tog"), &mut state.audio_only) {
+                                    command_sender(PlayerCommand::SetAudioOnly { token: snapshot.token, enabled: state.audio_only });
+                                }
+                            });
+                        });
+                        ui.painter().hline(ui.available_rect_before_wrap().x_range(), round_px(ui, ui.cursor().top()), Stroke::new(1.0, BORDER_HAIRLINE));
+                        ui.horizontal(|ui| {
+                            ui.set_height(44.0);
+                            ui.label(RichText::new("Auto-skip Intro & Recap").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if cnx_toggle(ui, Id::new("auto_intro_tog"), &mut state.auto_skip_intro) {
+                                    settings_changed = true;
+                                }
+                            });
+                        });
+                        ui.painter().hline(ui.available_rect_before_wrap().x_range(), round_px(ui, ui.cursor().top()), Stroke::new(1.0, BORDER_HAIRLINE));
+                        ui.horizontal(|ui| {
+                            ui.set_height(44.0);
+                            ui.label(RichText::new("Auto-skip Credits / Play Next").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if cnx_toggle(ui, Id::new("auto_outro_tog"), &mut state.auto_skip_outro) {
+                                    settings_changed = true;
+                                }
+                            });
+                        });
+                        ui.painter().hline(ui.available_rect_before_wrap().x_range(), round_px(ui, ui.cursor().top()), Stroke::new(1.0, BORDER_HAIRLINE));
+                        ui.horizontal(|ui| {
+                            ui.set_height(44.0);
+                            ui.label(RichText::new("Timeline peek thumbnails").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if cnx_toggle(ui, Id::new("tl_peek_tog"), &mut state.timeline_peek) {
+                                    settings_changed = true;
+                                }
+                            });
+                        });
+                        ui.painter().hline(ui.available_rect_before_wrap().x_range(), round_px(ui, ui.cursor().top()), Stroke::new(1.0, BORDER_HAIRLINE));
+                        ui.horizontal(|ui| {
+                            ui.set_height(44.0);
+                            ui.label(RichText::new("Ambiance glow").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if cnx_toggle(ui, Id::new("amb_glow_tog"), &mut state.ambiance_glow) {
+                                    settings_changed = true;
+                                }
+                            });
                         });
                     }
                     2 => {
@@ -1187,7 +1657,6 @@ fn show_viewing_panel(
                         }
                     }
                     _ => {
-                        // Info tab (Bug 1 & Bug 8: 120px key, middle-ellipsized value, click copies, all 9 rows scrollable)
                         let fname = snapshot.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "—".into());
                         let loc = snapshot.path.as_ref().and_then(|p| p.parent()).map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|| "—".into());
                         let size_s = if snapshot.file_size_bytes > 0 { format!("{:.2} GB", snapshot.file_size_bytes as f64 / 1_073_741_824.0) } else { "—".into() };
@@ -1250,6 +1719,22 @@ fn show_viewing_panel(
                     ab_a: state.view_ab_a,
                     ab_b: state.view_ab_b,
                 });
+            }
+            if tm_changed {
+                command_sender(PlayerCommand::SetHdrToneMapping {
+                    token: snapshot.token,
+                    enabled: state.hdr_tm_enabled,
+                    strength: state.hdr_tm_strength,
+                });
+            }
+            if crop_changed {
+                command_sender(PlayerCommand::SetCrop {
+                    token: snapshot.token,
+                    crop: state.view_crop.clone(),
+                });
+            }
+            if settings_changed {
+                action.viewing_settings_dirty = true;
             }
         });
 }
@@ -1326,11 +1811,27 @@ fn show_subs_audio_panel(
                     if r_resp.clicked() {
                         state.audio_delay_secs = 0.0;
                         state.sub_delay_secs = 0.0;
+                        state.sub_scale = 1.0;
+                        state.sub_pos = 100;
+                        state.sub_color = "#FFFFFFFF".into();
+                        state.sub_bold = false;
+                        state.sub_box_bg = false;
+                        state.sub_text_style = 1;
                         state.eq_bands = [0.0; 10];
                         state.eq_preset = "Disabled".into();
                         command_sender(PlayerCommand::SetAudioDelay { token: snapshot.token, secs: 0.0 });
                         command_sender(PlayerCommand::SetSubDelay { token: snapshot.token, secs: 0.0 });
+                        command_sender(PlayerCommand::SetSubtitleAppearance {
+                            token: snapshot.token,
+                            scale: state.sub_scale,
+                            pos: state.sub_pos,
+                            color: state.sub_color.clone(),
+                            bold: state.sub_bold,
+                            box_bg: state.sub_box_bg,
+                        });
                         command_sender(PlayerCommand::SetEqualizer { token: snapshot.token, bands_db: [0.0; 10] });
+                        command_sender(PlayerCommand::SetAudioDevice { token: snapshot.token, device: "auto".into() });
+                        action.audio_device_changed = Some("auto".into());
                     }
                 });
             });
@@ -1361,7 +1862,7 @@ fn show_subs_audio_panel(
                         }
                     }
                     ui.add_space(16.0);
-                    render_sa_right_pane(ui, is_subs, snapshot, state, command_sender);
+                    render_sa_right_pane(ui, is_subs, snapshot, state, action, command_sender);
                 });
             } else {
                 let left_rect = Rect::from_min_size(cui.cursor().min, vec2(200.0, body_h));
@@ -1369,7 +1870,6 @@ fn show_subs_audio_panel(
                 cui.painter().vline(div_x, left_rect.top()..=left_rect.bottom(), Stroke::new(1.0, BORDER_HAIRLINE));
                 let right_rect = Rect::from_min_max(pos2(div_x + 18.0, left_rect.top()), pos2(inner.right(), left_rect.bottom()));
 
-                // Left pane: 200px fixed, "+ Add external subtitle" pinned at bottom
                 let mut left_ui = cui.new_child(UiBuilder::new().max_rect(left_rect));
                 left_ui.set_max_size(left_rect.size());
                 left_ui.label(RichText::new(if is_subs { "Subtitle track" } else { "Audio track" }).font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
@@ -1413,11 +1913,10 @@ fn show_subs_audio_panel(
                     }
                 }
 
-                // Right pane: top_down, 20px vertical gaps, clipped to right_rect
                 let mut right_ui = cui.new_child(UiBuilder::new().max_rect(right_rect));
                 right_ui.set_max_size(right_rect.size());
                 egui::ScrollArea::vertical().id_salt("sa_right_scroll").max_height(right_rect.height()).auto_shrink([false, false]).show(&mut right_ui, |ui| {
-                    render_sa_right_pane(ui, is_subs, snapshot, state, command_sender);
+                    render_sa_right_pane(ui, is_subs, snapshot, state, action, command_sender);
                 });
             }
         });
@@ -1428,11 +1927,11 @@ fn render_sa_right_pane(
     is_subs: bool,
     snapshot: &PlayerSnapshot,
     state: &mut PlayerUiState,
+    action: &mut PlayerUiAction,
     command_sender: &mut dyn FnMut(PlayerCommand),
 ) {
     let pane_w = ui.available_width();
     if is_subs {
-        // 1. Subtitle delay
         ui.horizontal(|ui| {
             ui.set_width(pane_w);
             ui.label(RichText::new("Subtitle delay").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
@@ -1457,7 +1956,6 @@ fn render_sa_right_pane(
         });
         ui.add_space(20.0);
 
-        // 2. Subtitle style override (label left, toggle right, same baseline, max_w = pane_w - 52)
         ui.horizontal(|ui| {
             ui.set_width(pane_w);
             let g = layout_single_line(ui.ctx(), "Subtitle style override", font_outfit_medium(13.0), TEXT_PRIMARY, (pane_w - 52.0).max(80.0));
@@ -1469,7 +1967,6 @@ fn render_sa_right_pane(
         });
         ui.add_space(20.0);
 
-        // 3. Text size
         ui.label(RichText::new("Text size").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
         ui.add_space(8.0);
         let mut look_changed = false;
@@ -1487,7 +1984,6 @@ fn render_sa_right_pane(
         });
         ui.add_space(20.0);
 
-        // 4. Text colour
         ui.label(RichText::new("Text colour").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
         ui.add_space(8.0);
         ui.horizontal_wrapped(|ui| {
@@ -1512,7 +2008,6 @@ fn render_sa_right_pane(
         });
         ui.add_space(20.0);
 
-        // 5. Text style
         ui.label(RichText::new("Text style").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
@@ -1535,7 +2030,6 @@ fn render_sa_right_pane(
         });
         ui.add_space(20.0);
 
-        // 6. Vertical position
         let mut pos_i = state.sub_pos as i32;
         if cnx_bipolar_slider(ui, Id::new("sub_vpos"), "Vertical position", &mut pos_i, 50, 100, false) {
             state.sub_pos = i64::from(pos_i);
@@ -1553,7 +2047,6 @@ fn render_sa_right_pane(
             });
         }
     } else {
-        // AUDIO right pane
         ui.horizontal(|ui| {
             ui.set_width(pane_w);
             ui.label(RichText::new("Audio delay").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
@@ -1653,7 +2146,38 @@ fn render_sa_right_pane(
             }
             let cw1 = cols[1].available_width();
             cols[1].label(RichText::new("Audio device").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
-            cnx_select(&mut cols[1], Id::new("adev_sel"), cw1, 32.0, "Autoselect device", &["Autoselect device"], false);
+            let mut dev_entries: Vec<(String, String)> = Vec::new();
+            if !snapshot.audio_devices.iter().any(|d| d.name == "auto") {
+                dev_entries.push(("auto".into(), "Autoselect device".into()));
+            }
+            for dev in &snapshot.audio_devices {
+                let desc = if dev.description.trim().is_empty() {
+                    dev.name.clone()
+                } else {
+                    dev.description.clone()
+                };
+                dev_entries.push((dev.name.clone(), desc));
+            }
+            let cur_dev = if snapshot.audio_device.is_empty() {
+                "auto"
+            } else {
+                snapshot.audio_device.as_str()
+            };
+            let cur_label = dev_entries
+                .iter()
+                .find(|(name, _)| name == cur_dev)
+                .map(|(_, desc)| desc.as_str())
+                .unwrap_or("Autoselect device");
+            let dev_labels: Vec<&str> = dev_entries.iter().map(|(_, desc)| desc.as_str()).collect();
+            if let Some(i) = cnx_select(&mut cols[1], Id::new("adev_sel"), cw1, 32.0, cur_label, &dev_labels, false) {
+                if let Some((dev_name, _)) = dev_entries.get(i) {
+                    command_sender(PlayerCommand::SetAudioDevice {
+                        token: snapshot.token,
+                        device: dev_name.clone(),
+                    });
+                    action.audio_device_changed = Some(dev_name.clone());
+                }
+            }
         });
     }
 }
@@ -1702,7 +2226,6 @@ fn show_queue_panel(
                 cui.add_space(6.0);
             }
 
-            // Header: single align_center row (Bug 4)
             cui.horizontal(|ui| {
                 ui.set_height(36.0);
                 ui.label(RichText::new("Queue").font(font_outfit_semibold(16.0)).color(TEXT_PRIMARY));
@@ -1726,7 +2249,6 @@ fn show_queue_panel(
             });
             cui.add_space(12.0);
 
-            // Virtualized rows (68px pitch, 60px row, clipped text, Bug 1 & Bug 4)
             let total = snapshot.queue.len();
             egui::ScrollArea::vertical().max_height(cui.available_height()).auto_shrink([false, false]).show_rows(&mut cui, 68.0, total, |ui, range| {
                 for idx in range {
@@ -1739,13 +2261,30 @@ fn show_queue_panel(
 
                     let thumb_r = Rect::from_min_size(pos2(rr.left() + 6.0, rr.top() + 5.0), vec2(76.0, 50.0));
                     ui.painter().rect_filled(thumb_r, CornerRadius::same(6), SURFACE_RAISED);
-                    draw_cnx_icon(ui.painter(), Rect::from_center_size(thumb_r.center(), vec2(18.0, 18.0)), CnxIcon::VideoTab, TEXT_DISABLED, 1.5);
+                    let cached_thumb = state.queue_thumbnails.get(&item.path).copied();
+                    if let Some((tex_id, _)) = cached_thumb {
+                        egui::Image::new(egui::load::SizedTexture::new(tex_id, thumb_r.size()))
+                            .corner_radius(CornerRadius::same(6))
+                            .paint_at(ui, thumb_r);
+                    } else {
+                        draw_cnx_icon(ui.painter(), Rect::from_center_size(thumb_r.center(), vec2(18.0, 18.0)), CnxIcon::VideoTab, TEXT_DISABLED, 1.5);
+                    }
+                    let dur_val = if is_cur && snapshot.duration_secs > 0.0 {
+                        snapshot.duration_secs
+                    } else {
+                        item.duration_secs
+                            .map(|d| d as f64)
+                            .or_else(|| cached_thumb.and_then(|(_, d)| d))
+                            .unwrap_or(0.0)
+                    };
                     if is_cur && snapshot.duration_secs > 0.0 {
                         let p = (snapshot.position_secs / snapshot.duration_secs).clamp(0.0, 1.0) as f32;
                         ui.painter().rect_filled(Rect::from_min_size(pos2(thumb_r.left(), thumb_r.bottom() - 2.0), vec2(thumb_r.width() * p, 2.0)), CornerRadius::ZERO, ACCENT);
-                        let badge_r = Rect::from_min_max(pos2(thumb_r.right() - 40.0, thumb_r.bottom() - 16.0), pos2(thumb_r.right() - 3.0, thumb_r.bottom() - 3.0));
+                    }
+                    if dur_val > 0.0 {
+                        let badge_r = Rect::from_min_max(pos2(thumb_r.right() - 42.0, thumb_r.bottom() - 16.0), pos2(thumb_r.right() - 3.0, thumb_r.bottom() - 3.0));
                         ui.painter().rect_filled(badge_r, CornerRadius::same(4), Color32::from_rgba_unmultiplied(0, 0, 0, 180));
-                        ui.painter().text(badge_r.center(), Align2::CENTER_CENTER, fmt_time_hms(snapshot.duration_secs, false), font_mono(10.0), TEXT_PRIMARY);
+                        ui.painter().text(badge_r.center(), Align2::CENTER_CENTER, fmt_time_hms(dur_val, false), font_mono(10.0), TEXT_PRIMARY);
                     }
 
                     let text_max_w = (rr.width() - 96.0).max(40.0);
@@ -1811,17 +2350,49 @@ fn show_bookmarks_popover(
                     if c_resp.clicked() { state.panel = None; }
                 });
             });
-            cui.add_space(10.0);
+            cui.add_space(8.0);
+            cui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                for (cat_id, label) in [
+                    ("custom", "Custom"),
+                    ("intro", "Intro"),
+                    ("recap", "Recap"),
+                    ("credits", "Outro"),
+                    ("preview", "Preview"),
+                ] {
+                    let active = state.new_bookmark_category == cat_id;
+                    let pill = egui::Button::new(
+                        RichText::new(label)
+                            .font(font_outfit_regular(11.0))
+                            .color(if active { Color32::WHITE } else { TEXT_SECONDARY }),
+                    )
+                    .fill(if active { ACCENT } else { SURFACE_RAISED })
+                    .corner_radius(CornerRadius::same(8));
+                    if ui.add(pill).clicked() {
+                        state.new_bookmark_category = cat_id.to_string();
+                    }
+                }
+            });
+            cui.add_space(8.0);
+            let cat = state.new_bookmark_category.clone();
+            let cat_label = match cat.as_str() {
+                "intro" => "Intro",
+                "recap" => "Recap",
+                "credits" => "Outro",
+                "preview" => "Preview",
+                "scene" => "Scene",
+                _ => "Bookmark",
+            };
             let (br, b_resp) = cui.allocate_exact_size(vec2(inner.width(), 32.0), Sense::click());
             if b_resp.hovered() { cui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
             cui.painter().rect_filled(br, CornerRadius::same(R_BTN), ACCENT_BUTTON);
-            cui.painter().text(br.center(), Align2::CENTER_CENTER, "+  Add bookmark at current position", font_outfit_semibold(12.5), Color32::WHITE);
+            cui.painter().text(br.center(), Align2::CENTER_CENTER, format!("+  Add {cat_label} at current position"), font_outfit_semibold(12.5), Color32::WHITE);
             if b_resp.clicked() {
                 let bm = Bookmark {
                     id: format!("bm_{}", chrono::Utc::now().timestamp_millis()),
                     fingerprint: state.bookmark_fingerprint.clone().unwrap_or_default(),
-                    title: format!("Bookmark @ {}", fmt_time_hms(snapshot.position_secs, false)),
-                    category: "custom".into(),
+                    title: format!("{cat_label} @ {}", fmt_time_hms(snapshot.position_secs, false)),
+                    category: cat,
                     start_secs: snapshot.position_secs,
                     end_secs: None,
                     created_at: chrono::Utc::now(),
@@ -1834,25 +2405,451 @@ fn show_bookmarks_popover(
                 cui.label(RichText::new("No bookmarks yet.").font(font_outfit_regular(12.0)).color(TEXT_SECONDARY));
             } else {
                 let mut del_id = None;
+                let mut set_end_bm: Option<(String, f64)> = None;
                 egui::ScrollArea::vertical().max_height(cui.available_height()).auto_shrink([false, false]).show(&mut cui, |ui| {
                     for bm in &state.bookmarks {
                         let (rr, r_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::click());
-                        ui.painter().text(pos2(rr.left(), rr.center().y), Align2::LEFT_CENTER, fmt_time_hms(bm.start_secs, false), font_mono(12.0), ACCENT);
-                        let g = layout_single_line(ui.ctx(), &bm.title, font_outfit_regular(12.0), TEXT_PRIMARY, (rr.width() - 88.0).max(40.0));
-                        ui.painter().galley(pos2(rr.left() + 56.0, rr.center().y - g.size().y * 0.5), g, TEXT_PRIMARY);
+                        let cat_l = bm.category.to_ascii_lowercase();
+                        let can_end = matches!(cat_l.as_str(), "intro" | "recap" | "credits" | "outro" | "preview")
+                            && bm.end_secs.is_none()
+                            && snapshot.position_secs > bm.start_secs + 1.0;
                         let dr = Rect::from_center_size(pos2(rr.right() - 12.0, rr.center().y), vec2(20.0, 20.0));
+                        let mut text_right = dr.left() - 6.0;
+                        if can_end {
+                            let er = Rect::from_center_size(pos2(dr.left() - 28.0, rr.center().y), vec2(46.0, 20.0));
+                            let e_resp = ui.interact(er, Id::new(("bm_e", &bm.id)), Sense::click());
+                            if e_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+                            ui.painter().rect_filled(er, CornerRadius::same(5), if e_resp.hovered() { ACCENT_BUTTON } else { SURFACE_RAISED });
+                            ui.painter().text(er.center(), Align2::CENTER_CENTER, "Set End", font_outfit_regular(10.0), TEXT_PRIMARY);
+                            if e_resp.clicked() { set_end_bm = Some((bm.id.clone(), snapshot.position_secs)); }
+                            text_right = er.left() - 6.0;
+                        }
+                        let stamp_txt = if let Some(es) = bm.end_secs {
+                            format!("{}-{}", fmt_time_hms(bm.start_secs, false), fmt_time_hms(es, false))
+                        } else {
+                            fmt_time_hms(bm.start_secs, false)
+                        };
+                        let stamp_w = if bm.end_secs.is_some() { 92.0 } else { 56.0 };
+                        ui.painter().text(pos2(rr.left(), rr.center().y), Align2::LEFT_CENTER, stamp_txt, font_mono(11.5), ACCENT);
+                        let g = layout_single_line(ui.ctx(), &bm.title, font_outfit_regular(12.0), TEXT_PRIMARY, (text_right - (rr.left() + stamp_w)).max(40.0));
+                        ui.painter().galley(pos2(rr.left() + stamp_w, rr.center().y - g.size().y * 0.5), g, TEXT_PRIMARY);
                         let d_resp = ui.interact(dr, Id::new(("bm_d", &bm.id)), Sense::click());
                         draw_cnx_icon(ui.painter(), Rect::from_center_size(dr.center(), vec2(12.0, 12.0)), CnxIcon::Trash, TEXT_SECONDARY, 1.5);
                         if d_resp.clicked() { del_id = Some(bm.id.clone()); }
                         else if r_resp.clicked() { command_sender(PlayerCommand::Seek { token: snapshot.token, seconds: bm.start_secs, exact: true }); }
                     }
                 });
+                if let Some((id, end_val)) = set_end_bm {
+                    if let Some(bm) = state.bookmarks.iter_mut().find(|b| b.id == id) {
+                        bm.end_secs = Some(end_val);
+                        action.bookmarks_added.push(bm.clone());
+                    }
+                }
                 if let Some(id) = del_id {
                     state.bookmarks.retain(|b| b.id != id);
                     action.bookmarks_deleted.push(id);
                 }
             }
         });
+}
+
+fn segment_marker_color(cat_lower: &str, theme_accent: Color32) -> Color32 {
+    match cat_lower {
+        "intro" => Color32::from_rgb(123, 140, 255),
+        "recap" => Color32::from_rgb(245, 158, 11),
+        "credits" | "outro" => Color32::from_rgb(16, 185, 129),
+        "preview" => Color32::from_rgb(167, 139, 250),
+        _ => theme_accent,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_osd_island(state: &mut PlayerUiState, kind: &str, text: &str) {
+    state.osd_island = Some((
+        kind.to_string(),
+        text.to_string(),
+        Instant::now() + Duration::from_secs_f32(2.6),
+    ));
+}
+
+fn cycle_subtitle_track(
+    snapshot: &PlayerSnapshot,
+    command_sender: &mut dyn FnMut(PlayerCommand),
+) -> String {
+    let subs: Vec<&PlayerTrack> = snapshot.tracks.iter().filter(|t| t.kind == "sub").collect();
+    if subs.is_empty() {
+        return "No subtitles".to_string();
+    }
+    let cur = subs.iter().position(|t| t.selected);
+    match cur {
+        None => {
+            let t = subs[0];
+            command_sender(PlayerCommand::SelectTrack {
+                token: snapshot.token,
+                id: t.id,
+            });
+            format!("Subtitles: {}", format_track_label(t, 0))
+        }
+        Some(idx) if idx + 1 < subs.len() => {
+            let t = subs[idx + 1];
+            command_sender(PlayerCommand::SelectTrack {
+                token: snapshot.token,
+                id: t.id,
+            });
+            format!("Subtitles: {}", format_track_label(t, idx + 1))
+        }
+        Some(_) => {
+            command_sender(PlayerCommand::DisableSubtitles {
+                token: snapshot.token,
+            });
+            "Subtitles: Off".to_string()
+        }
+    }
+}
+
+fn cycle_audio_track(
+    snapshot: &PlayerSnapshot,
+    command_sender: &mut dyn FnMut(PlayerCommand),
+) -> String {
+    let audio: Vec<&PlayerTrack> = snapshot.tracks.iter().filter(|t| t.kind == "audio").collect();
+    if audio.is_empty() {
+        return "No audio tracks".to_string();
+    }
+    let cur = audio.iter().position(|t| t.selected).unwrap_or(0);
+    let next_idx = (cur + 1) % audio.len();
+    let t = audio[next_idx];
+    command_sender(PlayerCommand::SelectTrack {
+        token: snapshot.token,
+        id: t.id,
+    });
+    format!("Audio: {}", format_track_label(t, next_idx))
+}
+
+fn cycle_picture_fit_mode(
+    state: &mut PlayerUiState,
+    snapshot: &PlayerSnapshot,
+    command_sender: &mut dyn FnMut(PlayerCommand),
+) -> String {
+    const MODES: [(&str, &str); 5] = [
+        ("fit", "Fit"),
+        ("fill", "Fill"),
+        ("100", "100%"),
+        ("150", "150%"),
+        ("stretch", "Stretch"),
+    ];
+    let cur = MODES
+        .iter()
+        .position(|(m, _)| *m == state.picture_fit_mode)
+        .unwrap_or(0);
+    let next_idx = (cur + 1) % MODES.len();
+    let (next_mode, next_lbl) = MODES[next_idx];
+    state.picture_fit_mode = next_mode.to_string();
+    match next_idx {
+        0 => {
+            state.view_panscan = 0.0;
+            state.view_zoom = 0.0;
+            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true });
+        }
+        1 => {
+            state.view_panscan = 1.0;
+            state.view_zoom = 0.0;
+            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true });
+        }
+        2 => {
+            state.view_panscan = 0.0;
+            state.view_zoom = 0.0;
+            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true });
+        }
+        3 => {
+            state.view_panscan = 0.0;
+            state.view_zoom = 0.585;
+            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true });
+        }
+        _ => {
+            state.view_panscan = 0.0;
+            state.view_zoom = 0.0;
+            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: false });
+        }
+    }
+    command_sender(PlayerCommand::SetViewingOptions {
+        token: snapshot.token,
+        aspect: state.view_aspect.clone(),
+        zoom: state.view_zoom,
+        panscan: state.view_panscan,
+        rotate: state.view_rotate,
+        hflip: state.view_hflip,
+        vflip: state.view_vflip,
+        ab_a: state.view_ab_a,
+        ab_b: state.view_ab_b,
+    });
+    format!("Picture: {next_lbl}")
+}
+
+fn draw_cnx_edge_seek_anim(ui: &mut Ui, video_rect: Rect, state: &mut PlayerUiState, theme_accent: Color32) {
+    let Some((forward, delta_secs, started)) = state.seek_edge_anim else {
+        return;
+    };
+    let elapsed = started.elapsed().as_secs_f32();
+    let duration = 0.70_f32;
+    if elapsed >= duration {
+        state.seek_edge_anim = None;
+        return;
+    }
+    let t = (elapsed / duration).clamp(0.0, 1.0);
+    let alpha = (1.0 - t).powf(1.35);
+    let side_w = (video_rect.width() * 0.22).clamp(110.0, 210.0);
+    let edge_rect = if forward {
+        Rect::from_min_max(
+            pos2(video_rect.right() - side_w, video_rect.top() + 36.0),
+            pos2(video_rect.right(), video_rect.bottom() - 36.0),
+        )
+    } else {
+        Rect::from_min_max(
+            pos2(video_rect.left(), video_rect.top() + 36.0),
+            pos2(video_rect.left() + side_w, video_rect.bottom() - 36.0),
+        )
+    };
+    let rounding = if forward {
+        CornerRadius { nw: 90, sw: 90, ne: 0, se: 0 }
+    } else {
+        CornerRadius { nw: 0, sw: 0, ne: 90, se: 90 }
+    };
+    let bg = Color32::from_rgba_unmultiplied(12, 13, 18, (145.0 * alpha) as u8);
+    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, (245.0 * alpha) as u8);
+    let acc = Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), (220.0 * alpha) as u8);
+
+    let p = ui.painter();
+    p.rect_filled(edge_rect, rounding, bg);
+    let c = edge_rect.center();
+    let ripple_r = 26.0 + t * 28.0;
+    p.circle_stroke(c, ripple_r, Stroke::new(1.5, acc));
+
+    let ico = if forward { CnxIcon::Forward10 } else { CnxIcon::Replay10 };
+    draw_cnx_icon(p, Rect::from_center_size(pos2(c.x, c.y - 10.0), vec2(26.0, 26.0)), ico, fg, 1.9);
+    let lbl = if forward {
+        format!("+{:.0}s", delta_secs.abs())
+    } else {
+        format!("-{:.0}s", delta_secs.abs())
+    };
+    p.text(pos2(c.x, c.y + 18.0), Align2::CENTER_CENTER, lbl, font_outfit_semibold(13.0), fg);
+    ui.ctx().request_repaint_after(Duration::from_millis(24));
+}
+
+fn handle_cnx_segment_skip(
+    ui: &mut Ui,
+    win_rect: Rect,
+    layout: &CnxLayout,
+    snapshot: &PlayerSnapshot,
+    state: &mut PlayerUiState,
+    action: &mut PlayerUiAction,
+    command_sender: &mut dyn FnMut(PlayerCommand),
+    theme_accent: Color32,
+) {
+    draw_cnx_edge_seek_anim(ui, layout.video, state, theme_accent);
+
+    let mut prompt_rendered = false;
+    let mut matched_seg: Option<(String, String, f64, bool, bool)> = None;
+
+    if snapshot.state == PlaybackState::Playing && snapshot.duration_secs > 1.0 && !state.is_seeking {
+        let cur_pos = snapshot.position_secs;
+        for bm in &state.bookmarks {
+            if state.skipped_segment_ids.contains(&bm.id) || state.dismissed_segment_ids.contains(&bm.id) {
+                continue;
+            }
+            let cat = bm.category.to_ascii_lowercase();
+            let (label, should_auto, is_credits, lead_secs, allow_open_end) = match cat.as_str() {
+                "intro" => ("Intro", state.auto_skip_intro, false, 3.0, false),
+                "recap" => ("Recap", state.auto_skip_intro, false, 3.0, false),
+                "credits" | "outro" => ("Credits", state.auto_skip_outro, true, 0.0, true),
+                "preview" => ("Preview", state.auto_skip_outro, false, 0.0, true),
+                _ => continue,
+            };
+            let end_opt = bm.end_secs.or_else(|| {
+                if allow_open_end {
+                    Some((snapshot.duration_secs - 0.5).max(bm.start_secs))
+                } else {
+                    None
+                }
+            });
+            if let Some(end) = end_opt {
+                let win_start = (bm.start_secs - lead_secs).max(0.0);
+                if end > bm.start_secs + 1.0 && cur_pos >= win_start && cur_pos < end - 0.5 {
+                    matched_seg = Some((bm.id.clone(), label.to_string(), end, is_credits, should_auto));
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some((seg_id, label, end_secs, is_credits, should_auto)) = matched_seg {
+        let target = end_secs.min((snapshot.duration_secs - 0.5).max(0.0));
+        let started_at = match &state.active_skip_prompt_started {
+            Some((id, ts)) if id == &seg_id => *ts,
+            _ => {
+                let now = Instant::now();
+                state.active_skip_prompt_started = Some((seg_id.clone(), now));
+                now
+            }
+        };
+        let elapsed = started_at.elapsed().as_secs_f32();
+        let total_secs = 5.0_f32;
+        if elapsed >= total_secs {
+            state.active_skip_prompt_started = None;
+            if is_credits && should_auto {
+                state.skipped_segment_ids.insert(seg_id);
+                action.skips_delta = action.skips_delta.saturating_add(1);
+                if snapshot.queue_index + 1 < snapshot.queue.len() {
+                    command_sender(PlayerCommand::Next { token: snapshot.token });
+                    push_osd_island(state, "next", "Playing next…");
+                } else {
+                    command_sender(PlayerCommand::Seek {
+                        token: snapshot.token,
+                        seconds: (snapshot.duration_secs - 0.5).max(0.0),
+                        exact: true,
+                    });
+                }
+            } else {
+                state.dismissed_segment_ids.insert(seg_id);
+            }
+        } else if !state.locked_mode {
+            prompt_rendered = true;
+            let rem = (total_secs - elapsed).ceil().clamp(1.0, 5.0) as u32;
+            let prog = (1.0 - (elapsed / total_secs)).clamp(0.0, 1.0);
+            let island_y = (win_rect.top() + 56.0).min(win_rect.bottom() - 48.0);
+            egui::Area::new(Id::new("cnx_dynamic_island_prompt"))
+                .order(Order::Foreground)
+                .anchor(Align2::CENTER_TOP, vec2(0.0, island_y - win_rect.top()))
+                .show(ui.ctx(), |ui| {
+                    let frame = egui::Frame::new()
+                        .fill(PILL_BG_SOLID)
+                        .stroke(Stroke::new(1.2, theme_accent))
+                        .corner_radius(CornerRadius::same(22))
+                        .inner_margin(egui::Margin::symmetric(14, 7));
+                    let inner_resp = frame.show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if is_credits {
+                                let wc_btn = egui::Button::new(
+                                    RichText::new("Watch Credits")
+                                        .font(font_outfit_semibold(12.5))
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(ACCENT_CONTAINER)
+                                .stroke(Stroke::new(1.0, theme_accent))
+                                .corner_radius(CornerRadius::same(14));
+                                let resp = ui.add(wc_btn);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    state.dismissed_segment_ids.insert(seg_id.clone());
+                                    state.active_skip_prompt_started = None;
+                                    push_osd_island(state, "info", "Watching credits");
+                                }
+                                let sub_txt = if should_auto {
+                                    if snapshot.queue_index + 1 < snapshot.queue.len() {
+                                        format!("Next in {rem}s")
+                                    } else {
+                                        format!("Ending in {rem}s")
+                                    }
+                                } else {
+                                    "Credits".to_string()
+                                };
+                                ui.label(RichText::new(sub_txt).font(font_mono(11.5)).color(TEXT_SECONDARY));
+                            } else {
+                                let (ico_r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                                draw_cnx_icon(ui.painter(), ico_r, CnxIcon::Forward10, theme_accent, 1.7);
+                                let skip_btn = egui::Button::new(
+                                    RichText::new(format!("Skip {label}  ·  {rem}s"))
+                                        .font(font_outfit_semibold(12.5))
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                                let resp = ui.add(skip_btn);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    state.skipped_segment_ids.insert(seg_id.clone());
+                                    state.active_skip_prompt_started = None;
+                                    action.skips_delta = action.skips_delta.saturating_add(1);
+                                    command_sender(PlayerCommand::Seek {
+                                        token: snapshot.token,
+                                        seconds: target,
+                                        exact: true,
+                                    });
+                                    push_osd_island(state, "skip", &format!("Skipped {label}"));
+                                }
+                            }
+                        });
+                    });
+                    let r = inner_resp.response.rect;
+                    let bar_w = (r.width() - 28.0).max(0.0) * prog;
+                    if bar_w > 1.0 {
+                        let bar_r = Rect::from_min_size(pos2(r.left() + 14.0, r.bottom() - 3.0), vec2(bar_w, 2.0));
+                        ui.painter().rect_filled(bar_r, CornerRadius::same(1), theme_accent);
+                    }
+                });
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+    } else {
+        state.active_skip_prompt_started = None;
+    }
+
+    if !prompt_rendered {
+        let mut active_msg: Option<(CnxIcon, String)> = None;
+        if let Some((ref kind, ref msg, expires)) = state.osd_island {
+            if Instant::now() < expires {
+                let ico = match kind.as_str() {
+                    "play" => CnxIcon::PlayFilled,
+                    "pause" => CnxIcon::PauseFilled,
+                    "vol" => if snapshot.muted { CnxIcon::Mute } else { CnxIcon::Volume },
+                    "speed" => CnxIcon::SpeedGauge,
+                    "sub" => CnxIcon::Captions,
+                    "audio" => CnxIcon::Volume,
+                    "crop" => CnxIcon::VideoTab,
+                    "skip" | "next" => CnxIcon::Next,
+                    _ => CnxIcon::InfoTab,
+                };
+                active_msg = Some((ico, msg.clone()));
+                ui.ctx().request_repaint_after(Duration::from_millis(80));
+            } else {
+                state.osd_island = None;
+            }
+        } else if let Some((ref msg, ts)) = state.skip_toast {
+            if ts.elapsed().as_secs_f32() < 2.6 {
+                active_msg = Some((CnxIcon::Next, msg.clone()));
+            }
+        }
+
+        if let Some((ico, msg)) = active_msg {
+            let island_y = (win_rect.top() + 56.0).min(win_rect.bottom() - 40.0);
+            egui::Area::new(Id::new("cnx_dynamic_island_osd"))
+                .order(Order::Foreground)
+                .anchor(Align2::CENTER_TOP, vec2(0.0, island_y - win_rect.top()))
+                .interactable(false)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::new()
+                        .fill(PILL_BG_SOLID)
+                        .stroke(Stroke::new(1.0, theme_accent))
+                        .corner_radius(CornerRadius::same(20))
+                        .inner_margin(egui::Margin::symmetric(14, 7))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                draw_cnx_icon(ui.painter(), ir, ico, theme_accent, 1.6);
+                                ui.label(
+                                    RichText::new(msg)
+                                        .font(font_outfit_semibold(12.5))
+                                        .color(Color32::WHITE),
+                                );
+                            });
+                        });
+                });
+        }
+    }
 }
 
 fn show_licences_dialog(ui: &mut Ui, win_rect: Rect, state: &mut PlayerUiState) {
@@ -1943,5 +2940,451 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn static_sub_margin_sits_above_timeline_across_resolutions() {
+        for (w, h) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0), (2560.0, 1440.0), (3840.0, 2160.0)] {
+            let win = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+            let l_windowed = compute_layout(win, 1.0, false, None);
+            let l_fullscreen = compute_layout(win, 1.0, true, None);
+            assert_eq!(
+                compute_static_sub_margin_y(&l_windowed),
+                compute_static_sub_margin_y(&l_fullscreen)
+            );
+            let margin = compute_static_sub_margin_y(&l_fullscreen);
+            let scaled_px = (margin as f32) * (h / 720.0);
+            let timeline_from_bottom = l_fullscreen.video.bottom() - l_fullscreen.seek_row.top();
+            assert!(
+                scaled_px > timeline_from_bottom,
+                "subtitle margin ({scaled_px}px) must sit above timeline ({timeline_from_bottom}px) at {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn locked_mode_blocks_all_commands_and_actions() {
+        let ctx = egui::Context::default();
+        let tokens = crate::shell_tokens::ShellTokens::default();
+        let snapshot = PlayerSnapshot {
+            token: 42,
+            state: PlaybackState::Playing,
+            duration_secs: 120.0,
+            position_secs: 10.0,
+            volume: 60.0,
+            ..Default::default()
+        };
+        let mut ui_state = PlayerUiState {
+            locked_mode: true,
+            active_path: None,
+            ..Default::default()
+        };
+
+        let events = vec![
+            egui::Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::ArrowLeft, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::ArrowRight, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::ArrowUp, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::ArrowDown, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::F, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::M, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::Backspace, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: pos2(400.0, 300.0), button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: pos2(400.0, 300.0), button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerButton { pos: pos2(400.0, 300.0), button: PointerButton::Extra1, pressed: true, modifiers: egui::Modifiers::NONE },
+        ];
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+            events,
+            ..Default::default()
+        };
+
+        let mut sent = Vec::new();
+        let mut action = PlayerUiAction::default();
+        ctx.begin_pass(raw);
+        egui::Area::new(Id::unique("test_locked_area"))
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                ui.set_min_size(vec2(1280.0, 720.0));
+                ui.set_max_size(vec2(1280.0, 720.0));
+                action = show_cnx_player(ui, &snapshot, &tokens, None, &mut ui_state, None, &mut |cmd| {
+                    sent.push(cmd);
+                });
+            });
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+
+        assert!(sent.is_empty(), "locked mode must execute zero commands, got: {sent:?}");
+        assert!(!action.leave, "locked mode must not leave");
+        assert!(action.toggle_fullscreen.is_none(), "locked mode must not toggle fullscreen");
+        assert!(!action.toggle_pip, "locked mode must not toggle PiP");
+        assert!(ui_state.locked_mode, "unlock must only happen on Unlock button click or W key");
+    }
+
+    #[test]
+    fn w_key_toggles_lock_mode_on_and_off() {
+        let ctx = egui::Context::default();
+        let tokens = crate::shell_tokens::ShellTokens::default();
+        let snapshot = PlayerSnapshot {
+            token: 99,
+            state: PlaybackState::Playing,
+            duration_secs: 120.0,
+            position_secs: 15.0,
+            volume: 60.0,
+            ..Default::default()
+        };
+        let mut ui_state = PlayerUiState {
+            active_path: None,
+            ..Default::default()
+        };
+
+        let run_frame = |ui_state: &mut PlayerUiState, events: Vec<egui::Event>| -> (PlayerUiAction, Vec<PlayerCommand>) {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                events,
+                ..Default::default()
+            };
+            let mut sent = Vec::new();
+            let mut action = PlayerUiAction::default();
+            ctx.begin_pass(raw);
+            egui::Area::new(Id::unique("test_w_lock_area"))
+                .fixed_pos(pos2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    ui.set_min_size(vec2(1280.0, 720.0));
+                    ui.set_max_size(vec2(1280.0, 720.0));
+                    action = show_cnx_player(ui, &snapshot, &tokens, None, ui_state, None, &mut |cmd| {
+                        sent.push(cmd);
+                    });
+                });
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+            (action, sent)
+        };
+
+        let w_key = || vec![egui::Event::Key {
+            key: Key::W,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }];
+
+        let _ = run_frame(&mut ui_state, Vec::new());
+
+        let (act1, sent1) = run_frame(&mut ui_state, w_key());
+        assert!(ui_state.locked_mode);
+        assert!(sent1.is_empty(), "expected no commands on W lock, got: {sent1:?}");
+        assert!(!act1.leave);
+
+        let (_, sent_space) = run_frame(
+            &mut ui_state,
+            vec![egui::Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(ui_state.locked_mode);
+        assert!(sent_space.is_empty());
+
+        let (_, sent2) = run_frame(&mut ui_state, w_key());
+        assert!(!ui_state.locked_mode);
+        assert!(sent2.is_empty());
+    }
+
+    #[test]
+    fn smooth_seek_rel_pins_dot_and_compounds_deltas() {
+        let ctx = egui::Context::default();
+        let tokens = crate::shell_tokens::ShellTokens::default();
+        let snapshot = PlayerSnapshot {
+            token: 55,
+            state: PlaybackState::Playing,
+            duration_secs: 600.0,
+            position_secs: 100.0,
+            volume: 80.0,
+            ..Default::default()
+        };
+        let mut ui_state = PlayerUiState {
+            skip_secs: 10.0,
+            ..Default::default()
+        };
+
+        let mut sent = Vec::new();
+        for evs in [
+            Vec::new(),
+            vec![egui::Event::Key {
+                key: Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            vec![egui::Event::Key {
+                key: Key::ArrowRight,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        ] {
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                events: evs,
+                ..Default::default()
+            };
+            ctx.begin_pass(raw);
+            egui::Area::new(Id::unique("test_smooth_seek_area"))
+                .fixed_pos(pos2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    ui.set_min_size(vec2(1280.0, 720.0));
+                    ui.set_max_size(vec2(1280.0, 720.0));
+                    let _ = show_cnx_player(ui, &snapshot, &tokens, None, &mut ui_state, None, &mut |cmd| {
+                        sent.push(cmd);
+                    });
+                });
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+        }
+
+        let seek_targets: Vec<f64> = sent
+            .iter()
+            .filter_map(|c| match c {
+                PlayerCommand::Seek { seconds, .. } => Some(*seconds),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(seek_targets, vec![110.0, 120.0], "rapid skips must compound cleanly via seek_hold");
+        assert_eq!(ui_state.seek_hold.map(|(p, _)| p), Some(120.0));
+    }
+
+    #[test]
+    fn sub_margin_does_not_move_when_ui_hides_or_shows() {
+        let ctx = egui::Context::default();
+        let tokens = crate::shell_tokens::ShellTokens::default();
+        let snapshot = PlayerSnapshot {
+            token: 7,
+            state: PlaybackState::Playing,
+            duration_secs: 600.0,
+            ..Default::default()
+        };
+        let mut ui_state = PlayerUiState {
+            overlays_visible: true,
+            ..Default::default()
+        };
+
+        let mut sent_margins = Vec::new();
+        for visible in [true, false, true, false] {
+            ui_state.overlays_visible = visible;
+            ui_state.last_activity = if visible {
+                Instant::now()
+            } else {
+                Instant::now() - Duration::from_secs(10)
+            };
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+                ..Default::default()
+            };
+            ctx.begin_pass(raw);
+            egui::Area::new(Id::unique("test_sub_area"))
+                .fixed_pos(pos2(0.0, 0.0))
+                .show(&ctx, |ui| {
+                    ui.set_min_size(vec2(1280.0, 720.0));
+                    ui.set_max_size(vec2(1280.0, 720.0));
+                    let _ = show_cnx_player(ui, &snapshot, &tokens, None, &mut ui_state, None, &mut |cmd| {
+                        if let PlayerCommand::SetSubMarginY { margin_y, .. } = cmd {
+                            sent_margins.push(margin_y);
+                        }
+                    });
+                });
+            let mut out = ctx.end_pass();
+            out.textures_delta.clear();
+        }
+
+        assert_eq!(sent_margins, vec![106], "sub margin must stay fixed regardless of UI visibility");
+    }
+
+    #[test]
+    fn credits_prompt_waits_5s_and_plays_next_after_timeout() {
+        let ctx = egui::Context::default();
+        let tokens = crate::shell_tokens::ShellTokens::default();
+        let snapshot = PlayerSnapshot {
+            token: 9,
+            state: PlaybackState::Playing,
+            position_secs: 3640.0,
+            duration_secs: 3720.0,
+            queue: vec![
+                valor_player::PlayerQueueEntry { path: "ep1.mkv".into(), title: "Ep 1".into(), duration_secs: Some(3720) },
+                valor_player::PlayerQueueEntry { path: "ep2.mkv".into(), title: "Ep 2".into(), duration_secs: Some(3720) },
+            ],
+            queue_index: 0,
+            ..Default::default()
+        };
+        let mut ui_state = PlayerUiState {
+            auto_skip_outro: true,
+            bookmarks: vec![valor_core::models::Bookmark {
+                id: "tidb-fp-credits-0".to_string(),
+                fingerprint: "fp".to_string(),
+                title: "Outro / Credits".to_string(),
+                start_secs: 3630.0,
+                end_secs: None,
+                category: "credits".to_string(),
+                created_at: chrono::Utc::now(),
+            }],
+            ..Default::default()
+        };
+
+        let mut sent_next = 0usize;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        ctx.begin_pass(raw.clone());
+        let mut action = PlayerUiAction::default();
+        egui::Area::new(Id::unique("test_credits_prompt"))
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                ui.set_min_size(vec2(1280.0, 720.0));
+                ui.set_max_size(vec2(1280.0, 720.0));
+                action = show_cnx_player(ui, &snapshot, &tokens, None, &mut ui_state, None, &mut |cmd| {
+                    if matches!(cmd, PlayerCommand::Next { .. }) {
+                        sent_next += 1;
+                    }
+                });
+            });
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert_eq!(sent_next, 0, "must wait 5s with Watch Credits button before playing next");
+        assert!(ui_state.active_skip_prompt_started.is_some());
+
+        ui_state.active_skip_prompt_started = Some((
+            "tidb-fp-credits-0".to_string(),
+            Instant::now() - Duration::from_secs_f32(5.1),
+        ));
+        ctx.begin_pass(raw);
+        egui::Area::new(Id::unique("test_credits_timeout"))
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                ui.set_min_size(vec2(1280.0, 720.0));
+                ui.set_max_size(vec2(1280.0, 720.0));
+                action = show_cnx_player(ui, &snapshot, &tokens, None, &mut ui_state, None, &mut |cmd| {
+                    if matches!(cmd, PlayerCommand::Next { .. }) {
+                        sent_next += 1;
+                    }
+                });
+            });
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+
+        assert_eq!(sent_next, 1);
+        assert_eq!(action.skips_delta, 1);
+        assert!(ui_state.skipped_segment_ids.contains("tidb-fp-credits-0"));
+    }
+
+    #[test]
+    fn intro_prompt_shows_3s_before_and_keeps_playing_after_5s_timeout() {
+        let ctx = egui::Context::default();
+        let tokens = crate::shell_tokens::ShellTokens::default();
+        let snapshot = PlayerSnapshot {
+            token: 11,
+            state: PlaybackState::Playing,
+            position_secs: 58.0,
+            duration_secs: 1500.0,
+            ..Default::default()
+        };
+        let mut ui_state = PlayerUiState {
+            auto_skip_intro: true,
+            bookmarks: vec![valor_core::models::Bookmark {
+                id: "tidb-fp-intro-0".to_string(),
+                fingerprint: "fp".to_string(),
+                title: "Intro".to_string(),
+                start_secs: 60.0,
+                end_secs: Some(145.0),
+                category: "intro".to_string(),
+                created_at: chrono::Utc::now(),
+            }],
+            ..Default::default()
+        };
+
+        let mut seeks = Vec::new();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        ctx.begin_pass(raw.clone());
+        egui::Area::new(Id::unique("test_intro_start"))
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                ui.set_min_size(vec2(1280.0, 720.0));
+                ui.set_max_size(vec2(1280.0, 720.0));
+                let _ = show_cnx_player(ui, &snapshot, &tokens, None, &mut ui_state, None, &mut |cmd| {
+                    if let PlayerCommand::Seek { seconds, .. } = cmd {
+                        seeks.push(seconds);
+                    }
+                });
+            });
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert_eq!(
+            ui_state.active_skip_prompt_started.as_ref().map(|(id, _)| id.as_str()),
+            Some("tidb-fp-intro-0")
+        );
+        assert!(seeks.is_empty());
+
+        ui_state.active_skip_prompt_started = Some((
+            "tidb-fp-intro-0".to_string(),
+            Instant::now() - Duration::from_secs_f32(5.1),
+        ));
+        ctx.begin_pass(raw);
+        egui::Area::new(Id::unique("test_intro_timeout"))
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                ui.set_min_size(vec2(1280.0, 720.0));
+                ui.set_max_size(vec2(1280.0, 720.0));
+                let _ = show_cnx_player(ui, &snapshot, &tokens, None, &mut ui_state, None, &mut |cmd| {
+                    if let PlayerCommand::Seek { seconds, .. } = cmd {
+                        seeks.push(seconds);
+                    }
+                });
+            });
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert!(seeks.is_empty(), "intro must keep playing when 5s expires unclicked");
+        assert!(ui_state.dismissed_segment_ids.contains("tidb-fp-intro-0"));
+    }
+
+    #[test]
+    fn shortcuts_v_b_c_cycle_subs_audio_and_crop_with_osd() {
+        let mut cmds = Vec::new();
+        let snap = PlayerSnapshot {
+            token: 3,
+            tracks: vec![
+                PlayerTrack { id: 1, kind: "audio".into(), language: Some("jpn".into()), selected: true, ..Default::default() },
+                PlayerTrack { id: 2, kind: "audio".into(), language: Some("eng".into()), selected: false, ..Default::default() },
+                PlayerTrack { id: 10, kind: "sub".into(), language: Some("eng".into()), selected: false, ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let mut ui_state = PlayerUiState::default();
+        let s_lbl = cycle_subtitle_track(&snap, &mut |c| cmds.push(c));
+        assert!(s_lbl.contains("English"), "got {s_lbl}");
+        let a_lbl = cycle_audio_track(&snap, &mut |c| cmds.push(c));
+        assert!(a_lbl.contains("English"), "got {a_lbl}");
+        let c_lbl = cycle_picture_fit_mode(&mut ui_state, &snap, &mut |c| cmds.push(c));
+        assert_eq!(ui_state.picture_fit_mode, "fill");
+        assert_eq!(c_lbl, "Picture: Fill");
+        assert_eq!(cmds.len(), 4);
+    }
+
+    #[test]
+    fn queue_panel_fills_video_height_in_compact_window() {
+        let win = Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 420.0));
+        let l = compute_layout(win, 1.0, false, Some(PanelKind::Queue));
+        let q = l.panel.expect("queue rect");
+        assert_eq!(q.height(), l.video.height());
+        assert_eq!(q.top(), l.video.top());
     }
 }

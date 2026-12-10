@@ -1,0 +1,1479 @@
+pub mod icons;
+pub mod panels;
+pub mod tokens;
+
+use self::icons::{draw_icon, CinemaIcon};
+use self::panels::{
+    accessible_button, render_audio_subtitles_panel, render_episodes_panel,
+    render_next_episode_panel, render_speed_panel, CinemaPanel, CinemaState,
+};
+use self::tokens::CinemaTokens;
+use crate::player_controller::{PlayerController, PlayerEvent};
+use crate::skins::PlayerSkin;
+use egui::{
+    Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Order, Pos2, Rect, Sense, Shape,
+    Stroke, Ui, Vec2,
+};
+use std::time::{Duration, Instant};
+use valor_player::PlaybackState;
+
+pub struct CinemaSkin;
+
+impl PlayerSkin for CinemaSkin {
+    fn id(&self) -> &'static str {
+        "cinema"
+    }
+
+    fn name(&self) -> &'static str {
+        "Cinema"
+    }
+
+    fn mount(&self, ctx: &egui::Context) {
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("cinema_skin_state"), CinemaState::default());
+        });
+    }
+
+    fn unmount(&self, ctx: &egui::Context) {
+        ctx.data_mut(|d| {
+            d.remove::<CinemaState>(Id::new("cinema_skin_state"));
+        });
+        ctx.set_cursor_icon(CursorIcon::Default);
+    }
+
+    fn render(&self, container: &mut Ui, controller: &mut PlayerController<'_>) {
+        render_cinema(container, controller);
+    }
+}
+
+fn fmt_time(secs: f64) -> String {
+    if !secs.is_finite() || secs < 0.0 {
+        return "0:00".to_string();
+    }
+    let total = secs as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m}:{s:02}")
+    }
+}
+
+fn draw_gradient_rect(painter: &egui::Painter, rect: Rect, top: Color32, bottom: Color32) {
+    let mut mesh = egui::Mesh::default();
+    let i0 = mesh.vertices.len() as u32;
+    mesh.colored_vertex(rect.left_top(), top);
+    mesh.colored_vertex(rect.right_top(), top);
+    mesh.colored_vertex(rect.right_bottom(), bottom);
+    mesh.colored_vertex(rect.left_bottom(), bottom);
+    mesh.add_triangle(i0, i0 + 1, i0 + 2);
+    mesh.add_triangle(i0, i0 + 2, i0 + 3);
+    painter.add(Shape::mesh(mesh));
+}
+
+fn draw_slot_button(
+    ui: &mut Ui,
+    slot_rect: Rect,
+    id: Id,
+    label: &str,
+    icon: CinemaIcon,
+    is_solid: bool,
+    panel_active: bool,
+    tk: &CinemaTokens,
+    prefers_reduced: bool,
+) -> egui::Response {
+    let resp = accessible_button(ui, slot_rect, id, label, tk);
+    let target_scale = if resp.hovered() || panel_active { 1.3 } else { 1.0 };
+    let anim_t = if prefers_reduced {
+        target_scale
+    } else {
+        ui.ctx().animate_value_with_time(id.with("hover_scale"), target_scale, 0.10)
+    };
+    let size = tk.icon_size * anim_t;
+    let stroke_w = if is_solid { 0.0 } else { tk.icon_stroke * anim_t.sqrt() };
+    let color = if panel_active || resp.hovered() {
+        tk.text_primary
+    } else {
+        Color32::from_rgb(0xe8, 0xe8, 0xe8)
+    };
+    draw_icon(ui.painter(), slot_rect.center(), size, stroke_w, color, icon);
+    resp
+}
+
+fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
+    let ctx = ui.ctx().clone();
+    let win_rect = ui.max_rect();
+    let tk = CinemaTokens::for_viewport(win_rect, controller.tokens().accent);
+    let prefers_reduced = controller.ui_state().prefers_reduced_motion;
+
+    let mut state = ctx
+        .data(|d| d.get_temp::<CinemaState>(Id::new("cinema_skin_state")))
+        .unwrap_or_default();
+
+    let item_id_str = controller
+        .current_item
+        .as_ref()
+        .map(|i| i.id.clone())
+        .unwrap_or_default();
+    for ev in controller.events().to_vec() {
+        match ev {
+            PlayerEvent::ItemChanged(_) => {
+                state.dismissed_next_ep_for_item = None;
+                state.dismissed_intro_for_item = None;
+                state.next_ep_countdown_started = None;
+                state.autoplay_triggered_for_item = None;
+                state.selected_season = controller.series().map(|s| s.current_season);
+            }
+            PlayerEvent::Ended => {
+                let dismissed = state.dismissed_next_ep_for_item.as_deref() == Some(&item_id_str);
+                let already = state.autoplay_triggered_for_item.as_deref() == Some(&item_id_str);
+                if !dismissed && !already {
+                    if let Some(next_ep) = controller.series().and_then(|s| s.next_episode.as_ref()) {
+                        let next_id = next_ep.id.clone();
+                        state.autoplay_triggered_for_item = Some(item_id_str.clone());
+                        state.active_panel = None;
+                        controller.play_item(&next_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let pointer_moved = ctx.input(|i| i.pointer.delta().length_sq() > 0.25 || i.pointer.any_pressed());
+    if pointer_moved {
+        state.last_mouse_move = Instant::now();
+    }
+    if controller.playing {
+        state.last_pause_at = None;
+    } else if state.last_pause_at.is_none() {
+        state.last_pause_at = Some(Instant::now());
+    }
+
+    if let Some(clicked_at) = state.pending_click_at {
+        if clicked_at.elapsed() >= Duration::from_millis(220) {
+            state.pending_click_at = None;
+            controller.toggle();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(20));
+        }
+    }
+
+    ui.painter().rect_filled(win_rect, CornerRadius::ZERO, Color32::BLACK);
+    if let Some(shape) = controller.take_video_shape() {
+        ui.painter().add(shape);
+    }
+
+    let canvas_resp = ui.interact(win_rect, Id::new("cinema_video_canvas"), Sense::click());
+    if canvas_resp.double_clicked() {
+        state.pending_click_at = None;
+        if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+            let rel_x = (pos.x - win_rect.left()) / win_rect.width().max(1.0);
+            if rel_x < 1.0 / 3.0 {
+                controller.skip(-10.0);
+            } else if rel_x > 2.0 / 3.0 {
+                controller.skip(10.0);
+            } else {
+                controller.toggle_fullscreen();
+            }
+        }
+    } else if canvas_resp.clicked() {
+        if state.active_panel.is_some() {
+            state.active_panel = None;
+        } else {
+            state.pending_click_at = Some(Instant::now());
+        }
+    }
+
+    let series_opt = controller.series().cloned();
+    let has_series = series_opt.as_ref().is_some_and(|s| s.has_episodes());
+    let next_ep_opt = series_opt.as_ref().and_then(|s| s.next_episode.clone());
+    let credits_trigger = series_opt
+        .as_ref()
+        .and_then(|s| s.effective_credits_start(controller.duration));
+    let in_credits_window = credits_trigger.is_some_and(|cs| {
+        controller.duration > 1.0 && controller.current_time >= cs
+    });
+    let next_ep_dismissed = state.dismissed_next_ep_for_item.as_deref() == Some(&item_id_str);
+    let show_next_ep_auto = in_credits_window && next_ep_opt.is_some() && !next_ep_dismissed;
+
+    let has_text_focus = ctx.egui_wants_keyboard_input();
+    if !has_text_focus {
+        let mut jump_tenth: Option<f64> = None;
+        let mut toggle_play = false;
+        let mut skip_delta: Option<f64> = None;
+        let mut vol_delta: Option<f64> = None;
+        let mut toggle_mute = false;
+        let mut toggle_fs = false;
+        let mut skip_intro_req = false;
+        let mut next_ep_req = false;
+        let mut esc_req = false;
+
+        ctx.input(|i| {
+            if i.key_pressed(Key::Space) || i.key_pressed(Key::K) {
+                toggle_play = true;
+            }
+            if i.key_pressed(Key::ArrowLeft) {
+                skip_delta = Some(-10.0);
+            }
+            if i.key_pressed(Key::ArrowRight) {
+                skip_delta = Some(10.0);
+            }
+            if i.key_pressed(Key::ArrowUp) {
+                vol_delta = Some(5.0);
+            }
+            if i.key_pressed(Key::ArrowDown) {
+                vol_delta = Some(-5.0);
+            }
+            if i.key_pressed(Key::M) {
+                toggle_mute = true;
+            }
+            if i.key_pressed(Key::F) {
+                toggle_fs = true;
+            }
+            if i.key_pressed(Key::S) {
+                skip_intro_req = true;
+            }
+            if i.key_pressed(Key::N) && i.modifiers.shift {
+                next_ep_req = true;
+            }
+            if i.key_pressed(Key::Escape) {
+                esc_req = true;
+            }
+            let num_keys = [
+                Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4,
+                Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9,
+            ];
+            for (idx, k) in num_keys.iter().enumerate() {
+                if i.key_pressed(*k) {
+                    jump_tenth = Some(idx as f64 / 10.0);
+                }
+            }
+        });
+
+        if toggle_play {
+            controller.toggle();
+        }
+        if let Some(d) = skip_delta {
+            controller.skip(d);
+        }
+        if let Some(vd) = vol_delta {
+            controller.set_volume(controller.volume + vd);
+        }
+        if toggle_mute {
+            controller.set_muted(!controller.muted);
+        }
+        if toggle_fs {
+            controller.toggle_fullscreen();
+        }
+        if skip_intro_req {
+            if let Some((_, Some(end))) = series_opt.as_ref().and_then(|s| s.intro_marker) {
+                controller.seek(end);
+            }
+        }
+        if next_ep_req && next_ep_opt.is_some() {
+            controller.next();
+        }
+        if let Some(frac) = jump_tenth {
+            if controller.duration > 0.0 {
+                controller.seek(controller.duration * frac);
+            }
+        }
+        if esc_req {
+            if state.active_panel.is_some() {
+                state.active_panel = None;
+            } else if show_next_ep_auto {
+                state.dismissed_next_ep_for_item = Some(item_id_str.clone());
+            } else if controller.fullscreen {
+                controller.toggle_fullscreen();
+            }
+        }
+    }
+
+    let panel_open = state.active_panel.is_some() || show_next_ep_auto || state.volume_popup_open;
+    let chrome_visible = !controller.playing
+        || panel_open
+        || state.is_dragging_seek
+        || state.last_mouse_move.elapsed() < Duration::from_secs(3);
+
+    if chrome_visible {
+        ctx.set_cursor_icon(CursorIcon::Default);
+    } else {
+        ctx.set_cursor_icon(CursorIcon::None);
+    }
+
+    if !controller.cues.trim().is_empty() {
+        render_subtitles(ui.painter(), win_rect, &tk, &controller.cues, controller);
+    }
+
+    if controller.buffering {
+        let center = win_rect.center();
+        let r = tk.px(36.0);
+        let t = if prefers_reduced { 0.0 } else { ctx.input(|i| i.time) as f32 };
+        let start = t * 5.0;
+        let pts: Vec<Pos2> = (0..=20)
+            .map(|i| {
+                let a = start + (i as f32 / 20.0) * std::f32::consts::PI * 1.4;
+                Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
+            })
+            .collect();
+        ui.painter().add(Shape::line(pts, Stroke::new(tk.px(5.0), tk.accent)));
+        if !prefers_reduced {
+            ctx.request_repaint();
+        }
+    }
+
+    if controller.snapshot().state == PlaybackState::Finished && next_ep_opt.is_none() {
+        let card_w = tk.px(520.0).min(win_rect.width() - tk.px(48.0));
+        let card_h = tk.px(200.0);
+        let card_rect = Rect::from_center_size(win_rect.center(), Vec2::new(card_w, card_h));
+        ui.painter().rect_filled(card_rect, tk.panel_radius, tk.panel_bg);
+        ui.painter().text(
+            Pos2::new(card_rect.center().x, card_rect.top() + tk.px(48.0)),
+            Align2::CENTER_CENTER,
+            "Playback Complete",
+            FontId::proportional(tk.px(34.0)),
+            tk.text_primary,
+        );
+        let btn_w = tk.px(200.0);
+        let btn_h = tk.px(54.0);
+        let watch_again_rect = Rect::from_min_size(
+            Pos2::new(
+                card_rect.center().x - btn_w - tk.px(12.0),
+                card_rect.bottom() - btn_h - tk.px(34.0),
+            ),
+            Vec2::new(btn_w, btn_h),
+        );
+        ui.painter().rect_filled(watch_again_rect, tk.panel_radius, tk.accent);
+        ui.painter().text(
+            watch_again_rect.center(),
+            Align2::CENTER_CENTER,
+            "Watch again",
+            FontId::proportional(tk.px(24.0)),
+            tk.text_primary,
+        );
+        if accessible_button(ui, watch_again_rect, Id::new("cinema_watch_again_btn"), "Watch again", &tk).clicked() {
+            controller.seek(0.0);
+            controller.play();
+        }
+        if has_series {
+            let eps_rect = Rect::from_min_size(
+                Pos2::new(
+                    card_rect.center().x + tk.px(12.0),
+                    card_rect.bottom() - btn_h - tk.px(34.0),
+                ),
+                Vec2::new(btn_w, btn_h),
+            );
+            ui.painter().rect_filled(eps_rect, tk.panel_radius, tk.hover_bg);
+            ui.painter().text(
+                eps_rect.center(),
+                Align2::CENTER_CENTER,
+                "Episodes",
+                FontId::proportional(tk.px(24.0)),
+                tk.text_primary,
+            );
+            if accessible_button(ui, eps_rect, Id::new("cinema_end_episodes_btn"), "Episodes", &tk).clicked() {
+                state.active_panel = Some(CinemaPanel::Episodes);
+                state.scroll_current_ep_into_view = true;
+            }
+        }
+    }
+
+    if let Some((start, Some(end))) = series_opt.as_ref().and_then(|s| s.intro_marker) {
+        let dismissed = state.dismissed_intro_for_item.as_deref() == Some(&item_id_str);
+        if !dismissed && controller.current_time >= start && controller.current_time < end - 0.5 {
+            let btn_rect = Rect::from_min_size(
+                Pos2::new(
+                    win_rect.right() - tk.px(230.0),
+                    win_rect.bottom() - tk.panel_bottom_anchor - tk.px(80.0),
+                ),
+                Vec2::new(tk.px(180.0), tk.px(56.0)),
+            );
+            ui.painter().rect_filled(btn_rect, tk.panel_radius, Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 230));
+            ui.painter().rect_stroke(btn_rect, tk.panel_radius, Stroke::new(1.5, tk.outline_white), egui::StrokeKind::Inside);
+            ui.painter().text(
+                btn_rect.center(),
+                Align2::CENTER_CENTER,
+                "Skip Intro",
+                FontId::proportional(tk.px(24.0)),
+                tk.text_primary,
+            );
+            if accessible_button(ui, btn_rect, Id::new("cinema_skip_intro_btn"), "Skip Intro", &tk).clicked() {
+                controller.seek(end);
+                state.dismissed_intro_for_item = Some(item_id_str.clone());
+            }
+        }
+    }
+
+    let mut audio_subs_x = win_rect.right() - tk.px(250.0);
+    let mut speed_x = win_rect.right() - tk.px(150.0);
+    let mut hover_trigger_rect: Option<Rect> = None;
+
+    if chrome_visible {
+        let top_grad = Rect::from_min_size(win_rect.min, Vec2::new(win_rect.width(), tk.top_gradient_h));
+        draw_gradient_rect(ui.painter(), top_grad, tk.gradient_top, Color32::TRANSPARENT);
+
+        let bot_grad = Rect::from_min_size(
+            Pos2::new(win_rect.left(), win_rect.bottom() - tk.bottom_gradient_h),
+            Vec2::new(win_rect.width(), tk.bottom_gradient_h),
+        );
+        draw_gradient_rect(ui.painter(), bot_grad, Color32::TRANSPARENT, tk.gradient_bottom);
+
+        let back_rect = Rect::from_min_size(
+            Pos2::new(win_rect.left() + tk.top_back_left, win_rect.top() + tk.top_back_top),
+            Vec2::splat(tk.top_back_glyph),
+        );
+        let back_resp = accessible_button(ui, back_rect, Id::new("cinema_top_back"), "Back", &tk);
+        draw_icon(
+            ui.painter(),
+            back_rect.center(),
+            tk.top_back_glyph,
+            tk.icon_stroke,
+            if back_resp.hovered() { tk.text_primary } else { Color32::from_rgb(0xe8, 0xe8, 0xe8) },
+            CinemaIcon::Back,
+        );
+        if back_resp.clicked() {
+            controller.exit();
+        }
+
+        let flag_rect = Rect::from_min_size(
+            Pos2::new(
+                win_rect.right() - tk.top_flag_right - tk.top_back_glyph,
+                win_rect.top() + tk.top_flag_top,
+            ),
+            Vec2::splat(tk.top_back_glyph),
+        );
+        let flag_resp = accessible_button(ui, flag_rect, Id::new("cinema_top_flag"), "Report playback issue", &tk);
+        draw_icon(
+            ui.painter(),
+            flag_rect.center(),
+            tk.top_back_glyph * 0.85,
+            tk.icon_stroke,
+            if flag_resp.hovered() { tk.text_primary } else { Color32::from_rgb(0xe8, 0xe8, 0xe8) },
+            CinemaIcon::Flag,
+        );
+        if flag_resp.clicked() {
+            controller.action_mut().report_issue = true;
+            state.report_toast_until = Some(Instant::now() + Duration::from_secs(2));
+        }
+
+        render_seek_bar(ui, win_rect, &tk, controller, &mut state);
+
+        let row_y = win_rect.bottom() - tk.control_row_bottom - tk.control_row_h;
+        let left_start = win_rect.left() + tk.px(28.0);
+        let mut lx = left_start;
+
+        let play_rect = Rect::from_min_size(Pos2::new(lx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+        let play_icon = if controller.playing { CinemaIcon::Pause } else { CinemaIcon::Play };
+        if draw_slot_button(
+            ui,
+            play_rect,
+            Id::new("cinema_btn_play"),
+            if controller.playing { "Pause" } else { "Play" },
+            play_icon,
+            true,
+            false,
+            &tk,
+            prefers_reduced,
+        )
+        .clicked()
+        {
+            controller.toggle();
+        }
+        lx += tk.slot_w;
+
+        let back10_rect = Rect::from_min_size(Pos2::new(lx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+        if draw_slot_button(
+            ui,
+            back10_rect,
+            Id::new("cinema_btn_back10"),
+            "Back 10 seconds",
+            CinemaIcon::SkipBack10,
+            false,
+            false,
+            &tk,
+            prefers_reduced,
+        )
+        .clicked()
+        {
+            controller.skip(-10.0);
+        }
+        lx += tk.slot_w;
+
+        let fwd10_rect = Rect::from_min_size(Pos2::new(lx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+        if draw_slot_button(
+            ui,
+            fwd10_rect,
+            Id::new("cinema_btn_fwd10"),
+            "Forward 10 seconds",
+            CinemaIcon::SkipFwd10,
+            false,
+            false,
+            &tk,
+            prefers_reduced,
+        )
+        .clicked()
+        {
+            controller.skip(10.0);
+        }
+        lx += tk.slot_w;
+
+        let vol_rect = Rect::from_min_size(Pos2::new(lx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+        let vol_icon = if controller.muted || controller.volume <= 0.1 {
+            CinemaIcon::VolumeMuted
+        } else {
+            CinemaIcon::VolumeHigh
+        };
+        let vol_resp = draw_slot_button(
+            ui,
+            vol_rect,
+            Id::new("cinema_btn_volume"),
+            "Volume",
+            vol_icon,
+            false,
+            state.volume_popup_open,
+            &tk,
+            prefers_reduced,
+        );
+        if vol_resp.hovered() {
+            state.volume_popup_open = true;
+            state.volume_hover_leave_at = None;
+        }
+        if vol_resp.clicked() {
+            controller.set_muted(!controller.muted);
+        }
+
+        if state.volume_popup_open {
+            render_volume_popup(&ctx, vol_rect, &tk, controller, &mut state);
+        }
+
+        let mut rx = win_rect.right() - tk.px(28.0);
+
+        rx -= tk.slot_w;
+        let fs_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+        let fs_icon = if controller.fullscreen {
+            CinemaIcon::FullscreenExit
+        } else {
+            CinemaIcon::FullscreenEnter
+        };
+        if draw_slot_button(
+            ui,
+            fs_rect,
+            Id::new("cinema_btn_fs"),
+            if controller.fullscreen { "Exit fullscreen" } else { "Fullscreen" },
+            fs_icon,
+            false,
+            false,
+            &tk,
+            prefers_reduced,
+        )
+        .clicked()
+        {
+            controller.toggle_fullscreen();
+        }
+
+        rx -= tk.slot_w;
+        let spd_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+        speed_x = spd_rect.center().x;
+        let spd_open = state.active_panel == Some(CinemaPanel::PlaybackSpeed);
+        let spd_resp = draw_slot_button(
+            ui,
+            spd_rect,
+            Id::new("cinema_btn_speed"),
+            "Playback speed",
+            CinemaIcon::Speed,
+            false,
+            spd_open,
+            &tk,
+            prefers_reduced,
+        );
+        if spd_open {
+            hover_trigger_rect = Some(spd_rect);
+        }
+        if spd_resp.hovered() && !spd_open {
+            state.active_panel = Some(CinemaPanel::PlaybackSpeed);
+            state.panel_pinned = false;
+            state.panel_hover_leave_at = None;
+            hover_trigger_rect = Some(spd_rect);
+        }
+        if spd_resp.clicked() {
+            if spd_open && state.panel_pinned {
+                state.active_panel = None;
+                state.panel_pinned = false;
+            } else {
+                state.active_panel = Some(CinemaPanel::PlaybackSpeed);
+                state.panel_pinned = true;
+            }
+        }
+
+        rx -= tk.slot_w;
+        let as_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+        audio_subs_x = as_rect.center().x;
+        let as_open = state.active_panel == Some(CinemaPanel::AudioSubtitles);
+        let as_resp = draw_slot_button(
+            ui,
+            as_rect,
+            Id::new("cinema_btn_audio_subs"),
+            "Audio and subtitles",
+            CinemaIcon::AudioSubs,
+            false,
+            as_open,
+            &tk,
+            prefers_reduced,
+        );
+        if as_open {
+            hover_trigger_rect = Some(as_rect);
+        }
+        if as_resp.hovered() && !as_open {
+            state.active_panel = Some(CinemaPanel::AudioSubtitles);
+            state.panel_pinned = false;
+            state.panel_hover_leave_at = None;
+            hover_trigger_rect = Some(as_rect);
+        }
+        if as_resp.clicked() {
+            if as_open && state.panel_pinned {
+                state.active_panel = None;
+                state.panel_pinned = false;
+            } else {
+                state.active_panel = Some(CinemaPanel::AudioSubtitles);
+                state.panel_pinned = true;
+            }
+        }
+
+        // Series-only controls (hover activates Episodes / Next Episode preview; click pins/acts)
+        if has_series {
+            rx -= tk.right_group_gap;
+
+            rx -= tk.slot_w;
+            let eps_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+            let eps_open = state.active_panel == Some(CinemaPanel::Episodes);
+            let eps_resp = draw_slot_button(
+                ui,
+                eps_rect,
+                Id::new("cinema_btn_episodes"),
+                "Episodes",
+                CinemaIcon::Episodes,
+                false,
+                eps_open,
+                &tk,
+                prefers_reduced,
+            );
+            if eps_open {
+                hover_trigger_rect = Some(eps_rect);
+            }
+            if eps_resp.hovered() && !eps_open {
+                state.active_panel = Some(CinemaPanel::Episodes);
+                state.panel_pinned = false;
+                state.panel_hover_leave_at = None;
+                state.season_picker_open = false;
+                state.scroll_current_ep_into_view = true;
+                hover_trigger_rect = Some(eps_rect);
+            }
+            if eps_resp.clicked() {
+                if eps_open && state.panel_pinned {
+                    state.active_panel = None;
+                    state.panel_pinned = false;
+                } else {
+                    state.active_panel = Some(CinemaPanel::Episodes);
+                    state.panel_pinned = true;
+                    state.season_picker_open = false;
+                    state.scroll_current_ep_into_view = true;
+                }
+            }
+
+            if next_ep_opt.is_some() {
+                rx -= tk.slot_w;
+                let next_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+                let next_open = state.active_panel == Some(CinemaPanel::NextEpisode);
+                let next_resp = draw_slot_button(
+                    ui,
+                    next_rect,
+                    Id::new("cinema_btn_next_ep"),
+                    "Next episode",
+                    CinemaIcon::NextEpisode,
+                    false,
+                    next_open,
+                    &tk,
+                    prefers_reduced,
+                );
+                if next_open {
+                    hover_trigger_rect = Some(next_rect);
+                }
+                if next_resp.hovered() && !next_open {
+                    state.active_panel = Some(CinemaPanel::NextEpisode);
+                    state.panel_pinned = false;
+                    state.panel_hover_leave_at = None;
+                    hover_trigger_rect = Some(next_rect);
+                }
+                if next_resp.clicked() {
+                    controller.next();
+                }
+            }
+        }
+
+        // Center title cleanly between left transport cluster and right controls
+        let title_left = vol_rect.right() + tk.px(24.0);
+        let title_right = rx - tk.px(24.0);
+        let title_max_w = (title_right - title_left).max(0.0);
+        if title_max_w > tk.px(60.0) {
+            let cy = row_y + tk.control_row_h * 0.5;
+            let mid_x = (title_left + title_right) * 0.5;
+            if let Some(ref ser) = series_opt {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &ser.series_title,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(tk.title_font),
+                        color: tk.text_primary,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    &format!("  E{}  ", ser.current_episode_number),
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(tk.title_font),
+                        color: tk.text_primary,
+                        ..Default::default()
+                    },
+                );
+                job.append(
+                    &ser.current_episode_title,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(tk.title_font),
+                        color: tk.text_secondary,
+                        ..Default::default()
+                    },
+                );
+                job.wrap.max_width = title_max_w;
+                job.wrap.max_rows = 1;
+                let galley = ui.painter().layout_job(job);
+                let gx = (mid_x - galley.size().x * 0.5).max(title_left);
+                ui.painter().galley(
+                    Pos2::new(gx, cy - galley.size().y * 0.5),
+                    galley,
+                    tk.text_primary,
+                );
+            } else if let Some(ref item) = controller.current_item {
+                let galley = ui.painter().layout(
+                    item.title.clone(),
+                    FontId::proportional(tk.title_font),
+                    tk.text_primary,
+                    title_max_w,
+                );
+                let gx = (mid_x - galley.size().x * 0.5).max(title_left);
+                ui.painter().galley(
+                    Pos2::new(gx, cy - galley.size().y * 0.5),
+                    galley,
+                    tk.text_primary,
+                );
+            }
+        }
+    }
+
+    let mut active_panel_rect: Option<Rect> = None;
+    if let Some(panel) = state.active_panel {
+        match panel {
+            CinemaPanel::NextEpisode => {
+                if let Some(ref nep) = next_ep_opt {
+                    let frac = compute_countdown_frac(&mut state, &item_id_str, controller);
+                    active_panel_rect = Some(render_next_episode_panel(
+                        &ctx,
+                        win_rect,
+                        &tk,
+                        nep,
+                        frac,
+                        controller,
+                        &mut state,
+                    ));
+                } else {
+                    state.active_panel = None;
+                }
+            }
+            CinemaPanel::Episodes => {
+                if let Some(ref ser) = series_opt {
+                    active_panel_rect = Some(render_episodes_panel(
+                        &ctx,
+                        win_rect,
+                        &tk,
+                        ser,
+                        controller,
+                        &mut state,
+                    ));
+                } else {
+                    state.active_panel = None;
+                }
+            }
+            CinemaPanel::AudioSubtitles => {
+                active_panel_rect = Some(render_audio_subtitles_panel(
+                    &ctx,
+                    win_rect,
+                    &tk,
+                    audio_subs_x,
+                    controller,
+                ));
+            }
+            CinemaPanel::PlaybackSpeed => {
+                active_panel_rect = Some(render_speed_panel(
+                    &ctx,
+                    win_rect,
+                    &tk,
+                    speed_x,
+                    controller,
+                ));
+            }
+        }
+    } else if show_next_ep_auto {
+        if let Some(ref nep) = next_ep_opt {
+            let frac = compute_countdown_frac(&mut state, &item_id_str, controller);
+            active_panel_rect = Some(render_next_episode_panel(
+                &ctx,
+                win_rect,
+                &tk,
+                nep,
+                frac,
+                controller,
+                &mut state,
+            ));
+        }
+    }
+
+    if state.active_panel.is_some() {
+        if !state.panel_pinned {
+            let pointer_inside = ctx.input(|i| {
+                i.pointer.hover_pos().is_some_and(|p| {
+                    active_panel_rect.is_some_and(|r| r.expand(tk.px(12.0)).contains(p))
+                        || hover_trigger_rect.is_some_and(|r| r.expand(tk.px(6.0)).contains(p))
+                })
+            });
+            if pointer_inside {
+                state.panel_hover_leave_at = None;
+            } else {
+                let leave = *state.panel_hover_leave_at.get_or_insert_with(Instant::now);
+                if leave.elapsed() > Duration::from_millis(260) {
+                    state.active_panel = None;
+                    state.panel_hover_leave_at = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(40));
+                }
+            }
+        }
+        let clicked_outside = ctx.input(|i| {
+            i.pointer.primary_clicked()
+                && i.pointer.interact_pos().is_some_and(|p| {
+                    active_panel_rect.is_some_and(|r| !r.contains(p))
+                        && p.y < win_rect.bottom() - tk.panel_bottom_anchor
+                })
+        });
+        if clicked_outside {
+            state.active_panel = None;
+            state.panel_pinned = false;
+        }
+    }
+
+    if let Some(until) = state.report_toast_until {
+        if Instant::now() < until {
+            let toast_r = Rect::from_center_size(
+                Pos2::new(win_rect.center().x, win_rect.top() + tk.px(120.0)),
+                Vec2::new(tk.px(300.0), tk.px(44.0)),
+            );
+            ui.painter().rect_filled(toast_r, tk.pill_radius, tk.panel_bg);
+            ui.painter().text(
+                toast_r.center(),
+                Align2::CENTER_CENTER,
+                "Issue reported",
+                FontId::proportional(tk.px(20.0)),
+                tk.text_primary,
+            );
+        } else {
+            state.report_toast_until = None;
+        }
+    }
+
+    ctx.data_mut(|d| {
+        d.insert_temp(Id::new("cinema_skin_state"), state);
+    });
+}
+
+fn compute_countdown_frac(
+    state: &mut CinemaState,
+    item_id: &str,
+    controller: &PlayerController<'_>,
+) -> f32 {
+    if controller.duration > 0.0 && controller.current_time >= (controller.duration - 20.0).max(0.0) {
+        let rem = (controller.duration - controller.current_time).max(0.0);
+        return (1.0 - (rem / 20.0)).clamp(0.0, 1.0) as f32;
+    }
+    let started = match &state.next_ep_countdown_started {
+        Some((id, ts)) if id == item_id => *ts,
+        _ => {
+            let now = Instant::now();
+            state.next_ep_countdown_started = Some((item_id.to_string(), now));
+            now
+        }
+    };
+    (started.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0)
+}
+
+fn render_seek_bar(
+    ui: &mut Ui,
+    win_rect: Rect,
+    tk: &CinemaTokens,
+    controller: &mut PlayerController<'_>,
+    state: &mut CinemaState,
+) {
+    let left = win_rect.left() + tk.px(42.0);
+    let time_w = tk.px(110.0);
+    let right = win_rect.right() - tk.px(42.0) - time_w;
+    let bar_y = win_rect.bottom() - tk.seekbar_bottom;
+    let hit_rect = Rect::from_min_max(
+        Pos2::new(left, bar_y - tk.px(16.0)),
+        Pos2::new(right, bar_y + tk.px(16.0)),
+    );
+    let resp = ui.interact(hit_rect, Id::new("cinema_seek_bar"), Sense::click_and_drag());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, "Seek timeline"));
+
+    let hovering = resp.hovered() || resp.dragged();
+    let bar_h = if hovering { tk.seekbar_hover_h } else { tk.seekbar_h };
+    let track_rect = Rect::from_min_max(
+        Pos2::new(left, bar_y - bar_h * 0.5),
+        Pos2::new(right, bar_y + bar_h * 0.5),
+    );
+    ui.painter().rect_filled(track_rect, CornerRadius::ZERO, tk.track_bg);
+
+    let frac = if controller.duration > 0.0 {
+        (controller.current_time / controller.duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
+    let fill_w = track_rect.width() * frac;
+    if fill_w > 0.0 {
+        ui.painter().rect_filled(
+            Rect::from_min_size(track_rect.min, Vec2::new(fill_w, bar_h)),
+            CornerRadius::ZERO,
+            tk.accent,
+        );
+    }
+
+    let handle_x = track_rect.left() + fill_w;
+    if hovering || state.is_dragging_seek {
+        ui.painter().circle_filled(
+            Pos2::new(handle_x, bar_y),
+            tk.seekbar_handle_r,
+            tk.accent,
+        );
+    }
+
+    let rem = (controller.duration - controller.current_time).max(0.0);
+    ui.painter().text(
+        Pos2::new(win_rect.right() - tk.px(42.0), bar_y),
+        Align2::RIGHT_CENTER,
+        format!("-{}", fmt_time(rem)),
+        FontId::proportional(tk.px(22.0)),
+        tk.text_primary,
+    );
+
+    if let Some(pos) = resp.hover_pos() {
+        let h_frac = ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+        let h_time = controller.duration * h_frac;
+        state.seek_preview_time = Some(h_time);
+        controller.ui_state_mut().scrub_hover_time = Some(h_time);
+
+        let px = pos.x.clamp(track_rect.left() + tk.px(80.0), track_rect.right() - tk.px(80.0));
+        if let Some(tex) = controller.ui_state().scrub_preview_texture {
+            let thumb_r = Rect::from_center_size(
+                Pos2::new(px, bar_y - tk.px(96.0)),
+                Vec2::new(tk.px(220.0), tk.px(124.0)),
+            );
+            ui.painter().rect_filled(thumb_r.expand(2.0), CornerRadius::ZERO, Color32::WHITE);
+            ui.painter().image(
+                tex,
+                thumb_r,
+                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            ui.painter().text(
+                Pos2::new(px, thumb_r.bottom() + tk.px(18.0)),
+                Align2::CENTER_CENTER,
+                fmt_time(h_time),
+                FontId::proportional(tk.px(20.0)),
+                tk.text_primary,
+            );
+        } else {
+            ui.painter().text(
+                Pos2::new(px, bar_y - tk.px(28.0)),
+                Align2::CENTER_CENTER,
+                fmt_time(h_time),
+                FontId::proportional(tk.px(22.0)),
+                tk.text_primary,
+            );
+        }
+    } else {
+        state.seek_preview_time = None;
+    }
+
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let s_frac = ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
+            if resp.dragged() {
+                state.is_dragging_seek = true;
+            }
+            if controller.duration > 0.0 {
+                controller.seek(controller.duration * s_frac);
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        state.is_dragging_seek = false;
+    }
+}
+
+fn render_volume_popup(
+    ctx: &egui::Context,
+    anchor_rect: Rect,
+    tk: &CinemaTokens,
+    controller: &mut PlayerController<'_>,
+    state: &mut CinemaState,
+) {
+    let popup_rect = Rect::from_min_size(
+        Pos2::new(
+            anchor_rect.center().x - tk.volume_popup_w * 0.5,
+            anchor_rect.top() - tk.volume_popup_h - tk.px(10.0),
+        ),
+        Vec2::new(tk.volume_popup_w, tk.volume_popup_h),
+    );
+
+    egui::Area::new(Id::new("cinema_volume_popup"))
+        .order(Order::Foreground)
+        .fixed_pos(popup_rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(popup_rect);
+            ui.painter().rect_filled(popup_rect, tk.panel_radius, tk.panel_bg);
+
+            let track_h = popup_rect.height() - tk.px(36.0);
+            let track_rect = Rect::from_center_size(
+                popup_rect.center(),
+                Vec2::new(tk.volume_track_w, track_h),
+            );
+            ui.painter().rect_filled(track_rect, CornerRadius::same(4), tk.track_bg);
+
+            let vol_frac = if controller.muted {
+                0.0
+            } else {
+                (controller.volume / 100.0).clamp(0.0, 1.0) as f32
+            };
+            let fill_h = track_rect.height() * vol_frac;
+            let fill_rect = Rect::from_min_max(
+                Pos2::new(track_rect.left(), track_rect.bottom() - fill_h),
+                track_rect.max,
+            );
+            ui.painter().rect_filled(fill_rect, CornerRadius::same(4), tk.accent);
+
+            let handle_y = track_rect.bottom() - fill_h;
+            ui.painter().circle_filled(
+                Pos2::new(track_rect.center().x, handle_y),
+                tk.volume_handle_d * 0.5,
+                tk.text_primary,
+            );
+
+            let interact = ui.interact(popup_rect, Id::new("cinema_vol_slider"), Sense::click_and_drag());
+            if interact.dragged() || interact.clicked() {
+                if let Some(pos) = interact.interact_pointer_pos() {
+                    let v = ((track_rect.bottom() - pos.y) / track_rect.height().max(1.0)).clamp(0.0, 1.0) as f64 * 100.0;
+                    controller.set_muted(false);
+                    controller.set_volume(v);
+                }
+            }
+            if interact.hovered() {
+                let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
+                if scroll_y.abs() > 0.1 {
+                    let delta = if scroll_y > 0.0 { 5.0 } else { -5.0 };
+                    controller.set_muted(false);
+                    controller.set_volume(controller.volume + delta);
+                }
+            }
+
+            let pointer_inside = ctx.input(|i| {
+                i.pointer.hover_pos().is_some_and(|p| {
+                    popup_rect.expand(tk.px(12.0)).contains(p) || anchor_rect.contains(p)
+                })
+            });
+            if pointer_inside {
+                state.volume_hover_leave_at = None;
+            } else {
+                let leave = *state.volume_hover_leave_at.get_or_insert_with(Instant::now);
+                if leave.elapsed() > Duration::from_millis(260) {
+                    state.volume_popup_open = false;
+                    state.volume_hover_leave_at = None;
+                }
+            }
+        });
+}
+
+fn render_subtitles(
+    painter: &egui::Painter,
+    win_rect: Rect,
+    tk: &CinemaTokens,
+    cues: &str,
+    controller: &PlayerController<'_>,
+) {
+    let scale_mul = controller.ui_state().sub_scale as f32;
+    let font_size = (tk.sub_font_size * scale_mul.clamp(0.5, 2.0)).max(14.0);
+    let mut job = egui::text::LayoutJob::default();
+    let base_color = Color32::WHITE;
+
+    let mut rest = cues;
+    while let Some(open) = rest.find('[') {
+        let before = &rest[..open];
+        if !before.is_empty() {
+            job.append(
+                before,
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::proportional(font_size),
+                    color: base_color,
+                    ..Default::default()
+                },
+            );
+        }
+        if let Some(close) = rest[open..].find(']') {
+            let bracketed = &rest[open..=open + close];
+            job.append(
+                bracketed,
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::proportional(font_size),
+                    color: base_color,
+                    italics: true,
+                    ..Default::default()
+                },
+            );
+            rest = &rest[open + close + 1..];
+        } else {
+            job.append(
+                &rest[open..],
+                0.0,
+                egui::TextFormat {
+                    font_id: FontId::proportional(font_size),
+                    color: base_color,
+                    ..Default::default()
+                },
+            );
+            rest = "";
+        }
+    }
+    if !rest.is_empty() {
+        job.append(
+            rest,
+            0.0,
+            egui::TextFormat {
+                font_id: FontId::proportional(font_size),
+                color: base_color,
+                ..Default::default()
+            },
+        );
+    }
+    job.halign = egui::Align::Center;
+    job.wrap.max_width = win_rect.width() * 0.78;
+
+    let galley = painter.layout_job(job);
+    let pos = Pos2::new(
+        win_rect.center().x,
+        win_rect.bottom() - tk.sub_bottom_offset - galley.size().y,
+    );
+    painter.galley(
+        pos + Vec2::new(0.0, tk.px(2.0)),
+        galley.clone(),
+        Color32::from_rgba_unmultiplied(0, 0, 0, 180),
+    );
+    painter.galley(pos, galley, base_color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::player_ui::PlayerUiState;
+    use crate::series_provider::{build_series_data, SeriesSource};
+    use crate::shell_state::ServerMediaItem;
+    use crate::shell_tokens::ShellTokens;
+    use crate::skins::SkinHost;
+    use chrono::Utc;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use valor_core::models::{MediaItem, PlaybackPosition};
+    use valor_player::{PlayerCommand, PlayerSnapshot, PlayerTrack};
+
+    fn sample_snapshot(path: &str) -> PlayerSnapshot {
+        PlayerSnapshot {
+            token: 42,
+            state: PlaybackState::Playing,
+            path: Some(PathBuf::from(path)),
+            title: Some("Sample Title".to_string()),
+            position_secs: 120.0,
+            duration_secs: 600.0,
+            volume: 75.0,
+            muted: false,
+            speed: 1.25,
+            tracks: vec![
+                PlayerTrack {
+                    id: 1,
+                    kind: "audio".into(),
+                    title: Some("English".into()),
+                    language: Some("en".into()),
+                    selected: true,
+                    ..Default::default()
+                },
+                PlayerTrack {
+                    id: 2,
+                    kind: "sub".into(),
+                    title: Some("English SDH".into()),
+                    language: Some("en".into()),
+                    selected: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn switching_skins_mid_playback_does_not_interrupt_engine() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("amber-dark");
+        let snap = sample_snapshot("C:/Media/movie.mp4");
+        let mut ui_state = PlayerUiState::default();
+        let mut cmds: Vec<PlayerCommand> = Vec::new();
+
+        for skin_id in ["default", "cinema", "default"] {
+            ui_state.player_skin = skin_id.to_string();
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut sender = |c| cmds.push(c);
+                let mut ctrl = PlayerController::new(
+                    &snap,
+                    &tokens,
+                    None,
+                    &mut ui_state,
+                    None,
+                    &mut sender,
+                );
+                SkinHost::render(ui, skin_id, &mut ctrl);
+            });
+            out.textures_delta.clear();
+        }
+
+        assert!(
+            cmds.is_empty(),
+            "Switching skins mid-playback must not emit engine commands, got: {cmds:?}"
+        );
+        assert_eq!(snap.volume, 75.0);
+        assert_eq!(snap.speed, 1.25);
+    }
+
+    #[test]
+    fn movie_has_no_series_data_and_hides_episodes_and_next() {
+        let movie = MediaItem {
+            id: "m1".into(),
+            fingerprint: "fp_m1".into(),
+            file_path: "C:/Movies/Inception.mkv".into(),
+            title: "Inception".into(),
+            duration: 8880.0,
+            size_bytes: 4_000_000_000,
+            width: Some(1920),
+            height: Some(1080),
+            is_hdr: false,
+            video_codec: None,
+            audio_codec: None,
+            series_id: None,
+            season_number: None,
+            episode_number: None,
+            is_missing: false,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        };
+        let series = build_series_data(
+            Some(std::path::Path::new("C:/Movies/Inception.mkv")),
+            &[movie],
+            &[],
+            &HashMap::new(),
+            &[],
+            &HashMap::new(),
+        );
+        assert!(series.is_none());
+    }
+
+    #[test]
+    fn series_provider_works_for_local_peer_jellyfin_and_plex() {
+        let mut positions = HashMap::new();
+        positions.insert(
+            "fp_ep1".to_string(),
+            PlaybackPosition {
+                fingerprint: "fp_ep1".into(),
+                position_secs: 300.0,
+                duration_secs: 1200.0,
+                completed: false,
+                updated_at: Utc::now(),
+            },
+        );
+
+        let local = vec![
+            MediaItem {
+                id: "1".into(),
+                fingerprint: "fp_ep1".into(),
+                file_path: "C:/TV/Show/S01E01.mkv".into(),
+                title: "Pilot".into(),
+                duration: 1200.0,
+                size_bytes: 500_000_000,
+                width: None,
+                height: None,
+                is_hdr: false,
+                video_codec: None,
+                audio_codec: None,
+                series_id: Some("Show".into()),
+                season_number: Some(1),
+                episode_number: Some(1),
+                is_missing: false,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+            MediaItem {
+                id: "2".into(),
+                fingerprint: "fp_ep2".into(),
+                file_path: "C:/TV/Show/S01E02.mkv".into(),
+                title: "Second".into(),
+                duration: 1200.0,
+                size_bytes: 500_000_000,
+                width: None,
+                height: None,
+                is_hdr: false,
+                video_codec: None,
+                audio_codec: None,
+                series_id: Some("Show".into()),
+                season_number: Some(1),
+                episode_number: Some(2),
+                is_missing: false,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+        ];
+        let local_res = build_series_data(
+            Some(std::path::Path::new("C:/TV/Show/S01E01.mkv")),
+            &local,
+            &[],
+            &positions,
+            &[],
+            &HashMap::new(),
+        )
+        .expect("local series");
+        assert_eq!(local_res.source, SeriesSource::Local);
+        assert_eq!(local_res.seasons.len(), 1);
+        assert_eq!(local_res.seasons[0].episodes[0].resume_position, 300.0);
+        assert!((local_res.seasons[0].episodes[0].watched_fraction - 0.25).abs() < 0.01);
+        assert_eq!(local_res.next_episode.as_ref().unwrap().number, 2);
+        assert_eq!(local_res.effective_credits_start(1200.0), Some(1176.0));
+
+        for (kind, expected_src) in [
+            ("valor", SeriesSource::ValorPeer),
+            ("jellyfin", SeriesSource::Jellyfin),
+            ("plex", SeriesSource::Plex),
+        ] {
+            let remote = vec![
+                ServerMediaItem {
+                    id: "r1".into(),
+                    server_id: "srv1".into(),
+                    server_name: "Srv".into(),
+                    server_kind: kind.into(),
+                    lib_id: "tv".into(),
+                    lib_name: "TV".into(),
+                    fingerprint: "fp_ep1".into(),
+                    title: "Ep One".into(),
+                    kind: "episode".into(),
+                    stream_url: format!("http://host/{kind}/1"),
+                    thumb_url: None,
+                    year: None,
+                    duration_secs: 1000.0,
+                    size_bytes: 100,
+                    width: None,
+                    height: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    series_name: Some("Remote Show".into()),
+                    season_number: Some(1),
+                    episode_number: Some(1),
+                    resolutions: vec![],
+                },
+                ServerMediaItem {
+                    id: "r2".into(),
+                    server_id: "srv1".into(),
+                    server_name: "Srv".into(),
+                    server_kind: kind.into(),
+                    lib_id: "tv".into(),
+                    lib_name: "TV".into(),
+                    fingerprint: "fp_ep2".into(),
+                    title: "Ep Two".into(),
+                    kind: "episode".into(),
+                    stream_url: format!("http://host/{kind}/2"),
+                    thumb_url: None,
+                    year: None,
+                    duration_secs: 1000.0,
+                    size_bytes: 100,
+                    width: None,
+                    height: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    series_name: Some("Remote Show".into()),
+                    season_number: Some(2),
+                    episode_number: Some(1),
+                    resolutions: vec![],
+                },
+            ];
+            let res = build_series_data(
+                Some(std::path::Path::new(&format!("http://host/{kind}/1"))),
+                &[],
+                &remote,
+                &positions,
+                &[],
+                &HashMap::new(),
+            )
+            .expect("remote series");
+            assert_eq!(res.source, expected_src);
+            assert_eq!(res.seasons.len(), 2);
+            assert_eq!(res.next_episode.as_ref().unwrap().title, "Ep Two");
+        }
+    }
+
+    #[test]
+    fn cinema_panel_sizes_match_spec_at_1080p_720p_and_ultrawide() {
+        let tk_1080 = CinemaTokens::for_viewport(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1920.0, 1080.0)),
+            Color32::from_rgb(0xff, 0x7a, 0x00),
+        );
+        assert!((tk_1080.scale - 1.0).abs() < 1e-4);
+        assert_eq!(tk_1080.next_ep_w, 875.0);
+        assert_eq!(tk_1080.next_ep_h, 343.0);
+        assert_eq!(tk_1080.episodes_w, 950.0);
+        assert_eq!(tk_1080.episodes_h, 810.0);
+        assert_eq!(tk_1080.tracks_w, 843.0);
+        assert_eq!(tk_1080.tracks_h, 862.0);
+        assert_eq!(tk_1080.speed_w, 1050.0);
+        assert_eq!(tk_1080.speed_h, 275.0);
+        assert_eq!(tk_1080.volume_popup_w, 42.0);
+        assert_eq!(tk_1080.volume_popup_h, 216.0);
+
+        let tk_720 = CinemaTokens::for_viewport(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0)),
+            Color32::from_rgb(0xff, 0x7a, 0x00),
+        );
+        assert!((tk_720.scale - (2.0 / 3.0)).abs() < 1e-4);
+        assert!((tk_720.episodes_w - 950.0 * (2.0 / 3.0)).abs() < 0.01);
+
+        let tk_uw = CinemaTokens::for_viewport(
+            Rect::from_min_size(Pos2::ZERO, Vec2::new(2560.0, 1080.0)),
+            Color32::from_rgb(0xff, 0x7a, 0x00),
+        );
+        assert!((tk_uw.scale - 1.0).abs() < 1e-4);
+    }
+}

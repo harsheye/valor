@@ -90,6 +90,9 @@ pub struct ValorShellApp {
     last_deleted_session: Option<WatchSession>,
     trakt_tx: Sender<valor_ui::history::trakt::TraktSyncEvent>,
     trakt_rx: Receiver<valor_ui::history::trakt::TraktSyncEvent>,
+    cast: valor_cast::CastManager,
+    valor_share: crate::valor_share::ValorShareManager,
+    ipc_rx: Option<Receiver<PathBuf>>,
 }
 
 enum ServerWorkerMsg {
@@ -151,6 +154,13 @@ impl ValorShellApp {
         state.excluded_paths = excluded_paths;
         state.folder_counts = db.folder_media_counts().unwrap_or_default();
         state.media_telemetry = db.get_all_media_telemetry().unwrap_or_default();
+        if let Ok(Some(cached_json)) = db.get_kv("cached_remote_items") {
+            if let Ok(cached_items) =
+                serde_json::from_str::<Vec<valor_ui::shell_state::ServerMediaItem>>(&cached_json)
+            {
+                state.all_remote_items = cached_items;
+            }
+        }
         let mut app = Self {
             db,
             state,
@@ -197,6 +207,9 @@ impl ValorShellApp {
             last_deleted_session: None,
             trakt_tx: std::sync::mpsc::channel().0,
             trakt_rx: std::sync::mpsc::channel().1,
+            cast: valor_cast::CastManager::spawn(),
+            valor_share: crate::valor_share::ValorShareManager::new(),
+            ipc_rx: None,
         };
         let (trakt_tx, trakt_rx) = std::sync::mpsc::channel();
         app.trakt_tx = trakt_tx;
@@ -217,6 +230,23 @@ impl ValorShellApp {
             });
         }
         app
+    }
+
+    pub fn new_with_launch(launch_paths: Vec<PathBuf>) -> Self {
+        let app = Self::new();
+        if !launch_paths.is_empty() {
+            let _ = app.player.send(PlayerCommand::Open {
+                paths: launch_paths,
+                start_index: 0,
+                start_position_secs: 0.0,
+                origin: valor_player::OpenOrigin::default(),
+            });
+        }
+        app
+    }
+
+    pub fn attach_ipc_receiver(&mut self, rx: Receiver<PathBuf>, _ctx: egui::Context) {
+        self.ipc_rx = Some(rx);
     }
 
     fn exit_pip(&mut self, ctx: &egui::Context) {
@@ -739,17 +769,29 @@ impl eframe::App for ValorShellApp {
                         .settings
                         .media_servers
                         .iter()
-                        .position(|s| s.id == server.id || s.base_url == server.base_url)
+                        .position(|s| {
+                            (!server.device_id.is_empty() && s.device_id == server.device_id)
+                                || s.id == server.id
+                                || s.base_url == server.base_url
+                        })
                     {
                         self.state.settings.media_servers[pos] = server.clone();
                     } else {
                         self.state.settings.media_servers.push(server.clone());
                     }
                     let _ = self.state.settings.save();
-                    self.state.active_server_id = Some(server.id);
+                    self.state.active_server_id = Some(server.id.clone());
                     self.state.server_libraries = libs;
                     self.state.active_server_lib_id = first_lib_id;
-                    self.state.server_items = items;
+                    self.state.server_items = items.clone();
+                    self.state.all_remote_items.retain(|r| r.server_id != server.id);
+                    self.state.all_remote_items.extend(items);
+                    if let Ok(json) = serde_json::to_string(&self.state.all_remote_items) {
+                        let _ = self.db.set_kv("cached_remote_items", &json);
+                    }
+                    self.state.network_connecting_server = false;
+                    self.state.network_connect_error = None;
+                    self.state.network_syncing_all = false;
                     self.state.server_status = Some("Connected!".to_string());
                 }
                 ServerWorkerMsg::LibraryItems {
@@ -757,13 +799,24 @@ impl eframe::App for ValorShellApp {
                     lib_id,
                     items,
                 } => {
+                    self.state
+                        .all_remote_items
+                        .retain(|r| !(r.server_id == server_id && (lib_id.is_empty() || r.lib_id == lib_id)));
+                    self.state.all_remote_items.extend(items.clone());
+                    if let Ok(json) = serde_json::to_string(&self.state.all_remote_items) {
+                        let _ = self.db.set_kv("cached_remote_items", &json);
+                    }
                     if self.state.active_server_id.as_deref() == Some(server_id.as_str()) {
                         self.state.active_server_lib_id = Some(lib_id);
                         self.state.server_items = items;
                         self.state.server_status = None;
                     }
+                    self.state.network_syncing_all = false;
                 }
                 ServerWorkerMsg::Error(err) => {
+                    self.state.network_connecting_server = false;
+                    self.state.network_syncing_all = false;
+                    self.state.network_connect_error = Some(err.clone());
                     self.state.server_status = Some(format!("Error: {err}"));
                 }
             }
@@ -1130,6 +1183,69 @@ impl eframe::App for ValorShellApp {
                 }
             };
             self.player_ui.auto_next = self.state.settings.auto_next;
+            self.player_ui.auto_skip_intro = self.state.settings.auto_skip_intro;
+            self.player_ui.auto_skip_outro = self.state.settings.auto_skip_outro;
+            self.player_ui.skip_secs = f64::from(self.state.settings.skip_secs.max(1));
+            self.player_ui.timeline_peek = self.state.settings.timeline_peek;
+            self.player_ui.ambiance_glow = self.state.settings.ambiance_glow;
+            self.player_ui.hdr_tm_enabled = self.state.settings.tone_mapping_mode != "clip";
+            self.player_ui.player_skin = if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                "cinema".to_string()
+            } else {
+                "default".to_string()
+            };
+            self.player_ui.preferred_audio_lang = self.state.settings.default_audio_lang.clone();
+            self.player_ui.preferred_sub_lang = self.state.settings.default_sub_lang.clone();
+            self.player_ui.prefers_reduced_motion = self.state.settings.prefers_reduced_motion;
+
+            let ser_sig = (
+                snapshot.token,
+                snapshot.path.clone(),
+                self.state.data_revision,
+                self.player_ui.bookmarks.len(),
+                self.state.tmdb_series_cache.len(),
+            );
+            let ser_sig_id = egui::Id::new("valor_player_series_sig");
+            let prev_ser_sig: Option<(u64, Option<PathBuf>, u64, usize, usize)> =
+                ctx.data(|d| d.get_temp(ser_sig_id));
+            if prev_ser_sig.as_ref() != Some(&ser_sig) {
+                ctx.data_mut(|d| d.insert_temp(ser_sig_id, ser_sig));
+                self.player_ui.series_data = valor_ui::series_provider::build_series_data(
+                    snapshot.path.as_deref(),
+                    &self.items,
+                    &self.state.all_remote_items,
+                    &self.positions,
+                    &self.player_ui.bookmarks,
+                    &self.state.tmdb_series_cache,
+                );
+            }
+            self.player_ui.episode_thumbnails.clear();
+            if let Some(ref ser) = self.player_ui.series_data {
+                for season in &ser.seasons {
+                    for ep in &season.episodes {
+                        let thumb_path = valor_ui::media_pages::thumbnail_path(&ep.fingerprint)
+                            .or_else(|| {
+                                ep.thumbnail_url
+                                    .as_deref()
+                                    .map(std::path::PathBuf::from)
+                                    .filter(|p| p.exists())
+                            });
+                        let key = if ep.fingerprint.is_empty() {
+                            ep.id.as_str()
+                        } else {
+                            ep.fingerprint.as_str()
+                        };
+                        if let Some(tex) =
+                            self.textures.get_or_request(&ctx, key, thumb_path.as_ref())
+                        {
+                            self.player_ui
+                                .episode_thumbnails
+                                .insert(ep.id.clone(), tex.id());
+                        }
+                    }
+                }
+            }
+
             let action = valor_ui::player_ui::show(
                 &mut player_ui,
                 &snapshot,
@@ -1143,6 +1259,46 @@ impl eframe::App for ValorShellApp {
             if action.toggle_auto_next {
                 self.state.settings.auto_next = self.player_ui.auto_next;
                 let _ = self.state.settings.save();
+            }
+            if action.open_cast_picker {
+                self.state.cast_target_path = snapshot.path.clone();
+                self.state.cast_target_start_secs = snapshot.position_secs.max(0.0);
+                self.state.cast_modal_open = true;
+                self.cast.rescan();
+            }
+            if self.state.cast_modal_open {
+                let modal_bounds = player_ui.max_rect();
+                valor_ui::cast_ui::render_cast_picker_modal(
+                    &mut player_ui,
+                    modal_bounds,
+                    &mut self.state,
+                    tokens,
+                );
+            }
+            if let Some(item_id) = action.play_item_id {
+                if let Some(path) = snapshot.path.as_deref() {
+                    self.save_playback_session(
+                        path,
+                        snapshot.position_secs,
+                        snapshot.duration_secs,
+                    );
+                }
+                let resume_pos = if self.state.settings.pause_info_card {
+                    self.player_ui
+                        .series_data
+                        .as_ref()
+                        .and_then(|s| s.seasons.iter().flat_map(|se| se.episodes.iter()).find(|e| e.id == item_id))
+                        .map(|e| e.resume_position)
+                        .unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                let _ = self.player.send(PlayerCommand::Open {
+                    paths: vec![PathBuf::from(item_id)],
+                    start_index: 0,
+                    start_position_secs: resume_pos,
+                    origin: valor_player::OpenOrigin::default(),
+                });
             }
             if action.close_window {
                 if let Some(path) = snapshot.path.as_deref() {
@@ -1404,13 +1560,65 @@ impl eframe::App for ValorShellApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
             }
         }
-        self.tokens = ShellTokens::from_skin_and_path(
-            &self.state.settings.skin_id,
-            &self.state.settings.custom_skin_path,
-        );
-        if !self.state.settings.accent_color.trim().is_empty() {
-            self.tokens.apply_accent_hex(&self.state.settings.accent_color);
+        let os_is_light = matches!(ctx.system_theme(), Some(egui::Theme::Light));
+        self.valor_share
+            .update_data(&self.state.settings.valor_share, &self.items, &self.positions);
+        self.state.share_server_url = self.valor_share.listen_url.clone();
+        self.state.share_server_urls = filter_lan_only_urls(&self.valor_share.listen_urls);
+        let share_stats = self.valor_share.stats();
+        self.state.share_clients_connected = share_stats.clients_connected;
+        self.state.share_active_streams = share_stats.active_streams;
+        self.state.share_outgoing_mbps = (share_stats.bytes_sent as f64 / 125_000.0) as f32;
+        if let Some(ref rx) = self.ipc_rx {
+            while let Ok(path) = rx.try_recv() {
+                let _ = self.player.send(PlayerCommand::Open {
+                    paths: vec![path],
+                    start_index: 0,
+                    start_position_secs: 0.0,
+                    origin: valor_player::OpenOrigin::default(),
+                });
+            }
         }
+        let tok_sig = (
+            self.state.settings.skin_id.clone(),
+            self.state.settings.custom_skin_path.clone(),
+            self.state.settings.theme_accent.clone(),
+            self.state.settings.theme_mode.clone(),
+            self.state.settings.accent_color.clone(),
+            os_is_light,
+        );
+        let tok_cache_id = egui::Id::new("valor_cached_target_tokens");
+        let cached: Option<(
+            (String, String, String, String, String, bool),
+            valor_ui::shell_tokens::ShellTokens,
+        )> = ctx.data(|d| d.get_temp(tok_cache_id));
+        let target_tokens = if let Some((prev_sig, prev_tok)) = cached.filter(|(s, _)| s == &tok_sig) {
+            prev_tok
+        } else {
+            let mut tt = if !self.state.settings.custom_skin_path.trim().is_empty()
+                || !matches!(
+                    self.state.settings.skin_id.as_str(),
+                    "" | "amber-dark" | "cnx"
+                )
+            {
+                ShellTokens::from_skin_and_path(
+                    &self.state.settings.skin_id,
+                    &self.state.settings.custom_skin_path,
+                )
+            } else {
+                ShellTokens::from_accent_and_mode(
+                    &self.state.settings.theme_accent,
+                    &self.state.settings.theme_mode,
+                    os_is_light,
+                )
+            };
+            if !self.state.settings.accent_color.trim().is_empty() {
+                tt.apply_accent_hex(&self.state.settings.accent_color);
+            }
+            ctx.data_mut(|d| d.insert_temp(tok_cache_id, (tok_sig, tt.clone())));
+            tt
+        };
+        self.tokens = target_tokens;
         let text_scale = (self.state.settings.text_scale_pct.clamp(80, 150) as f32) / 100.0;
         if (ctx.zoom_factor() - text_scale).abs() > 0.001 {
             ctx.set_zoom_factor(text_scale);
@@ -1938,12 +2146,15 @@ impl eframe::App for ValorShellApp {
                 std::thread::spawn(move || {
                     let srv = valor_core::settings::MediaServerConfig {
                         id,
+                        device_id: String::new(),
                         kind,
                         name,
                         base_url,
                         token,
                         user_id: String::new(),
                         username: user,
+                        password: pass.clone(),
+                        auto_sync: true,
                     };
                     match connect_and_browse_server(srv, &pass) {
                         Ok(msg) => {
@@ -2030,8 +2241,140 @@ impl eframe::App for ValorShellApp {
                     },
                 });
             }
-            ShellAction::LocateFolder(_) | ShellAction::None => {}
+            ShellAction::QuitApplication => {
+                self.valor_share.stop();
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            ShellAction::CastMedia(path) => {
+                self.state.cast_target_path = Some(path);
+                self.state.cast_target_start_secs = 0.0;
+                self.state.cast_modal_open = true;
+                self.cast.rescan();
+            }
+            ShellAction::ShufflePlay(paths) => {
+                if !paths.is_empty() {
+                    let _ = self.player.send(PlayerCommand::Open {
+                        paths,
+                        start_index: 0,
+                        start_position_secs: 0.0,
+                        origin: valor_player::OpenOrigin::default(),
+                    });
+                }
+            }
+            ShellAction::ToggleFavourite(key) => {
+                if !self.state.favourites.remove(&key) {
+                    self.state.favourites.insert(key);
+                }
+            }
+            ShellAction::ToggleSeriesReminder(key) => {
+                if !self.state.series_reminders.remove(&key) {
+                    self.state.series_reminders.insert(key);
+                }
+            }
+            ShellAction::SaveValorShareSettings | ShellAction::SaveTranscodeSettings => {
+                let _ = self.state.settings.save();
+            }
+            ShellAction::SyncAllServers => {
+                let servers = self.state.settings.media_servers.clone();
+                let tx = self.server_tx.clone();
+                std::thread::spawn(move || {
+                    for srv in servers {
+                        let pass = srv.password.clone();
+                        match connect_and_browse_server(srv, &pass) {
+                            Ok(msg) => {
+                                let _ = tx.send(msg);
+                            }
+                            Err(e) => {
+                                let _ = tx.send(ServerWorkerMsg::Error(e));
+                            }
+                        }
+                    }
+                });
+            }
+            ShellAction::DiscoverValorPeers => {
+                let port = self.state.settings.valor_share.port;
+                let peers = crate::valor_share::discover_valor_peers(
+                    std::time::Duration::from_millis(1200),
+                    &self.state.settings.valor_share.instance_id,
+                    port,
+                );
+                self.state.discovered_valor_peers = peers
+                    .into_iter()
+                    .map(|p| valor_ui::shell_state::DiscoveredValorPeer {
+                        device_id: p.device_id,
+                        name: p.name,
+                        base_url: p.base_url,
+                        open_count: p.open_count,
+                        protected_count: p.protected_count,
+                    })
+                    .collect();
+                self.state.network_scanning_lan = false;
+                self.state.network_lan_scan_done = true;
+            }
+            ShellAction::OpenDefaultAppsSettings => {
+                #[cfg(windows)]
+                {
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", "start", "ms-settings:defaultapps"])
+                        .spawn();
+                }
+            }
+            _ => {}
         }
+
+        // Process pending cast actions from UI
+        let cast_actions: Vec<_> = self.state.cast_actions.drain(..).collect();
+        for ca in cast_actions {
+            use valor_ui::cast_ui::CastUiAction;
+            match ca {
+                CastUiAction::Rescan => self.cast.rescan(),
+                CastUiAction::AddManual { ip, name, protocol } => {
+                    self.cast.add_manual_device(&ip, (!name.is_empty()).then_some(name), protocol);
+                }
+                CastUiAction::StartCast { device_id, path, start_secs } => {
+                    self.cast.start_cast(
+                        device_id,
+                        path,
+                        start_secs,
+                        self.state.settings.cast.clone(),
+                        self.state.settings.default_audio_lang.clone(),
+                        self.state.settings.default_sub_lang.clone(),
+                    );
+                }
+                CastUiAction::SwitchDevice { device_id } => {
+                    self.cast.switch_device(device_id, self.state.settings.cast.clone());
+                }
+                CastUiAction::TogglePlayPause => self.cast.toggle_play_pause(),
+                CastUiAction::Seek(s) => self.cast.seek(s),
+                CastUiAction::SetVolume(v) => self.cast.set_volume(v),
+                CastUiAction::ToggleMute => self.cast.toggle_mute(),
+                CastUiAction::ToggleLoop => self.cast.toggle_loop(),
+                CastUiAction::SelectAudio(idx) => {
+                    self.cast.select_audio(idx, self.state.settings.cast.clone());
+                }
+                CastUiAction::SelectSubtitle(idx) => {
+                    self.cast.select_subtitle(idx, self.state.settings.cast.clone());
+                }
+                CastUiAction::ContinueHere => {
+                    if let Some((path, pos)) = self.cast.disconnect() {
+                        let _ = self.player.send(PlayerCommand::Open {
+                            paths: vec![path],
+                            start_index: 0,
+                            start_position_secs: pos,
+                            origin: valor_player::OpenOrigin::default(),
+                        });
+                    }
+                }
+                CastUiAction::Disconnect => {
+                    let _ = self.cast.disconnect();
+                }
+                CastUiAction::SavePrefs => {
+                    let _ = self.state.settings.save();
+                }
+            }
+        }
+        self.state.cast_devices = self.cast.devices();
+        self.state.cast_snapshot = self.cast.snapshot();
 
         if let Some((kind, mut input_val)) = self.file_dialog.take() {
             let (title, hint, action_lbl) = match kind {
@@ -2856,11 +3199,202 @@ fn http_get_json_headers(url: &str, headers: &[(&str, &str)]) -> Result<serde_js
     serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid JSON from server: {e}"))
 }
 
+fn filter_lan_only_urls(urls: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for u in urls {
+        let host = u
+            .strip_prefix("http://")
+            .or_else(|| u.strip_prefix("https://"))
+            .unwrap_or(u)
+            .split(':')
+            .next()
+            .unwrap_or("");
+        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+            let o = ip.octets();
+            let is_lan = (o[0] == 192 && o[1] == 168)
+                || (o[0] == 10)
+                || (o[0] == 172 && (16..=31).contains(&o[1]));
+            if is_lan && !out.contains(u) {
+                out.push(u.clone());
+            }
+        }
+    }
+    out
+}
+
+fn connect_valor_peer(
+    srv: &mut valor_core::settings::MediaServerConfig,
+    password: &str,
+) -> Result<(Vec<valor_ui::shell_state::ServerLibraryItem>, Vec<valor_ui::shell_state::ServerMediaItem>), String> {
+    use base64::Engine;
+    use ring::{agreement, rand::SystemRandom};
+
+    let base = srv.base_url.trim_end_matches('/').to_string();
+    if let Ok(info) = http_get_json_headers(&format!("{base}/api/valor/info"), &[]) {
+        if let Some(did) = info.get("device_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            srv.device_id = did.to_string();
+        }
+        if srv.name.trim().is_empty() || srv.name == srv.base_url {
+            if let Some(n) = info.get("name").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                srv.name = n.to_string();
+            }
+        }
+    }
+
+    let hs = http_get_json_headers(&format!("{base}/api/valor/handshake"), &[])?;
+    let key_id = hs
+        .get("key_id")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing key_id from Valor peer handshake".to_string())?;
+    let srv_pub_b64 = hs
+        .get("server_pubkey")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Missing server_pubkey from Valor peer handshake".to_string())?;
+    let rng = SystemRandom::new();
+    let cli_priv = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng)
+        .map_err(|_| "Failed to generate client X25519 key".to_string())?;
+    let cli_pub = cli_priv
+        .compute_public_key()
+        .map_err(|_| "Failed to compute client public key".to_string())?;
+    let cli_pub_b64 = base64::engine::general_purpose::STANDARD.encode(cli_pub.as_ref());
+
+    let shared_key = crate::valor_share::derive_x25519_chacha_key(cli_priv, srv_pub_b64)?;
+    let creds = serde_json::json!({
+        "username": srv.username,
+        "password": password,
+    });
+    let creds_bytes = serde_json::to_vec(&creds).map_err(|e| e.to_string())?;
+    let (nonce, ciphertext) =
+        crate::valor_share::aead_seal(&shared_key, key_id.as_bytes(), &creds_bytes)?;
+
+    let auth_body = serde_json::json!({
+        "key_id": key_id,
+        "client_pubkey": cli_pub_b64,
+        "nonce": nonce,
+        "ciphertext": ciphertext,
+    });
+    let auth_resp = http_post_json_resp(&format!("{base}/api/valor/auth"), &auth_body, &[])
+        .ok_or_else(|| "Authentication request to Valor peer failed".to_string())?;
+
+    let auth_json: serde_json::Value = if auth_resp.get("encrypted").and_then(|v| v.as_bool()) == Some(true) {
+        let aad = auth_resp.get("aad").and_then(|v| v.as_str()).unwrap_or("");
+        let n = auth_resp.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+        let ct = auth_resp.get("ciphertext").and_then(|v| v.as_str()).unwrap_or("");
+        let pt = crate::valor_share::aead_open(&shared_key, aad.as_bytes(), n, ct)?;
+        serde_json::from_slice(&pt).map_err(|e| format!("Invalid decrypted auth payload: {e}"))?
+    } else {
+        auth_resp
+    };
+
+    if let Some(err) = auth_json.get("error").and_then(|v| v.as_str()) {
+        return Err(err.to_string());
+    }
+    let session_token = auth_json
+        .get("token")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "Valor peer did not return a session token".to_string())?
+        .to_string();
+    srv.token = session_token.clone();
+
+    let items_resp = http_get_json_headers(
+        &format!("{base}/api/valor/items"),
+        &[
+            ("X-Valor-Token", &session_token),
+            ("X-Valor-Enc", "chacha20-poly1305"),
+        ],
+    )?;
+
+    let catalog_json: serde_json::Value =
+        if items_resp.get("encrypted").and_then(|v| v.as_bool()) == Some(true) {
+            let n = items_resp.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+            let ct = items_resp.get("ciphertext").and_then(|v| v.as_str()).unwrap_or("");
+            let pt = crate::valor_share::aead_open(&shared_key, b"valor-items-v1", n, ct)?;
+            serde_json::from_slice(&pt).map_err(|e| format!("Invalid decrypted catalog: {e}"))?
+        } else {
+            items_resp
+        };
+
+    let raw_items = catalog_json
+        .get("items")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut items = Vec::with_capacity(raw_items.len());
+    let mut lib_names = std::collections::BTreeSet::new();
+    for val in raw_items {
+        let Ok(dto) = serde_json::from_value::<crate::valor_share::ValorRemoteItemDto>(val) else {
+            continue;
+        };
+        let lib_name = if dto.rule_label.trim().is_empty() {
+            "Shared Media".to_string()
+        } else {
+            dto.rule_label.clone()
+        };
+        lib_names.insert(lib_name.clone());
+        let stream_url = format!("{base}{}", dto.stream_path);
+        let thumb_url = (!dto.thumb_path.is_empty()).then(|| format!("{base}{}", dto.thumb_path));
+        items.push(valor_ui::shell_state::ServerMediaItem {
+            id: dto.fingerprint.clone(),
+            server_id: srv.id.clone(),
+            server_name: srv.name.clone(),
+            server_kind: "valor".to_string(),
+            lib_id: lib_name.clone(),
+            lib_name,
+            fingerprint: dto.fingerprint,
+            title: dto.title,
+            kind: dto.kind,
+            stream_url,
+            thumb_url,
+            year: dto.year,
+            duration_secs: dto.duration_secs,
+            size_bytes: dto.size_bytes,
+            width: dto.width,
+            height: dto.height,
+            video_codec: dto.video_codec,
+            audio_codec: dto.audio_codec,
+            series_name: dto.series_name,
+            season_number: dto.season_number,
+            episode_number: dto.episode_number,
+            resolutions: Vec::new(),
+        });
+    }
+
+    let libs: Vec<valor_ui::shell_state::ServerLibraryItem> = if lib_names.is_empty() {
+        vec![valor_ui::shell_state::ServerLibraryItem {
+            id: "Shared Media".to_string(),
+            name: "Shared Media".to_string(),
+            kind: "mixed".to_string(),
+        }]
+    } else {
+        lib_names
+            .into_iter()
+            .map(|name| valor_ui::shell_state::ServerLibraryItem {
+                id: name.clone(),
+                name,
+                kind: "mixed".to_string(),
+            })
+            .collect()
+    };
+
+    Ok((libs, items))
+}
+
 fn connect_and_browse_server(
     mut srv: valor_core::settings::MediaServerConfig,
     password: &str,
 ) -> Result<ServerWorkerMsg, String> {
     let base = srv.base_url.trim_end_matches('/').to_string();
+    if srv.kind == "valor" {
+        let (libs, items) = connect_valor_peer(&mut srv, password)?;
+        let first_lib_id = libs.first().map(|l| l.id.clone());
+        return Ok(ServerWorkerMsg::Connected {
+            server: srv,
+            libs,
+            first_lib_id,
+            items,
+        });
+    }
     if srv.kind == "plex" {
         if srv.token.trim().is_empty() {
             return Err("Plex requires an X-Plex-Token.".to_string());
@@ -2978,6 +3512,12 @@ fn fetch_server_library_items(
     lib_id: &str,
 ) -> Result<Vec<valor_ui::shell_state::ServerMediaItem>, String> {
     let base = srv.base_url.trim_end_matches('/');
+    if srv.kind == "valor" {
+        let mut cloned = srv.clone();
+        let pass = cloned.password.clone();
+        let (_, items) = connect_valor_peer(&mut cloned, &pass)?;
+        return Ok(items);
+    }
     if srv.kind == "plex" {
         let url = format!("{base}/library/sections/{lib_id}/all?X-Plex-Token={}", srv.token);
         let res = http_get_json_headers(
@@ -3013,12 +3553,28 @@ fn fetch_server_library_items(
             if let Some(pk) = part_key {
                 let stream_url = format!("{base}{pk}?X-Plex-Token={}", srv.token);
                 items.push(valor_ui::shell_state::ServerMediaItem {
-                    id,
+                    id: id.clone(),
+                    server_id: srv.id.clone(),
+                    server_name: srv.name.clone(),
+                    server_kind: srv.kind.clone(),
+                    lib_id: lib_id.to_string(),
+                    lib_name: String::new(),
+                    fingerprint: format!("plex:{}:{}", srv.id, id),
                     title,
                     kind,
                     stream_url,
+                    thumb_url: None,
                     year,
                     duration_secs,
+                    size_bytes: 0,
+                    width: None,
+                    height: None,
+                    video_codec: None,
+                    audio_codec: None,
+                    series_name: None,
+                    season_number: None,
+                    episode_number: None,
+                    resolutions: Vec::new(),
                 });
             }
         }
@@ -3076,13 +3632,31 @@ fn fetch_server_library_items(
             "{base}/Videos/{id}/stream?static=true&MediaSourceId={source_id}&api_key={}",
             srv.token
         );
+        let s_num = it.get("ParentIndexNumber").and_then(|v| v.as_u64()).map(|n| n as u32);
+        let e_num = it.get("IndexNumber").and_then(|v| v.as_u64()).map(|n| n as u32);
         out.push(valor_ui::shell_state::ServerMediaItem {
-            id,
+            id: id.clone(),
+            server_id: srv.id.clone(),
+            server_name: srv.name.clone(),
+            server_kind: srv.kind.clone(),
+            lib_id: lib_id.to_string(),
+            lib_name: String::new(),
+            fingerprint: format!("jellyfin:{}:{}", srv.id, id),
             title,
             kind,
             stream_url,
+            thumb_url: None,
             year,
             duration_secs,
+            size_bytes: 0,
+            width: None,
+            height: None,
+            video_codec: None,
+            audio_codec: None,
+            series_name: series_name.map(str::to_string),
+            season_number: s_num,
+            episode_number: e_num,
+            resolutions: Vec::new(),
         });
     }
     Ok(out)

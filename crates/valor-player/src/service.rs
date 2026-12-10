@@ -1,8 +1,8 @@
-//! Main-thread libmpv owner with an egui Glow render-context bridge.
 
 use crate::{
     queue::{PlaybackQueue, QueueItem},
-    PlaybackState, PlayerCommand, PlayerEvent, PlayerQueueEntry, PlayerSnapshot, SharedSnapshot,
+    PlaybackState, PlayerAudioDevice, PlayerCommand, PlayerEvent, PlayerQueueEntry,
+    PlayerSnapshot, SharedSnapshot,
 };
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use libmpv2::{events::Event, Format, Mpv};
@@ -28,15 +28,14 @@ struct SeekCoalesceSlot {
     shutdown: bool,
 }
 
-/// Owns every libmpv call on the app's UI/render thread.
 pub struct PlayerService {
     core: Arc<Mutex<PlayerCore>>,
     events: Receiver<PlayerEvent>,
     snapshot: SharedSnapshot,
     seek_slot: Arc<(StdMutex<SeekCoalesceSlot>, Condvar)>,
+    seek_guard: Arc<Mutex<Option<(u64, f64, Instant)>>>,
 }
 
-/// Cloneable bridge used only by the egui Glow paint callback.
 #[derive(Clone)]
 pub struct RenderBridge {
     core: Arc<Mutex<PlayerCore>>,
@@ -55,14 +54,18 @@ struct PlayerCore {
     last_tracks: Instant,
     last_picture: (i32, i32, i32, i32, i32, i32, bool, i32),
     dovi_filter_applied: bool,
+    preferred_audio_lang: String,
+    preferred_sub_lang: String,
+    subtitles_enabled: bool,
+    preferred_audio_device: String,
+    last_audio_devices: Instant,
+    auto_sub_resolved_path: Option<PathBuf>,
+    seek_guard: Arc<Mutex<Option<(u64, f64, Instant)>>>,
 }
 
-// The only cross-thread visibility is through the Glow callback wrapper. egui_glow
-// invokes callbacks synchronously on the same UI/render thread that owns PlayerCore.
 unsafe impl Send for PlayerCore {}
 
 impl PlayerService {
-    /// Initializes libmpv; render context creation waits until the first GL paint.
     pub fn spawn(_repaint: Option<Sender<()>>) -> Self {
         let (event_tx, events) = unbounded();
         let snapshot = Arc::new(RwLock::new(PlayerSnapshot::default()));
@@ -77,7 +80,6 @@ impl PlayerService {
             let _ = init.set_option("fbo-format", "rgba16f");
             let _ = init.set_option("demuxer-max-bytes", "300MiB");
             let _ = init.set_option("demuxer-max-back-bytes", "100MiB");
-            // CnX-style scaling, anti-ringing, debanding & dithering
             let _ = init.set_option("scale", "spline36");
             let _ = init.set_option("dscale", "mitchell");
             let _ = init.set_option("scale-antiring", 0.7_f64);
@@ -85,7 +87,6 @@ impl PlayerService {
             let _ = init.set_option("deband", "yes");
             let _ = init.set_option("dither-depth", "auto");
             let _ = init.set_option("dither", "fruit");
-            // CnX-style HDR tone-mapping & colorspace pipeline
             let _ = init.set_option("tone-mapping", "bt.2446a");
             let _ = init.set_option("hdr-compute-peak", "yes");
             let _ = init.set_option("hdr-contrast-recovery", 0.3_f64);
@@ -110,9 +111,18 @@ impl PlayerService {
             let _ = init.set_option("embeddedfonts", "yes");
             let _ = init.set_option("sub-font-provider", "auto");
             let _ = init.set_option("sub-ass-force-margins", "yes");
-            let _ = init.set_option("sub-use-margins", "no");
+            let _ = init.set_option("sub-use-margins", "yes");
+            let _ = init.set_option("sub-margin-y", 106_i64);
+            let _ = init.set_option("sub-pos", 100_i64);
+            let _ = init.set_option("stop-screensaver", "yes");
             let _ = init.set_option("video-sync", "audio");
             let _ = init.set_option("cache", "yes");
+            let _ = init.set_option("cache-pause", "no");
+            let _ = init.set_option("cache-pause-initial", "no");
+            let _ = init.set_option("demuxer-readahead-secs", 20.0_f64);
+            let _ = init.set_option("audio-buffer", 0.2_f64);
+            let _ = init.set_option("hr-seek", "no");
+            let _ = init.set_option("hr-seek-framedrop", "yes");
             Ok(())
         });
         let mpv = match mpv {
@@ -128,6 +138,22 @@ impl PlayerService {
                 None
             }
         };
+        let mut initial_devices = Vec::new();
+        let mut initial_device = "auto".to_string();
+        if let Some(ref m) = mpv {
+            initial_devices = read_audio_devices(m);
+            if let Ok(cur) = m.get_property::<String>("audio-device") {
+                if !cur.trim().is_empty() {
+                    initial_device = cur;
+                }
+            }
+        }
+        {
+            let mut snap = snapshot.write();
+            snap.audio_devices = initial_devices;
+            snap.audio_device = initial_device;
+        }
+        let seek_guard = Arc::new(Mutex::new(None));
         let core = PlayerCore {
             mpv,
             render_context: None,
@@ -141,6 +167,13 @@ impl PlayerService {
             last_tracks: Instant::now(),
             last_picture: (0, 0, 0, 0, 0, 0, true, 0),
             dovi_filter_applied: false,
+            preferred_audio_lang: "eng".to_string(),
+            preferred_sub_lang: "eng".to_string(),
+            subtitles_enabled: true,
+            preferred_audio_device: "auto".to_string(),
+            last_audio_devices: Instant::now(),
+            auto_sub_resolved_path: None,
+            seek_guard: Arc::clone(&seek_guard),
         };
         let core = Arc::new(Mutex::new(core));
         let seek_slot = Arc::new((StdMutex::new(SeekCoalesceSlot::default()), Condvar::new()));
@@ -185,57 +218,62 @@ impl PlayerService {
             events,
             snapshot,
             seek_slot,
+            seek_guard,
         }
     }
 
     pub fn send(&self, command: PlayerCommand) -> Result<(), String> {
         match command {
             PlayerCommand::Seek { token, seconds, exact } => {
-                {
+                let target = {
                     let mut snap = self.snapshot.write();
                     if snap.token == token {
                         let dur = snap.duration_secs.max(0.0);
                         let clamped = seconds.max(0.0);
-                        snap.position_secs = if dur > 0.0 { clamped.min(dur) } else { clamped };
+                        let target = if dur > 0.0 { clamped.min(dur) } else { clamped };
+                        snap.position_secs = target;
+                        target
                     } else {
                         return Ok(());
                     }
-                }
+                };
+                *self.seek_guard.lock() = Some((token, target, Instant::now()));
                 let (lock, cv) = &*self.seek_slot;
                 if let Ok(mut guard) = lock.lock() {
-                    guard.pending = Some((token, PendingSeekTarget::Absolute { seconds, exact }));
+                    guard.pending = Some((token, PendingSeekTarget::Absolute { seconds: target, exact }));
                     cv.notify_one();
                 }
                 Ok(())
             }
             PlayerCommand::SeekRel { token, seconds } => {
-                {
+                let target = {
                     let mut snap = self.snapshot.write();
                     if snap.token == token {
                         let dur = snap.duration_secs.max(0.0);
-                        let target = (snap.position_secs + seconds).max(0.0);
-                        snap.position_secs = if dur > 0.0 { target.min(dur) } else { target };
+                        let base = self
+                            .seek_guard
+                            .lock()
+                            .filter(|(gt, _, ts)| *gt == token && ts.elapsed().as_millis() < 1200)
+                            .map(|(_, pos, _)| pos)
+                            .unwrap_or(snap.position_secs);
+                        let clamped = (base + seconds).max(0.0);
+                        let target = if dur > 0.0 { clamped.min(dur) } else { clamped };
+                        snap.position_secs = target;
+                        target
                     } else {
                         return Ok(());
                     }
-                }
+                };
+                *self.seek_guard.lock() = Some((token, target, Instant::now()));
                 let (lock, cv) = &*self.seek_slot;
                 if let Ok(mut guard) = lock.lock() {
-                    let merged = match guard.pending {
-                        Some((t, PendingSeekTarget::Relative { seconds: prev })) if t == token => {
-                            PendingSeekTarget::Relative { seconds: prev + seconds }
-                        }
-                        Some((t, PendingSeekTarget::Absolute { seconds: prev, exact })) if t == token => {
-                            PendingSeekTarget::Absolute { seconds: (prev + seconds).max(0.0), exact }
-                        }
-                        _ => PendingSeekTarget::Relative { seconds },
-                    };
-                    guard.pending = Some((token, merged));
+                    guard.pending = Some((token, PendingSeekTarget::Absolute { seconds: target, exact: false }));
                     cv.notify_one();
                 }
                 Ok(())
             }
             PlayerCommand::Open { .. } | PlayerCommand::Stop { .. } | PlayerCommand::Shutdown => {
+                *self.seek_guard.lock() = None;
                 let (lock, cv) = &*self.seek_slot;
                 if let Ok(mut guard) = lock.lock() {
                     guard.pending = None;
@@ -250,7 +288,6 @@ impl PlayerService {
         }
     }
 
-    /// Advances libmpv's nonblocking event queue and refreshes the UI snapshot.
     pub fn pump(&self) {
         self.core.lock().pump();
     }
@@ -263,7 +300,26 @@ impl PlayerService {
         Arc::clone(&self.snapshot)
     }
 
-    /// Save the currently decoded video frame for the library poster cache.
+    pub fn audio_devices(&self) -> (Vec<PlayerAudioDevice>, String) {
+        let mut core = self.core.lock();
+        if let Some(ref mpv) = core.mpv {
+            let devs = read_audio_devices(mpv);
+            let cur = mpv
+                .get_property::<String>("audio-device")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| core.preferred_audio_device.clone());
+            let mut snap = core.snapshot.write();
+            if !devs.is_empty() {
+                snap.audio_devices = devs.clone();
+            }
+            snap.audio_device = cur.clone();
+            return (snap.audio_devices.clone(), cur);
+        }
+        let snap = core.snapshot.read();
+        (snap.audio_devices.clone(), snap.audio_device.clone())
+    }
+
     pub fn save_video_thumbnail(&self, path: &std::path::Path) -> Result<(), String> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -281,7 +337,6 @@ impl PlayerService {
         }
     }
 
-    /// Eagerly creates the mpv GL render context if an OpenGL context is active on this thread.
     pub fn ensure_render_context(&self) -> Result<(), String> {
         self.core.lock().ensure_render_context()
     }
@@ -304,7 +359,6 @@ impl Drop for PlayerService {
 }
 
 impl RenderBridge {
-    /// Draws a frame into egui's currently bound framebuffer. Called from Glow paint only.
     pub fn render_frame(&self, fbo: i32, width: i32, height: i32) -> Result<(), String> {
         if width <= 0 || height <= 0 {
             return Ok(());
@@ -326,6 +380,21 @@ impl PlayerCore {
             return Ok(());
         }
         let active_token = self.snapshot.read().token;
+        let queue_changed = matches!(
+            command,
+            PlayerCommand::Open { .. }
+                | PlayerCommand::Stop { .. }
+                | PlayerCommand::Next { .. }
+                | PlayerCommand::Prev { .. }
+                | PlayerCommand::JumpTo { .. }
+                | PlayerCommand::JumpToQueue { .. }
+                | PlayerCommand::Enqueue { .. }
+                | PlayerCommand::ClearQueue { .. }
+                | PlayerCommand::RemoveQueueItem { .. }
+                | PlayerCommand::MoveQueueItem { .. }
+                | PlayerCommand::SetShuffle { .. }
+                | PlayerCommand::SetRepeat { .. }
+        );
         match command {
             PlayerCommand::Open {
                 paths,
@@ -356,7 +425,7 @@ impl PlayerCore {
                     })
                     .collect();
                 self.queue.replace(queue_items, start_index);
-                if !path.is_file() {
+                if !is_remote_stream_path(&path) && !path.is_file() {
                     self.active_path = Some(path.clone());
                     let title = path
                         .file_name()
@@ -377,6 +446,11 @@ impl PlayerCore {
                     });
                 } else {
                     self.pending_seek_secs = start_position_secs.max(0.0);
+                    self.auto_sub_resolved_path = None;
+                    let audio_lang = self.preferred_audio_lang.clone();
+                    let sub_lang = self.preferred_sub_lang.clone();
+                    let subs_on = self.subtitles_enabled;
+                    let audio_dev = self.preferred_audio_device.clone();
                     let PlayerCore {
                         mpv,
                         active_path,
@@ -392,6 +466,10 @@ impl PlayerCore {
                             event_tx,
                             self.token,
                             path.clone(),
+                            &audio_lang,
+                            &sub_lang,
+                            subs_on,
+                            &audio_dev,
                         ),
                         None => Err("libmpv is unavailable".to_owned()),
                     };
@@ -494,18 +572,26 @@ impl PlayerCore {
                 .mpv()?
                 .command("frame-back-step", &[])
                 .map_err(|e| e.to_string())?,
-            PlayerCommand::SetSpeed { token, speed } if token == active_token => self
-                .mpv()?
-                .set_property("speed", speed.clamp(0.1, 4.0))
-                .map_err(|e| e.to_string())?,
-            PlayerCommand::SetVolume { token, volume } if token == active_token => self
-                .mpv()?
-                .set_property("volume", volume.clamp(0.0, 100.0))
-                .map_err(|e| e.to_string())?,
-            PlayerCommand::SetMute { token, muted } if token == active_token => self
-                .mpv()?
-                .set_property("mute", muted)
-                .map_err(|e| e.to_string())?,
+            PlayerCommand::SetSpeed { token, speed } if token == active_token => {
+                let s = speed.clamp(0.1, 4.0);
+                self.mpv()?
+                    .set_property("speed", s)
+                    .map_err(|e| e.to_string())?;
+                self.snapshot.write().speed = s;
+            }
+            PlayerCommand::SetVolume { token, volume } if token == active_token => {
+                let v = volume.clamp(0.0, 100.0);
+                self.mpv()?
+                    .set_property("volume", v)
+                    .map_err(|e| e.to_string())?;
+                self.snapshot.write().volume = v;
+            }
+            PlayerCommand::SetMute { token, muted } if token == active_token => {
+                self.mpv()?
+                    .set_property("mute", muted)
+                    .map_err(|e| e.to_string())?;
+                self.snapshot.write().muted = muted;
+            }
             PlayerCommand::SetAudioOnly { token, enabled } if token == active_token => self
                 .mpv()?
                 .set_property("vid", if enabled { "no" } else { "auto" })
@@ -524,6 +610,9 @@ impl PlayerCore {
                     "sub" => "sid",
                     _ => return Ok(()),
                 };
+                if property == "sid" {
+                    self.auto_sub_resolved_path = self.active_path.clone();
+                }
                 let mpv = self.mpv()?;
                 if property == "sid" {
                     let _ = mpv.set_property("sub-visibility", true);
@@ -531,11 +620,25 @@ impl PlayerCore {
                 let _ = mpv
                     .set_property(property, id as i64)
                     .or_else(|_| mpv.set_property(property, id.to_string()));
+                let mut snap = self.snapshot.write();
+                for t in &mut snap.tracks {
+                    if t.kind == kind {
+                        t.selected = t.id == id;
+                    }
+                }
             }
-            PlayerCommand::DisableSubtitles { token } if token == active_token => self
-                .mpv()?
-                .set_property("sid", "no")
-                .map_err(|e| e.to_string())?,
+            PlayerCommand::DisableSubtitles { token } if token == active_token => {
+                self.auto_sub_resolved_path = self.active_path.clone();
+                self.mpv()?
+                    .set_property("sid", "no")
+                    .map_err(|e| e.to_string())?;
+                let mut snap = self.snapshot.write();
+                for t in &mut snap.tracks {
+                    if t.kind == "sub" {
+                        t.selected = false;
+                    }
+                }
+            }
             PlayerCommand::LoadSubtitle { token, path } if token == active_token => self
                 .mpv()?
                 .command("sub-add", &[&path.to_string_lossy(), "select"])
@@ -772,6 +875,51 @@ impl PlayerCore {
                     }
                 }
             }
+            PlayerCommand::SetCrop { token, crop } if token == active_token => {
+                let (vw, vh) = {
+                    let s = self.snapshot.read();
+                    (s.video_width, s.video_height)
+                };
+                if let Ok(mpv) = self.mpv() {
+                    let _ = mpv.set_property("video-crop", "");
+                    let _ = mpv.set_property("video-aspect-override", "-1");
+                    let _ = mpv.set_property("panscan", 0.0_f64);
+                    let target_ratio = match crop.as_str() {
+                        "fill" => {
+                            let _ = mpv.set_property("panscan", 1.0_f64);
+                            None
+                        }
+                        "16:9" => Some(16.0_f64 / 9.0),
+                        "21:9" => Some(21.0_f64 / 9.0),
+                        "2.39:1" => Some(2.39_f64),
+                        "4:3" => Some(4.0_f64 / 3.0),
+                        "1:1" => Some(1.0_f64),
+                        _ => None,
+                    };
+                    if let Some(r) = target_ratio {
+                        if vw > 16 && vh > 16 {
+                            let src_w = vw as f64;
+                            let src_h = vh as f64;
+                            let (cw, ch) = if src_w / src_h > r {
+                                (((src_h * r).round() as i64).min(vw), vh)
+                            } else {
+                                (vw, ((src_w / r).round() as i64).min(vh))
+                            };
+                            let cw = (cw & !1).max(16);
+                            let ch = (ch & !1).max(16);
+                            let x = (vw - cw).max(0) / 2;
+                            let y = (vh - ch).max(0) / 2;
+                            let spec = format!("{cw}x{ch}+{x}+{y}");
+                            if mpv.set_property("video-crop", spec.as_str()).is_err() {
+                                let _ = mpv.set_property("video-aspect-override", format!("{r:.4}").as_str());
+                            }
+                        } else {
+                            let _ = mpv.set_property("panscan", 1.0_f64);
+                        }
+                    }
+                    self.snapshot.write().zoom_to_fill = crop == "fill";
+                }
+            }
             PlayerCommand::SetAudioDownmix { token, mode } if token == active_token => {
                 if let Ok(mpv) = self.mpv() {
                     let ch = match mode.as_str() {
@@ -791,6 +939,46 @@ impl PlayerCore {
                 if let Ok(mpv) = self.mpv() {
                     let _ = mpv.set_property("sub-margin-y", margin_y.clamp(0, 300));
                 }
+            }
+            PlayerCommand::SetAudioDevice { token, device }
+                if token == active_token || token == 0 =>
+            {
+                let target = if device.trim().is_empty() {
+                    "auto".to_string()
+                } else {
+                    device
+                };
+                self.preferred_audio_device = target.clone();
+                if let Ok(mpv) = self.mpv() {
+                    let _ = mpv.set_property("audio-device", target.as_str());
+                }
+                self.snapshot.write().audio_device = target;
+            }
+            PlayerCommand::SetTrackPreferences {
+                default_audio_lang,
+                default_sub_lang,
+                subtitles_enabled,
+                audio_device,
+            } => {
+                self.preferred_audio_lang = default_audio_lang.clone();
+                self.preferred_sub_lang = default_sub_lang.clone();
+                self.subtitles_enabled = subtitles_enabled;
+                let dev = if audio_device.trim().is_empty() {
+                    "auto".to_string()
+                } else {
+                    audio_device
+                };
+                self.preferred_audio_device = dev.clone();
+                if let Ok(mpv) = self.mpv() {
+                    apply_track_preferences_to_mpv(
+                        mpv,
+                        &default_audio_lang,
+                        &default_sub_lang,
+                        subtitles_enabled,
+                        &dev,
+                    );
+                }
+                self.snapshot.write().audio_device = dev;
             }
             PlayerCommand::Next { token } if token == active_token => {
                 let path = self.queue.advance_next();
@@ -891,12 +1079,16 @@ impl PlayerCore {
             | PlayerCommand::SetViewingOptions { .. }
             | PlayerCommand::SetEqualizer { .. }
             | PlayerCommand::SetHdrToneMapping { .. }
+            | PlayerCommand::SetCrop { .. }
             | PlayerCommand::SetAudioDownmix { .. }
             | PlayerCommand::SetKeepAspect { .. }
-            | PlayerCommand::SetSubMarginY { .. } => {}
+            | PlayerCommand::SetSubMarginY { .. }
+            | PlayerCommand::SetAudioDevice { .. } => {}
             PlayerCommand::Shutdown => {}
         }
-        self.publish_queue();
+        if queue_changed {
+            self.publish_queue();
+        }
         Ok(())
     }
 
@@ -904,6 +1096,11 @@ impl PlayerCore {
         if let Some(path) = path {
             let _ = self.ensure_render_context();
             self.pending_seek_secs = 0.0;
+            self.auto_sub_resolved_path = None;
+            let audio_lang = self.preferred_audio_lang.clone();
+            let sub_lang = self.preferred_sub_lang.clone();
+            let subs_on = self.subtitles_enabled;
+            let audio_dev = self.preferred_audio_device.clone();
             let PlayerCore {
                 mpv,
                 active_path,
@@ -919,6 +1116,10 @@ impl PlayerCore {
                 event_tx,
                 token,
                 path,
+                &audio_lang,
+                &sub_lang,
+                subs_on,
+                &audio_dev,
             )?;
         } else {
             *self.snapshot.write() = PlayerSnapshot {
@@ -1048,51 +1249,74 @@ impl PlayerCore {
         if self.last_snapshot.elapsed().as_millis() >= 34 {
             if let Some(mpv) = self.mpv.as_mut() {
                 if let Ok(value) = mpv.get_property::<f64>("time-pos") {
-                    self.snapshot.write().position_secs = value;
+                    let is_seeking_prop = mpv.get_property::<bool>("seeking").unwrap_or(false);
+                    let hold_guard = {
+                        let mut guard = self.seek_guard.lock();
+                        if let Some((gtok, gpos, gt)) = *guard {
+                            if gtok == self.token && gt.elapsed().as_millis() < 900 {
+                                if is_seeking_prop || (value - gpos).abs() > 1.75 {
+                                    true
+                                } else {
+                                    *guard = None;
+                                    false
+                                }
+                            } else {
+                                *guard = None;
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if !hold_guard {
+                        self.snapshot.write().position_secs = value;
+                    }
                 }
                 if let Ok(value) = mpv.get_property::<f64>("duration") {
                     self.snapshot.write().duration_secs = value;
                 }
-                if let Ok(gamma) = mpv.get_property::<String>("video-params/gamma") {
-                    let is_hdr = matches!(gamma.as_str(), "pq" | "hlg" | "st2084" | "smpte2084" | "arib-std-b67");
-                    self.snapshot.write().is_hdr = is_hdr;
-                }
-                let cm = mpv.get_property::<String>("video-params/colormatrix").unwrap_or_default();
-                let dv_prof = mpv.get_property::<i64>("video-params/dolby-vision-profile").unwrap_or(0);
-                if (cm == "dolbyvision" || dv_prof > 0) && !self.dovi_filter_applied {
-                    self.dovi_filter_applied = true;
-                    let _ = mpv.set_property("hwdec", "auto-copy");
-                    let _ = mpv.set_property("deband", "no");
-                    let _ = mpv.set_property("scale", "bilinear");
-                    let _ = mpv.command("vf", &["remove", "@dovi"]);
-                    let _ = mpv.command(
-                        "vf",
-                        &[
-                            "add",
-                            "@dovi:libplacebo=apply_dolbyvision=true:tonemapping=bt.2446a:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=nv12:dithering=none:upscaler=bilinear:downscaler=bilinear",
-                        ],
-                    );
-                    self.snapshot.write().is_dolby_vision = true;
-                }
-                if let Ok(codec) = mpv.get_property::<String>("video-codec") {
-                    self.snapshot.write().video_codec = Some(codec);
-                }
-                if let (Ok(w), Ok(h)) = (mpv.get_property::<i64>("width"), mpv.get_property::<i64>("height")) {
-                    let mut snap = self.snapshot.write();
-                    snap.video_width = w;
-                    snap.video_height = h;
-                }
-                if let Ok(fps) = mpv.get_property::<f64>("container-fps") {
-                    self.snapshot.write().video_fps = fps;
-                }
-                if let Ok(pix) = mpv.get_property::<String>("video-params/pixelformat") {
-                    let is_10bit = pix.contains("p010") || pix.contains("p10") || pix.contains("10le") || pix.contains("10be");
-                    let mut snap = self.snapshot.write();
-                    snap.is_10bit = is_10bit;
-                    snap.pixel_format = Some(pix);
-                }
-                if let Ok(hw) = mpv.get_property::<String>("hwdec-current") {
-                    self.snapshot.write().hwdec_current = if hw.is_empty() || hw == "no" { None } else { Some(hw) };
+                if self.last_tracks.elapsed().as_millis() >= 250 {
+                    if let Ok(gamma) = mpv.get_property::<String>("video-params/gamma") {
+                        let is_hdr = matches!(gamma.as_str(), "pq" | "hlg" | "st2084" | "smpte2084" | "arib-std-b67");
+                        self.snapshot.write().is_hdr = is_hdr;
+                    }
+                    let cm = mpv.get_property::<String>("video-params/colormatrix").unwrap_or_default();
+                    let dv_prof = mpv.get_property::<i64>("video-params/dolby-vision-profile").unwrap_or(0);
+                    if (cm == "dolbyvision" || dv_prof > 0) && !self.dovi_filter_applied {
+                        self.dovi_filter_applied = true;
+                        let _ = mpv.set_property("hwdec", "auto-copy");
+                        let _ = mpv.set_property("deband", "no");
+                        let _ = mpv.set_property("scale", "bilinear");
+                        let _ = mpv.command("vf", &["remove", "@dovi"]);
+                        let _ = mpv.command(
+                            "vf",
+                            &[
+                                "add",
+                                "@dovi:libplacebo=apply_dolbyvision=true:tonemapping=bt.2446a:gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:format=nv12:dithering=none:upscaler=bilinear:downscaler=bilinear",
+                            ],
+                        );
+                        self.snapshot.write().is_dolby_vision = true;
+                    }
+                    if let Ok(codec) = mpv.get_property::<String>("video-codec") {
+                        self.snapshot.write().video_codec = Some(codec);
+                    }
+                    if let (Ok(w), Ok(h)) = (mpv.get_property::<i64>("width"), mpv.get_property::<i64>("height")) {
+                        let mut snap = self.snapshot.write();
+                        snap.video_width = w;
+                        snap.video_height = h;
+                    }
+                    if let Ok(fps) = mpv.get_property::<f64>("container-fps") {
+                        self.snapshot.write().video_fps = fps;
+                    }
+                    if let Ok(pix) = mpv.get_property::<String>("video-params/pixelformat") {
+                        let is_10bit = pix.contains("p010") || pix.contains("p10") || pix.contains("10le") || pix.contains("10be");
+                        let mut snap = self.snapshot.write();
+                        snap.is_10bit = is_10bit;
+                        snap.pixel_format = Some(pix);
+                    }
+                    if let Ok(hw) = mpv.get_property::<String>("hwdec-current") {
+                        self.snapshot.write().hwdec_current = if hw.is_empty() || hw == "no" { None } else { Some(hw) };
+                    }
                 }
                 if let Ok(value) = mpv.get_property::<f64>("volume") {
                     self.snapshot.write().volume = value;
@@ -1114,30 +1338,52 @@ impl PlayerCore {
                 if self.last_tracks.elapsed().as_millis() >= 250 {
                     let mut tracks = read_tracks(mpv);
                     let sub_tracks: Vec<_> = tracks.iter().filter(|t| t.kind == "sub").cloned().collect();
-                    if !sub_tracks.is_empty() && !sub_tracks.iter().any(|t| t.selected) {
-                        // Auto-select preferred subtitle (English / default or first available)
-                        let pick = sub_tracks
-                            .iter()
-                            .find(|t| {
-                                t.is_default
-                                    || t.language.as_deref().is_some_and(|l| {
-                                        let lower = l.to_lowercase();
-                                        lower.contains("en") || lower.contains("eng")
-                                    })
-                            })
-                            .or_else(|| sub_tracks.first())
-                            .map(|t| t.id);
-                        if let Some(target_id) = pick {
-                            let _ = mpv.set_property("sid", target_id.to_string());
+                    let allow_auto_sub =
+                        self.subtitles_enabled && !self.preferred_sub_lang.eq_ignore_ascii_case("off");
+                    let not_resolved_yet = self.auto_sub_resolved_path != self.active_path;
+                    if not_resolved_yet && !sub_tracks.is_empty() {
+                        if allow_auto_sub {
+                            let target_id = if !sub_tracks.iter().any(|t| t.selected) {
+                                pick_preferred_sub_track(&sub_tracks, &self.preferred_sub_lang)
+                            } else {
+                                None
+                            };
+                            if let Some(id) = target_id {
+                                let _ = mpv.set_property("sub-visibility", true);
+                                let _ = mpv.set_property("sid", id.to_string());
+                                for t in &mut tracks {
+                                    if t.kind == "sub" {
+                                        t.selected = t.id == id;
+                                    }
+                                }
+                            }
+                        } else {
+                            let _ = mpv.set_property("sub-visibility", false);
+                            let _ = mpv.set_property("sid", "no");
                             for t in &mut tracks {
                                 if t.kind == "sub" {
-                                    t.selected = t.id == target_id;
+                                    t.selected = false;
                                 }
                             }
                         }
+                        self.auto_sub_resolved_path = self.active_path.clone();
                     }
                     self.snapshot.write().tracks = tracks;
                     self.last_tracks = Instant::now();
+                }
+                if self.last_audio_devices.elapsed().as_millis() >= 5000 {
+                    let devs = read_audio_devices(mpv);
+                    let cur = mpv
+                        .get_property::<String>("audio-device")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| self.preferred_audio_device.clone());
+                    let mut snap = self.snapshot.write();
+                    if !devs.is_empty() {
+                        snap.audio_devices = devs;
+                    }
+                    snap.audio_device = cur;
+                    self.last_audio_devices = Instant::now();
                 }
             }
             let state = self.snapshot.read().clone();
@@ -1207,9 +1453,12 @@ impl PlayerCore {
         let _ = mpv.set_property("hr-seek", "no");
         let _ = mpv.set_property("hr-seek-framedrop", "yes");
         let _ = mpv.set_property("cache", "yes");
+        let _ = mpv.set_property("cache-pause", "no");
+        let _ = mpv.set_property("cache-pause-initial", "no");
+        let _ = mpv.set_property("demuxer-readahead-secs", 20.0_f64);
         let _ = mpv.set_property("demuxer-seekable-cache", "yes");
-        let _ = mpv.set_property("demuxer-max-bytes", "150MiB");
-        let _ = mpv.set_property("demuxer-max-back-bytes", "75MiB");
+        let _ = mpv.set_property("demuxer-max-bytes", "300MiB");
+        let _ = mpv.set_property("demuxer-max-back-bytes", "100MiB");
         self.render_context = NonNull::new(context);
         Ok(())
     }
@@ -1492,6 +1741,160 @@ impl Drop for PlayerCore {
     }
 }
 
+fn expand_lang_list(code: &str) -> String {
+    let trimmed = code.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        return String::new();
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "eng" | "en" | "english" => "eng,en,English".to_string(),
+        "hin" | "hi" | "hindi" => "hin,hi,Hindi".to_string(),
+        "jpn" | "ja" | "japanese" => "jpn,ja,Japanese".to_string(),
+        "kor" | "ko" | "korean" => "kor,ko,Korean".to_string(),
+        "spa" | "es" | "spanish" => "spa,es,Spanish".to_string(),
+        "fre" | "fra" | "fr" | "french" => "fre,fra,fr,French".to_string(),
+        "ger" | "deu" | "de" | "german" => "ger,deu,de,German".to_string(),
+        "por" | "pt" | "portuguese" => "por,pt,Portuguese".to_string(),
+        "ita" | "it" | "italian" => "ita,it,Italian".to_string(),
+        "chi" | "zho" | "zh" | "chinese" => "chi,zho,zh,Chinese".to_string(),
+        "ara" | "ar" | "arabic" => "ara,ar,Arabic".to_string(),
+        _ => trimmed.to_string(),
+    }
+}
+
+fn pick_preferred_sub_track(sub_tracks: &[crate::PlayerTrack], pref_lang: &str) -> Option<i64> {
+    let expanded = expand_lang_list(pref_lang);
+    let wanted: Vec<String> = expanded
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !wanted.is_empty() {
+        if let Some(tr) = sub_tracks.iter().find(|t| {
+            t.language.as_deref().is_some_and(|l| {
+                let low = l.to_ascii_lowercase();
+                wanted.iter().any(|w| low == *w || low.contains(w))
+            }) || t.title.as_deref().is_some_and(|ttl| {
+                let low = ttl.to_ascii_lowercase();
+                wanted.iter().any(|w| w.len() >= 3 && low.contains(w))
+            })
+        }) {
+            return Some(tr.id);
+        }
+    }
+    sub_tracks
+        .iter()
+        .find(|t| t.is_default)
+        .or_else(|| sub_tracks.first())
+        .map(|t| t.id)
+}
+
+fn apply_track_preferences_to_mpv(
+    mpv: &Mpv,
+    default_audio_lang: &str,
+    default_sub_lang: &str,
+    subtitles_enabled: bool,
+    audio_device: &str,
+) {
+    let alang = expand_lang_list(default_audio_lang);
+    let slang = expand_lang_list(default_sub_lang);
+    let _ = mpv.set_property("alang", alang.as_str());
+    let _ = mpv.set_property("slang", slang.as_str());
+    let subs_on = subtitles_enabled && !default_sub_lang.eq_ignore_ascii_case("off");
+    let _ = mpv.set_property("sub-visibility", subs_on);
+    let dev = if audio_device.trim().is_empty() {
+        "auto"
+    } else {
+        audio_device.trim()
+    };
+    let _ = mpv.set_property("audio-device", dev);
+}
+
+fn read_audio_devices(mpv: &Mpv) -> Vec<PlayerAudioDevice> {
+    let Ok(name) = CString::new("audio-device-list") else {
+        return Vec::new();
+    };
+    let mut node: mpv_sys::mpv_node = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        mpv_sys::mpv_get_property(
+            mpv.ctx.as_ptr(),
+            name.as_ptr(),
+            mpv_sys::mpv_format_MPV_FORMAT_NODE,
+            &mut node as *mut _ as *mut c_void,
+        )
+    };
+    if result < 0 {
+        return Vec::new();
+    }
+    let devices = if node.format == mpv_sys::mpv_format_MPV_FORMAT_NODE_ARRAY {
+        unsafe {
+            let list = node.u.list;
+            if list.is_null() || (*list).num <= 0 || (*list).num > 512 {
+                Vec::new()
+            } else {
+                (0..(*list).num as usize)
+                    .filter_map(|index| {
+                        let item = &*(*list).values.add(index);
+                        if item.format != mpv_sys::mpv_format_MPV_FORMAT_NODE_MAP {
+                            return None;
+                        }
+                        let fields = (*item.u.list).num;
+                        if fields <= 0 || fields > 32 {
+                            return None;
+                        }
+                        let mut dev = PlayerAudioDevice::default();
+                        for field in 0..fields as usize {
+                            let key = *(*item.u.list).keys.add(field);
+                            if key.is_null() {
+                                continue;
+                            }
+                            let key = std::ffi::CStr::from_ptr(key).to_string_lossy();
+                            let value = &*(*item.u.list).values.add(field);
+                            match key.as_ref() {
+                                "name" => dev.name = node_string(value).unwrap_or_default(),
+                                "description" => {
+                                    dev.description = node_string(value).unwrap_or_default()
+                                }
+                                _ => {}
+                            }
+                        }
+                        if dev.name.is_empty() {
+                            return None;
+                        }
+                        if dev.description.trim().is_empty() {
+                            dev.description = if dev.name == "auto" {
+                                "Autoselect device".to_string()
+                            } else {
+                                dev.name.clone()
+                            };
+                        }
+                        Some(dev)
+                    })
+                    .collect()
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    unsafe {
+        mpv_sys::mpv_free_node_contents(&mut node);
+    }
+    devices
+}
+
+fn is_remote_stream_path(path: &std::path::Path) -> bool {
+    let s = path.to_string_lossy();
+    let lower = s.trim_start().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtmp://")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn load_path(
     mpv: &mut Mpv,
     active_path: &mut Option<PathBuf>,
@@ -1499,19 +1902,33 @@ fn load_path(
     events: &Sender<PlayerEvent>,
     token: u64,
     path: PathBuf,
+    default_audio_lang: &str,
+    default_sub_lang: &str,
+    subtitles_enabled: bool,
+    audio_device: &str,
 ) -> Result<(), String> {
     let title = path
         .file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     *active_path = Some(path.clone());
+    let is_remote = is_remote_stream_path(&path);
     let _ = mpv.set_property("vo", "libmpv");
     let _ = mpv.set_property("vid", "auto");
-    let _ = mpv.set_property("sub-auto", "fuzzy");
-    let _ = mpv.set_property("sub-visibility", true);
-    let _ = mpv.set_property("sid", "auto");
+    let _ = mpv.set_property("sub-auto", if is_remote { "no" } else { "fuzzy" });
+    apply_track_preferences_to_mpv(
+        mpv,
+        default_audio_lang,
+        default_sub_lang,
+        subtitles_enabled,
+        audio_device,
+    );
+    let subs_on = subtitles_enabled && !default_sub_lang.eq_ignore_ascii_case("off");
+    let _ = mpv.set_property("sid", if subs_on { "auto" } else { "no" });
+    let _ = mpv.set_property("aid", "auto");
     mpv.command("loadfile", &[&path.to_string_lossy(), "replace"])
         .map_err(|error| error.to_string())?;
+    let devices = read_audio_devices(mpv);
     let mut state = snapshot.write();
     state.token = token;
     state.state = PlaybackState::Loading;
@@ -1519,6 +1936,14 @@ fn load_path(
     state.title = Some(title.clone());
     state.position_secs = 0.0;
     state.duration_secs = 0.0;
+    if !devices.is_empty() {
+        state.audio_devices = devices;
+    }
+    state.audio_device = if audio_device.trim().is_empty() {
+        "auto".to_string()
+    } else {
+        audio_device.to_string()
+    };
     let _ = events.send(PlayerEvent::StateChanged {
         token,
         state: PlaybackState::Loading,
@@ -1573,4 +1998,18 @@ fn native_gl_proc(_: &(), name: &str) -> *mut c_void {
 #[cfg(not(any(windows, unix)))]
 fn native_gl_proc(_: &(), _: &str) -> *mut c_void {
     std::ptr::null_mut()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_remote_stream_path;
+    use std::path::Path;
+
+    #[test]
+    fn remote_stream_urls_bypass_local_is_file_check() {
+        assert!(is_remote_stream_path(Path::new("http://192.168.31.10:9472/api/valor/stream/abc?st=123")));
+        assert!(is_remote_stream_path(Path::new("https://plex.example.com:32400/library/parts/1/file.mkv")));
+        assert!(is_remote_stream_path(Path::new("rtsp://10.0.0.5:554/stream")));
+        assert!(!is_remote_stream_path(Path::new(r"F:\Movies\Heat.mkv")));
+    }
 }

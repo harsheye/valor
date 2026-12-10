@@ -1,6 +1,4 @@
-//! Composes the ordered mpv audio filter chain and boost safety limiter.
 
-/// Returns the boost gain and optional filter chain for a supported tier.
 pub fn boost_chain(tier: u8) -> Option<(f64, String)> {
     match tier {
         100 => None,

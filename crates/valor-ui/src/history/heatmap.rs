@@ -1,4 +1,3 @@
-//! History activity heatmap card with explicit row/column geometry.
 
 use crate::cnx_theme::{font_outfit_regular, font_outfit_semibold};
 use crate::ui_kit::{layout_single_line_ellipsis, tokens, Popover, Segmented};
@@ -12,11 +11,10 @@ pub const WEEKS: usize = 53;
 pub const WEEKDAYS: usize = 7;
 pub const CELL_SIZE: f32 = 14.0;
 pub const CELL_GAP: f32 = 3.0;
-pub const CELL_PITCH: f32 = CELL_SIZE + CELL_GAP; // 17.0
+pub const CELL_PITCH: f32 = CELL_SIZE + CELL_GAP;
 pub const LEFT_GUTTER: f32 = 34.0;
 pub const MONTH_ROW_H: f32 = 18.0;
 
-/// Pure geometry function: returns the exact cell rect for `(week, weekday)` relative to `grid_origin`.
 pub fn heat_cell_rect(grid_origin: Pos2, week: usize, weekday: usize, scale: f32) -> Rect {
     let pitch = CELL_PITCH * scale;
     let size = CELL_SIZE * scale;
@@ -62,7 +60,6 @@ pub fn render_heatmap_card(
         pos2(card_rect.max.x - pad_h, card_rect.max.y - pad_v),
     );
 
-    // 1. Header row: left "**50** sessions in the last year", right year switcher
     let header_h = 34.0 * scale;
     let header_rect = Rect::from_min_size(inner.min, vec2(inner.width(), header_h));
 
@@ -128,7 +125,6 @@ pub fn render_heatmap_card(
         outcome = HeatmapOutcome::SelectYear(years[clicked_idx]);
     }
 
-    // 2. Grid area (Jan 1..today for current year, Jan 1..Dec 31 for past years; auto-fits width with no hscroll)
     let today = Local::now().date_naive();
     let is_current_year = selected_year == today.year();
     let jan1 = NaiveDate::from_ymd_opt(selected_year, 1, 1).unwrap_or(today);
@@ -178,7 +174,6 @@ pub fn render_heatmap_card(
             )
         };
 
-        // Month labels placed at first column where month starts within selected_year
         let mut last_label_right = f32::NEG_INFINITY;
         let mut prev_month: Option<u32> = None;
         for week in 0..weeks {
@@ -216,7 +211,6 @@ pub fn render_heatmap_card(
             }
         }
 
-        // Weekday labels from same grid_origin
         for (row, label) in [(1usize, "Mon"), (3usize, "Wed"), (5usize, "Fri")] {
             let row_center_y = cell_at(0, row).center().y;
             let g = layout_single_line_ellipsis(
@@ -233,13 +227,12 @@ pub fn render_heatmap_card(
             );
         }
 
-        // Cells placed by explicit (week, weekday)
         let cell_r = (4.0 * scale).round() as u8;
         for week in 0..weeks {
             for weekday in 0..WEEKDAYS {
                 let d = grid_start + Duration::days((week * 7 + weekday) as i64);
                 if d < jan1 || d > end_date || d.year() != selected_year {
-                    continue; // keep space, do not draw
+                    continue;
                 }
                 let cell_rect = cell_at(week, weekday);
                 let resp = ui.allocate_rect(cell_rect, Sense::click());
@@ -252,7 +245,6 @@ pub fn render_heatmap_card(
                     _ => pal.accent_light,
                 };
                 if count >= 20 {
-                    // 10px glow halo
                     ui.painter().rect_filled(
                         cell_rect.expand(4.0 * scale),
                         CornerRadius::same((6.0 * scale).round() as u8),
@@ -289,7 +281,6 @@ pub fn render_heatmap_card(
         }
     }
 
-    // 3. Legend row 12px below the grid
     let legend_y = grid_area_rect.max.y + 12.0 * scale;
     let legend_h = 16.0 * scale;
     let legend_rect = Rect::from_min_size(pos2(inner.min.x, legend_y), vec2(inner.width(), legend_h));
@@ -307,7 +298,6 @@ pub fn render_heatmap_card(
         tokens::TEXT_3,
     );
 
-    // Right legend: "Less [5 cells] More"
     let g_more = layout_single_line_ellipsis(
         ui.ctx(),
         "More",
@@ -354,7 +344,6 @@ pub fn render_heatmap_card(
         tokens::TEXT_3,
     );
 
-    // Instant hover tooltip
     if let Some((cell_rect, d, count)) = hovered_cell {
         let s_word = if count == 1 { "session" } else { "sessions" };
         let tip = format!("{count} {s_word} · {}", d.format("%Y-%m-%d"));

@@ -3,15 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-/// Proper ISO 639 Language Entry mapping ISO 639-1, ISO 639-2/T (Terminology),
-/// ISO 639-2/B (Bibliographic), English name, and common regional aliases.
 #[derive(Debug, Clone, Copy)]
 pub struct Iso639Language {
-    pub canonical_iso639_2t: &'static str, // e.g. "jpn", "eng", "fra", "deu", "zho"
-    pub iso639_2b: &'static str,           // e.g. "jpn", "eng", "fre", "ger", "chi"
-    pub iso639_1: &'static str,            // e.g. "ja", "en", "fr", "de", "zh"
-    pub english_name: &'static str,        // e.g. "Japanese", "English"
-    pub aliases: &'static [&'static str],  // Common spoken/regional variants
+    pub canonical_iso639_2t: &'static str,
+    pub iso639_2b: &'static str,
+    pub iso639_1: &'static str,
+    pub english_name: &'static str,
+    pub aliases: &'static [&'static str],
 }
 
 pub const ISO_639_TABLE: &[Iso639Language] = &[
@@ -96,9 +94,6 @@ pub const ISO_639_TABLE: &[Iso639Language] = &[
     },
 ];
 
-/// Normalizes any language code, ISO alias, or track title into its canonical
-/// lowercase 3-letter ISO 639-2/T code (e.g. "jpn", "eng", "fra", "deu", "zho").
-/// "jpn" is returned for Japanese; "jap" is recognized as an alias but is NEVER canonical.
 pub fn normalize_language_code(lang: Option<&str>, title: Option<&str>) -> String {
     let mut candidates = Vec::new();
     if let Some(l) = lang {
@@ -110,7 +105,6 @@ pub fn normalize_language_code(lang: Option<&str>, title: Option<&str>) -> Strin
 
     for entry in ISO_639_TABLE {
         for cand in &candidates {
-            // Direct matches on ISO 639-1, 639-2/T, 639-2/B, or English name
             if cand == entry.canonical_iso639_2t
                 || cand == entry.iso639_2b
                 || cand == entry.iso639_1
@@ -119,7 +113,6 @@ pub fn normalize_language_code(lang: Option<&str>, title: Option<&str>) -> Strin
                 return entry.canonical_iso639_2t.to_string();
             }
 
-            // Word-boundary token check
             let is_token = cand
                 .split(|c: char| !c.is_alphanumeric() && c != '-')
                 .any(|tok| {
@@ -135,7 +128,6 @@ pub fn normalize_language_code(lang: Option<&str>, title: Option<&str>) -> Strin
         }
     }
 
-    // Fallback: if lang is a 3-letter code not equal to "und", return it lowercased
     if let Some(l) = lang {
         let clean = l.trim().to_lowercase();
         if clean.len() == 3 && clean != "und" {
@@ -146,7 +138,6 @@ pub fn normalize_language_code(lang: Option<&str>, title: Option<&str>) -> Strin
     String::new()
 }
 
-/// Checks if a stream's language or title matches a requested target language.
 pub fn is_language_match(
     target_lang: &str,
     stream_lang: Option<&str>,
@@ -172,7 +163,6 @@ pub fn is_language_match(
         return true;
     }
 
-    // Direct token check against aliases
     if let Some(entry) = ISO_639_TABLE
         .iter()
         .find(|e| e.canonical_iso639_2t == target_key || e.iso639_2b == target_key)
@@ -203,7 +193,6 @@ pub fn is_language_match(
     false
 }
 
-/// Finds the best matching track of a given type based on user preferences.
 pub fn find_preferred_track<'a>(
     tracks: &'a [TrackItem],
     target_lang: &str,
@@ -215,9 +204,6 @@ pub fn find_preferred_track<'a>(
         .find(|t| is_language_match(target_lang, t.lang.as_deref(), t.title.as_deref()))
 }
 
-/// Determines if an item is considered completed based on playback position and total duration.
-/// - Items > 5 minutes (300s): position >= duration - max(15.0, 0.02 * duration)
-/// - Items <= 5 minutes: position >= duration * 0.95
 pub fn is_playback_completed(position_secs: f64, duration_secs: f64) -> bool {
     if duration_secs <= 0.0 {
         return false;
@@ -230,8 +216,6 @@ pub fn is_playback_completed(position_secs: f64, duration_secs: f64) -> bool {
     }
 }
 
-/// Mathematical "watched" rule (Y7):
-/// Marked watched if: position >= 0.8 * duration OR remaining <= min(120 s, 20% of duration).
 pub fn is_playback_scrobble_watched(position_secs: f64, duration_secs: f64) -> bool {
     if duration_secs <= 0.0 {
         return false;
@@ -241,7 +225,6 @@ pub fn is_playback_scrobble_watched(position_secs: f64, duration_secs: f64) -> b
     (position_secs >= 0.80 * duration_secs) || (remaining <= remaining_threshold)
 }
 
-/// Subtitle styling configuration ported from SubtitleOverlay.tsx and Phase 3 specifications.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SubtitleStyle {
     pub font_family: String,
@@ -251,7 +234,7 @@ pub struct SubtitleStyle {
     pub outline_width: f64,
     pub shadow_color: String,
     pub shadow_offset: f64,
-    pub vertical_position: i64, // 0..100 (sub-pos)
+    pub vertical_position: i64,
     pub ass_override: bool,
 }
 
@@ -271,20 +254,17 @@ impl Default for SubtitleStyle {
     }
 }
 
-/// Carried track preferences across episode switches and playlists.
-/// Ported from `trackPreferences.ts`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct CarriedTrackPreferences {
     pub audio_lang: Option<String>,
     pub audio_title: Option<String>,
-    pub sub_lang: Option<String>, // "eng", "jpn", or "off"
+    pub sub_lang: Option<String>,
     pub sub_title: Option<String>,
     pub sub_offset_secs: f64,
     pub audio_offset_secs: f64,
     pub style: SubtitleStyle,
 }
 
-/// Per-series/collection track preferences manager.
 #[derive(Debug, Clone, Default)]
 pub struct TrackPreferencesManager {
     prefs_by_collection: HashMap<String, CarriedTrackPreferences>,
@@ -316,7 +296,6 @@ impl TrackPreferencesManager {
     }
 }
 
-/// Auto-discovers external sidecar subtitles (.srt, .ass, .vtt, .sub) in the same directory.
 pub fn find_sidecar_subtitles<P: AsRef<Path>>(media_path: P) -> Vec<PathBuf> {
     let p = media_path.as_ref();
     let parent = match p.parent() {
@@ -344,7 +323,6 @@ pub fn find_sidecar_subtitles<P: AsRef<Path>>(media_path: P) -> Vec<PathBuf> {
                 if valid_extensions.contains(&ext_lower.as_str()) {
                     if let Some(fstem) = path.file_stem().and_then(|s| s.to_str()) {
                         let fstem_lower = fstem.to_lowercase();
-                        // Matches exact stem, stem + .lang, or stem prefix
                         if fstem_lower == stem
                             || fstem_lower.starts_with(&format!("{}.", stem))
                             || fstem_lower.starts_with(&format!("{}_", stem))
@@ -368,7 +346,6 @@ mod tests {
 
     #[test]
     fn test_w5_iso_639_table_and_canonical_codes() {
-        // Japanese: "jpn" must work, "jap" must not be the canonical form
         assert_eq!(normalize_language_code(Some("jpn"), None), "jpn");
         assert_eq!(normalize_language_code(Some("ja"), None), "jpn");
         assert_eq!(normalize_language_code(None, Some("Japanese (5.1)")), "jpn");
@@ -379,12 +356,10 @@ mod tests {
             "'jap' must not be canonical"
         );
 
-        // English: eng / en / English
         assert_eq!(normalize_language_code(Some("eng"), None), "eng");
         assert_eq!(normalize_language_code(Some("en"), None), "eng");
         assert_eq!(normalize_language_code(None, Some("English Audio")), "eng");
 
-        // French: fre / fra / fr / French
         assert_eq!(normalize_language_code(Some("fre"), None), "fra");
         assert_eq!(normalize_language_code(Some("fra"), None), "fra");
         assert_eq!(normalize_language_code(Some("fr"), None), "fra");
@@ -393,7 +368,6 @@ mod tests {
             "fra"
         );
 
-        // German: ger / deu / de / German
         assert_eq!(normalize_language_code(Some("ger"), None), "deu");
         assert_eq!(normalize_language_code(Some("deu"), None), "deu");
         assert_eq!(normalize_language_code(Some("de"), None), "deu");
@@ -402,7 +376,6 @@ mod tests {
             "deu"
         );
 
-        // Chinese: chi / zho / zh / Chinese
         assert_eq!(normalize_language_code(Some("chi"), None), "zho");
         assert_eq!(normalize_language_code(Some("zho"), None), "zho");
         assert_eq!(normalize_language_code(Some("zh"), None), "zho");
@@ -411,7 +384,6 @@ mod tests {
             "zho"
         );
 
-        // Matching checks
         assert!(is_language_match("eng", Some("en"), None));
         assert!(is_language_match("fra", Some("fre"), None));
         assert!(is_language_match("deu", Some("ger"), None));
@@ -421,38 +393,30 @@ mod tests {
 
     #[test]
     fn test_w4_completion_rule_for_various_durations() {
-        // Case 1: 20 s item (<= 5 min -> 95% threshold = 19.0s)
         assert!(!is_playback_completed(18.9, 20.0));
         assert!(is_playback_completed(19.0, 20.0));
         assert!(is_playback_completed(19.8, 20.0));
 
-        // Case 2: 3 min (180 s, <= 5 min -> 95% threshold = 171.0s)
         assert!(!is_playback_completed(170.0, 180.0));
         assert!(is_playback_completed(171.0, 180.0));
         assert!(is_playback_completed(179.0, 180.0));
 
-        // Case 3: 45 min (2700 s, > 5 min -> margin = max(15s, 2% of 2700s = 54s) = 54s. Threshold = 2700 - 54 = 2646s)
         assert!(!is_playback_completed(2645.0, 2700.0));
         assert!(is_playback_completed(2646.0, 2700.0));
         assert!(is_playback_completed(2690.0, 2700.0));
 
-        // Case 4: 3 hours (10800 s, > 5 min -> margin = max(15s, 2% of 10800s = 216s) = 216s. Threshold = 10800 - 216 = 10584s)
         assert!(!is_playback_completed(10583.0, 10800.0));
         assert!(is_playback_completed(10584.0, 10800.0));
         assert!(is_playback_completed(10750.0, 10800.0));
 
-        // Separate watched scrobbling threshold (80% or remaining < 2 min)
-        assert!(!is_playback_scrobble_watched(1000.0, 2700.0)); // 37%
-        assert!(is_playback_scrobble_watched(2160.0, 2700.0)); // 80%
-        assert!(is_playback_scrobble_watched(2600.0, 2700.0)); // Remaining 100s < 120s
+        assert!(!is_playback_scrobble_watched(1000.0, 2700.0));
+        assert!(is_playback_scrobble_watched(2160.0, 2700.0));
+        assert!(is_playback_scrobble_watched(2600.0, 2700.0));
     }
 
     #[test]
     fn test_y7_watched_rule_mathematical_definition() {
-        // Rule: position >= 0.8 * duration || remaining <= min(120 s, 20% of duration)
 
-        // Case 1: 90 seconds item
-        // 0.8 * 90 = 72s. min(120, 0.20 * 90 = 18s) = 18s.
         assert!(
             !is_playback_scrobble_watched(71.0, 90.0),
             "90s at 71s (remaining 19s > 18s) must not be watched"
@@ -466,8 +430,6 @@ mod tests {
             "90s at 85s must be watched"
         );
 
-        // Case 2: 2 minutes (120 seconds) item
-        // 0.8 * 120 = 96s. min(120, 0.20 * 120 = 24s) = 24s.
         assert!(
             !is_playback_scrobble_watched(95.0, 120.0),
             "120s at 95s (remaining 25s > 24s) must not be watched"
@@ -481,8 +443,6 @@ mod tests {
             "120s at 110s must be watched"
         );
 
-        // Case 3: 25 minutes (1500 seconds) item
-        // 0.8 * 1500 = 1200s (20 min). min(120, 0.20 * 1500 = 300s) = 120s (2 min).
         assert!(
             !is_playback_scrobble_watched(1199.0, 1500.0),
             "1500s at 1199s (remaining 301s > 120s) must not be watched"
@@ -500,8 +460,6 @@ mod tests {
             "1500s at 1490s must be watched"
         );
 
-        // Case 4: 3 hours (10800 seconds) item
-        // 0.8 * 10800 = 8640s (2h 24m). min(120, 0.20 * 10800 = 2160s) = 120s (2 min).
         assert!(
             !is_playback_scrobble_watched(8639.0, 10800.0),
             "10800s at 8639s must not be watched"

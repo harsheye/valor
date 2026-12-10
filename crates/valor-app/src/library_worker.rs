@@ -56,17 +56,11 @@ impl LibraryWorkerHandle {
                 info!("Library worker thread started");
 
                 let compute_and_send = |db: &Database, tx: &Sender<LibraryWorkerData>| {
-                    // DB calls on worker thread:
-                    // 1. get_all_items()
-                    // 2. get_all_playback_positions()
-                    // 3. get_metadata_overrides()
-                    // 4. get_all_collections()
                     let raw_items = db.get_all_items().unwrap_or_default();
                     let positions = db.get_all_playback_positions().unwrap_or_default();
                     let overrides = db.get_metadata_overrides().unwrap_or_default();
                     let collections = db.get_all_collections().unwrap_or_default();
 
-                    // Pure view-model deduplication and grouping
                     let movies = build_movie_card_view_models(&raw_items, &positions, &overrides);
                     let series = build_series_card_view_models(&raw_items, &positions, &overrides);
 
@@ -87,7 +81,6 @@ impl LibraryWorkerHandle {
                     });
                 };
 
-                // Initial load
                 compute_and_send(&db, &res_tx);
 
                 while let Ok(req) = req_rx.recv() {
@@ -99,7 +92,6 @@ impl LibraryWorkerHandle {
                             if query.trim().is_empty() {
                                 compute_and_send(&db, &res_tx);
                             } else {
-                                // DB call on worker thread: search_items() using SQLite FTS5
                                 let fts_items = db.search_items(&query).unwrap_or_default();
                                 let positions = db.get_all_playback_positions().unwrap_or_default();
                                 let overrides = db.get_metadata_overrides().unwrap_or_default();

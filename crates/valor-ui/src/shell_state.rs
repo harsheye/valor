@@ -1,24 +1,51 @@
 use crate::shell_tokens::dimensions;
 use egui::Pos2;
-use std::collections::HashSet;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerLibraryItem {
     pub id: String,
     pub name: String,
     pub kind: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerMediaItem {
     pub id: String,
+    pub server_id: String,
+    pub server_name: String,
+    pub server_kind: String,
+    pub lib_id: String,
+    pub lib_name: String,
+    pub fingerprint: String,
     pub title: String,
     pub kind: String,
     pub stream_url: String,
+    pub thumb_url: Option<String>,
     pub year: Option<u32>,
     pub duration_secs: f64,
+    pub size_bytes: u64,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub video_codec: Option<String>,
+    pub audio_codec: Option<String>,
+    pub series_name: Option<String>,
+    pub season_number: Option<u32>,
+    pub episode_number: Option<u32>,
+    pub resolutions: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredValorPeer {
+    pub device_id: String,
+    pub name: String,
+    pub base_url: String,
+    pub open_count: usize,
+    pub protected_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,10 +64,19 @@ pub enum NavItem {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePopupMenu {
     File,
+    Hamburger,
     Sort,
     Filter,
     View,
     Overflow,
+    SmallSearch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LibrarySubView {
+    Category,
+    Folders,
+    Favourites,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +116,123 @@ pub enum ViewMode {
     List,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThisPcViewMode {
+    Details,
+    #[default]
+    Icons,
+    Columns,
+    Tiles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThisPcSortField {
+    #[default]
+    Name,
+    DateModified,
+    Type,
+    Size,
+    Duration,
+    Quality,
+}
+
+pub fn parse_server_folder_path(path: &Path) -> Option<(String, Option<String>)> {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let rest = raw.strip_prefix("valor-server://")?;
+    let mut parts = rest.splitn(2, '/');
+    let srv_id = parts.next()?.trim();
+    if srv_id.is_empty() {
+        return None;
+    }
+    let lib_id = parts
+        .next()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    Some((srv_id.to_string(), lib_id))
+}
+
+#[derive(Debug, Clone)]
+pub struct ThisPcTab {
+    pub id: u64,
+    pub title: String,
+    pub folder: Option<PathBuf>,
+    pub back_stack: Vec<Option<PathBuf>>,
+    pub forward_stack: Vec<Option<PathBuf>>,
+}
+
+impl ThisPcTab {
+    pub fn folder_title(folder: Option<&Path>) -> String {
+        match folder {
+            None => "This PC".to_string(),
+            Some(p) => {
+                if let Some((srv_id, lib_id)) = parse_server_folder_path(p) {
+                    return lib_id.unwrap_or(srv_id);
+                }
+                p.file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| p.display().to_string())
+            }
+        }
+    }
+
+    pub fn new(id: u64, folder: Option<PathBuf>) -> Self {
+        let title = Self::folder_title(folder.as_deref());
+        Self {
+            id,
+            title,
+            folder,
+            back_stack: Vec::new(),
+            forward_stack: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ShareModalState {
+    pub scope_kind: String,
+    pub target_path: String,
+    pub access: String,
+    pub username: String,
+    pub password: String,
+    pub duration_mins: u64,
+    pub one_play_only: bool,
+    pub created_url: Option<String>,
+    pub error_msg: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncPlayRoomState {
+    pub host_base_url: String,
+    pub room_code: String,
+    pub title: String,
+    pub stream_url: String,
+    pub is_host: bool,
+    pub position_secs: f64,
+    pub is_playing: bool,
+    pub participants: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NowPlayingMiniState {
+    pub fingerprint: String,
+    pub title: String,
+    pub path: PathBuf,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub is_playing: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncPlayInvite {
+    pub host_base_url: String,
+    pub from_name: String,
+    pub room_code: String,
+    pub title: String,
+    pub stream_url: String,
+    pub position_secs: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct SortChoice {
     pub field: SortField,
@@ -95,15 +248,19 @@ impl Default for SortChoice {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilterChoice {
     pub progress: ProgressFilter,
+    pub resolution: crate::view_models::ResolutionFilter,
+    pub hdr_only: bool,
 }
 
 impl Default for FilterChoice {
     fn default() -> Self {
         Self {
             progress: ProgressFilter::All,
+            resolution: crate::view_models::ResolutionFilter::All,
+            hdr_only: false,
         }
     }
 }
@@ -111,6 +268,8 @@ impl Default for FilterChoice {
 impl FilterChoice {
     pub fn is_active(&self) -> bool {
         self.progress != ProgressFilter::All
+            || self.resolution != crate::view_models::ResolutionFilter::All
+            || self.hdr_only
     }
 }
 
@@ -148,7 +307,6 @@ impl FolderTreeNode {
             path,
             is_expanded: false,
             is_missing: false,
-            // Children are discovered asynchronously when the row is expanded.
             has_subfolders: true,
             children: Vec::new(),
         }
@@ -192,43 +350,55 @@ fn is_tree_junk(path: &Path) -> bool {
         || name.starts_with('.')
 }
 
-fn contains_video(path: &Path, depth: u8) -> bool {
-    if depth == 0 {
-        return false;
+mod tuple_u32_title_map {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashMap;
+
+    pub fn serialize<S, V>(map: &HashMap<(u32, u32), V>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+        V: Serialize,
+    {
+        let vec_repr: Vec<((u32, u32), &V)> = map.iter().map(|(k, v)| (*k, v)).collect();
+        vec_repr.serialize(serializer)
     }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let candidate = entry.path();
-        if candidate.is_dir() {
-            if !is_tree_junk(&candidate) && contains_video(&candidate, depth - 1) {
-                return true;
-            }
-        } else if candidate.extension().is_some_and(|extension| {
-            matches!(
-                extension.to_string_lossy().to_ascii_lowercase().as_str(),
-                "mp4"
-                    | "mkv"
-                    | "mov"
-                    | "avi"
-                    | "webm"
-                    | "m4v"
-                    | "mpg"
-                    | "mpeg"
-                    | "wmv"
-                    | "ts"
-                    | "mts"
-                    | "m2ts"
-            )
-        }) {
-            return true;
-        }
+
+    pub fn deserialize<'de, D, V>(deserializer: D) -> Result<HashMap<(u32, u32), V>, D::Error>
+    where
+        D: Deserializer<'de>,
+        V: Deserialize<'de>,
+    {
+        let vec_repr: Vec<((u32, u32), V)> = Vec::deserialize(deserializer)?;
+        Ok(vec_repr.into_iter().collect())
     }
-    false
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TmdbCastMember {
+    pub name: String,
+    pub role: String,
+    pub profile_url: Option<String>,
+    pub photo_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TmdbNextEpisode {
+    pub season: u32,
+    pub episode: u32,
+    pub title: String,
+    pub air_date: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct TmdbEpisodeDetail {
+    pub title: String,
+    pub air_date: String,
+    pub runtime_mins: Option<u32>,
+    pub vote_average: f32,
+    pub overview: String,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct TmdbRecommendation {
     pub tmdb_id: u64,
     pub title: String,
@@ -238,19 +408,31 @@ pub struct TmdbRecommendation {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TmdbSeriesInfo {
     pub tmdb_id: u64,
     pub name: String,
     pub media_type: String,
     pub release_year: String,
+    pub status: String,
+    pub imdb_id: Option<String>,
+    pub imdb_rating: Option<f32>,
     pub vote_average: f32,
     pub overview: String,
+    pub poster_url: Option<String>,
+    pub poster_path: Option<PathBuf>,
     pub genres: Vec<String>,
+    pub cast: Vec<TmdbCastMember>,
+    pub next_episode_to_air: Option<TmdbNextEpisode>,
     pub total_seasons: u32,
     pub total_episodes: u32,
     pub season_episode_counts: std::collections::HashMap<u32, u32>,
+    #[serde(with = "tuple_u32_title_map")]
     pub episode_titles: std::collections::HashMap<(u32, u32), String>,
+    #[serde(with = "tuple_u32_title_map")]
+    pub episode_details: std::collections::HashMap<(u32, u32), TmdbEpisodeDetail>,
+    pub fetched_at: i64,
 }
 
 pub struct ShellState {
@@ -273,10 +455,23 @@ pub struct ShellState {
     pub folder_counts: std::collections::HashMap<String, usize>,
     pub scan_status: std::collections::HashMap<PathBuf, String>,
     pub excluded_paths: Vec<PathBuf>,
+    pub available_audio_devices: Vec<(String, String)>,
+    pub cast_modal_open: bool,
+    pub cast_target_path: Option<PathBuf>,
+    pub cast_target_start_secs: f64,
+    pub cast_filter_proto: usize,
+    pub cast_manual_ip: String,
+    pub cast_manual_name: String,
+    pub cast_manual_proto_idx: usize,
+    pub cast_options_expanded: bool,
+    pub cast_devices: Vec<valor_cast::CastDevice>,
+    pub cast_snapshot: valor_cast::CastSnapshot,
+    pub cast_actions: Vec<crate::cast_ui::CastUiAction>,
     pub active_popup: Option<ActivePopupMenu>,
     pub file_menu_pos: Pos2,
     pub titlebar_popup_anchor: Pos2,
     pub theme_modal_open: bool,
+    pub settings_modal_open: bool,
     pub recent_submenu_open: bool,
     pub quit_at_end_of_playlist: bool,
     pub mini_bar_dismissed_fingerprint: Option<String>,
@@ -293,16 +488,40 @@ pub struct ShellState {
     pub confirm_clear_history: bool,
     pub clear_history_reset_positions: bool,
     pub library_tab: crate::view_models::LibraryTab,
+    pub library_subview: LibrarySubView,
+    pub favourites: HashSet<String>,
+    pub favourites_search: String,
+    pub favourites_dropdown_open: bool,
+    pub focus_favourites_search: bool,
+    pub exclude_modal_root: Option<PathBuf>,
+    pub exclude_modal_current: Option<PathBuf>,
+    pub scan_modal_open: bool,
+    pub status_toast: Option<(String, std::time::Instant)>,
     pub library_filter: crate::view_models::FilterPill,
     pub library_sort: crate::view_models::SortOption,
     pub library_view: crate::view_models::ViewMode,
     pub timeline_year: Option<i32>,
     pub selected_series: Option<String>,
+    pub selected_series_season: Option<u32>,
+    pub series_reminders: HashSet<String>,
     pub tmdb_series_cache: std::collections::HashMap<String, TmdbSeriesInfo>,
     pub tmdb_pending: std::collections::HashSet<String>,
     pub sort_choice: SortChoice,
     pub movie_list_col_widths: [f32; 9],
     pub series_list_col_widths: [f32; 5],
+    pub this_pc_view: ThisPcViewMode,
+    pub this_pc_sort: ThisPcSortField,
+    pub this_pc_sort_asc: bool,
+    pub this_pc_col_widths: [f32; 7],
+    pub this_pc_column_selected: Option<PathBuf>,
+    pub this_pc_tabs: Vec<ThisPcTab>,
+    pub active_this_pc_tab: usize,
+    pub this_pc_next_tab_id: u64,
+    pub this_pc_editing_path: Option<String>,
+    pub share_modal: Option<ShareModalState>,
+    pub active_sync_room: Option<SyncPlayRoomState>,
+    pub pending_sync_invite: Option<SyncPlayInvite>,
+    pub sync_room_join_code: String,
     pub media_telemetry: std::collections::HashMap<String, valor_core::models::MediaTelemetry>,
     pub tmdb_recommendations: Vec<TmdbRecommendation>,
     pub gallery_layout: GalleryLayout,
@@ -321,12 +540,17 @@ pub struct ShellState {
     pub selected_playlist_id: Option<String>,
     pub new_playlist_name: String,
     pub add_to_playlist_target: Option<String>,
+    pub add_folder_to_playlist_target: Option<PathBuf>,
+    pub playlist_from_source_open: bool,
     pub playlist_picker_open: bool,
     pub playlist_picker_query: String,
+    pub active_queue_paths: Vec<PathBuf>,
     pub active_server_id: Option<String>,
     pub server_libraries: Vec<ServerLibraryItem>,
     pub active_server_lib_id: Option<String>,
     pub server_items: Vec<ServerMediaItem>,
+    pub all_remote_items: Vec<ServerMediaItem>,
+    pub discovered_valor_peers: Vec<DiscoveredValorPeer>,
     pub server_status: Option<String>,
     pub server_form_kind: String,
     pub server_form_name: String,
@@ -335,10 +559,108 @@ pub struct ShellState {
     pub server_form_pass: String,
     pub server_form_token: String,
     pub server_search: String,
+    pub share_rule_scope: String,
+    pub share_rule_target: String,
+    pub share_rule_access: String,
+    pub share_rule_user: String,
+    pub share_rule_pass: String,
+    pub share_rule_duration_mins: u64,
+    pub share_server_url: Option<String>,
+    pub share_server_urls: Vec<String>,
+    pub share_status_msg: Option<String>,
+    pub now_playing: Option<NowPlayingMiniState>,
+    pub available_encoders: valor_cast::AvailableEncoders,
+    pub share_clients_connected: usize,
+    pub share_active_streams: usize,
+    pub share_outgoing_mbps: f32,
+    pub network_port_input: String,
+    pub network_port_error: Option<String>,
+    pub network_confirm_stop_open: bool,
+    pub network_scanning_lan: bool,
+    pub network_lan_scan_done: bool,
+    pub network_syncing_all: bool,
+    pub network_syncing_server_id: Option<String>,
+    pub network_connecting_server: bool,
+    pub network_connect_error: Option<String>,
+    pub network_browsing_server_id: Option<String>,
+    pub network_selected_remote_ids: std::collections::HashSet<String>,
+    pub network_sync_room_error: Option<String>,
+    pub network_search_open: bool,
+    pub network_search_query: String,
+    pub network_active_section: usize,
+    pub network_scroll_target: Option<usize>,
+    pub search_dropdown_dismissed: bool,
 
-    // Async worker channels for lazy folder child loading
     worker_tx: Sender<PathBuf>,
     worker_rx: Receiver<FolderWorkerMsg>,
+
+    pub data_revision: u64,
+    pub library_cache: LibraryViewCache,
+    pub folder_cache: FolderViewCache,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct LibraryModelSig {
+    pub data_rev: u64,
+    pub items_ptr: usize,
+    pub items_len: usize,
+    pub positions_len: usize,
+    pub excluded_len: usize,
+}
+
+#[derive(Default)]
+pub struct LibraryViewCache {
+    pub sig: Option<LibraryModelSig>,
+    pub active_items: Arc<Vec<valor_core::models::MediaItem>>,
+    pub movies: Arc<Vec<crate::view_models::MovieCardViewModel>>,
+    pub series: Arc<Vec<crate::view_models::SeriesCardViewModel>>,
+    pub other_videos: Arc<Vec<crate::view_models::MovieCardViewModel>>,
+    pub series_index: HashMap<String, usize>,
+}
+
+#[derive(Clone)]
+pub struct CachedFolderCard {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_root: bool,
+    pub kids: Vec<valor_core::models::MediaItem>,
+    pub bytes: u64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct GalleryCacheKey {
+    pub data_rev: u64,
+    pub items_ptr: usize,
+    pub items_len: usize,
+    pub excluded_len: usize,
+    pub selected_folder: Option<PathBuf>,
+    pub search_query: String,
+    pub filter_progress: ProgressFilter,
+    pub filter_resolution: crate::view_models::ResolutionFilter,
+    pub filter_hdr: bool,
+    pub sort_field: SortField,
+    pub sort_asc: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ThisPcCacheKey {
+    pub gallery_key: GalleryCacheKey,
+    pub root_count: usize,
+    pub server_count: usize,
+    pub remote_count: usize,
+    pub pc_sort: ThisPcSortField,
+    pub pc_sort_asc: bool,
+}
+
+#[derive(Default)]
+pub struct FolderViewCache {
+    pub gallery_key: Option<GalleryCacheKey>,
+    pub gallery_items: Arc<Vec<valor_core::models::MediaItem>>,
+    pub pc_key: Option<ThisPcCacheKey>,
+    pub folder_cards: Arc<Vec<CachedFolderCard>>,
+    pub visible_videos: Arc<Vec<valor_core::models::MediaItem>>,
+    pub total_bytes: u64,
+    pub all_scope_paths: Arc<Vec<PathBuf>>,
 }
 
 impl Default for ShellState {
@@ -352,7 +674,6 @@ impl ShellState {
         let (worker_tx, work_rx) = channel::<PathBuf>();
         let (res_tx, worker_rx) = channel::<FolderWorkerMsg>();
 
-        // Spawn background worker for non-blocking directory inspection
         std::thread::Builder::new()
             .name("valor-folder-worker".into())
             .spawn(move || {
@@ -361,12 +682,16 @@ impl ShellState {
                     if let Ok(entries) = std::fs::read_dir(&path) {
                         for entry in entries.flatten() {
                             let p = entry.path();
-                            if p.is_dir() && !is_tree_junk(&p) && contains_video(&p, 6) {
+                            if p.is_dir() && !is_tree_junk(&p) {
                                 subfolders.push(p);
                             }
                         }
                     }
-                    subfolders.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+                    subfolders.sort_by(|a, b| {
+                        let an = a.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        let bn = b.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                        valor_core::path_utils::natural_cmp(&an, &bn)
+                    });
                     let _ = res_tx.send(FolderWorkerMsg::SubfoldersLoaded {
                         parent_path: path,
                         subfolders,
@@ -375,8 +700,21 @@ impl ShellState {
             })
             .expect("Failed to spawn folder worker thread");
 
+        let loaded_settings = valor_core::settings::Settings::load().unwrap_or_default();
+        let initial_lib_view = if loaded_settings.library_view_mode.eq_ignore_ascii_case("list") {
+            crate::view_models::ViewMode::List
+        } else {
+            crate::view_models::ViewMode::Grid
+        };
+
+        let initial_pc_view = if initial_lib_view == crate::view_models::ViewMode::List {
+            ThisPcViewMode::Details
+        } else {
+            ThisPcViewMode::Icons
+        };
+
         Self {
-            settings: valor_core::settings::Settings::load().unwrap_or_default(),
+            settings: loaded_settings,
             selected_media_info: None,
             skin_load_error: None,
             settings_section: 0,
@@ -395,10 +733,23 @@ impl ShellState {
             folder_counts: std::collections::HashMap::new(),
             scan_status: std::collections::HashMap::new(),
             excluded_paths: Vec::new(),
+            available_audio_devices: Vec::new(),
+            cast_modal_open: false,
+            cast_target_path: None,
+            cast_target_start_secs: 0.0,
+            cast_filter_proto: 0,
+            cast_manual_ip: String::new(),
+            cast_manual_name: String::new(),
+            cast_manual_proto_idx: 0,
+            cast_options_expanded: false,
+            cast_devices: Vec::new(),
+            cast_snapshot: valor_cast::CastSnapshot::default(),
+            cast_actions: Vec::new(),
             active_popup: None,
             file_menu_pos: Pos2::ZERO,
             titlebar_popup_anchor: Pos2::ZERO,
             theme_modal_open: false,
+            settings_modal_open: false,
             recent_submenu_open: false,
             quit_at_end_of_playlist: false,
             mini_bar_dismissed_fingerprint: None,
@@ -415,15 +766,39 @@ impl ShellState {
             confirm_clear_history: false,
             clear_history_reset_positions: false,
             library_tab: crate::view_models::LibraryTab::Movies,
+            library_subview: LibrarySubView::Category,
+            favourites: HashSet::new(),
+            favourites_search: String::new(),
+            favourites_dropdown_open: false,
+            focus_favourites_search: false,
+            exclude_modal_root: None,
+            exclude_modal_current: None,
+            scan_modal_open: false,
+            status_toast: None,
             library_filter: crate::view_models::FilterPill::All,
             library_sort: crate::view_models::SortOption::DateAddedDesc,
-            library_view: crate::view_models::ViewMode::Grid,
+            library_view: initial_lib_view,
             timeline_year: None,
             selected_series: None,
+            selected_series_season: None,
+            series_reminders: HashSet::new(),
             tmdb_series_cache: std::collections::HashMap::new(),
             tmdb_pending: std::collections::HashSet::new(),
             movie_list_col_widths: [250.0, 130.0, 70.0, 72.0, 72.0, 62.0, 124.0, 88.0, 56.0],
             series_list_col_widths: [280.0, 80.0, 80.0, 100.0, 70.0],
+            this_pc_view: initial_pc_view,
+            this_pc_sort: ThisPcSortField::Name,
+            this_pc_sort_asc: true,
+            this_pc_col_widths: [320.0, 118.0, 88.0, 72.0, 92.0, 86.0, 78.0],
+            this_pc_column_selected: None,
+            this_pc_tabs: vec![ThisPcTab::new(1, None)],
+            active_this_pc_tab: 0,
+            this_pc_next_tab_id: 2,
+            this_pc_editing_path: None,
+            share_modal: None,
+            active_sync_room: None,
+            pending_sync_invite: None,
+            sync_room_join_code: String::new(),
             media_telemetry: std::collections::HashMap::new(),
             tmdb_recommendations: Vec::new(),
             sort_choice: SortChoice::default(),
@@ -443,23 +818,297 @@ impl ShellState {
             selected_playlist_id: None,
             new_playlist_name: String::new(),
             add_to_playlist_target: None,
+            add_folder_to_playlist_target: None,
+            playlist_from_source_open: false,
             playlist_picker_open: false,
             playlist_picker_query: String::new(),
+            active_queue_paths: Vec::new(),
             active_server_id: None,
             server_libraries: Vec::new(),
             active_server_lib_id: None,
             server_items: Vec::new(),
+            all_remote_items: Vec::new(),
+            discovered_valor_peers: Vec::new(),
             server_status: None,
-            server_form_kind: "jellyfin".to_string(),
+            server_form_kind: "valor".to_string(),
             server_form_name: String::new(),
             server_form_url: String::new(),
             server_form_user: String::new(),
             server_form_pass: String::new(),
             server_form_token: String::new(),
             server_search: String::new(),
+            share_rule_scope: "all".to_string(),
+            share_rule_target: String::new(),
+            share_rule_access: "open".to_string(),
+            share_rule_user: String::new(),
+            share_rule_pass: String::new(),
+            share_rule_duration_mins: 0,
+            share_server_url: None,
+            share_server_urls: Vec::new(),
+            share_status_msg: None,
+            now_playing: None,
+            available_encoders: valor_cast::AvailableEncoders::default(),
+            share_clients_connected: 0,
+            share_active_streams: 0,
+            share_outgoing_mbps: 0.0,
+            network_port_input: "9472".to_string(),
+            network_port_error: None,
+            network_confirm_stop_open: false,
+            network_scanning_lan: false,
+            network_lan_scan_done: false,
+            network_syncing_all: false,
+            network_syncing_server_id: None,
+            network_connecting_server: false,
+            network_connect_error: None,
+            network_browsing_server_id: None,
+            network_selected_remote_ids: std::collections::HashSet::new(),
+            network_sync_room_error: None,
+            network_search_open: false,
+            network_search_query: String::new(),
+            network_active_section: 0,
+            network_scroll_target: None,
+            search_dropdown_dismissed: false,
             worker_tx,
             worker_rx,
+            data_revision: 1,
+            library_cache: LibraryViewCache::default(),
+            folder_cache: FolderViewCache::default(),
         }
+    }
+
+    pub fn bump_data_revision(&mut self) {
+        self.data_revision = self.data_revision.wrapping_add(1);
+    }
+
+    pub fn ensure_this_pc_tabs(&mut self) {
+        if self.this_pc_tabs.is_empty() {
+            let id = self.this_pc_next_tab_id;
+            self.this_pc_next_tab_id = id.wrapping_add(1);
+            self.this_pc_tabs
+                .push(ThisPcTab::new(id, self.selected_folder.clone()));
+            self.active_this_pc_tab = 0;
+        } else if self.active_this_pc_tab >= self.this_pc_tabs.len() {
+            self.active_this_pc_tab = self.this_pc_tabs.len() - 1;
+        }
+    }
+
+    pub fn server_folder_title(&self, folder: Option<&Path>) -> String {
+        if let Some(p) = folder {
+            if let Some((srv_id, lib_id)) = parse_server_folder_path(p) {
+                if let Some(lid) = lib_id {
+                    if self.active_server_id.as_deref() == Some(srv_id.as_str()) {
+                        if let Some(lib) = self.server_libraries.iter().find(|l| l.id == lid) {
+                            return lib.name.clone();
+                        }
+                    }
+                    if let Some(rm) = self
+                        .all_remote_items
+                        .iter()
+                        .find(|r| r.server_id == srv_id && r.lib_id == lid && !r.lib_name.is_empty())
+                    {
+                        return rm.lib_name.clone();
+                    }
+                    return lid;
+                }
+                if let Some(srv) = self.settings.media_servers.iter().find(|s| s.id == srv_id) {
+                    return srv.name.clone();
+                }
+                return srv_id;
+            }
+        }
+        ThisPcTab::folder_title(folder)
+    }
+
+    pub fn navigate_this_pc(&mut self, target: Option<PathBuf>) {
+        self.ensure_this_pc_tabs();
+        let resolved_title = self.server_folder_title(target.as_deref());
+        let idx = self.active_this_pc_tab;
+        if let Some(tab) = self.this_pc_tabs.get_mut(idx) {
+            if tab.folder != target {
+                tab.back_stack.push(tab.folder.clone());
+                if tab.back_stack.len() > 64 {
+                    tab.back_stack.remove(0);
+                }
+                tab.forward_stack.clear();
+                tab.folder = target.clone();
+                tab.title = resolved_title;
+            }
+        }
+        self.selected_folder = target;
+        self.this_pc_column_selected = None;
+        self.this_pc_editing_path = None;
+    }
+
+    pub fn go_back_this_pc(&mut self) -> Option<Option<PathBuf>> {
+        self.ensure_this_pc_tabs();
+        let idx = self.active_this_pc_tab;
+        let prev = {
+            let tab = self.this_pc_tabs.get_mut(idx)?;
+            let prev = tab.back_stack.pop()?;
+            tab.forward_stack.push(tab.folder.clone());
+            tab.folder = prev.clone();
+            prev
+        };
+        let resolved_title = self.server_folder_title(prev.as_deref());
+        if let Some(tab) = self.this_pc_tabs.get_mut(idx) {
+            tab.title = resolved_title;
+        }
+        self.selected_folder = prev.clone();
+        self.this_pc_column_selected = None;
+        self.this_pc_editing_path = None;
+        Some(prev)
+    }
+
+    pub fn go_forward_this_pc(&mut self) -> Option<Option<PathBuf>> {
+        self.ensure_this_pc_tabs();
+        let idx = self.active_this_pc_tab;
+        let next = {
+            let tab = self.this_pc_tabs.get_mut(idx)?;
+            let next = tab.forward_stack.pop()?;
+            tab.back_stack.push(tab.folder.clone());
+            tab.folder = next.clone();
+            next
+        };
+        let resolved_title = self.server_folder_title(next.as_deref());
+        if let Some(tab) = self.this_pc_tabs.get_mut(idx) {
+            tab.title = resolved_title;
+        }
+        self.selected_folder = next.clone();
+        self.this_pc_column_selected = None;
+        self.this_pc_editing_path = None;
+        Some(next)
+    }
+
+    pub fn can_go_up_this_pc(&self) -> bool {
+        self.selected_folder.is_some()
+    }
+
+    pub fn go_up_this_pc(&mut self) -> Option<Option<PathBuf>> {
+        let cur = self.selected_folder.clone()?;
+        let parent = if let Some((srv_id, lib_id)) = parse_server_folder_path(&cur) {
+            if lib_id.is_some() {
+                Some(PathBuf::from(format!("valor-server://{srv_id}")))
+            } else {
+                None
+            }
+        } else {
+            let is_root = self.root_folders.iter().any(|r| r.path == cur);
+            if is_root {
+                None
+            } else {
+                cur.parent().map(|p| p.to_path_buf()).filter(|p| {
+                    self.root_folders.iter().any(|r| p.starts_with(&r.path))
+                })
+            }
+        };
+        self.navigate_this_pc(parent.clone());
+        Some(parent)
+    }
+
+    pub fn open_this_pc_tab(&mut self, folder: Option<PathBuf>) {
+        self.ensure_this_pc_tabs();
+        let id = self.this_pc_next_tab_id;
+        self.this_pc_next_tab_id = id.wrapping_add(1);
+        let mut tab = ThisPcTab::new(id, folder.clone());
+        tab.title = self.server_folder_title(folder.as_deref());
+        self.this_pc_tabs.push(tab);
+        self.active_this_pc_tab = self.this_pc_tabs.len() - 1;
+        self.selected_folder = folder;
+        self.this_pc_column_selected = None;
+        self.this_pc_editing_path = None;
+    }
+
+    pub fn switch_this_pc_tab(&mut self, idx: usize) {
+        self.ensure_this_pc_tabs();
+        if let Some(tab) = self.this_pc_tabs.get(idx) {
+            self.active_this_pc_tab = idx;
+            self.selected_folder = tab.folder.clone();
+            self.this_pc_column_selected = None;
+            self.this_pc_editing_path = None;
+        }
+    }
+
+    pub fn close_this_pc_tab(&mut self, idx: usize) {
+        self.ensure_this_pc_tabs();
+        if self.this_pc_tabs.len() <= 1 {
+            if let Some(tab) = self.this_pc_tabs.first_mut() {
+                tab.back_stack.clear();
+                tab.forward_stack.clear();
+                tab.folder = None;
+                tab.title = "This PC".to_string();
+            }
+            self.active_this_pc_tab = 0;
+            self.selected_folder = None;
+            self.this_pc_column_selected = None;
+            self.this_pc_editing_path = None;
+            return;
+        }
+        if idx < self.this_pc_tabs.len() {
+            self.this_pc_tabs.remove(idx);
+            if self.active_this_pc_tab >= self.this_pc_tabs.len() {
+                self.active_this_pc_tab = self.this_pc_tabs.len() - 1;
+            } else if idx < self.active_this_pc_tab {
+                self.active_this_pc_tab -= 1;
+            }
+            if let Some(tab) = self.this_pc_tabs.get(self.active_this_pc_tab) {
+                self.selected_folder = tab.folder.clone();
+            }
+            self.this_pc_column_selected = None;
+            self.this_pc_editing_path = None;
+        }
+    }
+
+    pub fn open_share_modal(&mut self, scope_kind: &str, target_path: &str) {
+        self.share_modal = Some(ShareModalState {
+            scope_kind: scope_kind.to_string(),
+            target_path: target_path.to_string(),
+            access: "open".to_string(),
+            username: String::new(),
+            password: String::new(),
+            duration_mins: 0,
+            one_play_only: false,
+            created_url: None,
+            error_msg: None,
+        });
+    }
+
+    pub fn ensure_library_models(
+        &mut self,
+        items: &[valor_core::models::MediaItem],
+        positions: &HashMap<String, valor_core::models::PlaybackPosition>,
+    ) {
+        let sig = LibraryModelSig {
+            data_rev: self.data_revision,
+            items_ptr: items.as_ptr() as usize,
+            items_len: items.len(),
+            positions_len: positions.len(),
+            excluded_len: self.excluded_paths.len(),
+        };
+        if self.library_cache.sig.as_ref() == Some(&sig) {
+            return;
+        }
+        let active: Vec<valor_core::models::MediaItem> = items
+            .iter()
+            .filter(|i| self.is_item_visible(i))
+            .cloned()
+            .collect();
+        let empty_meta = HashMap::new();
+        let movies = crate::view_models::build_movie_card_view_models(&active, positions, &empty_meta);
+        let series = crate::view_models::build_series_card_view_models(&active, positions, &empty_meta);
+        let other_videos =
+            crate::view_models::build_other_media_card_view_models(&active, positions, &empty_meta);
+        let mut series_index = HashMap::with_capacity(series.len());
+        for (idx, s) in series.iter().enumerate() {
+            series_index.insert(s.series_key.clone(), idx);
+        }
+        self.library_cache = LibraryViewCache {
+            sig: Some(sig),
+            active_items: Arc::new(active),
+            movies: Arc::new(movies),
+            series: Arc::new(series),
+            other_videos: Arc::new(other_videos),
+            series_index,
+        };
     }
 
     pub fn clamp_nav_width(&mut self, w: f32) {
@@ -564,5 +1213,137 @@ impl ShellState {
                 }
             }
         }
+    }
+
+    pub fn is_path_excluded(&self, path: &Path) -> bool {
+        self.excluded_paths
+            .iter()
+            .any(|excluded| valor_core::path_utils::path_is_within(path, excluded))
+    }
+
+    pub fn is_item_visible(&self, item: &valor_core::models::MediaItem) -> bool {
+        if item.is_missing {
+            return false;
+        }
+        let is_remote =
+            item.file_path.starts_with("http://") || item.file_path.starts_with("https://");
+        if !is_remote && item.size_bytes < 100 * 1024 * 1024 && item.series_id.is_none() {
+            return false;
+        }
+        let low = item.file_path.to_lowercase();
+        if low.contains("$recycle.bin") || low.contains(".trash") {
+            return false;
+        }
+        !self.is_path_excluded(Path::new(&item.file_path))
+    }
+
+    pub fn dedupe_visible_items(
+        &self,
+        items: &[valor_core::models::MediaItem],
+    ) -> Vec<valor_core::models::MediaItem> {
+        let mut out: Vec<valor_core::models::MediaItem> = Vec::with_capacity(items.len());
+        let mut fp_to_idx: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut seen_paths: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        for item in items {
+            if !self.is_item_visible(item) {
+                continue;
+            }
+            let norm_path = item.file_path.replace('/', "\\").to_lowercase();
+            let fp_key = if item.fingerprint.is_empty() {
+                norm_path.clone()
+            } else {
+                item.fingerprint.clone()
+            };
+            if let Some(&idx) = fp_to_idx.get(&fp_key) {
+                if out[idx].duration <= 0.0 && item.duration > 0.0 {
+                    out[idx] = item.clone();
+                }
+            } else if seen_paths.insert(norm_path) {
+                fp_to_idx.insert(fp_key, out.len());
+                out.push(item.clone());
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tmdb_series_info_serde_roundtrip_with_tuple_maps() {
+        let mut info = TmdbSeriesInfo {
+            tmdb_id: 42,
+            name: "Trinity".to_string(),
+            status: "Returning Series".to_string(),
+            imdb_rating: Some(8.1),
+            next_episode_to_air: Some(TmdbNextEpisode {
+                season: 1,
+                episode: 8,
+                title: "Horizon".to_string(),
+                air_date: "2026-12-20".to_string(),
+            }),
+            fetched_at: 1_700_000_123,
+            ..Default::default()
+        };
+        info.episode_titles
+            .insert((1, 1), "The Boat Comes First".to_string());
+        info.episode_details.insert(
+            (1, 1),
+            TmdbEpisodeDetail {
+                title: "The Boat Comes First".to_string(),
+                air_date: "2026-10-01".to_string(),
+                runtime_mins: Some(52),
+                vote_average: 7.9,
+                overview: "Pilot".to_string(),
+            },
+        );
+        let json = serde_json::to_string(&info).expect("serialize TmdbSeriesInfo");
+        let parsed: TmdbSeriesInfo = serde_json::from_str(&json).expect("deserialize TmdbSeriesInfo");
+        assert_eq!(parsed.imdb_rating, Some(8.1));
+        assert_eq!(
+            parsed.episode_titles.get(&(1, 1)).map(String::as_str),
+            Some("The Boat Comes First")
+        );
+        assert_eq!(
+            parsed.episode_details.get(&(1, 1)).and_then(|d| d.runtime_mins),
+            Some(52)
+        );
+        assert_eq!(
+            parsed.next_episode_to_air.as_ref().map(|n| n.episode),
+            Some(8)
+        );
+    }
+
+    #[test]
+    fn located_series_episodes_under_100mb_remain_visible() {
+        let state = ShellState::new();
+        let mut small_unlinked = valor_core::models::MediaItem {
+            id: "1".into(),
+            file_path: r"F:\Temp\sample.mkv".into(),
+            title: "Sample".into(),
+            size_bytes: 20 * 1024 * 1024,
+            duration: 30.0,
+            width: None,
+            height: None,
+            video_codec: None,
+            audio_codec: None,
+            is_hdr: false,
+            fingerprint: "fp_small".into(),
+            series_id: None,
+            season_number: None,
+            episode_number: None,
+            is_missing: false,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        };
+        assert!(!state.is_item_visible(&small_unlinked));
+        small_unlinked.series_id = Some("trinity".into());
+        small_unlinked.season_number = Some(1);
+        small_unlinked.episode_number = Some(2);
+        assert!(state.is_item_visible(&small_unlinked));
     }
 }

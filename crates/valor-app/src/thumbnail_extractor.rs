@@ -1,4 +1,3 @@
-//! Background thumbnail extractor using Windows Shell IShellItemImageFactory.
 
 #[cfg(windows)]
 pub fn extract_thumbnail_to_file(
@@ -72,7 +71,7 @@ pub fn extract_thumbnail_to_file(
         let mut bmi: BITMAPINFO = std::mem::zeroed();
         bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
         bmi.bmiHeader.biWidth = width as i32;
-        bmi.bmiHeader.biHeight = -(height as i32); // Top-down
+        bmi.bmiHeader.biHeight = -(height as i32);
         bmi.bmiHeader.biPlanes = 1;
         bmi.bmiHeader.biBitCount = 24;
         bmi.bmiHeader.biCompression = BI_RGB.0;
@@ -95,7 +94,6 @@ pub fn extract_thumbnail_to_file(
             return Err("GetDIBits failed".into());
         }
 
-        // Convert BGR -> RGB
         for chunk in buffer.chunks_exact_mut(3) {
             chunk.swap(0, 2);
         }

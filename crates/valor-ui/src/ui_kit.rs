@@ -1,5 +1,3 @@
-//! Custom-painted UI Kit widgets and tokens for CnX Player.
-//! No default egui widget styling is used.
 
 use crate::cnx_theme::{font_mono, font_outfit_medium, font_outfit_regular, font_outfit_semibold};
 use egui::{
@@ -17,7 +15,6 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
     )
 }
 
-/// Exact CnX History & Shell color tokens.
 pub mod tokens {
     use super::{rgba, Color32};
 
@@ -26,24 +23,24 @@ pub mod tokens {
     pub const TOOLBAR: Color32 = Color32::from_rgb(0x0C, 0x0A, 0x09);
     pub const CARD: Color32 = Color32::from_rgb(0x1C, 0x18, 0x14);
     pub const CARD_HOVER: Color32 = Color32::from_rgb(0x26, 0x20, 0x18);
-    pub const LINE: Color32 = rgba(255, 255, 255, 15); // 0.06
+    pub const LINE: Color32 = rgba(255, 255, 255, 15);
     pub const TEXT: Color32 = Color32::from_rgb(0xF4, 0xEF, 0xE9);
     pub const TEXT_2: Color32 = Color32::from_rgb(0xA3, 0x9B, 0x93);
     pub const TEXT_3: Color32 = Color32::from_rgb(0x6B, 0x64, 0x5E);
     pub const ACCENT: Color32 = Color32::from_rgb(0xEB, 0x8C, 0x34);
     pub const ACCENT_LIGHT: Color32 = Color32::from_rgb(0xF8, 0xAC, 0x64);
-    pub const ACCENT_TINT: Color32 = rgba(0xEB, 0x8C, 0x34, 36); // 0.14
+    pub const ACCENT_TINT: Color32 = rgba(0xEB, 0x8C, 0x34, 36);
     pub const ACCENT_ON_FILL: Color32 = Color32::from_rgb(0x2A, 0x17, 0x04);
     pub const DANGER: Color32 = Color32::from_rgb(0xE5, 0x60, 0x4D);
-    pub const DANGER_TINT: Color32 = rgba(0xE5, 0x60, 0x4D, 41); // 0.16
+    pub const DANGER_TINT: Color32 = rgba(0xE5, 0x60, 0x4D, 41);
     pub const CLOSE_HOVER: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
-    pub const TRACK_BG: Color32 = rgba(255, 255, 255, 20); // 0.08
-    pub const SUBTLE_BTN_BG: Color32 = rgba(255, 255, 255, 18); // 0.07
-    pub const SUBTLE_BTN_HOVER: Color32 = rgba(255, 255, 255, 33); // 0.13
-    pub const HEAT_0: Color32 = rgba(255, 255, 255, 13); // 0.05
+    pub const TRACK_BG: Color32 = rgba(255, 255, 255, 20);
+    pub const SUBTLE_BTN_BG: Color32 = rgba(255, 255, 255, 18);
+    pub const SUBTLE_BTN_HOVER: Color32 = rgba(255, 255, 255, 33);
+    pub const HEAT_0: Color32 = rgba(255, 255, 255, 13);
     pub const HEAT_1: Color32 = Color32::from_rgb(0x5C, 0x35, 0x10);
     pub const HEAT_2: Color32 = Color32::from_rgb(0x9A, 0x5A, 0x1C);
-    pub const HEAT_GLOW: Color32 = rgba(0xF8, 0xAC, 0x64, 140); // 0.55
+    pub const HEAT_GLOW: Color32 = rgba(0xF8, 0xAC, 0x64, 140);
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,7 +128,6 @@ pub fn palette(ctx: &Context) -> UiKitPalette {
         .unwrap_or_default()
 }
 
-/// Single-line LayoutJob with `max_rows = 1` and ellipsis truncation.
 pub fn layout_single_line_ellipsis(
     ctx: &Context,
     text: &str,
@@ -154,7 +150,6 @@ pub fn layout_single_line_ellipsis(
     ctx.fonts_mut(|f| f.layout_job(job))
 }
 
-/// Paint a 2px accent focus ring around a widget rect when it has keyboard focus.
 pub fn paint_focus_ring(ui: &Ui, rect: Rect, radius: u8, scale: f32) {
     ui.painter().rect_stroke(
         rect.expand(1.5 * scale),
@@ -164,7 +159,6 @@ pub fn paint_focus_ring(ui: &Ui, rect: Rect, radius: u8, scale: f32) {
     );
 }
 
-/// Inline toolbar pill: height 28, padding 0 12, radius 9, bg card.
 pub struct Pill<'a> {
     pub prefix: &'a str,
     pub value: Option<&'a str>,
@@ -275,7 +269,6 @@ impl<'a> Pill<'a> {
     }
 }
 
-/// Custom segmented control: track bg card/bg, radius 12, padding 3, segments 28 high.
 pub struct Segmented<'a> {
     pub options: &'a [&'a str],
     pub active: usize,
@@ -399,7 +392,6 @@ impl<'a> Segmented<'a> {
     }
 }
 
-/// Custom text-only button (no icons) with hover/disabled/focus states.
 pub struct TextButton<'a> {
     pub label: &'a str,
     pub bg: Color32,
@@ -556,7 +548,6 @@ impl<'a> TextButton<'a> {
     }
 }
 
-/// Custom-painted 32x32 cross (X) icon button: 1.75px stroke, rounded caps.
 pub struct IconButton;
 
 impl IconButton {
@@ -585,10 +576,9 @@ impl IconButton {
         } else {
             tokens::TEXT_3.gamma_multiply(0.5)
         };
-        let half = 4.8 * scale; // ~15px diagonal box
+        let half = 4.8 * scale;
         let c = rect.center();
         let stroke = Stroke::new(1.75 * scale, icon_color);
-        // Rounded caps via small circles at endpoints + line segments
         for (a, b) in [
             (pos2(c.x - half, c.y - half), pos2(c.x + half, c.y + half)),
             (pos2(c.x + half, c.y - half), pos2(c.x - half, c.y + half)),
@@ -602,7 +592,6 @@ impl IconButton {
     }
 }
 
-/// 6px high progress bar with gradient accent -> accent_light and min 4% fill when p > 0.
 pub struct ProgressBar;
 
 impl ProgressBar {
@@ -617,7 +606,6 @@ impl ProgressBar {
         let eff = p.max(0.04);
         let fill_w = (rect.width() * eff).max(rect.height());
         let fill_rect = Rect::from_min_size(rect.min, vec2(fill_w.min(rect.width()), rect.height()));
-        // Paint horizontal gradient mesh from ACCENT to ACCENT_LIGHT
         let mut mesh = egui::Mesh::default();
         let idx = mesh.vertices.len() as u32;
         mesh.vertices.push(egui::epaint::Vertex {
@@ -642,10 +630,8 @@ impl ProgressBar {
         });
         mesh.add_triangle(idx, idx + 1, idx + 2);
         mesh.add_triangle(idx, idx + 2, idx + 3);
-        // Clip to rounded pill shape using a small rect_filled or clipped painter
         let clipped = ui.painter().with_clip_rect(fill_rect);
         clipped.add(Shape::mesh(mesh));
-        // Subtle rounded endcap smoothing
         let cap_r = rect.height() * 0.5;
         ui.painter().circle_filled(
             pos2(fill_rect.min.x + cap_r, fill_rect.center().y),
@@ -663,7 +649,6 @@ impl ProgressBar {
     }
 }
 
-/// Clickable single-line link label (hover = accent + underline).
 pub struct LinkLabel;
 
 impl LinkLabel {
@@ -709,7 +694,6 @@ impl LinkLabel {
     }
 }
 
-/// Floating bottom-center toast with optional action (e.g. Undo).
 #[derive(Debug, Clone)]
 pub struct ToastState {
     pub message: String,
@@ -810,7 +794,6 @@ impl Toast {
     }
 }
 
-/// Custom-painted popover container helper.
 pub struct Popover;
 
 impl Popover {
@@ -826,7 +809,6 @@ impl Popover {
     }
 }
 
-/// Shared F12 debug overlay: outlines layout rects and shows FPS + repaint reason.
 #[derive(Debug, Default)]
 pub struct DebugOverlayState {
     pub enabled: bool,

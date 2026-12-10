@@ -19,8 +19,6 @@ const MEDIA_EXTENSIONS: &[&str] = &[
     "iso", "3gp", "3g2", "ogv", "mxf", "m2v", "asf", "divx", "f4v", "rmvb", "mts", "mpe", "mpv",
 ];
 
-// Commit and publish modest batches so libraries become visible while the
-// walk is still in progress instead of appearing only at the end.
 const BATCH_SIZE: usize = 64;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,11 +64,10 @@ where
 
     let mut progress = ScanProgress::default();
     let mut batch: Vec<ScannedFileRecord> = Vec::with_capacity(BATCH_SIZE);
+    let mut tmdb_seeds: Vec<(String, u64)> = Vec::new();
 
-    // Load in-memory cache of existing files for instantaneous incremental checking
     let cache = db.get_all_cached_file_info().unwrap_or_default();
 
-    // Follow symlinks and handle directory traversal gracefully
     let excluded = db
         .get_all_excluded_paths()
         .unwrap_or_default();
@@ -111,13 +108,11 @@ where
                 .any(|path| path_is_within(entry.path(), Path::new(path)))
         })
     {
-        // 1. Check cancellation
         if cancel_flag.load(Ordering::Relaxed) {
             info!("Directory scan canceled by user");
             break;
         }
 
-        // 2. Check pausable
         while pause_flag.load(Ordering::Relaxed) {
             sleep(Duration::from_millis(25));
             if cancel_flag.load(Ordering::Relaxed) {
@@ -128,7 +123,6 @@ where
             break;
         }
 
-        // 3. Handle traversal errors per-file without aborting
         let entry = match entry_res {
             Ok(e) => e,
             Err(e) => {
@@ -159,7 +153,6 @@ where
         let path_str = normalize_path_string(&p.to_string_lossy());
         progress.current_path = Some(path_str.clone());
 
-        // 4. Read metadata (size and mtime)
         let meta = match fs::metadata(p) {
             Ok(m) => m,
             Err(e) => {
@@ -173,13 +166,11 @@ where
         };
 
         let size_bytes = meta.len();
-        // Skip files under 100 MB threshold
         if size_bytes < 100 * 1024 * 1024 {
             progress.files_skipped += 1;
             continue;
         }
 
-        // Double check against all excluded paths
         if excluded.iter().any(|ex| path_is_within(p, Path::new(ex))) {
             progress.files_skipped += 1;
             continue;
@@ -192,7 +183,6 @@ where
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
 
-        // 5. Incremental check: size + mtime against in-memory cache
         if let Some(cached) = cache.get(&path_str) {
             if cached.size_bytes == size_bytes && cached.mtime_secs == mtime_secs {
                 progress.files_skipped += 1;
@@ -203,7 +193,6 @@ where
             }
         }
 
-        // 6. Compute fingerprint
         let fingerprint = match compute_fingerprint(p) {
             Ok(fp) => fp,
             Err(e) => {
@@ -216,7 +205,6 @@ where
             }
         };
 
-        // 7. Parse filename tags
         let parsed = parse_media_filename(&path_str);
         let now = Utc::now();
         let is_hdr = path_str.to_lowercase().contains("hdr")
@@ -258,6 +246,9 @@ where
 
         let duration = probe_media_duration_secs(p);
 
+        let embedded_tmdb = crate::metadata_embed::read_embedded_tmdb_id(p)
+            .or_else(|| parsed.tmdb_id.map(u64::from));
+
         let item = MediaItem {
             id: format!("item_{}", path_hash),
             fingerprint: fingerprint.clone(),
@@ -279,6 +270,9 @@ where
         };
 
         let file_id = format!("file_{}", path_hash);
+        if let Some(tid) = embedded_tmdb {
+            tmdb_seeds.push((fingerprint.clone(), tid));
+        }
         batch.push(ScannedFileRecord {
             id: file_id,
             path: path_str,
@@ -291,7 +285,6 @@ where
 
         progress.files_new += 1;
 
-        // 8. Commit batch if reaching BATCH_SIZE (atomically writes files, items, and analysis_queue)
         if batch.len() >= BATCH_SIZE {
             if let Err(e) = db.batch_upsert_scanned_files(&batch) {
                 error!("Batch upsert failed: {:?}", e);
@@ -299,18 +292,23 @@ where
                     "Could not save discovered media to the library: {e}"
                 ));
             }
+            for (fp, tid) in tmdb_seeds.drain(..) {
+                let _ = db.seed_media_tmdb_if_unset(&fp, tid);
+            }
             batch.clear();
             progress_callback(progress.clone());
         }
     }
 
-    // Flush any remaining items in batch
     if !batch.is_empty() {
         if let Err(e) = db.batch_upsert_scanned_files(&batch) {
             error!("Final batch upsert failed: {:?}", e);
             return Err(format!(
                 "Could not save discovered media to the library: {e}"
             ));
+        }
+        for (fp, tid) in tmdb_seeds.drain(..) {
+            let _ = db.seed_media_tmdb_if_unset(&fp, tid);
         }
         batch.clear();
     }
@@ -326,8 +324,6 @@ where
     Ok(progress)
 }
 
-/// Fast native container header duration prober (MKV/WebM EBML + MP4/MOV mvhd),
-/// with silent ffprobe fallback for other formats (CnX cnxprobe-style).
 pub fn probe_media_duration_secs(path: &Path) -> f64 {
     let ext = path
         .extension()

@@ -26,6 +26,7 @@ pub enum SortOption {
     YearDesc,
     YearAsc,
     DurationDesc,
+    FileSizeDesc,
     LastWatched,
     Progress,
     DateAddedDesc,
@@ -117,7 +118,7 @@ pub struct SeriesCardViewModel {
     pub is_completed: bool,
     pub is_new: bool,
     pub is_unidentified: bool,
-    pub progress: f32, // watched_count / episode_count
+    pub progress: f32,
     pub next_episode_text: Option<String>,
     pub next_episode_item: Option<MediaItem>,
     pub primary_fingerprint: String,
@@ -141,13 +142,11 @@ pub struct EpisodeItemViewModel {
     pub is_missing_file: bool,
 }
 
-/// Detects low confidence titles, GUIDs, hashes, or only-symbol titles (e.g. "Ó ]" or "D90ddb61-0e83-414...").
 pub fn is_unidentified_title(title: &str) -> bool {
     let t = title.trim();
     if t.is_empty() {
         return true;
     }
-    // GUID pattern check (e.g. D90ddb61-0e83-414...)
     if t.len() >= 20 {
         let hex_and_hyphen = t.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
         if hex_and_hyphen && t.contains('-') {
@@ -157,7 +156,6 @@ pub fn is_unidentified_title(title: &str) -> bool {
             return true;
         }
     }
-    // Only symbols or garbled punctuation (<= 1 alphanumeric char)
     let alphanumeric_count = t.chars().filter(|c| c.is_alphanumeric()).count();
     alphanumeric_count <= 1
 }
@@ -221,7 +219,6 @@ pub fn contains_tv_pattern(text: &str) -> bool {
     let bytes = lower.as_bytes();
     let len = bytes.len();
     for i in 0..len {
-        // s01e01 pattern
         if bytes[i] == b's' && i + 3 < len {
             let mut j = i + 1;
             while j < len && bytes[j].is_ascii_digit() {
@@ -231,7 +228,6 @@ pub fn contains_tv_pattern(text: &str) -> bool {
                 return true;
             }
         }
-        // 1x02 pattern
         if bytes[i] == b'x' && i > 0 && i + 1 < len && bytes[i - 1].is_ascii_digit() && bytes[i + 1].is_ascii_digit() {
             return true;
         }
@@ -240,7 +236,6 @@ pub fn contains_tv_pattern(text: &str) -> bool {
 }
 
 pub fn classify_media_item(item: &MediaItem) -> MediaCategory {
-    // 1. Explicit Series metadata or TV filename patterns
     if item.series_id.is_some() || item.season_number.is_some() || item.episode_number.is_some() {
         return MediaCategory::Series;
     }
@@ -255,7 +250,6 @@ pub fn classify_media_item(item: &MediaItem) -> MediaCategory {
         return MediaCategory::Series;
     }
 
-    // 2. Movie check (at least 100 MB, release tags, release year, or long duration)
     if item.size_bytes < 100 * 1024 * 1024 {
         return MediaCategory::OtherMedia;
     }
@@ -295,7 +289,6 @@ pub fn build_movie_card_view_models_from_items(
     positions: &HashMap<String, PlaybackPosition>,
     overrides: &HashMap<String, MetadataOverride>,
 ) -> Vec<MovieCardViewModel> {
-    // 1. Dedupe by fingerprint first
     let mut unique_items: Vec<MediaItem> = Vec::new();
     let mut seen_fingerprints = HashSet::new();
     for it in items {
@@ -304,7 +297,6 @@ pub fn build_movie_card_view_models_from_items(
         }
     }
 
-    // 2. Group distinct files with the same parsed title+year
     let mut groups: HashMap<(String, Option<u32>), Vec<MediaItem>> = HashMap::new();
 
     for it in unique_items {
@@ -345,7 +337,6 @@ pub fn build_movie_card_view_models_from_items(
     let now = Utc::now();
 
     for (_key, mut version_items) in groups {
-        // Sort versions: highest resolution first, then size
         version_items.sort_by(|a, b| {
             let ha = a.height.unwrap_or(0);
             let hb = b.height.unwrap_or(0);
@@ -383,7 +374,6 @@ pub fn build_movie_card_view_models_from_items(
             }
         }
 
-        // Determine playback status across any of the versions (pick best progress)
         let mut best_pos: Option<&PlaybackPosition> = None;
         for v in &version_items {
             if let Some(pos) = positions.get(&v.fingerprint) {
@@ -452,7 +442,6 @@ pub fn build_movie_card_view_models_from_items(
         });
     }
 
-    // Deterministically sort to prevent items from shifting/shuffling between frames
     result.sort_by(|a, b| {
         a.display_title
             .to_lowercase()
@@ -463,7 +452,6 @@ pub fn build_movie_card_view_models_from_items(
     result
 }
 
-/// Builds deduplicated MovieCardViewModels specifically for genuine Movies (at least 100MB)
 pub fn build_movie_card_view_models(
     items: &[MediaItem],
     positions: &HashMap<String, PlaybackPosition>,
@@ -477,7 +465,6 @@ pub fn build_movie_card_view_models(
     build_movie_card_view_models_from_items(&movie_items, positions, overrides)
 }
 
-/// Builds deduplicated MovieCardViewModels for Other Media / Videos (at least 100MB, not movie / not series)
 pub fn build_other_media_card_view_models(
     items: &[MediaItem],
     positions: &HashMap<String, PlaybackPosition>,
@@ -491,13 +478,11 @@ pub fn build_other_media_card_view_models(
     build_movie_card_view_models_from_items(&other_items, positions, overrides)
 }
 
-/// Builds deduplicated SeriesCardViewModels from raw items, grouping by normalized series key.
 pub fn build_series_card_view_models(
     items: &[MediaItem],
     positions: &HashMap<String, PlaybackPosition>,
     overrides: &HashMap<String, MetadataOverride>,
 ) -> Vec<SeriesCardViewModel> {
-    // 1. Dedupe episodes by fingerprint (classified as Series; skip tiny <1MB samples unless explicitly tagged)
     let mut unique_eps: Vec<MediaItem> = Vec::new();
     let mut seen = HashSet::new();
     for it in items {
@@ -512,15 +497,18 @@ pub fn build_series_card_view_models(
         }
     }
 
-    // 2. Group by normalized series key
     let mut groups: HashMap<String, Vec<MediaItem>> = HashMap::new();
     for it in unique_eps {
         let key = if let Some(ov) = overrides.get(&it.fingerprint) {
             if let Some(ref s_title) = ov.series_title {
                 s_title.to_lowercase().trim().to_string()
+            } else if let Some(ref sid) = it.series_id.as_ref().filter(|s| !s.trim().is_empty()) {
+                sid.to_lowercase().trim().to_string()
             } else {
                 normalize_series_key(&it.title, &it.file_path)
             }
+        } else if let Some(ref sid) = it.series_id.as_ref().filter(|s| !s.trim().is_empty()) {
+            sid.to_lowercase().trim().to_string()
         } else {
             normalize_series_key(&it.title, &it.file_path)
         };
@@ -538,19 +526,34 @@ pub fn build_series_card_view_models(
         });
 
         let first = eps[0].clone();
-        let title = if let Some(ov) = overrides.get(&first.fingerprint) {
-            ov.series_title
-                .clone()
-                .unwrap_or_else(|| clean_series_title(&first.title))
-        } else {
-            clean_series_title(&first.title)
-        };
+        let title = eps
+            .iter()
+            .find_map(|e| {
+                overrides
+                    .get(&e.fingerprint)
+                    .and_then(|ov| ov.series_title.clone())
+                    .filter(|s| !s.trim().eq_ignore_ascii_case(&series_key))
+            })
+            .or_else(|| {
+                eps.iter()
+                    .map(|e| clean_series_title(&e.title))
+                    .find(|t| !t.trim().is_empty() && t.to_lowercase() == series_key)
+            })
+            .unwrap_or_else(|| {
+                let c = clean_series_title(&first.title);
+                if c.is_empty() {
+                    series_key.clone()
+                } else {
+                    c
+                }
+            });
 
         let is_unid = is_unidentified_title(&title);
         let year = parse_year_from_title(&first.title);
 
         let mut seasons_set = HashSet::new();
         let mut watched_count = 0;
+        let mut watched_units = 0.0_f64;
         let mut latest_watched_at: Option<chrono::DateTime<Utc>> = None;
 
         for e in &eps {
@@ -561,16 +564,20 @@ pub fn build_series_card_view_models(
                 if latest_watched_at.is_none() || p.updated_at > latest_watched_at.unwrap() {
                     latest_watched_at = Some(p.updated_at);
                 }
-                if p.completed || (p.position_secs / e.duration.max(1.0)) >= 0.85 {
+                let dur = e.duration.max(p.duration_secs).max(1.0);
+                let ep_ratio = (p.position_secs / dur).clamp(0.0, 1.0);
+                if p.completed || ep_ratio >= 0.85 {
                     watched_count += 1;
+                    watched_units += 1.0;
+                } else if p.position_secs > 5.0 {
+                    watched_units += ep_ratio;
                 }
             }
         }
 
         let is_completed = watched_count == eps.len() && !eps.is_empty();
-        let progress = watched_count as f32 / eps.len().max(1) as f32;
+        let progress = (watched_units / eps.len().max(1) as f64).clamp(0.0, 1.0) as f32;
 
-        // Resolve next episode to play: "Resume S01E02" or "Next: S01E01"
         let mut next_ep_item = None;
         let mut next_ep_text = None;
 
@@ -627,7 +634,6 @@ pub fn build_series_card_view_models(
         });
     }
 
-    // Deterministically sort to prevent series cards from shifting between frames
     result.sort_by(|a, b| {
         a.title
             .to_lowercase()
@@ -638,8 +644,6 @@ pub fn build_series_card_view_models(
     result
 }
 
-/// Builds the full episode list for a season including missing episode number gaps
-/// and missing files on disk.
 pub fn build_series_episodes_with_gaps(
     season_episodes: &[MediaItem],
     season_number: u32,
@@ -688,7 +692,6 @@ pub fn build_series_episodes_with_gaps(
                 is_missing_file,
             });
         } else {
-            // Gap placeholder row: "E05 missing"
             result.push(EpisodeItemViewModel {
                 item: None,
                 season_number,
@@ -721,12 +724,10 @@ pub fn filter_and_sort_movie_cards(
     let q = search_query.trim().to_lowercase();
 
     cards.retain(|c| {
-        // Search query
         if !q.is_empty() && !c.display_title.to_lowercase().contains(&q) {
             return false;
         }
 
-        // Year range
         if let Some(min_y) = year_range.0 {
             if c.year.unwrap_or(0) < min_y {
                 return false;
@@ -738,7 +739,6 @@ pub fn filter_and_sort_movie_cards(
             }
         }
 
-        // Resolution filter
         if res != ResolutionFilter::All {
             let h = c.height.unwrap_or(0);
             match res {
@@ -749,7 +749,6 @@ pub fn filter_and_sort_movie_cards(
             }
         }
 
-        // HDR filter
         if hdr == HdrFilter::HdrOnly && !c.is_hdr {
             return false;
         }
@@ -757,7 +756,6 @@ pub fn filter_and_sort_movie_cards(
             return false;
         }
 
-        // Codec filter
         if codec != CodecFilter::All {
             let codec_str = c.video_codec.as_deref().unwrap_or("").to_lowercase();
             match codec {
@@ -773,7 +771,6 @@ pub fn filter_and_sort_movie_cards(
             }
         }
 
-        // Filter pill
         match filter_pill {
             FilterPill::All => true,
             FilterPill::InProgress => c.progress.is_some() && !c.is_watched,
@@ -804,6 +801,12 @@ pub fn filter_and_sort_movie_cards(
             let pb = b.progress.unwrap_or(0.0);
             pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
         }
+        SortOption::FileSizeDesc => b
+            .versions
+            .first()
+            .map(|v| v.size_bytes)
+            .unwrap_or(0)
+            .cmp(&a.versions.first().map(|v| v.size_bytes).unwrap_or(0)),
     });
 
     cards
@@ -836,7 +839,6 @@ pub fn filter_and_sort_series_cards(
             }
         }
 
-        // Resolution: check max height of episodes
         if res != ResolutionFilter::All {
             let max_h = c
                 .episodes
@@ -852,7 +854,6 @@ pub fn filter_and_sort_series_cards(
             }
         }
 
-        // HDR
         if hdr == HdrFilter::HdrOnly && !c.episodes.iter().any(|e| e.is_hdr) {
             return false;
         }
@@ -860,11 +861,10 @@ pub fn filter_and_sort_series_cards(
             return false;
         }
 
-        // Filter pill
         match filter_pill {
             FilterPill::All => true,
-            FilterPill::InProgress => c.watched_count > 0 && !c.is_completed,
-            FilterPill::Unwatched => c.watched_count == 0,
+            FilterPill::InProgress => c.progress > 0.0 && !c.is_completed,
+            FilterPill::Unwatched => c.progress <= 0.0,
             FilterPill::Watched => c.is_completed,
         }
     });
@@ -881,6 +881,12 @@ pub fn filter_and_sort_series_cards(
             .progress
             .partial_cmp(&a.progress)
             .unwrap_or(std::cmp::Ordering::Equal),
+        SortOption::FileSizeDesc => b
+            .episodes
+            .iter()
+            .map(|e| e.size_bytes)
+            .sum::<u64>()
+            .cmp(&a.episodes.iter().map(|e| e.size_bytes).sum::<u64>()),
     });
 
     cards
@@ -894,8 +900,6 @@ pub struct VirtualRange {
     pub bottom_spacer_height: f32,
 }
 
-/// Calculates virtualized visible slice for 50,000+ items in a grid.
-/// Allocates only visible items, eliminating DOM/egui allocation overhead.
 pub fn calculate_virtual_grid(
     total_items: usize,
     cols: usize,
@@ -916,7 +920,7 @@ pub fn calculate_virtual_grid(
     let total_rows = total_items.div_ceil(cols);
     let row_height_total = item_height + row_spacing;
 
-    let overscan_rows = 2; // Render 2 buffer rows above and below viewport
+    let overscan_rows = 2;
     let first_visible_row =
         ((scroll_y / row_height_total).floor() as isize - overscan_rows as isize).max(0) as usize;
     let visible_rows_count =
@@ -938,7 +942,6 @@ pub fn calculate_virtual_grid(
     }
 }
 
-/// Calculates virtualized visible slice for a vertical list.
 pub fn calculate_virtual_list(
     total_items: usize,
     item_height: f32,
@@ -956,7 +959,6 @@ pub fn calculate_virtual_list(
     )
 }
 
-/// Filters and sorts movies (items without series_id).
 pub fn filter_and_sort_movies(
     items: &[MediaItem],
     positions: &HashMap<String, PlaybackPosition>,
@@ -976,7 +978,6 @@ pub fn filter_and_sort_movies(
                 return false;
             }
 
-            // Resolution filter
             if res != ResolutionFilter::All {
                 let h = item.height.unwrap_or(0);
                 match res {
@@ -987,7 +988,6 @@ pub fn filter_and_sort_movies(
                 }
             }
 
-            // HDR filter
             if hdr == HdrFilter::HdrOnly && !item.is_hdr {
                 return false;
             }
@@ -995,7 +995,6 @@ pub fn filter_and_sort_movies(
                 return false;
             }
 
-            // Progress pill filter
             let pos = positions.get(&item.fingerprint);
             match filter_pill {
                 FilterPill::All => true,
@@ -1027,7 +1026,6 @@ pub fn filter_and_sort_movies(
         .cloned()
         .collect();
 
-    // Sorting without allocations
     filtered.sort_by(|a, b| match sort {
         SortOption::RecentlyAdded | SortOption::DateAddedDesc => b.created_at.cmp(&a.created_at),
         SortOption::TitleAsc => a.title.cmp(&b.title),
@@ -1062,13 +1060,12 @@ pub fn filter_and_sort_movies(
                 .unwrap_or(0.0);
             rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
         }
+        SortOption::FileSizeDesc => b.size_bytes.cmp(&a.size_bytes),
     });
 
     filtered
 }
 
-/// Zero-clone index filter and sort for 50,000+ items.
-/// Returns indices into `items`, avoiding cloning thousands of MediaItem structs.
 pub fn filter_and_sort_movie_indices(
     items: &[MediaItem],
     positions: &HashMap<String, PlaybackPosition>,
@@ -1089,7 +1086,6 @@ pub fn filter_and_sort_movie_indices(
             continue;
         }
 
-        // Resolution filter
         if res != ResolutionFilter::All {
             let h = item.height.unwrap_or(0);
             match res {
@@ -1100,7 +1096,6 @@ pub fn filter_and_sort_movie_indices(
             }
         }
 
-        // HDR filter
         if hdr == HdrFilter::HdrOnly && !item.is_hdr {
             continue;
         }
@@ -1108,7 +1103,6 @@ pub fn filter_and_sort_movie_indices(
             continue;
         }
 
-        // Progress pill filter
         let pos = positions.get(&item.fingerprint);
         match filter_pill {
             FilterPill::All => {}
@@ -1149,7 +1143,6 @@ pub fn filter_and_sort_movie_indices(
         indices.push(idx);
     }
 
-    // Sort indices directly
     indices.sort_by(|&a, &b| match sort {
         SortOption::RecentlyAdded | SortOption::DateAddedDesc => {
             items[b].created_at.cmp(&items[a].created_at)
@@ -1186,12 +1179,12 @@ pub fn filter_and_sort_movie_indices(
                 .unwrap_or(0.0);
             rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
         }
+        SortOption::FileSizeDesc => items[b].size_bytes.cmp(&items[a].size_bytes),
     });
 
     indices
 }
 
-/// Groups items with series_id into SeriesSummary objects, applying filters.
 pub fn group_and_filter_series(
     items: &[MediaItem],
     positions: &HashMap<String, PlaybackPosition>,
@@ -1250,7 +1243,6 @@ pub fn group_and_filter_series(
             }
         }
 
-        // Resolution filter
         if res != ResolutionFilter::All {
             match res {
                 ResolutionFilter::Res4K if highest_h < 2160 => continue,
@@ -1260,7 +1252,6 @@ pub fn group_and_filter_series(
             }
         }
 
-        // HDR filter
         if hdr == HdrFilter::HdrOnly && !has_hdr {
             continue;
         }
@@ -1323,8 +1314,6 @@ pub fn group_and_filter_series(
     summaries
 }
 
-/// Resolves the next episode to play for a series:
-/// First episode that is in progress or unwatched, ordered by season and episode number.
 pub fn resolve_next_episode_to_play(
     series: &SeriesSummary,
     positions: &HashMap<String, PlaybackPosition>,
@@ -1332,10 +1321,10 @@ pub fn resolve_next_episode_to_play(
     for ep in &series.episodes {
         if let Some(pos) = positions.get(&ep.fingerprint) {
             if !pos.completed && (pos.position_secs / ep.duration.max(1.0)) < 0.90 {
-                return Some(ep.clone()); // In progress episode!
+                return Some(ep.clone());
             }
         } else {
-            return Some(ep.clone()); // Unwatched episode!
+            return Some(ep.clone());
         }
     }
     series.episodes.first().cloned()
@@ -1349,14 +1338,10 @@ pub struct HistoryDateGroup {
     pub sessions: Vec<WatchSession>,
 }
 
-/// Groups watch sessions into date groups (e.g. "Today 21 Nov 2026", "Yesterday 20 Nov 2026", "DD Mon YYYY")
-/// and computes aggregate session count and watch duration.
-/// Merges sessions from the same local day (regression test for duplicate groups).
 pub fn group_watch_sessions(sessions: &[WatchSession]) -> Vec<HistoryDateGroup> {
     group_watch_sessions_with_clock(sessions, Local::now())
 }
 
-/// Injected-clock variant for deterministic testing across DST, leap years, and day boundaries.
 pub fn group_watch_sessions_with_clock(
     sessions: &[WatchSession],
     now_local: chrono::DateTime<Local>,
@@ -1365,11 +1350,9 @@ pub fn group_watch_sessions_with_clock(
         return Vec::new();
     }
 
-    // Sort sessions descending by start_time first
     let mut sorted_sessions = sessions.to_vec();
     sorted_sessions.sort_by_key(|session| std::cmp::Reverse(session.start_time));
 
-    // Group strictly by local calendar date (NaiveDate) to guarantee no duplicate groups
     let mut groups_by_date: Vec<(NaiveDate, Vec<WatchSession>)> = Vec::new();
     let today = now_local.date_naive();
     let yesterday = today.pred_opt().unwrap_or(today);
@@ -1425,8 +1408,6 @@ pub fn format_duration_clean(secs: f64) -> String {
     format_duration_compact(secs)
 }
 
-/// Compact duration formatter matching exact spec:
-/// 45s, 1m, 59m, 1h 6m, 2h 19m, etc.
 pub fn format_duration_compact(secs: f64) -> String {
     let total = secs.round().max(0.0) as u64;
     let h = total / 3600;
@@ -1442,8 +1423,6 @@ pub fn format_duration_compact(secs: f64) -> String {
     }
 }
 
-/// Formats the session watched label:
-/// e.g. "1m / 1h 6m watched", "3m watched", "45s watched"
 pub fn format_session_watched_label(watched_secs: f64, runtime_secs: Option<f64>) -> String {
     let watched_str = format_duration_compact(watched_secs);
     match runtime_secs {
@@ -1534,7 +1513,7 @@ pub struct HeatmapDay {
     pub total_duration_secs: f64,
     pub intensity: u8,
     pub col_index: usize,
-    pub row_index: usize, // 0 = Sun .. 6 = Sat
+    pub row_index: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1633,7 +1612,6 @@ pub fn filter_watch_sessions(
     sessions
         .iter()
         .filter(|s| {
-            // Day filter: session start day in local time
             if let Some(target_day) = day_filter {
                 let local_day = s.start_time.with_timezone(&Local).date_naive();
                 if local_day != target_day {
@@ -1641,11 +1619,9 @@ pub fn filter_watch_sessions(
                 }
             }
 
-            // Pill filter
             match pill {
                 HistoryFilterPill::All => {}
                 HistoryFilterPill::Local | HistoryFilterPill::Remote | HistoryFilterPill::Online => {
-                    // All sessions in Valor local library
                 }
                 HistoryFilterPill::StoppedEarly => {
                     if !s.stopped_early && s.completed {
@@ -1664,7 +1640,6 @@ pub fn filter_watch_sessions(
                 }
             }
 
-            // Search filter
             search_lower.is_empty() || s.item_title.to_lowercase().contains(&search_lower)
         })
         .cloned()
@@ -1710,14 +1685,12 @@ mod tests {
 
     #[test]
     fn test_virtualization_grid_calculation() {
-        // 50,000 items in a 5-column grid with 200px item height
         let total = 50_000;
         let cols = 5;
         let item_h = 200.0;
         let spacing = 16.0;
         let viewport_h = 800.0;
 
-        // At scroll = 0
         let range_top = calculate_virtual_grid(total, cols, item_h, spacing, 0.0, viewport_h);
         assert_eq!(range_top.start_index, 0);
         assert!(
@@ -1727,7 +1700,6 @@ mod tests {
         assert_eq!(range_top.top_spacer_height, 0.0);
         assert!(range_top.bottom_spacer_height > 1_000_000.0);
 
-        // At scroll = 10,000px down
         let range_mid = calculate_virtual_grid(total, cols, item_h, spacing, 10_000.0, viewport_h);
         assert!(range_mid.start_index > 0);
         assert!(range_mid.end_index > range_mid.start_index);
@@ -1790,7 +1762,6 @@ mod tests {
             },
         );
 
-        // Filter In Progress
         let in_prog = filter_and_sort_movies(
             &items,
             &positions,
@@ -1803,7 +1774,6 @@ mod tests {
         assert_eq!(in_prog.len(), 1);
         assert_eq!(in_prog[0].title, "Alpha 2024");
 
-        // Filter 4K only
         let res_4k = filter_and_sort_movies(
             &items,
             &positions,
@@ -1861,7 +1831,6 @@ mod tests {
 
         let items = vec![ep1.clone(), ep2.clone()];
         let mut positions = HashMap::new();
-        // Mark Episode 1 as completed
         positions.insert(
             "fp_ep1".into(),
             PlaybackPosition {
@@ -1887,7 +1856,6 @@ mod tests {
         assert_eq!(s.episode_count, 2);
         assert_eq!(s.watched_count, 1);
 
-        // Next episode to play MUST be Episode 2
         let next_ep = resolve_next_episode_to_play(s, &positions).expect("next ep");
         assert_eq!(next_ep.id, "ep2");
     }
@@ -1937,8 +1905,6 @@ mod tests {
 
     #[test]
     fn test_group_by_local_day_merges_same_day_regression_duplicate_today() {
-        // Production screenshot bug: two separate "Today" groups shown.
-        // This test proves that sessions on the same local calendar day are strictly merged into 1 group.
         let now_local = Local::now()
             .date_naive()
             .and_hms_opt(14, 0, 0)
@@ -1994,7 +1960,6 @@ mod tests {
 
     #[test]
     fn test_session_crossing_midnight_belongs_to_start_day() {
-        // A session starting at 23:45 on 20 Nov and ending at 00:30 on 21 Nov belongs to 20 Nov.
         let start =
             chrono::NaiveDateTime::parse_from_str("2026-11-20 23:45:00", "%Y-%m-%d %H:%M:%S")
                 .unwrap()
@@ -2018,7 +1983,6 @@ mod tests {
             stopped_early: false,
         };
 
-        // Reference clock: 21 Nov 2026 12:00:00 Local
         let clock =
             chrono::NaiveDateTime::parse_from_str("2026-11-21 12:00:00", "%Y-%m-%d %H:%M:%S")
                 .unwrap()
@@ -2032,7 +1996,6 @@ mod tests {
 
     #[test]
     fn test_dst_change_days() {
-        // In local timezones with DST (e.g. spring forward or fall back), calendar day grouping remains consistent.
         let d1 = chrono::NaiveDateTime::parse_from_str("2026-03-29 01:30:00", "%Y-%m-%d %H:%M:%S")
             .unwrap()
             .and_local_timezone(Local)
@@ -2101,7 +2064,7 @@ mod tests {
             start_time: (clock - chrono::Duration::minutes(10)).with_timezone(&Utc),
             end_time: clock.with_timezone(&Utc),
             start_pos_secs: 0.0,
-            end_pos_secs: 60.0, // 1m
+            end_pos_secs: 60.0,
             completed: false,
             stopped_early: true,
         };
@@ -2113,7 +2076,7 @@ mod tests {
             start_time: (clock - chrono::Duration::minutes(20)).with_timezone(&Utc),
             end_time: (clock - chrono::Duration::minutes(10)).with_timezone(&Utc),
             start_pos_secs: 0.0,
-            end_pos_secs: 120.0, // 2m
+            end_pos_secs: 120.0,
             completed: false,
             stopped_early: true,
         };
@@ -2127,7 +2090,6 @@ mod tests {
 
     #[test]
     fn test_heatmap_grid_layout_and_intensity() {
-        // Intensity threshold verification
         assert_eq!(calculate_heatmap_intensity(0.0), 0);
         assert_eq!(calculate_heatmap_intensity(45.0), 1);
         assert_eq!(calculate_heatmap_intensity(900.0), 1);
@@ -2138,7 +2100,6 @@ mod tests {
         assert_eq!(calculate_heatmap_intensity(5401.0), 4);
         assert_eq!(calculate_heatmap_intensity(10000.0), 4);
 
-        // Layout over 365 days ending on 2026-11-21
         let end_date = NaiveDate::from_ymd_opt(2026, 11, 21).unwrap();
         let aggregates = vec![
             (end_date, 3, 180.0),
@@ -2149,7 +2110,6 @@ mod tests {
         assert_eq!(layout.days.len(), 365);
         assert_eq!(layout.total_sessions_365, 4);
 
-        // Grid starts on Sunday (row 0)
         let last_day = layout.days.last().unwrap();
         assert_eq!(last_day.date, end_date);
         assert_eq!(last_day.session_count, 3);
@@ -2159,12 +2119,10 @@ mod tests {
             end_date.weekday().num_days_from_sunday() as usize
         );
 
-        // Month labels placement
         assert!(!layout.month_labels.is_empty());
         assert!(layout.month_labels.iter().any(|m| m.name == "Nov"));
         assert!(layout.month_labels.iter().any(|m| m.name == "Sept"));
 
-        // Leap year handling: test leap year boundary 2024-02-29
         let leap_end = NaiveDate::from_ymd_opt(2024, 3, 1).unwrap();
         let leap_layout = calculate_heatmap_layout(&[], leap_end);
         assert_eq!(leap_layout.days.len(), 365);
@@ -2210,25 +2168,21 @@ mod tests {
 
         let list = vec![s_stopped.clone(), s_finished.clone()];
 
-        // Filter Stopped Early
         let filtered_stopped =
             filter_watch_sessions(&list, HistoryFilterPill::StoppedEarly, "", None, false);
         assert_eq!(filtered_stopped.len(), 1);
         assert_eq!(filtered_stopped[0].id, "s1");
 
-        // Filter Finished
         let filtered_fin =
             filter_watch_sessions(&list, HistoryFilterPill::Finished, "", None, false);
         assert_eq!(filtered_fin.len(), 1);
         assert_eq!(filtered_fin[0].id, "s2");
 
-        // Search combined
         let filtered_search =
             filter_watch_sessions(&list, HistoryFilterPill::All, "Lie", None, false);
         assert_eq!(filtered_search.len(), 1);
         assert_eq!(filtered_search[0].id, "s1");
 
-        // Day filter combined
         let day_target = base_dt.date_naive();
         let filtered_day =
             filter_watch_sessions(&list, HistoryFilterPill::All, "", Some(day_target), false);
@@ -2238,20 +2192,17 @@ mod tests {
 
     #[test]
     fn test_duration_formatting_exact_requirements() {
-        // Spec requirements: 45s, 1m, 59m, 1h 6m, 2h 19m, 0 and null runtime
         assert_eq!(format_duration_compact(45.0), "45s");
         assert_eq!(format_duration_compact(60.0), "1m");
         assert_eq!(format_duration_compact(3540.0), "59m");
         assert_eq!(format_duration_compact(3960.0), "1h 6m");
         assert_eq!(format_duration_compact(8340.0), "2h 19m");
 
-        // Null and 0 runtime
         assert_eq!(format_session_watched_label(0.0, None), "0s watched");
         assert_eq!(format_session_watched_label(45.0, None), "45s watched");
         assert_eq!(format_session_watched_label(60.0, Some(0.0)), "1m watched");
         assert_eq!(format_session_watched_label(60.0, None), "1m watched");
 
-        // With runtime
         assert_eq!(
             format_session_watched_label(60.0, Some(3960.0)),
             "1m / 1h 6m watched"
@@ -2303,7 +2254,6 @@ mod tests {
             },
         ];
 
-        // Remove row at index 1 ("s2")
         let undo_state = remove_session_with_undo(&mut sessions, "s2").expect("removed");
         assert_eq!(sessions.len(), 2);
         assert_eq!(sessions[0].id, "s1");
@@ -2311,7 +2261,6 @@ mod tests {
         assert_eq!(undo_state.original_index, 1);
         assert_eq!(undo_state.removed_session.id, "s2");
 
-        // Undo restore
         restore_session_with_undo(&mut sessions, undo_state);
         assert_eq!(sessions.len(), 3);
         assert_eq!(sessions[0].id, "s1");
@@ -2323,13 +2272,11 @@ mod tests {
     fn test_github_session_count_and_column_widths() {
         use crate::shell_state::ShellState;
 
-        // Verify column widths default in ShellState
         let state = ShellState::new();
         assert_eq!(state.movie_list_col_widths.len(), 6);
         assert_eq!(state.series_list_col_widths.len(), 5);
-        assert!(state.movie_list_col_widths[0] >= 200.0); // Name column has ample width
+        assert!(state.movie_list_col_widths[0] >= 200.0);
 
-        // Verify genuine github style session count
         let end_date = chrono::NaiveDate::from_ymd_opt(2026, 11, 23).unwrap();
         let aggregates = vec![
             (end_date, 2, 1800.0),
@@ -2338,5 +2285,54 @@ mod tests {
         ];
         let layout = calculate_heatmap_layout(&aggregates, end_date);
         assert_eq!(layout.total_sessions_365, 6, "Total sessions must accurately sum to 6");
+    }
+
+    #[test]
+    fn locate_file_series_id_links_different_filename_to_series() {
+        let now = Utc::now();
+        let items = vec![
+            MediaItem {
+                id: "ep1".into(),
+                file_path: "F:/Shows/Trinity/Trinity.S01E01.mkv".into(),
+                title: "Trinity S01E01".into(),
+                size_bytes: 4_000_000_000,
+                duration: 2800.0,
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: None,
+                audio_codec: None,
+                is_hdr: false,
+                fingerprint: "fp_ep1".into(),
+                series_id: Some("trinity".into()),
+                season_number: Some(1),
+                episode_number: Some(1),
+                is_missing: false,
+                created_at: now,
+                updated_at: now,
+            },
+            MediaItem {
+                id: "ep2".into(),
+                file_path: r"D:\Downloads\random_located_file_s01e02.mkv".into(),
+                title: "random_located_file_s01e02".into(),
+                size_bytes: 50_000_000,
+                duration: 2700.0,
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: None,
+                audio_codec: None,
+                is_hdr: false,
+                fingerprint: "fp_ep2".into(),
+                series_id: Some("trinity".into()),
+                season_number: Some(1),
+                episode_number: Some(2),
+                is_missing: false,
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+        let cards = build_series_card_view_models(&items, &HashMap::new(), &HashMap::new());
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].series_key, "trinity");
+        assert_eq!(cards[0].episode_count, 2);
     }
 }

@@ -104,7 +104,6 @@ fn test_shell_surface_lightness_steps() {
     let l_nav = ShellTokens::lightness_hsl(tokens.nav_surface);
     let l_content = ShellTokens::lightness_hsl(tokens.content_surface);
 
-    // Lightness values
     assert!(
         (l_bg - 6.27).abs() < 1.0,
         "Window bg lightness ~6.3%: got {:.2}%",
@@ -121,7 +120,6 @@ fn test_shell_surface_lightness_steps() {
         l_content
     );
 
-    // Content surface is lighter than background surface
     assert!(
         l_content > l_bg,
         "Content surface must be lighter than background: l_content={:.2}, l_bg={:.2}",
@@ -133,7 +131,6 @@ fn test_shell_surface_lightness_steps() {
 fn test_shell_wcag_contrast_ratios() {
     let tokens = ShellTokens::default();
 
-    // Primary text on content surface must be AAA (>= 7.0:1)
     let cr_primary = ShellTokens::contrast_ratio(tokens.text_primary, tokens.content_surface);
     assert!(
         cr_primary >= 7.0,
@@ -141,7 +138,6 @@ fn test_shell_wcag_contrast_ratios() {
         cr_primary
     );
 
-    // Primary text on nav surface must be AAA (>= 7.0:1)
     let cr_primary_nav = ShellTokens::contrast_ratio(tokens.text_primary, tokens.nav_surface);
     assert!(
         cr_primary_nav >= 7.0,
@@ -149,7 +145,6 @@ fn test_shell_wcag_contrast_ratios() {
         cr_primary_nav
     );
 
-    // Secondary text on content surface must be AA (>= 4.5:1)
     let cr_sec = ShellTokens::contrast_ratio(tokens.text_secondary, tokens.content_surface);
     assert!(
         cr_sec >= 4.5,
@@ -157,7 +152,6 @@ fn test_shell_wcag_contrast_ratios() {
         cr_sec
     );
 
-    // Accent on dark surfaces must be >= 3.0:1 for graphical UI objects
     let cr_accent = ShellTokens::contrast_ratio(tokens.accent, tokens.content_surface);
     assert!(
         cr_accent >= 3.0,
@@ -165,7 +159,6 @@ fn test_shell_wcag_contrast_ratios() {
         cr_accent
     );
 
-    // Close hover color is exactly Windows standard #C42B1C
     assert_eq!(
         tokens.close_hover,
         egui::Color32::from_rgb(0xC4, 0x2B, 0x1C)
@@ -215,11 +208,9 @@ fn test_shell_state_this_pc_folders() {
     state.add_folder(p2.clone());
     assert_eq!(state.root_folders.len(), 2);
 
-    // Adding duplicate does nothing
     state.add_folder(p1.clone());
     assert_eq!(state.root_folders.len(), 2);
 
-    // Select and remove
     state.selected_folder = Some(p1.clone());
     state.remove_folder(&p1);
     assert_eq!(state.root_folders.len(), 1);

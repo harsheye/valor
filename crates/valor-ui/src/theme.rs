@@ -27,34 +27,24 @@ pub struct ValorTheme {
     pub heat_4: Color32,
     pub name: String,
 
-    // ==========================================
-    // Video Player Overlay (Movies & TV styling)
-    // ==========================================
-    /// Corner radius for all overlay controls (transport buttons, bottom-bar buttons,
-    /// edge nav buttons, tooltips). Sharp square corners (0.0).
     pub corner_radius: f32,
 
-    // Fill colors for button states
     pub overlay_fill_rest: Color32,
     pub overlay_fill_hover: Color32,
     pub overlay_fill_pressed: Color32,
 
-    // Border colors for button states
     pub overlay_border_rest_transport: Color32,
     pub overlay_border_rest_edge: Color32,
     pub overlay_border_rest_bar: Color32,
     pub overlay_border_hover: Color32,
     pub overlay_border_width: f32,
 
-    // Animation transition duration
     pub overlay_transition_ms: f32,
 
-    // Control sizes
     pub transport_button_size: Vec2,
     pub bottom_button_size: Vec2,
     pub edge_button_size: Vec2,
 
-    // Icon styling
     pub overlay_icon_color: Color32,
     pub overlay_icon_color_hover: Color32,
     pub overlay_icon_stroke: f32,
@@ -63,7 +53,6 @@ pub struct ValorTheme {
     pub bottom_icon_size: f32,
     pub edge_icon_size: f32,
 
-    // Tooltip renderer parameters
     pub tooltip_fill: Color32,
     pub tooltip_border: Color32,
     pub tooltip_border_width: f32,
@@ -75,7 +64,6 @@ pub struct ValorTheme {
     pub tooltip_shadow_blur: f32,
     pub tooltip_shadow_offset_y: f32,
 
-    // Bottom bar background gradient
     pub bottom_bar_gradient_height: f32,
     pub bottom_bar_gradient_top: Color32,
     pub bottom_bar_gradient_bottom: Color32,
@@ -90,9 +78,9 @@ impl Default for ValorTheme {
 fn apply_overlay_defaults(mut theme: ValorTheme) -> ValorTheme {
     theme.corner_radius = 4.0;
     theme.overlay_fill_rest = Color32::TRANSPARENT;
-    theme.overlay_fill_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 31); // 0.12 soft rounded highlight
-    theme.overlay_fill_pressed = Color32::from_rgba_unmultiplied(255, 255, 255, 56); // 0.22 active pressed
-    theme.overlay_border_rest_transport = Color32::TRANSPARENT; // No borders/boxes at rest
+    theme.overlay_fill_hover = Color32::from_rgba_unmultiplied(255, 255, 255, 31);
+    theme.overlay_fill_pressed = Color32::from_rgba_unmultiplied(255, 255, 255, 56);
+    theme.overlay_border_rest_transport = Color32::TRANSPARENT;
     theme.overlay_border_rest_edge = Color32::TRANSPARENT;
     theme.overlay_border_rest_bar = Color32::TRANSPARENT;
     theme.overlay_border_hover = Color32::TRANSPARENT;
@@ -101,26 +89,26 @@ fn apply_overlay_defaults(mut theme: ValorTheme) -> ValorTheme {
     theme.transport_button_size = Vec2::new(40.0, 40.0);
     theme.bottom_button_size = Vec2::new(40.0, 40.0);
     theme.edge_button_size = Vec2::new(30.0, 100.0);
-    theme.overlay_icon_color = Color32::WHITE; // Pure white #FFFFFF @ 100%
+    theme.overlay_icon_color = Color32::WHITE;
     theme.overlay_icon_color_hover = Color32::WHITE;
     theme.overlay_icon_stroke = 1.5;
-    theme.transport_icon_size = 24.0; // 24px center group
+    theme.transport_icon_size = 24.0;
     theme.transport_number_font_size = 8.5;
-    theme.bottom_icon_size = 20.0; // 20px side groups
+    theme.bottom_icon_size = 20.0;
     theme.edge_icon_size = 22.0;
-    theme.tooltip_fill = Color32::from_rgba_unmultiplied(32, 32, 32, 242); // rgba(32,32,32,0.95)
+    theme.tooltip_fill = Color32::from_rgba_unmultiplied(32, 32, 32, 242);
     theme.tooltip_border = Color32::from_rgba_unmultiplied(255, 255, 255, 25);
     theme.tooltip_border_width = 1.0;
     theme.tooltip_text_color = Color32::WHITE;
     theme.tooltip_font_size = 12.0;
     theme.tooltip_padding = Vec2::new(10.0, 6.0);
     theme.tooltip_gap = 6.0;
-    theme.tooltip_shadow_color = Color32::from_rgba_unmultiplied(0, 0, 0, 102); // rgba(0,0,0,0.4)
+    theme.tooltip_shadow_color = Color32::from_rgba_unmultiplied(0, 0, 0, 102);
     theme.tooltip_shadow_blur = 6.0;
     theme.tooltip_shadow_offset_y = 2.0;
-    theme.bottom_bar_gradient_height = 160.0; // ~160px bottom scrim
+    theme.bottom_bar_gradient_height = 160.0;
     theme.bottom_bar_gradient_top = Color32::TRANSPARENT;
-    theme.bottom_bar_gradient_bottom = Color32::from_rgba_unmultiplied(0, 0, 0, 166); // rgba(0,0,0,0.65)
+    theme.bottom_bar_gradient_bottom = Color32::from_rgba_unmultiplied(0, 0, 0, 166);
     theme
 }
 
@@ -300,14 +288,14 @@ impl ValorTheme {
 
     pub fn avatar_palette() -> [Color32; 8] {
         [
-            Color32::from_rgb(245, 158, 11),  // Amber / Orange
-            Color32::from_rgb(56, 189, 248),  // Sky Blue
-            Color32::from_rgb(217, 249, 157), // Lime Yellow
-            Color32::from_rgb(52, 211, 153),  // Emerald Green
-            Color32::from_rgb(251, 113, 133), // Rose Coral
-            Color32::from_rgb(192, 132, 252), // Violet
-            Color32::from_rgb(45, 212, 191),  // Teal
-            Color32::from_rgb(129, 140, 248), // Indigo
+            Color32::from_rgb(245, 158, 11),
+            Color32::from_rgb(56, 189, 248),
+            Color32::from_rgb(217, 249, 157),
+            Color32::from_rgb(52, 211, 153),
+            Color32::from_rgb(251, 113, 133),
+            Color32::from_rgb(192, 132, 252),
+            Color32::from_rgb(45, 212, 191),
+            Color32::from_rgb(129, 140, 248),
         ]
     }
 

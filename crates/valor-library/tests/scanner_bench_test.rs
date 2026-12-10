@@ -52,8 +52,6 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     println!("GENERATING 20,000 FILES TEST TREE...");
     let gen_start = Instant::now();
 
-    // 100 directories x 200 media files = 20,000 files
-    // V2 Requirement: 20% of them (4,000 files) are realistic multi-GB sparse files (1 to 8 GB)
     let dummy_header = b"RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00Dummy media payload content for scanner benchmark";
     let mut sparse_multi_gb_count = 0;
 
@@ -68,13 +66,10 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
             let file_size: u64 = if is_sparse_multi_gb {
                 sparse_multi_gb_count += 1;
                 1_073_741_824 + (((d * 200 + f) as u64 * 350_000_000) % 7_000_000_000)
-            // 1.0 GB to 8.0 GB
             } else {
                 100_000_000 + (((d * 200 + f) as u64 * 50_000_000) % 800_000_000)
-                // 100 MB to 900 MB
             };
 
-            // Write distinct signature bytes at start
             file.write_all(dummy_header)
                 .expect("Failed to write header");
             let id_bytes = (d as u32).to_le_bytes();
@@ -82,10 +77,8 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
             let f_bytes = (f as u32).to_le_bytes();
             file.write_all(&f_bytes).expect("Failed to write f");
 
-            // Mark file as sparse on NTFS so setting 1-8 GB length allocates zero disk space
             mark_file_sparse(&file);
 
-            // Set realistic multi-GB length (NTFS sparse/unallocated)
             file.set_len(file_size).expect("Failed to set file length");
         }
     }
@@ -107,9 +100,6 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let pause_flag = Arc::new(AtomicBool::new(false));
 
-    // =========================================================================
-    // 1. COLD SCAN (Full Fingerprinting, Tag Parsing & Batched SQLite Inserts)
-    // =========================================================================
     println!("RUNNING COLD SCAN (20,000 files)...");
     let cold_start = Instant::now();
 
@@ -137,9 +127,6 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     assert_eq!(cold_progress.files_new, 20_000);
     assert_eq!(cold_progress.errors_count, 0);
 
-    // =========================================================================
-    // 2. INCREMENTAL WARM SCAN (Zero Fingerprinting, Size + Mtime SQLite Cache)
-    // =========================================================================
     println!("RUNNING INCREMENTAL WARM SCAN (20,000 unchanged files)...");
     let warm_start = Instant::now();
 
@@ -172,14 +159,10 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     assert_eq!(warm_progress.files_new, 0);
     assert_eq!(warm_progress.errors_count, 0);
 
-    // =========================================================================
-    // 3. CANCELLATION TEST
-    // =========================================================================
     println!("TESTING CANCELLATION...");
     let cancel_flag_test = Arc::new(AtomicBool::new(false));
     let cancel_flag_clone = cancel_flag_test.clone();
 
-    // Trigger cancel after starting
     let cancel_handle = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(50));
         cancel_flag_clone.store(true, Ordering::Relaxed);
@@ -201,9 +184,6 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     );
     assert!(cancel_progress.files_seen < 20_000);
 
-    // =========================================================================
-    // 4. PAUSE & RESUME TEST
-    // =========================================================================
     println!("TESTING PAUSE AND RESUME...");
     let pause_flag_test = Arc::new(AtomicBool::new(false));
     let pause_flag_clone = pause_flag_test.clone();
@@ -226,9 +206,6 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     );
     assert_eq!(pause_progress.files_seen, 20_000);
 
-    // =========================================================================
-    // 6. TIME-TO-FIRST-USABLE-LIBRARY VS TIME-TO-FULLY-ANALYZED
-    // =========================================================================
     let (pending, processing, completed, failed) = db.get_analysis_queue_counts().expect("counts");
     println!("\n============================================================");
     println!("V2: ARCHITECTURE & METRIC REPORT:");

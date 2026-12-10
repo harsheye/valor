@@ -75,7 +75,6 @@ fn test_series_dedupe_12_12_12_groups_into_one_card() {
 
     let cards = build_series_card_view_models(&items, &positions, &overrides);
 
-    // CRITICAL: Must be exactly ONE card, NOT three cards!
     assert_eq!(
         cards.len(),
         1,
@@ -137,7 +136,6 @@ fn test_fight_club_multi_version_grouping() {
 
     let movie_cards = build_movie_card_view_models(&items, &positions, &overrides);
 
-    // CRITICAL: Exactly ONE movie card with 2 versions badge, default = 4K (best resolution)
     assert_eq!(
         movie_cards.len(),
         1,
@@ -148,7 +146,6 @@ fn test_fight_club_multi_version_grouping() {
     assert!(card.display_title.contains("Fight Club"));
     assert_eq!(card.year, Some(1999));
     assert_eq!(card.versions.len(), 2);
-    // Best resolution must be primary
     assert_eq!(card.height, Some(2160));
     assert!(card.is_hdr);
 }
@@ -167,11 +164,10 @@ fn test_unidentified_low_confidence_titles() {
 #[test]
 fn test_episode_gap_detection_e05_missing() {
     let now = Utc::now();
-    // 8 episodes total, but episode 5 is omitted
     let mut items = Vec::new();
     for ep in 1..=8 {
         if ep == 5 {
-            continue; // Gap!
+            continue;
         }
         items.push(MediaItem {
             id: format!("ep_{}", ep),
@@ -188,7 +184,7 @@ fn test_episode_gap_detection_e05_missing() {
             series_id: Some("Alpha".into()),
             season_number: Some(1),
             episode_number: Some(ep),
-            is_missing: ep == 8, // Episode 8 file missing on disk
+            is_missing: ep == 8,
             created_at: now,
             updated_at: now,
         });
@@ -197,9 +193,8 @@ fn test_episode_gap_detection_e05_missing() {
     let positions = HashMap::new();
     let episodes = build_series_episodes_with_gaps(&items, 1, &positions);
 
-    // Must have 8 rows: 7 real + 1 gap row for E05
     assert_eq!(episodes.len(), 8);
-    let ep5 = &episodes[4]; // 0-indexed, 5th row is E05
+    let ep5 = &episodes[4];
     assert_eq!(ep5.episode_number, 5);
     assert!(ep5.is_missing_gap);
     assert_eq!(ep5.title, "E05 missing");
@@ -217,7 +212,6 @@ fn test_deterministic_letter_avatar_palette() {
     let c3 = letter_avatar_color("Inception");
 
     assert_eq!(c1, c2, "Same title must yield identical color");
-    // Colors must be non-zero alpha
     assert!(c1.a() > 0);
     assert!(c3.a() > 0);
 }

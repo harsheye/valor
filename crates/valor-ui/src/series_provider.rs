@@ -1,0 +1,375 @@
+use crate::shell_state::{ServerMediaItem, TmdbSeriesInfo};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap};
+use std::path::Path;
+use valor_core::models::{Bookmark, MediaItem, PlaybackPosition};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SeriesSource {
+    #[default]
+    Local,
+    ValorPeer,
+    Jellyfin,
+    Plex,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct EpisodeInfo {
+    pub id: String,
+    #[serde(default)]
+    pub fingerprint: String,
+    pub number: u32,
+    pub title: String,
+    pub description: String,
+    pub thumbnail_url: Option<String>,
+    pub duration: f64,
+    pub resume_position: f64,
+    pub watched_fraction: f32,
+    pub is_current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SeasonInfo {
+    pub season_number: u32,
+    pub title: String,
+    pub episodes: Vec<EpisodeInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SeriesData {
+    pub series_title: String,
+    pub current_season: u32,
+    pub current_episode_number: u32,
+    pub current_episode_title: String,
+    pub current_episode_description: String,
+    pub seasons: Vec<SeasonInfo>,
+    pub next_episode: Option<EpisodeInfo>,
+    pub intro_marker: Option<(f64, Option<f64>)>,
+    pub credits_start: Option<f64>,
+    pub source: SeriesSource,
+}
+
+impl SeriesData {
+    pub fn has_episodes(&self) -> bool {
+        self.seasons.iter().any(|s| !s.episodes.is_empty())
+    }
+
+    pub fn effective_credits_start(&self, duration: f64) -> Option<f64> {
+        if let Some(cs) = self.credits_start {
+            return Some(cs.max(0.0));
+        }
+        if duration > 25.0 {
+            let fallback_offset = (duration * 0.02).max(20.0).min(duration * 0.5);
+            Some((duration - fallback_offset).max(0.0))
+        } else {
+            None
+        }
+    }
+}
+
+fn norm_path_str(p: &str) -> String {
+    let stripped = p
+        .split_once("&t=")
+        .or_else(|| p.split_once("?t="))
+        .map(|(head, _)| head)
+        .unwrap_or(p);
+    stripped.replace('\\', "/").to_ascii_lowercase()
+}
+
+fn lookup_tmdb<'a>(
+    tmdb_cache: &'a HashMap<String, TmdbSeriesInfo>,
+    series_key: &str,
+) -> Option<&'a TmdbSeriesInfo> {
+    let lower = series_key.trim().to_ascii_lowercase();
+    tmdb_cache.get(&lower).or_else(|| {
+        tmdb_cache
+            .values()
+            .find(|info| info.name.trim().eq_ignore_ascii_case(series_key.trim()))
+    })
+}
+
+fn compute_progress(
+    fingerprint: &str,
+    duration: f64,
+    positions: &HashMap<String, PlaybackPosition>,
+) -> (f64, f32) {
+    if let Some(pos) = positions.get(fingerprint) {
+        let dur = if duration > 0.0 {
+            duration
+        } else {
+            pos.duration_secs.max(0.0)
+        };
+        let frac = if pos.completed {
+            1.0
+        } else if dur > 0.0 {
+            (pos.position_secs / dur).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        (pos.position_secs.max(0.0), frac)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+fn extract_markers(bookmarks: &[Bookmark]) -> (Option<(f64, Option<f64>)>, Option<f64>) {
+    let mut intro_marker = None;
+    let mut credits_start = None;
+    for bm in bookmarks {
+        let cat = bm.category.trim().to_ascii_lowercase();
+        if intro_marker.is_none() && (cat == "intro" || cat == "recap") {
+            intro_marker = Some((bm.start_secs.max(0.0), bm.end_secs));
+        } else if credits_start.is_none() && (cat == "credits" || cat == "outro") {
+            credits_start = Some(bm.start_secs.max(0.0));
+        }
+    }
+    (intro_marker, credits_start)
+}
+
+fn compute_next_episode(
+    seasons: &[SeasonInfo],
+    current_season: u32,
+    current_ep_num: u32,
+    current_id: &str,
+) -> Option<EpisodeInfo> {
+    let mut found_current = false;
+    for season in seasons {
+        for ep in &season.episodes {
+            if found_current {
+                return Some(ep.clone());
+            }
+            if ep.is_current
+                || (season.season_number == current_season && ep.number == current_ep_num)
+                || (!current_id.is_empty() && norm_path_str(&ep.id) == norm_path_str(current_id))
+            {
+                found_current = true;
+            }
+        }
+    }
+    None
+}
+
+pub fn build_series_data(
+    current_path: Option<&Path>,
+    local_items: &[MediaItem],
+    remote_items: &[ServerMediaItem],
+    positions: &HashMap<String, PlaybackPosition>,
+    bookmarks: &[Bookmark],
+    tmdb_cache: &HashMap<String, TmdbSeriesInfo>,
+) -> Option<SeriesData> {
+    let cur_path = current_path?;
+    let cur_str = cur_path.to_string_lossy();
+    let cur_norm = norm_path_str(&cur_str);
+    let (intro_marker, credits_start) = extract_markers(bookmarks);
+
+    if let Some(cur_remote) = remote_items.iter().find(|r| {
+        norm_path_str(&r.stream_url) == cur_norm
+            || r.resolutions
+                .iter()
+                .any(|(_, u)| norm_path_str(u) == cur_norm)
+    }) {
+        let series_name = cur_remote
+            .series_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let source = match cur_remote.server_kind.to_ascii_lowercase().as_str() {
+            "jellyfin" => SeriesSource::Jellyfin,
+            "plex" => SeriesSource::Plex,
+            _ => SeriesSource::ValorPeer,
+        };
+        let tmdb = lookup_tmdb(tmdb_cache, series_name);
+        let cur_season = cur_remote.season_number.unwrap_or(1);
+        let cur_ep_num = cur_remote.episode_number.unwrap_or(1);
+
+        let mut by_season: BTreeMap<u32, Vec<EpisodeInfo>> = BTreeMap::new();
+        for r in remote_items {
+            if r.server_id != cur_remote.server_id {
+                continue;
+            }
+            let Some(r_series) = r.series_name.as_deref().map(str::trim) else {
+                continue;
+            };
+            if !r_series.eq_ignore_ascii_case(series_name) {
+                continue;
+            }
+            let s_num = r.season_number.unwrap_or(1);
+            let e_num = r.episode_number.unwrap_or(1);
+            let is_cur = r.id == cur_remote.id || norm_path_str(&r.stream_url) == cur_norm;
+            let (resume_position, watched_fraction) =
+                compute_progress(&r.fingerprint, r.duration_secs, positions);
+            let tmdb_ep = tmdb.and_then(|t| t.episode_details.get(&(s_num, e_num)));
+            let title = if !r.title.trim().is_empty() {
+                r.title.clone()
+            } else if let Some(d) = tmdb_ep.filter(|d| !d.title.trim().is_empty()) {
+                d.title.clone()
+            } else {
+                format!("Episode {e_num}")
+            };
+            let description = tmdb_ep.map(|d| d.overview.clone()).unwrap_or_default();
+
+            by_season.entry(s_num).or_default().push(EpisodeInfo {
+                id: r.stream_url.clone(),
+                fingerprint: r.fingerprint.clone(),
+                number: e_num,
+                title,
+                description,
+                thumbnail_url: r.thumb_url.clone(),
+                duration: r.duration_secs,
+                resume_position,
+                watched_fraction,
+                is_current: is_cur,
+            });
+        }
+
+        let seasons: Vec<SeasonInfo> = by_season
+            .into_iter()
+            .map(|(season_number, mut episodes)| {
+                episodes.sort_by(|a, b| {
+                    a.number
+                        .cmp(&b.number)
+                        .then_with(|| b.is_current.cmp(&a.is_current))
+                        .then_with(|| a.title.cmp(&b.title))
+                });
+                episodes.dedup_by(|a, b| a.number == b.number);
+                SeasonInfo {
+                    season_number,
+                    title: format!("Season {season_number}"),
+                    episodes,
+                }
+            })
+            .collect();
+
+        if seasons.is_empty() {
+            return None;
+        }
+        let (cur_ep_title, cur_ep_desc) = seasons
+            .iter()
+            .flat_map(|s| s.episodes.iter())
+            .find(|e| e.is_current)
+            .map(|e| (e.title.clone(), e.description.clone()))
+            .unwrap_or_else(|| (cur_remote.title.clone(), String::new()));
+
+        let next_episode = compute_next_episode(&seasons, cur_season, cur_ep_num, &cur_remote.stream_url);
+        let series_title = tmdb
+            .map(|t| t.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| series_name.to_string());
+
+        return Some(SeriesData {
+            series_title,
+            current_season: cur_season,
+            current_episode_number: cur_ep_num,
+            current_episode_title: cur_ep_title,
+            current_episode_description: cur_ep_desc,
+            seasons,
+            next_episode,
+            intro_marker,
+            credits_start,
+            source,
+        });
+    }
+
+    let cur_local = local_items
+        .iter()
+        .find(|it| norm_path_str(&it.file_path) == cur_norm)?;
+    let series_id = cur_local
+        .series_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+
+    let tmdb = lookup_tmdb(tmdb_cache, series_id);
+    let series_title = tmdb
+        .map(|t| t.name.clone())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| series_id.to_string());
+    let cur_season = cur_local.season_number.unwrap_or(1);
+    let cur_ep_num = cur_local.episode_number.unwrap_or(1);
+
+    let mut by_season: BTreeMap<u32, Vec<EpisodeInfo>> = BTreeMap::new();
+    for item in local_items {
+        if item.is_missing {
+            continue;
+        }
+        let Some(it_series) = item.series_id.as_deref().map(str::trim) else {
+            continue;
+        };
+        if !it_series.eq_ignore_ascii_case(series_id) {
+            continue;
+        }
+        let s_num = item.season_number.unwrap_or(1);
+        let e_num = item.episode_number.unwrap_or(1);
+        let is_cur = item.id == cur_local.id || norm_path_str(&item.file_path) == cur_norm;
+        let (resume_position, watched_fraction) =
+            compute_progress(&item.fingerprint, item.duration, positions);
+        let tmdb_ep = tmdb.and_then(|t| t.episode_details.get(&(s_num, e_num)));
+        let title = if !item.title.trim().is_empty() {
+            item.title.clone()
+        } else if let Some(d) = tmdb_ep.filter(|d| !d.title.trim().is_empty()) {
+            d.title.clone()
+        } else {
+            format!("Episode {e_num}")
+        };
+        let description = tmdb_ep.map(|d| d.overview.clone()).unwrap_or_default();
+        let thumb_url = crate::media_pages::thumbnail_path(&item.fingerprint)
+            .map(|p| p.to_string_lossy().to_string());
+
+        by_season.entry(s_num).or_default().push(EpisodeInfo {
+            id: item.file_path.clone(),
+            fingerprint: item.fingerprint.clone(),
+            number: e_num,
+            title,
+            description,
+            thumbnail_url: thumb_url,
+            duration: item.duration,
+            resume_position,
+            watched_fraction,
+            is_current: is_cur,
+        });
+    }
+
+    let seasons: Vec<SeasonInfo> = by_season
+        .into_iter()
+        .map(|(season_number, mut episodes)| {
+            episodes.sort_by(|a, b| {
+                a.number
+                    .cmp(&b.number)
+                    .then_with(|| b.is_current.cmp(&a.is_current))
+                    .then_with(|| a.title.cmp(&b.title))
+            });
+            episodes.dedup_by(|a, b| a.number == b.number);
+            SeasonInfo {
+                season_number,
+                title: format!("Season {season_number}"),
+                episodes,
+            }
+        })
+        .collect();
+
+    if seasons.is_empty() {
+        return None;
+    }
+
+    let (cur_ep_title, cur_ep_desc) = seasons
+        .iter()
+        .flat_map(|s| s.episodes.iter())
+        .find(|e| e.is_current)
+        .map(|e| (e.title.clone(), e.description.clone()))
+        .unwrap_or_else(|| (cur_local.title.clone(), String::new()));
+
+    let next_episode = compute_next_episode(&seasons, cur_season, cur_ep_num, &cur_local.file_path);
+
+    Some(SeriesData {
+        series_title,
+        current_season: cur_season,
+        current_episode_number: cur_ep_num,
+        current_episode_title: cur_ep_title,
+        current_episode_description: cur_ep_desc,
+        seasons,
+        next_episode,
+        intro_marker,
+        credits_start,
+        source: SeriesSource::Local,
+    })
+}

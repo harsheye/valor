@@ -1,0 +1,947 @@
+
+use crate::{
+    discovery::{discover_lan_devices, local_ipv4_for_lan, manual_device},
+    probe::{probe_media, SourceProbe},
+    protocols::{chromecast::ChromecastClient, dlna, roku},
+    server::{LocalVideoServer, SubtitleServeSpec},
+    transcode::{
+        plan_cast_route, probe_available_encoders, AvailableEncoders, HlsTranscodeSession,
+    },
+    CastDevice, CastPrepStage, CastProtocol, CastRouteMode, CastSnapshot, CastTrackInfo,
+};
+use parking_lot::{Mutex, RwLock};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        mpsc::{self, Sender},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use valor_core::settings::CastPreferences;
+
+enum WorkerCmd {
+    Rescan,
+    AddManual {
+        ip: String,
+        name: Option<String>,
+        protocol: CastProtocol,
+    },
+    StartCast {
+        device_id: String,
+        path: PathBuf,
+        start_secs: f64,
+        prefs: CastPreferences,
+        preferred_audio_lang: String,
+        preferred_sub_lang: String,
+    },
+    SwitchDevice {
+        device_id: String,
+        prefs: CastPreferences,
+    },
+    TogglePlayPause,
+    Seek(f64),
+    SetVolume(f64),
+    ToggleMute,
+    ToggleLoop,
+    SelectAudio {
+        idx: usize,
+        prefs: CastPreferences,
+    },
+    SelectSubtitle {
+        idx: Option<usize>,
+        prefs: CastPreferences,
+    },
+    Disconnect,
+}
+
+#[derive(Clone)]
+pub struct CastManager {
+    tx: Sender<WorkerCmd>,
+    snapshot: Arc<RwLock<CastSnapshot>>,
+    devices: Arc<RwLock<Vec<CastDevice>>>,
+    encoders: AvailableEncoders,
+    server_port: u16,
+}
+
+impl CastManager {
+    pub fn spawn() -> Self {
+        let server = LocalVideoServer::start().ok();
+        let server_port = server.as_ref().map(|s| s.port).unwrap_or(0);
+        let server_state = server.as_ref().map(|s| Arc::clone(&s.state));
+        let encoders = probe_available_encoders();
+        let snapshot = Arc::new(RwLock::new(CastSnapshot {
+            receiver_url: build_receiver_url(server_port),
+            ..Default::default()
+        }));
+
+        let mut cached = load_device_cache();
+        ensure_web_receiver_entry(&mut cached);
+        let devices = Arc::new(RwLock::new(cached));
+
+        let (tx, rx) = mpsc::channel();
+        let snap_w = Arc::clone(&snapshot);
+        let devs_w = Arc::clone(&devices);
+        let enc_w = encoders.clone();
+
+        std::thread::Builder::new()
+            .name("valor-cast-worker".into())
+            .spawn(move || {
+                let mut rt = CastRuntime {
+                    _server: server,
+                    server_state,
+                    server_port,
+                    snapshot: snap_w,
+                    devices: devs_w,
+                    encoders: enc_w,
+                    hls: None,
+                    chromecast: None,
+                    active_device: None,
+                    active_probe: None,
+                    active_prefs: CastPreferences::default(),
+                    active_audio_idx: 0,
+                    active_sub_idx: None,
+                    active_offset_secs: 0.0,
+                    generation: 0,
+                    last_poll: Instant::now(),
+                };
+
+                loop {
+                    match rx.recv_timeout(Duration::from_millis(650)) {
+                        Ok(cmd) => rt.handle(cmd),
+                        Err(mpsc::RecvTimeoutError::Timeout) => rt.tick(),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            tx,
+            snapshot,
+            devices,
+            encoders,
+            server_port,
+        }
+    }
+
+    pub fn rescan(&self) {
+        let _ = self.tx.send(WorkerCmd::Rescan);
+    }
+
+    pub fn add_manual_device(&self, ip: &str, name: Option<String>, protocol: CastProtocol) {
+        let _ = self.tx.send(WorkerCmd::AddManual {
+            ip: ip.to_string(),
+            name,
+            protocol,
+        });
+    }
+
+    pub fn start_cast(
+        &self,
+        device_id: String,
+        path: PathBuf,
+        start_secs: f64,
+        prefs: CastPreferences,
+        preferred_audio_lang: String,
+        preferred_sub_lang: String,
+    ) {
+        let _ = self.tx.send(WorkerCmd::StartCast {
+            device_id,
+            path,
+            start_secs,
+            prefs,
+            preferred_audio_lang,
+            preferred_sub_lang,
+        });
+    }
+
+    pub fn switch_device(&self, device_id: String, prefs: CastPreferences) {
+        let _ = self.tx.send(WorkerCmd::SwitchDevice { device_id, prefs });
+    }
+
+    pub fn toggle_play_pause(&self) {
+        let _ = self.tx.send(WorkerCmd::TogglePlayPause);
+    }
+
+    pub fn seek(&self, secs: f64) {
+        let _ = self.tx.send(WorkerCmd::Seek(secs));
+    }
+
+    pub fn set_volume(&self, vol_0_100: f64) {
+        let _ = self.tx.send(WorkerCmd::SetVolume(vol_0_100));
+    }
+
+    pub fn toggle_mute(&self) {
+        let _ = self.tx.send(WorkerCmd::ToggleMute);
+    }
+
+    pub fn toggle_loop(&self) {
+        let _ = self.tx.send(WorkerCmd::ToggleLoop);
+    }
+
+    pub fn select_audio(&self, idx: usize, prefs: CastPreferences) {
+        let _ = self.tx.send(WorkerCmd::SelectAudio { idx, prefs });
+    }
+
+    pub fn select_subtitle(&self, idx: Option<usize>, prefs: CastPreferences) {
+        let _ = self.tx.send(WorkerCmd::SelectSubtitle { idx, prefs });
+    }
+
+    pub fn disconnect(&self) -> Option<(PathBuf, f64)> {
+        let snap = self.snapshot.read().clone();
+        let ret = snap
+            .media_path
+            .map(|p| (p, snap.position_secs.max(0.0)));
+        let _ = self.tx.send(WorkerCmd::Disconnect);
+        ret
+    }
+
+    pub fn snapshot(&self) -> CastSnapshot {
+        self.snapshot.read().clone()
+    }
+
+    pub fn devices(&self) -> Vec<CastDevice> {
+        self.devices.read().clone()
+    }
+
+    pub fn encoders(&self) -> &AvailableEncoders {
+        &self.encoders
+    }
+
+    pub fn server_port(&self) -> u16 {
+        self.server_port
+    }
+}
+
+struct CastRuntime {
+    _server: Option<LocalVideoServer>,
+    server_state: Option<Arc<RwLock<crate::server::ServerSharedState>>>,
+    server_port: u16,
+    snapshot: Arc<RwLock<CastSnapshot>>,
+    devices: Arc<RwLock<Vec<CastDevice>>>,
+    encoders: AvailableEncoders,
+    hls: Option<HlsTranscodeSession>,
+    chromecast: Option<ChromecastClient>,
+    active_device: Option<CastDevice>,
+    active_probe: Option<SourceProbe>,
+    active_prefs: CastPreferences,
+    active_audio_idx: usize,
+    active_sub_idx: Option<usize>,
+    active_offset_secs: f64,
+    generation: u64,
+    last_poll: Instant,
+}
+
+impl CastRuntime {
+    fn handle(&mut self, cmd: WorkerCmd) {
+        match cmd {
+            WorkerCmd::Rescan => {
+                self.snapshot.write().scanning = true;
+                let discovered = discover_lan_devices(Duration::from_millis(1600));
+                let mut guard = self.devices.write();
+                let manual_or_active: Vec<CastDevice> = guard
+                    .iter()
+                    .filter(|d| {
+                        d.manual
+                            || self
+                                .active_device
+                                .as_ref()
+                                .is_some_and(|a| a.id == d.id)
+                    })
+                    .cloned()
+                    .collect();
+                let mut merged = discovered;
+                for keep in manual_or_active {
+                    if !merged.iter().any(|d| d.id == keep.id) {
+                        merged.push(keep);
+                    }
+                }
+                ensure_web_receiver_entry(&mut merged);
+                *guard = merged.clone();
+                drop(guard);
+                save_device_cache(&merged);
+                let mut snap = self.snapshot.write();
+                snap.scanning = false;
+                snap.receiver_url = build_receiver_url(self.server_port);
+            }
+            WorkerCmd::AddManual { ip, name, protocol } => {
+                if ip.trim().is_empty() {
+                    return;
+                }
+                let dev = manual_device(&ip, name.as_deref(), protocol);
+                let mut guard = self.devices.write();
+                guard.retain(|d| d.id != dev.id);
+                guard.insert(0, dev);
+                ensure_web_receiver_entry(&mut guard);
+                let cloned = guard.clone();
+                drop(guard);
+                save_device_cache(&cloned);
+            }
+            WorkerCmd::StartCast {
+                device_id,
+                path,
+                start_secs,
+                prefs,
+                preferred_audio_lang,
+                preferred_sub_lang,
+            } => {
+                let Some(device) = self.devices.read().iter().find(|d| d.id == device_id).cloned()
+                else {
+                    self.set_error("Selected cast device not found.");
+                    return;
+                };
+                self.stop_active_transport();
+                self.active_device = Some(device.clone());
+                self.active_prefs = prefs;
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.stage = CastPrepStage::Probing;
+                    snap.device = Some(device);
+                    snap.media_path = Some(path.clone());
+                    snap.media_title = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Media".into());
+                    snap.position_secs = start_secs.max(0.0);
+                    snap.error = None;
+                    snap.notice = Some("Inspecting media streams…".into());
+                }
+
+                let probe = probe_media(&path, 0.0, &[]);
+                self.active_audio_idx =
+                    pick_track_index(&probe.audio_tracks, &preferred_audio_lang).unwrap_or(0);
+                self.active_sub_idx = if self.active_prefs.start_subtitle
+                    && !preferred_sub_lang.eq_ignore_ascii_case("off")
+                {
+                    pick_track_index(&probe.subtitle_tracks, &preferred_sub_lang)
+                } else {
+                    None
+                };
+                self.active_probe = Some(probe);
+                self.launch_current_pipeline(start_secs.max(0.0));
+            }
+            WorkerCmd::SwitchDevice { device_id, prefs } => {
+                let Some(device) = self.devices.read().iter().find(|d| d.id == device_id).cloned()
+                else {
+                    return;
+                };
+                let pos = self.snapshot.read().position_secs.max(0.0);
+                self.stop_active_transport();
+                self.active_device = Some(device.clone());
+                self.active_prefs = prefs;
+                self.snapshot.write().device = Some(device);
+                self.launch_current_pipeline(pos);
+            }
+            WorkerCmd::TogglePlayPause => {
+                let paused = {
+                    let s = self.snapshot.read();
+                    s.stage == CastPrepStage::Paused
+                };
+                let target_paused = !paused;
+                self.snapshot.write().stage = if target_paused {
+                    CastPrepStage::Paused
+                } else {
+                    CastPrepStage::Playing
+                };
+                if let Some(ref st) = self.server_state {
+                    st.write().receiver.paused = target_paused;
+                }
+                match self.active_device.as_ref().map(|d| d.protocol) {
+                    Some(CastProtocol::Dlna) => {
+                        if let Some(ctrl) = self.active_device.as_ref().and_then(|d| d.av_transport_url.as_deref()) {
+                            let _ = if target_paused { dlna::pause(ctrl) } else { dlna::play(ctrl) };
+                        }
+                    }
+                    Some(CastProtocol::Chromecast) => {
+                        if let Some(ref mut cc) = self.chromecast {
+                            let _ = if target_paused { cc.pause() } else { cc.play() };
+                        }
+                    }
+                    Some(CastProtocol::Roku) => {
+                        if let Some(dev) = self.active_device.as_ref() {
+                            let _ = roku::roku_keypress(&dev.ip, dev.port, if target_paused { "Pause" } else { "Play" });
+                        }
+                    }
+                    Some(CastProtocol::AirPlay) => {
+                        if let Some(dev) = self.active_device.as_ref() {
+                            let _ = roku::airplay_rate(&dev.ip, dev.port, if target_paused { 0.0 } else { 1.0 });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WorkerCmd::Seek(secs) => {
+                let target = secs.max(0.0);
+                let mode = self.snapshot.read().route_mode;
+                if matches!(mode, CastRouteMode::HlsTranscode | CastRouteMode::RemuxAudio) {
+                    self.launch_current_pipeline(target);
+                    return;
+                }
+                self.snapshot.write().position_secs = target;
+                if let Some(ref st) = self.server_state {
+                    let mut g = st.write();
+                    g.receiver.seek_target_secs = target;
+                    g.receiver.seek_seq += 1;
+                }
+                match self.active_device.as_ref().map(|d| d.protocol) {
+                    Some(CastProtocol::Dlna) => {
+                        if let Some(ctrl) = self.active_device.as_ref().and_then(|d| d.av_transport_url.as_deref()) {
+                            let _ = dlna::seek(ctrl, target);
+                        }
+                    }
+                    Some(CastProtocol::Chromecast) => {
+                        if let Some(ref mut cc) = self.chromecast {
+                            let _ = cc.seek(target);
+                        }
+                    }
+                    Some(CastProtocol::AirPlay) => {
+                        if let Some(dev) = self.active_device.as_ref() {
+                            let _ = roku::airplay_scrub(&dev.ip, dev.port, target);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WorkerCmd::SetVolume(vol) => {
+                let v = vol.clamp(0.0, 100.0);
+                let muted = self.snapshot.read().muted;
+                self.snapshot.write().volume = v;
+                if let Some(ref st) = self.server_state {
+                    st.write().receiver.volume = v;
+                }
+                match self.active_device.as_ref().map(|d| d.protocol) {
+                    Some(CastProtocol::Dlna) => {
+                        if let Some(rc) = self.active_device.as_ref().and_then(|d| d.rendering_control_url.as_deref()) {
+                            let _ = dlna::set_volume(rc, v.round() as u8);
+                        }
+                    }
+                    Some(CastProtocol::Chromecast) => {
+                        if let Some(ref mut cc) = self.chromecast {
+                            let _ = cc.set_volume(v / 100.0, muted);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WorkerCmd::ToggleMute => {
+                let (v, new_muted) = {
+                    let mut snap = self.snapshot.write();
+                    snap.muted = !snap.muted;
+                    (snap.volume, snap.muted)
+                };
+                if let Some(ref st) = self.server_state {
+                    st.write().receiver.muted = new_muted;
+                }
+                match self.active_device.as_ref().map(|d| d.protocol) {
+                    Some(CastProtocol::Dlna) => {
+                        if let Some(rc) = self.active_device.as_ref().and_then(|d| d.rendering_control_url.as_deref()) {
+                            let _ = dlna::set_mute(rc, new_muted);
+                        }
+                    }
+                    Some(CastProtocol::Chromecast) => {
+                        if let Some(ref mut cc) = self.chromecast {
+                            let _ = cc.set_volume(v / 100.0, new_muted);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            WorkerCmd::ToggleLoop => {
+                let mut snap = self.snapshot.write();
+                snap.loop_enabled = !snap.loop_enabled;
+                if let Some(ref st) = self.server_state {
+                    st.write().receiver.loop_enabled = snap.loop_enabled;
+                }
+            }
+            WorkerCmd::SelectAudio { idx, prefs } => {
+                self.active_audio_idx = idx;
+                self.active_prefs = prefs;
+                let pos = self.snapshot.read().position_secs.max(0.0);
+                self.launch_current_pipeline(pos);
+            }
+            WorkerCmd::SelectSubtitle { idx, prefs } => {
+                self.active_sub_idx = idx;
+                self.active_prefs = prefs;
+                let pos = self.snapshot.read().position_secs.max(0.0);
+                self.launch_current_pipeline(pos);
+            }
+            WorkerCmd::Disconnect => {
+                self.stop_active_transport();
+                self.hls = None;
+                self.active_device = None;
+                self.active_probe = None;
+                let mut snap = self.snapshot.write();
+                *snap = CastSnapshot {
+                    receiver_url: build_receiver_url(self.server_port),
+                    ..Default::default()
+                };
+            }
+        }
+    }
+
+    fn launch_current_pipeline(&mut self, start_secs: f64) {
+        let (Some(device), Some(probe)) = (self.active_device.clone(), self.active_probe.clone())
+        else {
+            return;
+        };
+        let Some(lan_ip) = local_ipv4_for_lan() else {
+            self.set_error("No active local network IPv4 address found.");
+            return;
+        };
+        if self.server_port == 0 {
+            self.set_error("Local cast HTTP server could not bind a port.");
+            return;
+        }
+
+        self.generation += 1;
+        let session_id = format!("s{}", self.generation);
+        let plan = plan_cast_route(
+            &probe,
+            device.protocol,
+            self.active_audio_idx,
+            self.active_sub_idx,
+            &self.active_prefs,
+            &self.encoders,
+        );
+
+        let sub_spec = if !plan.burn_subtitles {
+            self.active_sub_idx
+                .and_then(|idx| probe.subtitle_tracks.get(idx))
+                .map(|sub| {
+                    if let Some(ref ext) = sub.external_path {
+                        SubtitleServeSpec::External(ext.clone())
+                    } else {
+                        SubtitleServeSpec::Embedded {
+                            media_path: probe.path.clone(),
+                            track_idx: sub.index,
+                        }
+                    }
+                })
+        } else {
+            None
+        };
+
+        let subtitle_url = sub_spec.as_ref().map(|_| {
+            let fmt = if device.protocol == CastProtocol::Dlna {
+                "srt"
+            } else {
+                "vtt"
+            };
+            format!("http://{lan_ip}:{}/subtitle?gen={}&fmt={fmt}", self.server_port, self.generation)
+        });
+
+        self.hls = None;
+        self.active_offset_secs = 0.0;
+
+        let (stream_url, mime) = match plan.mode {
+            CastRouteMode::DirectPlay => {
+                if let Some(ref st) = self.server_state {
+                    let mut g = st.write();
+                    g.media_path = Some(probe.path.clone());
+                    g.hls_dir = None;
+                    g.subtitle_source = sub_spec.clone();
+                }
+                let url = format!("http://{lan_ip}:{}/file?gen={}", self.server_port, self.generation);
+                let mime = match probe.container.as_str() {
+                    "mkv" => "video/x-matroska",
+                    "webm" => "video/webm",
+                    "mov" => "video/quicktime",
+                    _ => "video/mp4",
+                };
+                (url, mime.to_string())
+            }
+            CastRouteMode::RemuxAudio | CastRouteMode::HlsTranscode => {
+                {
+                    let mut snap = self.snapshot.write();
+                    snap.stage = CastPrepStage::Transcoding;
+                    snap.route_mode = plan.mode;
+                    snap.encoder_label = plan.encoder_label.clone();
+                    snap.burned_subtitles = plan.burn_subtitles;
+                    snap.notice = Some(format!("Preparing cast ({})…", plan.reason));
+                }
+                match HlsTranscodeSession::start(
+                    &probe.path,
+                    &session_id,
+                    start_secs,
+                    probe.duration_secs,
+                    &plan,
+                ) {
+                    Ok(hls) => {
+                        self.active_offset_secs = start_secs;
+                        let hls_dir = hls.output_dir.clone();
+                        self.hls = Some(hls);
+                        if let Some(ref st) = self.server_state {
+                            let mut g = st.write();
+                            g.media_path = Some(probe.path.clone());
+                            g.hls_dir = Some(hls_dir.clone());
+                            g.subtitle_source = sub_spec.clone();
+                        }
+                        let master = hls_dir.join("master.m3u8");
+                        let deadline = Instant::now() + Duration::from_secs(6);
+                        while !master.is_file() && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(80));
+                        }
+                        let url = format!(
+                            "http://{lan_ip}:{}/hls/{}/master.m3u8",
+                            self.server_port, session_id
+                        );
+                        (url, "application/vnd.apple.mpegurl".to_string())
+                    }
+                    Err(err) => {
+                        self.set_error(&err);
+                        return;
+                    }
+                }
+            }
+        };
+
+        let title = probe
+            .path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "Valor Video".into());
+
+        if let Some(ref st) = self.server_state {
+            let mut g = st.write();
+            g.receiver.media_url = stream_url.clone();
+            g.receiver.subtitle_url = subtitle_url.clone();
+            g.receiver.title = title.clone();
+            g.receiver.paused = false;
+            g.receiver.stopped = false;
+            g.receiver.seek_target_secs = if plan.mode == CastRouteMode::DirectPlay {
+                start_secs
+            } else {
+                0.0
+            };
+            g.receiver.seek_seq += 1;
+        }
+
+        {
+            let mut snap = self.snapshot.write();
+            snap.stage = CastPrepStage::Connecting;
+            snap.stream_url = Some(stream_url.clone());
+            snap.receiver_url = Some(format!("http://{lan_ip}:{}/receiver", self.server_port));
+            snap.route_mode = plan.mode;
+            snap.encoder_label = plan.encoder_label.clone();
+            snap.duration_secs = probe.duration_secs;
+            snap.position_secs = start_secs;
+            snap.audio_tracks = probe.audio_tracks.clone();
+            snap.subtitle_tracks = probe.subtitle_tracks.clone();
+            snap.selected_audio = self.active_audio_idx;
+            snap.selected_subtitle = self.active_sub_idx;
+            snap.burned_subtitles = plan.burn_subtitles;
+            snap.notice = Some(plan.reason.clone());
+            snap.error = None;
+            let src_codec = probe
+                .video
+                .as_ref()
+                .map(|v| v.codec.to_ascii_uppercase())
+                .unwrap_or_default();
+            let src_hdr = probe.video.as_ref().is_some_and(|v| v.is_hdr);
+            let src_h = probe.video.as_ref().map(|v| v.height).unwrap_or(0);
+            snap.source_codec = src_codec.clone();
+            snap.source_is_hdr = src_hdr;
+            snap.output_height = plan.scale_height.unwrap_or(src_h);
+            snap.output_codec = if plan.mode == CastRouteMode::HlsTranscode {
+                "H.264".to_string()
+            } else {
+                src_codec
+            };
+            snap.tone_mapped_sdr = plan.force_sdr && src_hdr;
+            snap.output_is_hdr = src_hdr && !plan.force_sdr;
+            snap.output_bitrate_mbps = plan.max_bitrate_mbps;
+        }
+
+        let res = match device.protocol {
+            CastProtocol::Dlna => {
+                if let Some(ref ctrl) = device.av_transport_url {
+                    dlna::set_av_transport_uri(
+                        ctrl,
+                        &stream_url,
+                        &title,
+                        &mime,
+                        subtitle_url.as_deref(),
+                    )
+                    .and_then(|_| dlna::play(ctrl))
+                    .and_then(|_| {
+                        if plan.mode == CastRouteMode::DirectPlay && start_secs > 1.0 {
+                            let _ = dlna::seek(ctrl, start_secs);
+                        }
+                        Ok(())
+                    })
+                } else {
+                    Err("DLNA device has no AVTransport control URL.".into())
+                }
+            }
+            CastProtocol::Chromecast => ChromecastClient::connect(&device.ip, device.port)
+                .and_then(|mut cc| {
+                    cc.load_media(
+                        &stream_url,
+                        &mime,
+                        &title,
+                        if plan.mode == CastRouteMode::DirectPlay {
+                            start_secs
+                        } else {
+                            0.0
+                        },
+                        subtitle_url.as_deref(),
+                    )?;
+                    self.chromecast = Some(cc);
+                    Ok(())
+                }),
+            CastProtocol::Roku => {
+                let fmt = if plan.mode == CastRouteMode::DirectPlay {
+                    probe.container.as_str()
+                } else {
+                    "hls"
+                };
+                roku::roku_play_media(
+                    &device.ip,
+                    device.port,
+                    &stream_url,
+                    &title,
+                    fmt,
+                    subtitle_url.as_deref(),
+                )
+            }
+            CastProtocol::AirPlay => {
+                let frac = if probe.duration_secs > 0.0 && plan.mode == CastRouteMode::DirectPlay {
+                    start_secs / probe.duration_secs
+                } else {
+                    0.0
+                };
+                roku::airplay_play(&device.ip, device.port, &stream_url, frac)
+            }
+            CastProtocol::WebReceiver => Ok(()),
+        };
+
+        match res {
+            Ok(()) => {
+                let mut snap = self.snapshot.write();
+                snap.stage = CastPrepStage::Playing;
+            }
+            Err(err) => {
+                self.set_error(&err);
+            }
+        }
+    }
+
+    fn tick(&mut self) {
+        if let Some(ref hls) = self.hls {
+            let p = hls.progress.lock().clone();
+            self.snapshot.write().transcode_percent = p.percent;
+        }
+        if self.last_poll.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_poll = Instant::now();
+        let Some(ref dev) = self.active_device else {
+            return;
+        };
+        let stage = self.snapshot.read().stage;
+        if !matches!(stage, CastPrepStage::Playing | CastPrepStage::Paused | CastPrepStage::Buffering) {
+            return;
+        }
+        match dev.protocol {
+            CastProtocol::Dlna => {
+                if let Some(ref ctrl) = dev.av_transport_url {
+                    if let Some((pos, dur)) = dlna::get_position_info(ctrl) {
+                        let mut snap = self.snapshot.write();
+                        snap.position_secs = self.active_offset_secs + pos;
+                        if dur > 0.0 && snap.duration_secs <= 0.0 {
+                            snap.duration_secs = dur;
+                        }
+                    }
+                    if let Some(tstate) = dlna::get_transport_state(ctrl) {
+                        let mut snap = self.snapshot.write();
+                        match tstate.as_str() {
+                            "PLAYING" => snap.stage = CastPrepStage::Playing,
+                            "PAUSED_PLAYBACK" => snap.stage = CastPrepStage::Paused,
+                            "TRANSITIONING" => snap.stage = CastPrepStage::Buffering,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            CastProtocol::Chromecast => {
+                if let Some(ref mut cc) = self.chromecast {
+                    if let Some((pos, dur, pstate)) = cc.poll_status() {
+                        let mut snap = self.snapshot.write();
+                        snap.position_secs = self.active_offset_secs + pos;
+                        if dur > 0.0 && snap.duration_secs <= 0.0 {
+                            snap.duration_secs = dur;
+                        }
+                        match pstate.as_str() {
+                            "PLAYING" => snap.stage = CastPrepStage::Playing,
+                            "PAUSED" => snap.stage = CastPrepStage::Paused,
+                            "BUFFERING" => snap.stage = CastPrepStage::Buffering,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            CastProtocol::WebReceiver => {
+                if let Some(ref st) = self.server_state {
+                    let rec = st.read().receiver.clone();
+                    let mut snap = self.snapshot.write();
+                    if rec.reported_pos_secs > 0.0 || rec.reported_playing {
+                        snap.position_secs = self.active_offset_secs + rec.reported_pos_secs;
+                    }
+                    if rec.reported_duration_secs > 0.0 && snap.duration_secs <= 0.0 {
+                        snap.duration_secs = rec.reported_duration_secs;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn stop_active_transport(&mut self) {
+        if let Some(ref st) = self.server_state {
+            let mut g = st.write();
+            g.receiver.stopped = true;
+            g.receiver.media_url.clear();
+            g.media_path = None;
+            g.hls_dir = None;
+        }
+        if let Some(ref mut cc) = self.chromecast.take() {
+            let _ = cc.stop();
+        }
+        if let Some(ref dev) = self.active_device {
+            match dev.protocol {
+                CastProtocol::Dlna => {
+                    if let Some(ref ctrl) = dev.av_transport_url {
+                        let _ = dlna::stop(ctrl);
+                    }
+                }
+                CastProtocol::AirPlay => {
+                    let _ = roku::airplay_stop(&dev.ip, dev.port);
+                }
+                CastProtocol::Roku => {
+                    let _ = roku::roku_keypress(&dev.ip, dev.port, "Home");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn set_error(&self, msg: &str) {
+        let mut snap = self.snapshot.write();
+        snap.stage = CastPrepStage::Error;
+        snap.error = Some(msg.to_string());
+    }
+}
+
+fn pick_track_index(tracks: &[CastTrackInfo], pref_lang: &str) -> Option<usize> {
+    if tracks.is_empty() {
+        return None;
+    }
+    let p = pref_lang.trim().to_ascii_lowercase();
+    if p.is_empty() || p == "auto" {
+        return Some(0);
+    }
+    tracks
+        .iter()
+        .position(|t| {
+            let l = t.language.to_ascii_lowercase();
+            l == p || l.starts_with(&p) || p.starts_with(&l)
+        })
+        .or(Some(0))
+}
+
+fn ensure_web_receiver_entry(list: &mut Vec<CastDevice>) {
+    let ip = local_ipv4_for_lan()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "127.0.0.1".into());
+    let receiver = CastDevice {
+        id: "web-receiver".into(),
+        name: "Smart TV / Web Browser Receiver".into(),
+        ip,
+        port: 0,
+        protocol: CastProtocol::WebReceiver,
+        manufacturer: "Valor".into(),
+        model: "Browser TV / LAN".into(),
+        descriptor_url: None,
+        av_transport_url: None,
+        rendering_control_url: None,
+        capabilities: "hls,mp4,vtt".into(),
+        manual: false,
+        last_seen_epoch: 0,
+    };
+    list.retain(|d| d.id != "web-receiver");
+    list.push(receiver);
+}
+
+fn build_receiver_url(port: u16) -> Option<String> {
+    if port == 0 {
+        return None;
+    }
+    let ip = local_ipv4_for_lan()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|| "127.0.0.1".into());
+    Some(format!("http://{ip}:{port}/receiver"))
+}
+
+fn cache_file_path() -> PathBuf {
+    std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir())
+        .join("valor")
+        .join("Valor")
+        .join("cast_devices.json")
+}
+
+fn load_device_cache() -> Vec<CastDevice> {
+    let p = cache_file_path();
+    fs::read_to_string(p)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<CastDevice>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_device_cache(devices: &[CastDevice]) {
+    let p = cache_file_path();
+    if let Some(dir) = p.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    let cacheable: Vec<&CastDevice> = devices
+        .iter()
+        .filter(|d| d.id != "web-receiver")
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&cacheable) {
+        let _ = fs::write(p, json);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_preferred_track_language() {
+        let tracks = vec![
+            CastTrackInfo {
+                index: 0,
+                kind: "audio".into(),
+                language: "jpn".into(),
+                title: "Japanese".into(),
+                codec: "aac".into(),
+                is_image: false,
+                external_path: None,
+            },
+            CastTrackInfo {
+                index: 1,
+                kind: "audio".into(),
+                language: "eng".into(),
+                title: "English".into(),
+                codec: "aac".into(),
+                is_image: false,
+                external_path: None,
+            },
+        ];
+        assert_eq!(pick_track_index(&tracks, "eng"), Some(1));
+        assert_eq!(pick_track_index(&tracks, "auto"), Some(0));
+    }
+}

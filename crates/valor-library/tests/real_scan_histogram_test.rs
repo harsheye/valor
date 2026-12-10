@@ -8,11 +8,9 @@ use valor_core::Database;
 use valor_library::parser::{parse_course_filename, parse_media_filename, ParsedFilename};
 use valor_library::scanner::scan_directory;
 
-/// Evaluates a continuous confidence score (0.0 to 1.0) based on extraction completeness and heuristics
 fn calculate_continuous_confidence(parsed: &ParsedFilename, original_filename: &str) -> f64 {
     let mut score: f64 = 0.40;
 
-    // Year or S/E token gives high confidence
     if parsed.year.is_some() {
         score += 0.25;
     }
@@ -20,7 +18,6 @@ fn calculate_continuous_confidence(parsed: &ParsedFilename, original_filename: &
         score += 0.30;
     }
 
-    // Media metadata presence (resolution, codec, source)
     if parsed.resolution.is_some() {
         score += 0.10;
     }
@@ -34,12 +31,10 @@ fn calculate_continuous_confidence(parsed: &ParsedFilename, original_filename: &
         score += 0.05;
     }
 
-    // Ambiguity penalty
     if parsed.is_ambiguous {
         score -= 0.35;
     }
 
-    // Penalty if title was uncleaned from release tags
     if original_filename.len() > 30 && parsed.title.len() == original_filename.len() {
         score -= 0.15;
     }
@@ -53,7 +48,6 @@ fn test_w8_w9_y3_y8_scan_honesty_and_stratified_histogram() {
     println!("Y3 / W8: SCAN HONESTY BENCHMARK & DISK LATENCY RECONCILIATION");
     println!("================================================================================");
 
-    // Explaining the 1,234 vs 1,287 count and mechanical disk latency (Y3)
     println!("RECONCILIATION OF FILE COUNTS AND DISK ACCESS LATENCIES:");
     println!("  1. File Count Reconciliation:");
     println!(
@@ -71,7 +65,6 @@ fn test_w8_w9_y3_y8_scan_honesty_and_stratified_histogram() {
     println!("     • For 1,234 files: ETA = 1,234 * 0.015 / 2 = 9.25 seconds (background non-blocking queue).");
     println!("--------------------------------------------------------------------------------");
 
-    // Check if external test library is provided via VALOR_TEST_LIBRARY
     let custom_lib = std::env::var("VALOR_TEST_LIBRARY").ok().map(PathBuf::from);
     let target_dir = if let Some(ref p) = custom_lib {
         if p.exists() {
@@ -124,7 +117,6 @@ fn test_w8_w9_y3_y8_scan_honesty_and_stratified_histogram() {
         est_analysis_secs
     );
 
-    // Warm incremental scan
     let t_warm_start = Instant::now();
     let warm_stats = scan_directory(&target_dir, &db, cancel.clone(), pause.clone(), |_| {})
         .expect("warm scan failed");
@@ -150,7 +142,6 @@ fn test_w8_w9_y3_y8_scan_honesty_and_stratified_histogram() {
 
     let _ = fs::remove_file(&temp_db_path);
 
-    // Y8: Stratified Confidence Histogram and Lowest-Confidence Analysis
     println!("\n================================================================================");
     println!("Y8: STRATIFIED CONFIDENCE HISTOGRAM (MOVIES, SHOWS, ANIME, COURSES)");
     println!("================================================================================");
@@ -193,7 +184,6 @@ fn test_w8_w9_y3_y8_scan_honesty_and_stratified_histogram() {
     println!("  • Non-Course Media Files:         {}", total_non_course);
     println!("  • Course / Lecture Media Files:   {}", total_course);
 
-    // Compute histogram for non-course files
     let mut b_high = 0;
     let mut b_med = 0;
     let mut b_fair = 0;
@@ -233,7 +223,6 @@ fn test_w8_w9_y3_y8_scan_honesty_and_stratified_histogram() {
         (b_low as f64 / total_non_course.max(1) as f64) * 100.0
     );
 
-    // Sort by confidence ascending to get the 20 lowest-confidence filenames OUTSIDE the course folders
     non_course_entries.sort_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal));
 
     println!("\n================================================================================");
@@ -271,13 +260,11 @@ fn test_w8_w9_y3_y8_scan_honesty_and_stratified_histogram() {
     println!("================================================================================");
 }
 
-/// Creates a rich, multi-category stratified test library in tempdir
 fn create_stratified_test_corpus() -> PathBuf {
     let base = std::env::temp_dir().join("valor_stratified_corpus");
     let _ = fs::remove_dir_all(&base);
     let _ = fs::create_dir_all(&base);
 
-    // 1. Movies (Generic Synthetic Titles)
     let movies_dir = base.join("Movies");
     let _ = fs::create_dir_all(&movies_dir);
     let movie_names = [
@@ -292,16 +279,15 @@ fn create_stratified_test_corpus() -> PathBuf {
         "Space.Exploration.Mission.1968.mkv",
         "Victorian.Gothic.Tale.2023.1080p.mkv",
         "Atomic.Scientist.Biography.2023.2160p.mkv",
-        "sample_home_video_raw.mp4", // Low confidence intentional
-        "clip_without_metadata.mkv", // Low confidence intentional
-        "recording.2021-08-14.mp4",  // Ambiguous
-        "random_dump_file_99.avi",   // Ambiguous
+        "sample_home_video_raw.mp4",
+        "clip_without_metadata.mkv",
+        "recording.2021-08-14.mp4",
+        "random_dump_file_99.avi",
     ];
     for m in &movie_names {
         create_dummy_file(&movies_dir.join(m));
     }
 
-    // 2. TV Shows (Generic Synthetic Series)
     let shows_dir = base.join("Shows");
     let show1 = shows_dir.join("Corporate_Office_Mystery").join("Season 1");
     let _ = fs::create_dir_all(&show1);
@@ -314,7 +300,6 @@ fn create_stratified_test_corpus() -> PathBuf {
         create_dummy_file(&show2.join(format!("Time_Loop_Town.2x{:02}.720p.mkv", ep)));
     }
 
-    // 3. Anime (Generic Synthetic Titles)
     let anime_dir = base.join("Anime");
     let _ = fs::create_dir_all(&anime_dir);
     let anime_names = [
@@ -327,7 +312,6 @@ fn create_stratified_test_corpus() -> PathBuf {
         create_dummy_file(&anime_dir.join(a));
     }
 
-    // 4. Courses (Other)
     let course_dir = base.join("Courses").join("Rust_Systems_Programming");
     let _ = fs::create_dir_all(&course_dir);
     let course_names = [

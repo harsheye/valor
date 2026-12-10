@@ -32,16 +32,281 @@ fn default_reduce_motion_mode() -> String {
     "system".to_string()
 }
 
+fn default_audio_device() -> String {
+    "auto".to_string()
+}
+
+fn default_theme_accent() -> String {
+    "ember".to_string()
+}
+
+fn default_theme_mode() -> String {
+    "system".to_string()
+}
+
+fn default_library_view_mode() -> String {
+    "grid".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CastPreferences {
+    pub max_height: u32,
+    pub max_bitrate_mbps: u32,
+    pub preferred_encoder: String,
+    pub force_software_encode: bool,
+    pub force_sdr: bool,
+    pub always_burn_subtitles: bool,
+    pub burned_subtitle_background: bool,
+    pub force_stereo: bool,
+    pub normalize_loudness: bool,
+    pub start_subtitle: bool,
+}
+
+impl Default for CastPreferences {
+    fn default() -> Self {
+        Self {
+            max_height: 1080,
+            max_bitrate_mbps: 0,
+            preferred_encoder: "auto".to_string(),
+            force_software_encode: false,
+            force_sdr: false,
+            always_burn_subtitles: false,
+            burned_subtitle_background: true,
+            force_stereo: false,
+            normalize_loudness: false,
+            start_subtitle: true,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_share_port() -> u16 {
+    9472
+}
+
+pub fn random_friendly_server_name() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    const ADJS: &[&str] = &[
+        "Amber", "Silver", "Velvet", "Cobalt", "Crimson", "Golden", "Emerald", "Coral", "Lunar",
+        "Nordic", "Solar", "Azure", "Copper", "Jade", "Obsidian", "Saffron",
+    ];
+    const NOUNS: &[&str] = &[
+        "Falcon", "Comet", "Harbor", "Finch", "Cedar", "Orion", "Lynx", "Anchor", "Breeze",
+        "Ridge", "Canyon", "Aurora", "Beacon", "Vortex", "Voyager", "Summit",
+    ];
+    let mut bytes = [0u8; 4];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    let adj = ADJS[(bytes[0] as usize) % ADJS.len()];
+    let noun = NOUNS[(bytes[1] as usize) % NOUNS.len()];
+    let num = ((bytes[2] as u16) % 90) + 10;
+    format!("{adj} {noun} {num}")
+}
+
+fn default_share_server_name() -> String {
+    random_friendly_server_name()
+}
+
+fn default_instance_id() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 8];
+    let _ = SystemRandom::new().fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ValorShareRule {
+    pub id: String,
+    pub scope_kind: String,
+    pub target_path: String,
+    pub label: String,
+    pub access_mode: String,
+    pub username: String,
+    pub password: String,
+    pub active_from_unix: Option<i64>,
+    pub expires_at_unix: Option<i64>,
+    pub one_play_only: bool,
+    pub plays_completed: u32,
+    pub enabled: bool,
+}
+
+impl Default for ValorShareRule {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            scope_kind: "all".to_string(),
+            target_path: String::new(),
+            label: "Entire Library".to_string(),
+            access_mode: "open".to_string(),
+            username: String::new(),
+            password: String::new(),
+            active_from_unix: None,
+            expires_at_unix: None,
+            one_play_only: false,
+            plays_completed: 0,
+            enabled: true,
+        }
+    }
+}
+
+impl ValorShareRule {
+    pub fn is_active_at(&self, now_unix: i64) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.one_play_only && self.plays_completed >= 1 {
+            return false;
+        }
+        if let Some(start) = self.active_from_unix {
+            if now_unix < start {
+                return false;
+            }
+        }
+        if let Some(exp) = self.expires_at_unix {
+            if now_unix >= exp {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn hash_password(password: &str) -> String {
+        use ring::{pbkdf2, rand::SecureRandom};
+        if password.starts_with("$pbkdf2-sha256$") {
+            return password.to_string();
+        }
+        let rng = ring::rand::SystemRandom::new();
+        let mut salt = [0u8; 16];
+        let _ = rng.fill(&mut salt);
+        let iters = std::num::NonZeroU32::new(100_000).unwrap();
+        let mut out = [0u8; 32];
+        pbkdf2::derive(
+            pbkdf2::PBKDF2_HMAC_SHA256,
+            iters,
+            &salt,
+            password.as_bytes(),
+            &mut out,
+        );
+        format!(
+            "$pbkdf2-sha256$100000${}${}",
+            hex::encode(salt),
+            hex::encode(out)
+        )
+    }
+
+    pub fn verify_password(&self, candidate: &str) -> bool {
+        use ring::pbkdf2;
+        if self.password.is_empty() {
+            return true;
+        }
+        if let Some(rest) = self.password.strip_prefix("$pbkdf2-sha256$") {
+            let mut parts = rest.split('$');
+            let iters = parts
+                .next()
+                .and_then(|s| s.parse::<u32>().ok())
+                .and_then(std::num::NonZeroU32::new);
+            let salt = parts.next().and_then(|s| hex::decode(s).ok());
+            let hash = parts.next().and_then(|s| hex::decode(s).ok());
+            if let (Some(iters), Some(salt), Some(hash)) = (iters, salt, hash) {
+                return pbkdf2::verify(
+                    pbkdf2::PBKDF2_HMAC_SHA256,
+                    iters,
+                    &salt,
+                    candidate.as_bytes(),
+                    &hash,
+                )
+                .is_ok();
+            }
+            return false;
+        }
+        let a = self.password.as_bytes();
+        let b = candidate.as_bytes();
+        let max_len = a.len().max(b.len());
+        let mut diff = a.len() ^ b.len();
+        for i in 0..max_len {
+            let av = *a.get(i).unwrap_or(&0);
+            let bv = *b.get(i).unwrap_or(&0);
+            diff |= usize::from(av ^ bv);
+        }
+        diff == 0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ValorShareSettings {
+    pub enabled: bool,
+    #[serde(default = "default_share_port")]
+    pub port: u16,
+    #[serde(default = "default_share_server_name")]
+    pub server_name: String,
+    #[serde(default = "default_instance_id")]
+    pub instance_id: String,
+    #[serde(default)]
+    pub run_in_background: bool,
+    #[serde(default)]
+    pub start_at_sign_in: bool,
+    #[serde(default = "default_true")]
+    pub allow_transcoding: bool,
+    #[serde(default)]
+    pub max_stream_height: u32,
+    #[serde(default)]
+    pub max_stream_bitrate_mbps: u32,
+    #[serde(default = "default_auto_str")]
+    pub stream_encoder: String,
+    #[serde(default)]
+    pub stream_force_sdr: bool,
+    #[serde(default)]
+    pub stream_force_stereo: bool,
+    #[serde(default)]
+    pub stream_normalize_loudness: bool,
+    pub rules: Vec<ValorShareRule>,
+}
+
+fn default_auto_str() -> String {
+    "auto".to_string()
+}
+
+impl Default for ValorShareSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: default_share_port(),
+            server_name: default_share_server_name(),
+            instance_id: default_instance_id(),
+            run_in_background: false,
+            start_at_sign_in: false,
+            allow_transcoding: true,
+            max_stream_height: 0,
+            max_stream_bitrate_mbps: 0,
+            stream_encoder: default_auto_str(),
+            stream_force_sdr: false,
+            stream_force_stereo: false,
+            stream_normalize_loudness: false,
+            rules: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct MediaServerConfig {
     pub id: String,
-    pub kind: String, // "jellyfin" or "plex"
+    #[serde(default)]
+    pub device_id: String,
+    pub kind: String,
     pub name: String,
     pub base_url: String,
     pub token: String,
     pub user_id: String,
     pub username: String,
+    pub password: String,
+    #[serde(default = "default_true")]
+    pub auto_sync: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,23 +314,23 @@ pub struct MediaServerConfig {
 pub struct Settings {
     pub version: u32,
 
-    // Playback preferences
     pub volume: f64,
     pub is_muted: bool,
     pub default_audio_lang: String,
     pub default_sub_lang: String,
+    #[serde(default = "default_audio_device")]
+    pub audio_device: String,
     pub auto_next: bool,
     pub auto_next_countdown_secs: u32,
     pub auto_skip_intro: bool,
     pub auto_skip_outro: bool,
     #[serde(default = "default_skip_secs")]
     pub skip_secs: u32,
-    pub end_of_collection_action: String, // "home", "stay", "replay"
+    pub end_of_collection_action: String,
     pub confirm_quit_while_playing: bool,
     pub system_media_controls: bool,
-    pub decoding_mode: String, // "auto-safe", "auto", "software", "d3d11va", "nvdec"
+    pub decoding_mode: String,
 
-    // Visuals & HUD
     pub ambiance_glow: bool,
     pub glass_blur_enabled: bool,
     pub pause_info_card: bool,
@@ -73,29 +338,40 @@ pub struct Settings {
     pub stats_overlay: bool,
     pub timeline_peek: bool,
     pub lock_controls: bool,
-    pub tone_mapping_mode: String, // "auto", "clip", "reinhard", "mobius", "hable"
+    pub tone_mapping_mode: String,
 
-    // Skin & Appearance
     pub skin_id: String,
+    #[serde(default = "default_theme_accent")]
+    pub theme_accent: String,
+    #[serde(default = "default_theme_mode")]
+    pub theme_mode: String,
+    #[serde(default = "default_library_view_mode")]
+    pub library_view_mode: String,
     #[serde(default)]
     pub custom_skin_path: String,
     #[serde(default)]
     pub accent_color: String,
     pub icon_pack_id: String,
-    pub animation_speed: f64, // 1.0 = normal, 0.5 = slow, 0.0 = reduced motion
+    pub animation_speed: f64,
     pub prefers_reduced_motion: bool,
     #[serde(default = "default_interface_brightness")]
-    pub interface_brightness: u8, // 85, 90, 95, 100
+    pub interface_brightness: u8,
     #[serde(default = "default_text_scale_pct")]
-    pub text_scale_pct: u8, // 90, 100, 110, 120
+    pub text_scale_pct: u8,
     #[serde(default = "default_reduce_motion_mode")]
-    pub reduce_motion_mode: String, // "system", "on", "off"
+    pub reduce_motion_mode: String,
 
-    // Online Metadata
     pub tmdb_enabled: bool,
     pub tmdb_api_key: String,
     #[serde(default)]
+    pub omdb_api_key: String,
+    #[serde(default)]
     pub theintrodb_api_key: String,
+    pub opensubtitles_api_key: String,
+    pub opensubtitles_language: String,
+    pub opensubtitles_auto_download: bool,
+    pub opensubtitles_hash_match: bool,
+    pub discord_rpc_enabled: bool,
     #[serde(default)]
     pub trakt_access_token: String,
     #[serde(default)]
@@ -107,17 +383,20 @@ pub struct Settings {
     #[serde(default)]
     pub trakt_sync_ratings: bool,
 
-    // UI Settings Dock Toggles
     pub dock_tiles: [bool; 16],
 
-    // Window state
     pub window_width: u32,
     pub window_height: u32,
     pub window_maximized: bool,
 
-    // Network Media Servers (Jellyfin / Plex)
     #[serde(default)]
     pub media_servers: Vec<MediaServerConfig>,
+
+    #[serde(default)]
+    pub valor_share: ValorShareSettings,
+
+    #[serde(default)]
+    pub cast: CastPreferences,
 }
 
 impl Default for Settings {
@@ -128,6 +407,7 @@ impl Default for Settings {
             is_muted: false,
             default_audio_lang: "eng".to_string(),
             default_sub_lang: "eng".to_string(),
+            audio_device: default_audio_device(),
             auto_next: true,
             auto_next_countdown_secs: 5,
             auto_skip_intro: true,
@@ -146,6 +426,9 @@ impl Default for Settings {
             lock_controls: false,
             tone_mapping_mode: "auto".to_string(),
             skin_id: "amber-dark".to_string(),
+            theme_accent: default_theme_accent(),
+            theme_mode: default_theme_mode(),
+            library_view_mode: default_library_view_mode(),
             custom_skin_path: String::new(),
             accent_color: String::new(),
             icon_pack_id: "lucide-default".to_string(),
@@ -156,7 +439,13 @@ impl Default for Settings {
             reduce_motion_mode: "system".to_string(),
             tmdb_enabled: false,
             tmdb_api_key: String::new(),
+            omdb_api_key: String::new(),
             theintrodb_api_key: String::new(),
+            opensubtitles_api_key: String::new(),
+            opensubtitles_language: "English (en)".to_string(),
+            opensubtitles_auto_download: true,
+            opensubtitles_hash_match: true,
+            discord_rpc_enabled: false,
             trakt_access_token: String::new(),
             trakt_refresh_token: String::new(),
             trakt_username: String::new(),
@@ -170,6 +459,8 @@ impl Default for Settings {
             window_height: 720,
             window_maximized: false,
             media_servers: Vec::new(),
+            valor_share: ValorShareSettings::default(),
+            cast: CastPreferences::default(),
         }
     }
 }
@@ -209,5 +500,40 @@ impl Settings {
         let content = toml::to_string_pretty(self)?;
         fs::write(path, content)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn integrations_settings_default_and_roundtrip_toml() {
+        let minimal = r#"tmdb_api_key = "user_tmdb_key""#;
+        let parsed: Settings = toml::from_str(minimal).expect("deserialize legacy settings");
+        assert_eq!(parsed.tmdb_api_key, "user_tmdb_key");
+        assert_eq!(parsed.theintrodb_api_key, "");
+        assert_eq!(parsed.opensubtitles_api_key, "");
+        assert_eq!(parsed.opensubtitles_language, "English (en)");
+        assert!(parsed.opensubtitles_auto_download);
+        assert!(parsed.opensubtitles_hash_match);
+        assert!(!parsed.discord_rpc_enabled);
+
+        let mut custom = parsed;
+        custom.theintrodb_api_key = "tidb_user_key".to_string();
+        custom.opensubtitles_api_key = "osub_user_key".to_string();
+        custom.opensubtitles_language = "Japanese (ja)".to_string();
+        custom.opensubtitles_auto_download = false;
+        custom.opensubtitles_hash_match = false;
+        custom.discord_rpc_enabled = true;
+
+        let encoded = toml::to_string_pretty(&custom).expect("serialize settings");
+        let roundtrip: Settings = toml::from_str(&encoded).expect("roundtrip settings");
+        assert_eq!(roundtrip.theintrodb_api_key, "tidb_user_key");
+        assert_eq!(roundtrip.opensubtitles_api_key, "osub_user_key");
+        assert_eq!(roundtrip.opensubtitles_language, "Japanese (ja)");
+        assert!(!roundtrip.opensubtitles_auto_download);
+        assert!(!roundtrip.opensubtitles_hash_match);
+        assert!(roundtrip.discord_rpc_enabled);
     }
 }

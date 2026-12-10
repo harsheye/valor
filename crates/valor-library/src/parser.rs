@@ -62,7 +62,6 @@ pub struct ParsedFilename {
 }
 
 pub fn extract_leading_track(stem: &str) -> (String, Option<u32>) {
-    // 4-digit numbers at start (e.g. 2001, 1984, 1917) are titles/years, not track numbers
     let first4: Vec<char> = stem.chars().take(4).collect();
     if first4.len() == 4 && first4.iter().all(|c| c.is_ascii_digit()) {
         return (stem.to_string(), None);
@@ -87,7 +86,6 @@ pub fn extract_leading_track(stem: &str) -> (String, Option<u32>) {
     (stem.to_string(), None)
 }
 
-/// Course / Other parser: lists by folder in leading-number order (no movie-title parsing)
 pub fn parse_course_filename(file_path: &str) -> ParsedFilename {
     let p = Path::new(file_path);
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(file_path);
@@ -125,8 +123,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         raw_stem
     };
 
-    // Check for ambiguous patterns: e.g. "show.102.mkv" without explicit SxxExx or Ep tokens
-    // Requirement V7: "show.102.mkv" (ambiguous: flag low confidence, do not guess)
     if RE_AMBIGUOUS_3DIGIT.is_match(stem)
         && !RE_TV.is_match(stem)
         && !RE_EP_STANDALONE.is_match(stem)
@@ -150,29 +146,23 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         };
     }
 
-    // Extract {tmdb-12345} tag if present
     let (stem_without_tmdb, tmdb_id) = extract_tmdb_tag(stem);
 
-    // 1. Extract Release Group if at end (e.g. "-Spidey", "-FLUX", "-SPHD")
     let (clean_without_group, release_group) = extract_release_group(&stem_without_tmdb);
 
-    // 2. Extract Anime Group and Episode if formatted like "[SubsPlease] Title - 05 (1080p) [A1B2C3D4]"
     if clean_without_group.starts_with('[') {
         if let Some(parsed) = parse_anime_format(&clean_without_group, release_group.as_deref()) {
             return parsed;
         }
     }
 
-    // 3. Normalize dots and underscores to spaces for standard tokenization
     let clean = clean_without_group.replace(['.', '_'], " ");
 
-    // 4. Extract resolution, source, codecs
     let resolution = extract_resolution(&clean);
     let source = extract_source(&clean);
     let video_codec = extract_video_codec(&clean);
     let audio_codec = extract_audio_codec(&clean);
 
-    // 5. Check for TV episode: S01E02, S01E02-E03, S01E02E03, 1x02, 2x03-04
     if let Some(caps) = RE_TV.captures(&clean) {
         let match_start = caps.get(0).unwrap().start();
         let raw_title = clean[..match_start].trim();
@@ -193,7 +183,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         let (title, year) = extract_year_from_title(raw_title);
         let mut final_title = clean_title_str(&title, stem);
 
-        // If title is empty or just the episode token (e.g. S01E03.mkv inside /Series Beta/Season 1/)
         if raw_title.is_empty() || final_title == stem || RE_TV.is_match(&final_title) {
             if let Some(series) = get_parent_series_title(p) {
                 final_title = series;
@@ -218,7 +207,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         };
     }
 
-    // 6. Check for Season folder / Episode standalone: "Episode 05" or "Ep 05" or folder-based season
     let mut detected_season = None;
     let mut detected_episode = None;
     let mut raw_ep_title = clean.as_str();
@@ -229,7 +217,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         raw_ep_title = clean[..match_start].trim();
     }
 
-    // Check parent folder for Season XX if season is not yet known
     if let Some(parent) = p.parent() {
         if let Some(parent_name) = parent.file_name().and_then(|s| s.to_str()) {
             if let Some(s_caps) = RE_SEASON_DIR.captures(parent_name) {
@@ -238,7 +225,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         }
     }
 
-    // If season folder found and filename is like "01", extract episode
     if detected_season.is_some() && detected_episode.is_none() {
         let trimmed_stem = stem.trim();
         if let Ok(ep) = trimmed_stem.parse::<u32>() {
@@ -250,7 +236,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         let (title, year) = extract_year_from_title(raw_ep_title);
         let mut final_title = clean_title_str(&title, stem);
 
-        // If filename was just "01" or "Episode 04" or empty, inherit series title from parent/grandparent directory
         if final_title
             .chars()
             .all(|c| c.is_ascii_digit() || c.is_whitespace())
@@ -282,7 +267,6 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         };
     }
 
-    // 7. Otherwise Movie / Single media item
     let (title, year) = extract_year_from_title(&clean);
 
     ParsedFilename {
@@ -343,13 +327,11 @@ fn extract_release_group(input: &str) -> (String, Option<String>) {
 }
 
 fn parse_anime_format(input: &str, release_group: Option<&str>) -> Option<ParsedFilename> {
-    // Matches: "[Group] Title - 05 (1080p) [CRC]"
     if let Some(caps) = RE_ANIME.captures(input) {
         let group = caps.get(1).map(|m| m.as_str().to_string());
         let raw_title = caps.get(2).map(|m| m.as_str().trim()).unwrap_or("");
         let episode = caps.get(3).and_then(|m| m.as_str().parse().ok());
 
-        // Remove CRC if present: [A1B2C3D4]
         let title_without_crc = RE_CRC.replace_all(raw_title, "").trim().to_string();
 
         let clean_for_tags = input.replace(['.', '_'], " ");
@@ -374,7 +356,6 @@ fn parse_anime_format(input: &str, release_group: Option<&str>) -> Option<Parsed
 }
 
 fn extract_year_from_title(input: &str) -> (String, Option<u32>) {
-    // 1. First look for parenthesized / bracketed year: (2017) or [2017]
     if let Some(caps) = RE_PAREN_YEAR.captures(input) {
         if let Some(m) = caps.get(1) {
             let year: Option<u32> = m.as_str().parse().ok();
@@ -388,9 +369,6 @@ fn extract_year_from_title(input: &str) -> (String, Option<u32>) {
         }
     }
 
-    // 2. Otherwise look for valid release year (1900..=2030, prefer not at index 0)
-    // If multiple years are present (e.g. "Blade Runner 2049 2017"), 2049 is > 2030 (sci-fi title!),
-    // while 2017 is the genuine release year.
     let mut year_candidates: Vec<(usize, u32)> = Vec::new();
     for caps in RE_YEAR.captures_iter(input) {
         if let Some(m) = caps.get(1) {
@@ -402,7 +380,6 @@ fn extract_year_from_title(input: &str) -> (String, Option<u32>) {
         }
     }
 
-    // Pick the year candidate that appears latest in the title (after index 0)
     if let Some(&(start_idx, year)) = year_candidates.iter().rfind(|(idx, _)| *idx > 0) {
         let title = input[..start_idx]
             .trim()
@@ -461,7 +438,6 @@ mod tests {
     #[test]
     fn test_100_filename_release_patterns() {
         let patterns = vec![
-            // 1-10: Standard Scene TV Releases
             ("MobLand.2025.S02E09.Nervous.Breakdown.2160p.ATV.WEB-DL.DUAL.DD5.1.H.265-Spidey.mkv", "MobLand", Some(2025), Some(2), Some(9)),
             ("Breaking.Bad.S05E14.720p.HDTV.x264-ASAP.mkv", "Breaking Bad", None, Some(5), Some(14)),
             ("Game.of.Thrones.S08E03.1080p.AMZN.WEB-DL.DDP5.1.H.264-GoT.mkv", "Game of Thrones", None, Some(8), Some(3)),
@@ -473,7 +449,6 @@ mod tests {
             ("Better.Call.Saul.S06E13.Saul.Gone.1080p.AMZN.WEB-DL.DDP5.1.H.264-NTb.mkv", "Better Call Saul", None, Some(6), Some(13)),
             ("Fargo.S05E10.Bisquik.1080p.HULU.WEB-DL.DDP5.1.H.264-FLUX.mkv", "Fargo", None, Some(5), Some(10)),
 
-            // 11-20: Movies with Year and Resolution
             ("In The Grey (2026) 2160p 10bit UHD BluRay HDR10 x265 HEVC [Hindi AMZN DDP 5.1 + English TrueHD Atmos 7.1] ESub  TDP  SPHD.mkv", "In The Grey", Some(2026), None, None),
             ("Oppenheimer.2023.2160p.UHD.BluRay.x265.10bit.HDR.TrueHD.7.1.Atmos-SPARKS.mkv", "Oppenheimer", Some(2023), None, None),
             ("Dune.Part.Two.2024.2160p.MA.WEB-DL.DDP5.1.Atmos.DV.HDR10.H.265-FLUX.mkv", "Dune Part Two", Some(2024), None, None),
@@ -485,7 +460,6 @@ mod tests {
             ("Spider-Man.Across.the.Spider-Verse.2023.1080p.WEB-DL.DDP5.1.Atmos.H.264-FLUX.mkv", "Spider-Man Across the Spider-Verse", Some(2023), None, None),
             ("Top.Gun.Maverick.2022.2160p.UHD.BluRay.x265-TERMINAL.mkv", "Top Gun Maverick", Some(2022), None, None),
 
-            // 21-30: Anime releases with [Group]
             ("[SubsPlease] Frieren - Beyond Journey's End - 05 (1080p) [ABCD1234].mkv", "Frieren - Beyond Journey's End", None, Some(1), Some(5)),
             ("[Erai-raws] Jujutsu Kaisen 2nd Season - 16 [1080p][Multiple Subtitle].mkv", "Jujutsu Kaisen 2nd Season", None, Some(1), Some(16)),
             ("[SubsPlease] Solo Leveling - 08 (1080p) [EF123456].mkv", "Solo Leveling", None, Some(1), Some(8)),
@@ -497,7 +471,6 @@ mod tests {
             ("[Erai-raws] Vinland Saga Season 2 - 24 [1080p].mkv", "Vinland Saga Season 2", None, Some(1), Some(24)),
             ("[SubsPlease] Cyberpunk Edgerunners - 10 (1080p).mkv", "Cyberpunk Edgerunners", None, Some(1), Some(10)),
 
-            // 31-40: Multi-episode and alternative numbering
             ("Devs.S01E06.1080p.WEB-DL.x265.6CH-Pahe.in.mkv", "Devs", None, Some(1), Some(6)),
             ("Friends.1x01.The.One.Where.Monica.Gets.a.Roommate.720p.mkv", "Friends", None, Some(1), Some(1)),
             ("The.Office.US.02x01.The.Dundies.1080p.mkv", "The Office US", None, Some(2), Some(1)),
@@ -509,7 +482,6 @@ mod tests {
             ("Band.of.Brothers.S01E09.Why.We.Fight.1080p.mkv", "Band of Brothers", None, Some(1), Some(9)),
             ("Arcane.S01E09.The.Monster.You.Created.2160p.mkv", "Arcane", None, Some(1), Some(9)),
 
-            // 41-50: More Movies across various eras
             ("The.Godfather.1972.50th.Anniversary.2160p.UHD.BluRay.x265-TERMINAL.mkv", "The Godfather", Some(1972), None, None),
             ("Pulp.Fiction.1994.1080p.BluRay.x264-CiNEFiLE.mkv", "Pulp Fiction", Some(1994), None, None),
             ("The.Matrix.1999.2160p.UHD.BluRay.x265-TERMiNAL.mkv", "The Matrix", Some(1999), None, None),
@@ -521,7 +493,6 @@ mod tests {
             ("Arrival.2016.1080p.BluRay.x264-SPARKS.mkv", "Arrival", Some(2016), None, None),
             ("Whiplash.2014.1080p.BluRay.x264-SPARKS.mkv", "Whiplash", Some(2014), None, None),
 
-            // 51-60: Web and TV episodes
             ("House.of.the.Dragon.S02E04.The.Red.Dragon.and.the.Gold.2160p.mkv", "House of the Dragon", None, Some(2), Some(4)),
             ("Loki.S02E06.Glorious.Purpose.2160p.DSNP.WEB-DL.mkv", "Loki", None, Some(2), Some(6)),
             ("Andor.S01E10.One.Way.Out.2160p.DSNP.WEB-DL.mkv", "Andor", None, Some(1), Some(10)),
@@ -533,7 +504,6 @@ mod tests {
             ("Peaky.Blinders.S06E06.Lock.and.Key.1080p.mkv", "Peaky Blinders", None, Some(6), Some(6)),
             ("The.Crown.S06E10.Sleep.Dearie.Sleep.1080p.mkv", "The Crown", None, Some(6), Some(10)),
 
-            // 61-70: Classic and Modern Cinema
             ("2001.A.Space.Odyssey.1968.2160p.UHD.BluRay.x265.mkv", "2001 A Space Odyssey", Some(1968), None, None),
             ("Apocalypse.Now.1979.Final.Cut.2160p.UHD.BluRay.x265.mkv", "Apocalypse Now", Some(1979), None, None),
             ("Alien.1979.Director's.Cut.1080p.BluRay.x264.mkv", "Alien", Some(1979), None, None),
@@ -545,7 +515,6 @@ mod tests {
             ("Se7en.1995.1080p.BluRay.x264.mkv", "Se7en", Some(1995), None, None),
             ("Saving.Private.Ryan.1998.2160p.UHD.BluRay.x265.mkv", "Saving Private Ryan", Some(1998), None, None),
 
-            // 71-80: 2000s - 2020s Blockbusters
             ("Gladiator.2000.2160p.UHD.BluRay.x265.mkv", "Gladiator", Some(2000), None, None),
             ("Memento.2000.1080p.BluRay.x264.mkv", "Memento", Some(2000), None, None),
             ("The.Lord.of.the.Rings.The.Fellowship.of.the.Ring.2001.Extended.2160p.mkv", "The Lord of the Rings The Fellowship of the Ring", Some(2001), None, None),
@@ -557,7 +526,6 @@ mod tests {
             ("The.Social.Network.2010.1080p.BluRay.x264.mkv", "The Social Network", Some(2010), None, None),
             ("Drive.2011.1080p.BluRay.x264.mkv", "Drive", Some(2011), None, None),
 
-            // 81-90: Modern Streaming TV Shows
             ("Fallout.S01E01.The.End.2160p.AMZN.WEB-DL.mkv", "Fallout", None, Some(1), Some(1)),
             ("Shogun.2024.S01E09.Crimson.Sky.1080p.HULU.WEB-DL.mkv", "Shogun", Some(2024), Some(1), Some(9)),
             ("Dark.S03E08.The.Paradise.1080p.NF.WEB-DL.mkv", "Dark", None, Some(3), Some(8)),
@@ -569,7 +537,6 @@ mod tests {
             ("Twin.Peaks.S03E08.Part.8.Gotta.Light.1080p.mkv", "Twin Peaks", None, Some(3), Some(8)),
             ("The.Wire.S04E13.Final.Grades.720p.HDTV.mkv", "The Wire", None, Some(4), Some(13)),
 
-            // 91-100: Miscellaneous formats & edge cases
             ("Sample Video 2026.mp4", "Sample Video", Some(2026), None, None),
             ("Documentary.Special.Episode 01.1080p.mkv", "Documentary Special", None, Some(1), Some(1)),
             ("The.Sopranos.S05E12.Long.Term.Parking.1080p.mkv", "The Sopranos", None, Some(5), Some(12)),
@@ -624,7 +591,6 @@ mod tests {
             "================================================================================"
         );
 
-        // 1. Mandatory requirement test cases
         let mandatory_cases = [
             (
                 "Blade.Runner.2049.2017.mkv",
@@ -693,7 +659,6 @@ mod tests {
             }
         }
 
-        // Special test for Show.S01E01E02 multi-episode end
         let parsed_multi1 = parse_media_filename("Show.S01E01E02.mkv");
         assert_eq!(
             parsed_multi1.episode_end,
@@ -707,7 +672,6 @@ mod tests {
             "Multi-episode end must be 4"
         );
 
-        // Special test for tmdb tag extraction
         let parsed_tmdb = parse_media_filename("Movie (2010) {tmdb-12345}.mkv");
         assert_eq!(
             parsed_tmdb.tmdb_id,
@@ -715,7 +679,6 @@ mod tests {
             "TMDB ID must be extracted"
         );
 
-        // Special test for ambiguous filename "show.102.mkv"
         let parsed_ambiguous = parse_media_filename("show.102.mkv");
         println!("  [VERIFY AMBIGUOUS] 'show.102.mkv': confidence={:?}, is_ambiguous={}, season={:?}, episode={:?}",
             parsed_ambiguous.confidence, parsed_ambiguous.is_ambiguous, parsed_ambiguous.season, parsed_ambiguous.episode);
@@ -732,7 +695,6 @@ mod tests {
         assert_eq!(parsed_ambiguous.episode, None, "Must not guess episode");
         pass_count += 1;
 
-        // 2. Non-ASCII titles
         let non_ascii_cases = [
             (
                 "千と千尋の神隠し.2001.1080p.mkv",
@@ -785,7 +747,6 @@ mod tests {
             }
         }
 
-        // 3. Folder-based season info
         let folder_cases = [
             (
                 "/media/The Wire/Season 3/Episode 04.mkv",
@@ -840,7 +801,6 @@ mod tests {
             }
         }
 
-        // 4. Held-out generic synthetic Cinema and TV Releases
         let held_out_recent = [
             (
                 "Internal.Conflict.2024.2160p.UHD.BluRay.x265-FLUX.mkv",
@@ -1032,7 +992,6 @@ mod tests {
 
     #[test]
     fn test_y8_parser_leading_track_numbers_and_course_ordering() {
-        // 1. Strip leading track number into track_no and keep out of title
         let cases = [
             (
                 "1. Introduction to Systems.mp4",
@@ -1068,7 +1027,6 @@ mod tests {
             assert_eq!(parsed.title, exp_title, "Title mismatch for {}", input);
         }
 
-        // 2. Course folder parser: lists by folder in leading-number order (no movie-title stripping)
         let course_files = [
             "02 - Second Lecture.mp4",
             "01 - First Lecture.mp4",
@@ -1078,7 +1036,6 @@ mod tests {
             .iter()
             .map(|f| parse_course_filename(f))
             .collect();
-        // Sort by track number
         parsed_list.sort_by_key(|p| p.track_no.unwrap_or(9999));
 
         assert_eq!(parsed_list[0].track_no, Some(1));

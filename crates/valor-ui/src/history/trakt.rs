@@ -1,4 +1,3 @@
-//! Trakt button state, optimistic watch-marking, and background sync types.
 
 use crate::history::data::HistoryItem;
 use std::collections::HashSet;
@@ -64,8 +63,6 @@ impl TraktHistoryState {
     }
 }
 
-/// Returns `true` when the Trakt button must be disabled:
-/// `progress >= 0.90 || marked_done || trakt_watched`.
 pub fn is_trakt_disabled(item: &HistoryItem) -> bool {
     item.progress >= 0.90 || item.marked_done || item.trakt_watched
 }

@@ -1,5 +1,3 @@
-//! CnX Player design tokens: colors, typography, radii, spacing, and shadows.
-//! Measurements target a 1264x792 logical px reference window at 1x scale.
 
 use egui::{self, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId};
 
@@ -13,11 +11,11 @@ const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color32 {
 }
 
 pub const BG_WINDOW: Color32 = Color32::from_rgb(0, 0, 0);
-pub const SURFACE_PANEL: Color32 = rgba(0x1A, 0x16, 0x13, 245); // #1A1613 @ 96%
-pub const SURFACE_RAISED: Color32 = rgba(255, 255, 255, 13); // 0.05
-pub const SURFACE_HOVER: Color32 = rgba(255, 255, 255, 23); // 0.09
-pub const SURFACE_PRESSED: Color32 = rgba(255, 255, 255, 33); // 0.13
-pub const BORDER_HAIRLINE: Color32 = rgba(255, 255, 255, 15); // 0.06
+pub const SURFACE_PANEL: Color32 = rgba(0x1A, 0x16, 0x13, 245);
+pub const SURFACE_RAISED: Color32 = rgba(255, 255, 255, 13);
+pub const SURFACE_HOVER: Color32 = rgba(255, 255, 255, 23);
+pub const SURFACE_PRESSED: Color32 = rgba(255, 255, 255, 33);
+pub const BORDER_HAIRLINE: Color32 = rgba(255, 255, 255, 15);
 
 pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(0xF2, 0xED, 0xE8);
 pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(0xA3, 0x9B, 0x93);
@@ -28,22 +26,21 @@ pub const ACCENT_CONTAINER: Color32 = Color32::from_rgb(0xF8, 0xAC, 0x64);
 pub const ACCENT_CONTAINER_TEXT: Color32 = Color32::from_rgb(0x2A, 0x17, 0x04);
 pub const ACCENT_STRONG: Color32 = Color32::from_rgb(0xD9, 0x73, 0x1A);
 pub const ACCENT_BUTTON: Color32 = Color32::from_rgb(0xC4, 0x5F, 0x0C);
-pub const ACCENT_TINT: Color32 = rgba(0xEB, 0x8C, 0x34, 51); // 0.20
+pub const ACCENT_TINT: Color32 = rgba(0xEB, 0x8C, 0x34, 51);
 
-pub const PILL_BG: Color32 = rgba(0, 0, 0, 89); // 0.35
-pub const PILL_BG_SOLID: Color32 = rgba(20, 16, 13, 140); // 0.55
+pub const PILL_BG: Color32 = rgba(0, 0, 0, 89);
+pub const PILL_BG_SOLID: Color32 = rgba(20, 16, 13, 140);
 pub const CLOSE_HOVER_BG: Color32 = Color32::from_rgb(0xC4, 0x2B, 0x1C);
 
-pub const TRACK_INACTIVE: Color32 = rgba(255, 255, 255, 77); // 0.30
-pub const TRACK_INACTIVE_SMALL: Color32 = rgba(255, 255, 255, 46); // 0.18
-pub const TRACK_LOCKED: Color32 = rgba(255, 255, 255, 26); // 0.10
-pub const BUFFERED_FILL: Color32 = rgba(255, 255, 255, 115); // 0.45
+pub const TRACK_INACTIVE: Color32 = rgba(255, 255, 255, 77);
+pub const TRACK_INACTIVE_SMALL: Color32 = rgba(255, 255, 255, 46);
+pub const TRACK_LOCKED: Color32 = rgba(255, 255, 255, 26);
+pub const BUFFERED_FILL: Color32 = rgba(255, 255, 255, 115);
 
 pub const THUMB_BG: Color32 = Color32::from_rgb(0x8E, 0x87, 0x80);
 pub const THUMB_LOCKED: Color32 = Color32::from_rgb(0x5A, 0x54, 0x4F);
-pub const SCROLLBAR_THUMB: Color32 = rgba(255, 255, 255, 64); // 0.25
+pub const SCROLLBAR_THUMB: Color32 = rgba(255, 255, 255, 64);
 
-// Radii
 pub const R_WINDOW: u8 = 12;
 pub const R_PANEL: u8 = 20;
 pub const R_DIALOG: u8 = 24;
@@ -55,7 +52,6 @@ pub const R_BTN: u8 = 8;
 pub const R_INPUT: u8 = 8;
 pub const R_ROW: u8 = 10;
 
-// Spacing
 pub const S4: f32 = 4.0;
 pub const S8: f32 = 8.0;
 pub const S12: f32 = 12.0;
@@ -88,7 +84,6 @@ pub fn font_mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("JetBrainsMono".into()))
 }
 
-/// Installs embedded Outfit and JetBrains Mono fonts into `ctx` once.
 pub fn install_cnx_fonts(ctx: &egui::Context) {
     let flag_id = egui::Id::new("cnx_fonts_installed_v1");
     if ctx.data(|d| d.get_temp::<bool>(flag_id)).unwrap_or(false) {
@@ -97,6 +92,14 @@ pub fn install_cnx_fonts(ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(flag_id, true));
 
     let mut defs = FontDefinitions::default();
+    defs.font_data.insert(
+        "Inter".to_owned(),
+        FontData::from_static(include_bytes!("../../../assets/fonts/Inter.ttf")).into(),
+    );
+    defs.families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .insert(0, "Inter".to_owned());
     defs.font_data.insert(
         "OutfitRegular".to_owned(),
         FontData::from_static(include_bytes!("../assets/fonts/Outfit-Regular.ttf")).into(),
@@ -147,7 +150,6 @@ pub fn install_cnx_fonts(ctx: &egui::Context) {
     ctx.set_fonts(defs);
 }
 
-/// Applies clean, zero-default-Material visuals inside a CnX overlay scope.
 pub fn apply_cnx_visuals(ui: &mut egui::Ui) {
     let v = ui.visuals_mut();
     v.dark_mode = true;

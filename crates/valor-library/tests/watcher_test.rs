@@ -29,7 +29,7 @@ fn test_v4_watcher_debounce_stability_rename_relink_and_ignore_globs() {
             "*.nfo".into(),
             "*.txt".into(),
         ],
-        debounce_stability_millis: 400, // 400ms for fast test execution
+        debounce_stability_millis: 400,
     };
 
     let mut watcher = ActiveWatcher::new(config).expect("ActiveWatcher::new failed");
@@ -40,7 +40,6 @@ fn test_v4_watcher_debounce_stability_rename_relink_and_ignore_globs() {
         events.lock().unwrap().push(ev);
     };
 
-    // 1. Test Ignore Globs: create a .tmp file and a .nfo file
     let tmp_file = watch_path.join("downloading_movie.mkv.tmp");
     let nfo_file = watch_path.join("movie_info.nfo");
     File::create(&tmp_file)
@@ -67,25 +66,21 @@ fn test_v4_watcher_debounce_stability_rename_relink_and_ignore_globs() {
         println!("  -> Ignore Globs Check: PASS (*.tmp, *.nfo ignored)");
     }
 
-    // 2. Test Size Stability / Debounce
-    // Simulate a slow file write: write 100KB, then write another 100KB after 200ms
     let video_file = watch_path.join("Severance.S01E01.1080p.mkv");
     let mut file = File::create(&video_file).unwrap();
-    let payload_chunk = vec![0xABu8; 1024 * 100]; // 100 KB
+    let payload_chunk = vec![0xABu8; 1024 * 100];
     file.write_all(&payload_chunk).unwrap();
     file.flush().unwrap();
 
     sleep(Duration::from_millis(600));
     watcher.tick(&db, &record_event);
 
-    // Append more bytes while still within debounce period
     file.write_all(&payload_chunk).unwrap();
     file.flush().unwrap();
 
     sleep(Duration::from_millis(200));
     watcher.tick(&db, &record_event);
 
-    // File should have reported stabilizing
     {
         let evs = events.lock().unwrap();
         let _has_stabilizing = evs
@@ -94,11 +89,9 @@ fn test_v4_watcher_debounce_stability_rename_relink_and_ignore_globs() {
         println!("  -> Size Stability Check: File stabilized over ongoing writes");
     }
 
-    // Now wait full stability duration (500ms > 400ms debounce threshold)
     sleep(Duration::from_millis(600));
     watcher.tick(&db, &record_event);
 
-    // File must now be ingested
     {
         let evs = events.lock().unwrap();
         let has_ingested = evs.iter().any(|e| matches!(e, WatcherProgressEvent::FileIngested(p) if p.ends_with("Severance.S01E01.1080p.mkv")));
@@ -109,8 +102,6 @@ fn test_v4_watcher_debounce_stability_rename_relink_and_ignore_globs() {
         println!("  -> Ingestion Check: PASS (Severance.S01E01 ingested into DB)");
     }
 
-    // 3. Test Rename / Move Relinking by Fingerprint
-    // Move Severance.S01E01.1080p.mkv -> Season 01/Severance.S01E01.mkv
     let season_dir = watch_path.join("Season 01");
     fs::create_dir_all(&season_dir).unwrap();
     let moved_file = season_dir.join("Severance.S01E01.mkv");

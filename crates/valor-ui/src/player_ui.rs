@@ -1,4 +1,3 @@
-//! Playback HUD rendered from the player snapshot. It never accesses mpv.
 
 use crate::{icons::IconRegistry, shell_tokens::ShellTokens, theme::ValorTheme};
 use egui::{
@@ -47,7 +46,6 @@ fn lerp_color(c1: Color32, c2: Color32, t: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, a)
 }
 
-/// Renders a square, drop-shadowed Fluent tooltip matching Windows Movies & TV.
 pub fn draw_tooltip(
     ui: &mut Ui,
     theme: &ValorTheme,
@@ -89,7 +87,6 @@ pub fn draw_tooltip(
     let pill_rect = Rect::from_min_size(Pos2::new(clamped_x, clamped_y), Vec2::new(pill_w, pill_h));
     let corner_radius = CornerRadius::same(4);
 
-    // Subtle drop shadow: 0 2px 6px rgba(0, 0, 0, 0.40)
     let shadow_rect = pill_rect.translate(Vec2::new(0.0, theme.tooltip_shadow_offset_y));
     let shadow_color = theme.tooltip_shadow_color;
     ui.painter().rect_filled(
@@ -108,10 +105,8 @@ pub fn draw_tooltip(
         shadow_color,
     );
 
-    // Tooltip fill: rgba(32, 32, 32, 0.95), rounded 4px
     ui.painter().rect_filled(pill_rect, corner_radius, theme.tooltip_fill);
 
-    // 1px border
     ui.painter().rect_stroke(
         pill_rect,
         corner_radius,
@@ -119,7 +114,6 @@ pub fn draw_tooltip(
         egui::StrokeKind::Inside,
     );
 
-    // Text: white 12px regular-weight text (not bold), padding 6px 10px
     let text_pos = Pos2::new(
         pill_rect.min.x + theme.tooltip_padding.x,
         pill_rect.min.y + theme.tooltip_padding.y,
@@ -133,7 +127,6 @@ fn draw_tooltip_pill(ui: &mut Ui, target_center_x: f32, target_top_y: f32, text:
     draw_tooltip(ui, &ValorTheme::default(), dummy_rect, text, TooltipPlacement::Above);
 }
 
-/// Common overlay button component supporting rest, hover, and pressed states with ~120ms animation.
 pub struct OverlayButton<'a> {
     id_source: egui::Id,
     rect: Rect,
@@ -212,10 +205,6 @@ impl<'a> OverlayButton<'a> {
         let hover_t = ui.ctx().animate_bool_with_time(self.id_source.with("hover"), response.hovered(), anim_time);
         let press_t = ui.ctx().animate_bool_with_time(self.id_source.with("press"), response.is_pointer_button_down_on(), anim_time);
 
-        // 1. Paint background fill & border:
-        // Resting: transparent, no box, no border
-        // Hover: distinct rounded rectangle behind icon rgba(255,255,255,0.22) with 1px border rgba(255,255,255,0.35)
-        // Active/pressed: rgba(255,255,255,0.35) with 1px border rgba(255,255,255,0.50)
         if press_t > 0.001 {
             let fill = Color32::from_rgba_unmultiplied(255, 255, 255, (85.0 * press_t) as u8);
             let border = Color32::from_rgba_unmultiplied(255, 255, 255, (120.0 * press_t) as u8);
@@ -228,10 +217,8 @@ impl<'a> OverlayButton<'a> {
         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
         crate::ui_helpers::paint_proximity_border(ui, self.rect, theme.accent_amber, pointer_pos, 96.0);
 
-        // 2. Active/pressed icon scaling: scales to 0.95
         let scale = if response.is_pointer_button_down_on() { 0.95 } else { 1.0 };
 
-        // 3. Paint thin-outline Fluent icon or curved skip arrow
         if let Some(forward) = self.curved_skip {
             let num_str = self.number_label.unwrap_or("10");
             crate::shell::paint_curved_skip_arrow(
@@ -258,7 +245,6 @@ impl<'a> OverlayButton<'a> {
                 );
             }
 
-            // 4. Paint number inside circular arrow (Back 10 / Forward 30)
             if let Some(num_str) = self.number_label {
                 ui.painter().text(
                     self.rect.center() + Vec2::new(0.0, 0.5),
@@ -270,7 +256,6 @@ impl<'a> OverlayButton<'a> {
             }
         }
 
-        // 5. Tooltip: small dark rounded label above button after 500ms hover delay, hide immediately on mouse leave
         let tt_delay_t = ui.ctx().animate_bool_with_time(self.id_source.with("tt_delay"), response.hovered(), 0.50);
         if response.hovered() && tt_delay_t >= 0.98 {
             if let Some(tooltip_text) = self.tooltip {
@@ -282,7 +267,6 @@ impl<'a> OverlayButton<'a> {
     }
 }
 
-/// Edge navigation chevron buttons component (bare thin chevrons tight to screen edges).
 pub struct EdgeButton;
 
 impl EdgeButton {
@@ -398,6 +382,9 @@ pub struct PlayerUiState {
     pub panel: Option<PlayerPanel>,
     pub position_preview: Option<f64>,
     pub is_seeking: bool,
+    pub seek_was_playing: bool,
+    pub seek_hold: Option<(f64, Instant)>,
+    pub resume_after_seek_at: Option<Instant>,
     pub bookmarks: Vec<Bookmark>,
     pub bookmark_fingerprint: Option<String>,
     pub volume_popup_open: bool,
@@ -467,6 +454,25 @@ pub struct PlayerUiState {
     pub queue_pinned: bool,
     pub sub_style_override: bool,
     pub sub_text_style: u8,
+    pub view_crop: String,
+    pub timeline_peek: bool,
+    pub ambiance_glow: bool,
+    pub queue_thumbnails: std::collections::HashMap<PathBuf, (egui::TextureId, Option<f64>)>,
+    pub osd_island: Option<(String, String, Instant)>,
+    pub seek_edge_anim: Option<(bool, f64, Instant)>,
+    pub active_skip_prompt_started: Option<(String, Instant)>,
+    pub dismissed_segment_ids: std::collections::HashSet<String>,
+    pub remote_resolutions: Vec<(String, String)>,
+    pub active_remote_resolution_idx: usize,
+    pub player_skin: String,
+    pub mounted_skin_id: String,
+    pub series_data: Option<crate::series_provider::SeriesData>,
+    pub current_subtitle_cue: String,
+    pub preferred_audio_lang: String,
+    pub preferred_sub_lang: String,
+    pub prefers_reduced_motion: bool,
+    pub controller_events: crate::player_controller::PlayerEventTracker,
+    pub episode_thumbnails: std::collections::HashMap<String, egui::TextureId>,
     pub(crate) active_path: Option<PathBuf>,
     pub(crate) last_activity: Instant,
 }
@@ -479,6 +485,9 @@ impl Default for PlayerUiState {
             panel: None,
             position_preview: None,
             is_seeking: false,
+            seek_was_playing: false,
+            seek_hold: None,
+            resume_after_seek_at: None,
             bookmarks: Vec::new(),
             bookmark_fingerprint: None,
             volume_popup_open: false,
@@ -548,6 +557,25 @@ impl Default for PlayerUiState {
             queue_pinned: false,
             sub_style_override: true,
             sub_text_style: 1,
+            view_crop: "auto".to_string(),
+            timeline_peek: true,
+            ambiance_glow: true,
+            queue_thumbnails: std::collections::HashMap::new(),
+            osd_island: None,
+            seek_edge_anim: None,
+            active_skip_prompt_started: None,
+            dismissed_segment_ids: std::collections::HashSet::new(),
+            remote_resolutions: Vec::new(),
+            active_remote_resolution_idx: 0,
+            player_skin: "default".to_string(),
+            mounted_skin_id: String::new(),
+            series_data: None,
+            current_subtitle_cue: String::new(),
+            preferred_audio_lang: String::new(),
+            preferred_sub_lang: String::new(),
+            prefers_reduced_motion: false,
+            controller_events: crate::player_controller::PlayerEventTracker::default(),
+            episode_thumbnails: std::collections::HashMap::new(),
             active_path: None,
             last_activity: Instant::now(),
         }
@@ -569,6 +597,12 @@ pub struct PlayerUiAction {
     pub toggle_auto_next: bool,
     pub skips_delta: u32,
     pub sync_to_trakt: bool,
+    pub audio_device_changed: Option<String>,
+    pub open_cast_picker: bool,
+    pub viewing_settings_dirty: bool,
+    pub switch_remote_resolution: Option<usize>,
+    pub play_item_id: Option<String>,
+    pub report_issue: bool,
 }
 
 fn fmt_time(value: f64) -> Option<String> {
@@ -638,7 +672,6 @@ fn track_title(title: Option<&str>, language: Option<&str>, fallback: &str) -> S
 }
 
 
-/// Paints the window-filling black video stage and player controls from one snapshot.
 #[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut Ui,
@@ -650,8 +683,8 @@ pub fn show(
     error: Option<&str>,
     command_sender: &mut dyn FnMut(PlayerCommand),
 ) -> PlayerUiAction {
-    return crate::cnx_player::show_cnx_player(
-        ui,
+    let requested_skin = state.player_skin.clone();
+    let mut controller = crate::player_controller::PlayerController::new(
         snapshot,
         tokens,
         video_shape,
@@ -659,6 +692,8 @@ pub fn show(
         error,
         command_sender,
     );
+    crate::skins::SkinHost::render(ui, &requested_skin, &mut controller);
+    return controller.finish();
     #[allow(unreachable_code)]
     {
     let mut action = PlayerUiAction::default();
@@ -677,7 +712,6 @@ pub fn show(
         state.skip_toast = None;
     }
 
-    // Auto-skip Intro & Outro segments (from TheIntroDB / web database / manual bookmarks)
     if snapshot.state == PlaybackState::Playing && snapshot.duration_secs > 1.0 && !state.is_seeking {
         let cur_pos = snapshot.position_secs;
         let bookmark_soon = state
@@ -780,7 +814,6 @@ pub fn show(
             || input.key_pressed(egui::Key::PageUp)
             || input.key_pressed(egui::Key::PageDown)
     });
-    // Lock mode: L key is the ONLY active input; all other keyboard & mouse actions are disabled
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::L)) {
         state.locked_mode = !state.locked_mode;
         if state.locked_mode {
@@ -843,10 +876,8 @@ pub fn show(
     let raw_fade_t = ui.ctx().animate_bool_with_time(ui.scope_id().with("overlay_fade"), state.overlays_visible, 0.40);
     let overlay_alpha = raw_fade_t * raw_fade_t * (3.0 - 2.0 * raw_fade_t);
 
-    // Stop text input focus when in player mode so all hotkeys work seamlessly
     ui.memory_mut(|m| m.stop_text_input());
 
-    // Keyboard shortcuts & controls (using consume_key to guarantee detection)
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F) || i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
         let is_fs = ui.input(|i| i.viewport().fullscreen.unwrap_or(state.is_fullscreen));
         state.is_fullscreen = !is_fs;
@@ -912,7 +943,6 @@ pub fn show(
         }
     }
 
-    // CnX ClickGrace: deliberate single-click (Play/Pause after double-click grace window) vs double-click (Fullscreen)
     let canvas_resp = ui.allocate_rect(rect, Sense::click());
     let no_popups = state.panel.is_none() && !state.volume_popup_open && !state.subtitles_popup_open && !state.more_options_open;
     if canvas_resp.double_clicked() && !mouse_over_controls && no_popups {
@@ -938,7 +968,6 @@ pub fn show(
         }
     }
 
-    // Top-right corner hover detection for window controls (0.5s delay)
     let top_right_zone = Rect::from_min_max(
         Pos2::new(rect.right() - 150.0, rect.top()),
         Pos2::new(rect.right(), rect.top() + 45.0),
@@ -988,8 +1017,9 @@ pub fn show(
             Vec2::new(btn_w, btn_h),
         );
 
-        // Minimize button
-        let min_resp = ui.allocate_rect(min_rect, Sense::click());
+        let min_resp = ui
+            .allocate_rect(min_rect, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if min_resp.hovered() {
             ui.painter().rect_filled(
                 min_rect,
@@ -1008,8 +1038,9 @@ pub fn show(
             action.minimize_window = true;
         }
 
-        // Maximize button
-        let max_resp = ui.allocate_rect(max_rect, Sense::click());
+        let max_resp = ui
+            .allocate_rect(max_rect, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if max_resp.hovered() {
             ui.painter().rect_filled(
                 max_rect,
@@ -1037,8 +1068,9 @@ pub fn show(
             action.maximize_window = true;
         }
 
-        // Close button
-        let close_resp = ui.allocate_rect(close_rect, Sense::click());
+        let close_resp = ui
+            .allocate_rect(close_rect, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if close_resp.hovered() {
             ui.painter().rect_filled(
                 close_rect,
@@ -1063,7 +1095,6 @@ pub fn show(
 
     let mut panel_just_opened = false;
     if overlay_alpha > 0.001 {
-        // CnX-style Top Gradient Scrim
         let top_fade_rect = Rect::from_min_max(
             Pos2::new(rect.left(), rect.top()),
             Pos2::new(rect.right(), rect.top() + 84.0),
@@ -1077,7 +1108,6 @@ pub fn show(
         top_mesh.add_triangle(0, 2, 3);
         ui.painter().add(egui::Shape::mesh(top_mesh));
 
-        // Top-left Back button + CnX File Title & Stream Subtitle
         let back_btn_rect = Rect::from_center_size(
             Pos2::new(rect.left() + 30.0, rect.top() + 30.0),
             Vec2::splat(38.0),
@@ -1117,7 +1147,6 @@ pub fn show(
             );
         }
 
-        // CnX Top-Right Quick Actions: PiP, Bookmarks, Lock, Queue
         let top_y = rect.top() + 30.0;
         let top_btn = |ui: &mut Ui, id: &str, cx: f32, icon_name: &str, tip: &str, active: bool| -> egui::Response {
             let b_rect = Rect::from_center_size(Pos2::new(cx, top_y), Vec2::splat(34.0));
@@ -1151,7 +1180,6 @@ pub fn show(
         }
 
         let player_layout = &tokens.skin.player_layout;
-        // Bottom gradient scrim or solid VLC bar
         if player_layout.style == "vlc" {
             let vlc_bar = Rect::from_min_max(
                 Pos2::new(rect.left() + player_layout.bar_margin_x, rect.bottom() - player_layout.bar_height - player_layout.bar_margin_bottom),
@@ -1190,7 +1218,6 @@ pub fn show(
             ui.painter().add(egui::Shape::mesh(fade_mesh));
         }
 
-        // Full width seek line, time labels, and independent left/center/right control groups.
         let has_duration = snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0;
         let max_position = if has_duration {
             snapshot.duration_secs
@@ -1202,7 +1229,6 @@ pub fn show(
             .unwrap_or(snapshot.position_secs)
             .clamp(0.0, max_position);
 
-        // Vertical layout: Seek bar -> Time row -> Button row (skin-aware)
         let is_top_controls = player_layout.controls_position == crate::skin::ControlsPosition::Top;
         let control_y = if is_top_controls {
             rect.top() + 36.0
@@ -1224,7 +1250,6 @@ pub fn show(
             Pos2::new(rect.right() - 16.0, seek_y + 8.0),
         );
 
-        // Filename text: displayed above seek bar when PAUSED or during first 6s of loadup
         let is_paused = snapshot.state != PlaybackState::Playing;
         if is_paused || state.media_banner_start.elapsed() < Duration::from_secs(6) {
             let display_title = snapshot
@@ -1246,7 +1271,6 @@ pub fn show(
             }
         }
 
-        // Seek bar proximity & hover thickening (2px -> 5px track, 14px -> 18px thumb)
         let any_popup_open = state.volume_popup_open
             || state.subtitles_popup_open
             || state.more_options_open
@@ -1292,7 +1316,6 @@ pub fn show(
             }
         }
 
-        // Pointer-capture scrubbing: thumb follows pointer smoothly while dragging
         if has_duration && state.is_seeking {
             if ui.input(|i| i.pointer.primary_down()) {
                 if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
@@ -1323,14 +1346,12 @@ pub fn show(
             Vec2::new(seek_rect.width(), track_h),
         );
 
-        // 1. Unplayed track: 2px line in white at ~40% opacity
         ui.painter().rect_filled(
             track,
             CornerRadius::ZERO,
             Color32::from_white_alpha((102.0 * overlay_alpha) as u8),
         );
 
-        // 2. Hover preview fill: lighter white at ~30% from start to cursor position
         if seek_near && !state.is_seeking {
             if let Some(p) = pointer_position {
                 let hover_frac = ((p.x - seek_rect.left()) / seek_rect.width()).clamp(0.0, 1.0);
@@ -1347,7 +1368,6 @@ pub fn show(
             }
         }
 
-        // 3. Played portion: CnX warm amber/orange
         let scrub_fill_col = if player_layout.style == "default" {
             Color32::from_rgba_unmultiplied(235, 140, 52, (255.0 * overlay_alpha) as u8)
         } else {
@@ -1369,7 +1389,6 @@ pub fn show(
             );
         }
 
-        // 3b. Bookmark / Intro / Outro segments & markers on timeline
         if has_duration {
             for bm in &state.bookmarks {
                 let start_f = (bm.start_secs / snapshot.duration_secs).clamp(0.0, 1.0) as f32;
@@ -1378,6 +1397,7 @@ pub fn show(
                     "intro" => Color32::from_rgba_unmultiplied(6, 182, 212, (235.0 * overlay_alpha) as u8),
                     "credits" | "outro" => Color32::from_rgba_unmultiplied(168, 85, 247, (235.0 * overlay_alpha) as u8),
                     "recap" => Color32::from_rgba_unmultiplied(245, 158, 11, (235.0 * overlay_alpha) as u8),
+                    "preview" => Color32::from_rgba_unmultiplied(56, 189, 248, (235.0 * overlay_alpha) as u8),
                     _ => Color32::from_rgba_unmultiplied(tokens.accent.r(), tokens.accent.g(), tokens.accent.b(), (240.0 * overlay_alpha) as u8),
                 };
                 if let Some(end_secs) = bm.end_secs {
@@ -1403,7 +1423,6 @@ pub fn show(
                 }
             }
 
-            // 3c. Chapter divider notches on timeline
             for ch in &snapshot.chapters {
                 if ch.start_secs > 0.5 && ch.start_secs < snapshot.duration_secs {
                     let ch_f = (ch.start_secs / snapshot.duration_secs).clamp(0.0, 1.0) as f32;
@@ -1416,7 +1435,6 @@ pub fn show(
             }
         }
 
-        // 4. Thumb: smaller blue circle with clean ring
         let knob_ring_col = if player_layout.style == "default" {
             Color32::from_rgba_unmultiplied(56, 152, 255, (255.0 * overlay_alpha) as u8)
         } else {
@@ -1434,7 +1452,6 @@ pub fn show(
             knob_ring_col,
         );
 
-        // 5. Seek bar skimming tooltip: timestamp + active Chapter + Bookmark + preview thumbnail
         state.scrub_hover_time = None;
         if seek_near || state.is_seeking {
             if let Some(pos_pt) = pointer_position {
@@ -1520,7 +1537,6 @@ pub fn show(
             }
         }
 
-        // Time labels: dedicated row directly under the bar, 16px high, never overlapping buttons
         let has_hours = snapshot.duration_secs >= 3600.0;
         let elapsed_str = fmt_time_hms(pos, has_hours);
         let total_str = if has_duration {
@@ -1544,7 +1560,6 @@ pub fn show(
             time_color,
         );
 
-        // --- Left Group: Volume & Subtitles (Image 2) ---
         let volume_icon = if snapshot.muted || snapshot.volume <= 0.0 {
             "transport.volume_mute"
         } else {
@@ -1575,7 +1590,6 @@ pub fn show(
             }
         }
 
-        // Subtitles button (fixed position, no shifting)
         let subs_resp = OverlayButton::bottom_bar(ui.scope_id().with("btn_subs"), subs_btn_rect)
             .icon("transport.subtitles")
             .tooltip("Audio & Subtitles")
@@ -1588,7 +1602,6 @@ pub fn show(
             }
         }
 
-        // --- Floating Volume Popover Card (Image 2: [Speaker] =======●==== 100) ---
         let vol_pop_t = ui.ctx().animate_bool_with_time(ui.scope_id().with("vol_pop_anim"), state.volume_popup_open, 0.15);
         if vol_pop_t > 0.001 {
             let card_w = 236.0;
@@ -1599,7 +1612,6 @@ pub fn show(
                 Pos2::new(rect.left() + 16.0 + card_w, control_y - 18.0 + slide_offset),
             );
 
-            // Dismiss when clicking outside
             if state.volume_popup_open && ui.input(|i| i.pointer.any_click()) {
                 if let Some(pos_pt) = pointer_position {
                     if !card_rect.contains(pos_pt) && !vol_btn_rect.contains(pos_pt) {
@@ -1622,7 +1634,6 @@ pub fn show(
                         egui::StrokeKind::Inside,
                     );
 
-                    // 1. Speaker mute toggle button on left
                     let spk_rect = Rect::from_center_size(
                         Pos2::new(card_rect.left() + 24.0, card_rect.center().y),
                         Vec2::splat(32.0),
@@ -1651,7 +1662,6 @@ pub fn show(
                         });
                     }
 
-                    // 2. Horizontal purple slider track
                     let s_left = spk_rect.right() + 12.0;
                     let s_right = card_rect.right() - 46.0;
                     let s_w = (s_right - s_left).max(10.0);
@@ -1702,12 +1712,10 @@ pub fn show(
                         );
                     }
 
-                    // Circle thumb
                     let knob_pos = Pos2::new(s_left + s_w * vol_frac, track_y);
                     card_ui.painter().circle_filled(knob_pos, 6.5, Color32::from_rgb(177, 70, 194));
                     card_ui.painter().circle_stroke(knob_pos, 6.5, Stroke::new(1.0, Color32::from_rgb(32, 32, 32)));
 
-                    // 3. Volume number on right
                     let vol_str = format!("{:.0}", current_vol);
                     card_ui.painter().text(
                         Pos2::new(card_rect.right() - 24.0, track_y),
@@ -1719,7 +1727,6 @@ pub fn show(
                 });
         }
 
-        // --- CnX-style Subtitles & Audio Popover ---
         let subs_slide_t = ui.ctx().animate_bool_with_time(ui.scope_id().with("subs_slide_anim"), state.subtitles_popup_open, 0.15);
         if subs_slide_t > 0.001 {
             let subs_pop_w = 580.0_f32.min((rect.width() - 32.0).max(340.0));
@@ -1759,7 +1766,6 @@ pub fn show(
                             ui.set_width(subs_pop_w - 32.0);
                             ui.set_max_height(subs_pop_h - 32.0);
 
-                            // Top Header: Subtitles | Audio tabs + Reset + Close
                             ui.horizontal(|ui| {
                                 egui::Frame::new()
                                     .fill(Color32::from_rgb(30, 26, 22))
@@ -1835,9 +1841,7 @@ pub fn show(
 
                             egui::ScrollArea::vertical().max_height(subs_pop_h - 108.0).show(ui, |ui| {
                                 if state.tracks_popover_tab == 0 {
-                                    // 2-Column Audio Layout (CnX Screenshot 3)
                                     ui.columns(2, |cols| {
-                                        // Left Column: Audio track
                                         cols[0].label(RichText::new("Audio track").size(12.0).color(cnx_muted));
                                         cols[0].add_space(8.0);
                                         let audio_tracks: Vec<_> = snapshot.tracks.iter().filter(|t| t.kind == "audio").collect();
@@ -1860,7 +1864,6 @@ pub fn show(
                                             cols[0].add_space(6.0);
                                         }
 
-                                        // Right Column: Delay, 10-band Equaliser, Boost, Downmix
                                         let rui = &mut cols[1];
                                         rui.horizontal(|ui| {
                                             ui.label(RichText::new("Audio delay").size(12.0).color(Color32::from_gray(235)));
@@ -1877,7 +1880,6 @@ pub fn show(
                                         });
                                         rui.add_space(10.0);
 
-                                        // Equaliser header + preset chips
                                         rui.label(RichText::new("Equaliser").size(12.0).color(cnx_muted));
                                         rui.add_space(4.0);
                                         rui.horizontal_wrapped(|ui| {
@@ -1904,7 +1906,6 @@ pub fn show(
                                         });
                                         rui.add_space(8.0);
 
-                                        // 10-Band Visual Equaliser (32..16K)
                                         let band_labels = ["32", "64", "125", "250", "500", "1K", "2K", "4K", "8K", "16K"];
                                         let eq_h = 84.0_f32;
                                         let mut eq_changed = false;
@@ -1980,9 +1981,7 @@ pub fn show(
                                         });
                                     });
                                 } else {
-                                    // 2-Column Subtitles + Sub Look Layout
                                     ui.columns(2, |cols| {
-                                        // Left Column: Subtitle tracks + External
                                         cols[0].label(RichText::new("Subtitle track").size(12.0).color(cnx_muted));
                                         cols[0].add_space(6.0);
                                         let sub_tracks: Vec<_> = snapshot.tracks.iter().filter(|t| t.kind == "sub").collect();
@@ -2023,7 +2022,6 @@ pub fn show(
                                             state.subtitles_popup_open = false;
                                         }
 
-                                        // Right Column: Sub Delay + Sub Look
                                         let rui = &mut cols[1];
                                         rui.horizontal(|ui| {
                                             ui.label(RichText::new("Subtitle delay").size(12.0).color(Color32::from_gray(235)));
@@ -2113,7 +2111,6 @@ pub fn show(
                 });
         }
 
-        // --- Transport Group (Centered by default/Netflix, or Left-aligned for VLC) ---
         let transport_center_x = match player_layout.transport_align {
             crate::skin::TransportAlign::Left => rect.left() + 198.0,
             crate::skin::TransportAlign::Center => rect.center().x,
@@ -2133,7 +2130,6 @@ pub fn show(
                 btn_size,
             );
 
-            // 1. Skip back button
             let skip_lbl = (skip_step as u32).to_string();
             let left_resp = OverlayButton::transport(ui.scope_id().with("transport_rewind"), left_btn_rect)
                 .curved_skip(false)
@@ -2147,7 +2143,6 @@ pub fn show(
                 });
             }
 
-            // 2. Play / Pause button (skin-aware styling)
             match player_layout.play_button_style {
                 crate::skin::PlayButtonStyle::CircleAccent => {
                     ui.painter().circle_filled(play_btn_rect.center(), 20.0, tokens.accent);
@@ -2174,7 +2169,6 @@ pub fn show(
                 });
             }
 
-            // 3. Skip forward button
             let right_resp = OverlayButton::transport(ui.scope_id().with("transport_forward"), right_btn_rect)
                 .curved_skip(true)
                 .number_label(&skip_lbl)
@@ -2188,8 +2182,6 @@ pub fn show(
             }
         }
 
-        // --- Right Group: Mini view, Exit fullscreen, More (...) ---
-        // Flush with 16px right padding, no pencil button
         let hud_btn = |ui: &mut Ui, id_str: &str, center_x_pos: f32, icon_id: &str, tooltip: &str| -> egui::Response {
             let btn_rect = Rect::from_center_size(Pos2::new(center_x_pos, control_y), Vec2::splat(40.0));
             OverlayButton::bottom_bar(ui.scope_id().with(id_str), btn_rect)
@@ -2199,7 +2191,6 @@ pub fn show(
                 .show(ui, theme, icons)
         };
 
-        // 4. Lock mode button (L) + skin-specific quick pills (Auto-Next, HDR Boost, Speed)
         if player_layout.style == "youtube" || player_layout.style == "netflix" {
             let speed_btn_rect = Rect::from_center_size(Pos2::new(rect.right() - 240.0, control_y), Vec2::splat(40.0));
             if OverlayButton::bottom_bar(ui.scope_id().with("hud_speed_quick"), speed_btn_rect)
@@ -2216,7 +2207,6 @@ pub fn show(
                     Some(PlayerPanel::Speed)
                 };
             }
-            // Auto-Next pill
             let auto_rect = Rect::from_center_size(Pos2::new(rect.right() - 306.0, control_y), Vec2::new(72.0, 24.0));
             let auto_resp = ui.allocate_rect(auto_rect, Sense::click());
             if auto_resp.hovered() {
@@ -2240,7 +2230,6 @@ pub fn show(
                 state.auto_next = !state.auto_next;
                 action.toggle_auto_next = true;
             }
-            // HDR Boost availability pill
             let hdr_rect = Rect::from_center_size(Pos2::new(rect.right() - 384.0, control_y), Vec2::new(70.0, 24.0));
             let hdr_resp = ui.allocate_rect(hdr_rect, Sense::click()).on_hover_text(if snapshot.is_hdr {
                 "HDR stream detected — click to toggle HDR Boost"
@@ -2284,7 +2273,6 @@ pub fn show(
                 });
             }
         }
-        // CnX Bottom-Right Group: [More ...] [Bookmarks] [Subtitles/Audio] [Viewing options] [Fullscreen]
         let more_btn_rect = Rect::from_center_size(Pos2::new(rect.right() - 200.0, control_y), Vec2::splat(40.0));
         let more_resp = OverlayButton::bottom_bar(ui.scope_id().with("hud_more"), more_btn_rect)
             .icon("action.dots_horizontal")
@@ -2311,7 +2299,6 @@ pub fn show(
             }
         }
 
-        // Viewing options (highlighted in CnX orange circle when open)
         let view_btn_rect = Rect::from_center_size(Pos2::new(rect.right() - 74.0, control_y), Vec2::splat(36.0));
         if state.panel == Some(PlayerPanel::Viewing) {
             ui.painter().circle_filled(view_btn_rect.center(), 17.0, Color32::from_rgb(235, 140, 52));
@@ -2328,7 +2315,6 @@ pub fn show(
             panel_just_opened = true;
         }
 
-        // Fullscreen toggle button
         let is_fs = ui.input(|i| i.viewport().fullscreen.unwrap_or(state.is_fullscreen));
         let fs_icon = if is_fs { "transport.exit_fullscreen" } else { "transport.fullscreen" };
         let fs_tooltip = if is_fs { "Exit fullscreen" } else { "Fullscreen (F)" };
@@ -2337,7 +2323,6 @@ pub fn show(
             action.toggle_fullscreen = Some(state.is_fullscreen);
         }
 
-        // More options popup (containing Zoom to fill, Audio only, Bookmarks, Queue)
         if state.more_options_open {
             let is_yt_settings = player_layout.popup_style == crate::skin::PopupStyle::YoutubeSettings;
             let more_pop_w = if is_yt_settings { 235.0 } else { 195.0 };
@@ -2449,7 +2434,6 @@ pub fn show(
         }
     }
 
-    // --- Side Chevrons (visible only when there is a previous/next item in queue) ---
     if tokens.skin.player_layout.show_edge_arrows {
         let has_prev = snapshot.queue.len() > 1
             && (snapshot.queue_index > 0
@@ -2814,7 +2798,6 @@ pub fn show(
                                 if changed {
                                     state.picture_dirty = true;
                                     let is_dragging = state.active_picture_drag.is_some();
-                                    // Live 1-frame update (throttled 50ms while paused on the single frame)
                                     if !is_dragging
                                         || state.last_picture_send.elapsed()
                                             >= std::time::Duration::from_millis(50)
@@ -2850,7 +2833,6 @@ pub fn show(
                                 let mut pic_changed = false;
                                 let mut tm_changed = false;
 
-                                // Header
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
                                         ui.label(RichText::new("Viewing options").size(16.0).strong().color(Color32::WHITE));
@@ -2906,7 +2888,6 @@ pub fn show(
                                 });
                                 ui.add_space(10.0);
 
-                                // 4-tab bar: Video | Playback | Chapters | Info
                                 egui::Frame::new()
                                     .fill(Color32::from_rgb(30, 26, 22))
                                     .stroke(Stroke::new(1.0, cnx_border))
@@ -2939,7 +2920,6 @@ pub fn show(
                                 egui::ScrollArea::vertical().max_height(395.0).show(ui, |ui| {
                                     match state.viewing_tab {
                                         0 => {
-                                            // Preset row
                                             ui.horizontal(|ui| {
                                                 ui.label(RichText::new("Preset").size(12.0).color(cnx_muted));
                                                 if snapshot.is_10bit || snapshot.is_hdr || snapshot.is_dolby_vision {
@@ -2982,7 +2962,6 @@ pub fn show(
                                             });
                                             ui.add_space(12.0);
 
-                                            // 2-column sliders: Brightness / Contrast, Saturation / Gamma, Hue
                                             ui.columns(2, |cols| {
                                                 for (col_idx, name, val) in [
                                                     (0usize, "Brightness", &mut state.picture_lighting),
@@ -3133,7 +3112,6 @@ pub fn show(
                                             });
                                         }
                                         1 => {
-                                            // Playback tab: Speed, Aspect Ratio, A-B Loop
                                             ui.label(RichText::new("Playback speed").size(12.5).strong().color(Color32::WHITE));
                                             ui.add_space(6.0);
                                             ui.horizontal(|ui| {
@@ -3191,7 +3169,6 @@ pub fn show(
                                             });
                                         }
                                         2 => {
-                                            // Chapters tab
                                             if snapshot.chapters.is_empty() {
                                                 ui.label(RichText::new("No chapters found in this media.").size(12.5).color(cnx_muted));
                                             } else {
@@ -3211,7 +3188,6 @@ pub fn show(
                                             }
                                         }
                                         _ => {
-                                            // Info tab (CnX Screenshot 4)
                                             let fname = snapshot.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "—".into());
                                             let loc = snapshot.path.as_ref().and_then(|p| p.parent()).map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|| "—".into());
                                             let size_str = if snapshot.file_size_bytes > 0 {
@@ -3441,7 +3417,6 @@ pub fn show(
                                             );
                                         }
 
-                                        // Left: Index number
                                         let idx_rect = Rect::from_min_size(row_rect.min + Vec2::new(10.0, 12.0), Vec2::new(24.0, 20.0));
                                         ui.painter().text(
                                             idx_rect.center(),
@@ -3451,7 +3426,6 @@ pub fn show(
                                             if current { Color32::from_rgb(245, 174, 108) } else { Color32::from_rgb(172, 162, 150) },
                                         );
 
-                                        // Right side buttons
                                         let mut btn_right = row_rect.right() - 8.0;
                                         if !current {
                                             let play_rect = Rect::from_center_size(Pos2::new(btn_right - 22.0, row_rect.center().y), Vec2::new(44.0, 26.0));
@@ -3514,7 +3488,6 @@ pub fn show(
                                             btn_right -= 28.0;
                                         }
 
-                                        // Title text: Single line with ellipsis inside remaining space
                                         let text_left = row_rect.min.x + 38.0;
                                         let text_max_w = (btn_right - text_left - 8.0).max(40.0);
                                         let title_font = FontId::proportional(12.5);
@@ -3603,7 +3576,9 @@ pub fn show(
                                                 let cat = state.new_bookmark_category.clone();
                                                 let cat_label = match cat.as_str() {
                                                     "intro" => "Intro",
+                                                    "recap" => "Recap",
                                                     "credits" => "Outro",
+                                                    "preview" => "Preview",
                                                     "scene" => "Scene",
                                                     _ => "Bookmark",
                                                 };
@@ -3626,13 +3601,14 @@ pub fn show(
                                     });
                                 });
                                 ui.add_space(6.0);
-                                // Category filter pills & add-category selector
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                                     for (cat_id, label) in [
                                         ("all", "All"),
                                         ("intro", "Intro"),
+                                        ("recap", "Recap"),
                                         ("credits", "Outro"),
+                                        ("preview", "Preview"),
                                         ("scene", "Scene"),
                                         ("custom", "Custom"),
                                     ] {
@@ -3681,6 +3657,7 @@ pub fn show(
                                     .max_height(bookmark_height)
                                     .show(ui, |ui| {
                                     let mut remove = Vec::new();
+                                    let mut set_end_targets: Vec<(String, f64)> = Vec::new();
                                     for bookmark in &filtered_bookmarks {
                                         let row_w = ui.available_width();
                                         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 46.0), Sense::hover());
@@ -3688,6 +3665,8 @@ pub fn show(
                                         let cat_col = match cat_lower.as_str() {
                                             "intro" => Color32::from_rgb(6, 182, 212),
                                             "credits" | "outro" => Color32::from_rgb(168, 85, 247),
+                                            "recap" => Color32::from_rgb(245, 158, 11),
+                                            "preview" => Color32::from_rgb(56, 189, 248),
                                             "scene" => Color32::from_rgb(245, 158, 11),
                                             _ => tokens.accent,
                                         };
@@ -3698,14 +3677,12 @@ pub fn show(
                                             Stroke::new(1.0, Color32::from_white_alpha(30)),
                                             egui::StrokeKind::Inside,
                                         );
-                                        // Left accent stripe
                                         ui.painter().rect_filled(
                                             Rect::from_min_size(row_rect.min, Vec2::new(3.0, row_rect.height())),
                                             CornerRadius::same(2),
                                             cat_col,
                                         );
 
-                                        // Left: Timestamp Jump Pill button
                                         let stamp_str = if let Some(end_s) = bookmark.end_secs {
                                             format!(
                                                 "{}-{}",
@@ -3741,7 +3718,6 @@ pub fn show(
                                             });
                                         }
 
-                                        // Delete button on far right
                                         let del_rect = Rect::from_center_size(Pos2::new(row_rect.right() - 18.0, row_rect.center().y), Vec2::splat(24.0));
                                         let del_resp = ui.interact(del_rect, ui.scope_id().with(("bm_del", &bookmark.id)), Sense::click());
                                         if del_resp.hovered() {
@@ -3759,9 +3735,49 @@ pub fn show(
                                             remove.push(bookmark.id.clone());
                                         }
 
-                                        // Title in between
+                                        let is_segment_cat = matches!(
+                                            cat_lower.as_str(),
+                                            "intro" | "recap" | "credits" | "outro" | "preview"
+                                        );
+                                        let can_set_end = is_segment_cat
+                                            && bookmark.end_secs.is_none()
+                                            && snapshot.position_secs > bookmark.start_secs + 1.0;
+                                        let mut content_right = del_rect.left() - 8.0;
+                                        if can_set_end {
+                                            let end_rect = Rect::from_center_size(
+                                                Pos2::new(del_rect.left() - 32.0, row_rect.center().y),
+                                                Vec2::new(54.0, 22.0),
+                                            );
+                                            let end_resp = ui.interact(
+                                                end_rect,
+                                                ui.scope_id().with(("bm_set_end", &bookmark.id)),
+                                                Sense::click(),
+                                            );
+                                            if end_resp.hovered() {
+                                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                            }
+                                            ui.painter().rect(
+                                                end_rect,
+                                                CornerRadius::same(4),
+                                                if end_resp.hovered() { cat_col } else { Color32::from_white_alpha(18) },
+                                                Stroke::new(1.0, cat_col),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                            ui.painter().text(
+                                                end_rect.center(),
+                                                Align2::CENTER_CENTER,
+                                                "Set End",
+                                                FontId::proportional(10.5),
+                                                Color32::WHITE,
+                                            );
+                                            if end_resp.clicked() {
+                                                set_end_targets.push((bookmark.id.clone(), snapshot.position_secs));
+                                            }
+                                            content_right = end_rect.left() - 6.0;
+                                        }
+
                                         let text_left = stamp_rect.right() + 10.0;
-                                        let text_max_w = (del_rect.left() - text_left - 8.0).max(40.0);
+                                        let text_max_w = (content_right - text_left).max(40.0);
                                         let mut job = egui::text::LayoutJob::single_section(
                                             bookmark.title.clone(),
                                             egui::TextFormat {
@@ -3781,6 +3797,14 @@ pub fn show(
                                         );
 
                                         ui.add_space(6.0);
+                                    }
+                                    if !set_end_targets.is_empty() {
+                                        for (bm_id, end_val) in set_end_targets {
+                                            if let Some(bm) = state.bookmarks.iter_mut().find(|b| b.id == bm_id) {
+                                                bm.end_secs = Some(end_val);
+                                                action.bookmarks_added.push(bm.clone());
+                                            }
+                                        }
                                     }
                                     if !remove.is_empty() {
                                         state.bookmarks.retain(|bookmark| !remove.contains(&bookmark.id));
@@ -3917,18 +3941,15 @@ mod tests {
     #[test]
     fn test_movies_and_tv_theme_parameters() {
         let theme = Theme::default();
-        // 1. Sharp corners / soft round
         assert_eq!(theme.corner_radius, 4.0);
 
-        // 2. Transport & edge button sizes (40x40 hit areas)
         assert_eq!(theme.transport_button_size, Vec2::new(40.0, 40.0));
         assert_eq!(theme.bottom_button_size, Vec2::new(40.0, 40.0));
         assert_eq!(theme.edge_button_size, Vec2::new(30.0, 100.0));
 
-        // 3. Rest vs Hover vs Pressed colors
         assert_eq!(theme.overlay_fill_rest, Color32::TRANSPARENT);
-        assert_eq!(theme.overlay_fill_hover, Color32::from_rgba_unmultiplied(255, 255, 255, 31)); // 0.12
-        assert_eq!(theme.overlay_fill_pressed, Color32::from_rgba_unmultiplied(255, 255, 255, 56)); // 0.22
+        assert_eq!(theme.overlay_fill_hover, Color32::from_rgba_unmultiplied(255, 255, 255, 31));
+        assert_eq!(theme.overlay_fill_pressed, Color32::from_rgba_unmultiplied(255, 255, 255, 56));
         assert_eq!(theme.overlay_border_rest_transport, Color32::TRANSPARENT);
         assert_eq!(theme.overlay_border_rest_edge, Color32::TRANSPARENT);
         assert_eq!(theme.overlay_border_rest_bar, Color32::TRANSPARENT);
@@ -3936,14 +3957,12 @@ mod tests {
         assert_eq!(theme.overlay_border_width, 0.0);
         assert_eq!(theme.overlay_transition_ms, 120.0);
 
-        // 4. Icons
         assert_eq!(theme.overlay_icon_color, Color32::WHITE);
         assert_eq!(theme.overlay_icon_stroke, 1.5);
         assert_eq!(theme.transport_icon_size, 24.0);
         assert_eq!(theme.transport_number_font_size, 8.5);
         assert_eq!(theme.bottom_icon_size, 20.0);
 
-        // 5. Tooltip
         assert_eq!(theme.tooltip_fill, Color32::from_rgba_unmultiplied(32, 32, 32, 242));
         assert_eq!(theme.tooltip_border_width, 1.0);
         assert_eq!(theme.tooltip_text_color, Color32::WHITE);
@@ -3952,10 +3971,9 @@ mod tests {
         assert_eq!(theme.tooltip_gap, 6.0);
         assert_eq!(theme.tooltip_shadow_color, Color32::from_rgba_unmultiplied(0, 0, 0, 102));
 
-        // 6. Bottom bar gradient
         assert_eq!(theme.bottom_bar_gradient_height, 160.0);
         assert_eq!(theme.bottom_bar_gradient_top, Color32::TRANSPARENT);
-        assert_eq!(theme.bottom_bar_gradient_bottom, Color32::from_rgba_unmultiplied(0, 0, 0, 166)); // 0.65
+        assert_eq!(theme.bottom_bar_gradient_bottom, Color32::from_rgba_unmultiplied(0, 0, 0, 166));
     }
 
     #[test]
@@ -3987,7 +4005,7 @@ mod tests {
         let theme = Theme::default();
         let center_x = 960.0;
         let control_y = 1045.0;
-        let btn_size = theme.transport_button_size; // 40x40
+        let btn_size = theme.transport_button_size;
 
         let left_rect = Rect::from_center_size(Pos2::new(center_x - 48.0, control_y), btn_size);
         let play_rect = Rect::from_center_size(Pos2::new(center_x, control_y), btn_size);
@@ -4009,14 +4027,11 @@ mod tests {
         let time_y = win_height - 58.0;
         let seek_y = win_height - 74.0;
 
-        let time_row_bottom = time_y + 14.0; // time labels height ~14px
-        let button_row_top = control_y - 20.0; // 40px buttons centered at control_y
+        let time_row_bottom = time_y + 14.0;
+        let button_row_top = control_y - 20.0;
 
-        // Time labels must never overlap buttons below
         assert!(time_row_bottom <= button_row_top, "Time labels ({time_row_bottom}) must not overlap button row ({button_row_top})");
-        // Seek bar sits clearly above time row
         assert!(seek_y < time_y, "Seek bar must sit above time row");
-        // Controls hug the bottom edge with no large dead space
         let button_row_bottom = control_y + 20.0;
         assert_eq!(button_row_bottom, win_height - 4.0);
     }
@@ -4028,9 +4043,9 @@ mod tests {
         let btn_size = 40.0;
         let gap = 12.0;
 
-        let more_x = win_width - right_pad - btn_size * 0.5; // 1920 - 16 - 20 = 1884.0
-        let fs_x = more_x - btn_size - gap; // 1884 - 40 - 12 = 1832.0
-        let pip_x = fs_x - btn_size - gap; // 1832 - 40 - 12 = 1780.0
+        let more_x = win_width - right_pad - btn_size * 0.5;
+        let fs_x = more_x - btn_size - gap;
+        let pip_x = fs_x - btn_size - gap;
 
         assert_eq!(more_x, 1920.0 - 36.0);
         assert_eq!(fs_x, 1920.0 - 88.0);
@@ -4043,8 +4058,8 @@ mod tests {
         let btn_size = 40.0;
         let gap = 8.0;
 
-        let vol_x = left_pad + btn_size * 0.5; // 16 + 20 = 36.0
-        let subs_x = vol_x + btn_size + gap; // 36 + 40 + 8 = 84.0
+        let vol_x = left_pad + btn_size * 0.5;
+        let subs_x = vol_x + btn_size + gap;
 
         assert_eq!(vol_x, 36.0);
         assert_eq!(subs_x, 84.0);

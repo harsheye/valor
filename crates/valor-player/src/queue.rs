@@ -1,9 +1,7 @@
-//! Provides DB-free queue traversal and mutation for playback items.
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Represents one playable item in a queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueueItem {
     pub id: String,
@@ -13,7 +11,6 @@ pub struct QueueItem {
     pub duration_secs: Option<u64>,
 }
 
-/// Selects how the queue advances at its end.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepeatMode {
     #[default]
@@ -22,7 +19,6 @@ pub enum RepeatMode {
     All,
 }
 
-/// Stores queue entries and the stable current item identity.
 #[derive(Debug, Clone, Default)]
 pub struct PlaybackQueue {
     pub items: Vec<QueueItem>,
@@ -34,7 +30,6 @@ pub struct PlaybackQueue {
 }
 
 impl PlaybackQueue {
-    /// Replaces queue entries and selects the requested starting position.
     pub fn replace(&mut self, items: Vec<QueueItem>, start_index: usize) {
         self.items = items;
         self.shuffle_order = (0..self.items.len()).collect();
@@ -42,14 +37,12 @@ impl PlaybackQueue {
         self.current_id = self.items.get(self.cursor).map(|item| item.id.clone());
     }
 
-    /// Returns the active queue item, if one is selected.
     pub fn current(&self) -> Option<&QueueItem> {
         self.current_id
             .as_ref()
             .and_then(|id| self.items.iter().find(|item| &item.id == id))
     }
 
-    /// Advances to the next item and returns its path.
     pub fn advance_next(&mut self) -> Option<PathBuf> {
         if self.items.is_empty() {
             return None;
@@ -70,7 +63,6 @@ impl PlaybackQueue {
         self.current().map(|item| item.path.clone())
     }
 
-    /// Moves to the previous item, wrapping only when repeat-all is active.
     pub fn advance_previous(&mut self) -> Option<PathBuf> {
         if self.items.is_empty() {
             return None;
@@ -87,7 +79,6 @@ impl PlaybackQueue {
         self.current().map(|item| item.path.clone())
     }
 
-    /// Selects an item by its current display index.
     pub fn jump_to(&mut self, index: usize) -> Option<PathBuf> {
         if index >= self.items.len() {
             return None;
@@ -149,7 +140,6 @@ impl PlaybackQueue {
         }
     }
 
-    /// Appends an item to the end of the queue without interrupting playback.
     pub fn enqueue(&mut self, item: QueueItem) {
         let new_index = self.items.len();
         let was_empty = self.items.is_empty();
@@ -161,7 +151,6 @@ impl PlaybackQueue {
         }
     }
 
-    /// Removes all items except the currently playing one.
     pub fn clear_upcoming(&mut self) {
         if let Some(current) = self.current().cloned() {
             self.items = vec![current];
@@ -175,7 +164,6 @@ impl PlaybackQueue {
         }
     }
 
-    /// Inserts an item immediately after the active queue item.
     pub fn queue_next(&mut self, item: QueueItem) {
         let index = self
             .current_id
@@ -186,7 +174,6 @@ impl PlaybackQueue {
         self.shuffle_order = (0..self.items.len()).collect();
     }
 
-    /// Removes an item while preserving the selected identity when possible.
     pub fn remove(&mut self, id: &str) -> Option<PathBuf> {
         let index = self.items.iter().position(|item| item.id == id)?;
         let was_current = self.current_id.as_deref() == Some(id);

@@ -19,7 +19,6 @@ pub fn get_user_identifier() -> String {
 }
 
 fn md5_hash(bytes: &[u8]) -> u64 {
-    // Simple deterministic hash for username without extra crypto dependencies
     let mut h = 0xcbf29ce484222325u64;
     for b in bytes {
         h ^= *b as u64;
@@ -51,8 +50,6 @@ pub fn get_ipc_pipe_name() -> String {
     }
 }
 
-/// Validates and canonicalizes a path string.
-/// Rejects empty strings, non-existent paths, and paths that are not regular files or directories.
 pub fn validate_and_canonicalize_path<P: AsRef<Path>>(raw_path: P) -> Result<PathBuf, String> {
     let p = raw_path.as_ref();
     let s = p.to_string_lossy();
@@ -76,10 +73,61 @@ pub fn validate_and_canonicalize_path<P: AsRef<Path>>(raw_path: P) -> Result<Pat
         ));
     }
 
-    Ok(canonical)
+    Ok(valor_core::path_utils::normalize_path(&canonical))
 }
 
-/// Validates that an IPC payload does not exceed the 64KB security threshold.
+fn decode_file_uri_arg(arg: &str) -> String {
+    let raw = if let Some(rest) = arg.strip_prefix("file:///") {
+        rest
+    } else if let Some(rest) = arg.strip_prefix("file://") {
+        rest
+    } else {
+        return arg.to_string();
+    };
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn extract_launch_paths(args: &[String]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].trim();
+        if matches!(arg, "--width" | "--height" | "--scale") {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        let cleaned = decode_file_uri_arg(arg);
+        if let Ok(canon) = validate_and_canonicalize_path(&cleaned) {
+            if !paths.contains(&canon) {
+                paths.push(canon);
+            }
+        }
+        i += 1;
+    }
+    paths
+}
+
 pub fn validate_ipc_payload_size(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() > 65536 {
         Err(format!(
@@ -91,20 +139,15 @@ pub fn validate_ipc_payload_size(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-/// Attempts to forward arguments to an existing running Valor instance.
-/// Returns Ok(true) if successfully connected and forwarded (caller should exit).
-/// Returns Ok(false) if no server is running (caller should become server).
 pub fn try_forward_to_existing_instance(args: &[String]) -> Result<bool, String> {
     if args.is_empty() || args[0] == "--bench" {
         return Ok(false);
     }
 
-    let mut valid_paths: Vec<String> = Vec::new();
-    for arg in args {
-        if let Ok(canon) = validate_and_canonicalize_path(arg) {
-            valid_paths.push(canon.to_string_lossy().to_string());
-        }
-    }
+    let valid_paths: Vec<String> = extract_launch_paths(args)
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
 
     if valid_paths.is_empty() {
         return Ok(false);
@@ -204,7 +247,6 @@ pub fn try_forward_to_existing_instance(args: &[String]) -> Result<bool, String>
     }
 }
 
-/// Starts the single-instance IPC server on the per-user pipe/socket.
 pub fn start_single_instance_ipc_server() -> Receiver<PathBuf> {
     let (tx, rx) = channel();
 
@@ -250,7 +292,6 @@ fn run_windows_named_pipe_server(pipe_name: &str, tx: Sender<PathBuf>) {
         pipe_name
     );
 
-    // Build explicit DACL granting access solely to current user / owner rights
     let mut p_sd = PSECURITY_DESCRIPTOR::default();
     let mut sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -277,8 +318,6 @@ fn run_windows_named_pipe_server(pipe_name: &str, tx: Sender<PathBuf>) {
         None
     };
 
-    // FILE_FLAG_FIRST_PIPE_INSTANCE = 0x00080000 (prevents pipe squatting)
-    // PIPE_ACCESS_DUPLEX = 0x00000003
     let open_mode = FILE_FLAGS_AND_ATTRIBUTES(0x00000003 | 0x00080000);
     let pipe_mode =
         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
@@ -289,7 +328,7 @@ fn run_windows_named_pipe_server(pipe_name: &str, tx: Sender<PathBuf>) {
                 windows::core::PCWSTR(wide.as_ptr()),
                 open_mode,
                 pipe_mode,
-                1, // strictly 1 instance max
+                1,
                 65536,
                 65536,
                 0,
@@ -305,7 +344,6 @@ fn run_windows_named_pipe_server(pipe_name: &str, tx: Sender<PathBuf>) {
 
             let connected = ConnectNamedPipe(h, None);
             if connected.is_ok() {
-                // Buffer capped strictly to 64KB (65536 bytes)
                 let mut buffer = [0u8; 65536];
                 let mut bytes_read = 0u32;
                 if ReadFile(h, Some(&mut buffer), Some(&mut bytes_read), None).is_ok()
@@ -374,9 +412,305 @@ fn run_unix_socket_server(sock_path: &str, tx: Sender<PathBuf>) {
     }
 }
 
+const SUPPORTED_MEDIA_EXTENSIONS: &[&str] = &[
+    ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".mts", ".m2ts",
+    ".mpg", ".mpeg", ".3gp", ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus",
+];
+
+pub fn format_open_command(exe_path: &Path) -> String {
+    let norm = valor_core::path_utils::normalize_path(exe_path);
+    format!("\"{}\" \"%1\"", norm.to_string_lossy())
+}
+
+pub fn should_replace_valor_exe_command(existing_cmd: Option<&str>) -> bool {
+    let Some(cmd) = existing_cmd else {
+        return true;
+    };
+    let lower = cmd.to_ascii_lowercase();
+    if lower.contains("valor-reference") || lower.contains("valor-embed") || lower.contains("start.bat") {
+        return true;
+    }
+    let trimmed = cmd.trim();
+    let exe_part = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    };
+    if exe_part.is_empty() {
+        return true;
+    }
+    !Path::new(exe_part).is_file()
+}
+
+#[cfg(windows)]
+pub fn register_windows_file_associations(force_notify: bool) -> Result<bool, String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    use windows::Win32::UI::Shell::{SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST};
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn read_reg_sz(subkey: &str, value_name: Option<&str>) -> Option<String> {
+        let wide_sub = to_wide(subkey);
+        let wide_val = value_name.map(to_wide);
+        unsafe {
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide_sub.as_ptr()),
+                0,
+                KEY_QUERY_VALUE,
+                &mut hkey,
+            )
+            .is_err()
+            {
+                return None;
+            }
+            let mut size = 0u32;
+            let val_ptr = wide_val
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+            let q1 = RegQueryValueExW(hkey, val_ptr, None, None, None, Some(&mut size));
+            if q1.is_err() || !(2..=16384).contains(&size) {
+                let _ = RegCloseKey(hkey);
+                return None;
+            }
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            let mut actual_size = size;
+            let q2 = RegQueryValueExW(
+                hkey,
+                val_ptr,
+                None,
+                None,
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut actual_size),
+            );
+            let _ = RegCloseKey(hkey);
+            if q2.is_err() {
+                return None;
+            }
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        }
+    }
+
+    fn write_reg_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<bool, String> {
+        if let Some(existing) = read_reg_sz(subkey, value_name) {
+            if existing == data {
+                return Ok(false);
+            }
+        }
+        let wide_sub = to_wide(subkey);
+        let wide_val = value_name.map(to_wide);
+        let wide_data = to_wide(data);
+        unsafe {
+            let mut hkey = HKEY::default();
+            let err = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(wide_sub.as_ptr()),
+                0,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            );
+            if err.is_err() {
+                return Err(format!("Failed to open/create registry key {subkey}"));
+            }
+            let val_ptr = wide_val
+                .as_ref()
+                .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+            let byte_slice = std::slice::from_raw_parts(
+                wide_data.as_ptr() as *const u8,
+                wide_data.len() * std::mem::size_of::<u16>(),
+            );
+            let res = RegSetValueExW(hkey, val_ptr, 0, REG_SZ, Some(byte_slice));
+            let _ = RegCloseKey(hkey);
+            if res.is_err() {
+                return Err(format!("Failed to write registry value under {subkey}"));
+            }
+        }
+        Ok(true)
+    }
+
+    let raw_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let exe_path = valor_core::path_utils::normalize_path(&raw_exe);
+    let exe_lower = exe_path.to_string_lossy().to_ascii_lowercase();
+    if !force_notify && (exe_lower.contains("\\deps\\") || exe_lower.contains("/deps/")) {
+        return Ok(false);
+    }
+
+    let exe_str = exe_path.to_string_lossy().to_string();
+    let cmd_str = format_open_command(&exe_path);
+    let icon_str = format!("\"{exe_str}\",0");
+    let exe_name = exe_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Valor.exe");
+
+    let mut changed = false;
+
+    let app_key = format!("Software\\Classes\\Applications\\{exe_name}");
+    changed |= write_reg_sz(&app_key, Some("FriendlyAppName"), "Valor")?;
+    changed |= write_reg_sz(&format!("{app_key}\\DefaultIcon"), None, &icon_str)?;
+    changed |= write_reg_sz(
+        &format!("{app_key}\\shell\\open"),
+        Some("FriendlyAppName"),
+        "Play with Valor",
+    )?;
+    changed |= write_reg_sz(&format!("{app_key}\\shell\\open\\command"), None, &cmd_str)?;
+    for ext in SUPPORTED_MEDIA_EXTENSIONS {
+        changed |= write_reg_sz(&format!("{app_key}\\SupportedTypes"), Some(ext), "")?;
+    }
+
+    if !exe_name.eq_ignore_ascii_case("Valor.exe") {
+        let valor_cmd_key = "Software\\Classes\\Applications\\Valor.exe\\shell\\open\\command";
+        let existing_valor_cmd = read_reg_sz(valor_cmd_key, None);
+        if should_replace_valor_exe_command(existing_valor_cmd.as_deref()) {
+            let sibling_valor = exe_path.parent().map(|p| p.join("Valor.exe"));
+            let target_exe = sibling_valor
+                .filter(|p| p.is_file())
+                .unwrap_or_else(|| exe_path.clone());
+            let target_cmd = format_open_command(&target_exe);
+            let target_icon = format!("\"{}\",0", target_exe.to_string_lossy());
+            let v_app = "Software\\Classes\\Applications\\Valor.exe";
+            changed |= write_reg_sz(v_app, Some("FriendlyAppName"), "Valor")?;
+            changed |= write_reg_sz(&format!("{v_app}\\DefaultIcon"), None, &target_icon)?;
+            changed |= write_reg_sz(
+                &format!("{v_app}\\shell\\open"),
+                Some("FriendlyAppName"),
+                "Play with Valor",
+            )?;
+            changed |= write_reg_sz(valor_cmd_key, None, &target_cmd)?;
+            for ext in SUPPORTED_MEDIA_EXTENSIONS {
+                changed |= write_reg_sz(&format!("{v_app}\\SupportedTypes"), Some(ext), "")?;
+            }
+        }
+    }
+
+    changed |= write_reg_sz("Software\\Classes\\Valor.Media", None, "Valor Media File")?;
+    changed |= write_reg_sz(
+        "Software\\Classes\\Valor.Media",
+        Some("FriendlyTypeName"),
+        "Valor Media File",
+    )?;
+    changed |= write_reg_sz("Software\\Classes\\Valor.Media\\DefaultIcon", None, &icon_str)?;
+    changed |= write_reg_sz(
+        "Software\\Classes\\Valor.Media\\shell\\open",
+        Some("FriendlyAppName"),
+        "Play with Valor",
+    )?;
+    changed |= write_reg_sz(
+        "Software\\Classes\\Valor.Media\\shell\\open\\command",
+        None,
+        &cmd_str,
+    )?;
+
+    changed |= write_reg_sz("Software\\Valor\\Capabilities", Some("ApplicationName"), "Valor")?;
+    changed |= write_reg_sz(
+        "Software\\Valor\\Capabilities",
+        Some("ApplicationDescription"),
+        "Native hardware-accelerated Rust media player and library",
+    )?;
+    for ext in SUPPORTED_MEDIA_EXTENSIONS {
+        changed |= write_reg_sz(
+            "Software\\Valor\\Capabilities\\FileAssociations",
+            Some(ext),
+            "Valor.Media",
+        )?;
+        changed |= write_reg_sz(
+            &format!("Software\\Classes\\{ext}\\OpenWithProgids"),
+            Some("Valor.Media"),
+            "",
+        )?;
+    }
+    changed |= write_reg_sz(
+        "Software\\RegisteredApplications",
+        Some("Valor"),
+        "Software\\Valor\\Capabilities",
+    )?;
+
+    if changed || force_notify {
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None);
+        }
+        info!("Registered native Valor file associations for {}", exe_str);
+    }
+    Ok(changed)
+}
+
+#[cfg(not(windows))]
+pub fn register_windows_file_associations(_force_notify: bool) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(windows)]
+pub fn open_windows_default_apps_settings() {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = OsStr::new("open").encode_wide().chain(Some(0)).collect();
+    let target: Vec<u16> = OsStr::new("ms-settings:defaultapps")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_windows_default_apps_settings() {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_decode_file_uri_arg_decodes_spaces_and_symbols() {
+        assert_eq!(
+            decode_file_uri_arg("file:///C:/Movies/My%20Video%20%5B4K%5D.mkv"),
+            "C:/Movies/My Video [4K].mkv"
+        );
+        assert_eq!(
+            decode_file_uri_arg("D:\\Videos\\clip.mp4"),
+            "D:\\Videos\\clip.mp4"
+        );
+    }
+
+    #[test]
+    fn test_should_replace_legacy_valor_reference_command() {
+        assert!(should_replace_valor_exe_command(None));
+        assert!(should_replace_valor_exe_command(Some(
+            "\"C:\\Users\\Admin\\valor\\valor-reference\\Valor.exe\" \"%1\""
+        )));
+        assert!(should_replace_valor_exe_command(Some(
+            "\"C:\\MissingPath\\Valor.exe\" \"%1\""
+        )));
+    }
 
     #[test]
     fn test_validate_and_canonicalize_valid_file() {
@@ -428,5 +762,22 @@ mod tests {
         let res = validate_ipc_payload_size(&massive);
         assert!(res.is_err(), "Payload > 64KB must be rejected");
         assert!(res.unwrap_err().contains("exceeds 64KB"));
+    }
+
+    #[test]
+    fn test_extract_launch_paths_skips_flags_and_normalizes_paths() {
+        let dir = std::env::temp_dir();
+        let dir_str = dir.to_string_lossy().to_string();
+        let args = vec![
+            "--width".to_string(),
+            "1280".to_string(),
+            "--scale".to_string(),
+            "1.5".to_string(),
+            dir_str,
+            "definitely_missing_12345.mkv".to_string(),
+        ];
+        let extracted = extract_launch_paths(&args);
+        assert_eq!(extracted.len(), 1);
+        assert!(!extracted[0].to_string_lossy().starts_with(r"\\?\"));
     }
 }

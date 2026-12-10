@@ -1,4 +1,3 @@
-//! History page module: warm dark, amber accent, flat dense rows, virtualized feed.
 
 pub mod data;
 pub mod heatmap;
@@ -28,7 +27,6 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use valor_core::models::{MediaItem, WatchSession};
 
-/// Pure responsive layout metrics computed from logical window width & UI scale.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HistoryLayout {
     pub rail_w: f32,
@@ -42,7 +40,6 @@ pub struct HistoryLayout {
     pub filter_below_search: bool,
 }
 
-/// Pure layout function: computes all responsive breakpoints from window width `win_w` and `scale`.
 pub fn compute_layout(win_w: f32, scale: f32) -> HistoryLayout {
     let logical_w = win_w / scale.max(0.5);
     if logical_w >= 1100.0 {
@@ -84,7 +81,6 @@ pub fn compute_layout(win_w: f32, scale: f32) -> HistoryLayout {
     }
 }
 
-/// Persistent UI state for the History page (stored in `ShellState`).
 #[derive(Debug, Default)]
 pub struct HistoryUiState {
     pub selected_year: Option<i32>,
@@ -107,7 +103,6 @@ enum FlatRow<'a> {
     Item(&'a HistoryItem),
 }
 
-/// Renders the complete History page into `outer_ui`.
 pub fn render_history_page(
     outer_ui: &mut Ui,
     state: &mut ShellState,
@@ -119,7 +114,6 @@ pub fn render_history_page(
     let available = outer_ui.max_rect();
     let mut action = ShellAction::None;
 
-    // Keyboard: Esc clears day filter first, then search
     if outer_ui.input(|i| i.key_pressed(Key::Escape)) {
         if state.history_ui.date_picker_open {
             state.history_ui.date_picker_open = false;
@@ -152,7 +146,6 @@ pub fn render_history_page(
     let selected_year = state.history_ui.selected_year.unwrap_or(current_year);
     let trakt_connected = !state.settings.trakt_access_token.is_empty();
 
-    // Rebuild Arc<HistoryState> snapshot only when inputs change
     let cache_key = (
         sessions.len(),
         items.len(),
@@ -178,7 +171,6 @@ pub fn render_history_page(
     }
     let snapshot = state.history_ui.cached_snapshot.clone().unwrap();
 
-    // Content column centered, max width 980, padding 26 / 32 / 60 / 32
     let pad_top = 26.0 * scale;
     let pad_bottom = 60.0 * scale;
     let col_w = (available.width() - layout.content_pad_x * 2.0)
@@ -188,11 +180,8 @@ pub fn render_history_page(
 
     let mut scroll_ui = outer_ui.new_child(egui::UiBuilder::new().max_rect(available));
     scroll_ui.shrink_clip_rect(available);
-    let mut scroll_style = egui::style::ScrollStyle::solid();
-    scroll_style.bar_width = 7.0;
-    scroll_style.bar_inner_margin = 4.0;
-    scroll_style.bar_outer_margin = 4.0;
-    scroll_ui.style_mut().spacing.scroll = scroll_style;
+    let orig_visuals = scroll_ui.visuals().clone();
+    crate::ui_helpers::apply_slim_dark_scrollbar_style(scroll_ui.style_mut());
 
     let mut date_btn_rect: Option<Rect> = None;
     let mut clear_btn_rect: Option<Rect> = None;
@@ -202,6 +191,7 @@ pub fn render_history_page(
         .auto_shrink([false; 2])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(&mut scroll_ui, |ui| {
+            *ui.visuals_mut() = orig_visuals.clone();
             ui.add_space(pad_top);
             ui.horizontal(|ui| {
                 ui.add_space(side_pad);
@@ -211,7 +201,6 @@ pub fn render_history_page(
                     |ui| {
                         ui.set_width(col_w);
 
-                        // 1. Heatmap Card
                         let hm_h = heatmap_card_height(scale);
                         let (_, hm_rect) = ui.allocate_space(vec2(col_w, hm_h));
                         state.history_ui.debug.track("heatmap_card", hm_rect);
@@ -239,7 +228,6 @@ pub fn render_history_page(
                             HeatmapOutcome::None => {}
                         }
 
-                        // 2. Watch Activity Toolbar (30px below card)
                         ui.add_space(30.0 * scale);
                         let (d_rect, c_rect) =
                             render_watch_toolbar(ui, state, col_w, &layout, scale);
@@ -247,7 +235,6 @@ pub fn render_history_page(
                         clear_btn_rect = Some(c_rect);
                         ui.add_space(18.0 * scale);
 
-                        // 3. Filter DayGroups
                         let search_q = state.history_search.trim().to_lowercase();
                         let filtered_groups: Vec<(&DayGroup, Vec<&HistoryItem>)> = snapshot
                             .day_groups
@@ -311,7 +298,6 @@ pub fn render_history_page(
                                 tokens::TEXT_2,
                             );
                         } else {
-                            // Flatten into virtualizable rows with known heights
                             let mut flat: Vec<FlatRow<'_>> = Vec::new();
                             let mut header_offsets: Vec<(f32, &DayGroup, usize)> = Vec::new();
                             let hdr_h = 62.0 * scale;
@@ -341,7 +327,6 @@ pub fn render_history_page(
                             let vis_top = clip.min.y;
                             let vis_bottom = clip.max.y;
 
-                            // Render only visible rows + headers
                             let mut y = list_rect.min.y;
                             for (row_i, entry) in flat.iter().enumerate() {
                                 let h = match entry {
@@ -439,7 +424,6 @@ pub fn render_history_page(
                                 y += h;
                             }
 
-                            // Sticky Day Header pinned at top of scroll viewport when scrolled past first header
                             if let Some(&(_, sticky_grp, sticky_vids)) = header_offsets
                                 .iter()
                                 .rev()
@@ -449,7 +433,6 @@ pub fn render_history_page(
                                     pos2(list_rect.min.x, vis_top),
                                     vec2(col_w, hdr_h),
                                 );
-                                // Paint solid bg + bottom fade
                                 ui.painter().rect_filled(
                                     sticky_rect,
                                     CornerRadius::ZERO,
@@ -471,7 +454,6 @@ pub fn render_history_page(
         });
     let _ = scroll_out;
 
-    // Popovers: Date Picker & Clear History confirmation
     if state.history_ui.date_picker_open {
         if let Some(d_rect) = date_btn_rect {
             render_date_picker_popover(outer_ui, state, d_rect, available, &snapshot, scale);
@@ -487,7 +469,6 @@ pub fn render_history_page(
         }
     }
 
-    // Floating Toast (with Undo)
     if let ToastOutcome::Undo(session_id) =
         Toast::show(outer_ui, available, &mut state.history_ui.toast, scale)
     {
@@ -495,7 +476,6 @@ pub fn render_history_page(
         action = ShellAction::UndoDeleteHistorySession(session_id);
     }
 
-    // F12 Debug Overlay
     state.history_ui.debug.paint(outer_ui, available, scale);
 
     action
@@ -533,7 +513,6 @@ fn render_watch_toolbar(
     let mut x = tb_rect.min.x;
     let y = tb_rect.min.y;
 
-    // "Watch activity" (17/semibold)
     let g_title = layout_single_line_ellipsis(
         ui.ctx(),
         "Watch activity",
@@ -548,7 +527,6 @@ fn render_watch_toolbar(
     );
     x += g_title.size().x + gap;
 
-    // Removable selected-day chip if a day is selected
     if let Some(sel_day) = state.history_selected_day {
         let chip_txt = format!("{}  ×", sel_day.format("%d %b %Y"));
         let g_chip = layout_single_line_ellipsis(
@@ -580,7 +558,6 @@ fn render_watch_toolbar(
         x += cw + gap;
     }
 
-    // "Pick date" button (TEXT ONLY)
     let pick_btn = TextButton::primary_accent("Pick date");
     let pick_w = pick_btn.measure_width(ui.ctx(), 14.0, scale);
     let date_btn_rect = Rect::from_min_size(pos2(x, y), vec2(pick_w, h));
@@ -590,7 +567,6 @@ fn render_watch_toolbar(
     }
     x += pick_w + gap;
 
-    // "Clear history" button (TEXT ONLY)
     let clear_btn = TextButton::danger_subtle("Clear history");
     let clear_w = clear_btn.measure_width(ui.ctx(), 14.0, scale);
     let clear_btn_rect = Rect::from_min_size(pos2(x, y), vec2(clear_w, h));
@@ -600,7 +576,6 @@ fn render_watch_toolbar(
     }
     x += clear_w + gap;
 
-    // Title search: height 34, width 190 (clamped), radius 11, bg card, 15px search glyph, "Search title"
     let right_limit = if layout.filter_below_search {
         tb_rect.max.x
     } else {
@@ -615,7 +590,6 @@ fn render_watch_toolbar(
         Stroke::new(1.0, pal.line),
         StrokeKind::Inside,
     );
-    // 15px search glyph
     let gc = pos2(search_rect.min.x + 16.0 * scale, search_rect.center().y);
     ui.painter().circle_stroke(gc - vec2(1.0, 1.0) * scale, 4.5 * scale, Stroke::new(1.5 * scale, pal.text_3));
     ui.painter().line_segment(
@@ -643,7 +617,6 @@ fn render_watch_toolbar(
             .frame(egui::Frame::NONE),
     );
 
-    // Segmented control: right-aligned or below search on narrow windows
     let seg_rect = if layout.filter_below_search {
         Rect::from_min_size(pos2(tb_rect.min.x, y + h + 10.0 * scale), vec2(seg_w, h))
     } else {
@@ -736,7 +709,6 @@ fn render_day_header(
         );
     }
 
-    // Plain text line below (NO icon): "Watched N videos"
     let vid_word = if filtered_videos == 1 { "video" } else { "videos" };
     let watched_line = format!("Watched {filtered_videos} {vid_word}");
     let gw = layout_single_line_ellipsis(
@@ -752,7 +724,6 @@ fn render_day_header(
         pal.text_2,
     );
 
-    // 1px top border before rows
     ui.painter().hline(
         rect.min.x..=rect.max.x,
         rect.max.y - 0.5,

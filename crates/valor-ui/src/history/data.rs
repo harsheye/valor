@@ -1,4 +1,3 @@
-//! History data model, snapshot builder, and pure path/text helpers.
 
 use crate::shell_state::TmdbSeriesInfo;
 use crate::ui_kit::tokens;
@@ -71,8 +70,6 @@ impl Default for HistoryState {
     }
 }
 
-/// Returns the parent folder if `path` ends with a known video extension;
-/// otherwise returns `path` as-is (directory, root, or UNC share).
 pub fn parent_folder(path: &Path) -> PathBuf {
     let is_video_file = path
         .extension()
@@ -88,7 +85,6 @@ pub fn parent_folder(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
-/// Elides `text` from the LEFT so the rightmost path segments remain visible (`…\Kdrama\stranger s1 2017`).
 pub fn elide_left(
     ctx: &Context,
     text: &str,
@@ -120,7 +116,6 @@ pub fn elide_left(
         return full;
     }
 
-    // Binary search for the smallest starting index `lo` whose `…<suffix>` fits within `max_w`.
     let mut lo = 1usize;
     let mut hi = chars.len();
     let mut best: Option<Arc<Galley>> = None;
@@ -145,7 +140,61 @@ pub fn elide_left(
     }
 }
 
-/// Formats durations in the `4s` / `24s` / `8m` / `1h 25m` / `2h 0m` style.
+pub fn elide_right(
+    ctx: &Context,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+) -> Arc<Galley> {
+    let measure = |s: &str| -> Arc<Galley> {
+        let mut job = egui::text::LayoutJob::single_section(
+            s.to_owned(),
+            egui::text::TextFormat {
+                font_id: font.clone(),
+                color,
+                ..Default::default()
+            },
+        );
+        job.wrap.max_width = f32::INFINITY;
+        job.wrap.max_rows = 1;
+        ctx.fonts_mut(|f| f.layout_job(job))
+    };
+
+    let full = measure(text);
+    if full.size().x <= max_w || max_w <= 8.0 {
+        return full;
+    }
+
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    if chars.is_empty() {
+        return full;
+    }
+
+    let mut lo = 1usize;
+    let mut hi = chars.len();
+    let mut best: Option<Arc<Galley>> = None;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let end_byte = if mid < chars.len() {
+            chars[mid].0
+        } else {
+            text.len()
+        };
+        let candidate = format!("{}...", &text[..end_byte]);
+        let g = measure(&candidate);
+        if g.size().x <= max_w {
+            best = Some(g);
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best.unwrap_or_else(|| measure("..."))
+}
+
 pub fn format_duration_short(secs: u32) -> String {
     if secs < 60 {
         format!("{secs}s")
@@ -158,7 +207,6 @@ pub fn format_duration_short(secs: u32) -> String {
     }
 }
 
-/// Extract clean title and optional `S01E08` episode tag from a session/item.
 fn parse_title_and_episode(raw_title: &str, item: Option<&MediaItem>) -> (String, Option<String>) {
     if let Some(m) = item {
         if let (Some(s), Some(e)) = (m.season_number, m.episode_number) {
@@ -178,7 +226,6 @@ fn parse_title_and_episode(raw_title: &str, item: Option<&MediaItem>) -> (String
             );
         }
     }
-    // Fallback: detect SxxEyy in title
     let upper = raw_title.to_uppercase();
     if let Some(pos) = upper.find('S') {
         let bytes = upper.as_bytes();
@@ -206,7 +253,6 @@ fn parse_title_and_episode(raw_title: &str, item: Option<&MediaItem>) -> (String
     (raw_title.trim().to_string(), None)
 }
 
-/// Builds an `Arc<HistoryState>` snapshot from sessions, media items, and caches.
 #[allow(clippy::too_many_arguments)]
 pub fn build_history_snapshot(
     sessions: &[WatchSession],
@@ -234,16 +280,13 @@ pub fn build_history_snapshot(
         })
         .collect();
 
-    // Newest first
     active_sessions.sort_by_key(|s| std::cmp::Reverse(s.start_time));
 
-    // Also index media by lowercase title as fallback when fingerprint differs
     let mut item_by_title: HashMap<String, &MediaItem> = HashMap::with_capacity(items.len());
     for it in items {
         item_by_title.entry(it.title.to_lowercase()).or_insert(it);
     }
 
-    // Heatmap counts computed once per year (Jan 1..today for current year)
     let mut heatmap_counts: HashMap<NaiveDate, u32> = HashMap::new();
     let today = Local::now().date_naive();
     let is_current_year = selected_year == today.year();
@@ -263,8 +306,6 @@ pub fn build_history_snapshot(
         }
     }
 
-    // Group sessions by (day, title) so multiple sessions for the same video on the same day collapse into 1 row with ×N.
-    // Using title (not fingerprint) so re-downloads or different file copies of the same video still merge.
     let mut groups_map: HashMap<NaiveDate, Vec<HistoryItem>> = HashMap::new();
     let mut day_title_index: HashMap<(NaiveDate, String), usize> = HashMap::new();
     let mut total_watch_secs: u32 = 0;
@@ -367,7 +408,7 @@ pub fn build_history_snapshot(
 
     day_groups.sort_by(|a, b| b.date.cmp(&a.date));
 
-    let _ = tokens::ACCENT; // keep token module linked
+    let _ = tokens::ACCENT;
     Arc::new(HistoryState {
         day_groups,
         heatmap_counts,
@@ -386,23 +427,18 @@ mod tests {
 
     #[test]
     fn test_parent_folder_variants() {
-        // File path with video extension
         let f = Path::new(r"F:\Presumed.Innocent.S01.Com\Presumed.Innocent.S01E01.mkv");
         assert_eq!(parent_folder(f), PathBuf::from(r"F:\Presumed.Innocent.S01.Com"));
 
-        // Already a directory path
         let d = Path::new(r"F:\movies\Kdrama\stranger s1 2017");
         assert_eq!(parent_folder(d), PathBuf::from(r"F:\movies\Kdrama\stranger s1 2017"));
 
-        // Root path
         let r = Path::new("/");
         assert_eq!(parent_folder(r), PathBuf::from("/"));
 
-        // UNC path
         let unc = Path::new(r"\\NAS\Media\Movie.mp4");
         assert_eq!(parent_folder(unc), PathBuf::from(r"\\NAS\Media"));
 
-        // Very long name with no spaces
         let long_name = "a".repeat(100);
         let long_path = PathBuf::from(format!(r"F:\{long_name}\video.mkv"));
         assert_eq!(parent_folder(&long_path), PathBuf::from(format!(r"F:\{long_name}")));
@@ -419,6 +455,21 @@ mod tests {
         let rendered: String = g.rows.iter().map(|r| r.text()).collect();
         assert!(rendered.starts_with('…'));
         assert!(rendered.contains("2017"));
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn test_elide_right_keeps_start_and_ends_with_dots() {
+        let ctx = Context::default();
+        ctx.begin_pass(RawInput::default());
+        let font = FontId::monospace(11.5);
+        let long_path = r"F:\Presumed.Innocent.S01.2160p.ATVP.WEB-DL\Kdrama\stranger s1 2017";
+        let g = elide_right(&ctx, long_path, font, Color32::WHITE, 210.0);
+        assert!(g.size().x <= 215.0);
+        let rendered: String = g.rows.iter().map(|r| r.text()).collect();
+        assert!(rendered.starts_with(r"F:\Presumed"));
+        assert!(rendered.ends_with("..."));
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
     }

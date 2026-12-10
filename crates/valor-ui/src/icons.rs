@@ -1,10 +1,4 @@
-/*
- * Lucide Icons
- * ISC License
- *
- * Copyright (c) for portions of Lucide are held by Cole Bemis 2013-2022 as part of Feather (MIT).
- * All other portions Copyright (c) Lucide Contributors 2022.
- */
+
 
 use egui::{Color32, ColorImage, Context, Pos2, Rect, TextureHandle, TextureOptions, Ui};
 use std::collections::HashMap;
@@ -30,7 +24,6 @@ impl IconRegistry {
         }
     }
 
-    /// Register or override an SVG by semantic ID (used by skins & icon packs).
     pub fn register_override(&self, semantic_id: &str, svg_content: &str) {
         let mut overrides = self.svg_overrides.write().unwrap();
         overrides.insert(semantic_id.to_string(), svg_content.to_string());
@@ -38,7 +31,6 @@ impl IconRegistry {
         cache.retain(|(k, _, _), _| k != semantic_id);
     }
 
-    /// Render and retrieve an icon texture by semantic ID and pixel size.
     pub fn get_icon(
         &self,
         ctx: &Context,
@@ -83,7 +75,6 @@ impl IconRegistry {
         }
     }
 
-    /// Helper to paint an icon directly into a given Rect with custom tint color.
     pub fn paint_icon(&self, ui: &mut Ui, semantic_id: &str, rect: Rect, tint: Color32) {
         let ppp = ui.ctx().pixels_per_point().max(1.0);
         let size = ((rect.width().max(rect.height()) * ppp * 3.0).round() as u32).clamp(64, 256);
@@ -97,7 +88,6 @@ impl IconRegistry {
         }
     }
 
-    /// Startup verification that all semantic icons exist in the registry.
     pub fn verify_icons_integrity(&self) -> Result<(), Vec<String>> {
         let required_ids = [
             "logo.valor",
@@ -219,7 +209,6 @@ fn render_svg_to_image(svg: &str, width: u32, height: u32) -> Result<ColorImage,
     Ok(color_image)
 }
 
-/// Official Microsoft Segoe UI icons (E768, E769, E767, E740, E73F, ED3C, ED3D, E76B, E76C, E712, E7F0)
 #[allow(dead_code)]
 fn get_segoe_icon_rgba(semantic_id: &str) -> Option<&'static [u8; 4096]> {
     match semantic_id {
@@ -238,7 +227,6 @@ fn get_segoe_icon_rgba(semantic_id: &str) -> Option<&'static [u8; 4096]> {
     }
 }
 
-/// Built-in semantic SVGs from Lucide (stroke: currentColor, 24x24 viewBox)
 fn get_builtin_svg(id: &str) -> Option<&'static str> {
     match id {
         "logo.valor" => Some(
@@ -453,6 +441,12 @@ fn get_builtin_svg(id: &str) -> Option<&'static str> {
         ),
         "dock.collapse" => Some(
             r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#,
+        ),
+        "settings.picture" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="14" x="3" y="5" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 15-4.5-4.5L7 19"/></svg>"#,
+        ),
+        "settings.integrations" | "globe" | "network" => Some(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M11.5 3a17 17 0 0 0 0 18"/><path d="M12.5 3a17 17 0 0 1 0 18"/></svg>"#,
         ),
         _ => None,
     }
