@@ -7435,10 +7435,28 @@ impl<'a> ShellRenderer<'a> {
                 if state.this_pc_sort_asc { ord } else { ord.reverse() }
             });
 
-            let all_scope_paths: Vec<PathBuf> = gallery_items
-                .iter()
-                .map(|i| PathBuf::from(&i.file_path))
-                .collect();
+            let all_scope_paths: Vec<PathBuf> = if state
+                .selected_folder
+                .as_deref()
+                .and_then(crate::shell_state::parse_server_folder_path)
+                .is_some()
+            {
+                let mut paths: Vec<PathBuf> = visible_videos
+                    .iter()
+                    .map(|i| PathBuf::from(&i.file_path))
+                    .collect();
+                for fc in &folder_cards {
+                    for kid in &fc.kids {
+                        paths.push(PathBuf::from(&kid.file_path));
+                    }
+                }
+                paths
+            } else {
+                gallery_items
+                    .iter()
+                    .map(|i| PathBuf::from(&i.file_path))
+                    .collect()
+            };
             state.folder_cache.pc_key = Some(pc_key);
             state.folder_cache.folder_cards = std::sync::Arc::new(folder_cards);
             state.folder_cache.visible_videos = std::sync::Arc::new(visible_videos);
@@ -8213,13 +8231,14 @@ impl<'a> ShellRenderer<'a> {
                                 .strong()
                                 .color(colors::TEXT),
                         );
+                        let video_count = all_scope_paths.len();
                         ui.label(
                             egui::RichText::new(format!(
                                 "{} folder{} · {} video{} · {}",
                                 folder_cards.len(),
                                 if folder_cards.len() == 1 { "" } else { "s" },
-                                gallery_items.len(),
-                                if gallery_items.len() == 1 { "" } else { "s" },
+                                video_count,
+                                if video_count == 1 { "" } else { "s" },
                                 format_file_size(total_bytes)
                             ))
                             .size(12.5)

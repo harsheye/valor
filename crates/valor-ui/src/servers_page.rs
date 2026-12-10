@@ -226,7 +226,12 @@ pub fn render_servers_page(
 
     let mut scroll_area = egui::ScrollArea::vertical()
         .id_salt(scroll_id)
-        .auto_shrink([false, false]);
+        .auto_shrink([false, false])
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
+    let set_y_id = ui.make_persistent_id(&scroll_id).with("arke_set_y");
+    if let Some(y) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(set_y_id)) {
+        scroll_area = scroll_area.vertical_scroll_offset(y);
+    }
 
     if let Some(target_idx) = state.network_scroll_target {
         let offsets: [f32; 6] = ui
@@ -254,7 +259,7 @@ pub fn render_servers_page(
         }
     }
 
-    let scroll_out = scroll_area.show(ui, |ui| {
+    let mut scroll_out = scroll_area.show(ui, |ui| {
         let viewport_top = ui.clip_rect().top();
         let mut section_tops = [0.0_f32; 6];
 
@@ -271,52 +276,98 @@ pub fn render_servers_page(
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
 
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Network & Media Server")
-                                .size(26.0)
-                                .strong()
-                                .color(tokens.text_primary),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Share local media on your LAN, tune transcoding, and connect remote servers.")
-                                .size(13.5)
-                                .color(tokens.text_secondary),
-                        );
+                let wide_hdr = content_w >= 680.0;
+                if wide_hdr {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.set_max_width((content_w - 310.0).max(200.0));
+                            ui.label(
+                                RichText::new("Network & Media Server")
+                                    .size(26.0)
+                                    .strong()
+                                    .color(tokens.text_primary),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Share local media on your LAN, tune transcoding, and connect remote servers.")
+                                    .size(13.5)
+                                    .color(tokens.text_secondary),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let sync_lbl = if state.network_syncing_all {
+                                "Syncing…"
+                            } else {
+                                "Sync all"
+                            };
+                            if action_button(ui, sync_lbl, ButtonVariant::Default, tokens).clicked()
+                                && !state.network_syncing_all
+                            {
+                                state.network_syncing_all = true;
+                                *action = ShellAction::SyncAllServers;
+                            }
+                            let scan_lbl = if state.network_scanning_lan {
+                                "Scanning…"
+                            } else {
+                                "Scan LAN"
+                            };
+                            if action_button(ui, scan_lbl, ButtonVariant::Default, tokens).clicked()
+                                && !state.network_scanning_lan
+                            {
+                                state.network_scanning_lan = true;
+                                state.network_lan_scan_done = false;
+                                *action = ShellAction::DiscoverValorPeers;
+                            }
+                            if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
+                                state.open_share_modal("all", "");
+                            }
+                        });
                     });
-                });
-                ui.add_space(12.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                    if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
-                        state.open_share_modal("all", "");
-                    }
-                    let scan_lbl = if state.network_scanning_lan {
-                        "Scanning…"
-                    } else {
-                        "Scan LAN"
-                    };
-                    if action_button(ui, scan_lbl, ButtonVariant::Default, tokens).clicked()
-                        && !state.network_scanning_lan
-                    {
-                        state.network_scanning_lan = true;
-                        state.network_lan_scan_done = false;
-                        *action = ShellAction::DiscoverValorPeers;
-                    }
-                    let sync_lbl = if state.network_syncing_all {
-                        "Syncing…"
-                    } else {
-                        "Sync all"
-                    };
-                    if action_button(ui, sync_lbl, ButtonVariant::Default, tokens).clicked()
-                        && !state.network_syncing_all
-                    {
-                        state.network_syncing_all = true;
-                        *action = ShellAction::SyncAllServers;
-                    }
-                });
+                } else {
+                    ui.label(
+                        RichText::new("Network & Media Server")
+                            .size(26.0)
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("Share local media on your LAN, tune transcoding, and connect remote servers.")
+                            .size(13.5)
+                            .color(tokens.text_secondary),
+                    );
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
+                            state.open_share_modal("all", "");
+                        }
+                        let scan_lbl = if state.network_scanning_lan {
+                            "Scanning…"
+                        } else {
+                            "Scan LAN"
+                        };
+                        if action_button(ui, scan_lbl, ButtonVariant::Default, tokens).clicked()
+                            && !state.network_scanning_lan
+                        {
+                            state.network_scanning_lan = true;
+                            state.network_lan_scan_done = false;
+                            *action = ShellAction::DiscoverValorPeers;
+                        }
+                        let sync_lbl = if state.network_syncing_all {
+                            "Syncing…"
+                        } else {
+                            "Sync all"
+                        };
+                        if action_button(ui, sync_lbl, ButtonVariant::Default, tokens).clicked()
+                            && !state.network_syncing_all
+                        {
+                            state.network_syncing_all = true;
+                            *action = ShellAction::SyncAllServers;
+                        }
+                    });
+                }
 
                 ui.add_space(28.0);
 
@@ -371,10 +422,13 @@ pub fn render_servers_page(
         (viewport_top, section_tops)
     });
 
+    crate::ui_helpers::paint_arke_vscrollbar(ui, &mut scroll_out);
     let (viewport_top, section_tops) = scroll_out.inner;
     let content_origin_y = scroll_out.inner_rect.top();
     let scroll_y = (viewport_top - content_origin_y).max(0.0);
-    ui.ctx().data_mut(|d| d.insert_temp(anim_y_id, scroll_y));
+    if state.network_scroll_target.is_some() {
+        ui.ctx().data_mut(|d| d.insert_temp(anim_y_id, scroll_y));
+    }
     let rel_offsets: [f32; 6] = [
         (section_tops[0] - content_origin_y).max(0.0),
         (section_tops[1] - content_origin_y).max(0.0),
@@ -383,7 +437,10 @@ pub fn render_servers_page(
         (section_tops[4] - content_origin_y).max(0.0),
         (section_tops[5] - content_origin_y).max(0.0),
     ];
-    ui.ctx().data_mut(|d| d.insert_temp(section_y_id, rel_offsets));
+    let prev_offsets: Option<[f32; 6]> = ui.ctx().data(|d| d.get_temp(section_y_id));
+    if prev_offsets.as_ref() != Some(&rel_offsets) {
+        ui.ctx().data_mut(|d| d.insert_temp(section_y_id, rel_offsets));
+    }
 
     if state.network_scroll_target.is_none() {
         let mut active_idx = 0usize;
@@ -1508,11 +1565,11 @@ fn render_connected_servers_section(
             let syncing_this = state.network_syncing_server_id.as_deref() == Some(srv.id.as_str());
 
             Frame::new()
-                .inner_margin(egui::Margin::symmetric(22, 16))
+                .inner_margin(egui::Margin::symmetric(18, 14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                    let narrow = ui.available_width() < 520.0;
+                    let draw_info = |ui: &mut Ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 tag_chip(ui, &srv.kind.to_ascii_uppercase(), tokens.accent);
@@ -1534,11 +1591,14 @@ fn render_connected_servers_section(
                                 .color(tokens.text_secondary),
                             );
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    };
+                    if narrow {
+                        draw_info(ui);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if action_button(ui, "Delete", ButtonVariant::Danger, tokens).clicked()
-                            {
-                                delete_id = Some(srv.id.clone());
+                            if action_button(ui, "Open", ButtonVariant::Primary, tokens).clicked() {
+                                open_id = Some(srv.id.clone());
                             }
                             let sync_lbl = if syncing_this { "Syncing…" } else { "Sync" };
                             if action_button(ui, sync_lbl, ButtonVariant::Default, tokens).clicked()
@@ -1546,11 +1606,36 @@ fn render_connected_servers_section(
                             {
                                 sync_id = Some(srv.id.clone());
                             }
-                            if action_button(ui, "Open", ButtonVariant::Primary, tokens).clicked() {
-                                open_id = Some(srv.id.clone());
+                            if action_button(ui, "Delete", ButtonVariant::Danger, tokens).clicked()
+                            {
+                                delete_id = Some(srv.id.clone());
                             }
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            draw_info(ui);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if action_button(ui, "Delete", ButtonVariant::Danger, tokens)
+                                    .clicked()
+                                {
+                                    delete_id = Some(srv.id.clone());
+                                }
+                                let sync_lbl = if syncing_this { "Syncing…" } else { "Sync" };
+                                if action_button(ui, sync_lbl, ButtonVariant::Default, tokens)
+                                    .clicked()
+                                    && !syncing_this
+                                {
+                                    sync_id = Some(srv.id.clone());
+                                }
+                                if action_button(ui, "Open", ButtonVariant::Primary, tokens)
+                                    .clicked()
+                                {
+                                    open_id = Some(srv.id.clone());
+                                }
+                            });
+                        });
+                    }
                 });
         }
 
@@ -1636,11 +1721,11 @@ fn render_share_rules_section(
             };
 
             Frame::new()
-                .inner_margin(egui::Margin::symmetric(22, 16))
+                .inner_margin(egui::Margin::symmetric(18, 14))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                    let narrow = ui.available_width() < 520.0;
+                    let draw_info = |ui: &mut Ui| {
                         ui.vertical(|ui| {
                             ui.horizontal(|ui| {
                                 tag_chip(ui, scope_lbl, tokens.accent);
@@ -1663,20 +1748,41 @@ fn render_share_rules_section(
                                     .color(tokens.text_secondary),
                             );
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    };
+                    let pause_lbl = if rule.enabled { "Pause" } else { "Resume" };
+                    if narrow {
+                        draw_info(ui);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
-                            if action_button(ui, "Remove", ButtonVariant::Danger, tokens).clicked()
-                            {
-                                delete_id = Some(rule.id.clone());
-                            }
-                            let pause_lbl = if rule.enabled { "Pause" } else { "Resume" };
                             if action_button(ui, pause_lbl, ButtonVariant::Default, tokens)
                                 .clicked()
                             {
                                 toggle_id = Some(rule.id.clone());
                             }
+                            if action_button(ui, "Remove", ButtonVariant::Danger, tokens).clicked()
+                            {
+                                delete_id = Some(rule.id.clone());
+                            }
                         });
-                    });
+                    } else {
+                        ui.horizontal(|ui| {
+                            draw_info(ui);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                if action_button(ui, "Remove", ButtonVariant::Danger, tokens)
+                                    .clicked()
+                                {
+                                    delete_id = Some(rule.id.clone());
+                                }
+                                if action_button(ui, pause_lbl, ButtonVariant::Default, tokens)
+                                    .clicked()
+                                {
+                                    toggle_id = Some(rule.id.clone());
+                                }
+                            });
+                        });
+                    }
                 });
         }
 
@@ -1722,28 +1828,50 @@ fn render_connect_server_section(
                 .inner_margin(egui::Margin::symmetric(20, 18))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("Connect to host")
-                            .size(14.5)
-                            .strong()
-                            .color(tokens.text_primary),
-                    );
-                    ui.add_space(10.0);
-
                     let kinds = ["valor", "jellyfin", "plex"];
                     let mut kind_idx = kinds
                         .iter()
                         .position(|k| *k == state.server_form_kind)
                         .unwrap_or(0);
-                    if segmented_control(
-                        ui,
-                        egui::Id::new("net_connect_kind"),
-                        &["Valor Peer", "Jellyfin", "Plex"],
-                        &mut kind_idx,
-                        tokens,
-                    ) {
-                        state.server_form_kind = kinds[kind_idx].to_string();
-                        state.network_connect_error = None;
+                    if ui.available_width() >= 420.0 {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Connect to host")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(tokens.text_primary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if segmented_control(
+                                    ui,
+                                    egui::Id::new("net_connect_kind"),
+                                    &["Valor Peer", "Jellyfin", "Plex"],
+                                    &mut kind_idx,
+                                    tokens,
+                                ) {
+                                    state.server_form_kind = kinds[kind_idx].to_string();
+                                    state.network_connect_error = None;
+                                }
+                            });
+                        });
+                    } else {
+                        ui.label(
+                            RichText::new("Connect to host")
+                                .size(14.5)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        ui.add_space(10.0);
+                        if segmented_control(
+                            ui,
+                            egui::Id::new("net_connect_kind"),
+                            &["Valor Peer", "Jellyfin", "Plex"],
+                            &mut kind_idx,
+                            tokens,
+                        ) {
+                            state.server_form_kind = kinds[kind_idx].to_string();
+                            state.network_connect_error = None;
+                        }
                     }
 
                     ui.add_space(14.0);
@@ -1972,30 +2100,9 @@ fn render_connect_server_section(
                 .inner_margin(egui::Margin::symmetric(18, 18))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Discovered devices")
-                                .size(14.5)
-                                .strong()
-                                .color(tokens.text_primary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let scan_lbl = if state.network_scanning_lan {
-                                "Scanning…"
-                            } else {
-                                "Scan LAN"
-                            };
-                            if action_button(ui, scan_lbl, ButtonVariant::Default, tokens).clicked()
-                                && !state.network_scanning_lan
-                            {
-                                state.network_scanning_lan = true;
-                                *action = ShellAction::DiscoverValorPeers;
-                            }
-                        });
-                    });
-
-                    ui.add_space(10.0);
-
+                    if two_col {
+                        ui.set_min_height(240.0);
+                    }
                     let unconnected_peers: Vec<_> = state
                         .discovered_valor_peers
                         .iter()
@@ -2009,23 +2116,63 @@ fn render_connect_server_section(
                         .cloned()
                         .collect();
 
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Discovered devices")
+                                .size(14.5)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        if !unconnected_peers.is_empty() || state.network_scanning_lan {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let scan_lbl = if state.network_scanning_lan {
+                                    "Scanning…"
+                                } else {
+                                    "Scan LAN"
+                                };
+                                if action_button(ui, scan_lbl, ButtonVariant::Default, tokens)
+                                    .clicked()
+                                    && !state.network_scanning_lan
+                                {
+                                    state.network_scanning_lan = true;
+                                    *action = ShellAction::DiscoverValorPeers;
+                                }
+                            });
+                        }
+                    });
+
+                    ui.add_space(12.0);
+
                     if state.network_scanning_lan {
-                        ui.label(
-                            RichText::new("Scanning local network for Valor peers…")
-                                .size(12.5)
-                                .color(tokens.text_muted),
-                        );
+                        ui.add_space(48.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new("Scanning local network for Valor peers…")
+                                    .size(12.5)
+                                    .color(tokens.text_muted),
+                            );
+                        });
                     } else if unconnected_peers.is_empty() {
-                        let empty_msg = if state.discovered_valor_peers.is_empty() {
-                            "No Valor peers discovered yet. Click Scan LAN to search your local network."
-                        } else {
-                            "All discovered Valor peers are already connected."
-                        };
-                        ui.label(
-                            RichText::new(empty_msg)
-                                .size(12.5)
-                                .color(tokens.text_muted),
-                        );
+                        ui.add_space(44.0);
+                        ui.vertical_centered(|ui| {
+                            let empty_msg = if state.discovered_valor_peers.is_empty() {
+                                "No Valor peers discovered on LAN"
+                            } else {
+                                "All discovered peers are already connected"
+                            };
+                            ui.label(
+                                RichText::new(empty_msg)
+                                    .size(12.5)
+                                    .color(tokens.text_muted),
+                            );
+                            ui.add_space(12.0);
+                            if action_button(ui, "Scan LAN", ButtonVariant::Default, tokens)
+                                .clicked()
+                            {
+                                state.network_scanning_lan = true;
+                                *action = ShellAction::DiscoverValorPeers;
+                            }
+                        });
                     } else {
                         let peers = unconnected_peers;
                         ui.vertical(|ui| {

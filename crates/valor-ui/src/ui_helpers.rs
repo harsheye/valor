@@ -467,7 +467,7 @@ pub fn apply_slim_dark_scrollbar_style(style: &mut egui::Style) {
     style.visuals.extreme_bg_color = Color32::TRANSPARENT;
 }
 
-fn paint_arke_vscrollbar<R>(
+pub(crate) fn paint_arke_vscrollbar<R>(
     ui: &mut Ui,
     out: &mut egui::scroll_area::ScrollAreaOutput<R>,
 ) {
@@ -758,9 +758,6 @@ pub fn slim_vscroll<R>(
     id_salt: impl std::hash::Hash + std::fmt::Debug,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
-    let orig_visuals = ui.visuals().clone();
-    let orig_scroll = ui.style().spacing.scroll;
-    apply_slim_dark_scrollbar_style(ui.style_mut());
     let set_y_id = ui.make_persistent_id(&id_salt).with("arke_set_y");
     let mut area = egui::ScrollArea::vertical()
         .id_salt(id_salt)
@@ -769,13 +766,7 @@ pub fn slim_vscroll<R>(
     if let Some(y) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(set_y_id)) {
         area = area.vertical_scroll_offset(y);
     }
-    let mut out = area.show(ui, |inner_ui| {
-        *inner_ui.visuals_mut() = orig_visuals.clone();
-        inner_ui.style_mut().spacing.scroll = orig_scroll;
-        add_contents(inner_ui)
-    });
-    *ui.visuals_mut() = orig_visuals;
-    ui.style_mut().spacing.scroll = orig_scroll;
+    let mut out = area.show(ui, |inner_ui| add_contents(inner_ui));
     paint_arke_vscrollbar(ui, &mut out);
     out
 }
@@ -787,9 +778,6 @@ pub fn slim_vscroll_rows<R>(
     total_rows: usize,
     add_contents: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
-    let orig_visuals = ui.visuals().clone();
-    let orig_scroll = ui.style().spacing.scroll;
-    apply_slim_dark_scrollbar_style(ui.style_mut());
     let set_y_id = ui.make_persistent_id(&id_salt).with("arke_set_y");
     let mut area = egui::ScrollArea::vertical()
         .id_salt(id_salt)
@@ -799,12 +787,8 @@ pub fn slim_vscroll_rows<R>(
         area = area.vertical_scroll_offset(y);
     }
     let mut out = area.show_rows(ui, row_height_sans_spacing, total_rows, |inner_ui, range| {
-        *inner_ui.visuals_mut() = orig_visuals.clone();
-        inner_ui.style_mut().spacing.scroll = orig_scroll;
         add_contents(inner_ui, range)
     });
-    *ui.visuals_mut() = orig_visuals;
-    ui.style_mut().spacing.scroll = orig_scroll;
     paint_arke_vscrollbar(ui, &mut out);
     out
 }
