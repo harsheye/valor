@@ -3848,7 +3848,7 @@ impl<'a> ShellRenderer<'a> {
                         ("oled-black", "OLED Super Black", Color32::BLACK, Color32::from_rgb(246, 130, 31)),
                         ("github-midnight", "GitHub Midnight", Color32::from_rgb(13, 17, 23), Color32::from_rgb(31, 111, 235)),
                         ("vlc", "VLC Classic", Color32::from_rgb(37, 37, 38), Color32::from_rgb(255, 136, 0)),
-                        ("netflix", "Netflix", Color32::from_rgb(20, 20, 20), Color32::from_rgb(229, 9, 20)),
+                        ("netflix", "Netflix", Color32::from_rgb(20, 20, 20), Color32::from_rgb(255, 77, 77)),
                         ("youtube", "YouTube Player", Color32::from_rgb(15, 15, 15), Color32::from_rgb(62, 166, 255)),
                         ("valor-purple", "Obsidian Violet", Color32::from_rgb(16, 16, 16), Color32::from_rgb(168, 85, 247)),
                         ("cyber-crimson", "Cyber Crimson", Color32::from_rgb(12, 10, 15), Color32::from_rgb(244, 63, 94)),
@@ -10356,6 +10356,174 @@ impl<'a> ShellRenderer<'a> {
                                 }
                         }
                         ui.add_space(12.0);
+                    }
+
+                    if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                        enum NfCard<'a> {
+                            Series(&'a crate::view_models::SeriesCardViewModel),
+                            Movie(&'a MediaItem),
+                        }
+                        let mut genre_map: std::collections::BTreeMap<String, Vec<NfCard<'_>>> =
+                            std::collections::BTreeMap::new();
+
+                        for sc in series_cards {
+                            if let Some(info) = state.tmdb_series_cache.get(&sc.series_key) {
+                                for g in &info.genres {
+                                    let g_name = g.trim();
+                                    if !g_name.is_empty() {
+                                        genre_map
+                                            .entry(g_name.to_string())
+                                            .or_default()
+                                            .push(NfCard::Series(sc));
+                                    }
+                                }
+                            }
+                        }
+                        for item in active_items {
+                            if item.series_id.is_some() {
+                                continue;
+                            }
+                            if let Some(tele) = state.media_telemetry.get(&item.fingerprint) {
+                                for g in &tele.genres {
+                                    let g_name = g.trim();
+                                    if !g_name.is_empty() {
+                                        genre_map
+                                            .entry(g_name.to_string())
+                                            .or_default()
+                                            .push(NfCard::Movie(item));
+                                    }
+                                }
+                            }
+                        }
+
+                        // Order Thriller & popular genres first
+                        let priority = ["Thriller", "Action", "Crime", "Mystery", "Drama", "Sci-Fi", "Comedy"];
+                        let mut ordered_genres: Vec<String> = Vec::new();
+                        for p in priority {
+                            if let Some(k) = genre_map.keys().find(|k| k.eq_ignore_ascii_case(p)).cloned() {
+                                ordered_genres.push(k);
+                            }
+                        }
+                        for k in genre_map.keys() {
+                            if !ordered_genres.contains(k) {
+                                ordered_genres.push(k.clone());
+                            }
+                        }
+
+                        let poster_row_h = 216.0_f32;
+                        for genre in ordered_genres {
+                            let Some(cards) = genre_map.get(&genre) else {
+                                continue;
+                            };
+                            if cards.is_empty() {
+                                continue;
+                            }
+                            render_section_header(ui, &genre, "");
+                            egui::ScrollArea::horizontal()
+                                .id_salt(("nf_genre_row", &genre))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 12.0;
+                                        for (c_idx, card) in cards.iter().enumerate() {
+                                            let (title, tex_key, img_path) = match card {
+                                                NfCard::Series(sc) => {
+                                                    let p = state
+                                                        .tmdb_series_cache
+                                                        .get(&sc.series_key)
+                                                        .and_then(|i| i.poster_path.as_ref())
+                                                        .filter(|p| p.is_file())
+                                                        .cloned()
+                                                        .or_else(|| {
+                                                            sc.episodes.first().and_then(|e| {
+                                                                crate::media_pages::thumbnail_path(&e.fingerprint)
+                                                            })
+                                                        });
+                                                    (sc.title.clone(), format!("series_poster_{}", sc.series_key), p)
+                                                }
+                                                NfCard::Movie(m) => {
+                                                    let p = crate::media_pages::thumbnail_path(&m.fingerprint);
+                                                    (m.title.clone(), m.fingerprint.clone(), p)
+                                                }
+                                            };
+
+                                            let tex = img_path.as_ref().and_then(|p| {
+                                                textures.get_or_request(ui.ctx(), &tex_key, Some(p))
+                                            });
+                                            // River design: fit card width to poster's natural aspect ratio
+                                            let aspect = tex
+                                                .map(|t| {
+                                                    let sz = t.size_vec2();
+                                                    if sz.y > 0.0 { (sz.x / sz.y).clamp(0.55, 1.85) } else { 2.0 / 3.0 }
+                                                })
+                                                .unwrap_or(2.0 / 3.0);
+                                            let w = (poster_row_h * aspect).round();
+                                            let (rect, resp) = ui.allocate_exact_size(vec2(w, poster_row_h), Sense::click());
+                                            if resp.hovered() {
+                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            }
+                                            let rad = CornerRadius::same(6);
+                                            if let Some(t) = tex {
+                                                egui::Image::new(egui::load::SizedTexture::from_handle(t))
+                                                    .uv(Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)))
+                                                    .corner_radius(rad)
+                                                    .paint_at(ui, rect);
+                                            } else {
+                                                crate::media_pages::render_named_poster_card(
+                                                    ui,
+                                                    rect,
+                                                    &title,
+                                                    None,
+                                                    None,
+                                                    false,
+                                                    &self.tokens,
+                                                );
+                                            }
+                                            if resp.hovered() {
+                                                ui.painter().rect_stroke(
+                                                    rect,
+                                                    rad,
+                                                    Stroke::new(2.0, self.tokens.accent),
+                                                    StrokeKind::Inside,
+                                                );
+                                                let scrim = Rect::from_min_max(
+                                                    Pos2::new(rect.left(), rect.bottom() - 40.0),
+                                                    rect.max,
+                                                );
+                                                ui.painter().rect_filled(
+                                                    scrim,
+                                                    CornerRadius::ZERO,
+                                                    Color32::from_black_alpha(190),
+                                                );
+                                                ui.painter().text(
+                                                    Pos2::new(scrim.left() + 8.0, scrim.center().y),
+                                                    Align2::LEFT_CENTER,
+                                                    crate::ui_helpers::truncate_text_exact(
+                                                        ui.painter(),
+                                                        &title,
+                                                        FontId::proportional(12.5),
+                                                        (w - 16.0).max(20.0),
+                                                    ),
+                                                    FontId::proportional(12.5),
+                                                    Color32::WHITE,
+                                                );
+                                            }
+                                            if resp.clicked() {
+                                                match card {
+                                                    NfCard::Series(sc) => {
+                                                        open_series_page(ui, state, sc.series_key.clone());
+                                                    }
+                                                    NfCard::Movie(m) => {
+                                                        action = ShellAction::PlayMedia(PathBuf::from(&m.file_path));
+                                                    }
+                                                }
+                                            }
+                                            let _ = c_idx;
+                                        }
+                                    });
+                                });
+                            ui.add_space(14.0);
+                        }
                     }
 
                     if continue_items.is_empty() && recent_items.is_empty() && fav_items.is_empty() {

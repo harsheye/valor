@@ -683,7 +683,9 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 }
             }
 
-            if next_ep_opt.is_some() {
+            let has_queue_next =
+                controller.snapshot().queue_index + 1 < controller.snapshot().queue.len();
+            if next_ep_opt.is_some() || has_queue_next {
                 rx -= tk.slot_w;
                 let next_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
                 let next_open = state.active_panel == Some(CinemaPanel::NextEpisode);
@@ -972,7 +974,7 @@ fn render_seek_bar(
     ui.painter().text(
         Pos2::new(win_rect.right() - tk.px(42.0), bar_y),
         Align2::RIGHT_CENTER,
-        format!("-{}", fmt_time(rem)),
+        fmt_time(rem),
         FontId::proportional(tk.px(22.0)),
         tk.text_primary,
     );

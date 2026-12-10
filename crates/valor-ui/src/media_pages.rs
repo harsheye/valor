@@ -21,7 +21,7 @@ use crate::view_models::{
     FilterPill, LibraryTab, MovieCardViewModel, SeriesCardViewModel,
 };
 
-fn cached_thumbnail_dir() -> Option<&'static PathBuf> {
+pub fn cached_thumbnail_dir() -> Option<&'static PathBuf> {
     static THUMB_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
     THUMB_DIR
         .get_or_init(|| {

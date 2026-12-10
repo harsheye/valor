@@ -412,17 +412,17 @@ impl ShellTokens {
                 t.divider_strong = Color32::from_rgb(0x3E, 0x3E, 0x3E);
                 t.hover_fill = Color32::from_rgb(0x2C, 0x2C, 0x2C);
                 t.pressed_fill = Color32::from_rgb(0x36, 0x36, 0x36);
-                t.accent = Color32::from_rgb(0xE5, 0x09, 0x14);
-                t.accent_hover = Color32::from_rgb(0xF4, 0x06, 0x12);
+                t.accent = Color32::from_rgb(0xFF, 0x4D, 0x4D);
+                t.accent_hover = Color32::from_rgb(0xFF, 0x6B, 0x6B);
                 t.text_on_accent = Color32::WHITE;
-                t.active_nav_tint = Color32::from_rgba_unmultiplied(0xE5, 0x09, 0x14, 34);
-                t.selected_fill = Color32::from_rgba_unmultiplied(0xE5, 0x09, 0x14, 38);
-                t.soft_accent = Color32::from_rgba_unmultiplied(0xE5, 0x09, 0x14, 24);
+                t.active_nav_tint = Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x4D, 34);
+                t.selected_fill = Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x4D, 38);
+                t.soft_accent = Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x4D, 24);
                 t.text_primary = Color32::WHITE;
                 t.text_secondary = Color32::from_rgb(0xC8, 0xC8, 0xC8);
                 t.text_tertiary = Color32::from_rgb(0x88, 0x88, 0x88);
                 t.text_muted = Color32::from_rgb(0x9E, 0x9E, 0x9E);
-                t.theme.accent_blue = Color32::from_rgb(0xE5, 0x09, 0x14);
+                t.theme.accent_blue = Color32::from_rgb(0xFF, 0x4D, 0x4D);
             }
             "cloudflare-docs" => {
                 t.window_bg = Color32::from_rgb(13, 17, 23);

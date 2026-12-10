@@ -250,68 +250,80 @@ pub fn render_episodes_panel(
             apply_dark_scrollbar_style(ui, tk);
             ui.painter().rect_filled(panel_rect, tk.panel_radius, tk.panel_bg);
 
+            let multi_season = series.seasons.len() > 1;
             let header_rect = Rect::from_min_size(
                 panel_rect.min,
                 Vec2::new(panel_rect.width(), tk.episodes_header_h),
             );
-            let back_hit = Rect::from_min_size(
-                header_rect.min,
-                Vec2::new(tk.px(68.0), header_rect.height()),
-            );
-            let title_hit = Rect::from_min_max(
-                Pos2::new(back_hit.right(), header_rect.top()),
-                header_rect.max,
-            );
-            let back_resp = accessible_button(
-                ui,
-                back_hit,
-                Id::new("cinema_episodes_back_btn"),
-                "Close episodes",
-                tk,
-            );
-            let header_resp = accessible_button(
-                ui,
-                title_hit,
-                Id::new("cinema_episodes_header_btn"),
-                if state.season_picker_open {
-                    &series.series_title
-                } else {
-                    "Switch season"
-                },
-                tk,
-            );
-            if back_resp.hovered() || header_resp.hovered() {
-                ui.painter().rect_filled(header_rect, tk.panel_radius, tk.hover_bg);
-            }
-            if back_resp.clicked() {
-                state.season_picker_open = false;
-                state.active_panel = None;
-                state.panel_pinned = false;
-            } else if header_resp.clicked() {
-                state.season_picker_open = !state.season_picker_open;
-            }
+            if multi_season {
+                let back_hit = Rect::from_min_size(
+                    header_rect.min,
+                    Vec2::new(tk.px(68.0), header_rect.height()),
+                );
+                let title_hit = Rect::from_min_max(
+                    Pos2::new(back_hit.right(), header_rect.top()),
+                    header_rect.max,
+                );
+                let back_resp = accessible_button(
+                    ui,
+                    back_hit,
+                    Id::new("cinema_episodes_back_btn"),
+                    "Close episodes",
+                    tk,
+                );
+                let header_resp = accessible_button(
+                    ui,
+                    title_hit,
+                    Id::new("cinema_episodes_header_btn"),
+                    if state.season_picker_open {
+                        &series.series_title
+                    } else {
+                        "Switch season"
+                    },
+                    tk,
+                );
+                if back_resp.hovered() || header_resp.hovered() {
+                    ui.painter().rect_filled(header_rect, tk.panel_radius, tk.hover_bg);
+                }
+                if back_resp.clicked() {
+                    state.season_picker_open = false;
+                    state.active_panel = None;
+                    state.panel_pinned = false;
+                } else if header_resp.clicked() {
+                    state.season_picker_open = !state.season_picker_open;
+                }
 
-            let arrow_center = Pos2::new(header_rect.left() + tk.px(40.0), header_rect.center().y);
-            draw_icon(
-                ui.painter(),
-                arrow_center,
-                tk.px(28.0),
-                tk.px(3.0),
-                tk.text_primary,
-                CinemaIcon::Back,
-            );
-            let header_title = if state.season_picker_open {
-                series.series_title.clone()
+                let arrow_center = Pos2::new(header_rect.left() + tk.px(40.0), header_rect.center().y);
+                draw_icon(
+                    ui.painter(),
+                    arrow_center,
+                    tk.px(28.0),
+                    tk.px(3.0),
+                    tk.text_primary,
+                    CinemaIcon::Back,
+                );
+                let header_title = if state.season_picker_open {
+                    series.series_title.clone()
+                } else {
+                    format!("Season {active_season_num}")
+                };
+                ui.painter().text(
+                    Pos2::new(header_rect.left() + tk.px(78.0), header_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    header_title,
+                    FontId::proportional(tk.px(38.0)),
+                    tk.text_primary,
+                );
             } else {
-                format!("Season {active_season_num}")
-            };
-            ui.painter().text(
-                Pos2::new(header_rect.left() + tk.px(78.0), header_rect.center().y),
-                Align2::LEFT_CENTER,
-                header_title,
-                FontId::proportional(tk.px(38.0)),
-                tk.text_primary,
-            );
+                state.season_picker_open = false;
+                ui.painter().text(
+                    Pos2::new(header_rect.left() + tk.px(28.0), header_rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &series.series_title,
+                    FontId::proportional(tk.px(38.0)),
+                    tk.text_primary,
+                );
+            }
 
             let content_rect = Rect::from_min_max(
                 Pos2::new(panel_rect.left(), header_rect.bottom()),
@@ -434,22 +446,28 @@ pub fn render_episodes_panel(
                                         Color32::WHITE,
                                     );
                                 }
-                                let badge_rect = Rect::from_min_max(
-                                    Pos2::new(thumb_rect.left(), thumb_rect.bottom() - tk.px(40.0)),
-                                    thumb_rect.max,
-                                );
+                                // Blackish backdrop over the thumbnail with centered equalizer + "Now Playing"
                                 ui.painter().rect_filled(
-                                    badge_rect,
+                                    thumb_rect,
                                     CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                                    Color32::from_rgba_unmultiplied(0, 0, 0, 145),
                                 );
                                 let t = if prefers_reduced {
                                     0.5
                                 } else {
                                     ctx.input(|i| i.time) as f32
                                 };
-                                let eq_x = badge_rect.left() + tk.px(14.0);
-                                let eq_base_y = badge_rect.bottom() - tk.px(10.0);
+                                let label_font = FontId::proportional(tk.px(20.0));
+                                let label_galley = ui.painter().layout_no_wrap(
+                                    "Now Playing".to_string(),
+                                    label_font,
+                                    tk.text_primary,
+                                );
+                                let eq_total_w = tk.px(22.0);
+                                let gap = tk.px(10.0);
+                                let total_w = eq_total_w + gap + label_galley.size().x;
+                                let start_x = thumb_rect.center().x - total_w * 0.5;
+                                let eq_base_y = thumb_rect.center().y + tk.px(9.0);
                                 for b in 0..3 {
                                     let phase = t * 6.0 + b as f32 * 1.4;
                                     let h_frac = if prefers_reduced {
@@ -459,16 +477,17 @@ pub fn render_episodes_panel(
                                     };
                                     let bar_h = tk.px(18.0) * h_frac;
                                     let bar = Rect::from_min_size(
-                                        Pos2::new(eq_x + b as f32 * tk.px(7.0), eq_base_y - bar_h),
+                                        Pos2::new(start_x + b as f32 * tk.px(7.0), eq_base_y - bar_h),
                                         Vec2::new(tk.px(4.0), bar_h),
                                     );
                                     ui.painter().rect_filled(bar, 0.0, tk.accent);
                                 }
-                                ui.painter().text(
-                                    Pos2::new(eq_x + tk.px(28.0), badge_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    "Now Playing",
-                                    FontId::proportional(tk.px(18.0)),
+                                ui.painter().galley(
+                                    Pos2::new(
+                                        start_x + eq_total_w + gap,
+                                        thumb_rect.center().y - label_galley.size().y * 0.5,
+                                    ),
+                                    label_galley,
                                     tk.text_primary,
                                 );
 

@@ -3055,6 +3055,17 @@ fn resolve_library_tmdb_and_recommendations(
                         })
                         .unwrap_or_default();
                     let _ = tx.send((item.fingerprint.clone(), tmdb_id, genres, vote));
+                    if let Some(poster_rel) = first.get("poster_path").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                        if let Some(cache_dir) = valor_ui::media_pages::cached_thumbnail_dir() {
+                            let poster_dest = cache_dir.join(format!("{}.jpg", item.fingerprint));
+                            if !poster_dest.exists() {
+                                let img_url = format!("https://image.tmdb.org/t/p/w342{poster_rel}");
+                                let _ = silent_curl()
+                                    .args(["-sS", "--max-time", "10", "-o", &poster_dest.to_string_lossy(), &img_url])
+                                    .output();
+                            }
+                        }
+                    }
                     let skip_pen = tele
                         .get(&item.fingerprint)
                         .map(|t| 1.0 / (1.0 + (t.skips_used as f64) * 0.25))

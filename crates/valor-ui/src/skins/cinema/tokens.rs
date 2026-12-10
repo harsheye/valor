@@ -95,13 +95,6 @@ impl CinemaTokens {
 
     pub fn for_viewport(viewport: Rect, valor_accent: Color32) -> Self {
         let scale = Self::compute_scale(viewport);
-        // Never use Netflix red in the Cinema skin; fall back to Valor's orange accent.
-        let is_red = valor_accent.r() > 180 && valor_accent.g() < 40 && valor_accent.b() < 40;
-        let valor_accent = if is_red {
-            Color32::from_rgb(0xF6, 0x82, 0x1F)
-        } else {
-            valor_accent
-        };
         Self {
             scale,
             accent: valor_accent,
@@ -139,7 +132,7 @@ impl CinemaTokens {
             title_x: 700.0 * scale,
             title_font: (26.0 * scale).max(11.0),
 
-            seekbar_bottom: 100.0 * scale,
+            seekbar_bottom: 124.0 * scale,
             seekbar_h: (4.0 * scale).max(2.0),
             seekbar_hover_h: (8.0 * scale).max(4.0),
             seekbar_handle_r: (10.0 * scale).max(5.0),
@@ -152,7 +145,7 @@ impl CinemaTokens {
             sub_font_size: (50.0 * scale).max(16.0),
             sub_bottom_offset: 170.0 * scale,
 
-            panel_bottom_anchor: 116.0 * scale,
+            panel_bottom_anchor: 140.0 * scale,
             next_ep_w: 875.0 * scale,
             next_ep_h: 343.0 * scale,
             next_ep_right: 71.0 * scale,

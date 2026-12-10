@@ -148,7 +148,7 @@ pub const SETTINGS_THEMES: &[ThemeOption] = &[
         id: "netflix",
         name: "Netflix",
         bg: Color32::from_rgb(0x14, 0x14, 0x14),
-        accent: Color32::from_rgb(0xE5, 0x09, 0x14),
+        accent: Color32::from_rgb(0xFF, 0x4D, 0x4D),
     },
     ThemeOption {
         id: "youtube",

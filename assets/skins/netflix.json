@@ -11,16 +11,16 @@
     "content_surface": "#141414",
     "card_fill": "#1E1E1E",
     "field_fill": "#222222",
-    "accent": "#E50914",
-    "accent_hover": "#F40612",
+    "accent": "#FF4D4D",
+    "accent_hover": "#FF6B6B",
     "text_primary": "#FFFFFF",
     "text_secondary": "#C8C8C8",
     "text_tertiary": "#888888",
     "divider": "#2A2A2A",
     "player_bar_bg": "#0A0A0AE0",
-    "scrubber_fill": "#E50914",
+    "scrubber_fill": "#FF4D4D",
     "scrubber_track": "#4D4D4D",
-    "scrubber_knob": "#E50914"
+    "scrubber_knob": "#FF4D4D"
   },
   "shell_layout": {
     "nav_position": "top_navbar",
