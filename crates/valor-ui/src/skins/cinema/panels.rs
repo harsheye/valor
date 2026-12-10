@@ -36,6 +36,10 @@ pub struct CinemaState {
     pub autoplay_triggered_for_item: Option<String>,
     pub is_dragging_seek: bool,
     pub seek_preview_time: Option<f64>,
+    pub seek_hold: Option<(f64, Instant)>,
+    pub seek_edge_anim: Option<(bool, f64, Instant)>,
+    pub volume_osd_until: Option<Instant>,
+    pub volume_osd_value: Option<(f64, bool)>,
     pub report_toast_until: Option<Instant>,
 }
 
@@ -59,6 +63,10 @@ impl Default for CinemaState {
             autoplay_triggered_for_item: None,
             is_dragging_seek: false,
             seek_preview_time: None,
+            seek_hold: None,
+            seek_edge_anim: None,
+            volume_osd_until: None,
+            volume_osd_value: None,
             report_toast_until: None,
         }
     }

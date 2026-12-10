@@ -1561,14 +1561,40 @@ impl eframe::App for ValorShellApp {
             }
         }
         let os_is_light = matches!(ctx.system_theme(), Some(egui::Theme::Light));
-        self.valor_share
-            .update_data(&self.state.settings.valor_share, &self.items, &self.positions);
-        self.state.share_server_url = self.valor_share.listen_url.clone();
-        self.state.share_server_urls = filter_lan_only_urls(&self.valor_share.listen_urls);
-        let share_stats = self.valor_share.stats();
-        self.state.share_clients_connected = share_stats.clients_connected;
-        self.state.share_active_streams = share_stats.active_streams;
-        self.state.share_outgoing_mbps = (share_stats.bytes_sent as f64 / 125_000.0) as f32;
+        let share_sig = (
+            self.state.data_revision,
+            self.state.settings.valor_share.enabled,
+            self.state.settings.valor_share.port,
+            self.state.settings.valor_share.rules.len(),
+            self.items.len(),
+            self.positions.len(),
+        );
+        let share_sig_id = egui::Id::new("valor_share_sync_sig");
+        let prev_share_sig = ctx.data_mut(|d| d.get_temp::<(u64, bool, u16, usize, usize, usize)>(share_sig_id));
+        if prev_share_sig != Some(share_sig) {
+            ctx.data_mut(|d| d.insert_temp(share_sig_id, share_sig));
+            self.valor_share
+                .update_data(&self.state.settings.valor_share, &self.items, &self.positions);
+            self.state.share_server_url = self.valor_share.listen_url.clone();
+            self.state.share_server_urls = filter_lan_only_urls(&self.valor_share.listen_urls);
+        }
+        let share_stats_ts_id = egui::Id::new("valor_share_stats_ts");
+        let refresh_share_stats = ctx.data_mut(|d| {
+            let now = std::time::Instant::now();
+            match d.get_temp::<std::time::Instant>(share_stats_ts_id) {
+                Some(t) if now.duration_since(t) < std::time::Duration::from_secs(2) => false,
+                _ => {
+                    d.insert_temp(share_stats_ts_id, now);
+                    true
+                }
+            }
+        });
+        if refresh_share_stats {
+            let share_stats = self.valor_share.stats();
+            self.state.share_clients_connected = share_stats.clients_connected;
+            self.state.share_active_streams = share_stats.active_streams;
+            self.state.share_outgoing_mbps = (share_stats.bytes_sent as f64 / 125_000.0) as f32;
+        }
         if let Some(ref rx) = self.ipc_rx {
             while let Ok(path) = rx.try_recv() {
                 let _ = self.player.send(PlayerCommand::Open {
@@ -1625,14 +1651,19 @@ impl eframe::App for ValorShellApp {
         }
         let reduce_motion = self.state.settings.reduce_motion_mode == "on"
             || self.state.settings.prefers_reduced_motion;
-        ctx.style_mut_of(egui::Theme::Dark, |s| {
-            s.visuals.widgets.inactive.corner_radius = egui::CornerRadius::ZERO;
-            s.visuals.widgets.hovered.corner_radius = egui::CornerRadius::ZERO;
-            s.visuals.widgets.active.corner_radius = egui::CornerRadius::ZERO;
-            s.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::ZERO;
-            s.visuals.widgets.open.corner_radius = egui::CornerRadius::ZERO;
-            s.animation_time = if reduce_motion { 0.0 } else { 1.0 / 12.0 };
-        });
+        let style_sig_id = egui::Id::new("valor_dark_style_reduce_motion");
+        let prev_reduce = ctx.data_mut(|d| d.get_temp::<bool>(style_sig_id));
+        if prev_reduce != Some(reduce_motion) {
+            ctx.data_mut(|d| d.insert_temp(style_sig_id, reduce_motion));
+            ctx.style_mut_of(egui::Theme::Dark, |s| {
+                s.visuals.widgets.inactive.corner_radius = egui::CornerRadius::ZERO;
+                s.visuals.widgets.hovered.corner_radius = egui::CornerRadius::ZERO;
+                s.visuals.widgets.active.corner_radius = egui::CornerRadius::ZERO;
+                s.visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::ZERO;
+                s.visuals.widgets.open.corner_radius = egui::CornerRadius::ZERO;
+                s.animation_time = if reduce_motion { 0.0 } else { 1.0 / 12.0 };
+            });
+        }
         let renderer = ShellRenderer::new(&self.tokens, &self.icons);
         let action = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
@@ -2373,8 +2404,25 @@ impl eframe::App for ValorShellApp {
                 }
             }
         }
-        self.state.cast_devices = self.cast.devices();
-        self.state.cast_snapshot = self.cast.snapshot();
+        let cast_active = self.state.cast_modal_open
+            || self.state.cast_snapshot.scanning
+            || self.state.cast_snapshot.device.is_some();
+        let cast_ts_id = egui::Id::new("valor_cast_poll_ts");
+        let refresh_cast = cast_active
+            || ctx.data_mut(|d| {
+                let now = std::time::Instant::now();
+                match d.get_temp::<std::time::Instant>(cast_ts_id) {
+                    Some(t) if now.duration_since(t) < std::time::Duration::from_secs(1) => false,
+                    _ => {
+                        d.insert_temp(cast_ts_id, now);
+                        true
+                    }
+                }
+            });
+        if refresh_cast {
+            self.state.cast_devices = self.cast.devices();
+            self.state.cast_snapshot = self.cast.snapshot();
+        }
 
         if let Some((kind, mut input_val)) = self.file_dialog.take() {
             let (title, hint, action_lbl) = match kind {

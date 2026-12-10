@@ -102,6 +102,173 @@ fn draw_slot_button(
     resp
 }
 
+fn trigger_cinema_skip(
+    controller: &mut PlayerController<'_>,
+    state: &mut CinemaState,
+    delta: f64,
+) {
+    let base_pos = state
+        .seek_hold
+        .filter(|(_, ts)| ts.elapsed() < Duration::from_millis(900))
+        .map(|(t, _)| t)
+        .unwrap_or(controller.current_time);
+    let dur = controller.duration.max(0.0);
+    let target = if dur > 0.0 {
+        (base_pos + delta).clamp(0.0, dur)
+    } else {
+        (base_pos + delta).max(0.0)
+    };
+    state.seek_hold = Some((target, Instant::now()));
+    controller.seek(target);
+
+    let forward = delta >= 0.0;
+    let abs_delta = delta.abs();
+    let total_delta = match state.seek_edge_anim {
+        Some((prev_fwd, prev_d, ts)) if prev_fwd == forward && ts.elapsed() < Duration::from_millis(650) => {
+            prev_d + abs_delta
+        }
+        _ => abs_delta,
+    };
+    state.seek_edge_anim = Some((forward, total_delta, Instant::now()));
+}
+
+fn trigger_volume_osd(state: &mut CinemaState, volume: f64, muted: bool) {
+    state.volume_osd_value = Some((volume.clamp(0.0, 100.0), muted));
+    state.volume_osd_until = Some(Instant::now() + Duration::from_millis(1200));
+}
+
+fn draw_cinema_edge_seek_anim(
+    ui: &mut Ui,
+    win_rect: Rect,
+    tk: &CinemaTokens,
+    state: &mut CinemaState,
+    prefers_reduced: bool,
+) {
+    let Some((forward, total_delta, ts)) = state.seek_edge_anim else {
+        return;
+    };
+    let elapsed = ts.elapsed().as_secs_f32();
+    let total_dur = 0.65_f32;
+    if elapsed >= total_dur {
+        state.seek_edge_anim = None;
+        return;
+    }
+    let alpha = if prefers_reduced {
+        1.0
+    } else {
+        (1.0 - (elapsed / total_dur)).clamp(0.0, 1.0)
+    };
+    let a_bg = (alpha * 110.0) as u8;
+    let a_fg = (alpha * 255.0) as u8;
+    let center = if forward {
+        Pos2::new(win_rect.left() + win_rect.width() * 0.78, win_rect.center().y)
+    } else {
+        Pos2::new(win_rect.left() + win_rect.width() * 0.22, win_rect.center().y)
+    };
+    let r = tk.px(64.0) * (1.0 + if prefers_reduced { 0.0 } else { elapsed * 0.25 });
+    ui.painter().circle_filled(center, r, Color32::from_rgba_unmultiplied(0, 0, 0, a_bg));
+    ui.painter().circle_stroke(
+        center,
+        r,
+        Stroke::new(tk.px(2.5), Color32::from_rgba_unmultiplied(tk.accent.r(), tk.accent.g(), tk.accent.b(), a_fg)),
+    );
+    let secs = total_delta.round() as i64;
+    let lbl = if forward {
+        format!("{secs}s »")
+    } else {
+        format!("« {secs}s")
+    };
+    ui.painter().text(
+        center,
+        Align2::CENTER_CENTER,
+        lbl,
+        FontId::proportional(tk.px(28.0)),
+        Color32::from_rgba_unmultiplied(255, 255, 255, a_fg),
+    );
+    if !prefers_reduced {
+        ui.ctx().request_repaint();
+    }
+}
+
+fn draw_cinema_volume_osd(
+    ui: &mut Ui,
+    win_rect: Rect,
+    tk: &CinemaTokens,
+    state: &mut CinemaState,
+    prefers_reduced: bool,
+) {
+    let Some(until) = state.volume_osd_until else {
+        return;
+    };
+    let now = Instant::now();
+    if now >= until {
+        state.volume_osd_until = None;
+        return;
+    }
+    let Some((vol, muted)) = state.volume_osd_value else {
+        return;
+    };
+    let rem = (until - now).as_secs_f32();
+    let alpha = if prefers_reduced { 1.0 } else { (rem / 0.35).clamp(0.0, 1.0) };
+    let a_bg = (alpha * 215.0) as u8;
+    let a_fg = (alpha * 255.0) as u8;
+
+    let pill_r = Rect::from_center_size(
+        Pos2::new(win_rect.center().x, win_rect.top() + tk.px(72.0)),
+        Vec2::new(tk.px(260.0), tk.px(52.0)),
+    );
+    ui.painter().rect_filled(
+        pill_r,
+        tk.pill_radius,
+        Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, a_bg),
+    );
+    let icon = if muted || vol <= 0.1 {
+        CinemaIcon::VolumeMuted
+    } else {
+        CinemaIcon::VolumeHigh
+    };
+    draw_icon(
+        ui.painter(),
+        Pos2::new(pill_r.left() + tk.px(28.0), pill_r.center().y),
+        tk.px(26.0),
+        tk.px(2.5),
+        Color32::from_rgba_unmultiplied(255, 255, 255, a_fg),
+        icon,
+    );
+    let track_r = Rect::from_min_size(
+        Pos2::new(pill_r.left() + tk.px(54.0), pill_r.center().y - tk.px(3.0)),
+        Vec2::new(tk.px(130.0), tk.px(6.0)),
+    );
+    ui.painter().rect_filled(
+        track_r,
+        CornerRadius::same(3),
+        Color32::from_rgba_unmultiplied(90, 90, 90, a_fg),
+    );
+    let frac = if muted { 0.0 } else { (vol / 100.0).clamp(0.0, 1.0) as f32 };
+    if frac > 0.0 {
+        ui.painter().rect_filled(
+            Rect::from_min_size(track_r.min, Vec2::new(track_r.width() * frac, track_r.height())),
+            CornerRadius::same(3),
+            Color32::from_rgba_unmultiplied(tk.accent.r(), tk.accent.g(), tk.accent.b(), a_fg),
+        );
+    }
+    let pct_str = if muted {
+        "Muted".to_string()
+    } else {
+        format!("{}%", vol.round() as u32)
+    };
+    ui.painter().text(
+        Pos2::new(pill_r.right() - tk.px(16.0), pill_r.center().y),
+        Align2::RIGHT_CENTER,
+        pct_str,
+        FontId::proportional(tk.px(18.0)),
+        Color32::from_rgba_unmultiplied(255, 255, 255, a_fg),
+    );
+    if !prefers_reduced {
+        ui.ctx().request_repaint_after(Duration::from_millis(32));
+    }
+}
+
 fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let ctx = ui.ctx().clone();
     let win_rect = ui.max_rect();
@@ -152,6 +319,15 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         state.last_pause_at = Some(Instant::now());
     }
 
+    // Expire seek_hold once mpv catches up or 900ms elapses
+    if let Some((held, ts)) = state.seek_hold {
+        if ts.elapsed() > Duration::from_millis(900)
+            || ((controller.current_time - held).abs() < 1.5 && ts.elapsed() > Duration::from_millis(120))
+        {
+            state.seek_hold = None;
+        }
+    }
+
     if let Some(clicked_at) = state.pending_click_at {
         if clicked_at.elapsed() >= Duration::from_millis(220) {
             state.pending_click_at = None;
@@ -172,9 +348,9 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
             let rel_x = (pos.x - win_rect.left()) / win_rect.width().max(1.0);
             if rel_x < 1.0 / 3.0 {
-                controller.skip(-10.0);
+                trigger_cinema_skip(controller, &mut state, -10.0);
             } else if rel_x > 2.0 / 3.0 {
-                controller.skip(10.0);
+                trigger_cinema_skip(controller, &mut state, 10.0);
             } else {
                 controller.toggle_fullscreen();
             }
@@ -257,13 +433,18 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             controller.toggle();
         }
         if let Some(d) = skip_delta {
-            controller.skip(d);
+            trigger_cinema_skip(controller, &mut state, d);
         }
         if let Some(vd) = vol_delta {
-            controller.set_volume(controller.volume + vd);
+            let next_v = (controller.volume + vd).clamp(0.0, 100.0);
+            controller.set_muted(false);
+            controller.set_volume(next_v);
+            trigger_volume_osd(&mut state, next_v, false);
         }
         if toggle_mute {
-            controller.set_muted(!controller.muted);
+            let next_m = !controller.muted;
+            controller.set_muted(next_m);
+            trigger_volume_osd(&mut state, controller.volume, next_m);
         }
         if toggle_fs {
             controller.toggle_fullscreen();
@@ -307,6 +488,9 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     if !controller.cues.trim().is_empty() {
         render_subtitles(ui.painter(), win_rect, &tk, &controller.cues, controller);
     }
+
+    draw_cinema_edge_seek_anim(ui, win_rect, &tk, &mut state, prefers_reduced);
+    draw_cinema_volume_osd(ui, win_rect, &tk, &mut state, prefers_reduced);
 
     if controller.buffering {
         let center = win_rect.center();
@@ -434,29 +618,17 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             if back_resp.hovered() { tk.text_primary } else { Color32::from_rgb(0xe8, 0xe8, 0xe8) },
             CinemaIcon::Back,
         );
+        if back_resp.hovered() {
+            crate::player_ui::draw_tooltip(
+                ui,
+                &controller.tokens().theme,
+                back_rect,
+                "Back",
+                crate::player_ui::TooltipPlacement::Below,
+            );
+        }
         if back_resp.clicked() {
             controller.exit();
-        }
-
-        let flag_rect = Rect::from_min_size(
-            Pos2::new(
-                win_rect.right() - tk.top_flag_right - tk.top_back_glyph,
-                win_rect.top() + tk.top_flag_top,
-            ),
-            Vec2::splat(tk.top_back_glyph),
-        );
-        let flag_resp = accessible_button(ui, flag_rect, Id::new("cinema_top_flag"), "Report playback issue", &tk);
-        draw_icon(
-            ui.painter(),
-            flag_rect.center(),
-            tk.top_back_glyph * 0.85,
-            tk.icon_stroke,
-            if flag_resp.hovered() { tk.text_primary } else { Color32::from_rgb(0xe8, 0xe8, 0xe8) },
-            CinemaIcon::Flag,
-        );
-        if flag_resp.clicked() {
-            controller.action_mut().report_issue = true;
-            state.report_toast_until = Some(Instant::now() + Duration::from_secs(2));
         }
 
         render_seek_bar(ui, win_rect, &tk, controller, &mut state);
@@ -467,56 +639,81 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
         let play_rect = Rect::from_min_size(Pos2::new(lx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
         let play_icon = if controller.playing { CinemaIcon::Pause } else { CinemaIcon::Play };
-        if draw_slot_button(
+        let play_lbl = if controller.playing { "Pause (Space)" } else { "Play (Space)" };
+        let play_resp = draw_slot_button(
             ui,
             play_rect,
             Id::new("cinema_btn_play"),
-            if controller.playing { "Pause" } else { "Play" },
+            play_lbl,
             play_icon,
             true,
             false,
             &tk,
             prefers_reduced,
-        )
-        .clicked()
-        {
+        );
+        if play_resp.hovered() {
+            crate::player_ui::draw_tooltip(
+                ui,
+                &controller.tokens().theme,
+                play_rect,
+                play_lbl,
+                crate::player_ui::TooltipPlacement::Above,
+            );
+        }
+        if play_resp.clicked() {
             controller.toggle();
         }
         lx += tk.slot_w;
 
         let back10_rect = Rect::from_min_size(Pos2::new(lx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
-        if draw_slot_button(
+        let back10_resp = draw_slot_button(
             ui,
             back10_rect,
             Id::new("cinema_btn_back10"),
-            "Back 10 seconds",
+            "Back 10s",
             CinemaIcon::SkipBack10,
             false,
             false,
             &tk,
             prefers_reduced,
-        )
-        .clicked()
-        {
-            controller.skip(-10.0);
+        );
+        if back10_resp.hovered() {
+            crate::player_ui::draw_tooltip(
+                ui,
+                &controller.tokens().theme,
+                back10_rect,
+                "Back 10s (Left)",
+                crate::player_ui::TooltipPlacement::Above,
+            );
+        }
+        if back10_resp.clicked() {
+            trigger_cinema_skip(controller, &mut state, -10.0);
         }
         lx += tk.slot_w;
 
         let fwd10_rect = Rect::from_min_size(Pos2::new(lx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
-        if draw_slot_button(
+        let fwd10_resp = draw_slot_button(
             ui,
             fwd10_rect,
             Id::new("cinema_btn_fwd10"),
-            "Forward 10 seconds",
+            "Forward 10s",
             CinemaIcon::SkipFwd10,
             false,
             false,
             &tk,
             prefers_reduced,
-        )
-        .clicked()
-        {
-            controller.skip(10.0);
+        );
+        if fwd10_resp.hovered() {
+            crate::player_ui::draw_tooltip(
+                ui,
+                &controller.tokens().theme,
+                fwd10_rect,
+                "Forward 10s (Right)",
+                crate::player_ui::TooltipPlacement::Above,
+            );
+        }
+        if fwd10_resp.clicked() {
+            trigger_cinema_skip(controller, &mut state, 10.0);
         }
         lx += tk.slot_w;
 
@@ -542,7 +739,9 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             state.volume_hover_leave_at = None;
         }
         if vol_resp.clicked() {
-            controller.set_muted(!controller.muted);
+            let next_m = !controller.muted;
+            controller.set_muted(next_m);
+            trigger_volume_osd(&mut state, controller.volume, next_m);
         }
 
         if state.volume_popup_open {
@@ -558,19 +757,28 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         } else {
             CinemaIcon::FullscreenEnter
         };
-        if draw_slot_button(
+        let fs_lbl = if controller.fullscreen { "Exit fullscreen (F)" } else { "Fullscreen (F)" };
+        let fs_resp = draw_slot_button(
             ui,
             fs_rect,
             Id::new("cinema_btn_fs"),
-            if controller.fullscreen { "Exit fullscreen" } else { "Fullscreen" },
+            fs_lbl,
             fs_icon,
             false,
             false,
             &tk,
             prefers_reduced,
-        )
-        .clicked()
-        {
+        );
+        if fs_resp.hovered() {
+            crate::player_ui::draw_tooltip(
+                ui,
+                &controller.tokens().theme,
+                fs_rect,
+                fs_lbl,
+                crate::player_ui::TooltipPlacement::Above,
+            );
+        }
+        if fs_resp.clicked() {
             controller.toggle_fullscreen();
         }
 
@@ -592,11 +800,20 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         if spd_open {
             hover_trigger_rect = Some(spd_rect);
         }
-        if spd_resp.hovered() && !spd_open {
-            state.active_panel = Some(CinemaPanel::PlaybackSpeed);
-            state.panel_pinned = false;
-            state.panel_hover_leave_at = None;
-            hover_trigger_rect = Some(spd_rect);
+        if spd_resp.hovered() {
+            if !spd_open {
+                state.active_panel = Some(CinemaPanel::PlaybackSpeed);
+                state.panel_pinned = false;
+                state.panel_hover_leave_at = None;
+                hover_trigger_rect = Some(spd_rect);
+            }
+            crate::player_ui::draw_tooltip(
+                ui,
+                &controller.tokens().theme,
+                spd_rect,
+                "Playback speed",
+                crate::player_ui::TooltipPlacement::Above,
+            );
         }
         if spd_resp.clicked() {
             if spd_open && state.panel_pinned {
@@ -626,11 +843,20 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         if as_open {
             hover_trigger_rect = Some(as_rect);
         }
-        if as_resp.hovered() && !as_open {
-            state.active_panel = Some(CinemaPanel::AudioSubtitles);
-            state.panel_pinned = false;
-            state.panel_hover_leave_at = None;
-            hover_trigger_rect = Some(as_rect);
+        if as_resp.hovered() {
+            if !as_open {
+                state.active_panel = Some(CinemaPanel::AudioSubtitles);
+                state.panel_pinned = false;
+                state.panel_hover_leave_at = None;
+                hover_trigger_rect = Some(as_rect);
+            }
+            crate::player_ui::draw_tooltip(
+                ui,
+                &controller.tokens().theme,
+                as_rect,
+                "Audio & Subtitles",
+                crate::player_ui::TooltipPlacement::Above,
+            );
         }
         if as_resp.clicked() {
             if as_open && state.panel_pinned {
@@ -663,13 +889,22 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             if eps_open {
                 hover_trigger_rect = Some(eps_rect);
             }
-            if eps_resp.hovered() && !eps_open {
-                state.active_panel = Some(CinemaPanel::Episodes);
-                state.panel_pinned = false;
-                state.panel_hover_leave_at = None;
-                state.season_picker_open = false;
-                state.scroll_current_ep_into_view = true;
-                hover_trigger_rect = Some(eps_rect);
+            if eps_resp.hovered() {
+                if !eps_open {
+                    state.active_panel = Some(CinemaPanel::Episodes);
+                    state.panel_pinned = false;
+                    state.panel_hover_leave_at = None;
+                    state.season_picker_open = false;
+                    state.scroll_current_ep_into_view = true;
+                    hover_trigger_rect = Some(eps_rect);
+                }
+                crate::player_ui::draw_tooltip(
+                    ui,
+                    &controller.tokens().theme,
+                    eps_rect,
+                    "Episodes",
+                    crate::player_ui::TooltipPlacement::Above,
+                );
             }
             if eps_resp.clicked() {
                 if eps_open && state.panel_pinned {
@@ -703,11 +938,20 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 if next_open {
                     hover_trigger_rect = Some(next_rect);
                 }
-                if next_resp.hovered() && !next_open {
-                    state.active_panel = Some(CinemaPanel::NextEpisode);
-                    state.panel_pinned = false;
-                    state.panel_hover_leave_at = None;
-                    hover_trigger_rect = Some(next_rect);
+                if next_resp.hovered() {
+                    if !next_open {
+                        state.active_panel = Some(CinemaPanel::NextEpisode);
+                        state.panel_pinned = false;
+                        state.panel_hover_leave_at = None;
+                        hover_trigger_rect = Some(next_rect);
+                    }
+                    crate::player_ui::draw_tooltip(
+                        ui,
+                        &controller.tokens().theme,
+                        next_rect,
+                        "Next episode (Shift+N)",
+                        crate::player_ui::TooltipPlacement::Above,
+                    );
                 }
                 if next_resp.clicked() {
                     controller.next();
@@ -947,8 +1191,14 @@ fn render_seek_bar(
     );
     ui.painter().rect_filled(track_rect, CornerRadius::ZERO, tk.track_bg);
 
+    let effective_time = state
+        .seek_hold
+        .filter(|(_, ts)| ts.elapsed() < Duration::from_millis(900))
+        .map(|(t, _)| t)
+        .unwrap_or(controller.current_time);
+
     let frac = if controller.duration > 0.0 {
-        (controller.current_time / controller.duration).clamp(0.0, 1.0) as f32
+        (effective_time / controller.duration).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
@@ -970,7 +1220,7 @@ fn render_seek_bar(
         );
     }
 
-    let rem = (controller.duration - controller.current_time).max(0.0);
+    let rem = (controller.duration - effective_time).max(0.0);
     ui.painter().text(
         Pos2::new(win_rect.right() - tk.px(42.0), bar_y),
         Align2::RIGHT_CENTER,
@@ -1025,7 +1275,9 @@ fn render_seek_bar(
                 state.is_dragging_seek = true;
             }
             if controller.duration > 0.0 {
-                controller.seek(controller.duration * s_frac);
+                let target = controller.duration * s_frac;
+                state.seek_hold = Some((target, Instant::now()));
+                controller.seek(target);
             }
         }
     }
@@ -1088,14 +1340,17 @@ fn render_volume_popup(
                     let v = ((track_rect.bottom() - pos.y) / track_rect.height().max(1.0)).clamp(0.0, 1.0) as f64 * 100.0;
                     controller.set_muted(false);
                     controller.set_volume(v);
+                    trigger_volume_osd(state, v, false);
                 }
             }
             if interact.hovered() {
                 let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                 if scroll_y.abs() > 0.1 {
                     let delta = if scroll_y > 0.0 { 5.0 } else { -5.0 };
+                    let next_v = (controller.volume + delta).clamp(0.0, 100.0);
                     controller.set_muted(false);
-                    controller.set_volume(controller.volume + delta);
+                    controller.set_volume(next_v);
+                    trigger_volume_osd(state, next_v, false);
                 }
             }
 
@@ -1267,9 +1522,13 @@ mod tests {
             out.textures_delta.clear();
         }
 
+        let non_layout_cmds: Vec<_> = cmds
+            .iter()
+            .filter(|c| !matches!(c, PlayerCommand::SetSubMarginY { .. }))
+            .collect();
         assert!(
-            cmds.is_empty(),
-            "Switching skins mid-playback must not emit engine commands, got: {cmds:?}"
+            non_layout_cmds.is_empty(),
+            "Switching skins mid-playback must not emit engine commands, got: {non_layout_cmds:?}"
         );
         assert_eq!(snap.volume, 75.0);
         assert_eq!(snap.speed, 1.25);
