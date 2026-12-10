@@ -3604,6 +3604,21 @@ fn spawn_background_thumbnailer(
     });
 }
 
+fn format_connect_error(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("connection was aborted")
+        || lower.contains("connection reset")
+        || lower.contains("timed out")
+        || lower.contains("failed to connect")
+        || lower.contains("connection refused")
+        || lower.contains("could not resolve")
+    {
+        "Could not connect to host. Make sure the device is online, Valor Share is running, and both devices are on the same LAN.".to_string()
+    } else {
+        raw.trim().to_string()
+    }
+}
+
 fn http_get_json_headers(url: &str, headers: &[(&str, &str)]) -> Result<serde_json::Value, String> {
     let mut cmd = silent_curl();
     cmd.args(["-sS", "--max-time", "10", "-H", "Accept: application/json"]);
@@ -3614,13 +3629,14 @@ fn http_get_json_headers(url: &str, headers: &[(&str, &str)]) -> Result<serde_js
     let out = cmd.output().map_err(|e| format!("curl failed: {e}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("HTTP request failed: {err}"));
+        return Err(format_connect_error(&format!("HTTP request failed: {err}")));
     }
     serde_json::from_slice(&out.stdout).map_err(|e| format!("Invalid JSON from server: {e}"))
 }
 
 fn filter_lan_only_urls(urls: &[String]) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut preferred = Vec::new();
+    let mut fallback_172 = Vec::new();
     for u in urls {
         let host = u
             .strip_prefix("http://")
@@ -3631,15 +3647,22 @@ fn filter_lan_only_urls(urls: &[String]) -> Vec<String> {
             .unwrap_or("");
         if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
             let o = ip.octets();
-            let is_lan = (o[0] == 192 && o[1] == 168)
-                || (o[0] == 10)
-                || (o[0] == 172 && (16..=31).contains(&o[1]));
-            if is_lan && !out.contains(u) {
-                out.push(u.clone());
+            if (o[0] == 192 && o[1] == 168) || o[0] == 10 {
+                if !preferred.contains(u) {
+                    preferred.push(u.clone());
+                }
+            } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                if !fallback_172.contains(u) {
+                    fallback_172.push(u.clone());
+                }
             }
         }
     }
-    out
+    if !preferred.is_empty() {
+        preferred
+    } else {
+        fallback_172
+    }
 }
 
 fn connect_valor_peer(

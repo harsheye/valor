@@ -1407,6 +1407,8 @@ fn write_simple(stream: &mut TcpStream, status: &str, content_type: &str, body: 
     );
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(body);
+    let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn mime_for_path(path: &Path) -> &'static str {

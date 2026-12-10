@@ -271,8 +271,7 @@ pub fn render_servers_page(
                     ui.vertical(|ui| {
                         ui.set_width(content_w);
 
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(12.0, 10.0);
+                ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
                             RichText::new("Network & Media Server")
@@ -287,35 +286,36 @@ pub fn render_servers_page(
                                 .color(tokens.text_secondary),
                         );
                     });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let sync_lbl = if state.network_syncing_all {
-                            "Syncing…"
-                        } else {
-                            "Sync all"
-                        };
-                        if action_button(ui, sync_lbl, ButtonVariant::Default, tokens).clicked()
-                            && !state.network_syncing_all
-                        {
-                            state.network_syncing_all = true;
-                            *action = ShellAction::SyncAllServers;
-                        }
-                        let scan_lbl = if state.network_scanning_lan {
-                            "Scanning…"
-                        } else {
-                            "Scan LAN"
-                        };
-                        if action_button(ui, scan_lbl, ButtonVariant::Default, tokens).clicked()
-                            && !state.network_scanning_lan
-                        {
-                            state.network_scanning_lan = true;
-                            state.network_lan_scan_done = false;
-                            *action = ShellAction::DiscoverValorPeers;
-                        }
-                        if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
-                            state.open_share_modal("all", "");
-                        }
-                    });
+                });
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
+                        state.open_share_modal("all", "");
+                    }
+                    let scan_lbl = if state.network_scanning_lan {
+                        "Scanning…"
+                    } else {
+                        "Scan LAN"
+                    };
+                    if action_button(ui, scan_lbl, ButtonVariant::Default, tokens).clicked()
+                        && !state.network_scanning_lan
+                    {
+                        state.network_scanning_lan = true;
+                        state.network_lan_scan_done = false;
+                        *action = ShellAction::DiscoverValorPeers;
+                    }
+                    let sync_lbl = if state.network_syncing_all {
+                        "Syncing…"
+                    } else {
+                        "Sync all"
+                    };
+                    if action_button(ui, sync_lbl, ButtonVariant::Default, tokens).clicked()
+                        && !state.network_syncing_all
+                    {
+                        state.network_syncing_all = true;
+                        *action = ShellAction::SyncAllServers;
+                    }
                 });
 
                 ui.add_space(28.0);
@@ -462,28 +462,30 @@ fn render_this_pc_server_section(
                 });
 
                 if is_on {
-                    let lan_urls: Vec<String> = state
-                        .share_server_urls
-                        .iter()
-                        .filter(|u| {
-                            let host = u
-                                .strip_prefix("http://")
-                                .or_else(|| u.strip_prefix("https://"))
-                                .unwrap_or(u)
-                                .split(':')
-                                .next()
-                                .unwrap_or("");
-                            if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-                                let o = ip.octets();
-                                (o[0] == 192 && o[1] == 168)
-                                    || (o[0] == 10)
-                                    || (o[0] == 172 && (16..=31).contains(&o[1]))
-                            } else {
-                                false
+                    let mut preferred_lan = Vec::new();
+                    let mut fallback_172 = Vec::new();
+                    for u in &state.share_server_urls {
+                        let host = u
+                            .strip_prefix("http://")
+                            .or_else(|| u.strip_prefix("https://"))
+                            .unwrap_or(u)
+                            .split(':')
+                            .next()
+                            .unwrap_or("");
+                        if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                            let o = ip.octets();
+                            if (o[0] == 192 && o[1] == 168) || o[0] == 10 {
+                                preferred_lan.push(u.clone());
+                            } else if o[0] == 172 && (16..=31).contains(&o[1]) {
+                                fallback_172.push(u.clone());
                             }
-                        })
-                        .cloned()
-                        .collect();
+                        }
+                    }
+                    let lan_urls = if !preferred_lan.is_empty() {
+                        preferred_lan
+                    } else {
+                        fallback_172
+                    };
                     if !lan_urls.is_empty() {
                         ui.add_space(10.0);
                         ui.label(
@@ -548,10 +550,12 @@ fn render_this_pc_server_section(
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(egui::Margin::symmetric(14, 12))
                             .show(ui, |ui| {
-                                ui.set_width((tile_w - 28.0).max(90.0));
-                                ui.label(RichText::new(lbl).size(12.0).color(stat_secondary));
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(val).size(20.0).strong().color(stat_primary));
+                                ui.set_width((tile_w - 30.0).max(90.0));
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(lbl).size(12.0).color(stat_secondary));
+                                    ui.add_space(4.0);
+                                    ui.label(RichText::new(val).size(20.0).strong().color(stat_primary));
+                                });
                             });
                     }
                 });
@@ -1841,13 +1845,25 @@ fn render_connect_server_section(
                             .fill(tokens.danger_bg)
                             .stroke(Stroke::new(1.0, tokens.danger_border))
                             .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(12, 10))
+                            .inner_margin(egui::Margin::symmetric(14, 12))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.label(
-                                        RichText::new(&err).size(12.5).color(tokens.danger_text),
-                                    );
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_max_width((ui.available_width() - 96.0).max(120.0));
+                                        ui.label(
+                                            RichText::new("Connection failed")
+                                                .size(12.5)
+                                                .strong()
+                                                .color(tokens.danger_text),
+                                        );
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(&err)
+                                                .size(12.0)
+                                                .color(tokens.text_secondary),
+                                        );
+                                    });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if action_button(ui, "Retry", ButtonVariant::Default, tokens)
                                             .clicked()
@@ -1863,6 +1879,40 @@ fn render_connect_server_section(
                                     });
                                 });
                             });
+                    } else if let Some(ref st) = state.server_status {
+                        if !st.starts_with("Error:") {
+                            let is_ok = st == "Connected!";
+                            ui.add_space(12.0);
+                            Frame::new()
+                                .fill(if is_ok {
+                                    Color32::from_rgba_unmultiplied(16, 185, 129, 26)
+                                } else {
+                                    tokens.control_track
+                                })
+                                .stroke(Stroke::new(
+                                    1.0,
+                                    if is_ok {
+                                        Color32::from_rgba_unmultiplied(16, 185, 129, 110)
+                                    } else {
+                                        tokens.card_border
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(14, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        RichText::new(st)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(if is_ok {
+                                                Color32::from_rgb(52, 211, 153)
+                                            } else {
+                                                tokens.text_secondary
+                                            }),
+                                    );
+                                });
+                        }
                     }
 
                     ui.add_space(14.0);

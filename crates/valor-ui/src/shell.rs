@@ -6455,30 +6455,48 @@ impl<'a> ShellRenderer<'a> {
                     .inner_margin(20.0)
                     .show(ui, |ui| {
                         ui.set_width(mw - 40.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Share to Local Network")
-                                    .size(17.0)
-                                    .strong()
-                                    .color(self.tokens.text_primary),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("✕")
-                                                .size(13.0)
-                                                .color(self.tokens.text_secondary),
-                                        )
-                                        .fill(self.tokens.field_fill)
-                                        .corner_radius(CornerRadius::same(6)),
-                                    )
-                                    .clicked()
-                                {
-                                    keep_open = false;
-                                }
-                            });
-                        });
+                        let (hdr_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
+                        ui.painter().text(
+                            Pos2::new(hdr_rect.left(), hdr_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            "Share to Local Network",
+                            FontId::proportional(17.0),
+                            self.tokens.text_primary,
+                        );
+                        let close_rect = Rect::from_min_size(
+                            Pos2::new(hdr_rect.right() - 32.0, hdr_rect.center().y - 16.0),
+                            vec2(32.0, 32.0),
+                        );
+                        let close_resp = ui
+                            .allocate_rect(close_rect, Sense::click())
+                            .on_hover_text("Close (Esc)");
+                        if close_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        ui.painter().rect(
+                            close_rect,
+                            CornerRadius::same(8),
+                            if close_resp.hovered() {
+                                self.tokens.hover_fill
+                            } else {
+                                self.tokens.field_fill
+                            },
+                            Stroke::new(1.0, self.tokens.divider),
+                            StrokeKind::Inside,
+                        );
+                        self.icons.paint_icon(
+                            ui,
+                            "close",
+                            Rect::from_center_size(close_rect.center(), vec2(14.0, 14.0)),
+                            if close_resp.hovered() {
+                                self.tokens.text_primary
+                            } else {
+                                self.tokens.text_secondary
+                            },
+                        );
+                        if close_resp.clicked() {
+                            keep_open = false;
+                        }
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(
@@ -6682,57 +6700,37 @@ impl<'a> ShellRenderer<'a> {
                         });
 
                         if let Some(ref err) = modal.error_msg {
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new(err)
-                                    .size(12.0)
-                                    .color(self.tokens.danger_text),
-                            );
-                        }
-
-                        if let Some(ref url) = modal.created_url {
                             ui.add_space(10.0);
                             egui::Frame::new()
-                                .fill(self.tokens.field_fill)
-                                .stroke(Stroke::new(1.0, self.tokens.accent.gamma_multiply(0.5)))
+                                .fill(self.tokens.danger_bg)
+                                .stroke(Stroke::new(1.0, self.tokens.danger_border))
                                 .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(10, 8))
+                                .inner_margin(egui::Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(url)
-                                                .size(11.5)
-                                                .color(self.tokens.text_primary),
-                                        );
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.small_button("Copy").clicked() {
-                                                ui.ctx().copy_text(url.clone());
-                                            }
-                                        });
-                                    });
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new(err)
+                                            .size(12.0)
+                                            .color(self.tokens.danger_text),
+                                    );
                                 });
                         }
 
-                        ui.add_space(16.0);
+                        ui.add_space(18.0);
                         ui.horizontal(|ui| {
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 10.0;
-                                let btn_lbl = if modal.created_url.is_some() {
-                                    "Update & Share"
-                                } else {
-                                    "Start Sharing"
-                                };
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new(btn_lbl)
+                                            egui::RichText::new("Done")
                                                 .size(13.0)
                                                 .strong()
                                                 .color(Color32::WHITE),
                                         )
                                         .fill(self.tokens.accent)
                                         .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(128.0, 34.0)),
+                                        .min_size(vec2(104.0, 34.0)),
                                     )
                                     .clicked()
                                 {
@@ -6752,30 +6750,19 @@ impl<'a> ShellRenderer<'a> {
                                             duration_mins: modal.duration_mins,
                                             one_play_only: modal.one_play_only,
                                         };
-                                        let base = state
-                                            .share_server_url
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                format!("http://127.0.0.1:{}", state.settings.valor_share.port)
-                                            });
-                                        ui.ctx().copy_text(base.clone());
-                                        modal.created_url = Some(base);
+                                        keep_open = false;
                                     }
                                 }
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            egui::RichText::new(if modal.created_url.is_some() {
-                                                "Done"
-                                            } else {
-                                                "Cancel"
-                                            })
-                                            .size(13.0)
-                                            .color(self.tokens.text_secondary),
+                                            egui::RichText::new("Cancel")
+                                                .size(13.0)
+                                                .color(self.tokens.text_secondary),
                                         )
                                         .fill(self.tokens.field_fill)
                                         .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(82.0, 34.0)),
+                                        .min_size(vec2(84.0, 34.0)),
                                     )
                                     .clicked()
                                 {
