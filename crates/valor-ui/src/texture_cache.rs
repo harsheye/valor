@@ -35,6 +35,7 @@ pub struct LruTextureCache {
     result_rx: Receiver<DecodedImage>,
     rejected_at: HashMap<String, Instant>,
     max_textures: usize,
+    last_pump_pass: u64,
 }
 
 impl LruTextureCache {
@@ -89,10 +90,16 @@ impl LruTextureCache {
             result_rx,
             rejected_at: HashMap::new(),
             max_textures: MAX_GPU_TEXTURES,
+            last_pump_pass: u64::MAX,
         }
     }
 
     pub fn pump_uploads(&mut self, ctx: &Context) {
+        let pass = ctx.cumulative_pass_nr();
+        if self.last_pump_pass == pass {
+            return;
+        }
+        self.last_pump_pass = pass;
         let started = Instant::now();
         let mut pumped = false;
         let mut more_waiting = false;

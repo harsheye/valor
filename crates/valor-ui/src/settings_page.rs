@@ -272,7 +272,7 @@ pub fn render_modal(
             let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
             inner_ui.set_clip_rect(content_rect);
 
-            render_modal_header(&mut inner_ui, state, tokens, icons);
+            render_modal_header(&mut inner_ui, state, tokens, icons, &mut action);
             inner_ui.add_space(12.0);
 
             render_tab_strip(&mut inner_ui, state, tokens, icons);
@@ -418,6 +418,7 @@ fn render_modal_header(
     state: &mut ShellState,
     tokens: &ShellTokens,
     icons: &IconRegistry,
+    action: &mut ShellAction,
 ) {
     let header_h = 34.0;
     let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), header_h), Sense::hover());
@@ -434,6 +435,51 @@ fn render_modal_header(
         pos2(row_rect.right() - 32.0, row_rect.center().y - 16.0),
         vec2(32.0, 32.0),
     );
+    let shutdown_rect = Rect::from_min_size(
+        pos2(close_rect.left() - 40.0, row_rect.center().y - 16.0),
+        vec2(32.0, 32.0),
+    );
+    let shutdown_resp = ui
+        .allocate_rect(shutdown_rect, Sense::click())
+        .on_hover_text("Quit Valor");
+    if shutdown_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let shutdown_bg = if shutdown_resp.hovered() {
+        Color32::from_rgb(220, 38, 38)
+    } else {
+        Color32::from_rgba_unmultiplied(220, 38, 38, 38)
+    };
+    let shutdown_border = Color32::from_rgba_unmultiplied(239, 68, 68, 150);
+    ui.painter().rect(
+        shutdown_rect,
+        CornerRadius::same(8),
+        shutdown_bg,
+        Stroke::new(1.0, shutdown_border),
+        StrokeKind::Inside,
+    );
+    let p_center = shutdown_rect.center();
+    let p_col = if shutdown_resp.hovered() {
+        Color32::WHITE
+    } else {
+        Color32::from_rgb(248, 113, 113)
+    };
+    let mut arc_pts = Vec::with_capacity(21);
+    let start_a = -std::f32::consts::FRAC_PI_2 + 0.55;
+    let end_a = std::f32::consts::TAU - std::f32::consts::FRAC_PI_2 - 0.55;
+    let r = 6.2;
+    for i in 0..=20 {
+        let a = start_a + (end_a - start_a) * (i as f32 / 20.0);
+        arc_pts.push(pos2(p_center.x + r * a.cos(), p_center.y + 0.8 + r * a.sin()));
+    }
+    ui.painter().add(egui::Shape::line(arc_pts, Stroke::new(1.8, p_col)));
+    ui.painter().line_segment(
+        [pos2(p_center.x, p_center.y - 7.0), pos2(p_center.x, p_center.y - 0.5)],
+        Stroke::new(1.8, p_col),
+    );
+    if shutdown_resp.clicked() {
+        *action = ShellAction::QuitApplication;
+    }
     let close_resp = ui
         .allocate_rect(close_rect, Sense::click())
         .on_hover_text("Close settings (Esc)");

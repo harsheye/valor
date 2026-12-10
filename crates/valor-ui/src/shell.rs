@@ -10419,20 +10419,34 @@ impl<'a> ShellRenderer<'a> {
                                 continue;
                             }
                             render_section_header(ui, &genre, "");
+                            let est_row_rect = Rect::from_min_size(
+                                ui.cursor().min,
+                                vec2(ui.available_width(), poster_row_h + 12.0),
+                            );
+                            if !ui.is_rect_visible(est_row_rect) {
+                                ui.allocate_space(vec2(ui.available_width(), poster_row_h + 12.0));
+                                continue;
+                            }
                             egui::ScrollArea::horizontal()
                                 .id_salt(("nf_genre_row", &genre))
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| {
+                                    let clip = ui.clip_rect();
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 12.0;
                                         for (c_idx, card) in cards.iter().enumerate() {
+                                            let card_x = ui.cursor().left();
+                                            if card_x > clip.right() + 260.0 || card_x + 360.0 < clip.left() - 260.0 {
+                                                let fallback_w = (poster_row_h * (2.0 / 3.0)).round();
+                                                ui.allocate_space(vec2(fallback_w, poster_row_h));
+                                                continue;
+                                            }
                                             let (title, tex_key, img_path) = match card {
                                                 NfCard::Series(sc) => {
                                                     let p = state
                                                         .tmdb_series_cache
                                                         .get(&sc.series_key)
                                                         .and_then(|i| i.poster_path.as_ref())
-                                                        .filter(|p| p.is_file())
                                                         .cloned()
                                                         .or_else(|| {
                                                             sc.episodes.first().and_then(|e| {

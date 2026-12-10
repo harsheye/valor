@@ -92,7 +92,21 @@ pub struct ValorShellApp {
     trakt_rx: Receiver<valor_ui::history::trakt::TraktSyncEvent>,
     cast: valor_cast::CastManager,
     valor_share: crate::valor_share::ValorShareManager,
+    sync_tx: Sender<SyncWorkerMsg>,
+    sync_rx: Receiver<SyncWorkerMsg>,
+    last_sync_poll: std::time::Instant,
+    last_sync_push: std::time::Instant,
     ipc_rx: Option<Receiver<PathBuf>>,
+}
+
+enum SyncWorkerMsg {
+    Joined {
+        host_base_url: String,
+        room: crate::valor_share::SyncPlayRoom,
+    },
+    StateUpdated(crate::valor_share::SyncPlayRoom),
+    InviteSent(String),
+    Error(String),
 }
 
 enum ServerWorkerMsg {
@@ -209,11 +223,18 @@ impl ValorShellApp {
             trakt_rx: std::sync::mpsc::channel().1,
             cast: valor_cast::CastManager::spawn(),
             valor_share: crate::valor_share::ValorShareManager::new(),
+            sync_tx: std::sync::mpsc::channel().0,
+            sync_rx: std::sync::mpsc::channel().1,
+            last_sync_poll: std::time::Instant::now(),
+            last_sync_push: std::time::Instant::now(),
             ipc_rx: None,
         };
         let (trakt_tx, trakt_rx) = std::sync::mpsc::channel();
         app.trakt_tx = trakt_tx;
         app.trakt_rx = trakt_rx;
+        let (sync_tx, sync_rx) = std::sync::mpsc::channel();
+        app.sync_tx = sync_tx;
+        app.sync_rx = sync_rx;
         let _ = app.player.ensure_render_context();
         spawn_background_thumbnailer(&app.items, &app.state.excluded_paths);
         for folder in app.folders.clone() {
@@ -657,7 +678,7 @@ impl eframe::App for ValorShellApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         #[cfg(windows)]
-        {
+        if !self.dwm_border_cleared {
             use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR};
             use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
             use windows::core::w;
@@ -666,12 +687,16 @@ impl eframe::App for ValorShellApp {
                 if let Ok(hwnd) = FindWindowW(None, w!("Valor")) {
                     if !hwnd.is_invalid() {
                         let color: u32 = 0xFFFFFFFE;
-                        let _ = DwmSetWindowAttribute(
+                        if DwmSetWindowAttribute(
                             hwnd,
                             DWMWA_BORDER_COLOR,
                             &color as *const _ as *const _,
                             std::mem::size_of::<u32>() as u32,
-                        );
+                        )
+                        .is_ok()
+                        {
+                            self.dwm_border_cleared = true;
+                        }
                     }
                 }
             }
@@ -850,34 +875,142 @@ impl eframe::App for ValorShellApp {
             }
         }
 
+        while let Ok(msg) = self.sync_rx.try_recv() {
+            match msg {
+                SyncWorkerMsg::Joined { host_base_url, room } => {
+                    self.state.network_sync_room_error = None;
+                    let stream_url = room.stream_path.clone();
+                    self.state.active_sync_room = Some(valor_ui::shell_state::SyncPlayRoomState {
+                        host_base_url,
+                        room_code: room.room_code,
+                        title: room.title,
+                        stream_url: stream_url.clone(),
+                        is_host: false,
+                        position_secs: room.position_secs,
+                        is_playing: room.is_playing,
+                        participants: room.participants,
+                    });
+                    if stream_url.starts_with("http://") || stream_url.starts_with("https://") {
+                        let _ = self.player.send(PlayerCommand::Open {
+                            paths: vec![PathBuf::from(stream_url)],
+                            start_index: 0,
+                            start_position_secs: room.position_secs.max(0.0),
+                            origin: valor_player::OpenOrigin::default(),
+                        });
+                    }
+                }
+                SyncWorkerMsg::StateUpdated(room) => {
+                    if let Some(ref mut active) = self.state.active_sync_room {
+                        if active.room_code == room.room_code {
+                            active.position_secs = room.position_secs;
+                            active.is_playing = room.is_playing;
+                            active.participants = room.participants;
+                            if !active.is_host {
+                                let snap = self.player.snapshot().read().clone();
+                                if snap.state != PlaybackState::Idle {
+                                    let is_local_playing = snap.state == PlaybackState::Playing;
+                                    if is_local_playing != room.is_playing {
+                                        if room.is_playing {
+                                            let _ = self.player.send(PlayerCommand::Play { token: snap.token });
+                                        } else {
+                                            let _ = self.player.send(PlayerCommand::Pause { token: snap.token });
+                                        }
+                                    }
+                                    if (snap.position_secs - room.position_secs).abs() > 1.8 {
+                                        let _ = self.player.send(PlayerCommand::Seek {
+                                            token: snap.token,
+                                            seconds: room.position_secs.max(0.0),
+                                            exact: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SyncWorkerMsg::InviteSent(msg) => {
+                    self.state.status_toast = Some((msg, std::time::Instant::now()));
+                }
+                SyncWorkerMsg::Error(err) => {
+                    self.state.network_sync_room_error = Some(err);
+                }
+            }
+        }
+        if self.last_sync_poll.elapsed() >= std::time::Duration::from_millis(900) {
+            self.last_sync_poll = std::time::Instant::now();
+            if self.state.pending_sync_invite.is_none() {
+                if let Some(inv) = self.valor_share.take_pending_invites().into_iter().next() {
+                    self.state.pending_sync_invite = Some(valor_ui::shell_state::SyncPlayInvite {
+                        host_base_url: inv.host_base_url,
+                        from_name: inv.from_name,
+                        room_code: inv.room_code,
+                        title: inv.title,
+                        stream_url: inv.stream_path,
+                        position_secs: inv.position_secs,
+                    });
+                }
+            }
+            if let Some(ref mut active) = self.state.active_sync_room {
+                if active.is_host {
+                    let snap = self.player.snapshot().read().clone();
+                    if snap.state != PlaybackState::Idle {
+                        active.position_secs = snap.position_secs;
+                        active.is_playing = snap.state == PlaybackState::Playing;
+                    }
+                    if let Some(mut room) = self.valor_share.get_sync_room(&active.room_code) {
+                        room.position_secs = active.position_secs;
+                        room.is_playing = active.is_playing;
+                        room.updated_at_ms = chrono::Utc::now().timestamp_millis();
+                        active.participants = room.participants.clone();
+                        self.valor_share.upsert_sync_room(room);
+                    }
+                } else {
+                    let host = active.host_base_url.clone();
+                    let code = active.room_code.clone();
+                    let tx = self.sync_tx.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(room) = crate::valor_share::sync_play_state(&host, &code) {
+                            let _ = tx.send(SyncWorkerMsg::StateUpdated(room));
+                        }
+                    });
+                }
+            }
+        }
+
         if self.state.selected_nav == NavItem::Library
             && self.state.library_tab == LibraryTab::Series
             && !self.tmdb_token.is_empty()
         {
-            let series_cards = valor_ui::view_models::build_series_card_view_models(
-                &self.items,
-                &self.positions,
-                &std::collections::HashMap::new(),
-            );
-            for card in series_cards {
-                if !self.state.tmdb_series_cache.contains_key(&card.series_key)
-                    && !self.state.tmdb_pending.contains(&card.series_key)
-                {
-                    self.state.tmdb_pending.insert(card.series_key.clone());
-                    let tx = self.tmdb_tx.clone();
-                    let token = self.tmdb_token.clone();
-                    let key = card.series_key.clone();
-                    let title = card.title.clone();
-                    let seasons: Vec<u32> = card
-                        .episodes
-                        .iter()
-                        .filter_map(|e| e.season_number)
-                        .collect();
-                    std::thread::spawn(move || {
-                        if let Some(info) = fetch_tmdb_series_info(&token, &title, &seasons) {
-                            let _ = tx.send((key, info));
-                        }
-                    });
+            let tmdb_sig = (self.state.data_revision, self.items.len(), self.state.tmdb_series_cache.len());
+            let tmdb_sig_id = egui::Id::new("valor_tmdb_series_scan_sig");
+            let should_scan = ctx.data(|d| d.get_temp::<(u64, usize, usize)>(tmdb_sig_id)) != Some(tmdb_sig);
+            if should_scan {
+                ctx.data_mut(|d| d.insert_temp(tmdb_sig_id, tmdb_sig));
+                let series_cards = valor_ui::view_models::build_series_card_view_models(
+                    &self.items,
+                    &self.positions,
+                    &std::collections::HashMap::new(),
+                );
+                for card in series_cards {
+                    if !self.state.tmdb_series_cache.contains_key(&card.series_key)
+                        && !self.state.tmdb_pending.contains(&card.series_key)
+                    {
+                        self.state.tmdb_pending.insert(card.series_key.clone());
+                        let tx = self.tmdb_tx.clone();
+                        let token = self.tmdb_token.clone();
+                        let key = card.series_key.clone();
+                        let title = card.title.clone();
+                        let seasons: Vec<u32> = card
+                            .episodes
+                            .iter()
+                            .filter_map(|e| e.season_number)
+                            .collect();
+                        std::thread::spawn(move || {
+                            if let Some(info) = fetch_tmdb_series_info(&token, &title, &seasons) {
+                                let _ = tx.send((key, info));
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -2341,6 +2474,240 @@ impl eframe::App for ValorShellApp {
                     .collect();
                 self.state.network_scanning_lan = false;
                 self.state.network_lan_scan_done = true;
+            }
+            ShellAction::AddValorShareRule {
+                scope_kind,
+                target_path,
+                label,
+                access_mode,
+                username,
+                password,
+                duration_mins,
+                one_play_only,
+            } => {
+                let now_unix = chrono::Utc::now().timestamp();
+                let hashed_pw = if access_mode == "password" && !password.trim().is_empty() {
+                    valor_core::settings::ValorShareRule::hash_password(&password)
+                } else {
+                    String::new()
+                };
+                let rule = valor_core::settings::ValorShareRule {
+                    id: format!("rule_{}_{}", now_unix, self.state.settings.valor_share.rules.len()),
+                    scope_kind,
+                    target_path,
+                    label: if label.trim().is_empty() {
+                        "Shared Media".to_string()
+                    } else {
+                        label
+                    },
+                    access_mode,
+                    username,
+                    password: hashed_pw,
+                    active_from_unix: None,
+                    expires_at_unix: if duration_mins > 0 {
+                        Some(now_unix + (duration_mins as i64) * 60)
+                    } else {
+                        None
+                    },
+                    one_play_only,
+                    plays_completed: 0,
+                    enabled: true,
+                };
+                self.state.settings.valor_share.rules.push(rule);
+                let _ = self.state.settings.save();
+                self.state.data_revision = self.state.data_revision.wrapping_add(1);
+                self.state.status_toast = Some(("Share rule created".to_string(), std::time::Instant::now()));
+            }
+            ShellAction::ToggleValorShareRule(rule_id) => {
+                if let Some(rule) = self
+                    .state
+                    .settings
+                    .valor_share
+                    .rules
+                    .iter_mut()
+                    .find(|r| r.id == rule_id)
+                {
+                    rule.enabled = !rule.enabled;
+                    let paused = !rule.enabled;
+                    let _ = self.state.settings.save();
+                    self.state.data_revision = self.state.data_revision.wrapping_add(1);
+                    self.state.status_toast = Some((
+                        if paused { "Share rule paused" } else { "Share rule resumed" }.to_string(),
+                        std::time::Instant::now(),
+                    ));
+                }
+            }
+            ShellAction::DeleteValorShareRule(rule_id) => {
+                let before = self.state.settings.valor_share.rules.len();
+                self.state
+                    .settings
+                    .valor_share
+                    .rules
+                    .retain(|r| r.id != rule_id);
+                if self.state.settings.valor_share.rules.len() != before {
+                    let _ = self.state.settings.save();
+                    self.state.data_revision = self.state.data_revision.wrapping_add(1);
+                    self.state.status_toast = Some(("Share rule removed".to_string(), std::time::Instant::now()));
+                }
+            }
+            ShellAction::QuickSharePath { scope_kind, target_path } => {
+                self.state.open_share_modal(&scope_kind, &target_path);
+            }
+            ShellAction::CreateSyncPlayRoom => {
+                if !self.state.settings.valor_share.enabled {
+                    self.state.settings.valor_share.enabled = true;
+                    let _ = self.state.settings.save();
+                    self.state.data_revision = self.state.data_revision.wrapping_add(1);
+                    self.valor_share.update_data(&self.state.settings.valor_share, &self.items, &self.positions);
+                    self.state.share_server_url = self.valor_share.listen_url.clone();
+                    self.state.share_server_urls = filter_lan_only_urls(&self.valor_share.listen_urls);
+                }
+                let snap = self.player.snapshot().read().clone();
+                let title = snap
+                    .path
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let stream_path = snap
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let room_code = crate::valor_share::generate_random_hex(3).to_ascii_uppercase();
+                let host_name = self.state.settings.valor_share.server_name.clone();
+                let host_base_url = self
+                    .state
+                    .share_server_url
+                    .clone()
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.state.settings.valor_share.port));
+                let room = crate::valor_share::SyncPlayRoom {
+                    room_code: room_code.clone(),
+                    host_name: host_name.clone(),
+                    title: title.clone(),
+                    media_fp: self.player_ui.bookmark_fingerprint.clone().unwrap_or_default(),
+                    stream_path: stream_path.clone(),
+                    position_secs: snap.position_secs.max(0.0),
+                    is_playing: snap.state == PlaybackState::Playing,
+                    updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                    participants: vec![host_name],
+                };
+                self.valor_share.upsert_sync_room(room.clone());
+                self.state.network_sync_room_error = None;
+                self.state.active_sync_room = Some(valor_ui::shell_state::SyncPlayRoomState {
+                    host_base_url,
+                    room_code: room.room_code,
+                    title: room.title,
+                    stream_url: room.stream_path,
+                    is_host: true,
+                    position_secs: room.position_secs,
+                    is_playing: room.is_playing,
+                    participants: room.participants,
+                });
+            }
+            ShellAction::StartSyncPlay { title, media_fp, stream_path } => {
+                if !self.state.settings.valor_share.enabled {
+                    self.state.settings.valor_share.enabled = true;
+                    let _ = self.state.settings.save();
+                    self.state.data_revision = self.state.data_revision.wrapping_add(1);
+                    self.valor_share.update_data(&self.state.settings.valor_share, &self.items, &self.positions);
+                    self.state.share_server_url = self.valor_share.listen_url.clone();
+                    self.state.share_server_urls = filter_lan_only_urls(&self.valor_share.listen_urls);
+                }
+                let room_code = crate::valor_share::generate_random_hex(3).to_ascii_uppercase();
+                let host_name = self.state.settings.valor_share.server_name.clone();
+                let host_base_url = self
+                    .state
+                    .share_server_url
+                    .clone()
+                    .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.state.settings.valor_share.port));
+                let room = crate::valor_share::SyncPlayRoom {
+                    room_code: room_code.clone(),
+                    host_name: host_name.clone(),
+                    title: title.clone(),
+                    media_fp,
+                    stream_path: stream_path.clone(),
+                    position_secs: 0.0,
+                    is_playing: false,
+                    updated_at_ms: chrono::Utc::now().timestamp_millis(),
+                    participants: vec![host_name],
+                };
+                self.valor_share.upsert_sync_room(room.clone());
+                self.state.network_sync_room_error = None;
+                self.state.active_sync_room = Some(valor_ui::shell_state::SyncPlayRoomState {
+                    host_base_url,
+                    room_code: room.room_code,
+                    title: room.title,
+                    stream_url: room.stream_path,
+                    is_host: true,
+                    position_secs: 0.0,
+                    is_playing: false,
+                    participants: room.participants,
+                });
+            }
+            ShellAction::JoinSyncPlay { host_base_url, room_code } => {
+                let peer_name = self.state.settings.valor_share.server_name.clone();
+                let tx = self.sync_tx.clone();
+                self.state.network_sync_room_error = None;
+                std::thread::spawn(move || {
+                    match crate::valor_share::sync_play_join(&host_base_url, &room_code, &peer_name) {
+                        Ok(room) => {
+                            let _ = tx.send(SyncWorkerMsg::Joined { host_base_url, room });
+                        }
+                        Err(err) => {
+                            let _ = tx.send(SyncWorkerMsg::Error(err));
+                        }
+                    }
+                });
+            }
+            ShellAction::InvitePeerToSyncPlay { peer_base_url } => {
+                if let Some(ref room) = self.state.active_sync_room {
+                    let invite = crate::valor_share::SyncPlayInviteDto {
+                        from_name: self.state.settings.valor_share.server_name.clone(),
+                        host_base_url: room.host_base_url.clone(),
+                        room_code: room.room_code.clone(),
+                        title: room.title.clone(),
+                        stream_path: room.stream_url.clone(),
+                        position_secs: room.position_secs,
+                    };
+                    let tx = self.sync_tx.clone();
+                    std::thread::spawn(move || {
+                        match crate::valor_share::sync_play_invite(&peer_base_url, &invite) {
+                            Ok(()) => {
+                                let _ = tx.send(SyncWorkerMsg::InviteSent("Sync Play invite sent".to_string()));
+                            }
+                            Err(err) => {
+                                let _ = tx.send(SyncWorkerMsg::Error(err));
+                            }
+                        }
+                    });
+                }
+            }
+            ShellAction::AcceptSyncInvite => {
+                if let Some(inv) = self.state.pending_sync_invite.take() {
+                    let peer_name = self.state.settings.valor_share.server_name.clone();
+                    let tx = self.sync_tx.clone();
+                    std::thread::spawn(move || {
+                        match crate::valor_share::sync_play_join(&inv.host_base_url, &inv.room_code, &peer_name) {
+                            Ok(room) => {
+                                let _ = tx.send(SyncWorkerMsg::Joined {
+                                    host_base_url: inv.host_base_url,
+                                    room,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = tx.send(SyncWorkerMsg::Error(err));
+                            }
+                        }
+                    });
+                }
+            }
+            ShellAction::DeclineSyncInvite => {
+                self.state.pending_sync_invite = None;
+            }
+            ShellAction::LeaveSyncPlay => {
+                self.state.active_sync_room = None;
+                self.state.network_sync_room_error = None;
             }
             ShellAction::OpenDefaultAppsSettings => {
                 #[cfg(windows)]

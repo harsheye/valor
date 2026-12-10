@@ -376,100 +376,104 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let show_next_ep_auto = in_credits_window && next_ep_opt.is_some() && !next_ep_dismissed;
 
     let has_text_focus = ctx.egui_wants_keyboard_input();
-    if !has_text_focus {
-        let mut jump_tenth: Option<f64> = None;
-        let mut toggle_play = false;
-        let mut skip_delta: Option<f64> = None;
-        let mut vol_delta: Option<f64> = None;
-        let mut toggle_mute = false;
-        let mut toggle_fs = false;
-        let mut skip_intro_req = false;
-        let mut next_ep_req = false;
-        let mut esc_req = false;
+    let mut jump_tenth: Option<f64> = None;
+    let mut toggle_play = false;
+    let mut skip_delta: Option<f64> = None;
+    let mut vol_delta: Option<f64> = None;
+    let mut toggle_mute = false;
+    let mut toggle_fs = false;
+    let mut skip_intro_req = false;
+    let mut next_ep_req = false;
+    let mut esc_req = false;
 
-        ctx.input(|i| {
-            if i.key_pressed(Key::Space) || i.key_pressed(Key::K) {
+    ctx.input_mut(|i| {
+        if i.consume_key(egui::Modifiers::NONE, Key::Escape) {
+            esc_req = true;
+        }
+        if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+            vol_delta = Some(5.0);
+        }
+        if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+            vol_delta = Some(-5.0);
+        }
+        if !has_text_focus {
+            if i.consume_key(egui::Modifiers::NONE, Key::Space)
+                || i.consume_key(egui::Modifiers::NONE, Key::K)
+            {
                 toggle_play = true;
             }
-            if i.key_pressed(Key::ArrowLeft) {
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) {
                 skip_delta = Some(-10.0);
             }
-            if i.key_pressed(Key::ArrowRight) {
+            if i.consume_key(egui::Modifiers::NONE, Key::ArrowRight) {
                 skip_delta = Some(10.0);
             }
-            if i.key_pressed(Key::ArrowUp) {
-                vol_delta = Some(5.0);
-            }
-            if i.key_pressed(Key::ArrowDown) {
-                vol_delta = Some(-5.0);
-            }
-            if i.key_pressed(Key::M) {
+            if i.consume_key(egui::Modifiers::NONE, Key::M) {
                 toggle_mute = true;
             }
-            if i.key_pressed(Key::F) {
+            if i.consume_key(egui::Modifiers::NONE, Key::F) {
                 toggle_fs = true;
             }
-            if i.key_pressed(Key::S) {
+            if i.consume_key(egui::Modifiers::NONE, Key::S) {
                 skip_intro_req = true;
             }
-            if i.key_pressed(Key::N) && i.modifiers.shift {
+            if i.consume_key(egui::Modifiers::SHIFT, Key::N) {
                 next_ep_req = true;
-            }
-            if i.key_pressed(Key::Escape) {
-                esc_req = true;
             }
             let num_keys = [
                 Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4,
                 Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9,
             ];
             for (idx, k) in num_keys.iter().enumerate() {
-                if i.key_pressed(*k) {
+                if i.consume_key(egui::Modifiers::NONE, *k) {
                     jump_tenth = Some(idx as f64 / 10.0);
                 }
             }
-        });
+        }
+    });
 
-        if toggle_play {
-            controller.toggle();
+    if toggle_play {
+        controller.toggle();
+    }
+    if let Some(d) = skip_delta {
+        trigger_cinema_skip(controller, &mut state, d);
+    }
+    if let Some(vd) = vol_delta {
+        let next_v = (controller.volume + vd).clamp(0.0, 100.0);
+        controller.set_muted(false);
+        controller.set_volume(next_v);
+        trigger_volume_osd(&mut state, next_v, false);
+    }
+    if toggle_mute {
+        let next_m = !controller.muted;
+        controller.set_muted(next_m);
+        trigger_volume_osd(&mut state, controller.volume, next_m);
+    }
+    if toggle_fs {
+        controller.toggle_fullscreen();
+    }
+    if skip_intro_req {
+        if let Some((_, Some(end))) = series_opt.as_ref().and_then(|s| s.intro_marker) {
+            controller.seek(end);
         }
-        if let Some(d) = skip_delta {
-            trigger_cinema_skip(controller, &mut state, d);
+    }
+    if next_ep_req && next_ep_opt.is_some() {
+        controller.next();
+    }
+    if let Some(frac) = jump_tenth {
+        if controller.duration > 0.0 {
+            controller.seek(controller.duration * frac);
         }
-        if let Some(vd) = vol_delta {
-            let next_v = (controller.volume + vd).clamp(0.0, 100.0);
-            controller.set_muted(false);
-            controller.set_volume(next_v);
-            trigger_volume_osd(&mut state, next_v, false);
-        }
-        if toggle_mute {
-            let next_m = !controller.muted;
-            controller.set_muted(next_m);
-            trigger_volume_osd(&mut state, controller.volume, next_m);
-        }
-        if toggle_fs {
+    }
+    if esc_req {
+        if state.active_panel.is_some() {
+            state.active_panel = None;
+        } else if show_next_ep_auto {
+            state.dismissed_next_ep_for_item = Some(item_id_str.clone());
+        } else if controller.fullscreen {
             controller.toggle_fullscreen();
-        }
-        if skip_intro_req {
-            if let Some((_, Some(end))) = series_opt.as_ref().and_then(|s| s.intro_marker) {
-                controller.seek(end);
-            }
-        }
-        if next_ep_req && next_ep_opt.is_some() {
-            controller.next();
-        }
-        if let Some(frac) = jump_tenth {
-            if controller.duration > 0.0 {
-                controller.seek(controller.duration * frac);
-            }
-        }
-        if esc_req {
-            if state.active_panel.is_some() {
-                state.active_panel = None;
-            } else if show_next_ep_auto {
-                state.dismissed_next_ep_for_item = Some(item_id_str.clone());
-            } else if controller.fullscreen {
-                controller.toggle_fullscreen();
-            }
+        } else {
+            controller.exit();
         }
     }
 

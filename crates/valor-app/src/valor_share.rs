@@ -1455,6 +1455,118 @@ pub fn resolve_transcode_height(
     }
 }
 
+fn http_json_request<R: serde::de::DeserializeOwned>(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<R, String> {
+    let trimmed = base_url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://")
+        .trim_end_matches('/');
+    let host_port = trimmed.split('/').next().unwrap_or(trimmed);
+    let addr: SocketAddr = host_port
+        .parse()
+        .or_else(|_| {
+            use std::net::ToSocketAddrs;
+            host_port
+                .to_socket_addrs()
+                .map_err(|e| e.to_string())?
+                .next()
+                .ok_or_else(|| format!("Cannot resolve {host_port}"))
+        })
+        .map_err(|e| format!("Invalid peer address '{host_port}': {e}"))?;
+
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1800))
+        .map_err(|e| format!("Connection failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
+
+    let payload = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n"
+    );
+    if body.is_some() {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            payload.len()
+        ));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| {
+            if !payload.is_empty() {
+                stream.write_all(payload)
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|e| format!("Write failed: {e}"))?;
+
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw);
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "Malformed HTTP response".to_string())?;
+    let head = String::from_utf8_lossy(&raw[..header_end]);
+    let status_line = head.lines().next().unwrap_or("");
+    let status_code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let resp_body = &raw[header_end + 4..];
+    if !(200..300).contains(&status_code) {
+        let msg = String::from_utf8_lossy(resp_body);
+        return Err(format!("HTTP {status_code}: {}", msg.trim()));
+    }
+    serde_json::from_slice(resp_body).map_err(|e| format!("Invalid JSON response: {e}"))
+}
+
+pub fn sync_play_join(
+    host_base_url: &str,
+    room_code: &str,
+    peer_name: &str,
+) -> Result<SyncPlayRoom, String> {
+    let body = serde_json::json!({
+        "room_code": room_code.trim(),
+        "peer_name": peer_name.trim(),
+    });
+    let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    http_json_request(host_base_url, "POST", "/api/valor/sync/join", Some(&bytes))
+}
+
+pub fn sync_play_update(
+    host_base_url: &str,
+    room_code: &str,
+    position_secs: f64,
+    is_playing: bool,
+) -> Result<SyncPlayRoom, String> {
+    let body = serde_json::json!({
+        "room_code": room_code.trim(),
+        "position_secs": position_secs,
+        "is_playing": is_playing,
+    });
+    let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
+    http_json_request(host_base_url, "POST", "/api/valor/sync/update", Some(&bytes))
+}
+
+pub fn sync_play_state(host_base_url: &str, room_code: &str) -> Result<SyncPlayRoom, String> {
+    let path = format!("/api/valor/sync/state?room={}", room_code.trim());
+    http_json_request(host_base_url, "GET", &path, None)
+}
+
+pub fn sync_play_invite(peer_base_url: &str, invite: &SyncPlayInviteDto) -> Result<(), String> {
+    let bytes = serde_json::to_vec(invite).map_err(|e| e.to_string())?;
+    let _: serde_json::Value =
+        http_json_request(peer_base_url, "POST", "/api/valor/sync/invite", Some(&bytes))?;
+    Ok(())
+}
+
 struct StreamCounterGuard<'a> {
     counter: &'a AtomicUsize,
 }
