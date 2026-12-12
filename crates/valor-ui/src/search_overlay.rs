@@ -539,10 +539,14 @@ pub fn render_search_overlay(
             )
         });
 
-    let drop_w = 640.0_f32.min((window_rect.width() - 32.0).max(300.0));
-    let drop_x = (search_r.center().x - drop_w * 0.5)
-        .clamp(window_rect.left() + 12.0, (window_rect.right() - drop_w - 12.0).max(12.0));
-    let drop_y = (search_r.max.y + 8.0).min(window_rect.bottom() - 140.0);
+    let modal_bounds: Option<Rect> = ui.ctx().data(|d| d.get_temp(egui::Id::new("valor_search_modal_bounds")));
+    let drop_w = modal_bounds.map(|r| r.width()).unwrap_or_else(|| 640.0_f32.min((window_rect.width() - 32.0).max(300.0)));
+    let drop_x = modal_bounds.map(|r| r.left()).unwrap_or_else(|| {
+        (search_r.center().x - drop_w * 0.5)
+            .clamp(window_rect.left() + 12.0, (window_rect.right() - drop_w - 12.0).max(12.0))
+    });
+    let drop_y = modal_bounds.map(|_| search_r.bottom() + 16.0)
+        .unwrap_or_else(|| (search_r.max.y - 8.0).min(window_rect.bottom() - 140.0));
     let max_h = (window_rect.bottom() - drop_y - 20.0).clamp(200.0, 560.0);
 
     if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -695,7 +699,7 @@ pub fn render_search_overlay(
             Frame::new()
                 .fill(card_bg)
                 .stroke(Stroke::new(1.2, accent.gamma_multiply(0.75)))
-                .corner_radius(CornerRadius::same(14))
+                .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 14, se: 14 })
                 .shadow(egui::Shadow {
                     offset: [0, 12],
                     blur: 32,
@@ -1416,6 +1420,10 @@ pub fn render_search_overlay(
                 });
         });
 
+    if state.search_dropdown_dismissed {
+        state.close_popup();
+        state.search_focused = false;
+    }
     ui.ctx().data_mut(|d| {
         d.insert_temp(filter_id, filter_tab);
         d.insert_temp(compact_id, compact);
@@ -1423,7 +1431,8 @@ pub fn render_search_overlay(
         d.insert_temp(expanded_id, expanded);
     });
 
-    if ui.input(|i| i.pointer.any_click()) {
+    if state.active_popup != Some(crate::shell_state::ActivePopupMenu::SmallSearch)
+        && ui.input(|i| i.pointer.any_click()) {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             if !area_resp.response.rect.contains(pos) && !search_r.contains(pos) {
                 state.search_dropdown_dismissed = true;

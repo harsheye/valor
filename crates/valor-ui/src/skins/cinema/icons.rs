@@ -11,6 +11,7 @@ pub enum CinemaIcon {
     SkipFwd10,
     VolumeHigh,
     VolumeMuted,
+    Cast,
     NextEpisode,
     Episodes,
     AudioSubs,
@@ -149,6 +150,19 @@ pub fn draw_icon(
             let x4 = center + Vec2::new(r * 0.28, r * 0.26);
             painter.line_segment([x1, x2], stroke);
             painter.line_segment([x3, x4], stroke);
+        }
+        CinemaIcon::Cast => {
+            let screen = Rect::from_center_size(center + Vec2::new(0.0, -r * 0.10), Vec2::new(r * 1.25, r * 0.82));
+            painter.rect_stroke(screen, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment([
+                center + Vec2::new(-r * 0.22, r * 0.56),
+                center + Vec2::new(r * 0.22, r * 0.56),
+            ], stroke);
+            let arc = arc_points(center + Vec2::new(-r * 0.53, r * 0.48), r * 0.48, -PI * 0.05, -PI * 0.45, 8);
+            painter.add(egui::Shape::line(arc, stroke));
+            let arc = arc_points(center + Vec2::new(-r * 0.53, r * 0.48), r * 0.29, -PI * 0.05, -PI * 0.45, 8);
+            painter.add(egui::Shape::line(arc, stroke));
+            painter.circle_filled(center + Vec2::new(-r * 0.52, r * 0.48), stroke_w.max(1.5), color);
         }
         CinemaIcon::NextEpisode => {
             let tri = vec![

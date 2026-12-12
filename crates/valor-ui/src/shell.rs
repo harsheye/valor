@@ -16,6 +16,7 @@ use valor_core::models::{HistoryEntry, MediaItem};
 pub enum ShellAction {
     None,
     CloseWindow,
+    HideToTray,
     QuitApplication,
     PlayMedia(PathBuf),
     CastMedia(PathBuf),
@@ -417,16 +418,15 @@ impl<'a> ShellRenderer<'a> {
                     || ((i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::K))
             })
         {
-            if available_rect.width() < 720.0 || state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-                state.active_popup = Some(ActivePopupMenu::SmallSearch);
-                state.request_search_focus = true;
-            } else {
-                state.request_search_focus = true;
-            }
+            state.active_popup = Some(ActivePopupMenu::SmallSearch);
+            state.request_search_focus = true;
+            state.search_dropdown_dismissed = false;
         }
 
         if !state.settings_modal_open && ui.input(|i| i.key_pressed(Key::Escape)) {
             state.close_popup();
+            state.search_focused = false;
+            state.search_dropdown_dismissed = true;
             state.context_menu = None;
             state.theme_modal_open = false;
             state.exclude_modal_root = None;
@@ -593,6 +593,8 @@ impl<'a> ShellRenderer<'a> {
                 Pos2::new(available_rect.max.x, body_bottom),
             )
         };
+        // Keep theme ambience inside the page surface; the navigation rail owns its own
+        // background and must not pick up a colored strip when it collapses.
 
         if !is_netflix_theme {
         ui.painter().rect_filled(
@@ -606,9 +608,25 @@ impl<'a> ShellRenderer<'a> {
             self.tokens.content_surface,
         );
         }
+        let bg_rect = if is_netflix_theme { body_rect } else { content_rect };
+        let mut bg_mesh = egui::Mesh::default();
+        for (p, c) in [
+            (bg_rect.left_top(), self.tokens.accent.gamma_multiply(0.075)),
+            (bg_rect.right_top(), self.tokens.accent.gamma_multiply(0.025)),
+            (bg_rect.right_bottom(), Color32::TRANSPARENT),
+            (bg_rect.left_bottom(), Color32::TRANSPARENT),
+        ] { bg_mesh.colored_vertex(p, c); }
+        bg_mesh.add_triangle(0, 1, 2);
+        bg_mesh.add_triangle(0, 2, 3);
+        ui.painter().add(bg_mesh);
 
         let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
         content_ui.set_clip_rect(content_rect);
+        let (page_opacity, _) = crate::ui_helpers::arke_cue_transition(
+            &content_ui, egui::Id::new("shell_navigation_transition"),
+            format!("{:?}-{:?}", state.selected_nav, state.library_subview),
+            state.settings_reduce_motion);
+        content_ui.set_opacity(page_opacity);
         let original_view=state.library_view;
         let pc=state.selected_folder.is_some() || (state.selected_nav==NavItem::Library && state.library_subview==crate::shell_state::LibrarySubView::Folders);
         if is_netflix_theme && !pc {state.library_view=crate::view_models::ViewMode::Grid;}
@@ -1353,7 +1371,7 @@ impl<'a> ShellRenderer<'a> {
             .on_hover_cursor(CursorIcon::PointingHand);
         let close_resp = ui
             .interact(close_rect, ui.id().with("win_close"), Sense::click())
-            .on_hover_text("Close")
+            .on_hover_text("Hide Valor to the system tray")
             .on_hover_cursor(CursorIcon::PointingHand);
 
         for (response, area) in [(&min_resp, min_rect), (&max_resp, max_rect)] {
@@ -1388,7 +1406,7 @@ impl<'a> ShellRenderer<'a> {
             );
         }
         if close_resp.clicked() {
-            action = ShellAction::CloseWindow;
+            action = ShellAction::HideToTray;
         }
         let win_col = |hov: bool| {
             if hov {
@@ -1837,7 +1855,7 @@ impl<'a> ShellRenderer<'a> {
                     .layout(Layout::left_to_right(Align::Center)),
             );
             let edit_id = text_ui.scope_id().with("titlebar_search");
-            if state.request_search_focus {
+            if state.request_search_focus && state.active_popup != Some(ActivePopupMenu::SmallSearch) {
                 text_ui.memory_mut(|m| m.request_focus(edit_id));
                 state.request_search_focus = false;
             }
@@ -3956,10 +3974,11 @@ impl<'a> ShellRenderer<'a> {
             }
         } else if state.selected_nav == NavItem::Playlists && state.selected_folder.is_none() {
             let content_rect = Rect::from_min_max(
-                if state.settings.skin_id.eq_ignore_ascii_case("netflix") { rect.min + vec2(12.,0.) } else { Pos2::new(header_left, body_y) },
+                Pos2::new(header_left, body_y),
                 Pos2::new(rect.max.x, rect.max.y),
             );
             let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+            sub_ui.set_clip_rect(content_rect);
             crate::playlists_tab::render_playlists_view(
                 &mut sub_ui,
                 state,
@@ -5593,69 +5612,63 @@ impl<'a> ShellRenderer<'a> {
 
             match popup {
                 ActivePopupMenu::Hamburger => {
-                    let h_w = 248.0;
-                    let row_h = 32.0;
-                    let entries: Vec<(&str, &str, u8)> = vec![
-                        ("folder", "Folders (This PC)", 0),
-                        ("check-square", "Favourites", 1),
-                        ("nav.library", "All Library", 2),
-                        ("folder-plus", "Playlists", 3),
-                        ("history", "History", 4),
-                        ("folder-open", "Folder Scans & Exclusions", 5),
-                    ];
-                    let menu_h = entries.len() as f32 * row_h + 16.0;
-                    let pos = if state.file_menu_pos != Pos2::ZERO {
-                        state.file_menu_pos
-                    } else {
-                        Pos2::new(ui.max_rect().min.x + 12.0, ui.max_rect().min.y + 56.0)
-                    };
-                    let menu_rect = Rect::from_min_size(pos, vec2(h_w, menu_h));
-                    let area_resp = egui::Area::new(ui.scope_id().with("hamburger_menu_pop"))
-                        .order(egui::Order::Foreground)
-                        .fixed_pos(menu_rect.min)
+                    let screen = ui.ctx().content_rect();
+                    let drawer_w = screen.width().min(340.);
+                    let drawer_h = (screen.height() - 24.).max(120.);
+                    let pos = Pos2::new((screen.left() + 72.0).min(screen.right() - drawer_w), screen.top() + 12.0);
+                    let mut chosen = None;
+                    let menu = egui::Area::new(ui.scope_id().with("expanded_navigation"))
+                        .order(egui::Order::Foreground).fixed_pos(pos)
                         .show(ui.ctx(), |ui| {
-                            let (r, _) = ui.allocate_exact_size(menu_rect.size(), Sense::hover());
-                            ui.painter().rect(
-                                r,
-                                CornerRadius::same(12),
-                                self.tokens.chrome_bg,
-                                Stroke::new(1.0, self.tokens.divider),
-                                StrokeKind::Inside,
-                            );
-                            let mut ry = r.min.y + 8.0;
-                            for (ico, lbl, cmd_id) in entries {
-                                let ir = Rect::from_min_size(
-                                    Pos2::new(r.min.x + 8.0, ry),
-                                    vec2(h_w - 16.0, row_h),
-                                );
-                                let resp = ui.allocate_rect(ir, Sense::click());
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    ui.painter().rect_filled(ir, CornerRadius::same(8), self.tokens.hover_fill);
-                                }
-                                if resp.has_focus() {
-                                    ui.painter().rect_stroke(
-                                        ir,
-                                        CornerRadius::same(8),
-                                        Stroke::new(2.0, self.tokens.accent),
-                                        StrokeKind::Outside,
-                                    );
-                                }
-                                self.icons.paint_icon(
-                                    ui,
-                                    ico,
-                                    Rect::from_min_size(Pos2::new(ir.min.x + 10.0, ir.center().y - 8.0), vec2(16.0, 16.0)),
-                                    if resp.hovered() { self.tokens.accent } else { self.tokens.text_secondary },
-                                );
-                                ui.painter().text(
-                                    Pos2::new(ir.min.x + 34.0, ir.center().y),
-                                    Align2::LEFT_CENTER,
-                                    lbl,
-                                    FontId::proportional(13.0),
-                                    self.tokens.text_primary,
-                                );
-                                if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
-                                    match cmd_id {
+                            egui::Frame::new().fill(self.tokens.chrome_bg).corner_radius(20)
+                                .stroke(Stroke::new(1., self.tokens.divider)).inner_margin(20)
+                                .show(ui, |ui| {
+                                    ui.set_width((drawer_w - 40.0).max(180.0));
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("VALOR").size(23.).strong().color(self.tokens.text_primary));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if ui.button("×").clicked() { state.close_popup(); }
+                                        });
+                                    });
+                                    ui.add_space(18.);
+                                    if ui.add_sized(vec2((drawer_w - 40.0).max(180.0),40.), egui::Button::new("⌕     Search                                      Ctrl K")).clicked() {
+                                        state.active_popup=Some(ActivePopupMenu::SmallSearch);
+                                        state.request_search_focus=true;
+                                        state.search_dropdown_dismissed=false;
+                                    }
+                                    ui.add_space(18.);
+                                    egui::ScrollArea::vertical().max_height((drawer_h - 150.0).max(80.0)).show(ui, |ui| {
+                                        let row_w = (drawer_w - 56.0).max(160.0);
+                                        for (heading, entries, default_open) in [
+                                            ("Home", vec![("Home", 6)], true),
+                                            ("Discover", vec![("Discover", 6)], false),
+                                            ("Lists", vec![("Playlists", 3)], false),
+                                            ("Library", vec![("All media", 2), ("Favourites", 1), ("History", 4)], false),
+                                            ("Devices", vec![("This PC", 0), ("Network", 7), ("Scans & exclusions", 5)], true),
+                                        ] {
+                                            egui::CollapsingHeader::new(egui::RichText::new(heading).strong().size(15.))
+                                                .default_open(default_open).show(ui, |ui| {
+                                                    for (label, id) in entries {
+                                                        if ui.add_sized(vec2(row_w, 34.0), egui::Button::new(label).frame(false)).clicked() {
+                                                            chosen = Some(id);
+                                                        }
+                                                    }
+                                                });
+                                            ui.add_space(4.0);
+                                        }
+                                        ui.separator();
+                                        if ui.add_sized(vec2(row_w, 38.0), egui::Button::new("Settings").frame(false)).clicked() { chosen = Some(8); }
+                                    });
+                                });
+                        });
+                    if let Some(cmd_id) = chosen {
+                        state.selected_series = None;
+                        state.selected_series_season = None;
+                        ui.ctx().data_mut(|d| {d.remove::<String>(egui::Id::new("netflix_movie"));});
+                                                            match cmd_id {
+                                        6 => {state.selected_nav = NavItem::Home; *action = ShellAction::SelectNav(NavItem::Home);}
+                                        7 => {state.selected_nav = NavItem::Servers; *action = ShellAction::SelectNav(NavItem::Servers);}
+                                        8 => {state.settings_modal_open = true;}
                                         0 => {
                                             state.selected_nav = NavItem::Library;
                                             state.library_subview = crate::shell_state::LibrarySubView::Folders;
@@ -5692,68 +5705,68 @@ impl<'a> ShellRenderer<'a> {
                                             *action = ShellAction::SelectNav(NavItem::Scans);
                                         }
                                     }
-                                    state.close_popup();
-                                }
-                                ry += row_h;
-                            }
-                        });
-                    if ui.input(|i| i.pointer.any_click())
-                        && !area_resp.response.contains_pointer()
-                        && ui.input(|i| {
-                            i.pointer
-                                .latest_pos()
-                                .is_none_or(|p| p.y >= state.file_menu_pos.y && (!state.settings.skin_id.eq_ignore_ascii_case("netflix") || p.x >= state.file_menu_pos.x))
-                        })
-                    {
+                        state.close_popup();
+                    }
+                    if ui.input(|i| i.pointer.any_click()) && !menu.response.contains_pointer()
+                        && ui.input(|i| i.pointer.latest_pos().is_some_and(|p| p.x > pos.x && !menu.response.rect.contains(p))) {
                         state.close_popup();
                     }
                 }
                 ActivePopupMenu::SmallSearch => {
-                    let s_w = 240.0;
-                    let pos = Pos2::new(
-                        menu_pos.x.min(ui.max_rect().max.x - s_w - 10.0),
-                        menu_pos.y,
-                    );
-                    let area_resp = egui::Area::new(ui.scope_id().with("small_search_pop"))
+                    let screen = ui.ctx().content_rect();
+                    let s_w = (screen.width() - 48.).clamp(240., 640.);
+                    let pos = Pos2::new(screen.center().x - s_w * 0.5,
+                        screen.top() + (screen.height() * 0.12).min(92.));
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_search_modal_bounds"),
+                        Rect::from_min_size(pos,vec2(s_w,(screen.bottom()-pos.y-20.).min(640.)))));
+                    egui::Area::new(egui::Id::new("search_modal_backdrop"))
+                        .order(egui::Order::Foreground).fixed_pos(screen.min)
+                        .show(ui.ctx(), |ui| {
+                            let response = ui.allocate_rect(screen, Sense::click());
+                            ui.painter().rect_filled(screen, 0, Color32::from_black_alpha(170));
+                            let dialog = Rect::from_min_size(pos, vec2(s_w, (screen.bottom()-pos.y-20.).min(640.)));
+                            if response.clicked() && response.interact_pointer_pos().is_some_and(|p| !dialog.contains(p)) {
+                                state.close_popup();
+                                state.search_focused = false;
+                                state.search_dropdown_dismissed = true;
+                            }
+                        });
+                    egui::Area::new(ui.scope_id().with("small_search_pop"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(pos)
                         .show(ui.ctx(), |ui| {
                             egui::Frame::new()
                                 .fill(self.tokens.chrome_bg)
-                                .stroke(Stroke::new(1.0, self.tokens.accent))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(8.0)
+                                .stroke(Stroke::new(1.0, self.tokens.accent.gamma_multiply(0.6)))
+                                .corner_radius(CornerRadius {nw:16, ne:16, sw:if state.search_query.trim().is_empty(){16}else{0}, se:if state.search_query.trim().is_empty(){16}else{0}})
+                                .inner_margin(16.)
                                 .show(ui, |ui| {
-                                    ui.set_width(s_w - 16.0);
-                                    let edit_id = ui.scope_id().with("small_search_edit");
-                                    if state.request_search_focus {
-                                        ui.memory_mut(|m| m.request_focus(edit_id));
-                                        state.request_search_focus = false;
-                                    }
-                                    let resp = ui.add(
+                                    ui.set_width(s_w - 32.);
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("Search your library").strong().color(self.tokens.text_primary));
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(egui::RichText::new("Ctrl K  ·  Esc to close").small().color(self.tokens.text_secondary));
+                                        });
+                                    });
+                                    ui.add_space(10.);
+                                    let resp = ui.add_sized(vec2(s_w - 32., 36.),
                                         egui::TextEdit::singleline(&mut state.search_query)
-                                            .id(edit_id)
-                                            .hint_text("Search library...")
-                                            .desired_width(s_w - 20.0),
-                                    );
-                                    state.search_focused = resp.has_focus();
-                                    if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-                                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_search_bar_rect"),resp.rect));
-                                    }
-                                    if resp.gained_focus() || resp.changed() {
+                                            .id(egui::Id::new("centered_library_search"))
+                                            .hint_text("Movies, shows, episodes…")
+                                            .font(FontId::proportional(20.)));
+                                    if state.request_search_focus {
+                                        resp.request_focus();
+                                        state.request_search_focus = false;
                                         state.search_dropdown_dismissed = false;
                                     }
+                                    state.search_focused = true;
+                                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_search_bar_rect"),resp.rect));
                                     if resp.changed() {
+                                        state.search_dropdown_dismissed = false;
                                         *action = ShellAction::Search(state.search_query.clone());
                                     }
                                 });
                         });
-                    if ui.input(|i| i.pointer.any_click())
-                        && !area_resp.response.contains_pointer()
-                        && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= pos.y && p.x >= pos.x))
-                    {
-                        state.close_popup();
-                    }
                 }
                 ActivePopupMenu::File => {
                     let file_menu_w = 290.0;
@@ -5882,7 +5895,7 @@ impl<'a> ShellRenderer<'a> {
                                     icon: Some("close"),
                                     has_submenu: false,
                                     checked: false,
-                                    cmd: Some(ShellAction::CloseWindow),
+            cmd: Some(ShellAction::QuitApplication),
                                 },
                             ];
 
@@ -11492,6 +11505,48 @@ mod redesign_tests {
             .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
             .unwrap_or(false);
         assert!(!this_pc_flag);
+        }
+    }
+
+    #[test]
+    fn centered_search_focus_typing_and_escape_across_skins() {
+        for skin in ["netflix", "default"] {
+            let ctx = egui::Context::default();
+            let mut state = ShellState::new();
+            state.settings.skin_id = skin.into();
+            state.selected_nav = NavItem::Servers;
+            let tokens = ShellTokens::default();
+            let icons = IconRegistry::new();
+            let renderer = ShellRenderer { tokens: &tokens, icons: &icons };
+            let mut textures = crate::texture_cache::LruTextureCache::new();
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+            let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
+            let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            for (frame, events) in [
+                vec![],
+                vec![egui::Event::ModifiersChanged(ctrl), key(Key::K, ctrl)],
+                vec![egui::Event::ModifiersChanged(egui::Modifiers::default()), egui::Event::Text("Severance".into())],
+                vec![key(Key::Escape, egui::Modifiers::default())],
+            ].into_iter().enumerate() {
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen),
+                    events, ..Default::default()
+                }, |ui| {
+                    renderer.show_with_data(ui, &mut state, 0, 0, &[], &[], &[],
+                        &std::collections::HashMap::new(), &mut textures);
+                });
+                out.textures_delta.clear();
+                if frame == 1 {
+                    assert_eq!(state.active_popup, Some(ActivePopupMenu::SmallSearch), "{skin}");
+                    assert_eq!(ctx.memory(|m| m.focused()), Some(egui::Id::new("centered_library_search")), "{skin}");
+                    assert!(!state.network_search_open);
+                }
+                if frame == 2 {assert_eq!(state.search_query, "Severance", "{skin}");}
+                if frame == 3 {
+                    assert!(state.active_popup.is_none(), "{skin}");
+                    assert!(state.search_dropdown_dismissed);
+                }
+            }
         }
     }
 

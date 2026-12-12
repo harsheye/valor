@@ -72,12 +72,11 @@ pub fn render_cast_picker_modal(
     }
 
     let filters: &[(&str, Option<CastProtocol>)] = &[
-        ("All", None),
+        ("Nearby", None),
         ("Chromecast", Some(CastProtocol::Chromecast)),
         ("DLNA", Some(CastProtocol::Dlna)),
         ("Roku", Some(CastProtocol::Roku)),
         ("AirPlay", Some(CastProtocol::AirPlay)),
-        ("Web / TV", Some(CastProtocol::WebReceiver)),
     ];
     let proto_filter = filters.get(state.cast_filter_proto).and_then(|f| f.1);
     let filtered_devices: Vec<_> = state
@@ -586,15 +585,7 @@ pub fn render_cast_picker_modal(
                                             badge_chip(ui, "● Connected", tokens);
                                         }
                                     });
-                                    let sub = if dev.protocol == CastProtocol::WebReceiver {
-                                        state
-                                            .cast_snapshot
-                                            .receiver_url
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                format!("http://{}/receiver", dev.ip)
-                                            })
-                                    } else if dev.port > 0 {
+                                    let sub = if dev.port > 0 {
                                         format!("{}:{} · {}", dev.ip, dev.port, dev.model)
                                     } else {
                                         format!("{} · {}", dev.ip, dev.model)
@@ -640,16 +631,6 @@ pub fn render_cast_picker_modal(
                                             }
                                         }
                                     }
-                                    if dev.protocol == CastProtocol::WebReceiver {
-                                        if let Some(ref url) = state.cast_snapshot.receiver_url {
-                                            ui.add_space(6.0);
-                                            if small_pill_button(ui, "Copy URL", false, tokens)
-                                                .clicked()
-                                            {
-                                                ui.ctx().copy_text(url.clone());
-                                            }
-                                        }
-                                    }
                                 });
                             });
 
@@ -661,148 +642,6 @@ pub fn render_cast_picker_modal(
             }
 
             cui.add_space(10.0);
-
-            // Manual add — labeled fields (labels stay visible, never placeholder-only).
-            egui::Frame::new()
-                .fill(tokens.field_fill)
-                .stroke(Stroke::new(1.0, tokens.divider))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(egui::Margin::symmetric(14, 12))
-                .show(&mut cui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("ADD DEVICE BY IP")
-                                .font(font_outfit_semibold(10.5))
-                                .color(tokens.text_tertiary),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new("Can't see your TV? Add it directly.")
-                                    .font(font_outfit_regular(11.0))
-                                    .color(tokens.text_tertiary),
-                            );
-                        });
-                    });
-                    ui.add_space(8.0);
-                    let manual_protos = [
-                        CastProtocol::Chromecast,
-                        CastProtocol::Dlna,
-                        CastProtocol::Roku,
-                        CastProtocol::AirPlay,
-                    ];
-                    let pidx = state.cast_manual_proto_idx.min(manual_protos.len() - 1);
-                    let add_btn_w = 104.0;
-                    let btn_h = 38.0;
-                    let avail = ui.available_width();
-                    // Three labeled columns across the top row of the form.
-                    let proto_w = 118.0;
-                    let rest_w = (avail - proto_w - add_btn_w - 24.0).max(160.0);
-                    let ip_w = (rest_w * 0.55).max(115.0);
-                    let name_w = (rest_w - ip_w).max(95.0);
-
-                    let field_label = |ui: &mut Ui, txt: &str| {
-                        ui.label(
-                            RichText::new(txt)
-                                .font(font_outfit_medium(11.0))
-                                .color(tokens.text_secondary),
-                        );
-                        ui.add_space(3.0);
-                    };
-
-                    let mut ip_resp = None;
-                    let mut name_resp = None;
-                    let mut add_resp = None;
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-
-                        // Protocol (cycles on click — same behavior as before).
-                        ui.allocate_ui_with_layout(
-                            vec2(proto_w, btn_h + 19.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                field_label(ui, "Protocol");
-                                if protocol_cycle_button(ui, manual_protos[pidx].label(), tokens)
-                                    .on_hover_text("Click to switch protocol")
-                                    .clicked()
-                                {
-                                    state.cast_manual_proto_idx = (pidx + 1) % manual_protos.len();
-                                }
-                            },
-                        );
-                        ui.add_space(8.0);
-
-                        ui.allocate_ui_with_layout(
-                            vec2(ip_w, btn_h + 19.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                field_label(ui, "IP address");
-                                ip_resp = Some(modal_text_input(
-                                    ui,
-                                    ui.make_persistent_id("cast_manual_ip_input"),
-                                    &mut state.cast_manual_ip,
-                                    "192.168.1.50",
-                                    ip_w,
-                                    btn_h,
-                                    tokens,
-                                ));
-                            },
-                        );
-                        ui.add_space(8.0);
-
-                        ui.allocate_ui_with_layout(
-                            vec2(name_w, btn_h + 19.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                field_label(ui, "Device name");
-                                name_resp = Some(modal_text_input(
-                                    ui,
-                                    ui.make_persistent_id("cast_manual_name_input"),
-                                    &mut state.cast_manual_name,
-                                    "Living Room TV",
-                                    name_w,
-                                    btn_h,
-                                    tokens,
-                                ));
-                            },
-                        );
-                        ui.add_space(8.0);
-
-                        ui.allocate_ui_with_layout(
-                            vec2(add_btn_w, btn_h + 19.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                field_label(ui, "\u{00a0}");
-                                let can_add = !state.cast_manual_ip.trim().is_empty();
-                                add_resp = Some(accent_cta_button(
-                                    ui,
-                                    "Add device",
-                                    add_btn_w,
-                                    btn_h,
-                                    can_add,
-                                    tokens,
-                                ));
-                            },
-                        );
-                    });
-
-                    let can_add = !state.cast_manual_ip.trim().is_empty();
-                    let enter_submit = (ip_resp
-                        .as_ref()
-                        .is_some_and(|r| r.has_focus())
-                        || name_resp.as_ref().is_some_and(|r| r.has_focus()))
-                        && ui.input(|i| i.key_pressed(Key::Enter));
-                    if can_add
-                        && (add_resp.as_ref().is_some_and(|r| r.clicked()) || enter_submit)
-                    {
-                        state.cast_actions.push(CastUiAction::AddManual {
-                            ip: state.cast_manual_ip.trim().to_string(),
-                            name: state.cast_manual_name.trim().to_string(),
-                            protocol: manual_protos[pidx],
-                        });
-                        state.cast_manual_ip.clear();
-                        state.cast_manual_name.clear();
-                    }
-                });
 
             cui.add_space(12.0);
 
@@ -1172,17 +1011,6 @@ pub fn render_active_cast_bar(
                     if small_pill_button(ui, "Switch / Options", false, tokens).clicked() {
                         state.cast_target_path = None;
                         state.cast_modal_open = true;
-                    }
-                    if snap
-                        .device
-                        .as_ref()
-                        .is_some_and(|d| d.protocol == CastProtocol::WebReceiver)
-                    {
-                        if let Some(ref url) = snap.receiver_url {
-                            if small_pill_button(ui, "Copy TV link", false, tokens).clicked() {
-                                ui.ctx().copy_text(url.clone());
-                            }
-                        }
                     }
                 });
             });

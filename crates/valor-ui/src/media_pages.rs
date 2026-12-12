@@ -2794,21 +2794,43 @@ pub fn render_library(
         .data(|d| d.get_temp(egui::Id::new("valor_titlebar_has_lib_tabs")))
         .unwrap_or(false);
     if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-        ui.add_space(6.);
-        ui.horizontal(|ui| {
-            Frame::new().fill(Color32::from_rgb(13,12,18)).corner_radius(24).inner_margin(5).show(ui,|ui|{
-                for (tab,label) in [(LibraryTab::Movies,"Movies"),(LibraryTab::Series,"Shows"),(LibraryTab::Videos,"Videos"),(LibraryTab::Playlists,"Playlists")] {
-                    let selected=state.library_tab==tab && state.library_subview==crate::shell_state::LibrarySubView::Category;
-                    if ui.add(egui::Button::new(RichText::new(label).size(14.)).corner_radius(20)
-                        .fill(if selected {Color32::from_rgb(65,48,99)}else{Color32::TRANSPARENT})
-                        .min_size(Vec2::new(72.,30.))).clicked(){
-                        state.library_tab=tab;
-                        state.library_subview=crate::shell_state::LibrarySubView::Category;
-                    }
-                }
-            });
-        });
-        ui.add_space(12.);
+        let width = ui.available_width();
+        let (header, _) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::hover());
+        let tabs = Rect::from_center_size(header.center(), Vec2::new(336.0, 38.0));
+        ui.painter().rect_filled(tabs, 20.0, Color32::from_rgb(13, 12, 18));
+        for (idx, (tab, label)) in [
+            (LibraryTab::Movies, "Movies"),
+            (LibraryTab::Series, "Shows"),
+            (LibraryTab::Videos, "Videos"),
+            (LibraryTab::Playlists, "Playlists"),
+        ].into_iter().enumerate() {
+            let r = Rect::from_min_size(tabs.min + Vec2::new(4.0 + idx as f32 * 82.0, 4.0), Vec2::new(80.0, 30.0));
+            let response = ui.interact(r, ui.id().with(("netflix_library_tab", idx)), Sense::click());
+            let selected = state.library_tab == tab && state.library_subview == crate::shell_state::LibrarySubView::Category;
+            if selected || response.hovered() {
+                ui.painter().rect_filled(r, 17.0, if selected { Color32::from_rgb(65, 48, 99) } else { Color32::from_gray(42) });
+            }
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(13.5), Color32::WHITE);
+            if response.clicked() {
+                state.library_tab = tab;
+                state.library_subview = crate::shell_state::LibrarySubView::Category;
+                state.selected_series = None;
+            }
+        }
+        for (idx, (popup, glyph, active)) in [
+            (crate::shell_state::ActivePopupMenu::Filter, "⏷", state.filter_choice.is_active() || state.active_popup == Some(crate::shell_state::ActivePopupMenu::Filter)),
+            (crate::shell_state::ActivePopupMenu::Sort, "⇅", state.active_popup == Some(crate::shell_state::ActivePopupMenu::Sort)),
+        ].into_iter().enumerate() {
+            let r = Rect::from_min_size(Pos2::new(header.right() - 82.0 + idx as f32 * 42.0, header.top() + 3.0), Vec2::new(36.0, 36.0));
+            let response = ui.interact(r, ui.id().with(("netflix_filter_sort", idx)), Sense::click());
+            ui.painter().rect_filled(r, 12.0, if active { Color32::from_rgb(65, 48, 99) } else if response.hovered() { Color32::from_gray(45) } else { Color32::from_rgb(25, 24, 30) });
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, glyph, FontId::proportional(20.0), Color32::WHITE);
+            if response.clicked() {
+                state.titlebar_popup_anchor = Pos2::new(r.left(), r.bottom() + 6.0);
+                state.toggle_popup(popup);
+            }
+        }
+        ui.add_space(12.0);
     } else if !titlebar_has_tabs {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);

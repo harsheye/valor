@@ -95,9 +95,9 @@ pub const SETTINGS_CATEGORIES: &[SettingsCategory] = &[
     },
     SettingsCategory {
         id: "casting",
-        title: "Casting",
+        title: "Streaming",
         icon: "nav.stream",
-        description: "Resolution caps, hardware encoding, HDR tone-mapping and subtitle burning for TV casting.",
+        description: "Resolution caps, hardware encoding, HDR tone-mapping and subtitle handling while casting.",
     },
     SettingsCategory {
         id: "library",
@@ -261,6 +261,7 @@ pub fn render_modal(
                 StrokeKind::Inside,
             );
 
+            crate::ui_helpers::paint_atmosphere(ui, modal_rect.shrink(2.), tokens.accent);
             let pad_x = if modal_w < 640.0 { 18.0 } else { 28.0 };
             let pad_top = 22.0;
             let pad_bottom = 20.0;

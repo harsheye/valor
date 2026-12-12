@@ -550,7 +550,22 @@ pub fn previews(
         ui.ctx().data_mut(|d| d.remove::<Tile>(active));
         return;
     }
-    let Some(tile) = previous.clone().or_else(|| target.clone()) else {
+    let dwell_id = Id::new("nf_hover_dwell");
+    let now = ui.input(|i| i.time);
+    let ready = if let Some(next) = target.as_ref() {
+        let since = ui.ctx().data_mut(|d| {
+            let (old, since) = d.get_temp::<(Id, f64)>(dwell_id).unwrap_or((next.id, now));
+            let since = if old == next.id { since } else { now };
+            d.insert_temp(dwell_id, (next.id, since));
+            since
+        });
+        if now - since < 0.3 { ui.ctx().request_repaint_after(std::time::Duration::from_millis(16)); }
+        now - since >= 0.3
+    } else {
+        ui.ctx().data_mut(|d| d.remove::<(Id, f64)>(dwell_id));
+        false
+    };
+    let Some(tile) = previous.clone().or_else(|| target.clone().filter(|_| ready)) else {
         return;
     };
     let end = expanded(&tile, ui.ctx().content_rect().shrink(6.));
@@ -889,11 +904,23 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction) {
                                     }
                                 }
                             }
+                            if n == 2 && resp.hovered() {
+                                ui.painter().text(
+                                    c + vec2(0.0, 22.0),
+                                    Align2::CENTER_TOP,
+                                    "Hide to tray",
+                                    FontId::proportional(10.0),
+                                    Color32::WHITE,
+                                );
+                            }
                             if resp.clicked() && inside {
                                 match n {
                                     0 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
                                     1 => ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full)),
-                                    _ => *action = crate::shell::ShellAction::CloseWindow,
+                                    _ => {
+                                        ctx.data_mut(|d| d.remove::<f64>(id));
+                                        *action = crate::shell::ShellAction::HideToTray;
+                                    }
                                 }
                                 ctx.data_mut(|d| d.remove::<f64>(id));
                             }

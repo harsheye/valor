@@ -872,6 +872,23 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         let mut rx = win_rect.right() - tk.px(28.0);
 
         rx -= tk.slot_w;
+        let cast_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
+        let cast_resp = draw_slot_button(
+            ui,
+            cast_rect,
+            Id::new("cinema_btn_cast"),
+            "Cast to device",
+            CinemaIcon::Cast,
+            false,
+            false,
+            &tk,
+            prefers_reduced,
+        );
+        if cast_resp.clicked() {
+            controller.action_mut().open_cast_picker = true;
+        }
+
+        rx -= tk.slot_w;
         let fs_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
         let fs_icon = if controller.fullscreen {
             CinemaIcon::FullscreenExit

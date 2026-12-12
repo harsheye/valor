@@ -1237,22 +1237,20 @@ impl eframe::App for ValorShellApp {
         let ctx = ui.ctx().clone();
         if self.tray_icon.is_none() {
             let menu = tray_icon::menu::Menu::new();
-            let show_item = tray_icon::menu::MenuItem::new("Show Valor", true, None);
+            let show_item = tray_icon::menu::MenuItem::new("Open Valor", true, None);
             let quit_item = tray_icon::menu::MenuItem::new("Quit Valor", true, None);
             let _ = menu.append(&show_item);
             let _ = menu.append(&quit_item);
             self.tray_show_id = Some(show_item.id().clone());
             self.tray_quit_id = Some(quit_item.id().clone());
-            // Simple 16x16 RGBA icon (crimson/amber Valor badge) so tray creation never depends on disk assets.
-            let mut rgba = Vec::with_capacity(16 * 16 * 4);
-            for _ in 0..(16 * 16) {
-                rgba.extend_from_slice(&[229, 9, 20, 255]);
-            }
-            if let Ok(icon) = tray_icon::Icon::from_rgba(rgba, 16, 16) {
+            let rgba = image::load_from_memory(include_bytes!("../../../assets/valor.png"))
+                .ok()
+                .map(|img| img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3).into_rgba8().into_raw());
+            if let Some(rgba) = rgba.and_then(|rgba| tray_icon::Icon::from_rgba(rgba, 32, 32).ok()) {
                 if let Ok(tray) = tray_icon::TrayIconBuilder::new()
                     .with_menu(Box::new(menu))
-                    .with_tooltip("Valor — Background services running")
-                    .with_icon(icon)
+                    .with_tooltip("Valor — left-click to open; right-click for Open or Quit")
+                    .with_icon(rgba)
                     .build()
                 {
                     self.tray_icon = Some(tray);
@@ -1260,11 +1258,12 @@ impl eframe::App for ValorShellApp {
             }
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            let _ = self.player.send(PlayerCommand::Pause {
-                token: self.player.snapshot().read().token,
-            });
+            if self.state.settings.valor_share.run_in_background && self.tray_icon.is_some() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                self.force_quit = true;
+            }
         }
         while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
             if self.tray_show_id.as_ref() == Some(&ev.id) {
@@ -1276,7 +1275,6 @@ impl eframe::App for ValorShellApp {
                 self.player.shutdown(std::time::Duration::from_millis(300));
                 let _ = self.state.settings.save();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                std::process::exit(0);
             }
         }
         while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
@@ -1290,8 +1288,11 @@ impl eframe::App for ValorShellApp {
                     ..
                 }
             ) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                let is_visible = ctx.input(|i| i.viewport().visible().unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(!is_visible));
+                if !is_visible {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
             }
         }
         #[cfg(windows)]
@@ -3165,15 +3166,8 @@ impl eframe::App for ValorShellApp {
                     ctx.request_repaint();
                 }
             }
-            ShellAction::CloseWindow if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") => {
-                let _ = self.player.send(PlayerCommand::Pause {token:self.player.snapshot().read().token});
-                if self.tray_icon.is_some() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                } else {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                }
-            }
             ShellAction::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            ShellAction::HideToTray => ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false)),
             ShellAction::CheckAllApiConnections => {
                 let keyed: Vec<&str> = [
                     (!self.state.settings.tmdb_api_key.trim().is_empty(), "tmdb"),
@@ -3938,7 +3932,6 @@ impl eframe::App for ValorShellApp {
                 self.player.shutdown(std::time::Duration::from_millis(300));
                 let _ = self.state.settings.save();
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                std::process::exit(0);
             }
             ShellAction::CastMedia(path) => {
                 self.state.cast_target_path = Some(path);

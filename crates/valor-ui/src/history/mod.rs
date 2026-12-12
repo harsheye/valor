@@ -134,9 +134,15 @@ pub fn render_history_page(
     state.history_ui.debug.begin_frame(outer_ui.ctx(), reason);
 
     let pal = crate::ui_kit::palette(outer_ui.ctx());
+    let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+    let media_filter_id = egui::Id::new("netflix_history_media_filter");
+    let mut media_filter = outer_ui.ctx().data(|d| d.get_temp::<usize>(media_filter_id)).unwrap_or(0);
+    let mut show_filters = outer_ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::new("netflix_history_filters"))).unwrap_or(false);
     outer_ui
         .painter()
         .rect_filled(available, CornerRadius::ZERO, pal.bg);
+    if netflix {
+    }
 
     let win_w = outer_ui.ctx().content_rect().width();
     let layout = compute_layout(win_w, scale);
@@ -201,6 +207,46 @@ pub fn render_history_page(
                     |ui| {
                         ui.set_width(col_w);
 
+                        if netflix {
+                            ui.label(egui::RichText::new("YOUR WATCHING STORY").size(11.).strong().color(Color32::from_rgb(238, 84, 105)));
+                            ui.add_space(8.);
+                            ui.label(egui::RichText::new("Previously on…").size(38.).strong().color(pal.text));
+                            ui.add_space(8.);
+                            ui.label(egui::RichText::new("Every late night. Every favourite. Pick up where you left off.").size(15.).color(tokens::TEXT_2));
+                            ui.add_space(24.);
+                            ui.horizontal_wrapped(|ui| {
+                                for (value, label) in [
+                                    (snapshot.total_titles_logged.to_string(), "plays logged"),
+                                    (format_duration_short(snapshot.total_watch_secs), "time watching"),
+                                    (snapshot.heatmap_counts.len().to_string(), "active days this year"),
+                                ] {
+                                    egui::Frame::new().fill(Color32::from_white_alpha(7)).corner_radius(16).inner_margin(18).show(ui, |ui| {
+                                        ui.set_min_width(130.);
+                                        ui.label(egui::RichText::new(value).size(25.).strong().color(pal.text));
+                                        ui.label(egui::RichText::new(label).size(12.).color(tokens::TEXT_2));
+                                    });
+                                }
+                            });
+                            ui.add_space(24.);
+                            ui.horizontal_wrapped(|ui| {
+                                egui::Frame::new().fill(Color32::from_black_alpha(80)).corner_radius(24).inner_margin(5).show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        for (i, label) in ["Media", "Shows", "Movies"].iter().enumerate() {
+                                            if ui.add(egui::Button::new(*label)
+                                                .fill(if media_filter==i {Color32::from_rgb(79,55,108)} else {Color32::TRANSPARENT})
+                                                .corner_radius(20).min_size(vec2(90.,36.))).clicked() {media_filter=i;}
+                                        }
+                                    });
+                                });
+                                if ui.selectable_label(show_filters, "Filters").clicked() {show_filters=!show_filters;}
+                            });
+                            ui.ctx().data_mut(|d| {
+                                d.insert_temp(media_filter_id, media_filter);
+                                d.insert_temp(egui::Id::new("netflix_history_filters"), show_filters);
+                            });
+                            ui.add_space(22.);
+                        }
+                        if !netflix || show_filters {
                         let hm_h = heatmap_card_height(scale);
                         let (_, hm_rect) = ui.allocate_space(vec2(col_w, hm_h));
                         state.history_ui.debug.track("heatmap_card", hm_rect);
@@ -234,6 +280,7 @@ pub fn render_history_page(
                         date_btn_rect = Some(d_rect);
                         clear_btn_rect = Some(c_rect);
                         ui.add_space(18.0 * scale);
+                        }
 
                         let search_q = state.history_search.trim().to_lowercase();
                         let filtered_groups: Vec<(&DayGroup, Vec<&HistoryItem>)> = snapshot
@@ -263,7 +310,14 @@ pub fn render_history_page(
                                                 .parent_folder_str
                                                 .to_lowercase()
                                                 .contains(&search_q);
-                                        seg_ok && q_ok
+                                        let media_ok = !netflix || match media_filter {
+                                            1 => item.episode.is_some() || item.season_number.is_some(),
+                                            2 => item.episode.is_none() && item.season_number.is_none()
+                                                && (state.library_cache.movies.iter().any(|m| m.primary_fingerprint == item.fingerprint)
+                                                    || state.tmdb_library_details.contains_key(&item.fingerprint)),
+                                            _ => true,
+                                        };
+                                        seg_ok && q_ok && media_ok
                                     })
                                     .collect();
                                 if matched.is_empty() {

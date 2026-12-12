@@ -437,307 +437,87 @@ pub fn render_servers_page(
     textures: &mut LruTextureCache,
     action: &mut ShellAction,
 ) {
-    if ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::K)) {
-        state.network_search_open = !state.network_search_open;
-        if state.network_search_open {
-            state.network_search_query.clear();
-        }
+    if let Some(section) = state.network_scroll_target.take() {
+        state.network_active_section = section.min(5);
     }
-
-    let avail_w = ui.available_width().max(320.0);
-    // Full-bleed modern layout: the old 960px centred column with 28px
-    // side margins made every card look like a floating form. Content
-    // now uses the page width (capped only on very wide windows so
-    // lines stay readable), with consistent 24px page padding.
-    let pad_x = if avail_w < 760.0 { 16.0 } else { 24.0 };
-    let netflix=state.settings.skin_id.eq_ignore_ascii_case("netflix");
-    let content_w = (avail_w - pad_x * 2.0).clamp(288.0, if netflix {1200.} else {1120.});
-    if netflix {
-        if let Some(idx)=state.network_scroll_target.take(){state.network_active_section=idx.min(5);}
-    }
-    let side_margin = ((avail_w - content_w) * 0.5).max(pad_x);
-
-    let scroll_id = egui::Id::new("network_servers_scroll");
-    let anim_y_id = egui::Id::new("network_scroll_anim_y");
-    let section_y_id = egui::Id::new("network_section_offsets");
-
-    let mut scroll_area = egui::ScrollArea::vertical()
-        .id_salt(scroll_id)
+    let bounds = ui.available_rect_before_wrap();
+    let width = (bounds.width() - 40.).clamp(260., 1180.);
+    let margin = ((bounds.width() - width) * 0.5).max(12.);
+    let mut scroll = egui::ScrollArea::vertical()
+        .id_salt("network_dashboard")
         .auto_shrink([false, false])
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-    let set_y_id = ui.make_persistent_id(&scroll_id).with("arke_set_y");
-    if let Some(y) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(set_y_id)) {
-        scroll_area = scroll_area.vertical_scroll_offset(y);
-    }
-
-    if let Some(target_idx) = state.network_scroll_target {
-        let offsets: [f32; 6] = ui
-            .ctx()
-            .data(|d| d.get_temp(section_y_id))
-            .unwrap_or([0.0; 6]);
-        let target_y = offsets[target_idx].max(0.0);
-        let reduced_motion = ui.style().animation_time == 0.0;
-        if reduced_motion {
-            scroll_area = scroll_area.vertical_scroll_offset(target_y);
-            state.network_scroll_target = None;
-        } else {
-            let cur_y: f32 = ui
-                .ctx()
-                .data(|d| d.get_temp(anim_y_id))
-                .unwrap_or(target_y);
-            let next_y = cur_y + (target_y - cur_y) * 0.28;
-            if (target_y - next_y).abs() < 2.0 {
-                scroll_area = scroll_area.vertical_scroll_offset(target_y);
-                state.network_scroll_target = None;
-            } else {
-                scroll_area = scroll_area.vertical_scroll_offset(next_y);
-                ui.ctx().request_repaint();
-            }
-        }
-    }
-
-    let mut scroll_out = scroll_area.show(ui, |ui| {
-        let viewport_top = ui.clip_rect().top();
-        let mut section_tops = [0.0_f32; 6];
-
-        Frame::new()
-            .inner_margin(egui::Margin {
-                left: 0,
-                right: 0,
-                top: 24,
-                bottom: 48,
-            })
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.add_space(side_margin);
-                    ui.vertical(|ui| {
-                        ui.set_width(content_w);
-
-                let wide_hdr = content_w >= 680.0;
-                    if netflix {
-                        ui.spacing_mut().item_spacing=egui::vec2(12.,10.);
-                        Frame::new().fill(Color32::from_rgb(34,24,33)).corner_radius(22).inner_margin(24).show(ui,|ui|{
-                            ui.set_width((content_w-48.).max(200.));
-                            ui.label(RichText::new("Network").strong().size(34.).color(Color32::WHITE));
-                            ui.label(RichText::new(format!("{} saved servers   ·   {} nearby devices",state.settings.media_servers.len(),state.discovered_valor_peers.len())).size(15.).color(Color32::LIGHT_GRAY));
-                            ui.add_space(12.);
-                            ui.horizontal_wrapped(|ui|{
-                                for (n,label) in ["+ Share media",if state.network_scanning_lan {"Scanning…"}else{"Scan LAN"},if state.network_syncing_all {"Syncing…"}else{"Sync all"}].iter().enumerate(){
-                                    if ui.add(egui::Button::new(RichText::new(*label).color(Color32::WHITE).strong()).fill(if n==0 {Color32::from_rgb(198,17,39)}else{Color32::from_white_alpha(24)}).min_size(egui::vec2(112.,38.)).corner_radius(20)).clicked(){
-                                        match n {
-                                            0=>state.open_share_modal("all",""),
-                                            1 if !state.network_scanning_lan=>{request_lan_scan(state);*action=ShellAction::DiscoverValorPeers;}
-                                            2 if !state.network_syncing_all=>{state.network_syncing_all=true;*action=ShellAction::SyncAllServers;}
-                                            _=>{}
-                                        }
-                                    }
-                                }
-                            });
-                        });
-                        ui.add_space(12.);
-                        ui.add_space(6.);
-                        Frame::new().fill(Color32::from_rgb(14,13,18)).corner_radius(20).inner_margin(6).show(ui,|ui|{
-                            ui.horizontal_wrapped(|ui|{
-                                ui.spacing_mut().item_spacing.x=5.;
-                                for (idx,name) in [(0,"Connect"),(4,"Servers"),(5,"Sharing"),(1,"This PC"),(2,"Transcoding"),(3,"Sync Play")] {
-                                    let active=idx==state.network_active_section;
-                                    let button=egui::Button::new(RichText::new(name).color(if active{Color32::WHITE}else{tokens.text_secondary}))
-                                        .fill(if active{Color32::from_rgb(72,53,100)}else{Color32::TRANSPARENT})
-                                        .corner_radius(17).min_size(egui::vec2(100.,34.));
-                                    if ui.add(button).clicked(){state.network_active_section=idx;}
-                                }
-                            });
-                        });
-                    } else if wide_hdr {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.set_max_width((content_w - 310.0).max(200.0));
-                            ui.label(
-                                RichText::new("Network")
-                                    .size(22.0)
-                                    .strong()
-                                    .color(tokens.text_primary),
-                            );
-                            ui.add_space(2.0);
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 8.0;
-                            let sync_lbl = if state.network_syncing_all {
-                                "Syncing\u{2026}"
-                            } else {
-                                "Sync all"
-                            };
-                            if busy_action_button(ui, sync_lbl, ButtonVariant::Default, state.network_syncing_all, tokens).clicked()
-                                && !state.network_syncing_all
-                            {
-                                state.network_syncing_all = true;
-                                *action = ShellAction::SyncAllServers;
-                            }
-                            let scan_lbl = if state.network_scanning_lan {
-                                "Scanning\u{2026}"
-                            } else {
-                                "Scan LAN"
-                            };
-                            if busy_action_button(ui, scan_lbl, ButtonVariant::Default, state.network_scanning_lan, tokens).clicked()
-                                && !state.network_scanning_lan
-                            {
-                                request_lan_scan(state);
-                                *action = ShellAction::DiscoverValorPeers;
-                            }
-                            if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
-                                state.open_share_modal("all", "");
-                            }
-                        });
-                    });
-                } else {
-                    ui.label(
-                        RichText::new("Network")
-                            .size(22.0)
-                            .strong()
-                            .color(tokens.text_primary),
-                    );
-                    ui.add_space(2.0);
-                    ui.add_space(12.0);
+        .show(ui, |ui| {
+            ui.add_space(28.);
+            ui.horizontal(|ui| {
+                ui.add_space(margin);
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.label(RichText::new("YOUR CONNECTED WORLD").size(11.).strong().color(tokens.accent));
+                    ui.add_space(8.);
+                    ui.label(RichText::new("Better together.").size(38.).strong().color(tokens.text_primary));
+                    ui.label(RichText::new("Your media, across every screen.").size(16.).color(tokens.text_secondary));
+                    ui.add_space(20.);
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                         if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
                             state.open_share_modal("all", "");
                         }
-                        let scan_lbl = if state.network_scanning_lan {
-                            "Scanning\u{2026}"
-                        } else {
-                            "Scan LAN"
-                        };
-                        if busy_action_button(ui, scan_lbl, ButtonVariant::Default, state.network_scanning_lan, tokens).clicked()
-                            && !state.network_scanning_lan
-                        {
+                        if busy_action_button(ui, "Scan nearby", ButtonVariant::Default, state.network_scanning_lan, tokens).clicked()
+                            && !state.network_scanning_lan {
                             request_lan_scan(state);
-                                *action = ShellAction::DiscoverValorPeers;
+                            *action = ShellAction::DiscoverValorPeers;
                         }
-                        let sync_lbl = if state.network_syncing_all {
-                            "Syncing\u{2026}"
-                        } else {
-                            "Sync all"
-                        };
-                        if busy_action_button(ui, sync_lbl, ButtonVariant::Default, state.network_syncing_all, tokens).clicked()
-                            && !state.network_syncing_all
-                        {
+                        if busy_action_button(ui, "Sync all", ButtonVariant::Default, state.network_syncing_all, tokens).clicked()
+                            && !state.network_syncing_all {
                             state.network_syncing_all = true;
                             *action = ShellAction::SyncAllServers;
                         }
                     });
-                }
-
-                ui.add_space(16.0);
-                render_status_strip(ui, state, tokens);
-
-                    ui.add_space(24.);
-                    if netflix {
-                        ui.separator();
-                        ui.add_space(16.);
-                        ui.spacing_mut().item_spacing=egui::vec2(12.,6.);
-                        match state.network_active_section {
-                            1=>render_this_pc_server_section(ui,state,tokens,action),
-                            2=>render_transcoding_section(ui,state,tokens,action),
-                            3=>render_sync_play_section(ui,state,tokens,action),
-                            4=>render_connected_servers_section(ui,state,tokens,textures,action),
-                            5=>render_share_rules_section(ui,state,tokens,action),
-                            _=>render_connect_server_section(ui,state,tokens,action),
+                    ui.add_space(28.);
+                    render_status_strip(ui, state, tokens);
+                    ui.add_space(28.);
+                    let sections = [(0, "Connect", "Find your next connection"),
+                        (4, "Servers", "Your media destinations"),
+                        (5, "Sharing", "Choose what you share"),
+                        (1, "This PC", "Your personal media server"),
+                        (2, "Transcoding", "Made for every screen"),
+                        (3, "Sync Play", "Movie night, wherever you are")];
+                    Frame::new().fill(tokens.chrome_bg).corner_radius(18).inner_margin(6).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for (id, name, _) in sections {
+                                let selected = state.network_active_section == id;
+                                let t = ui.ctx().animate_bool_with_time(ui.id().with(("net_tab", id)), selected, 0.24);
+                                let fill = tokens.accent.gamma_multiply(t);
+                                if ui.add(egui::Button::new(RichText::new(name).color(if selected {tokens.text_on_accent} else {tokens.text_secondary}))
+                                    .fill(fill).corner_radius(12).min_size(vec2(98., 38.))).clicked() {
+                                    state.network_active_section = id;
+                                }
+                            }
+                        });
+                    });
+                    ui.add_space(26.);
+                    let active = state.network_active_section;
+                    let (opacity, dy) = crate::ui_helpers::arke_cue_transition(ui,
+                        egui::Id::new("network_section_transition"), active, state.settings_reduce_motion);
+                    ui.scope(|ui| {
+                        ui.set_opacity(opacity);
+                        ui.add_space(dy);
+                        let subtitle = sections.iter().find(|s| s.0 == active).map(|s| s.2).unwrap_or("");
+                        ui.label(RichText::new(subtitle).size(24.).strong().color(tokens.text_primary));
+                        ui.add_space(18.);
+                        match active {
+                            1 => render_this_pc_server_section(ui, state, tokens, action),
+                            2 => render_transcoding_section(ui, state, tokens, action),
+                            3 => render_sync_play_section(ui, state, tokens, action),
+                            4 => render_connected_servers_section(ui, state, tokens, textures, action),
+                            5 => render_share_rules_section(ui, state, tokens, action),
+                            _ => render_connect_server_section(ui, state, tokens, action),
                         }
-                        ui.add_space(28.);
-                        return;
-                    }
-
-                section_tops[0] = ui.cursor().top();
-                render_connect_server_section(ui, state, tokens, action);
-
-                ui.add_space(28.0);
-
-                let two_col = ui.available_width() >= 740.0;
-                section_tops[4] = ui.cursor().top();
-                section_tops[5] = ui.cursor().top();
-                if two_col {
-                    let total_w = ui.available_width().max(320.0);
-                    let col_gap = 16.0;
-                    let col_w = ((total_w - col_gap) * 0.5).max(260.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = col_gap;
-                        ui.allocate_ui_with_layout(
-                            vec2(col_w, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_max_width(col_w);
-                                ui.set_width(col_w);
-                                render_connected_servers_section(ui, state, tokens, textures, action);
-                            },
-                        );
-                        ui.allocate_ui_with_layout(
-                            vec2(col_w, 0.0),
-                            Layout::top_down(Align::Min),
-                            |ui| {
-                                ui.set_max_width(col_w);
-                                ui.set_width(col_w);
-                                render_share_rules_section(ui, state, tokens, action);
-                            },
-                        );
                     });
-                } else {
-                    render_connected_servers_section(ui, state, tokens, textures, action);
-                    ui.add_space(28.0);
-                    section_tops[5] = ui.cursor().top();
-                    render_share_rules_section(ui, state, tokens, action);
-                }
-
-                ui.add_space(28.0);
-
-                section_tops[1] = ui.cursor().top();
-                render_this_pc_server_section(ui, state, tokens, action);
-
-                ui.add_space(28.0);
-
-                section_tops[2] = ui.cursor().top();
-                render_transcoding_section(ui, state, tokens, action);
-
-                ui.add_space(28.0);
-
-                section_tops[3] = ui.cursor().top();
-                render_sync_play_section(ui, state, tokens, action);
-                    });
+                    ui.add_space(40.);
                 });
             });
-
-        (viewport_top, section_tops)
-    });
-
-    crate::ui_helpers::paint_arke_vscrollbar(ui, &mut scroll_out);
-    let (viewport_top, section_tops) = scroll_out.inner;
-    let content_origin_y = scroll_out.inner_rect.top();
-    let scroll_y = (viewport_top - content_origin_y).max(0.0);
-    if state.network_scroll_target.is_some() {
-        ui.ctx().data_mut(|d| d.insert_temp(anim_y_id, scroll_y));
-    }
-    let rel_offsets: [f32; 6] = [
-        (section_tops[0] - content_origin_y).max(0.0),
-        (section_tops[1] - content_origin_y).max(0.0),
-        (section_tops[2] - content_origin_y).max(0.0),
-        (section_tops[3] - content_origin_y).max(0.0),
-        (section_tops[4] - content_origin_y).max(0.0),
-        (section_tops[5] - content_origin_y).max(0.0),
-    ];
-    let prev_offsets: Option<[f32; 6]> = ui.ctx().data(|d| d.get_temp(section_y_id));
-    if prev_offsets.as_ref() != Some(&rel_offsets) {
-        ui.ctx().data_mut(|d| d.insert_temp(section_y_id, rel_offsets));
-    }
-
-    if !netflix && state.network_scroll_target.is_none() {
-        let mut active_idx = 0usize;
-        for (idx, &top_y) in section_tops.iter().enumerate() {
-            if top_y <= viewport_top + 90.0 {
-                active_idx = idx;
-            }
-        }
-        state.network_active_section = active_idx;
-    }
+        });
+    crate::ui_helpers::paint_arke_vscrollbar(ui, &mut scroll);
 }
 
 fn render_this_pc_server_section(
@@ -2217,51 +1997,29 @@ fn render_status_strip(ui: &mut Ui, state: &ShellState, tokens: &ShellTokens) {
         ),
         ("Cached items", cached.to_string(), tokens.text_primary),
     ];
-    section_card(ui, tokens, |ui| {
-        Frame::new()
-            .inner_margin(egui::Margin::symmetric(18, 10))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.set_max_width(ui.available_width());
-                let cols = if ui.available_width() < 480.0 { 2 } else { 4 };
-                let cell_width = (ui.available_width() - ui.spacing().item_spacing.x * (cols - 1) as f32) / cols as f32;
-                for row in cells.chunks(cols) {
-                    ui.horizontal(|ui| {
-                    for (idx, (label, value, color)) in row.iter().enumerate() {
-                        if idx > 0 {
-                            let pos = ui.next_widget_position();
-                            ui.painter().vline(pos.x - 4.0, pos.y..=pos.y + 32.0, Stroke::new(1.0, tokens.divider_strong));
-                        }
-                        ui.vertical(|ui| {
-                            ui.set_width(cell_width);
-                            ui.label(
-                                RichText::new(*label)
-                                    .size(10.5)
-                                    .strong()
-                                    .color(tokens.text_tertiary),
-                            );
-                            ui.add_space(2.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new(value.clone())
-                                        .size(15.0)
-                                        .strong()
-                                        .color(*color),
-                                );
-                                if *label == "Last LAN scan" && state.network_scanning_lan {
-                                    ui.label(
-                                        RichText::new(animate_dots(ui, ""))
-                                            .size(13.0)
-                                            .color(tokens.accent),
-                                    );
-                                }
-                            });
-                        });
-                    }
+    let cols = if ui.available_width() < 620. { 2 } else { 4 };
+    let gap = 12.;
+    let cell_w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).clamp(80., 150.);
+    for row in cells.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.add_space((ui.available_width() - (cell_w + gap) * row.len() as f32).max(0.));
+            ui.spacing_mut().item_spacing.x = gap;
+            for (label, value, color) in row {
+                Frame::new().fill(tokens.card_fill).corner_radius(18)
+                    .stroke(Stroke::new(1., tokens.accent.gamma_multiply(0.18)))
+                    .inner_margin(10).show(ui, |ui| {
+                        ui.set_width((cell_w - 36.).max(70.));
+                        ui.set_min_height(36.);
+                        ui.label(RichText::new(*label).size(11.).color(tokens.text_secondary));
+                        ui.add_space(4.);
+                        ui.label(RichText::new(value).size(15.).strong().color(*color));
+                        let p = ui.min_rect().right_top() + vec2(-4., 3.);
+                        ui.painter().circle_filled(p, 3., tokens.accent.gamma_multiply(0.65));
                     });
-                }
-            });
-    });
+            }
+        });
+        ui.add_space(gap);
+    }
 }
 
 fn render_connect_server_section(

@@ -2,6 +2,35 @@
 use egui::{Align, Color32, CornerRadius, Frame, Layout, Pos2, Rect, RichText, Stroke, Ui, Vec2};
 use crate::{layout, shell_tokens::{typography, ShellTokens}};
 
+/// Soft theme-colored illumination with quiet, connected-screen line art.
+pub fn paint_atmosphere(ui: &Ui, rect: Rect, accent: Color32) {
+    let rect = rect.intersect(ui.clip_rect());
+    let painter = ui.painter().with_clip_rect(rect);
+    let mut mesh = egui::Mesh::default();
+    let cols = 24;
+    let rows = 16;
+    for y in 0..=rows {
+        for x in 0..=cols {
+            let u = x as f32 / cols as f32;
+            let v = y as f32 / rows as f32;
+            let edge = (u * (1. - u) * 4. * v * (1. - v) * 4.).clamp(0.,1.);
+            let glow = (-((u - 0.12).powi(2) * 7. + v.powi(2) * 9.)).exp() * edge;
+            let blue = (-((u - 0.92).powi(2) * 10. + (v - 0.08).powi(2) * 12.)).exp() * edge;
+            mesh.colored_vertex(egui::pos2(rect.left() + u * rect.width(), rect.top() + v * rect.height()),
+                Color32::from_rgba_unmultiplied(accent.r(), accent.g().saturating_add((blue * 40.) as u8),
+                    accent.b().saturating_add((blue * 65.) as u8), ((glow * 22. + blue * 14.).min(34.)) as u8));
+        }
+    }
+    for y in 0..rows {
+        for x in 0..cols {
+            let i = (y * (cols + 1) + x) as u32;
+            mesh.add_triangle(i, i + 1, i + cols as u32 + 1);
+            mesh.add_triangle(i + 1, i + cols as u32 + 2, i + cols as u32 + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 pub fn paint_proximity_border(
     ui: &Ui,
     rect: Rect,
