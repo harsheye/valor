@@ -37,6 +37,10 @@ pub struct ActionButton<'a> {
     pub icon: Option<ButtonIcon>,
     pub variant: ActionButtonVariant,
     pub min_width: f32,
+    /// Override for the standard 44px touch height: toolbars that sit
+    /// beside 30px controls pass a compact height so every control on
+    /// the row shares one baseline.
+    pub height: Option<f32>,
 }
 
 impl<'a> ActionButton<'a> {
@@ -47,6 +51,7 @@ impl<'a> ActionButton<'a> {
             icon,
             variant: ActionButtonVariant::Primary,
             min_width: 0.0,
+            height: None,
         }
     }
 
@@ -57,6 +62,7 @@ impl<'a> ActionButton<'a> {
             icon,
             variant: ActionButtonVariant::Secondary,
             min_width: 0.0,
+            height: None,
         }
     }
 
@@ -67,11 +73,17 @@ impl<'a> ActionButton<'a> {
             icon,
             variant: ActionButtonVariant::Subtle,
             min_width: 0.0,
+            height: None,
         }
     }
 
     pub fn min_width(mut self, w: f32) -> Self {
         self.min_width = w;
+        self
+    }
+
+    pub fn height(mut self, h: f32) -> Self {
+        self.height = Some(h);
         self
     }
 
@@ -92,7 +104,7 @@ impl<'a> ActionButton<'a> {
             0.0
         };
         let width = (h_pad * 2.0 + icon_w + gap + galley.size().x).max(self.min_width.max(44.0));
-        let size = vec2(width, metrics::MIN_BUTTON_HEIGHT);
+        let size = vec2(width, self.height.unwrap_or(metrics::MIN_BUTTON_HEIGHT));
 
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         if resp.hovered() {

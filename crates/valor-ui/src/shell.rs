@@ -7796,7 +7796,7 @@ impl<'a> ShellRenderer<'a> {
                             // this bar (the old page header above the list
                             // was removed): play/queue/shuffle everything in
                             // the current scope.
-                            let actions_w = 330.0;
+                            let actions_w = 300.0;
                             let right_controls_w = 356.0 + actions_w;
                             let loc_w = (ui.available_width() - right_controls_w).max(140.0);
                             let (loc_r, _) = ui.allocate_exact_size(vec2(loc_w, 30.0), Sense::hover());
@@ -8244,12 +8244,16 @@ impl<'a> ShellRenderer<'a> {
                             }
 
                             ui.add_space(4.0);
+                            // Compact height: these share the row with the
+                            // 30px sort/filter/view controls.
+                            let bar_btn_h = 30.0;
                             let play_lbl = format!("Play all ({})", all_scope_paths.len());
                             if ActionButton::primary(
                                 ui.scope_id().with("this_pc_play_all"),
                                 Some(ButtonIcon::Play),
                                 &play_lbl,
                             )
+                            .height(bar_btn_h)
                             .show(ui)
                             .clicked()
                                 && !all_scope_paths.is_empty()
@@ -8267,6 +8271,7 @@ impl<'a> ShellRenderer<'a> {
                                 Some(ButtonIcon::Queue),
                                 "Queue all",
                             )
+                            .height(bar_btn_h)
                             .show(ui)
                             .clicked()
                                 && !all_scope_paths.is_empty()
@@ -8278,6 +8283,7 @@ impl<'a> ShellRenderer<'a> {
                                 Some(ButtonIcon::Shuffle),
                                 "Shuffle",
                             )
+                            .height(bar_btn_h)
                             .show(ui)
                             .clicked()
                                 && !all_scope_paths.is_empty()
@@ -8296,22 +8302,16 @@ impl<'a> ShellRenderer<'a> {
                     vec2(avail.x, (avail.y - 30.0).max(0.0)),
                     Layout::top_down(Align::Min),
                     |ui| {
-                crate::ui_helpers::slim_vscroll(ui, "this_pc_redesign_scroll", |ui| {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin {
-                            left: 0,
-                            right: 16,
-                            top: 0,
-                            bottom: 48,
-                        })
-                        .show(ui, |ui| {
-
                 let avail_w = ui.available_width().max(300.0);
 
+                // Pinned column header (Details view): drawn before the
+                // scrolling body so it never moves; only the rows scroll.
                 if state.this_pc_view == crate::shell_state::ThisPcViewMode::Details {
-                    ui.add_space(12.0);
                     use crate::shell_state::ThisPcSortField;
-                    let total_table_w = state.this_pc_col_widths.iter().sum::<f32>().max(avail_w);
+                    // Same 16px right inset the rows get from their Frame,
+                    // so header columns line up with row columns.
+                    let header_avail_w = (avail_w - 16.0).max(300.0);
+                    let total_table_w = state.this_pc_col_widths.iter().sum::<f32>().max(header_avail_w);
                     let headers = [
                         "Name",
                         "Date modified",
@@ -8321,7 +8321,8 @@ impl<'a> ShellRenderer<'a> {
                         "Length",
                         "Quality",
                     ];
-                    let mut sort_col = match state.this_pc_sort {
+                    let mut details_sort_asc = state.this_pc_sort_asc;
+                    let mut details_sort_col = match state.this_pc_sort {
                         ThisPcSortField::Name => 0,
                         ThisPcSortField::DateModified => 1,
                         ThisPcSortField::Type => 2,
@@ -8329,9 +8330,6 @@ impl<'a> ShellRenderer<'a> {
                         ThisPcSortField::Duration => 5,
                         ThisPcSortField::Quality => 6,
                     };
-                    let mut sort_asc = state.this_pc_sort_asc;
-                    // Column header is pinned above the scrolling rows so
-                    // it stays visible while the list scrolls.
                     egui::ScrollArea::horizontal()
                         .id_salt("this_pc_details_hscroll_header")
                         .auto_shrink([false; 2])
@@ -8342,13 +8340,14 @@ impl<'a> ShellRenderer<'a> {
                                 "pc_det_col",
                                 &headers,
                                 &mut state.this_pc_col_widths,
-                                &mut sort_col,
-                                &mut sort_asc,
+                                &mut details_sort_col,
+                                &mut details_sort_asc,
                                 total_table_w,
                                 &self.tokens,
                             );
                         });
-                    state.this_pc_sort = match sort_col {
+                    state.this_pc_sort_asc = details_sort_asc;
+                    state.this_pc_sort = match details_sort_col {
                         1 => ThisPcSortField::DateModified,
                         2 | 3 => ThisPcSortField::Type,
                         4 => ThisPcSortField::Size,
@@ -8356,8 +8355,21 @@ impl<'a> ShellRenderer<'a> {
                         6 => ThisPcSortField::Quality,
                         _ => ThisPcSortField::Name,
                     };
-                    state.this_pc_sort_asc = sort_asc;
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
+                }
+
+                crate::ui_helpers::slim_vscroll(ui, "this_pc_redesign_scroll", |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 16,
+                            top: 0,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+
+                if state.this_pc_view == crate::shell_state::ThisPcViewMode::Details {
+                    let total_table_w = state.this_pc_col_widths.iter().sum::<f32>().max(avail_w);
                     egui::ScrollArea::horizontal()
                         .id_salt("this_pc_details_hscroll")
                         .auto_shrink([false; 2])
@@ -8625,7 +8637,7 @@ impl<'a> ShellRenderer<'a> {
                                     }
                                 });
                         });
-                        ui.add_space(12.0);
+                        ui.add_space(6.0);
                         ui.allocate_ui_with_layout(vec2(right_w, 420.0), Layout::top_down(Align::Min), |ui| {
                             let col_videos: Vec<&MediaItem> = if let Some(ref sel) = state.this_pc_column_selected {
                                 folder_cards
@@ -8717,7 +8729,7 @@ impl<'a> ShellRenderer<'a> {
                         .map(|fc| TileEntry::Folder(fc.name.as_str(), &fc.path, fc.kids.len(), fc.bytes))
                         .collect();
                     entries.extend(visible_videos.iter().map(TileEntry::Video));
-                    ui.add_space(14.0);
+                    ui.add_space(6.0);
                     let gap = 14.0;
                     let min_t = 164.0;
                     let cols = (((avail_w + gap) / (min_t + gap)).floor() as usize).max(1);
@@ -8833,9 +8845,9 @@ impl<'a> ShellRenderer<'a> {
                 }
 
                 if !folder_cards.is_empty() {
-                    ui.add_space(20.0);
+                    ui.add_space(8.0);
                     section_label(ui, "Folders");
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
                     let gap = 16.0;
                     let min_f_w = 240.0;
                     let cols = (((avail_w + gap) / (min_f_w + gap)).floor() as usize).max(1);
@@ -8905,9 +8917,9 @@ impl<'a> ShellRenderer<'a> {
                 }
 
                 if !visible_videos.is_empty() {
-                    ui.add_space(16.0);
+                    ui.add_space(8.0);
                     section_label(ui, "Videos");
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
 
                     if state.library_view == crate::view_models::ViewMode::List {
                         for item in visible_videos.iter() {
