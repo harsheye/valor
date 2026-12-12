@@ -361,8 +361,6 @@ impl PlayerService {
                         // the dispatch below (the old loop kept waiting
                         // forever because `pending` was only cleared by
                         // the take() it never reached).
-                        // On a poison error wait_timeout hands the guard
-                        // back inside the error, so recover it.
                         let mut target = guard.pending.take();
                         loop {
                             match cv.wait_timeout(guard, std::time::Duration::from_millis(90)) {
@@ -378,11 +376,9 @@ impl PlayerService {
                                         break;
                                     }
                                 }
-                                Err(e) => {
-                                    // Poisoned: the recovered guard is
-                                    // dropped with the loop, so no need
-                                    // to rebind it.
-                                    let _ = e.into_inner().0;
+                                Err(_) => {
+                                    // Poisoned lock: the guard is dropped
+                                    // with the loop; dispatch what we have.
                                     break;
                                 }
                             }
