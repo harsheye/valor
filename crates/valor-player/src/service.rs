@@ -379,7 +379,10 @@ impl PlayerService {
                                     }
                                 }
                                 Err(e) => {
-                                    guard = e.into_inner().0;
+                                    // Poisoned: the recovered guard is
+                                    // dropped with the loop, so no need
+                                    // to rebind it.
+                                    let _ = e.into_inner().0;
                                     break;
                                 }
                             }

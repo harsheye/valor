@@ -1301,7 +1301,7 @@ fn render_seek_bar(
         Pos2::new(right, bar_y + tk.px(16.0)),
     );
     let resp = ui.interact(hit_rect, Id::new("cinema_seek_bar"), Sense::click_and_drag());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Slider, true, "Seek timeline"));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Seek timeline"));
 
     let hovering = resp.hovered() || resp.dragged();
     let bar_h = if hovering { tk.seekbar_hover_h } else { tk.seekbar_h };

@@ -390,7 +390,7 @@ impl<'a> ShellRenderer<'a> {
         sessions: &[valor_core::models::WatchSession],
         positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
         textures: &mut crate::texture_cache::LruTextureCache,
-        mut hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
+        hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
     ) -> ShellAction {
         crate::cnx_theme::install_cnx_fonts(ui.ctx());
         crate::ui_kit::install_palette(ui.ctx(), &self.tokens);
@@ -2722,7 +2722,7 @@ impl<'a> ShellRenderer<'a> {
         sessions: &[valor_core::models::WatchSession],
         positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
         textures: &mut crate::texture_cache::LruTextureCache,
-        mut hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
+        hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
     ) -> ShellAction {
         let mut action = ShellAction::None;
 
@@ -9551,7 +9551,6 @@ impl<'a> ShellRenderer<'a> {
                         let hero_rad = CornerRadius::same(14);
                         let prev_clip = ui.clip_rect();
                         let frame_clip = ui.ctx().content_rect();
-                        let scrolling_home = ui.ctx().input(|i| i.smooth_scroll_delta.y.abs() > 0.5);
                         ui.set_clip_rect(hero_rect.intersect(prev_clip));
 
                         // 1) Poster underlay (permanent fallback for remote

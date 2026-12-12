@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 /// Per-skin transient state, stored in egui's temp data (same pattern as
 /// the Cinema skin) so it survives frames without touching the shared
 /// `PlayerUiState`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct VlcState {
     seek_hold: Option<(f64, Instant)>,
     is_dragging_seek: bool,
@@ -84,7 +84,7 @@ fn vlc_button(
     label: &str,
 ) -> egui::Response {
     let resp = ui.interact(rect, id, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -577,7 +577,8 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 if is_cur { tk.accent } else { tk.text_primary },
             );
             if resp.clicked() {
-                controller.play_item(&item.path.to_string_lossy());
+                let token = controller.snapshot().token;
+                controller.raw_command(valor_player::PlayerCommand::JumpToQueue { token, index: i });
             }
             y += row_h;
         }
@@ -592,7 +593,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 .order(Order::Foreground)
                 .anchor(Align2::CENTER_TOP, Vec2::new(0.0, tk.px(18.0)))
                 .interactable(false)
-                .show(ctx, |ui| {
+                .show(&ctx, |ui| {
                     let g = ui.painter().layout_no_wrap(text.clone(), FontId::proportional(tk.px(14.0)), tk.text_primary);
                     let r = Rect::from_center_size(ui.cursor().min + Vec2::new(g.size().x * 0.5, g.size().y * 0.5), g.size() + Vec2::new(tk.px(24.0), tk.px(12.0)));
                     ui.painter().rect_filled(r, tk.pill_radius, Color32::from_rgba_unmultiplied(0, 0, 0, 200));

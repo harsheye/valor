@@ -161,7 +161,7 @@ pub fn accessible_button(
     tk: &CinemaTokens,
 ) -> egui::Response {
     let resp = ui.interact(rect, id, Sense::click());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     if resp.has_focus() {
         ui.painter().rect_stroke(
             rect.expand(2.0),
@@ -502,7 +502,7 @@ pub fn render_episodes_panel(
                             );
                             resp.widget_info(|| {
                                 egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
+                                    egui::Role::Button,
                                     true,
                                     &season.title,
                                 )
@@ -562,7 +562,7 @@ pub fn render_episodes_panel(
                             );
                             resp.widget_info(|| {
                                 egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
+                                    egui::Role::Button,
                                     !unavailable,
                                     &format!("Episode {}: {}", ep.number, ep.title),
                                 )
@@ -956,7 +956,7 @@ pub fn render_audio_subtitles_panel(
                         }
                         let (row_r, resp) = ui.allocate_exact_size(Vec2::new(audio_row_w, tk.tracks_row_h), Sense::click());
                         let label = track_display_name(tr);
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                         let selected = Some(tr.id) == active_audio;
                         if resp.hovered() {
                             ui.painter().rect_filled(row_r, tk.panel_radius, hov);
@@ -1000,7 +1000,7 @@ pub fn render_audio_subtitles_panel(
                 .max_height(sub_rect.height())
                 .show(&mut sub_ui, |ui| {
                     let (off_r, off_resp) = ui.allocate_exact_size(Vec2::new(sub_row_w, tk.tracks_row_h), Sense::click());
-                    off_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Subtitles Off"));
+                    off_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Subtitles Off"));
                     let off_sel = active_sub.is_none();
                     if off_resp.hovered() {
                         ui.painter().rect_filled(off_r, tk.panel_radius, hov);
@@ -1054,7 +1054,7 @@ pub fn render_audio_subtitles_panel(
                         }
                         let (row_r, resp) = ui.allocate_exact_size(Vec2::new(sub_row_w, tk.tracks_row_h), Sense::click());
                         let label = track_display_name(tr);
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                         let selected = Some(tr.id) == active_sub;
                         if resp.hovered() {
                             ui.painter().rect_filled(row_r, tk.panel_radius, hov);
