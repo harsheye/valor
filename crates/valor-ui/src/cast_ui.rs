@@ -87,61 +87,107 @@ pub fn render_cast_picker_modal(
         .cloned()
         .collect();
 
-    let modal_w = (window_rect.width() - 48.0).clamp(380.0, 620.0);
+    // Per-protocol counts for the filter rail (All = every discovered device).
+    let filter_counts: Vec<usize> = filters
+        .iter()
+        .map(|f| match f.1 {
+            None => state.cast_devices.len(),
+            Some(p) => state
+                .cast_devices
+                .iter()
+                .filter(|d| d.protocol == p)
+                .count(),
+        })
+        .collect();
+
+    let is_casting = state.cast_snapshot.stage != CastPrepStage::Idle
+        && state.cast_snapshot.device.is_some();
+
+    let modal_w = (window_rect.width() - 48.0).clamp(400.0, 680.0);
     let list_h = if filtered_devices.is_empty() {
-        152.0
+        176.0
     } else {
-        (filtered_devices.len() as f32 * 64.0 - 6.0).clamp(112.0, 220.0)
+        (filtered_devices.len() as f32 * 70.0 - 8.0).clamp(132.0, 250.0)
     };
     let error_h = if state.cast_snapshot.error.is_some() {
-        44.0
+        52.0
     } else {
         0.0
     };
-    let options_h = if state.cast_options_expanded { 188.0 } else { 0.0 };
-    let desired_h = 286.0 + error_h + list_h + options_h;
-    let modal_h = desired_h.min((window_rect.height() - 40.0).max(340.0));
+    let options_h = if state.cast_options_expanded { 248.0 } else { 0.0 };
+    // header + source strip + filter rail + gaps + list + manual-add + options toggle.
+    let desired_h = 356.0 + error_h + list_h + options_h;
+    let modal_h = desired_h.min((window_rect.height() - 40.0).max(360.0));
     let modal_rect = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
+
+    // Entrance: fade/slide the card in over ~180ms (UI Pro Max: exit faster than enter).
+    let open_t = ui
+        .ctx()
+        .animate_bool_with_time(Id::new("valor_cast_picker_open"), true, 0.18);
+    let modal_rect = modal_rect.translate(vec2(0.0, (1.0 - open_t) * 10.0));
 
     egui::Area::new(Id::new("valor_cast_picker_modal"))
         .order(Order::Foreground)
         .fixed_pos(window_rect.min)
         .show(ui.ctx(), |ui| {
             let backdrop = ui.allocate_rect(window_rect, Sense::click());
-            let scrim_alpha = if tokens.is_light_mode { 110 } else { 180 };
+            let scrim_alpha = ((if tokens.is_light_mode { 110 } else { 185 }) as f32 * open_t) as u8;
             ui.painter().rect_filled(
                 window_rect,
                 CornerRadius::ZERO,
                 Color32::from_rgba_unmultiplied(0, 0, 0, scrim_alpha),
             );
             if backdrop.clicked() {
-                if let Some(p) = backdrop.interact_pointer_pos() {
-                    if !modal_rect.contains(p) {
-                        state.cast_modal_open = false;
-                        return;
-                    }
+                let inside = backdrop
+                    .interact_pointer_pos()
+                    .is_some_and(|p| modal_rect.contains(p));
+                if !inside {
+                    state.cast_modal_open = false;
+                    return;
                 }
             }
 
             ui.allocate_rect(modal_rect, Sense::click());
-            paint_modal_card(ui, modal_rect, 18, tokens);
+            paint_modal_card(ui, modal_rect, 20, tokens);
 
-            let inner = modal_rect.shrink(22.0);
+            // Accent wash along the top edge of the card (dark mode only).
+            if !tokens.is_light_mode {
+                let wash = Rect::from_min_max(
+                    modal_rect.min + vec2(24.0, 0.0),
+                    pos2(modal_rect.right() - 24.0, modal_rect.top() + 44.0),
+                );
+                let fade = |c: Color32, a: f32| {
+                    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a * open_t) as u8)
+                };
+                let a = tokens.accent;
+                let alpha = if tokens.is_light_mode { 26.0 } else { 44.0 };
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(wash.left_top(), fade(a, alpha));
+                mesh.colored_vertex(wash.right_top(), fade(a, alpha));
+                mesh.colored_vertex(wash.right_bottom(), fade(a, 0.0));
+                mesh.colored_vertex(wash.left_bottom(), fade(a, 0.0));
+                mesh.add_triangle(0, 1, 2);
+                mesh.add_triangle(0, 2, 3);
+                ui.painter().add(egui::Shape::mesh(mesh));
+            }
+
+            let inner = modal_rect.shrink(24.0);
             let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             cui.set_clip_rect(inner);
 
             cui.horizontal(|ui| {
-                let (badge_r, _) = ui.allocate_exact_size(vec2(38.0, 38.0), Sense::hover());
-                ui.painter().rect(
-                    badge_r,
-                    CornerRadius::same(11),
-                    tokens.soft_accent,
-                    Stroke::new(1.0, tokens.accent.gamma_multiply(0.35)),
-                    StrokeKind::Inside,
+                // Solid accent badge with a dark cast glyph (44px touch target).
+                let (badge_r, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                ui.painter().rect_filled(badge_r, CornerRadius::same(13), tokens.accent);
+                let ico_r = Rect::from_center_size(badge_r.center(), vec2(20.0, 20.0));
+                draw_cnx_icon(
+                    ui.painter(),
+                    ico_r,
+                    CnxIcon::Cast,
+                    contrast_on_accent(tokens.accent),
+                    1.9,
                 );
-                let ico_r = Rect::from_center_size(badge_r.center(), vec2(18.0, 18.0));
-                draw_cnx_icon(ui.painter(), ico_r, CnxIcon::Cast, tokens.accent, 1.8);
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
                 let target_name = state
                     .cast_target_path
@@ -154,15 +200,16 @@ pub fn render_cast_picker_modal(
                     })
                     .unwrap_or_else(|| "Select a video or choose a receiver".into());
 
-                let title_max_w = (inner.width() - 190.0).max(120.0);
+                let title_max_w = (inner.width() - 176.0).max(120.0);
                 ui.allocate_ui_with_layout(
-                    vec2(title_max_w, 38.0),
+                    vec2(title_max_w, 44.0),
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.spacing_mut().item_spacing.y = 1.0;
+                        let title_txt = if is_casting { "Casting now" } else { "Cast to device" };
                         ui.label(
-                            RichText::new("Cast to device")
-                                .font(font_outfit_semibold(17.5))
+                            RichText::new(title_txt)
+                                .font(font_outfit_semibold(18.0))
                                 .color(tokens.text_primary),
                         );
                         let sub_g = layout_single_line_ellipsis(
@@ -184,6 +231,23 @@ pub fn render_cast_picker_modal(
                         state.cast_modal_open = false;
                     }
                     ui.add_space(6.0);
+                    // Status pill: live "on air" while casting, else discovery state.
+                    let (status_txt, status_col) = if is_casting {
+                        ("● LIVE", tokens.accent)
+                    } else if state.cast_snapshot.scanning {
+                        ("Scanning…", tokens.accent)
+                    } else {
+                        ("Ready", tokens.text_secondary)
+                    };
+                    let sfont = font_outfit_semibold(10.5);
+                    let sg = ui
+                        .painter()
+                        .layout_no_wrap(status_txt.to_string(), sfont.clone(), status_col);
+                    let (sr, _) = ui.allocate_exact_size(vec2(sg.size().x + 16.0, 24.0), Sense::hover());
+                    ui.painter().rect_filled(sr, CornerRadius::same(12), tokens.soft_accent);
+                    ui.painter()
+                        .text(sr.center(), Align2::CENTER_CENTER, status_txt, sfont, status_col);
+                    ui.add_space(6.0);
                     let scan_lbl = if state.cast_snapshot.scanning {
                         "Scanning…"
                     } else {
@@ -196,22 +260,60 @@ pub fn render_cast_picker_modal(
                 });
             });
 
+            // "NOW CASTING" source strip — what is being sent, where, and how.
+            if is_casting {
+                cui.add_space(10.0);
+                let snap = &state.cast_snapshot;
+                let dev_txt = snap
+                    .device
+                    .as_ref()
+                    .map(|d| format!("{} · {}", d.name, d.protocol.label()))
+                    .unwrap_or_else(|| "Receiver".into());
+                let enc_txt = if snap.encoder_label.is_empty() {
+                    String::new()
+                } else if snap.stage == CastPrepStage::Transcoding {
+                    format!(" · {} {:.0}%", snap.encoder_label, snap.transcode_percent)
+                } else {
+                    format!(" · {}", snap.encoder_label)
+                };
+                let strip = format!("NOW CASTING  {}  →  {}{}", snap.media_title, dev_txt, enc_txt);
+                let (strip_r, _) =
+                    cui.allocate_exact_size(vec2(cui.available_width(), 28.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(strip_r, CornerRadius::same(8), tokens.soft_accent);
+                ui.painter().text(
+                    pos2(strip_r.left() + 12.0, strip_r.center().y),
+                    Align2::LEFT_CENTER,
+                    strip,
+                    font_outfit_semibold(11.0),
+                    tokens.accent,
+                );
+            }
+
             cui.add_space(14.0);
 
-            let track_w = cui.available_width();
-            let (track_r, _) = cui.allocate_exact_size(vec2(track_w, 34.0), Sense::hover());
+            // Filter rail: sliding accent indicator + per-protocol device counts.
+            let (track_r, _) = cui.allocate_exact_size(vec2(cui.available_width(), 38.0), Sense::hover());
             ui.painter().rect(
                 track_r,
-                CornerRadius::same(11),
+                CornerRadius::same(12),
                 tokens.field_fill,
                 Stroke::new(1.0, tokens.card_border),
                 StrokeKind::Inside,
             );
-            let pad = 3.0_f32;
-            let gap = 3.0_f32;
+            let pad = 4.0_f32;
+            let gap = 4.0_f32;
             let seg_h = track_r.height() - pad * 2.0;
             let seg_w = (track_r.width() - pad * 2.0 - gap * (filters.len() as f32 - 1.0))
                 / filters.len() as f32;
+            let sel = state.cast_filter_proto.min(filters.len().saturating_sub(1));
+            let anim_x = ui.ctx().animate_value_with_time(
+                cui.make_persistent_id("cast_proto_seg_x"),
+                track_r.left() + pad + sel as f32 * (seg_w + gap),
+                0.18,
+            );
+            let ind_r = Rect::from_min_size(pos2(anim_x, track_r.top() + pad), vec2(seg_w, seg_h));
+            ui.painter().rect_filled(ind_r, CornerRadius::same(9), tokens.accent);
             for (idx, (lbl, _)) in filters.iter().enumerate() {
                 let seg_r = Rect::from_min_size(
                     pos2(track_r.left() + pad + idx as f32 * (seg_w + gap), track_r.top() + pad),
@@ -221,12 +323,10 @@ pub fn render_cast_picker_modal(
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
-                let active = state.cast_filter_proto == idx;
-                if active {
-                    ui.painter().rect_filled(seg_r, CornerRadius::same(8), tokens.accent);
-                } else if resp.hovered() {
+                let active = sel == idx;
+                if !active && resp.hovered() {
                     ui.painter()
-                        .rect_filled(seg_r, CornerRadius::same(8), tokens.hover_fill);
+                        .rect_filled(seg_r, CornerRadius::same(9), tokens.hover_fill);
                 }
                 let fg = if active {
                     contrast_on_accent(tokens.accent)
@@ -235,10 +335,12 @@ pub fn render_cast_picker_modal(
                 } else {
                     tokens.text_secondary
                 };
+                let count = filter_counts.get(idx).copied().unwrap_or(0);
+                let txt = format!("{lbl} · {count}");
                 ui.painter().text(
                     seg_r.center(),
                     Align2::CENTER_CENTER,
-                    *lbl,
+                    txt,
                     if active {
                         font_outfit_semibold(12.0)
                     } else {
@@ -255,15 +357,15 @@ pub fn render_cast_picker_modal(
 
             if let Some(err) = state.cast_snapshot.error.as_deref() {
                 egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(220, 50, 50, 28))
-                    .stroke(Stroke::new(1.0, Color32::from_rgb(220, 80, 80)))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .fill(tokens.danger_bg)
+                    .stroke(Stroke::new(1.0, tokens.danger_border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(egui::Margin::symmetric(12, 9))
                     .show(&mut cui, |ui| {
                         ui.label(
                             RichText::new(err)
                                 .font(font_outfit_regular(12.0))
-                                .color(Color32::from_rgb(252, 165, 165)),
+                                .color(tokens.danger_text),
                         );
                     });
                 cui.add_space(8.0);
@@ -281,7 +383,7 @@ pub fn render_cast_picker_modal(
             let active_dev_id = state.cast_snapshot.device.as_ref().map(|d| d.id.clone());
 
             let scroll_avail_h = (cui.available_height()
-                - if state.cast_options_expanded { 294.0 } else { 114.0 })
+                - if state.cast_options_expanded { 340.0 } else { 128.0 })
             .max(112.0);
             let max_list_h = list_h.min(scroll_avail_h);
 
@@ -297,21 +399,27 @@ pub fn render_cast_picker_modal(
                 );
 
                 let cx = empty_r.center().x;
-                let top_y = empty_r.center().y - if state.cast_snapshot.scanning { 24.0 } else { 34.0 };
-                let orb_r = Rect::from_center_size(pos2(cx, top_y), vec2(40.0, 40.0));
-                ui.painter()
-                    .circle_filled(orb_r.center(), 20.0, tokens.soft_accent);
+                let top_y = empty_r.center().y - if state.cast_snapshot.scanning { 30.0 } else { 42.0 };
+                let orb_r = Rect::from_center_size(pos2(cx, top_y), vec2(52.0, 52.0));
+                // Double-ring orb with a solid cast glyph — reads as a radar sweep.
                 ui.painter().circle_stroke(
                     orb_r.center(),
-                    20.0,
-                    Stroke::new(1.0, tokens.accent.gamma_multiply(0.35)),
+                    32.0,
+                    Stroke::new(1.0, tokens.accent.gamma_multiply(0.18)),
+                );
+                ui.painter()
+                    .circle_filled(orb_r.center(), 26.0, tokens.soft_accent);
+                ui.painter().circle_stroke(
+                    orb_r.center(),
+                    26.0,
+                    Stroke::new(1.0, tokens.accent.gamma_multiply(0.4)),
                 );
                 draw_cnx_icon(
                     ui.painter(),
-                    Rect::from_center_size(orb_r.center(), vec2(18.0, 18.0)),
+                    Rect::from_center_size(orb_r.center(), vec2(22.0, 22.0)),
                     CnxIcon::Cast,
                     tokens.accent,
-                    1.7,
+                    1.8,
                 );
 
                 let (title, desc) = if state.cast_snapshot.scanning {
@@ -385,10 +493,11 @@ pub fn render_cast_picker_modal(
                             let is_connected = active_dev_id.as_deref() == Some(dev.id.as_str())
                                 && state.cast_snapshot.stage != CastPrepStage::Idle;
                             let (row_r, row_resp) =
-                                ui.allocate_exact_size(vec2(row_w, 58.0), Sense::hover());
+                                ui.allocate_exact_size(vec2(row_w, 62.0), Sense::hover());
+                            // Connected rows get a solid accent rail + tint; others lift on hover.
                             ui.painter().rect(
                                 row_r,
-                                CornerRadius::same(12),
+                                CornerRadius::same(14),
                                 if is_connected {
                                     tokens.selected_fill
                                 } else if row_resp.hovered() {
@@ -406,24 +515,33 @@ pub fn render_cast_picker_modal(
                                 ),
                                 StrokeKind::Inside,
                             );
+                            if is_connected {
+                                let rail = Rect::from_min_max(
+                                    pos2(row_r.left() + 1.0, row_r.top() + 10.0),
+                                    pos2(row_r.left() + 4.0, row_r.bottom() - 10.0),
+                                );
+                                ui.painter()
+                                    .rect_filled(rail, CornerRadius::same(2), tokens.accent);
+                            }
 
-                            let inner_r = row_r.shrink2(vec2(12.0, 9.0));
+                            let inner_r = row_r.shrink2(vec2(14.0, 10.0));
                             let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner_r));
                             rui.horizontal_centered(|ui| {
+                                // Presence dot + device glyph tile.
                                 let (dev_ico_r, _) =
-                                    ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                                    ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
                                 ui.painter().rect(
                                     dev_ico_r,
-                                    CornerRadius::same(10),
+                                    CornerRadius::same(12),
                                     if is_connected {
-                                        tokens.soft_accent
+                                        tokens.accent
                                     } else {
                                         tokens.control_track
                                     },
                                     Stroke::new(
                                         1.0,
                                         if is_connected {
-                                            tokens.accent.gamma_multiply(0.4)
+                                            tokens.accent
                                         } else {
                                             tokens.card_border
                                         },
@@ -432,27 +550,41 @@ pub fn render_cast_picker_modal(
                                 );
                                 draw_cnx_icon(
                                     ui.painter(),
-                                    Rect::from_center_size(dev_ico_r.center(), vec2(16.0, 16.0)),
+                                    Rect::from_center_size(dev_ico_r.center(), vec2(18.0, 18.0)),
                                     CnxIcon::Cast,
                                     if is_connected {
-                                        tokens.accent
+                                        contrast_on_accent(tokens.accent)
                                     } else {
                                         tokens.text_secondary
                                     },
-                                    1.6,
+                                    1.7,
                                 );
-                                ui.add_space(4.0);
+                                let dot_c = pos2(dev_ico_r.right() - 2.0, dev_ico_r.top() + 2.0);
+                                ui.painter().circle_filled(
+                                    dot_c,
+                                    4.5,
+                                    if is_connected {
+                                        tokens.success
+                                    } else {
+                                        tokens.divider_strong
+                                    },
+                                );
+                                ui.add_space(6.0);
 
                                 ui.vertical(|ui| {
-                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                    ui.spacing_mut().item_spacing.y = 3.0;
                                     ui.horizontal(|ui| {
                                         ui.label(
                                             RichText::new(&dev.name)
-                                                .font(font_outfit_semibold(13.5))
+                                                .font(font_outfit_semibold(14.0))
                                                 .color(tokens.text_primary),
                                         );
                                         ui.add_space(4.0);
                                         badge_chip(ui, dev.protocol.label(), tokens);
+                                        if is_connected {
+                                            ui.add_space(2.0);
+                                            badge_chip(ui, "● Connected", tokens);
+                                        }
                                     });
                                     let sub = if dev.protocol == CastProtocol::WebReceiver {
                                         state
@@ -522,7 +654,7 @@ pub fn render_cast_picker_modal(
                             });
 
                             if idx + 1 < filtered_devices.len() {
-                                ui.add_space(6.0);
+                                ui.add_space(8.0);
                             }
                         }
                     });
@@ -530,86 +662,159 @@ pub fn render_cast_picker_modal(
 
             cui.add_space(10.0);
 
+            // Manual add — labeled fields (labels stay visible, never placeholder-only).
             egui::Frame::new()
                 .fill(tokens.field_fill)
                 .stroke(Stroke::new(1.0, tokens.divider))
-                .corner_radius(CornerRadius::same(12))
-                .inner_margin(egui::Margin::symmetric(12, 10))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::symmetric(14, 12))
                 .show(&mut cui, |ui| {
-                    ui.label(
-                        RichText::new("ADD DEVICE BY IP")
-                            .font(font_outfit_semibold(10.0))
-                            .color(tokens.text_tertiary),
-                    );
-                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        let manual_protos = [
-                            CastProtocol::Chromecast,
-                            CastProtocol::Dlna,
-                            CastProtocol::Roku,
-                            CastProtocol::AirPlay,
-                        ];
-                        let pidx = state.cast_manual_proto_idx.min(manual_protos.len() - 1);
-                        if protocol_cycle_button(ui, manual_protos[pidx].label(), tokens)
-                            .on_hover_text("Click to switch protocol")
-                            .clicked()
-                        {
-                            state.cast_manual_proto_idx = (pidx + 1) % manual_protos.len();
-                        }
-
-                        let add_btn_w = 98.0;
-                        let avail_fields = (ui.available_width() - add_btn_w - 16.0).max(180.0);
-                        let ip_w = (avail_fields * 0.54).max(115.0);
-                        let name_w = (avail_fields - ip_w).max(95.0);
-
-                        let ip_resp = modal_text_input(
-                            ui,
-                            ui.make_persistent_id("cast_manual_ip_input"),
-                            &mut state.cast_manual_ip,
-                            "192.168.1.50",
-                            ip_w,
-                            34.0,
-                            tokens,
+                        ui.label(
+                            RichText::new("ADD DEVICE BY IP")
+                                .font(font_outfit_semibold(10.5))
+                                .color(tokens.text_tertiary),
                         );
-                        let name_resp = modal_text_input(
-                            ui,
-                            ui.make_persistent_id("cast_manual_name_input"),
-                            &mut state.cast_manual_name,
-                            "Name (optional)",
-                            name_w,
-                            34.0,
-                            tokens,
-                        );
-
-                        let can_add = !state.cast_manual_ip.trim().is_empty();
-                        let add_resp =
-                            accent_cta_button(ui, "Add device", add_btn_w, 34.0, can_add, tokens);
-                        let enter_submit = (ip_resp.has_focus() || name_resp.has_focus())
-                            && ui.input(|i| i.key_pressed(Key::Enter));
-                        if can_add && (add_resp.clicked() || enter_submit) {
-                            state.cast_actions.push(CastUiAction::AddManual {
-                                ip: state.cast_manual_ip.trim().to_string(),
-                                name: state.cast_manual_name.trim().to_string(),
-                                protocol: manual_protos[pidx],
-                            });
-                            state.cast_manual_ip.clear();
-                            state.cast_manual_name.clear();
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Can't see your TV? Add it directly.")
+                                    .font(font_outfit_regular(11.0))
+                                    .color(tokens.text_tertiary),
+                            );
+                        });
                     });
+                    ui.add_space(8.0);
+                    let manual_protos = [
+                        CastProtocol::Chromecast,
+                        CastProtocol::Dlna,
+                        CastProtocol::Roku,
+                        CastProtocol::AirPlay,
+                    ];
+                    let pidx = state.cast_manual_proto_idx.min(manual_protos.len() - 1);
+                    let add_btn_w = 104.0;
+                    let btn_h = 38.0;
+                    let avail = ui.available_width();
+                    // Three labeled columns across the top row of the form.
+                    let proto_w = 118.0;
+                    let rest_w = (avail - proto_w - add_btn_w - 24.0).max(160.0);
+                    let ip_w = (rest_w * 0.55).max(115.0);
+                    let name_w = (rest_w - ip_w).max(95.0);
+
+                    let field_label = |ui: &mut Ui, txt: &str| {
+                        ui.label(
+                            RichText::new(txt)
+                                .font(font_outfit_medium(11.0))
+                                .color(tokens.text_secondary),
+                        );
+                        ui.add_space(3.0);
+                    };
+
+                    let mut ip_resp = None;
+                    let mut name_resp = None;
+                    let mut add_resp = None;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                        // Protocol (cycles on click — same behavior as before).
+                        ui.allocate_ui_with_layout(
+                            vec2(proto_w, btn_h + 19.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                field_label(ui, "Protocol");
+                                if protocol_cycle_button(ui, manual_protos[pidx].label(), tokens)
+                                    .on_hover_text("Click to switch protocol")
+                                    .clicked()
+                                {
+                                    state.cast_manual_proto_idx = (pidx + 1) % manual_protos.len();
+                                }
+                            },
+                        );
+                        ui.add_space(8.0);
+
+                        ui.allocate_ui_with_layout(
+                            vec2(ip_w, btn_h + 19.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                field_label(ui, "IP address");
+                                ip_resp = Some(modal_text_input(
+                                    ui,
+                                    ui.make_persistent_id("cast_manual_ip_input"),
+                                    &mut state.cast_manual_ip,
+                                    "192.168.1.50",
+                                    ip_w,
+                                    btn_h,
+                                    tokens,
+                                ));
+                            },
+                        );
+                        ui.add_space(8.0);
+
+                        ui.allocate_ui_with_layout(
+                            vec2(name_w, btn_h + 19.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                field_label(ui, "Device name");
+                                name_resp = Some(modal_text_input(
+                                    ui,
+                                    ui.make_persistent_id("cast_manual_name_input"),
+                                    &mut state.cast_manual_name,
+                                    "Living Room TV",
+                                    name_w,
+                                    btn_h,
+                                    tokens,
+                                ));
+                            },
+                        );
+                        ui.add_space(8.0);
+
+                        ui.allocate_ui_with_layout(
+                            vec2(add_btn_w, btn_h + 19.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                field_label(ui, "\u{00a0}");
+                                let can_add = !state.cast_manual_ip.trim().is_empty();
+                                add_resp = Some(accent_cta_button(
+                                    ui,
+                                    "Add device",
+                                    add_btn_w,
+                                    btn_h,
+                                    can_add,
+                                    tokens,
+                                ));
+                            },
+                        );
+                    });
+
+                    let can_add = !state.cast_manual_ip.trim().is_empty();
+                    let enter_submit = (ip_resp
+                        .as_ref()
+                        .is_some_and(|r| r.has_focus())
+                        || name_resp.as_ref().is_some_and(|r| r.has_focus()))
+                        && ui.input(|i| i.key_pressed(Key::Enter));
+                    if can_add
+                        && (add_resp.as_ref().is_some_and(|r| r.clicked()) || enter_submit)
+                    {
+                        state.cast_actions.push(CastUiAction::AddManual {
+                            ip: state.cast_manual_ip.trim().to_string(),
+                            name: state.cast_manual_name.trim().to_string(),
+                            protocol: manual_protos[pidx],
+                        });
+                        state.cast_manual_ip.clear();
+                        state.cast_manual_name.clear();
+                    }
                 });
 
-            cui.add_space(10.0);
+            cui.add_space(12.0);
 
-            let toggle_w = cui.available_width();
+            // Options disclosure — 44px target, icon tile, live preset summary.
             let (tog_r, tog_resp) =
-                cui.allocate_exact_size(vec2(toggle_w, 36.0), Sense::click());
+                cui.allocate_exact_size(vec2(cui.available_width(), 44.0), Sense::click());
             if tog_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             ui.painter().rect(
                 tog_r,
-                CornerRadius::same(10),
+                CornerRadius::same(12),
                 if tog_resp.hovered() {
                     tokens.hover_fill
                 } else {
@@ -625,14 +830,24 @@ pub fn render_cast_picker_modal(
                 ),
                 StrokeKind::Inside,
             );
-            let sliders_r =
-                Rect::from_center_size(pos2(tog_r.left() + 18.0, tog_r.center().y), vec2(14.0, 14.0));
-            draw_cnx_icon(ui.painter(), sliders_r, CnxIcon::Sliders, tokens.accent, 1.6);
+            let tile_r = Rect::from_center_size(
+                pos2(tog_r.left() + 22.0, tog_r.center().y),
+                vec2(28.0, 28.0),
+            );
+            ui.painter()
+                .rect_filled(tile_r, CornerRadius::same(8), tokens.soft_accent);
+            draw_cnx_icon(
+                ui.painter(),
+                Rect::from_center_size(tile_r.center(), vec2(15.0, 15.0)),
+                CnxIcon::Sliders,
+                tokens.accent,
+                1.7,
+            );
             ui.painter().text(
-                pos2(tog_r.left() + 34.0, tog_r.center().y),
+                pos2(tog_r.left() + 42.0, tog_r.center().y),
                 Align2::LEFT_CENTER,
                 "Cast & Transcode Options",
-                font_outfit_semibold(12.5),
+                font_outfit_semibold(13.0),
                 tokens.text_primary,
             );
 
@@ -652,15 +867,26 @@ pub fn render_cast_picker_modal(
                 _ => "Auto",
             };
             let summary_txt = format!("{res_summary} · {enc_summary}");
+            // Active-preset chip on the right, then the disclosure chevron.
+            let sfont = font_mono(11.0);
+            let sg = ui
+                .painter()
+                .layout_no_wrap(summary_txt.clone(), sfont.clone(), tokens.accent);
+            let chip_r = Rect::from_min_size(
+                pos2(tog_r.right() - 30.0 - (sg.size().x + 16.0), tog_r.center().y - 11.0),
+                vec2(sg.size().x + 16.0, 22.0),
+            );
+            ui.painter()
+                .rect_filled(chip_r, CornerRadius::same(11), tokens.soft_accent);
             ui.painter().text(
-                pos2(tog_r.right() - 32.0, tog_r.center().y),
-                Align2::RIGHT_CENTER,
+                chip_r.center(),
+                Align2::CENTER_CENTER,
                 summary_txt,
-                font_mono(10.5),
-                tokens.text_secondary,
+                sfont,
+                tokens.accent,
             );
             let chev_r =
-                Rect::from_center_size(pos2(tog_r.right() - 16.0, tog_r.center().y), vec2(12.0, 12.0));
+                Rect::from_center_size(pos2(tog_r.right() - 15.0, tog_r.center().y), vec2(13.0, 13.0));
             draw_cnx_icon(
                 ui.painter(),
                 chev_r,
@@ -670,22 +896,34 @@ pub fn render_cast_picker_modal(
                     CnxIcon::ChevronRight
                 },
                 tokens.text_secondary,
-                1.6,
+                1.7,
             );
             if tog_resp.clicked() {
                 state.cast_options_expanded = !state.cast_options_expanded;
             }
 
             if state.cast_options_expanded {
-                cui.add_space(6.0);
+                cui.add_space(8.0);
                 let prev = state.settings.cast.clone();
                 egui::Frame::new()
                     .fill(tokens.field_fill)
                     .stroke(Stroke::new(1.0, tokens.card_border))
-                    .corner_radius(CornerRadius::same(11))
-                    .inner_margin(12.0)
+                    .corner_radius(CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(16, 14))
                     .show(&mut cui, |ui| {
-                        let label_w = 100.0;
+                        // Group label + helper line, then each control on its own row.
+                        ui.label(
+                            RichText::new("TRANSCODE")
+                                .font(font_outfit_semibold(10.5))
+                                .color(tokens.text_tertiary),
+                        );
+                        ui.label(
+                            RichText::new("Applied to the next cast. Hardware encoders are used when available.")
+                                .font(font_outfit_regular(11.0))
+                                .color(tokens.text_tertiary),
+                        );
+                        ui.add_space(8.0);
+                        let label_w = 108.0;
                         ui.horizontal(|ui| {
                             ui.allocate_ui_with_layout(
                                 vec2(label_w, 26.0),

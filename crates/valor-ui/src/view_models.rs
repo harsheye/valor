@@ -250,9 +250,6 @@ pub fn classify_media_item(item: &MediaItem) -> MediaCategory {
         return MediaCategory::Series;
     }
 
-    if item.size_bytes < 100 * 1024 * 1024 {
-        return MediaCategory::OtherMedia;
-    }
 
     let has_year = parse_year_from_title(&item.title).is_some() || parse_year_from_title(&file_name).is_some();
     let has_quality_tags = file_name.contains("1080p")
@@ -459,7 +456,7 @@ pub fn build_movie_card_view_models(
 ) -> Vec<MovieCardViewModel> {
     let movie_items: Vec<MediaItem> = items
         .iter()
-        .filter(|it| it.size_bytes >= 100 * 1024 * 1024 && classify_media_item(it) == MediaCategory::Movie)
+        .filter(|it| classify_media_item(it) == MediaCategory::Movie)
         .cloned()
         .collect();
     build_movie_card_view_models_from_items(&movie_items, positions, overrides)
@@ -470,12 +467,9 @@ pub fn build_other_media_card_view_models(
     positions: &HashMap<String, PlaybackPosition>,
     overrides: &HashMap<String, MetadataOverride>,
 ) -> Vec<MovieCardViewModel> {
-    let other_items: Vec<MediaItem> = items
-        .iter()
-        .filter(|it| it.size_bytes >= 100 * 1024 * 1024 && classify_media_item(it) == MediaCategory::OtherMedia)
-        .cloned()
-        .collect();
-    build_movie_card_view_models_from_items(&other_items, positions, overrides)
+    items.iter().flat_map(|item| {
+        build_movie_card_view_models_from_items(std::slice::from_ref(item), positions, overrides)
+    }).collect()
 }
 
 pub fn build_series_card_view_models(
@@ -487,9 +481,6 @@ pub fn build_series_card_view_models(
     let mut seen = HashSet::new();
     for it in items {
         if classify_media_item(it) != MediaCategory::Series {
-            continue;
-        }
-        if it.size_bytes > 0 && it.size_bytes < 1024 * 1024 && it.season_number.is_none() {
             continue;
         }
         if seen.insert(it.fingerprint.clone()) {

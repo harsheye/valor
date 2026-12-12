@@ -24,7 +24,7 @@ pub struct DemoDataRow {
     pub id: String,
 }
 
-pub const MIN_MEDIA_SIZE_BYTES: u64 = 100 * 1024 * 1024;
+
 
 #[derive(Clone)]
 pub struct Database {
@@ -100,7 +100,7 @@ impl Database {
             path: Some(path_buf),
         };
         db.run_migrations()?;
-        let _ = db.purge_excluded_and_small_items();
+        let _ = db.purge_excluded_items();
         Ok(db)
     }
 
@@ -1054,14 +1054,14 @@ impl Database {
             .any(|excluded| path_is_within(path, Path::new(excluded))))
     }
 
-    pub fn purge_excluded_and_small_items(&self) -> Result<usize, DbError> {
+    pub fn purge_excluded_items(&self) -> Result<usize, DbError> {
         let excluded_paths = self.get_all_excluded_paths()?;
         let conn = self.conn.lock();
 
-        let files: Vec<(String, String, String, i64)> = {
-            let mut stmt = conn.prepare("SELECT id, path, fingerprint, size_bytes FROM media_files")?;
+        let files: Vec<(String, String, String)> = {
+            let mut stmt = conn.prepare("SELECT id, path, fingerprint FROM media_files")?;
             let rows = stmt.query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })?;
             rows.collect::<Result<_, _>>()?
         };
@@ -1069,12 +1069,11 @@ impl Database {
         let mut ids_to_delete = Vec::new();
         let mut fps_to_delete = Vec::new();
 
-        for (id, path, fp, size) in files {
-            let is_small = (size as u64) < MIN_MEDIA_SIZE_BYTES;
+        for (id, path, fp) in files {
             let is_excluded = excluded_paths
                 .iter()
                 .any(|ex| path_is_within(Path::new(&path), Path::new(ex)));
-            if is_small || is_excluded {
+            if is_excluded {
                 ids_to_delete.push(id);
                 fps_to_delete.push(fp);
             }
@@ -1090,8 +1089,8 @@ impl Database {
             }
             for chunk in fps_to_delete.chunks(400) {
                 for fp in chunk {
-                    let _ = conn.execute("DELETE FROM items WHERE fingerprint = ?1", params![fp]);
-                    let _ = conn.execute("DELETE FROM analysis_queue WHERE fingerprint = ?1", params![fp]);
+                    let _ = conn.execute("DELETE FROM items WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
+                    let _ = conn.execute("DELETE FROM analysis_queue WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
                 }
             }
         }
@@ -1124,8 +1123,9 @@ impl Database {
         };
         for (id, file_path, fp) in files {
             if path_is_within(Path::new(&file_path), path) {
-                let _ = tx.execute("DELETE FROM items WHERE file_id = ?1 OR fingerprint = ?2", params![id, fp]);
+                let _ = tx.execute("DELETE FROM items WHERE file_id = ?1", params![id]);
                 let _ = tx.execute("DELETE FROM media_files WHERE id = ?1", params![id]);
+                let _ = tx.execute("DELETE FROM items WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
             }
         }
         tx.commit()?;
@@ -1745,7 +1745,9 @@ impl Database {
     ) -> Result<std::collections::HashMap<String, CachedFileInfo>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
-            "SELECT path, size_bytes, mtime_secs, fingerprint FROM media_files WHERE status = 'active'",
+            "SELECT mf.path, mf.size_bytes, mf.mtime_secs, mf.fingerprint
+             FROM media_files mf JOIN items i ON i.file_id = mf.id AND i.fingerprint = mf.fingerprint
+             WHERE mf.status = 'active' AND i.is_missing = 0",
         )?;
         let mut map = std::collections::HashMap::new();
         let rows = stmt.query_map([], |row| {
@@ -1800,9 +1802,11 @@ impl Database {
             )?;
 
             let mut stmt_item = tx.prepare(
-                "INSERT INTO items (id, fingerprint, title, duration, width, height, is_hdr, video_codec, audio_codec, series_id, season_number, episode_number, is_missing, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                "INSERT INTO items (id, fingerprint, title, duration, width, height, is_hdr, video_codec, audio_codec, series_id, season_number, episode_number, is_missing, created_at, updated_at, file_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, (SELECT id FROM media_files WHERE path = ?16))
                  ON CONFLICT(id) DO UPDATE SET
+                    file_id = excluded.file_id,
+                    fingerprint = excluded.fingerprint,
                     title = excluded.title,
                     duration = excluded.duration,
                     width = excluded.width,
@@ -1877,6 +1881,7 @@ impl Database {
                     r.item.is_missing as i32,
                     r.item.created_at.to_rfc3339(),
                     r.item.updated_at.to_rfc3339(),
+                    norm_rec_path,
                 ])?;
 
                 let _ = stmt_fts_del.execute(params![r.item.id]);
@@ -2227,8 +2232,8 @@ impl Database {
                     i.width, i.height, i.is_hdr, i.video_codec, i.audio_codec, i.series_id,
                     i.season_number, i.episode_number, i.is_missing, i.created_at, i.updated_at
              FROM items i
-             INNER JOIN media_files mf ON mf.fingerprint = i.fingerprint
-             WHERE mf.status = 'active' AND mf.size_bytes >= 104857600
+             INNER JOIN media_files mf ON mf.id = i.file_id OR (i.file_id IS NULL AND mf.fingerprint = i.fingerprint)
+             WHERE mf.status = 'active'
              ORDER BY i.title ASC",
         )?;
 

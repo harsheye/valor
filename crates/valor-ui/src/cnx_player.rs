@@ -59,7 +59,7 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>) 
     let w = win.width();
     let h = win.height();
     let is_compact = w < 480.0 || h < 420.0;
-    let is_narrow = w < 720.0;
+    let _is_narrow = w < 720.0;
 
     let _chrome_h = 0.0;
     let title_bar = Rect::from_min_size(win.min, vec2(w, 0.0));
@@ -266,6 +266,50 @@ fn format_track_label(tr: &PlayerTrack, dup_idx: usize) -> String {
     base
 }
 
+pub(crate) fn show_window_actions(ui: &Ui, win_rect: Rect, state: &mut PlayerUiState, action: &mut PlayerUiAction) {
+    if !state.is_fullscreen {
+        let corner_zone = Rect::from_min_max(pos2(win_rect.right() - 160.0, win_rect.top()), pos2(win_rect.right(), win_rect.top() + 56.0));
+        let in_corner = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| corner_zone.contains(p));
+        if in_corner {
+            let start = state.top_right_hover_start.get_or_insert_with(Instant::now);
+            if start.elapsed() < Duration::from_millis(500) {
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            } else {
+                let bar_pos = pos2(win_rect.right() - 138.0, win_rect.top());
+                egui::Area::new(Id::new("cnx_corner_win_btns"))
+                    .order(Order::Tooltip)
+                    .fixed_pos(bar_pos)
+                    .show(ui.ctx(), |ui| {
+                        let bar_r = Rect::from_min_size(bar_pos, vec2(138.0, 34.0));
+                        ui.painter().rect_filled(bar_r, CornerRadius { nw: 0, ne: R_WINDOW, sw: 8, se: 0 }, PILL_BG_SOLID);
+                        let min_r = Rect::from_min_size(bar_pos, vec2(46.0, 34.0));
+                        let max_r = Rect::from_min_size(pos2(bar_pos.x + 46.0, bar_pos.y), vec2(46.0, 34.0));
+                        let close_r = Rect::from_min_size(pos2(bar_pos.x + 92.0, bar_pos.y), vec2(46.0, 34.0));
+
+                        let min_resp = ui.allocate_rect(min_r, Sense::click());
+                        if min_resp.hovered() { ui.painter().rect_filled(min_r, CornerRadius::ZERO, SURFACE_HOVER); }
+                        ui.painter().line_segment([pos2(min_r.center().x - 5.0, min_r.center().y), pos2(min_r.center().x + 5.0, min_r.center().y)], Stroke::new(1.2, TEXT_PRIMARY));
+                        if min_resp.clicked() { action.minimize_window = true; }
+
+                        let max_resp = ui.allocate_rect(max_r, Sense::click());
+                        if max_resp.hovered() { ui.painter().rect_filled(max_r, CornerRadius::ZERO, SURFACE_HOVER); }
+                        ui.painter().rect_stroke(Rect::from_center_size(max_r.center(), vec2(10.0, 10.0)), CornerRadius::ZERO, Stroke::new(1.2, TEXT_PRIMARY), StrokeKind::Middle);
+                        if max_resp.clicked() { action.maximize_window = true; }
+
+                        let close_resp = ui.allocate_rect(close_r, Sense::click());
+                        if close_resp.hovered() { ui.painter().rect_filled(close_r, CornerRadius { nw: 0, ne: R_WINDOW, sw: 0, se: 0 }, CLOSE_HOVER_BG); }
+                        let cc = close_r.center();
+                        ui.painter().line_segment([pos2(cc.x - 5.0, cc.y - 5.0), pos2(cc.x + 5.0, cc.y + 5.0)], Stroke::new(1.2, TEXT_PRIMARY));
+                        ui.painter().line_segment([pos2(cc.x + 5.0, cc.y - 5.0), pos2(cc.x - 5.0, cc.y + 5.0)], Stroke::new(1.2, TEXT_PRIMARY));
+                        if close_resp.clicked() { action.close_window = true; }
+                    });
+            }
+        } else {
+            state.top_right_hover_start = None;
+        }
+    }
+}
+
 fn enter_lock_mode(ui: &Ui, state: &mut PlayerUiState) {
     state.locked_mode = true;
     state.panel = None;
@@ -308,20 +352,6 @@ fn issue_smooth_seek(
         seconds: target,
         exact: false,
     });
-}
-
-fn issue_smooth_seek_rel(
-    state: &mut PlayerUiState,
-    snapshot: &PlayerSnapshot,
-    delta: f64,
-    command_sender: &mut dyn FnMut(PlayerCommand),
-) {
-    let base = state
-        .seek_hold
-        .filter(|(_, ts)| ts.elapsed() < Duration::from_millis(900))
-        .map(|(pos, _)| pos)
-        .unwrap_or(snapshot.position_secs);
-    issue_smooth_seek(state, snapshot, base + delta, command_sender);
 }
 
 pub fn show_cnx_player(
@@ -370,16 +400,22 @@ pub fn show_cnx_player(
         state.seek_hold = None;
         state.seek_was_playing = false;
         state.resume_after_seek_at = None;
+        state.skip_transition = None;
         state.skipped_segment_ids.clear();
         state.dismissed_segment_ids.clear();
         state.active_skip_prompt_started = None;
         state.osd_island = None;
-        state.seek_edge_anim = None;
         state.skip_toast = None;
     }
 
+    // Netflix-style skip fade: tracks the pause → seek → cache → resume
+    // transition the player core runs, for every skip surface below.
+    let skip_black = crate::player_ui::poll_skip_transition(state, snapshot, ui.ctx());
+
     if let Some((held, ts)) = state.seek_hold {
-        if ts.elapsed() > Duration::from_millis(900)
+        if state.skip_transition.is_some() {
+            // A skip in flight owns the held position until it settles.
+        } else if ts.elapsed() > Duration::from_millis(900)
             || ((snapshot.position_secs - held).abs() < 1.5 && ts.elapsed() > Duration::from_millis(160))
         {
             state.seek_hold = None;
@@ -401,6 +437,10 @@ pub fn show_cnx_player(
     if let Some(shape) = video_shape {
         ui.painter().add(shape);
     }
+    // Skip transition: the jump happens under this black fade, so the
+    // pre-seek frame is never visible mid-jump and the new frame fades in
+    // already decoded.
+    crate::player_ui::paint_skip_fade(ui, layout.video, skip_black);
     if !state.is_fullscreen {
         ui.painter().rect_stroke(
             round_rect_px(ui, win_rect),
@@ -544,9 +584,26 @@ pub fn show_cnx_player(
 
     let overlay_alpha = ui.ctx().animate_bool_with_time(
         Id::new("cnx_overlay_alpha"),
-        state.overlays_visible || any_panel_open,
+        // Never fade chrome out before media is actually playing:
+        // Loading/Buffering/Seeking/Error all pin the overlay (and the
+        // loading spinner below) until the first frame renders.
+        state.overlays_visible
+            || any_panel_open
+            || snapshot.state != PlaybackState::Playing,
         0.20,
     );
+
+    // Loading spinner: stays until Playing (first frame), gone the
+    // moment playback starts. CNX previously had no spinner at all.
+    if matches!(
+        snapshot.state,
+        PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking
+    ) {
+        let center = layout.video.center();
+        let t = ui.input(|i| i.time);
+        crate::spinner::render_red_arc_spinner(ui, center, 26.0, t);
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+    }
 
     let target_sub_margin = compute_static_sub_margin_y(&layout);
     let last_margin_id = Id::new("cnx_last_sub_margin");
@@ -567,10 +624,8 @@ pub fn show_cnx_player(
             if i.key_pressed(Key::Space) {
                 if snapshot.state == PlaybackState::Playing {
                     command_sender(PlayerCommand::Pause { token: snapshot.token });
-                    push_osd_island(state, "pause", "Paused");
                 } else {
                     command_sender(PlayerCommand::Play { token: snapshot.token });
-                    push_osd_island(state, "play", "Playing");
                 }
             }
             if i.key_pressed(Key::ArrowLeft) {
@@ -578,26 +633,24 @@ pub fn show_cnx_player(
                     action.leave = true;
                 } else {
                     let delta = state.skip_secs.max(1.0);
-                    issue_smooth_seek_rel(state, snapshot, -delta, command_sender);
+                    crate::player_ui::issue_skip_rel(state, snapshot, -delta, command_sender);
                     let new_pos = (snapshot.position_secs - delta).max(0.0);
-                    let dur_s = fmt_time_hms(snapshot.duration_secs, false);
-                    push_osd_island(state, "info", &format!("-{:.0}s  ·  {} / {}", delta, fmt_time_hms(new_pos, false), dur_s));
+                    push_osd_island(state, "info", &fmt_time_hms(new_pos, false));
                 }
             }
             if i.key_pressed(Key::ArrowRight) {
                 let delta = state.skip_secs.max(1.0);
-                issue_smooth_seek_rel(state, snapshot, delta, command_sender);
+                crate::player_ui::issue_skip_rel(state, snapshot, delta, command_sender);
                 let new_pos = (snapshot.position_secs + delta).min(snapshot.duration_secs.max(0.0));
-                let dur_s = fmt_time_hms(snapshot.duration_secs, false);
-                push_osd_island(state, "info", &format!("+{:.0}s  ·  {} / {}", delta, fmt_time_hms(new_pos, false), dur_s));
+                push_osd_island(state, "info", &fmt_time_hms(new_pos, false));
             }
             if i.key_pressed(Key::ArrowUp) {
-                let vol = (snapshot.volume + 5.0).clamp(0.0, 100.0);
+                let vol = (snapshot.volume + 5.0).clamp(0.0, valor_player::MAX_VOLUME);
                 command_sender(PlayerCommand::SetVolume { token: snapshot.token, volume: vol });
                 push_osd_island(state, "vol", &format!("Volume {:.0}%", vol));
             }
             if i.key_pressed(Key::ArrowDown) {
-                let vol = (snapshot.volume - 5.0).clamp(0.0, 100.0);
+                let vol = (snapshot.volume - 5.0).clamp(0.0, valor_player::MAX_VOLUME);
                 command_sender(PlayerCommand::SetVolume { token: snapshot.token, volume: vol });
                 push_osd_island(state, "vol", &format!("Volume {:.0}%", vol));
             }
@@ -890,9 +943,9 @@ pub fn show_cnx_player(
                 }
             }
         }
-        let thumb_r = if seek_resp.hovered() || state.is_seeking { 11.0 } else { 10.0 };
+        let thumb_r = if seek_resp.hovered() || state.is_seeking { 6.0 } else { 5.0 };
         ui.painter().circle_filled(pos2(thumb_x, seek_y), thumb_r, Color32::WHITE);
-        ui.painter().circle_stroke(pos2(thumb_x, seek_y), thumb_r, Stroke::new(3.0, theme_accent));
+        ui.painter().circle_stroke(pos2(thumb_x, seek_y), thumb_r, Stroke::new(2.0, theme_accent));
         if state.is_seeking || (seek_resp.hovered() && state.timeline_peek && has_dur) {
             let peek_pos = if state.is_seeking {
                 cur_pos
@@ -935,12 +988,13 @@ pub fn show_cnx_player(
             if vs_resp.dragged() || vs_resp.clicked() {
                 if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
                     let vf = ((p.x - vs_rect.left()) / vs_rect.width()).clamp(0.0, 1.0);
-                    v = f64::from(vf) * 100.0;
+                    v = f64::from(vf) * valor_player::MAX_VOLUME;
                     command_sender(PlayerCommand::SetVolume { token: snapshot.token, volume: v });
                     if snapshot.muted { command_sender(PlayerCommand::SetMute { token: snapshot.token, muted: false }); }
                 }
             }
-            let vf = (v / 100.0).clamp(0.0, 1.0) as f32;
+            vs_resp.on_hover_text(format!("Volume {v:.0}% (boost above 100%)"));
+            let vf = (v / valor_player::MAX_VOLUME).clamp(0.0, 1.0) as f32;
             let vt = Rect::from_min_max(pos2(vs_rect.left(), ctrl_y - 1.5), pos2(vs_rect.right(), ctrl_y + 1.5));
             ui.painter().rect_filled(vt, CornerRadius::same(2), TRACK_INACTIVE_SMALL);
             let kx = vt.left() + vt.width() * vf;
@@ -986,13 +1040,13 @@ pub fn show_cnx_player(
                     0 => command_sender(PlayerCommand::Prev { token: snapshot.token }),
                     1 => {
                         let d = state.skip_secs.max(1.0);
-                        issue_smooth_seek_rel(state, snapshot, -d, command_sender);
+                        crate::player_ui::issue_skip_rel(state, snapshot, -d, command_sender);
                         let new_pos = (snapshot.position_secs - d).max(0.0);
                         push_osd_island(state, "info", &format!("-{:.0}s  ·  {} / {}", d, fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
                     }
                     2 => {
                         let d = state.skip_secs.max(1.0);
-                        issue_smooth_seek_rel(state, snapshot, d, command_sender);
+                        crate::player_ui::issue_skip_rel(state, snapshot, d, command_sender);
                         let new_pos = (snapshot.position_secs + d).min(snapshot.duration_secs.max(0.0));
                         push_osd_island(state, "info", &format!("+{:.0}s  ·  {} / {}", d, fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
                     }
@@ -1085,7 +1139,7 @@ pub fn show_cnx_player(
                     0,
                 )]
             };
-            let qp_w = 136.0_f32;
+            let qp_w = 196.0_f32;
             let qp_h = 34.0 + items.len() as f32 * 30.0 + 8.0;
             let qp_pos = pos2(
                 (qual_anchor_rect.center().x - qp_w * 0.5).clamp(layout.video.left() + 8.0, layout.video.right() - qp_w - 8.0),
@@ -1112,6 +1166,24 @@ pub fn show_cnx_player(
                         font_outfit_semibold(12.0),
                         TEXT_SECONDARY,
                     );
+                    // Auto row subtitle: where Auto landed + why (live
+                    // throughput). Snapshot carries both from player core.
+                    if snapshot.active_quality.eq_ignore_ascii_case("auto") || snapshot.auto_quality_height > 0 {
+                        let sub = if snapshot.auto_quality_height > 0 {
+                            format!("Auto · {}p · {:.1} Mbps", snapshot.auto_quality_height, snapshot.measured_bw_kbps as f64 / 1000.0)
+                        } else if snapshot.measured_bw_kbps > 0 {
+                            format!("Auto · {:.1} Mbps", snapshot.measured_bw_kbps as f64 / 1000.0)
+                        } else {
+                            "Auto".to_string()
+                        };
+                        ui.painter().text(
+                            pos2(qp_rect.right() - 12.0, qp_rect.top() + 16.0),
+                            Align2::RIGHT_CENTER,
+                            sub,
+                            font_mono(10.0),
+                            TEXT_SECONDARY,
+                        );
+                    }
                     for (idx, (lbl, opt_idx)) in items.iter().enumerate() {
                         let br = Rect::from_min_size(pos2(qp_rect.left() + 6.0, qp_rect.top() + 30.0 + idx as f32 * 30.0), vec2(qp_w - 12.0, 26.0));
                         let resp = ui.allocate_rect(br, Sense::click());
@@ -1123,10 +1195,13 @@ pub fn show_cnx_player(
                         if act {
                             ui.painter().rect_filled(br, CornerRadius::same(7), ACCENT_TINT);
                         }
+                        let row_lbl = if lbl.eq_ignore_ascii_case("auto") && snapshot.auto_quality_height > 0 {
+                            format!("Auto ({}p)", snapshot.auto_quality_height)
+                        } else { lbl.clone() };
                         ui.painter().text(
                             pos2(br.left() + 10.0, br.center().y),
                             Align2::LEFT_CENTER,
-                            lbl,
+                            &row_lbl,
                             font_outfit_medium(12.0),
                             if act { ACCENT } else { TEXT_PRIMARY },
                         );
@@ -1194,50 +1269,104 @@ pub fn show_cnx_player(
 
     handle_cnx_segment_skip(ui, win_rect, &layout, snapshot, state, &mut action, command_sender, theme_accent);
 
-    if !state.is_fullscreen {
-        let corner_zone = Rect::from_min_max(pos2(win_rect.right() - 160.0, win_rect.top()), pos2(win_rect.right(), win_rect.top() + 56.0));
-        let in_corner = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| corner_zone.contains(p));
-        if in_corner {
-            let start = state.top_right_hover_start.get_or_insert_with(Instant::now);
-            if start.elapsed() < Duration::from_millis(500) {
-                ui.ctx().request_repaint_after(Duration::from_millis(50));
-            } else {
-                let bar_pos = pos2(win_rect.right() - 138.0, win_rect.top());
-                egui::Area::new(Id::new("cnx_corner_win_btns"))
-                    .order(Order::Tooltip)
-                    .fixed_pos(bar_pos)
-                    .show(ui.ctx(), |ui| {
-                        let bar_r = Rect::from_min_size(bar_pos, vec2(138.0, 34.0));
-                        ui.painter().rect_filled(bar_r, CornerRadius { nw: 0, ne: R_WINDOW, sw: 8, se: 0 }, PILL_BG_SOLID);
-                        let min_r = Rect::from_min_size(bar_pos, vec2(46.0, 34.0));
-                        let max_r = Rect::from_min_size(pos2(bar_pos.x + 46.0, bar_pos.y), vec2(46.0, 34.0));
-                        let close_r = Rect::from_min_size(pos2(bar_pos.x + 92.0, bar_pos.y), vec2(46.0, 34.0));
+    show_window_actions(ui, win_rect, state, &mut action);
 
-                        let min_resp = ui.allocate_rect(min_r, Sense::click());
-                        if min_resp.hovered() { ui.painter().rect_filled(min_r, CornerRadius::ZERO, SURFACE_HOVER); }
-                        ui.painter().line_segment([pos2(min_r.center().x - 5.0, min_r.center().y), pos2(min_r.center().x + 5.0, min_r.center().y)], Stroke::new(1.2, TEXT_PRIMARY));
-                        if min_resp.clicked() { action.minimize_window = true; }
-
-                        let max_resp = ui.allocate_rect(max_r, Sense::click());
-                        if max_resp.hovered() { ui.painter().rect_filled(max_r, CornerRadius::ZERO, SURFACE_HOVER); }
-                        ui.painter().rect_stroke(Rect::from_center_size(max_r.center(), vec2(10.0, 10.0)), CornerRadius::ZERO, Stroke::new(1.2, TEXT_PRIMARY), StrokeKind::Middle);
-                        if max_resp.clicked() { action.maximize_window = true; }
-
-                        let close_resp = ui.allocate_rect(close_r, Sense::click());
-                        if close_resp.hovered() { ui.painter().rect_filled(close_r, CornerRadius { nw: 0, ne: R_WINDOW, sw: 0, se: 0 }, CLOSE_HOVER_BG); }
-                        let cc = close_r.center();
-                        ui.painter().line_segment([pos2(cc.x - 5.0, cc.y - 5.0), pos2(cc.x + 5.0, cc.y + 5.0)], Stroke::new(1.2, TEXT_PRIMARY));
-                        ui.painter().line_segment([pos2(cc.x + 5.0, cc.y - 5.0), pos2(cc.x - 5.0, cc.y + 5.0)], Stroke::new(1.2, TEXT_PRIMARY));
-                        if close_resp.clicked() { action.close_window = true; }
-                    });
-            }
+    if let Some(raw_err) = error {
+        let formatted_err = if raw_err.contains("Raw(-13)") || raw_err.contains("LOADING_FAILED") {
+            "VAL-103: Stream failed to load. The server may be offline, unreachable, or the stream timed out.".to_string()
+        } else if raw_err.contains("unreachable") || raw_err.contains("Connection refused") {
+            "VAL-101: Server unreachable. Make sure the remote server is online.".to_string()
+        } else if raw_err.contains("401") || raw_err.contains("403") || raw_err.contains("handshake") {
+            "VAL-102: Authentication or handshake failed. Check your server token.".to_string()
+        } else if raw_err.contains("404") {
+            "VAL-104: Media or stream not found on server (404).".to_string()
+        } else if raw_err.contains("Raw(-10)") {
+            "VAL-105: Unsupported media format or codec.".to_string()
+        } else if raw_err.starts_with("VAL-") {
+            raw_err.to_string()
         } else {
-            state.top_right_hover_start = None;
+            format!("VAL-100: {raw_err}")
+        };
+        let err = formatted_err.as_str();
+        // Friendly card (was a single line of red text): wrapped message
+        // + a working Retry that asks the player core to reload the
+        // current stream with a fresh retry budget.
+        let center = layout.video.center();
+        let card_w = 460.0_f32.min(layout.video.width() - 32.0).max(280.0);
+        let (code_badge, body_msg) = if let Some((code, rest)) = err.split_once(": ") {
+            (code, rest)
+        } else {
+            ("VAL-100", err)
+        };
+        let mut job = LayoutJob::default();
+        job.wrap.max_width = card_w - 48.0;
+        job.append(
+            body_msg,
+            0.0,
+            TextFormat {
+                font_id: font_outfit_medium(13.5),
+                color: Color32::from_rgb(212, 212, 220),
+                ..Default::default()
+            },
+        );
+        let galley = ui.painter().layout_job(job);
+        let card_h = galley.rect.height() + 112.0;
+        let card = Rect::from_center_size(center, vec2(card_w, card_h));
+        ui.painter().rect_filled(card, CornerRadius::same(14), Color32::from_rgba_unmultiplied(16, 16, 22, 246));
+        ui.painter().rect_stroke(card, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgba_unmultiplied(248, 113, 113, 90)), StrokeKind::Inside);
+        let badge_rect = Rect::from_min_size(pos2(card.left() + 24.0, card.top() + 20.0), vec2(68.0, 22.0));
+        ui.painter().rect_filled(badge_rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(248, 113, 113, 36));
+        ui.painter().text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            code_badge,
+            font_outfit_semibold(11.5),
+            Color32::from_rgb(248, 113, 113),
+        );
+        ui.painter().text(
+            pos2(badge_rect.right() + 10.0, badge_rect.center().y),
+            Align2::LEFT_CENTER,
+            "Playback Error",
+            font_outfit_semibold(16.0),
+            TEXT_PRIMARY,
+        );
+        ui.painter().galley(
+            pos2(card.left() + 24.0, card.top() + 52.0),
+            galley,
+            Color32::from_rgb(212, 212, 220),
+        );
+        let retry_rect = Rect::from_min_size(
+            pos2(center.x - 98.0, card.bottom() - 44.0),
+            vec2(90.0, 30.0),
+        );
+        let back_rect = Rect::from_min_size(
+            pos2(center.x + 8.0, card.bottom() - 44.0),
+            vec2(90.0, 30.0),
+        );
+        for (rect, label) in [(retry_rect, "Retry"), (back_rect, "Back")] {
+            let resp = ui.allocate_rect(rect, Sense::click());
+            let bg = if resp.hovered() {
+                Color32::from_rgb(248, 113, 113)
+            } else {
+                Color32::from_rgba_unmultiplied(248, 113, 113, 46)
+            };
+            ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                label,
+                font_outfit_medium(13.0),
+                if resp.hovered() { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
+            );
+            if resp.clicked() {
+                if label == "Retry" {
+                    action.retry_playback = true;
+                    command_sender(PlayerCommand::Retry { token: snapshot.token });
+                } else {
+                    action.leave = true;
+                }
+            }
         }
-    }
-
-    if let Some(err) = error {
-        ui.painter().text(layout.video.center(), Align2::CENTER_CENTER, err, font_outfit_medium(14.0), Color32::from_rgb(248, 113, 113));
     }
 
     if ui.data(|d| d.get_temp::<bool>(debug_id)).unwrap_or(false) {
@@ -2675,56 +2804,6 @@ fn cycle_picture_fit_mode(
     format!("Picture: {next_lbl}")
 }
 
-fn draw_cnx_edge_seek_anim(ui: &mut Ui, video_rect: Rect, state: &mut PlayerUiState, theme_accent: Color32) {
-    let Some((forward, delta_secs, started)) = state.seek_edge_anim else {
-        return;
-    };
-    let elapsed = started.elapsed().as_secs_f32();
-    let duration = 0.70_f32;
-    if elapsed >= duration {
-        state.seek_edge_anim = None;
-        return;
-    }
-    let t = (elapsed / duration).clamp(0.0, 1.0);
-    let alpha = (1.0 - t).powf(1.35);
-    let side_w = (video_rect.width() * 0.22).clamp(110.0, 210.0);
-    let edge_rect = if forward {
-        Rect::from_min_max(
-            pos2(video_rect.right() - side_w, video_rect.top() + 36.0),
-            pos2(video_rect.right(), video_rect.bottom() - 36.0),
-        )
-    } else {
-        Rect::from_min_max(
-            pos2(video_rect.left(), video_rect.top() + 36.0),
-            pos2(video_rect.left() + side_w, video_rect.bottom() - 36.0),
-        )
-    };
-    let rounding = if forward {
-        CornerRadius { nw: 90, sw: 90, ne: 0, se: 0 }
-    } else {
-        CornerRadius { nw: 0, sw: 0, ne: 90, se: 90 }
-    };
-    let bg = Color32::from_rgba_unmultiplied(12, 13, 18, (145.0 * alpha) as u8);
-    let fg = Color32::from_rgba_unmultiplied(255, 255, 255, (245.0 * alpha) as u8);
-    let acc = Color32::from_rgba_unmultiplied(theme_accent.r(), theme_accent.g(), theme_accent.b(), (220.0 * alpha) as u8);
-
-    let p = ui.painter();
-    p.rect_filled(edge_rect, rounding, bg);
-    let c = edge_rect.center();
-    let ripple_r = 26.0 + t * 28.0;
-    p.circle_stroke(c, ripple_r, Stroke::new(1.5, acc));
-
-    let ico = if forward { CnxIcon::Forward10 } else { CnxIcon::Replay10 };
-    draw_cnx_icon(p, Rect::from_center_size(pos2(c.x, c.y - 10.0), vec2(26.0, 26.0)), ico, fg, 1.9);
-    let lbl = if forward {
-        format!("+{:.0}s", delta_secs.abs())
-    } else {
-        format!("-{:.0}s", delta_secs.abs())
-    };
-    p.text(pos2(c.x, c.y + 18.0), Align2::CENTER_CENTER, lbl, font_outfit_semibold(13.0), fg);
-    ui.ctx().request_repaint_after(Duration::from_millis(24));
-}
-
 fn handle_cnx_segment_skip(
     ui: &mut Ui,
     win_rect: Rect,
@@ -2792,11 +2871,7 @@ fn handle_cnx_segment_skip(
                     command_sender(PlayerCommand::Next { token: snapshot.token });
                     push_osd_island(state, "next", "Playing next…");
                 } else {
-                    command_sender(PlayerCommand::Seek {
-                        token: snapshot.token,
-                        seconds: (snapshot.duration_secs - 0.5).max(0.0),
-                        exact: true,
-                    });
+                    crate::player_ui::issue_skip(state, snapshot, (snapshot.duration_secs - 0.5).max(0.0), true, command_sender);
                 }
             } else {
                 state.dismissed_segment_ids.insert(seg_id);
@@ -2836,6 +2911,34 @@ fn handle_cnx_segment_skip(
                                     state.active_skip_prompt_started = None;
                                     push_osd_island(state, "info", "Watching credits");
                                 }
+                                let skip_lbl = if snapshot.queue_index + 1 < snapshot.queue.len() {
+                                    "Next Episode"
+                                } else {
+                                    "Skip Credits"
+                                };
+                                let sk_btn = egui::Button::new(
+                                    RichText::new(skip_lbl)
+                                        .font(font_outfit_semibold(12.5))
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE);
+                                let sk_resp = ui.add(sk_btn);
+                                if sk_resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if sk_resp.clicked() {
+                                    state.skipped_segment_ids.insert(seg_id.clone());
+                                    state.active_skip_prompt_started = None;
+                                    action.skips_delta = action.skips_delta.saturating_add(1);
+                                    if snapshot.queue_index + 1 < snapshot.queue.len() {
+                                        command_sender(PlayerCommand::Next { token: snapshot.token });
+                                        push_osd_island(state, "next", "Playing next…");
+                                    } else {
+                                        crate::player_ui::issue_skip(state, snapshot, target, true, command_sender);
+                                        push_osd_island(state, "skip", "Skipped Credits");
+                                    }
+                                }
                                 let sub_txt = if should_auto {
                                     if snapshot.queue_index + 1 < snapshot.queue.len() {
                                         format!("Next in {rem}s")
@@ -2854,8 +2957,9 @@ fn handle_cnx_segment_skip(
                                         .font(font_outfit_semibold(12.5))
                                         .color(Color32::WHITE),
                                 )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE);
+                                .fill(theme_accent)
+                                .stroke(Stroke::NONE)
+                                .corner_radius(CornerRadius::same(14));
                                 let resp = ui.add(skip_btn);
                                 if resp.hovered() {
                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -2864,11 +2968,7 @@ fn handle_cnx_segment_skip(
                                     state.skipped_segment_ids.insert(seg_id.clone());
                                     state.active_skip_prompt_started = None;
                                     action.skips_delta = action.skips_delta.saturating_add(1);
-                                    command_sender(PlayerCommand::Seek {
-                                        token: snapshot.token,
-                                        seconds: target,
-                                        exact: true,
-                                    });
+                                    crate::player_ui::issue_skip(state, snapshot, target, true, command_sender);
                                     push_osd_island(state, "skip", &format!("Skipped {label}"));
                                 }
                             }
@@ -3243,11 +3343,14 @@ mod tests {
         let seek_targets: Vec<f64> = sent
             .iter()
             .filter_map(|c| match c {
+                // Arrow-key skips now run through the Netflix-style
+                // transition (SkipRel) instead of a plain relative seek.
+                PlayerCommand::SkipRel { seconds, .. } => Some(*seconds),
                 PlayerCommand::Seek { seconds, .. } => Some(*seconds),
                 _ => None,
             })
             .collect();
-        assert_eq!(seek_targets, vec![110.0, 120.0], "rapid skips must compound cleanly via seek_hold");
+        assert_eq!(seek_targets, vec![10.0, 10.0], "rapid skips must compound cleanly via seek_hold");
         assert_eq!(ui_state.seek_hold.map(|(p, _)| p), Some(120.0));
     }
 

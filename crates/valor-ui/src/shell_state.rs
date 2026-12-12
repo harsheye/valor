@@ -37,6 +37,44 @@ pub struct ServerMediaItem {
     pub season_number: Option<u32>,
     pub episode_number: Option<u32>,
     pub resolutions: Vec<(String, String)>,
+    // --- "nerdy stuff" fetched first when a server title is connected/
+    // played, before any stream URL is resolved. All defaulted so old
+    // cached_remote_items JSON still deserializes.
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
+    #[serde(default)]
+    pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub media_kind: Option<String>,
+    #[serde(default)]
+    pub is_hdr: Option<bool>,
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
+    #[serde(default)]
+    pub subtitle_languages: Vec<String>,
+    #[serde(default)]
+    pub bitrate_kbps: Option<u64>,
+    #[serde(default)]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub episode_title: Option<String>,
+    #[serde(default)]
+    pub season_episode_count: Option<u32>,
+    #[serde(default)]
+    pub series_episode_total: Option<u32>,
+    // --- Remote detail API enrichments (Valor Share /detail + items v2).
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub tmdb_rating: Option<f32>,
+    #[serde(default)]
+    pub quality_ladder: Vec<String>,
+    #[serde(default)]
+    pub detail_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -422,6 +460,8 @@ pub struct TmdbSeriesInfo {
     pub overview: String,
     pub poster_url: Option<String>,
     pub poster_path: Option<PathBuf>,
+    pub backdrop_path: Option<PathBuf>,
+    pub directors: Vec<String>,
     pub genres: Vec<String>,
     pub cast: Vec<TmdbCastMember>,
     pub next_episode_to_air: Option<TmdbNextEpisode>,
@@ -504,8 +544,14 @@ pub struct ShellState {
     pub selected_series: Option<String>,
     pub selected_series_season: Option<u32>,
     pub series_reminders: HashSet<String>,
+    pub tmdb_library_details: std::collections::HashMap<String, TmdbSeriesInfo>,
     pub tmdb_series_cache: std::collections::HashMap<String, TmdbSeriesInfo>,
     pub tmdb_pending: std::collections::HashSet<String>,
+    /// Last TMDB series fetch attempt per series key (unix secs). Failed
+    /// fetches are retried after a backoff instead of being marked done
+    /// forever, so a transient network error doesn't permanently pin a
+    /// series to the offline placeholder text.
+    pub tmdb_attempted_at: std::collections::HashMap<String, i64>,
     pub sort_choice: SortChoice,
     pub movie_list_col_widths: [f32; 9],
     pub series_list_col_widths: [f32; 5],
@@ -534,6 +580,20 @@ pub struct ShellState {
     pub fake_hover_close: bool,
     pub trakt_device_code: Option<(String, String, String)>,
     pub trakt_status_msg: Option<String>,
+    /// Live "check connection" results for the Integrations tab, keyed by
+    /// service id (`tmdb`, `omdb`, `theintrodb`, `opensubtitles`, `trakt`).
+    /// Populated by valor-app worker threads via `ShellAction::CheckApiConnection`
+    /// results; rendered as a green dot + green "Active" text when the key
+    /// actually authenticates, red text when the service rejects it.
+    pub api_connection_status: std::collections::HashMap<String, crate::shell::ApiConnectionStatus>,
+    /// Service ids with a check currently in flight (spinner in the UI).
+    pub api_connection_checking: std::collections::HashSet<String>,
+    /// Trakt ratings the user gave on Trakt, keyed by tmdb id (`"movie:123"` /
+    /// `"show:456"` / `"episode:456:1:2"`) plus a lowercase-title fallback.
+    /// Populated from `GET /users/{id}/ratings/*` when Trakt is connected and
+    /// `trakt_sync_ratings` is on. Used only as a fallback: TMDB's own
+    /// `vote_average` is the primary rating shown/filtered by.
+    pub trakt_ratings: std::collections::HashMap<String, f32>,
     pub list_sort_col: usize,
     pub list_sort_asc: bool,
     pub playlists: Vec<valor_core::models::Collection>,
@@ -569,6 +629,9 @@ pub struct ShellState {
     pub share_server_urls: Vec<String>,
     pub share_status_msg: Option<String>,
     pub now_playing: Option<NowPlayingMiniState>,
+    /// Home hero: whether the muted preview trailer is playing.
+    pub hero_preview_muted: bool,
+    pub hero_preview_playing: bool,
     pub available_encoders: valor_cast::AvailableEncoders,
     pub share_clients_connected: usize,
     pub share_active_streams: usize,
@@ -579,6 +642,10 @@ pub struct ShellState {
     pub network_confirm_stop_open: bool,
     pub network_scanning_lan: bool,
     pub network_lan_scan_done: bool,
+    pub network_lan_scan_started_at: Option<std::time::Instant>,
+    pub network_last_scan_peers: usize,
+    pub network_last_scan_secs: Option<f64>,
+    pub network_last_scan_at: Option<std::time::Instant>,
     pub network_syncing_all: bool,
     pub network_syncing_server_id: Option<String>,
     pub network_connecting_server: bool,
@@ -783,8 +850,10 @@ impl ShellState {
             selected_series: None,
             selected_series_season: None,
             series_reminders: HashSet::new(),
+            tmdb_library_details: Default::default(),
             tmdb_series_cache: std::collections::HashMap::new(),
             tmdb_pending: std::collections::HashSet::new(),
+            tmdb_attempted_at: std::collections::HashMap::new(),
             movie_list_col_widths: [250.0, 130.0, 70.0, 72.0, 72.0, 62.0, 124.0, 88.0, 56.0],
             series_list_col_widths: [280.0, 80.0, 80.0, 100.0, 70.0],
             this_pc_view: initial_pc_view,
@@ -813,6 +882,9 @@ impl ShellState {
             fake_hover_close: false,
             trakt_device_code: None,
             trakt_status_msg: None,
+            api_connection_status: std::collections::HashMap::new(),
+            api_connection_checking: std::collections::HashSet::new(),
+            trakt_ratings: std::collections::HashMap::new(),
             list_sort_col: 0,
             list_sort_asc: true,
             playlists: Vec::new(),
@@ -848,6 +920,8 @@ impl ShellState {
             share_server_urls: Vec::new(),
             share_status_msg: None,
             now_playing: None,
+            hero_preview_muted: true,
+            hero_preview_playing: true,
             available_encoders: valor_cast::AvailableEncoders::default(),
             share_clients_connected: 0,
             share_active_streams: 0,
@@ -858,6 +932,10 @@ impl ShellState {
             network_confirm_stop_open: false,
             network_scanning_lan: false,
             network_lan_scan_done: false,
+            network_lan_scan_started_at: None,
+            network_last_scan_peers: 0,
+            network_last_scan_secs: None,
+            network_last_scan_at: None,
             network_syncing_all: false,
             network_syncing_server_id: None,
             network_connecting_server: false,
@@ -880,6 +958,105 @@ impl ShellState {
 
     pub fn bump_data_revision(&mut self) {
         self.data_revision = self.data_revision.wrapping_add(1);
+    }
+
+    /// Primary display rating: TMDB's own `vote_average` first. Trakt is only
+    /// a fallback — used when connected (+ sync enabled) and TMDB has no
+    /// rating for the title — so an unrated-on-TMDB title still shows the
+    /// user's own Trakt score, while TMDB coverage drives everything else.
+    pub fn display_rating(&self, info: &TmdbSeriesInfo) -> Option<f32> {
+        if info.vote_average > 0.0 {
+            return Some(info.vote_average);
+        }
+        if self.settings.trakt_sync_ratings
+            && !self.settings.trakt_access_token.trim().is_empty()
+        {
+            if info.tmdb_id != 0 {
+                if let Some(r) = self.trakt_ratings.get(&format!("show:{}", info.tmdb_id)) {
+                    return Some(*r);
+                }
+                if let Some(r) = self.trakt_ratings.get(&format!("movie:{}", info.tmdb_id)) {
+                    return Some(*r);
+                }
+            }
+            if let Some(r) = self.trakt_ratings.get(&info.name.to_lowercase()) {
+                return Some(*r);
+            }
+        }
+        None
+    }
+
+    /// Episode variant of `display_rating` (TMDB episode vote, else Trakt).
+    pub fn episode_display_rating(
+        &self,
+        info: Option<&TmdbSeriesInfo>,
+        season: u32,
+        episode: u32,
+    ) -> Option<f32> {
+        if let Some(d) = info.and_then(|i| i.episode_details.get(&(season, episode))) {
+            if d.vote_average > 0.0 {
+                return Some(d.vote_average);
+            }
+        }
+        if self.settings.trakt_sync_ratings
+            && !self.settings.trakt_access_token.trim().is_empty()
+        {
+            if let Some(i) = info {
+                if i.tmdb_id != 0 {
+                    if let Some(r) =
+                        self.trakt_ratings.get(&format!("episode:{}:{season}:{episode}", i.tmdb_id))
+                    {
+                        return Some(*r);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Canonical TMDB cache key: lowercase, punctuation collapsed to
+    /// spaces, collapsed whitespace. The cache is written under library
+    /// series keys while detail pages look it up with parsed titles
+    /// ("The.Bear" vs "the bear", "Dark - S01" vs "dark"), which used to
+    /// miss and show the offline placeholder even though the entry was
+    /// fetched. Every read and write now goes through this one shape.
+    pub fn tmdb_cache_key(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len());
+        let mut last_space = true;
+        for c in raw.chars().flat_map(char::to_lowercase) {
+            if c.is_alphanumeric() {
+                out.push(c);
+                last_space = false;
+            } else if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        }
+        out.trim().to_string()
+    }
+
+    /// Look up TMDB info for a series key of any shape: exact key first,
+    /// then the canonical form, then a title match on the stored name.
+    pub fn tmdb_info_for(&self, key: &str) -> Option<&TmdbSeriesInfo> {
+        if key.trim().is_empty() {
+            return None;
+        }
+        if let Some(info) = self.tmdb_series_cache.get(key) {
+            return Some(info);
+        }
+        let want = Self::tmdb_cache_key(key);
+        if want.is_empty() {
+            return None;
+        }
+        self.tmdb_series_cache
+            .iter()
+            .find(|(k, _)| Self::tmdb_cache_key(k.as_str()) == want)
+            .map(|(_, info)| info)
+            .or_else(|| {
+                self.tmdb_series_cache
+                    .values()
+                    .find(|info| Self::tmdb_cache_key(&info.name) == want)
+            })
     }
 
     pub fn ensure_this_pc_tabs(&mut self) {
@@ -1227,11 +1404,6 @@ impl ShellState {
         if item.is_missing {
             return false;
         }
-        let is_remote =
-            item.file_path.starts_with("http://") || item.file_path.starts_with("https://");
-        if !is_remote && item.size_bytes < 100 * 1024 * 1024 && item.series_id.is_none() {
-            return false;
-        }
         let low = item.file_path.to_lowercase();
         if low.contains("$recycle.bin") || low.contains(".trash") {
             return false;
@@ -1253,7 +1425,8 @@ impl ShellState {
                 continue;
             }
             let norm_path = item.file_path.replace('/', "\\").to_lowercase();
-            let fp_key = if item.fingerprint.is_empty() {
+            let remote = item.file_path.starts_with("http://") || item.file_path.starts_with("https://");
+            let fp_key = if !remote || item.fingerprint.is_empty() {
                 norm_path.clone()
             } else {
                 item.fingerprint.clone()
@@ -1321,7 +1494,7 @@ mod tests {
     }
 
     #[test]
-    fn located_series_episodes_under_100mb_remain_visible() {
+    fn small_videos_remain_visible_with_and_without_series_metadata() {
         let state = ShellState::new();
         let mut small_unlinked = valor_core::models::MediaItem {
             id: "1".into(),
@@ -1342,7 +1515,7 @@ mod tests {
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
-        assert!(!state.is_item_visible(&small_unlinked));
+        assert!(state.is_item_visible(&small_unlinked));
         small_unlinked.series_id = Some("trinity".into());
         small_unlinked.season_number = Some(1);
         small_unlinked.episode_number = Some(2);

@@ -15,6 +15,11 @@ version = "0.1.0"
 edition = "2021"
 license = "MIT"
 
+# Apple Silicon (aarch64-apple-darwin): native NEON is already on for arm64;
+# this keeps release binaries small and codegen predictable across platforms.
+# macOS framework link flags are emitted by crates/valor-app/build.rs
+# (Metal/OpenGL/CoreFoundation) — NOT here (`rustflags` under [target] in
+# Cargo.toml would be invalid; that key belongs in .cargo/config.toml).
 [profile.release]
 opt-level = 3
 lto = "thin"

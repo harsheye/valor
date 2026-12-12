@@ -1,7 +1,11 @@
 
+pub const MAX_VOLUME: f64 = 200.0;
+
 pub mod audio_graph;
+pub mod preview;
 pub mod queue;
 pub mod service;
+pub use preview::{HeroPreviewService, PreviewBridge};
 pub use service::PlayerService;
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +36,8 @@ pub struct PlayerSnapshot {
     pub duration_secs: f64,
     pub volume: f64,
     pub muted: bool,
+    /// Live output level (0.0-1.0) sampled from mpv's `audio-1024` meter.
+    pub audio_peak: f32,
     pub speed: f64,
     pub queue: Vec<PlayerQueueEntry>,
     pub queue_index: usize,
@@ -53,6 +59,42 @@ pub struct PlayerSnapshot {
     pub file_size_bytes: u64,
     pub audio_devices: Vec<PlayerAudioDevice>,
     pub audio_device: String,
+    /// Media-time offset of this stream's own time 0. Non-zero only for
+    /// transcoded sessions that began mid-file server-side (Valor Share
+    /// `?t=` / HLS segment cache). Snapshot positions are always media
+    /// times (offset + mpv time-pos); duration likewise.
+    pub start_offset_secs: f64,
+    /// True when the active path is a server-transcoded (unseekable pipe /
+    /// HLS-start) stream: client seeks must reopen at the target time
+    /// instead of mpv-seeking a pipe.
+    pub server_started_stream: bool,
+    /// Bandwidth estimate for `auto` quality (kbps); 0 = unknown.
+    pub measured_bw_kbps: u32,
+    /// Desired stream quality token parsed from the active Valor Share
+    /// stream URL (`auto`, `1080p`, `720p`, `480p`, `360p`, `original`).
+    /// Empty for local files. The Netflix player defaults remote streams
+    /// to `auto` and the player core re-evaluates the ladder as measured
+    /// throughput changes.
+    pub active_quality: String,
+    /// Concrete height the server is expected to deliver right now for
+    /// Auto mode (0 = unknown / original). Manual modes mirror their token.
+    pub auto_quality_height: u32,
+    /// Human-friendly text for the last load/playback failure (set when
+    /// `state == Error`). Raw mpv codes (e.g. "mpv error -13") are folded
+    /// into detail text by `service::friendly_load_error`, never shown raw.
+    pub error_message: Option<String>,
+    /// Automatic recovery attempts made for the current path (0 = none).
+    pub retry_count: u8,
+    /// True while an automatic retry is pending/in flight. UIs show
+    /// "Retrying…" instead of a dead error card during this window.
+    pub retry_in_progress: bool,
+    /// Next automatic retry instant (epoch millis); 0 = no retry scheduled.
+    pub next_retry_at_ms: u64,
+    /// True while a user skip/seek is in its Netflix-style transition:
+    /// the target is committed, the pipeline is caching it, and playback
+    /// resumes (with the black fade lifting) once it is ready. UIs use
+    /// this to hold the target position and show the transition state.
+    pub seek_in_progress: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -99,6 +141,10 @@ pub enum PlayerCommand {
         start_index: usize,
         start_position_secs: f64,
         origin: OpenOrigin,
+        /// True when the URL/path already begins at `start_position_secs`
+        /// server-side (Valor Share `?t=` transcoded start): mpv must NOT
+        /// seek on FileLoaded, and snapshot times carry this offset.
+        server_started: bool,
     },
     Play {
         token: u64,
@@ -128,6 +174,19 @@ pub enum PlayerCommand {
         exact: bool,
     },
     SeekRel {
+        token: u64,
+        seconds: f64,
+    },
+    /// Netflix-style skip: plays a short "pause → seek → cache → resume"
+    /// transition under a black fade instead of jumping straight to the
+    /// target. Used by skip buttons, skip-intro/outro prompts and the
+    /// keyboard skip keys. Scrubbing keeps plain `Seek`/`SeekRel`.
+    Skip {
+        token: u64,
+        seconds: f64,
+        exact: bool,
+    },
+    SkipRel {
         token: u64,
         seconds: f64,
     },
@@ -281,6 +340,12 @@ pub enum PlayerCommand {
         default_sub_lang: String,
         subtitles_enabled: bool,
         audio_device: String,
+    },
+    /// Retry the current item after a load/playback failure. Resets the
+    /// automatic-retry budget so a manual retry gets a fresh set of tries.
+    /// `token` may be 0 to apply regardless of the active token.
+    Retry {
+        token: u64,
     },
     Shutdown,
 }

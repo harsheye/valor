@@ -52,9 +52,14 @@ fn default_library_view_mode() -> String {
 #[serde(default)]
 pub struct CastPreferences {
     pub max_height: u32,
+    /// Optional explicit upscale target (0 = never upscale server-side;
+    /// receiver/TV scaling is preferred). Capped at 2× source in planner.
+    pub upscale_height: u32,
     pub max_bitrate_mbps: u32,
     pub preferred_encoder: String,
     pub force_software_encode: bool,
+    /// false (default) = "auto": HDR passthrough to HDR-capable screens,
+    /// tonemap only for SDR-only targets. true = always force SDR.
     pub force_sdr: bool,
     pub always_burn_subtitles: bool,
     pub burned_subtitle_background: bool,
@@ -66,7 +71,8 @@ pub struct CastPreferences {
 impl Default for CastPreferences {
     fn default() -> Self {
         Self {
-            max_height: 1080,
+            max_height: 720,
+            upscale_height: 0,
             max_bitrate_mbps: 0,
             preferred_encoder: "auto".to_string(),
             force_software_encode: false,
@@ -258,6 +264,8 @@ pub struct ValorShareSettings {
     pub max_stream_bitrate_mbps: u32,
     #[serde(default = "default_auto_str")]
     pub stream_encoder: String,
+    #[serde(default = "default_hls_str")]
+    pub stream_method: String,
     #[serde(default)]
     pub stream_force_sdr: bool,
     #[serde(default)]
@@ -273,6 +281,10 @@ fn default_auto_str() -> String {
     "auto".to_string()
 }
 
+fn default_hls_str() -> String {
+    "hls".to_string()
+}
+
 impl Default for ValorShareSettings {
     fn default() -> Self {
         Self {
@@ -286,6 +298,7 @@ impl Default for ValorShareSettings {
             max_stream_height: 0,
             max_stream_bitrate_mbps: 0,
             stream_encoder: default_auto_str(),
+            stream_method: default_hls_str(),
             stream_force_sdr: false,
             stream_force_stereo: false,
             stream_normalize_loudness: false,

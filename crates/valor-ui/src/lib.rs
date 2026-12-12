@@ -5,6 +5,7 @@ pub mod cnx_player;
 pub mod cnx_theme;
 pub mod components;
 pub mod design_tokens;
+pub mod hero_preview;
 pub mod history;
 pub mod icons;
 pub mod layout;

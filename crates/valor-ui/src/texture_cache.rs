@@ -127,7 +127,10 @@ impl LruTextureCache {
         if pumped {
             ctx.request_repaint();
         } else if more_waiting {
-            ctx.request_repaint_after(Duration::from_millis(8));
+            // 8ms here meant texture uploads could re-enter the frame loop
+            // almost immediately, starving input handling. 16ms aligns with
+            // vsync and still drains the queue promptly.
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 
@@ -169,7 +172,7 @@ impl LruTextureCache {
             }
             return;
         }
-        while st.queue.len() >= 192 {
+        while st.queue.len() >= 512 {
             if let Some((old_fp, _)) = st.queue.pop_back() {
                 st.queued_keys.remove(&old_fp);
             }

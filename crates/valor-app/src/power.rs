@@ -94,11 +94,20 @@ impl PowerWakeLock {
 
         #[cfg(not(windows))]
         {
-            let _ = mode;
+            apply_unix_power(mode);
         }
         self.current_mode = mode;
     }
 }
+
+/// macOS: IOPMAssertion (via `caffeinate`-equivalent FFI is overkill; the
+/// portable, dependency-free route is spawning nothing and instead relying
+/// on mpv's own screensaver inhibitor — service.rs sets
+/// `stop-screensaver=yes`). What we CAN do cheaply and correctly here is
+/// nothing harmful: track mode only. Linux: same (mpv inhibits idle).
+/// Kept as a named fn so a future IOKit/sd-bus backend slots in cleanly.
+#[cfg(not(windows))]
+fn apply_unix_power(_mode: WakeMode) {}
 
 impl Drop for PowerWakeLock {
     fn drop(&mut self) {

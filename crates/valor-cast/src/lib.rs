@@ -1,15 +1,19 @@
 
+pub mod color;
 pub mod discovery;
 pub mod manager;
 pub mod probe;
 pub mod protocols;
 pub mod server;
+pub mod torrent;
 pub mod transcode;
 
 pub use discovery::{discover_lan_devices, local_ipv4_for_lan, manual_device, CastDevice, CastProtocol};
 pub use manager::CastManager;
 pub use probe::{find_binary, probe_media, SourceProbe};
 pub use transcode::{plan_cast_route, probe_available_encoders, AvailableEncoders, CastPlan};
+pub use transcode::HlsTranscodeSession;
+pub use torrent::{classify_source, PlaySourceKind, TorrentProgress, TorrentStreamer};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

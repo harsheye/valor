@@ -88,6 +88,10 @@ pub struct PlayerController<'a> {
     pub active_subtitle: Option<i64>,
     pub cues: String,
     pub buffering: bool,
+    /// Live output level in 0.0-1.0 (0 when paused/muted/no audio).
+    pub audio_peak: f32,
+    /// True when audio is actually playing (not paused, muted, or silent).
+    pub audio_active: bool,
 
     events: Vec<PlayerEvent>,
     snapshot: &'a PlayerSnapshot,
@@ -159,6 +163,8 @@ impl<'a> PlayerController<'a> {
         ) || ui_state.is_seeking;
 
         let finished = matches!(snapshot.state, PlaybackState::Finished | PlaybackState::Ending);
+        let audio_peak = snapshot.audio_peak.clamp(0.0, 1.0);
+        let audio_active = playing && !muted && audio_peak > 0.004;
         let events = ui_state.controller_events.poll(
             current_time,
             finished,
@@ -185,6 +191,8 @@ impl<'a> PlayerController<'a> {
             active_subtitle,
             cues,
             buffering,
+            audio_peak,
+            audio_active,
             events,
             snapshot,
             tokens,
@@ -232,16 +240,38 @@ impl<'a> PlayerController<'a> {
     }
 
     pub fn skip(&mut self, delta: f64) {
-        (self.command_sender)(PlayerCommand::SeekRel {
+        (self.command_sender)(PlayerCommand::SkipRel {
             token: self.snapshot.token,
             seconds: delta,
+        });
+    }
+
+    /// Netflix-style skip to an absolute position: short black fade,
+    /// jump, wait for the target to cache, resume. Prefer this over
+    /// `seek` for skip buttons / skip-intro prompts (scrubbing keeps
+    /// `seek`).
+    pub fn skip_to(&mut self, t: f64, exact: bool) {
+        let (duration, current, token) = (self.duration, self.current_time, self.snapshot.token);
+        let clamped = if duration > 0.0 {
+            t.clamp(0.0, duration)
+        } else {
+            t.max(0.0)
+        };
+        let forward = clamped >= current;
+        self.ui_state.skip_transition =
+            Some(crate::player_ui::SkipTransitionState::new(clamped, forward));
+        self.ui_state.seek_hold = Some((clamped, std::time::Instant::now()));
+        (self.command_sender)(PlayerCommand::Skip {
+            token,
+            seconds: clamped,
+            exact,
         });
     }
 
     pub fn set_volume(&mut self, volume: f64) {
         (self.command_sender)(PlayerCommand::SetVolume {
             token: self.snapshot.token,
-            volume: volume.clamp(0.0, 100.0),
+            volume: volume.clamp(0.0, valor_player::MAX_VOLUME),
         });
     }
 
@@ -283,6 +313,21 @@ impl<'a> PlayerController<'a> {
     }
 
     pub fn play_item(&mut self, id: &str) {
+        // Never queue a TMDB-only episode: it is listed in the panel
+        // (greyed out) but has no local file / server stream to open.
+        if id.trim().is_empty() {
+            return;
+        }
+        if let Some(series) = self.ui_state.series_data.as_ref() {
+            let target_norm = id.replace('\\', "/").to_ascii_lowercase();
+            let known_unavailable = series.seasons.iter().flat_map(|s| &s.episodes).any(|ep| {
+                !ep.is_available
+                    && ep.id.replace('\\', "/").to_ascii_lowercase() == target_norm
+            });
+            if known_unavailable {
+                return;
+            }
+        }
         let target_norm = id.replace('\\', "/").to_ascii_lowercase();
         if let Some(idx) = self.snapshot.queue.iter().position(|q| {
             q.path
@@ -309,6 +354,12 @@ impl<'a> PlayerController<'a> {
             }
         }
         (self.command_sender)(PlayerCommand::Next {
+            token: self.snapshot.token,
+        });
+    }
+
+    pub fn prev(&mut self) {
+        (self.command_sender)(PlayerCommand::Prev {
             token: self.snapshot.token,
         });
     }
@@ -354,6 +405,10 @@ impl<'a> PlayerController<'a> {
 
     pub fn split_for_legacy(&mut self) -> (&PlayerSnapshot, &ShellTokens, &mut PlayerUiState) {
         (self.snapshot, self.tokens, self.ui_state)
+    }
+
+    pub fn show_window_actions(&mut self, ui: &egui::Ui, rect: egui::Rect) {
+        crate::cnx_player::show_window_actions(ui, rect, self.ui_state, &mut self.action);
     }
 
     pub fn action_mut(&mut self) -> &mut PlayerUiAction {

@@ -6,7 +6,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Id, Order, Pos2, Rect, ScrollArea, Sense,
     Shape, Stroke, StrokeKind, Ui, Vec2,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use valor_player::PlayerTrack;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,7 @@ pub struct CinemaState {
     pub panel_pinned: bool,
     pub panel_hover_leave_at: Option<Instant>,
     pub season_picker_open: bool,
+    pub selected_episode: Option<String>,
     pub selected_season: Option<u32>,
     pub scroll_current_ep_into_view: bool,
     pub volume_popup_open: bool,
@@ -37,10 +38,18 @@ pub struct CinemaState {
     pub is_dragging_seek: bool,
     pub seek_preview_time: Option<f64>,
     pub seek_hold: Option<(f64, Instant)>,
-    pub seek_edge_anim: Option<(bool, f64, Instant)>,
+    pub panel_hover: Option<(CinemaPanel, Instant)>,
     pub volume_osd_until: Option<Instant>,
     pub volume_osd_value: Option<(f64, bool)>,
     pub report_toast_until: Option<Instant>,
+    /// Last frame's panel identity, used to animate fade/slide on open.
+    pub panel_anim_last_shown: Option<CinemaPanel>,
+    /// Timestamp when the current panel last changed (open/switch).
+    pub panel_anim_changed_at: Option<Instant>,
+    /// Timestamp when the panel started closing (fade-out running).
+    pub panel_anim_closing_at: Option<Instant>,
+    /// Smoothed audio peaks (small/mid/large lanes) for the equalizer.
+    pub eq_peaks: [f32; 3],
 }
 
 impl Default for CinemaState {
@@ -50,6 +59,7 @@ impl Default for CinemaState {
             panel_pinned: false,
             panel_hover_leave_at: None,
             season_picker_open: false,
+            selected_episode: None,
             selected_season: None,
             scroll_current_ep_into_view: false,
             volume_popup_open: false,
@@ -64,12 +74,71 @@ impl Default for CinemaState {
             is_dragging_seek: false,
             seek_preview_time: None,
             seek_hold: None,
-            seek_edge_anim: None,
+            panel_hover: None,
             volume_osd_until: None,
             volume_osd_value: None,
             report_toast_until: None,
+            panel_anim_last_shown: None,
+            panel_anim_changed_at: None,
+            panel_anim_closing_at: None,
+            eq_peaks: [0.0; 3],
         }
     }
+}
+
+pub fn panel_open_amount(
+    ctx: &egui::Context,
+    state: &mut CinemaState,
+    panel: CinemaPanel,
+    prefers_reduced: bool,
+) -> f32 {
+    if state.panel_anim_last_shown != Some(panel) {
+        state.panel_anim_last_shown = Some(panel);
+        state.panel_anim_changed_at = Some(Instant::now());
+        state.panel_anim_closing_at = None;
+    }
+    if prefers_reduced {
+        return 1.0;
+    }
+    if let Some(close_at) = state.panel_anim_closing_at {
+        let t = close_at.elapsed().as_secs_f32() / 0.18;
+        if t < 1.0 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            return (1.0 - ease_out_cubic(t)).clamp(0.0, 1.0);
+        }
+        return 0.0;
+    }
+    let open_at = state.panel_anim_changed_at.unwrap_or_else(Instant::now);
+    let t = open_at.elapsed().as_secs_f32() / 0.22;
+    if t < 1.0 {
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+    ease_out_cubic(t.clamp(0.0, 1.0))
+}
+
+pub fn begin_panel_close(state: &mut CinemaState) {
+    if state.panel_anim_closing_at.is_none() {
+        state.panel_anim_closing_at = Some(Instant::now());
+    }
+    state.active_panel = None;
+    state.panel_pinned = false;
+}
+
+pub fn panel_is_finished_closing(state: &CinemaState) -> bool {
+    state
+        .panel_anim_closing_at
+        .map(|t| t.elapsed() >= Duration::from_millis(180))
+        .unwrap_or(false)
+}
+
+pub fn fade_color(c: Color32, alpha: f32) -> Color32 {
+    let a = (c.a() as f32 * alpha.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
 }
 
 pub fn apply_dark_scrollbar_style(ui: &mut Ui, tk: &CinemaTokens) {
@@ -104,16 +173,23 @@ pub fn accessible_button(
     resp
 }
 
+pub fn panel_rect_with_anim(base_rect: Rect, anim: f32, tk: &CinemaTokens) -> Rect {
+    let dy = (1.0 - anim.clamp(0.0, 1.0)) * tk.px(18.0);
+    base_rect.translate(egui::Vec2::new(0.0, dy))
+}
+
 pub fn render_next_episode_panel(
     ctx: &egui::Context,
     win_rect: Rect,
     tk: &CinemaTokens,
     next_ep: &EpisodeInfo,
+    queue_fallback: bool,
     countdown_progress: f32,
     controller: &mut PlayerController<'_>,
     state: &mut CinemaState,
+    anim: f32,
 ) -> Rect {
-    let panel_rect = Rect::from_min_size(
+    let base_rect = Rect::from_min_size(
         Pos2::new(
             (win_rect.right() - tk.next_ep_right - tk.next_ep_w).max(win_rect.left() + tk.px(16.0)),
             (win_rect.bottom() - tk.panel_bottom_anchor - tk.next_ep_h).max(win_rect.top() + tk.px(16.0)),
@@ -123,55 +199,77 @@ pub fn render_next_episode_panel(
             tk.next_ep_h.min(win_rect.height() - tk.px(132.0)),
         ),
     );
+    let panel_rect = panel_rect_with_anim(base_rect, anim, tk);
 
     egui::Area::new(Id::new("cinema_panel_next_ep"))
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
         .show(ctx, |ui| {
             ui.set_clip_rect(panel_rect);
-            let p = ui.painter();
-            p.rect_filled(panel_rect, tk.panel_radius, tk.panel_bg);
+            let bg = fade_color(tk.panel_bg, anim);
+            let body_bg = fade_color(tk.body_bg, anim);
+            let fg = fade_color(tk.text_primary, anim);
+            let fg2 = fade_color(tk.text_secondary, anim);
+            let accent = fade_color(tk.accent, anim);
+            ui.painter().rect_filled(panel_rect, tk.panel_radius, bg);
 
             let header_rect = Rect::from_min_size(
                 panel_rect.min,
                 Vec2::new(panel_rect.width(), tk.next_ep_header_h.min(panel_rect.height() * 0.35)),
             );
-            p.text(
+            ui.painter().text(
                 Pos2::new(header_rect.left() + tk.px(28.0), header_rect.center().y),
                 Align2::LEFT_CENTER,
                 "Next Episode",
                 FontId::proportional(tk.px(36.0)),
-                tk.text_primary,
+                fg,
             );
+            // Close affordance so the hover card is dismissable without Esc.
+            let close_rect = Rect::from_min_size(
+                Pos2::new(header_rect.right() - tk.px(56.0), header_rect.top() + tk.px(14.0)),
+                Vec2::splat(tk.px(44.0)),
+            );
+            // Register the button before re-borrowing the painter for the icon.
+            let close_resp = accessible_button(ui, close_rect, Id::new("cinema_next_ep_close"), "Dismiss next episode", tk);
+            draw_icon(ui.painter(), close_rect.center(), tk.px(26.0), tk.px(3.0), fg, CinemaIcon::Close);
+            if close_resp.clicked() {
+                let ep_id = next_ep.id.clone();
+                begin_panel_close(state);
+                let _ = ep_id;
+                state.next_ep_countdown_started = None;
+                return;
+            }
+
+            let p = ui.painter();
 
             let body_rect = Rect::from_min_max(
                 Pos2::new(panel_rect.left(), header_rect.bottom()),
                 panel_rect.max,
             );
-            p.rect_filled(body_rect, tk.panel_radius, tk.body_bg);
+            p.rect_filled(body_rect, tk.panel_radius, body_bg);
 
             let pad = tk.px(28.0);
             let thumb_rect = Rect::from_min_size(
                 Pos2::new(body_rect.left() + pad, body_rect.center().y - tk.next_ep_thumb_h * 0.5),
                 Vec2::new(tk.next_ep_thumb_w, tk.next_ep_thumb_h),
             );
-            p.rect_filled(thumb_rect, CornerRadius::ZERO, Color32::from_rgb(0x22, 0x22, 0x22));
+            p.rect_filled(thumb_rect, CornerRadius::ZERO, fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim));
             if let Some(tex_id) = controller.ui_state().episode_thumbnails.get(&next_ep.id).copied() {
                 p.image(
                     tex_id,
                     thumb_rect,
                     Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                    Color32::WHITE,
+                    fade_color(Color32::WHITE, anim),
                 );
             }
 
             let play_center = thumb_rect.center();
             let play_r = tk.next_ep_play_d * 0.5;
-            p.circle_filled(play_center, play_r, Color32::from_rgba_unmultiplied(0, 0, 0, 175));
+            p.circle_filled(play_center, play_r, fade_color(Color32::from_rgba_unmultiplied(0, 0, 0, 175), anim));
             p.circle_stroke(
                 play_center,
                 play_r,
-                Stroke::new(tk.px(4.0), Color32::from_rgba_unmultiplied(255, 255, 255, 90)),
+                Stroke::new(tk.px(4.0), fade_color(Color32::from_rgba_unmultiplied(255, 255, 255, 90), anim)),
             );
             let fill_frac = countdown_progress.clamp(0.0, 1.0);
             if fill_frac > 0.01 {
@@ -184,9 +282,9 @@ pub fn render_next_episode_panel(
                         Pos2::new(play_center.x + play_r * a.cos(), play_center.y + play_r * a.sin())
                     })
                     .collect();
-                p.add(Shape::line(pts, Stroke::new(tk.px(5.0), tk.accent)));
+                p.add(Shape::line(pts, Stroke::new(tk.px(5.0), accent)));
             }
-            draw_icon(p, play_center, tk.px(42.0), tk.px(3.0), tk.text_primary, CinemaIcon::Play);
+            draw_icon(p, play_center, tk.px(42.0), tk.px(3.0), fg, CinemaIcon::Play);
 
             let text_left = thumb_rect.right() + tk.px(24.0);
             let text_w = (body_rect.right() - pad - text_left).max(tk.px(80.0));
@@ -194,26 +292,26 @@ pub fn render_next_episode_panel(
             let title_galley = p.layout(
                 title_str,
                 FontId::proportional(tk.px(26.0)),
-                tk.text_primary,
+                fg,
                 text_w,
             );
             let title_pos = Pos2::new(text_left, thumb_rect.top() + tk.px(8.0));
-            p.galley(title_pos, title_galley.clone(), tk.text_primary);
+            p.galley(title_pos, title_galley.clone(), fg);
 
             if !next_ep.description.trim().is_empty() {
                 let desc_pos = Pos2::new(text_left, title_pos.y + title_galley.size().y + tk.px(14.0));
                 let desc_galley = p.layout(
                     next_ep.description.clone(),
                     FontId::proportional(tk.px(22.0)),
-                    tk.text_secondary,
+                    fg2,
                     text_w,
                 );
-                p.galley(desc_pos, desc_galley, tk.text_secondary);
+                p.galley(desc_pos, desc_galley, fg2);
             }
 
             let resp = accessible_button(
                 ui,
-                body_rect,
+                Rect::from_center_size(play_center, Vec2::splat(play_r * 2.0)),
                 Id::new("cinema_next_ep_play_btn"),
                 &format!("Play next episode: {}", next_ep.title),
                 tk,
@@ -222,11 +320,53 @@ pub fn render_next_episode_panel(
                 let ep_id = next_ep.id.clone();
                 state.active_panel = None;
                 state.next_ep_countdown_started = None;
-                controller.play_item(&ep_id);
+                if queue_fallback {
+                    controller.next();
+                } else {
+                    controller.play_item(&ep_id);
+                }
             }
         });
 
     panel_rect
+}
+
+/// Netflix-style 3-lane equalizer driven by the live output peak.
+/// `peaks` are smoothed (fast attack, slow release) so the lanes bounce
+/// with the actual sound instead of a fixed sine loop.
+pub fn draw_now_playing_bars(
+    painter: &egui::Painter,
+    peaks: &mut [f32; 3],
+    center: Pos2,
+    tk: &CinemaTokens,
+    peak: f32,
+    active: bool,
+    prefers_reduced: bool,
+    anim: f32,
+) {
+    let lane_factors = [0.55f32, 1.0f32, 0.75f32];
+    let max_h = tk.px(20.0);
+    let min_h = tk.px(3.0);
+    let target_global = if active { peak.clamp(0.0, 1.0) } else { 0.0 };
+    for b in 0..3 {
+        let target = (min_h + (max_h - min_h) * target_global * lane_factors[b]).max(tk.px(2.0));
+        let cur = peaks[b];
+        // Fast attack so loud hits register, gentle release so bars fall naturally.
+        let next = if prefers_reduced || target > cur {
+            if prefers_reduced { target } else { cur + (target - cur) * 0.65 }
+        } else {
+            cur + (target - cur) * 0.18
+        };
+        peaks[b] = next;
+        let bar_h = next.max(min_h);
+        let bar_w = tk.px(4.0);
+        let x = center.x + b as f32 * tk.px(7.0) - tk.px(7.0);
+        let bar = Rect::from_min_size(
+            Pos2::new(x, center.y - bar_h * 0.5),
+            Vec2::new(bar_w, bar_h),
+        );
+        painter.rect_filled(bar, 0.0, fade_color(tk.accent, anim));
+    }
 }
 
 pub fn render_episodes_panel(
@@ -236,19 +376,24 @@ pub fn render_episodes_panel(
     series: &SeriesData,
     controller: &mut PlayerController<'_>,
     state: &mut CinemaState,
+    anim: f32,
 ) -> Rect {
     let panel_w = tk.episodes_w.min(win_rect.width());
     let panel_h = tk.episodes_h.min(win_rect.height() - tk.panel_bottom_anchor - tk.px(16.0)).max(tk.px(240.0));
-    let panel_rect = Rect::from_min_size(
+    let base_rect = Rect::from_min_size(
         Pos2::new(
             win_rect.right() - panel_w,
             win_rect.bottom() - tk.panel_bottom_anchor - panel_h,
         ),
         Vec2::new(panel_w, panel_h),
     );
+    let panel_rect = panel_rect_with_anim(base_rect, anim, tk);
 
     let active_season_num = state.selected_season.unwrap_or(series.current_season);
     let prefers_reduced = controller.ui_state().prefers_reduced_motion;
+    let audio_peak = controller.audio_peak;
+    let audio_active = controller.audio_active;
+    let mut eq_peaks = state.eq_peaks;
 
     egui::Area::new(Id::new("cinema_panel_episodes"))
         .order(Order::Foreground)
@@ -256,7 +401,10 @@ pub fn render_episodes_panel(
         .show(ctx, |ui| {
             ui.set_clip_rect(panel_rect);
             apply_dark_scrollbar_style(ui, tk);
-            ui.painter().rect_filled(panel_rect, tk.panel_radius, tk.panel_bg);
+            let fg = fade_color(tk.text_primary, anim);
+            let fg2 = fade_color(tk.text_secondary, anim);
+            let hover_bg = fade_color(tk.hover_bg, anim);
+            ui.painter().rect_filled(panel_rect, tk.panel_radius, fade_color(tk.panel_bg, anim));
 
             let multi_season = series.seasons.len() > 1;
             let header_rect = Rect::from_min_size(
@@ -339,14 +487,17 @@ pub fn render_episodes_panel(
             );
 
             let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+            child_ui.set_clip_rect(content_rect);
             ScrollArea::vertical()
-                .id_salt("cinema_episodes_scroll")
+                .id_salt(("cinema_episodes_scroll", active_season_num, state.season_picker_open))
+                .max_height(content_rect.height())
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .auto_shrink([false, false])
                 .show(&mut child_ui, |ui| {
                     if state.season_picker_open {
                         for season in &series.seasons {
                             let (row_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(content_rect.width(), tk.season_row_h),
+                                Vec2::new(ui.available_width(), tk.season_row_h),
                                 Sense::click(),
                             );
                             resp.widget_info(|| {
@@ -395,35 +546,45 @@ pub fn render_episodes_panel(
                         .or_else(|| series.seasons.first())
                     {
                         for ep in &season.episodes {
-                            let row_h = if ep.is_current {
+                            // Episodes known only from TMDB (not on disk /
+                            // not on the connected server) are listed but
+                            // greyed out and non-playable.
+                            let unavailable = !ep.is_available && !ep.is_current;
+                            let selected = state.selected_episode.as_ref().map_or(ep.is_current, |id| id == &ep.id);
+                            let row_h = if selected {
                                 tk.episodes_expanded_h
                             } else {
                                 tk.episodes_row_h
                             };
                             let (row_rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(content_rect.width(), row_h),
-                                Sense::click(),
+                                Vec2::new(ui.available_width(), row_h),
+                                if unavailable { Sense::hover() } else { Sense::click() },
                             );
                             resp.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
-                                    true,
+                                    !unavailable,
                                     &format!("Episode {}: {}", ep.number, ep.title),
                                 )
                             });
 
-                            if ep.is_current && state.scroll_current_ep_into_view {
+                            if selected && state.scroll_current_ep_into_view {
                                 resp.scroll_to_me(Some(Align::Center));
                                 state.scroll_current_ep_into_view = false;
                             }
 
-                            if ep.is_current {
-                                ui.painter().rect_filled(row_rect, tk.panel_radius, tk.body_bg);
-                                ui.painter().rect_stroke(
-                                    row_rect.shrink(tk.px(1.5)),
-                                    tk.panel_radius,
-                                    Stroke::new(tk.px(3.0), tk.outline_white),
-                                    StrokeKind::Inside,
+                            if selected {
+                                // Netflix: current episode gets a solid panel, a
+                                // left white rail, and a dimmed thumbnail with
+                                // live equalizer + "Now Playing".
+                                ui.painter().rect_filled(row_rect, tk.panel_radius, fade_color(tk.body_bg, anim));
+                                ui.painter().rect_filled(
+                                    Rect::from_min_size(
+                                        Pos2::new(row_rect.left(), row_rect.top()),
+                                        Vec2::new(tk.px(4.0), row_rect.height()),
+                                    ),
+                                    0.0,
+                                    fade_color(tk.accent, anim),
                                 );
 
                                 let title_y = row_rect.top() + tk.px(34.0);
@@ -432,7 +593,7 @@ pub fn render_episodes_panel(
                                     Align2::LEFT_CENTER,
                                     format!("{}   {}", ep.number, ep.title),
                                     FontId::proportional(tk.px(26.0)),
-                                    tk.text_primary,
+                                    fg,
                                 );
 
                                 let thumb_rect = Rect::from_min_size(
@@ -442,7 +603,7 @@ pub fn render_episodes_panel(
                                 ui.painter().rect_filled(
                                     thumb_rect,
                                     CornerRadius::ZERO,
-                                    Color32::from_rgb(0x22, 0x22, 0x22),
+                                    fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim),
                                 );
                                 if let Some(tex_id) =
                                     controller.ui_state().episode_thumbnails.get(&ep.id).copied()
@@ -451,53 +612,59 @@ pub fn render_episodes_panel(
                                         tex_id,
                                         thumb_rect,
                                         Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::WHITE,
+                                        fade_color(Color32::WHITE, anim),
                                     );
                                 }
-                                // Blackish backdrop over the thumbnail with centered equalizer + "Now Playing"
+                                // Dim the current thumbnail; the live lanes sit on top.
                                 ui.painter().rect_filled(
                                     thumb_rect,
                                     CornerRadius::ZERO,
-                                    Color32::from_rgba_unmultiplied(0, 0, 0, 145),
+                                    fade_color(Color32::from_rgba_unmultiplied(0, 0, 0, 150), anim),
                                 );
-                                let t = if prefers_reduced {
-                                    0.5
-                                } else {
-                                    ctx.input(|i| i.time) as f32
-                                };
-                                let label_font = FontId::proportional(tk.px(20.0));
-                                let label_galley = ui.painter().layout_no_wrap(
-                                    "Now Playing".to_string(),
-                                    label_font,
-                                    tk.text_primary,
-                                );
-                                let eq_total_w = tk.px(22.0);
-                                let gap = tk.px(10.0);
-                                let total_w = eq_total_w + gap + label_galley.size().x;
-                                let start_x = thumb_rect.center().x - total_w * 0.5;
-                                let eq_base_y = thumb_rect.center().y + tk.px(9.0);
-                                for b in 0..3 {
-                                    let phase = t * 6.0 + b as f32 * 1.4;
-                                    let h_frac = if prefers_reduced {
-                                        0.6
-                                    } else {
-                                        0.35 + 0.65 * (phase.sin() * 0.5 + 0.5)
-                                    };
-                                    let bar_h = tk.px(18.0) * h_frac;
-                                    let bar = Rect::from_min_size(
-                                        Pos2::new(start_x + b as f32 * tk.px(7.0), eq_base_y - bar_h),
-                                        Vec2::new(tk.px(4.0), bar_h),
+                                if ep.is_current {
+                                    let label_galley = ui.painter().layout_no_wrap(
+                                        "Now Playing".to_string(),
+                                        FontId::proportional(tk.px(20.0)),
+                                        fg,
                                     );
-                                    ui.painter().rect_filled(bar, 0.0, tk.accent);
+                                    let eq_total_w = tk.px(22.0);
+                                    let gap = tk.px(10.0);
+                                    let total_w = eq_total_w + gap + label_galley.size().x;
+                                    let start_x = thumb_rect.center().x - total_w * 0.5;
+                                    let eq_center = Pos2::new(start_x + eq_total_w * 0.5, thumb_rect.center().y);
+                                    // Audio-reactive lanes.
+                                    draw_now_playing_bars(
+                                        ui.painter(),
+                                        &mut eq_peaks,
+                                        eq_center,
+                                        tk,
+                                        audio_peak,
+                                        audio_active,
+                                        prefers_reduced,
+                                        anim,
+                                    );
+                                    if audio_active && !prefers_reduced {
+                                        ctx.request_repaint_after(Duration::from_millis(33));
+                                    }
+                                    ui.painter().galley(
+                                        Pos2::new(
+                                            start_x + eq_total_w + gap,
+                                            thumb_rect.center().y - label_galley.size().y * 0.5,
+                                        ),
+                                        label_galley,
+                                        fg,
+                                    );
+                                } else {
+                                    let center = thumb_rect.center();
+                                    let size = tk.px(56.0);
+                                    ui.painter().circle_filled(center, size * 0.5, fade_color(Color32::BLACK, anim));
+                                    draw_icon(ui.painter(), center, tk.px(30.0), tk.px(2.0), fg, CinemaIcon::Play);
+                                    if accessible_button(ui, Rect::from_center_size(center, Vec2::splat(size)),
+                                        resp.id.with("play"), &format!("Play episode {}", ep.number), tk).clicked() {
+                                        begin_panel_close(state);
+                                        controller.play_item(&ep.id);
+                                    }
                                 }
-                                ui.painter().galley(
-                                    Pos2::new(
-                                        start_x + eq_total_w + gap,
-                                        thumb_rect.center().y - label_galley.size().y * 0.5,
-                                    ),
-                                    label_galley,
-                                    tk.text_primary,
-                                );
 
                                 let desc_left = thumb_rect.right() + tk.px(24.0);
                                 let desc_w = (row_rect.right() - tk.px(28.0) - desc_left).max(tk.px(80.0));
@@ -505,18 +672,37 @@ pub fn render_episodes_panel(
                                     let galley = ui.painter().layout(
                                         ep.description.clone(),
                                         FontId::proportional(tk.px(22.0)),
-                                        tk.text_secondary,
+                                        fg2,
                                         desc_w,
                                     );
                                     ui.painter().galley(
                                         Pos2::new(desc_left, thumb_rect.top()),
                                         galley,
-                                        tk.text_secondary,
+                                        fg2,
                                     );
                                 }
                             } else {
+                                if unavailable {
+                                    // Listed but not playable: muted text, no
+                                    // hover fill, no progress bar.
+                                    ui.painter().text(
+                                        Pos2::new(row_rect.left() + tk.px(28.0), row_rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        format!("{}   {}", ep.number, ep.title),
+                                        FontId::proportional(tk.px(26.0)),
+                                        fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
+                                    );
+                                    ui.painter().text(
+                                        Pos2::new(row_rect.right() - tk.px(28.0), row_rect.center().y),
+                                        Align2::RIGHT_CENTER,
+                                        "Not downloaded",
+                                        FontId::proportional(tk.px(18.0)),
+                                        fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
+                                    );
+                                    continue;
+                                }
                                 if resp.hovered() {
-                                    ui.painter().rect_filled(row_rect, tk.panel_radius, tk.hover_bg);
+                                    ui.painter().rect_filled(row_rect, tk.panel_radius, hover_bg);
                                 }
                                 let has_desc = !ep.description.trim().is_empty();
                                 let title_y = if has_desc {
@@ -529,7 +715,7 @@ pub fn render_episodes_panel(
                                     Align2::LEFT_CENTER,
                                     format!("{}   {}", ep.number, ep.title),
                                     FontId::proportional(tk.px(26.0)),
-                                    tk.text_primary,
+                                    fg,
                                 );
                                 if has_desc {
                                     let max_desc_w = (row_rect.width() - tk.px(250.0)).max(tk.px(100.0));
@@ -537,7 +723,7 @@ pub fn render_episodes_panel(
                                         ep.description.clone(),
                                         egui::TextFormat {
                                             font_id: FontId::proportional(tk.px(18.0)),
-                                            color: tk.text_secondary,
+                                            color: fg2,
                                             ..Default::default()
                                         },
                                     );
@@ -547,7 +733,7 @@ pub fn render_episodes_panel(
                                     ui.painter().galley(
                                         Pos2::new(row_rect.left() + tk.px(56.0), row_rect.center().y + tk.px(8.0)),
                                         galley,
-                                        tk.text_secondary,
+                                        fg2,
                                     );
                                 }
 
@@ -558,25 +744,25 @@ pub fn render_episodes_panel(
                                     ),
                                     Vec2::new(tk.episodes_progress_w, tk.episodes_progress_h),
                                 );
-                                ui.painter().rect_filled(prog_rect, 0.0, tk.track_bg);
+                                ui.painter().rect_filled(prog_rect, 0.0, fade_color(tk.track_bg, anim));
                                 if ep.watched_fraction > 0.0 {
                                     let fill_w = prog_rect.width() * ep.watched_fraction.clamp(0.0, 1.0);
                                     let fill_rect = Rect::from_min_size(
                                         prog_rect.min,
                                         Vec2::new(fill_w, prog_rect.height()),
                                     );
-                                    ui.painter().rect_filled(fill_rect, 0.0, tk.accent);
+                                    ui.painter().rect_filled(fill_rect, 0.0, fade_color(tk.accent, anim));
                                 }
 
                                 if resp.clicked() {
-                                    let id = ep.id.clone();
-                                    state.active_panel = None;
-                                    controller.play_item(&id);
+                                    state.selected_episode = Some(ep.id.clone());
+                                    state.scroll_current_ep_into_view = true;
                                 }
                             }
                         }
                     }
                 });
+            state.eq_peaks = eq_peaks;
         });
 
     panel_rect
@@ -656,15 +842,18 @@ pub fn render_audio_subtitles_panel(
     tk: &CinemaTokens,
     anchor_right_x: f32,
     controller: &mut PlayerController<'_>,
+    state: &mut CinemaState,
+    anim: f32,
 ) -> Rect {
     let panel_w = tk.tracks_w.min(win_rect.width() - tk.px(32.0));
     let panel_h = tk.tracks_h.min(win_rect.height() - tk.panel_bottom_anchor - tk.px(16.0)).max(tk.px(240.0));
     let left = (anchor_right_x - panel_w * 0.5)
         .clamp(win_rect.left() + tk.px(16.0), (win_rect.right() - panel_w - tk.px(16.0)).max(win_rect.left()));
-    let panel_rect = Rect::from_min_size(
+    let base_rect = Rect::from_min_size(
         Pos2::new(left, win_rect.bottom() - tk.panel_bottom_anchor - panel_h),
         Vec2::new(panel_w, panel_h),
     );
+    let panel_rect = panel_rect_with_anim(base_rect, anim, tk);
 
     let pref_audio = controller.ui_state().preferred_audio_lang.clone();
     let pref_sub = controller.ui_state().preferred_sub_lang.clone();
@@ -679,7 +868,10 @@ pub fn render_audio_subtitles_panel(
         .show(ctx, |ui| {
             ui.set_clip_rect(panel_rect);
             apply_dark_scrollbar_style(ui, tk);
-            ui.painter().rect_filled(panel_rect, tk.panel_radius, tk.panel_bg);
+            let fg = fade_color(tk.text_primary, anim);
+            let fg2 = fade_color(tk.text_secondary, anim);
+            let hov = fade_color(tk.hover_bg, anim);
+            ui.painter().rect_filled(panel_rect, tk.panel_radius, fade_color(tk.panel_bg, anim));
 
             let audio_w = tk.tracks_audio_col_w.min(panel_rect.width() * 0.52);
             let sub_w = panel_rect.width() - audio_w;
@@ -691,15 +883,25 @@ pub fn render_audio_subtitles_panel(
                 Align2::LEFT_TOP,
                 "Audio",
                 FontId::proportional(tk.px(34.0)),
-                tk.text_primary,
+                fg,
             );
             ui.painter().text(
                 Pos2::new(panel_rect.left() + audio_w + tk.px(28.0), panel_rect.top() + pad_top),
                 Align2::LEFT_TOP,
                 "Subtitles",
                 FontId::proportional(tk.px(34.0)),
-                tk.text_primary,
+                fg,
             );
+            // Close affordance (clicking the button again also toggles).
+            let close_rect = Rect::from_min_size(
+                Pos2::new(panel_rect.right() - tk.px(56.0), panel_rect.top() + tk.px(16.0)),
+                Vec2::splat(tk.px(40.0)),
+            );
+            let close_resp = accessible_button(ui, close_rect, Id::new("cinema_as_close"), "Close audio and subtitles", tk);
+            draw_icon(ui.painter(), close_rect.center(), tk.px(24.0), tk.px(3.0), fg2, CinemaIcon::Close);
+            if close_resp.clicked() {
+                begin_panel_close(state);
+            }
 
             let cols_top = panel_rect.top() + pad_top + header_h;
             let audio_rect = Rect::from_min_max(
@@ -729,6 +931,7 @@ pub fn render_audio_subtitles_panel(
                 .id_salt("cinema_audio_col_scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .auto_shrink([false, false])
+                .max_height(audio_rect.height())
                 .show(&mut audio_ui, |ui| {
                     let mut pref_list = Vec::new();
                     let mut rest_list = Vec::new();
@@ -756,15 +959,21 @@ pub fn render_audio_subtitles_panel(
                         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
                         let selected = Some(tr.id) == active_audio;
                         if resp.hovered() {
-                            ui.painter().rect_filled(row_r, tk.panel_radius, tk.hover_bg);
+                            ui.painter().rect_filled(row_r, tk.panel_radius, hov);
                         }
                         if selected {
+                            // Netflix: solid left rail + filled row for the active track.
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(row_r.min, Vec2::new(tk.px(4.0), row_r.height())),
+                                0.0,
+                                fade_color(tk.accent, anim),
+                            );
                             draw_icon(
                                 ui.painter(),
                                 Pos2::new(row_r.left() + tk.px(44.0), row_r.center().y),
                                 tk.px(24.0),
                                 tk.px(3.0),
-                                tk.text_primary,
+                                fg,
                                 CinemaIcon::Check,
                             );
                         }
@@ -773,7 +982,7 @@ pub fn render_audio_subtitles_panel(
                             Align2::LEFT_CENTER,
                             label,
                             FontId::proportional(tk.px(26.0)),
-                            if selected { tk.text_primary } else { tk.text_secondary },
+                            if selected { fg } else { fg2 },
                         );
                         if resp.clicked() {
                             controller.set_audio(tr.id);
@@ -788,20 +997,26 @@ pub fn render_audio_subtitles_panel(
                 .id_salt("cinema_sub_col_scroll")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
                 .auto_shrink([false, false])
+                .max_height(sub_rect.height())
                 .show(&mut sub_ui, |ui| {
                     let (off_r, off_resp) = ui.allocate_exact_size(Vec2::new(sub_row_w, tk.tracks_row_h), Sense::click());
                     off_resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Subtitles Off"));
                     let off_sel = active_sub.is_none();
                     if off_resp.hovered() {
-                        ui.painter().rect_filled(off_r, tk.panel_radius, tk.hover_bg);
+                        ui.painter().rect_filled(off_r, tk.panel_radius, hov);
                     }
                     if off_sel {
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(off_r.min, Vec2::new(tk.px(4.0), off_r.height())),
+                            0.0,
+                            fade_color(tk.accent, anim),
+                        );
                         draw_icon(
                             ui.painter(),
                             Pos2::new(off_r.left() + tk.px(38.0), off_r.center().y),
                             tk.px(24.0),
                             tk.px(3.0),
-                            tk.text_primary,
+                            fg,
                             CinemaIcon::Check,
                         );
                     }
@@ -810,7 +1025,7 @@ pub fn render_audio_subtitles_panel(
                         Align2::LEFT_CENTER,
                         "Off",
                         FontId::proportional(tk.px(26.0)),
-                        if off_sel { tk.text_primary } else { tk.text_secondary },
+                        if off_sel { fg } else { fg2 },
                     );
                     if off_resp.clicked() {
                         controller.set_subtitle(None);
@@ -842,15 +1057,20 @@ pub fn render_audio_subtitles_panel(
                         resp.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &label));
                         let selected = Some(tr.id) == active_sub;
                         if resp.hovered() {
-                            ui.painter().rect_filled(row_r, tk.panel_radius, tk.hover_bg);
+                            ui.painter().rect_filled(row_r, tk.panel_radius, hov);
                         }
                         if selected {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(row_r.min, Vec2::new(tk.px(4.0), row_r.height())),
+                                0.0,
+                                fade_color(tk.accent, anim),
+                            );
                             draw_icon(
                                 ui.painter(),
                                 Pos2::new(row_r.left() + tk.px(38.0), row_r.center().y),
                                 tk.px(24.0),
                                 tk.px(3.0),
-                                tk.text_primary,
+                                fg,
                                 CinemaIcon::Check,
                             );
                         }
@@ -859,7 +1079,7 @@ pub fn render_audio_subtitles_panel(
                             Align2::LEFT_CENTER,
                             label,
                             FontId::proportional(tk.px(26.0)),
-                            if selected { tk.text_primary } else { tk.text_secondary },
+                            if selected { fg } else { fg2 },
                         );
                         if resp.clicked() {
                             controller.set_subtitle(Some(tr.id));
@@ -874,7 +1094,7 @@ pub fn render_audio_subtitles_panel(
             );
             let mut mesh = egui::Mesh::default();
             let top_col = Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 0);
-            let bot_col = tk.panel_bg;
+            let bot_col = fade_color(tk.panel_bg, anim);
             let i0 = mesh.vertices.len() as u32;
             mesh.colored_vertex(fade_rect.left_top(), top_col);
             mesh.colored_vertex(fade_rect.right_top(), top_col);
@@ -894,15 +1114,18 @@ pub fn render_speed_panel(
     tk: &CinemaTokens,
     anchor_right_x: f32,
     controller: &mut PlayerController<'_>,
+    state: &mut CinemaState,
+    anim: f32,
 ) -> Rect {
     let panel_w = tk.speed_w.min(win_rect.width() - tk.px(32.0));
     let panel_h = tk.speed_h.min(win_rect.height() - tk.panel_bottom_anchor - tk.px(16.0));
     let left = (anchor_right_x - panel_w * 0.5)
         .clamp(win_rect.left() + tk.px(16.0), (win_rect.right() - panel_w - tk.px(16.0)).max(win_rect.left()));
-    let panel_rect = Rect::from_min_size(
+    let base_rect = Rect::from_min_size(
         Pos2::new(left, win_rect.bottom() - tk.panel_bottom_anchor - panel_h),
         Vec2::new(panel_w, panel_h),
     );
+    let panel_rect = panel_rect_with_anim(base_rect, anim, tk);
 
     const STOPS: [(f64, &str); 5] = [
         (0.5, "0.5x"),
@@ -917,22 +1140,33 @@ pub fn render_speed_panel(
         .fixed_pos(panel_rect.min)
         .show(ctx, |ui| {
             ui.set_clip_rect(panel_rect);
-            ui.painter().rect_filled(panel_rect, tk.panel_radius, tk.panel_bg);
+            let fg = fade_color(tk.text_primary, anim);
+            let fg2 = fade_color(tk.text_secondary, anim);
+            ui.painter().rect_filled(panel_rect, tk.panel_radius, fade_color(tk.panel_bg, anim));
 
             ui.painter().text(
                 Pos2::new(panel_rect.left() + tk.px(44.0), panel_rect.top() + tk.px(34.0)),
                 Align2::LEFT_TOP,
                 "Playback Speed",
                 FontId::proportional(tk.px(34.0)),
-                tk.text_primary,
+                fg,
             );
+            let close_rect = Rect::from_min_size(
+                Pos2::new(panel_rect.right() - tk.px(56.0), panel_rect.top() + tk.px(16.0)),
+                Vec2::splat(tk.px(40.0)),
+            );
+            let close_resp = accessible_button(ui, close_rect, Id::new("cinema_speed_close"), "Close playback speed", tk);
+            draw_icon(ui.painter(), close_rect.center(), tk.px(24.0), tk.px(3.0), fg2, CinemaIcon::Close);
+            if close_resp.clicked() {
+                begin_panel_close(state);
+            }
 
             let track_left = panel_rect.left() + tk.px(96.0);
             let track_right = panel_rect.right() - tk.px(96.0);
             let track_y = panel_rect.top() + tk.px(148.0);
             ui.painter().line_segment(
                 [Pos2::new(track_left, track_y), Pos2::new(track_right, track_y)],
-                Stroke::new(tk.px(3.0), tk.track_bg),
+                Stroke::new(tk.px(3.0), fade_color(tk.track_bg, anim)),
             );
 
             let cur_speed = controller.speed;
@@ -966,16 +1200,16 @@ pub fn render_speed_panel(
                     ui.painter().circle_stroke(
                         center,
                         ring_r,
-                        Stroke::new(tk.px(4.0), Color32::from_rgba_unmultiplied(255, 255, 255, 160)),
+                        Stroke::new(tk.px(4.0), fade_color(Color32::from_rgba_unmultiplied(255, 255, 255, 160), anim)),
                     );
-                    ui.painter().circle_filled(center, tk.px(14.0), tk.text_primary);
+                    ui.painter().circle_filled(center, tk.px(14.0), fg);
                 } else {
                     let dot_r = if resp.hovered() {
                         tk.speed_dot_d * 0.65
                     } else {
                         tk.speed_dot_d * 0.5
                     };
-                    ui.painter().circle_filled(center, dot_r, tk.text_primary);
+                    ui.painter().circle_filled(center, dot_r, fg);
                 }
 
                 ui.painter().text(
@@ -983,7 +1217,7 @@ pub fn render_speed_panel(
                     Align2::CENTER_CENTER,
                     *label,
                     FontId::proportional(tk.px(24.0)),
-                    if is_sel { tk.text_primary } else { tk.text_secondary },
+                    if is_sel { fg } else { fg2 },
                 );
 
                 if resp.clicked() {

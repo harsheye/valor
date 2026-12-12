@@ -18,6 +18,7 @@ pub enum CinemaIcon {
     FullscreenEnter,
     FullscreenExit,
     Check,
+    Close,
 }
 
 fn arc_points(center: Pos2, radius: f32, start_rad: f32, end_rad: f32, steps: usize) -> Vec<Pos2> {
@@ -240,6 +241,17 @@ pub fn draw_icon(
             let p3 = center + Vec2::new(r * 0.54, -r * 0.42);
             painter.line_segment([p1, p2], stroke);
             painter.line_segment([p2, p3], stroke);
+        }
+        CinemaIcon::Close => {
+            let d = r * 0.45;
+            painter.line_segment(
+                [center + Vec2::new(-d, -d), center + Vec2::new(d, d)],
+                stroke,
+            );
+            painter.line_segment(
+                [center + Vec2::new(d, -d), center + Vec2::new(-d, d)],
+                stroke,
+            );
         }
     }
 }

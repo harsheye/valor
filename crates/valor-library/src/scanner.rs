@@ -76,14 +76,9 @@ where
         .follow_links(true)
         .into_iter()
         .filter_entry(|entry| {
-            let path_str = entry.path().to_string_lossy().to_ascii_lowercase();
             let fname = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if path_str.contains("$recycle.bin")
-                || path_str.contains("system volume information")
-                || path_str.contains(".trash")
-                || path_str.contains(".git")
-                || path_str.contains(".svn")
-                || fname.starts_with("$r")
+            if matches!(fname.as_str(), "$recycle.bin" | "system volume information" | ".trash" | ".git" | ".svn")
+                || fname.starts_with(".trash-")
                 || fname.starts_with("._")
                 || fname.ends_with(".part")
                 || fname.ends_with(".fdmdownload")
@@ -166,10 +161,6 @@ where
         };
 
         let size_bytes = meta.len();
-        if size_bytes < 100 * 1024 * 1024 {
-            progress.files_skipped += 1;
-            continue;
-        }
 
         if excluded.iter().any(|ex| path_is_within(p, Path::new(ex))) {
             progress.files_skipped += 1;

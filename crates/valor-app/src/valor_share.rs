@@ -41,6 +41,38 @@ pub struct ValorRemoteItemDto {
     pub thumb_path: String,
     pub position_secs: f64,
     pub completed: bool,
+    // Nerdy/file-info fields (first thing the client asks for before
+    // resolving any stream). defaulted for wire compat.
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub tmdb_id: Option<u64>,
+    #[serde(default)]
+    pub imdb_id: Option<String>,
+    #[serde(default)]
+    pub is_hdr: Option<bool>,
+    #[serde(default)]
+    pub audio_languages: Vec<String>,
+    #[serde(default)]
+    pub subtitle_languages: Vec<String>,
+    #[serde(default)]
+    pub bitrate_kbps: Option<u64>,
+    #[serde(default)]
+    pub container: Option<String>,
+    #[serde(default)]
+    pub genres: Vec<String>,
+    #[serde(default)]
+    pub tmdb_rating: Option<f32>,
+    #[serde(default)]
+    pub direct_stream_path: Option<String>,
+    #[serde(default)]
+    pub hls_stream_path: Option<String>,
+    #[serde(default)]
+    pub quality_ladder: Vec<String>,
+    #[serde(default)]
+    pub detail_path: Option<String>,
+    #[serde(default)]
+    pub updated_age_seconds: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,10 +115,28 @@ pub struct ValorSession {
     pub expires_at: i64,
 }
 
+pub struct ShareHlsSession {
+    pub title: String,
+    pub encoder_label: String,
+    pub dir: PathBuf,
+    pub fingerprint: String,
+    pub height: u32,
+    pub begin_secs: f64,
+    pub handle: Arc<valor_cast::transcode::HlsTranscodeSession>,
+    pub started: std::time::Instant,
+    /// True when this session is the multi-rendition ABR ladder (fMP4).
+    pub abr: bool,
+    /// Last playhead anchor reported by segment serving (throttle input):
+    /// begin + segments served so far is approximated by encoded frontier
+    /// minus consumed... we track max segment end requested by clients.
+    pub last_served_end_secs: std::sync::atomic::AtomicU64,
+}
+
 pub struct ValorShareSnapshot {
     pub settings: ValorShareSettings,
     pub items: Vec<MediaItem>,
     pub positions: HashMap<String, PlaybackPosition>,
+    pub telemetry: HashMap<String, valor_core::models::MediaTelemetry>,
     pub thumb_dir: Option<PathBuf>,
     pub sessions: HashMap<String, ValorSession>,
     pub hmac_secret: [u8; 32],
@@ -95,7 +145,12 @@ pub struct ValorShareSnapshot {
     pub active_streams: Arc<AtomicUsize>,
     pub bytes_sent: Arc<AtomicU64>,
     pub recent_clients: Arc<Mutex<HashMap<String, i64>>>,
+    pub rate_window: Arc<Mutex<std::collections::VecDeque<(std::time::Instant, u64)>>>,
     pub active_stream_detail: Arc<Mutex<Option<(String, String, u32, String, std::time::Instant)>>>,
+    /// Live Valor Share HLS transcode sessions by session id. Guest
+    /// players get `.../stream/<fp>?t&quality` → redirect to
+    /// `/api/valor/hls/<id>/master.m3u8`; segments are disk-cached.
+    pub hls_sessions: Arc<Mutex<HashMap<String, ShareHlsSession>>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -103,6 +158,7 @@ pub struct ValorShareStats {
     pub clients_connected: usize,
     pub active_streams: usize,
     pub bytes_sent: u64,
+    pub outgoing_mbps: f32,
     pub active_stream_detail: Option<(String, String, u32, String)>,
 }
 
@@ -114,6 +170,7 @@ impl Default for ValorShareSnapshot {
             settings: ValorShareSettings::default(),
             items: Vec::new(),
             positions: HashMap::new(),
+            telemetry: HashMap::new(),
             thumb_dir: None,
             sessions: HashMap::new(),
             hmac_secret,
@@ -122,7 +179,9 @@ impl Default for ValorShareSnapshot {
             active_streams: Arc::new(AtomicUsize::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
             recent_clients: Arc::new(Mutex::new(HashMap::new())),
+            rate_window: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             active_stream_detail: Arc::new(Mutex::new(None)),
+            hls_sessions: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -163,6 +222,16 @@ impl ValorShareManager {
         items: &[MediaItem],
         positions: &HashMap<String, PlaybackPosition>,
     ) {
+        self.update_data_with_telemetry(settings, items, positions, &std::collections::HashMap::new());
+    }
+
+    pub fn update_data_with_telemetry(
+        &mut self,
+        settings: &ValorShareSettings,
+        items: &[MediaItem],
+        positions: &HashMap<String, PlaybackPosition>,
+        telemetry: &HashMap<String, valor_core::models::MediaTelemetry>,
+    ) {
         {
             let mut snap = self.snapshot.write();
             snap.settings = settings.clone();
@@ -176,6 +245,7 @@ impl ValorShareManager {
                 .cloned()
                 .collect();
             snap.positions = positions.clone();
+            snap.telemetry = telemetry.clone();
         }
 
         let now_unix = chrono::Utc::now().timestamp();
@@ -259,7 +329,7 @@ impl ValorShareManager {
         let detail = {
             let mut d = snap.active_stream_detail.lock();
             if let Some((ref title, ref client, h, ref enc, ts)) = *d {
-                if ts.elapsed() <= Duration::from_secs(6) {
+                if snap.active_streams.load(Ordering::Relaxed) > 0 || ts.elapsed() <= Duration::from_secs(15) {
                     Some((title.clone(), client.clone(), h, enc.clone()))
                 } else {
                     *d = None;
@@ -271,10 +341,32 @@ impl ValorShareManager {
         };
         let raw_active = snap.active_streams.load(Ordering::Relaxed);
         let active_streams = if detail.is_some() { raw_active.max(1) } else { raw_active };
+        let bytes_now = snap.bytes_sent.load(Ordering::Relaxed);
+        let mbps = {
+            let mut w = snap.rate_window.lock();
+            let now = std::time::Instant::now();
+            let cutoff = now.checked_sub(Duration::from_secs(3)).unwrap_or(now);
+            while let Some(front) = w.front() {
+                if front.0 < cutoff {
+                    w.pop_front();
+                } else {
+                    break;
+                }
+            }
+            w.push_back((now, bytes_now));
+            let (t0, b0) = *w.front().unwrap_or(&(now, bytes_now));
+            let secs = now.duration_since(t0).as_secs_f64();
+            if secs > 0.2 && bytes_now >= b0 {
+                ((bytes_now - b0) as f64 * 8.0 / secs / 1_000_000.0) as f32
+            } else {
+                0.0
+            }
+        };
         ValorShareStats {
             clients_connected: session_clients.max(recent_count),
             active_streams,
-            bytes_sent: snap.bytes_sent.load(Ordering::Relaxed),
+            bytes_sent: bytes_now,
+            outgoing_mbps: mbps,
             active_stream_detail: detail,
         }
     }
@@ -746,6 +838,9 @@ fn decode_base64_str(input: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+/// Strict percent-decoding for URI *path* segments (fingerprints and
+/// route ids): `%XX` sequences decode, everything else — including `+`
+/// — stays literal, as in RFC 3986 and VLC's URL parsing.
 fn percent_decode(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let b = s.as_bytes();
@@ -757,15 +852,19 @@ fn percent_decode(s: &str) -> String {
                 i += 3;
                 continue;
             }
-        } else if b[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
         }
         out.push(b[i]);
         i += 1;
     }
     String::from_utf8_lossy(&out).to_string()
+}
+
+/// Form-style decoding for query values only (`application/x-www-form-
+/// urlencoded`): `+` means space and `%XX` decodes. Path segments must
+/// use `percent_decode` instead.
+fn percent_decode_form(s: &str) -> String {
+    let plus_as_space = s.replace('+', " ");
+    percent_decode(&plus_as_space)
 }
 
 fn parse_query_params(query: &str) -> HashMap<String, String> {
@@ -775,7 +874,7 @@ fn parse_query_params(query: &str) -> HashMap<String, String> {
             continue;
         }
         if let Some((k, v)) = pair.split_once('=') {
-            map.insert(percent_decode(k), percent_decode(v));
+            map.insert(percent_decode_form(k).to_ascii_lowercase(), percent_decode_form(v));
         }
     }
     map
@@ -881,9 +980,10 @@ fn handle_http_client(
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
+    let client_accepts_gzip = accepts_gzip(&headers);
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, X-Valor-Auth, X-Valor-Token, X-Valor-Enc, Range, Content-Type\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, X-Valor-Auth, X-Valor-Token, X-Valor-Enc, Range, Content-Type, Accept-Encoding\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
@@ -902,6 +1002,16 @@ fn handle_http_client(
         }
     }
     body.truncate(content_len);
+    // Sync peers gzip their JSON request bodies; decompress transparently.
+    if headers
+        .get("content-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("gzip"))
+        .unwrap_or(false)
+    {
+        if let Some(decoded) = gunzip_body(&body) {
+            body = decoded;
+        }
+    }
 
     let now_unix = chrono::Utc::now().timestamp();
 
@@ -925,7 +1035,7 @@ fn handle_http_client(
             }
             hs.insert(key_id.clone(), (priv_key, now_unix + 120));
         }
-        write_json(
+        write_json_gz(
             &mut stream,
             "200 OK",
             &serde_json::json!({
@@ -933,6 +1043,7 @@ fn handle_http_client(
                 "server_pubkey": server_pubkey,
                 "cipher": "X25519+HKDF-SHA256+ChaCha20-Poly1305",
             }),
+            client_accepts_gzip,
         );
         return;
     }
@@ -948,7 +1059,7 @@ fn handle_http_client(
             "open_count": count_items_by_mode(&snap, now_unix, "open"),
             "protected_count": count_items_by_mode(&snap, now_unix, "password"),
         });
-        write_json(&mut stream, "200 OK", &info);
+        write_json_gz(&mut stream, "200 OK", &info, client_accepts_gzip);
         return;
     }
 
@@ -1118,7 +1229,7 @@ fn handle_http_client(
         if let Some(aead_k) = derived_aead_key {
             if let Ok(pt_bytes) = serde_json::to_vec(&plain_payload) {
                 if let Ok((nonce, ciphertext)) = aead_seal(&aead_k, token.as_bytes(), &pt_bytes) {
-                    write_json(
+                    write_json_gz(
                         &mut stream,
                         "200 OK",
                         &serde_json::json!({
@@ -1127,12 +1238,13 @@ fn handle_http_client(
                             "nonce": nonce,
                             "ciphertext": ciphertext,
                         }),
+                        client_accepts_gzip,
                     );
                     return;
                 }
             }
         }
-        write_json(&mut stream, "200 OK", &plain_payload);
+        write_json_gz(&mut stream, "200 OK", &plain_payload, client_accepts_gzip);
         return;
     }
 
@@ -1168,6 +1280,16 @@ fn handle_http_client(
                 } else {
                     String::new()
                 };
+                let tele = snap.telemetry.get(&it.fingerprint);
+                let tmdb_id = tele.and_then(|t| t.tmdb_id).or_else(|| parsed.tmdb_id.map(|n| n as u64));
+                let ladder = quality_ladder_for_height(it.height, snap.settings.allow_transcoding);
+                let stream_path = format!("/api/valor/stream/{}{}", it.fingerprint, st_tok);
+                let hls_path = if snap.settings.allow_transcoding {
+                    // stream_path already carries ?st=... for password
+                    // rules; append quality with the right separator.
+                    let sep = if stream_path.contains('?') { '&' } else { '?' };
+                    Some(format!("{stream_path}{sep}quality=auto"))
+                } else { None };
                 ValorRemoteItemDto {
                     fingerprint: it.fingerprint.clone(),
                     title: it.title.clone(),
@@ -1184,10 +1306,33 @@ fn handle_http_client(
                     video_codec: it.video_codec.clone(),
                     audio_codec: it.audio_codec.clone(),
                     rule_label: rule.label.clone(),
-                    stream_path: format!("/api/valor/stream/{}{}", it.fingerprint, st_tok),
+                    stream_path: stream_path.clone(),
                     thumb_path: format!("/api/valor/thumb/{}{}", it.fingerprint, st_tok),
                     position_secs: pos.map(|p| p.position_secs).unwrap_or(0.0),
                     completed: pos.map(|p| p.completed).unwrap_or(false),
+                    file_name: Path::new(&it.file_path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string()),
+                    tmdb_id,
+                    imdb_id: None,
+                    is_hdr: Some(it.is_hdr),
+                    audio_languages: Vec::new(),
+                    subtitle_languages: Vec::new(),
+                    bitrate_kbps: if it.duration > 0.0 && it.size_bytes > 0 {
+                        Some(((it.size_bytes as f64 * 8.0 / 1000.0) / it.duration) as u64)
+                    } else {
+                        None
+                    },
+                    container: Path::new(&it.file_path)
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase()),
+                    genres: tele.map(|t| t.genres.clone()).unwrap_or_default(),
+                    tmdb_rating: tele.and_then(|t| if t.vote_average > 0.0 { Some(t.vote_average) } else { None }),
+                    direct_stream_path: Some(stream_path.clone()),
+                    hls_stream_path: hls_path,
+                    quality_ladder: ladder,
+                    detail_path: Some(format!("/api/valor/detail/{}{}", it.fingerprint, st_tok)),
+                    updated_age_seconds: pos.map(|pp| (now_unix - pp.updated_at.timestamp()).max(0)),
                 }
             })
             .collect();
@@ -1203,7 +1348,7 @@ fn handle_http_client(
                         if let Ok((nonce, ciphertext)) =
                             aead_seal(&sess.aead_key, b"valor-items-v1", &pt_bytes)
                         {
-                            write_json(
+                            write_json_gz(
                                 &mut stream,
                                 "200 OK",
                                 &serde_json::json!({
@@ -1211,6 +1356,7 @@ fn handle_http_client(
                                     "nonce": nonce,
                                     "ciphertext": ciphertext,
                                 }),
+                                client_accepts_gzip,
                             );
                             return;
                         }
@@ -1218,7 +1364,33 @@ fn handle_http_client(
                 }
             }
         }
-        write_json(&mut stream, "200 OK", &catalog_json);
+        write_json_gz(&mut stream, "200 OK", &catalog_json, client_accepts_gzip);
+        return;
+    }
+
+    if method == "GET" && path_only.starts_with("/api/valor/detail/") {
+        let fp = percent_decode(&path_only["/api/valor/detail/".len()..]);
+        if fp.is_empty() || fp.contains("..") || fp.contains('/') || fp.contains('\\') {
+            write_simple(&mut stream, "400 Bad Request", "application/json", b"{\"error\":\"Invalid identifier\"}");
+            return;
+        }
+        let found = {
+            let snap = snapshot.read();
+            let parsed_auth = extract_request_credentials(&headers, &query, &snap, now_unix);
+            let stream_auth = parsed_auth.stream_st.as_deref().map(|st| (fp.as_str(), st));
+            authorized_items_for_session(&snap, now_unix, parsed_auth.session_token.as_deref(), parsed_auth.creds.as_ref(), stream_auth)
+                .into_iter()
+                .find(|(it, _)| it.fingerprint == fp)
+                .map(|(it, rule)| {
+                    let secret = snap.hmac_secret;
+                    let allow = snap.settings.allow_transcoding;
+                    build_detail_json(&secret, &snap, it, rule, now_unix, allow)
+                })
+        };
+        match found {
+            Some(payload) => write_json_gz(&mut stream, "200 OK", &payload, client_accepts_gzip),
+            None => write_simple(&mut stream, "404 Not Found", "application/json", b"{\"error\":\"Not found or not authorized\"}"),
+        }
         return;
     }
 
@@ -1253,6 +1425,9 @@ fn handle_http_client(
             .unwrap_or_else(|_| "LAN peer".to_string());
         let quality = query.get("quality").map(|s| s.as_str()).unwrap_or("original");
         let bw_kbps = query.get("bw_kbps").and_then(|s| s.parse::<u32>().ok());
+        // Optional explicit track picks from the client player; -1/absent = default.
+        let want_audio = query.get("aid").and_then(|s| s.parse::<usize>().ok());
+        let want_sub = query.get("sid").and_then(|s| s.parse::<usize>().ok());
         let start_secs = query
             .get("t")
             .and_then(|s| s.parse::<f64>().ok())
@@ -1280,6 +1455,26 @@ fn handle_http_client(
                     format!("Transcode ({})", share_cfg.stream_encoder),
                     std::time::Instant::now(),
                 ));
+                // Preferred: cached HLS session (seekable, resumable,
+                // segments survive for replay). The legacy Matroska pipe
+                // remains as fallback when session start fails.
+                if share_cfg.stream_method != "pipe" {
+                    if serve_hls_transcoded(
+                        &mut stream,
+                        &snapshot,
+                        &fp,
+                        &media_title,
+                        &file_path,
+                        target_h,
+                        start_secs,
+                        &share_cfg,
+                        want_audio,
+                        want_sub,
+                    ) {
+                        return;
+                    }
+                    tracing::warn!("HLS share session start failed for {fp}; falling back to pipe transcode");
+                }
                 if serve_transcoded_stream(
                     &mut stream,
                     &file_path,
@@ -1292,6 +1487,27 @@ fn handle_http_client(
                     return;
                 }
             }
+        }
+        // Original / direct play with a resume offset: a 302 to the same
+        // stream URL without `t` (and without `quality`, which would
+        // re-resolve to a transcode) stops infinite redirect loops while
+        // the client starts the plain file at byte 0 and applies its own
+        // resume seek. Serving the file range directly here previously
+        // restarted playback at 0 with no seek signal at all. The signed
+        // `st` stream token (password rules) is carried over: dropping it
+        // made the follow-up request 403 and resume dead on protected
+        // shares. `resume=1` marks the URL so the redirect only fires once.
+        if start_secs > 0.5 && quality.eq_ignore_ascii_case("original") && !query.contains_key("resume") {
+            let st_suffix = query
+                .get("st")
+                .map(|st| format!("&st={}", st))
+                .unwrap_or_default();
+            let loc = format!("/api/valor/stream/{}?resume=1{}", fp, st_suffix);
+            let hdr = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            return;
         }
         *stream_detail.lock() = Some((
             media_title,
@@ -1309,6 +1525,21 @@ fn handle_http_client(
             &active_streams,
             &bytes_sent,
         );
+        return;
+    }
+
+    if (method == "GET" || method == "HEAD") && path_only.starts_with("/api/valor/hls/") {
+        let rest = &path_only["/api/valor/hls/".len()..];
+        // file_part keeps the FULL remainder (not split_once) so ABR nested
+        // paths like "v720/seg_00001.m4s" survive intact.
+        if let Some((sid, file_part)) = rest.split_once('/') {
+            let _ = file_part;
+            let range_hdr = headers.get("range").map(|s| s.as_str());
+            if serve_share_hls_file(&mut stream, &snapshot, sid, &rest[sid.len() + 1..], method == "HEAD", range_hdr, client_accepts_gzip) {
+                return;
+            }
+        }
+        write_simple(&mut stream, "404 Not Found", "text/plain", b"HLS session unavailable");
         return;
     }
 
@@ -1357,7 +1588,7 @@ fn handle_http_client(
         room.updated_at_ms = chrono::Utc::now().timestamp_millis();
         let mut snap = snapshot.write();
         snap.sync_rooms.insert(room.room_code.clone(), room.clone());
-        write_json(&mut stream, "200 OK", &room);
+        write_json_gz(&mut stream, "200 OK", &room, client_accepts_gzip);
         return;
     }
 
@@ -1377,7 +1608,7 @@ fn handle_http_client(
             if !p.is_empty() && !room.participants.iter().any(|x| x == &p) {
                 room.participants.push(p);
             }
-            write_json(&mut stream, "200 OK", room);
+            write_json_gz(&mut stream, "200 OK", room, client_accepts_gzip);
         } else {
             write_simple(&mut stream, "404 Not Found", "application/json", b"{\"error\":\"Room not found\"}");
         }
@@ -1400,7 +1631,7 @@ fn handle_http_client(
             room.position_secs = req.position_secs;
             room.is_playing = req.is_playing;
             room.updated_at_ms = chrono::Utc::now().timestamp_millis();
-            write_json(&mut stream, "200 OK", room);
+            write_json_gz(&mut stream, "200 OK", room, client_accepts_gzip);
         } else {
             write_simple(&mut stream, "404 Not Found", "application/json", b"{\"error\":\"Room not found\"}");
         }
@@ -1411,7 +1642,7 @@ fn handle_http_client(
         let code = query.get("room").map(|s| s.trim()).unwrap_or("");
         let snap = snapshot.read();
         if let Some(room) = snap.sync_rooms.get(code) {
-            write_json(&mut stream, "200 OK", room);
+            write_json_gz(&mut stream, "200 OK", room, client_accepts_gzip);
         } else {
             write_simple(&mut stream, "404 Not Found", "application/json", b"{\"error\":\"Room not found\"}");
         }
@@ -1428,19 +1659,20 @@ fn handle_http_client(
         if snap.pending_invites.len() > 20 {
             snap.pending_invites.remove(0);
         }
-        write_json(&mut stream, "200 OK", &serde_json::json!({ "ok": true }));
+        write_json_gz(&mut stream, "200 OK", &serde_json::json!({ "ok": true }), client_accepts_gzip);
         return;
     }
 
     if method == "POST" && path_only == "/api/valor/ping" {
         let snap = snapshot.read();
-        write_json(
+        write_json_gz(
             &mut stream,
             "200 OK",
             &serde_json::json!({
                 "ok": true,
                 "server_name": snap.settings.server_name,
             }),
+            client_accepts_gzip,
         );
         return;
     }
@@ -1449,20 +1681,119 @@ fn handle_http_client(
 }
 
 fn write_json<T: Serialize>(stream: &mut TcpStream, status: &str, payload: &T) {
+    write_json_gz(stream, status, payload, false);
+}
+
+fn write_json_gz<T: Serialize>(stream: &mut TcpStream, status: &str, payload: &T, accept_gzip: bool) {
     if let Ok(bytes) = serde_json::to_vec(payload) {
-        write_simple(stream, status, "application/json", &bytes);
+        write_simple_gz(stream, status, "application/json", &bytes, accept_gzip);
     }
 }
 
+/// Whether the client accepts gzip (Accept-Encoding contains gzip / *).
+pub(crate) fn accepts_gzip(headers: &HashMap<String, String>) -> bool {
+    headers
+        .get("accept-encoding")
+        .map(|v| {
+            let v = v.to_ascii_lowercase();
+            v.split(',').any(|tok| {
+                let tok = tok.trim().split(';').next().unwrap_or("").trim();
+                tok == "gzip" || tok == "*"
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Compressible content types for gzip: text-like payloads only.
+/// Video/audio segments and images are already compressed — gzipping
+/// them wastes CPU and can even grow the payload.
+fn is_compressible_type(content_type: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    ct.starts_with("text/")
+        || ct.contains("json")
+        || ct.contains("mpegurl")
+        || ct.contains("xml")
+        || ct.contains("javascript")
+}
+
+/// Gzip `body` when the client accepts it and the payload is worth it
+/// (>= 256 bytes, compressible type). Returns (bytes, was_gzipped).
+pub(crate) fn maybe_gzip(
+    body: &[u8],
+    content_type: &str,
+    accept_gzip: bool,
+) -> (Vec<u8>, bool) {
+    if accept_gzip && body.len() >= 256 && is_compressible_type(content_type) {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+        let mut enc = GzEncoder::new(Vec::with_capacity(body.len() / 3), Compression::best());
+        if enc.write_all(body).is_ok() {
+            if let Ok(out) = enc.finish() {
+                if out.len() < body.len() {
+                    return (out, true);
+                }
+            }
+        }
+    }
+    (body.to_vec(), false)
+}
+
 fn write_simple(stream: &mut TcpStream, status: &str, content_type: &str, body: &[u8]) {
+    write_simple_gz(stream, status, content_type, body, false);
+}
+
+/// Like `write_simple` but negotiates gzip + proper cache headers.
+/// HLS playlists: short-lived cache (segments are immutable but the
+/// playlist advances); JSON/catalog: no-store (auth-scoped).
+fn write_simple_gz(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    body: &[u8],
+    accept_gzip: bool,
+) {
+    let (payload, gzipped) = maybe_gzip(body, content_type, accept_gzip);
+    let cache = if content_type.contains("mpegurl") {
+        "Cache-Control: public, max-age=4\r\n"
+    } else if content_type.contains("json") {
+        "Cache-Control: no-store\r\n"
+    } else {
+        "Cache-Control: no-store\r\n"
+    };
+    let encoding = if gzipped { "Content-Encoding: gzip\r\n" } else { "" };
+    let vary = if accept_gzip && is_compressible_type(content_type) {
+        "Vary: Accept-Encoding\r\n"
+    } else {
+        ""
+    };
     let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\n{cache}{encoding}{vary}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        payload.len()
     );
     let _ = stream.write_all(hdr.as_bytes());
-    let _ = stream.write_all(body);
+    let _ = stream.write_all(&payload);
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+/// Decompress a gzipped request/response body. Returns None on any
+/// error (caller falls back to the raw bytes).
+pub(crate) fn gunzip_body(body: &[u8]) -> Option<Vec<u8>> {
+    use flate2::read::GzDecoder;
+    use std::io::Read as _;
+    let mut dec = GzDecoder::new(body);
+    let mut out = Vec::with_capacity(body.len().saturating_mul(3));
+    // Cap output to avoid zip-bomb style blowups from untrusted peers.
+    let mut limited = dec.take(8 * 1024 * 1024);
+    limited.read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+/// Gzip a JSON request body for sync peers (>= 256 bytes only; tiny
+/// payloads are sent plain). Returns (bytes, gzipped).
+pub(crate) fn gzip_request_body(body: &[u8]) -> (Vec<u8>, bool) {
+    maybe_gzip(body, "application/json", true)
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
@@ -1482,6 +1813,140 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
+fn build_detail_json(
+    secret: &[u8; 32],
+    snap: &ValorShareSnapshot,
+    it: &MediaItem,
+    rule: &ValorShareRule,
+    now_unix: i64,
+    allow_transcoding: bool,
+) -> serde_json::Value {
+    let parsed = valor_library::parser::parse_media_filename(&it.file_path);
+    let tele = snap.telemetry.get(&it.fingerprint);
+    let tmdb_id = tele.and_then(|t| t.tmdb_id).or_else(|| parsed.tmdb_id.map(|n| n as u64));
+    let probe = valor_cast::probe_media(Path::new(&it.file_path), it.duration, &[]);
+    let duration = if probe.duration_secs > 0.0 { probe.duration_secs } else { it.duration };
+    let size = if probe.size_bytes > 0 { probe.size_bytes } else { it.size_bytes };
+    let bitrate = if duration > 0.0 && size > 0 { Some(((size as f64 * 8.0 / 1000.0) / duration) as u64) } else { None };
+    let st_suffix = if rule.access_mode == "password" {
+        format!("?st={}", sign_stream_url_token(secret, &it.fingerprint, now_unix + 12 * 3600))
+    } else { String::new() };
+    let join_q = |base: &str, q: &str| -> String {
+        if st_suffix.is_empty() { format!("{base}?quality={q}") } else { format!("{base}{st_suffix}&quality={q}") }
+    };
+    let stream_base = format!("/api/valor/stream/{}", it.fingerprint);
+    let ladder = quality_ladder_for_height(it.height.or_else(|| probe.video.as_ref().map(|v| v.height)).filter(|h| *h > 0), allow_transcoding);
+    let stream_url = if allow_transcoding { join_q(&stream_base, "auto") } else { format!("{stream_base}{st_suffix}") };
+    let qualities: Vec<serde_json::Value> = ladder.iter().map(|label| {
+        let q = label.to_ascii_lowercase();
+        let token = if q == "original" { "original".to_string() } else { q.clone() };
+        serde_json::json!({
+            "label": label,
+            "token": token,
+            "url": join_q(&stream_base, &token),
+        })
+    }).collect();
+    let audio_tracks: Vec<serde_json::Value> = probe.audio_tracks.iter().map(|t| serde_json::json!({
+        "index": t.index, "language": t.language, "title": t.title, "codec": t.codec,
+    })).collect();
+    let subtitle_tracks: Vec<serde_json::Value> = probe.subtitle_tracks.iter().map(|t| serde_json::json!({
+        "index": t.index, "language": t.language, "title": t.title, "codec": t.codec, "external": t.external_path.is_some(),
+    })).collect();
+    let pos = snap.positions.get(&it.fingerprint);
+    serde_json::json!({
+        "fingerprint": it.fingerprint,
+        "title": it.title,
+        "file_name": Path::new(&it.file_path).file_name().map(|n| n.to_string_lossy().to_string()),
+        "folder": Path::new(&it.file_path).parent().and_then(|pp| pp.file_name()).map(|n| n.to_string_lossy().to_string()),
+        "kind": if it.series_id.is_some() || it.season_number.is_some() || it.episode_number.is_some() { "Episode" } else { "Movie" },
+        "series_name": it.series_id,
+        "season_number": it.season_number,
+        "episode_number": it.episode_number,
+        "year": parsed.year,
+        "duration_secs": duration,
+        "size_bytes": size,
+        "width": it.width.or_else(|| probe.video.as_ref().map(|v| v.width)),
+        "height": it.height.or_else(|| probe.video.as_ref().map(|v| v.height)).filter(|h| *h > 0),
+        "video_codec": it.video_codec.clone().or_else(|| probe.video.as_ref().map(|v| v.codec.clone())),
+        "audio_codec": it.audio_codec.clone().or_else(|| probe.audio_tracks.first().map(|a| a.codec.clone())),
+        "container": Path::new(&it.file_path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()),
+        "bitrate_kbps": bitrate,
+        "is_hdr": it.is_hdr || probe.video.as_ref().is_some_and(|v| v.is_hdr),
+        "tmdb_id": tmdb_id,
+        "tmdb_rating": tele.and_then(|t| if t.vote_average > 0.0 { Some(t.vote_average) } else { None }),
+        "genres": tele.map(|t| t.genres.clone()).unwrap_or_default(),
+        "audio_tracks": audio_tracks,
+        "subtitle_tracks": subtitle_tracks,
+        "position_secs": pos.map(|pp| pp.position_secs).unwrap_or(0.0),
+        "completed": pos.map(|pp| pp.completed).unwrap_or(false),
+        "stream_url": stream_url,
+        "direct_stream_url": format!("{stream_base}{st_suffix}"),
+        "hls_stream_url": if allow_transcoding { Some(join_q(&stream_base, "auto")) } else { None },
+        "thumb_url": format!("/api/valor/thumb/{}{}", it.fingerprint, st_suffix),
+        "qualities": qualities,
+        "quality_ladder": ladder,
+        "transcoding": allow_transcoding,
+        "server_name": snap.settings.server_name,
+    })
+}
+
+pub fn quality_ladder_for_height(src_height: Option<u32>, allow_transcoding: bool) -> Vec<String> {
+    let h = src_height.unwrap_or(1080);
+    let mut ladder = vec!["Auto".to_string(), "Original".to_string()];
+    if allow_transcoding {
+        for q in [1080u32, 720, 480, 360] {
+            if q < h {
+                ladder.push(format!("{q}p"));
+            }
+        }
+    }
+    ladder
+}
+
+pub fn auto_quality_height(bw_kbps: u32, src_height: Option<u32>) -> u32 {
+    let max_h = src_height.unwrap_or(1080).max(360);
+    let want = match bw_kbps {
+        0..=1400 => 360,
+        1401..=3000 => 480,
+        3001..=8000 => 720,
+        _ => 1080,
+    };
+    want.min(max_h)
+}
+
+fn quality_token_for_height(target_h: u32) -> String {
+    format!("{}p", target_h)
+}
+
+/// Insert (or refresh) `#EXT-X-START:TIME-OFFSET=<begin>` in an HLS
+/// playlist. Idempotent: an existing EXT-X-START line is replaced.
+pub fn stamp_hls_start_offset(playlist: &[u8], begin_secs: f64) -> String {
+    let text = String::from_utf8_lossy(playlist);
+    let tag = format!("#EXT-X-START:TIME-OFFSET={:.3}", begin_secs.max(0.0));
+    let mut out: Vec<String> = Vec::with_capacity(text.lines().count() + 1);
+    let mut inserted = false;
+    for line in text.lines() {
+        if line.starts_with("#EXT-X-START") {
+            if !inserted {
+                out.push(tag.clone());
+                inserted = true;
+            }
+            continue;
+        }
+        out.push(line.to_string());
+        if !inserted && line.starts_with("#EXTM3U") {
+            out.push(tag.clone());
+            inserted = true;
+        }
+    }
+    if !inserted {
+        out.insert(0, tag);
+    }
+    let mut body = out.join("\n");
+    body.push('\n');
+    body
+}
+
 pub fn resolve_transcode_height(
     quality: &str,
     src_height: Option<u32>,
@@ -1498,9 +1963,9 @@ pub fn resolve_transcode_height(
         "auto" => match bw_kbps {
             Some(bw) if bw < 1400 => Some(360),
             Some(bw) if bw < 3000 => Some(480),
-            Some(bw) if bw < 6500 => Some(720),
-            Some(bw) if bw < 12000 => Some(1080),
-            _ => None,
+            Some(bw) if bw < 8000 => Some(720),
+            Some(bw) if bw < 16000 => Some(1080),
+            _ => Some(720),
         },
         _ => None,
     }?;
@@ -1541,21 +2006,29 @@ fn http_json_request<R: serde::de::DeserializeOwned>(
     let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
 
     let payload = body.unwrap_or(&[]);
+    let (wire_payload, req_gzipped) = if body.is_some() && !payload.is_empty() {
+        gzip_request_body(payload)
+    } else {
+        (payload.to_vec(), false)
+    };
     let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n"
+        "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n"
     );
     if body.is_some() {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
-            payload.len()
+            wire_payload.len()
         ));
+        if req_gzipped {
+            req.push_str("Content-Encoding: gzip\r\n");
+        }
     }
     req.push_str("\r\n");
     stream
         .write_all(req.as_bytes())
         .and_then(|_| {
-            if !payload.is_empty() {
-                stream.write_all(payload)
+            if !wire_payload.is_empty() {
+                stream.write_all(&wire_payload)
             } else {
                 Ok(())
             }
@@ -1575,7 +2048,24 @@ fn http_json_request<R: serde::de::DeserializeOwned>(
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let resp_body = &raw[header_end + 4..];
+    let resp_body_gzipped = head
+        .lines()
+        .any(|l| {
+            let low = l.to_ascii_lowercase();
+            low.starts_with("content-encoding:") && low.contains("gzip")
+        });
+    let resp_body_owned: Vec<u8>;
+    let resp_body: &[u8] = if resp_body_gzipped {
+        match gunzip_body(&raw[header_end + 4..]) {
+            Some(decoded) => {
+                resp_body_owned = decoded;
+                &resp_body_owned
+            }
+            None => &raw[header_end + 4..],
+        }
+    } else {
+        &raw[header_end + 4..]
+    };
     if !(200..300).contains(&status_code) {
         let msg = String::from_utf8_lossy(resp_body);
         return Err(format!("HTTP {status_code}: {}", msg.trim()));
@@ -1640,6 +2130,320 @@ impl Drop for StreamCounterGuard<'_> {
     }
 }
 
+fn share_segment_cache_root() -> PathBuf {
+    // Segment cache lives beside mpv cache (same cross-platform root the
+    // player uses) so cleanup/pruning is discoverable in one place.
+    valor_player::service::valor_cache_root().join("share-hls")
+}
+
+fn share_prefs(cfg: &ValorShareSettings, target_height: u32) -> valor_core::settings::CastPreferences {
+    valor_core::settings::CastPreferences {
+        max_height: target_height,
+        max_bitrate_mbps: cfg.max_stream_bitrate_mbps,
+        preferred_encoder: cfg.stream_encoder.clone(),
+        force_sdr: cfg.stream_force_sdr,
+        force_stereo: cfg.stream_force_stereo,
+        normalize_loudness: cfg.stream_normalize_loudness,
+        ..Default::default()
+    }
+}
+
+/// Start (or reuse) a cached HLS session and redirect the player to its
+/// playlist. Returns true when the response was fully handled.
+#[allow(clippy::too_many_arguments)]
+fn serve_hls_transcoded(
+    stream: &mut TcpStream,
+    snapshot: &Arc<RwLock<ValorShareSnapshot>>,
+    fingerprint: &str,
+    media_title: &str,
+    file_path: &Path,
+    target_height: u32,
+    start_secs: f64,
+    cfg: &ValorShareSettings,
+    want_audio: Option<usize>,
+    want_sub: Option<usize>,
+) -> bool {
+    if !file_path.is_file() {
+        return false;
+    }
+    let probe = valor_cast::probe_media(file_path, 0.0, &[]);
+    let avail = valor_cast::probe_available_encoders();
+    // ABR ladder is the default Share path: one decode feeds 1080/720/480
+    // (+ HEVC twins on NVENC-class hardware) so hls.js adapts to measured
+    // throughput instead of a static quality guess. Only fall back to the
+    // single-rendition encode when no hardware encoder exists.
+    let use_abr = avail.nvenc || avail.qsv || avail.amf;
+    let prefs = share_prefs(cfg, target_height);
+    let sel_audio = want_audio
+        .filter(|&a| a < probe.audio_tracks.len())
+        .unwrap_or(0);
+    let sel_sub = want_sub.filter(|&si| si < probe.subtitle_tracks.len());
+    // Browser/share clients: SDR H.264 only for the base plan.
+    let plan = valor_cast::plan_cast_route(
+        &probe,
+        valor_cast::CastProtocol::WebReceiver,
+        sel_audio,
+        sel_sub,
+        &prefs,
+        &avail,
+    );
+    let encoder = plan.ffmpeg_encoder.to_string();
+    let accel = encoder != "libx264" && encoder != "copy";
+    let root = share_segment_cache_root();
+    let _ = std::fs::create_dir_all(&root);
+    let begin = (start_secs.floor() / 2.0 * 2.0).max(0.0);
+    let within = start_secs - begin;
+    let cache_tag = format!(
+        "{}-a{}",
+        if use_abr { "abr2" } else { "single1" },
+        sel_audio
+    );
+    let dir = valor_cast::transcode::segment_cache_dir(&root, fingerprint, target_height, &encoder, accel)
+        .join(cache_tag)
+        .join(format!("b{}", begin as u64));
+
+    // Reuse a live session for the same fingerprint+height whose begin
+    // bucket covers the requested start (seek-back/replay is then free).
+    let sessions = {
+        let snap = snapshot.read();
+        snap.hls_sessions.clone()
+    };
+    {
+        // Reuse a live session whose playlist covers the requested time.
+        // The playlist's time 0 is the session's begin bucket, so the
+        // redirect fragment must carry `start - begin` (not 0, and not
+        // the fresh-session `within`): browsers seek to #t=, and the
+        // embedded player reads the same value from its URL to set its
+        // media-time offset. Getting this wrong made resumed/restored
+        // playback restart at the session begin instead of the resume
+        // point. Segments are 2s, so clamp to the 2s bucket grid.
+        let reuse: Option<(String, f64)> = {
+            let map = sessions.lock();
+            map.iter()
+                .find(|(_, sess)| {
+                    if sess.fingerprint != fingerprint
+                        || sess.height != target_height
+                        || sess.abr != use_abr
+                        || sess.dir != dir
+                        || start_secs < sess.begin_secs
+                        || sess.started.elapsed() >= Duration::from_secs(6 * 3600)
+                        || !sess.handle.is_alive()
+                    {
+                        return false;
+                    }
+                    let finished = sess.handle.progress.lock().finished;
+                    // Reuse anywhere inside the encoded frontier (seek-back
+                    // and replay are free); previously only <=6s ahead.
+                    finished || sess.handle.encoded_upto_secs() >= start_secs + 2.0
+                })
+                .map(|(id, sess)| (id.clone(), (start_secs - sess.begin_secs).max(0.0)))
+        };
+        if let Some((id, offset)) = reuse {
+            let bucketed = (offset * 2.0).round() / 2.0;
+            return write_hls_redirect(stream, &id, bucketed);
+        }
+        // Stop any older in-flight session for this same item+height so it
+        // doesn't compete for CPU/GPU after a random skip.
+        {
+            let mut map = sessions.lock();
+            map.retain(|_, sess| {
+                !(sess.fingerprint == fingerprint
+                    && sess.height == target_height
+                    && !sess.handle.progress.lock().finished)
+            });
+        }
+    }
+
+    let session_id = format!(
+        "s{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0)
+    );
+    let cache_opts = valor_cast::transcode::HlsCacheOptions {
+        keep_segments: true,
+        segment_seconds: 2.0,
+        fmp4: use_abr,
+        abr_ladder: use_abr,
+        throttle_ahead_secs: 60.0,
+    };
+    let handle = match valor_cast::transcode::HlsTranscodeSession::start_in_dir_arc(
+        file_path, &dir, begin, probe.duration_secs.max(1.0), &plan, &cache_opts,
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::error!("share HLS start failed: {e}");
+            return false;
+        }
+    };
+    // Wait for the first playlist so the redirect lands on a ready
+    // asset. Cold starts (ffmpeg encoder init + first GOP on a large
+    // file) regularly exceed 2s; giving up then made the client fall
+    // back to the pipe transcode or fail with raw mpv -13. 25s matches
+    // the player's patience while still failing truly dead encodes.
+    // Wait on the session condvar instead of polling the filesystem.
+    let master = dir.join("master.m3u8");
+    let deadline = std::time::Instant::now() + Duration::from_secs(25);
+    while !master.is_file() && std::time::Instant::now() < deadline {
+        if !handle.is_alive() {
+            break;
+        }
+        if !handle.wait_for_next_segment(Duration::from_millis(500)) {
+            std::thread::sleep(Duration::from_millis(60));
+        }
+    }
+    if !master.is_file() {
+        if let Some(err) = handle.error_text() {
+            tracing::error!("share HLS produced no playlist: {err}");
+        }
+        return false;
+    }
+    // Prune cache to ~4 GiB after starting a new encode.
+    valor_cast::transcode::prune_segment_cache(&root, 4 * 1024 * 1024 * 1024);
+    sessions.lock().insert(
+        session_id.clone(),
+        ShareHlsSession {
+            title: media_title.to_owned(),
+            encoder_label: format!("HLS ({encoder})"),
+            dir: dir.clone(),
+            fingerprint: fingerprint.to_string(),
+            height: target_height,
+            begin_secs: begin,
+            handle,
+            started: std::time::Instant::now(),
+            abr: use_abr,
+            last_served_end_secs: std::sync::atomic::AtomicU64::new(0),
+        },
+    );
+    // Bound the live-session map: drop oldest finished/expired entries.
+    {
+        let mut map = sessions.lock();
+        while map.len() > 8 {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, v)| v.started)
+                .map(|(k, _)| k.clone());
+            match oldest {
+                Some(k) => { map.remove(&k); }
+                None => break,
+            }
+        }
+    }
+    write_hls_redirect(stream, &session_id, within)
+}
+
+fn write_hls_redirect(stream: &mut TcpStream, session_id: &str, within_secs: f64) -> bool {
+    let loc = if within_secs > 0.5 {
+        format!("/api/valor/hls/{session_id}/master.m3u8#t={:.2}", within_secs)
+    } else {
+        format!("/api/valor/hls/{session_id}/master.m3u8")
+    };
+    let hdr = format!(
+        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(hdr.as_bytes()).is_ok()
+}
+
+/// Serve playlist/segments for share HLS sessions. Playlists are
+/// rewritten to absolute media time via `#EXT-X-START` offset comments
+/// the local player reads from the `t` it requested (see player offset
+/// plumbing); segments themselves are plain files with Range support.
+fn serve_share_hls_file(
+    stream: &mut TcpStream,
+    snapshot: &Arc<RwLock<ValorShareSnapshot>>,
+    session_id: &str,
+    file_part: &str,
+    head_only: bool,
+    range_hdr: Option<&str>,
+    accept_gzip: bool,
+) -> bool {
+    // ABR ladder files nest one level deep: /v720/seg_00001.m4s and
+    // /v720.m3u8. Allow exactly one safe sub-directory component.
+    let safe_part = |p: &str| -> bool {
+        !p.is_empty()
+            && !p.contains("..")
+            && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))
+    };
+    if !safe_part(file_part) || file_part.contains('\\') {
+        return false;
+    }
+    let (dir, begin_secs, sess_handle, title, height, mode) = {
+        let snap = snapshot.read();
+        let map = snap.hls_sessions.lock();
+        match map.get(session_id) {
+            Some(sess) => (
+                sess.dir.clone(),
+                sess.begin_secs,
+                Arc::clone(&sess.handle),
+                sess.title.clone(), sess.height, sess.encoder_label.clone(),
+            ),
+            None => return false,
+        }
+    };
+    // Resolve nested variant paths without allowing escape from dir.
+    let mut target = dir.clone();
+    for comp in file_part.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            return false;
+        }
+        target.push(comp);
+    }
+    if !target.is_file() {
+        // First segment of a cold transcode can lag the playlist;
+        // 6s was short enough to 404 healthy slow starts. Wait on the
+        // session condvar (segment-ready notifications) instead of polling.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while !target.is_file() && std::time::Instant::now() < deadline {
+            if !sess_handle.wait_for_next_segment(Duration::from_millis(500)) {
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            if !sess_handle.is_alive() {
+                break;
+            }
+        }
+        if !target.is_file() {
+            return false;
+        }
+    }
+    if !head_only {
+        if let Ok(peer) = stream.peer_addr() {
+            *snapshot.read().active_stream_detail.lock() = Some((
+                title, peer.ip().to_string(), height, mode, std::time::Instant::now()
+            ));
+        }
+    }
+    // Throttle bookkeeping: serving seg_N implies the playhead is near
+    // N*2s; feed it to the throttler so ffmpeg pauses once >60s ahead.
+    if let Some(n) = file_part
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.strip_prefix("seg_"))
+        .and_then(|n| n.split('.').next())
+        .and_then(|n| n.parse::<f64>().ok())
+    {
+        let approx_playhead = begin_secs + n * 2.0;
+        sess_handle.set_playhead_secs(approx_playhead);
+        sess_handle.apply_throttle();
+    }
+    if file_part.ends_with(".m3u8") {
+        if let Ok(bytes) = std::fs::read(&target) {
+            // Stamp the session begin so every client (mpv fragment `#t=`,
+            // hls.js STARTING_AT, Safari) can anchor playlist time 0 to
+            // absolute media time. `#EXT-X-START:TIME-OFFSET` is the
+            // standard attribute for exactly this.
+            let body = stamp_hls_start_offset(&bytes, begin_secs);
+            write_simple_gz(stream, "200 OK", "application/vnd.apple.mpegurl", body.as_bytes(), accept_gzip);
+        }
+        return true;
+    }
+    serve_file_range(stream, &target, head_only, range_hdr, &Arc::new(AtomicUsize::new(0)), &Arc::new(AtomicU64::new(0)));
+    true
+}
+
 fn serve_transcoded_stream(
     stream: &mut TcpStream,
     path: &Path,
@@ -1672,35 +2476,75 @@ fn serve_transcoded_stream(
     if start_secs > 0.5 {
         cmd.arg("-ss").arg(format!("{start_secs:.2}"));
     }
-    cmd.arg("-i").arg(path);
-    let mut vf = format!("scale=-2:{target_height}");
-    if cfg.stream_force_sdr {
-        vf.push_str(",zscale=t=linear:npl=100,format=gbrpf32le,tonemap=hable,zscale=t=bt709:m=bt709:r=tv");
+    cmd.arg("-i")
+        .arg(path)
+        .arg("-map")
+        .arg("0:v:0")
+        .arg("-map")
+        .arg("0:a?")
+        .arg("-map")
+        .arg("0:s?")
+        .arg("-c:s")
+        .arg("copy");
+
+    // Colour/scale policy shared with cast (valor-cast::color): share
+    // clients are browsers/TVs of unknown HDR ability, so the safe default
+    // is SDR tonemap for HDR sources — but only when the source actually
+    // IS HDR (probed, cached; probe_media is path+size+mtime cached).
+    // Previously force_sdr blindly applied hable even to SDR sources.
+    let probe = valor_cast::probe_media(path, 0.0, &[]);
+    let caps = valor_cast::color::ScreenCaps::sdr_browser();
+    let do_tonemap = valor_cast::color::needs_tonemap(&probe, caps, cfg.stream_force_sdr);
+    let peak_nits = valor_cast::color::source_peak_nits(&probe);
+    let fast_height = target_height.min(720).max(2);
+    let scale_plan = valor_cast::color::ScalePlan::Down(fast_height);
+    let src_fps = probe.video.as_ref().map(|v| v.fps).unwrap_or(0.0);
+
+    // Native fps preserved (no fps=30 force); GOP aligned to probed fps.
+    let mut vf_parts: Vec<String> = Vec::new();
+    if src_fps > 60.0 {
+        vf_parts.push("fps=60".to_string());
     }
-    vf.push_str(",format=yuv420p");
-    cmd.arg("-vf").arg(vf);
+    if do_tonemap {
+        let avail = valor_cast::probe_available_encoders();
+        if avail.zimg {
+            vf_parts.push(valor_cast::color::hdr_to_sdr_filter(peak_nits));
+        } else {
+            vf_parts.push(valor_cast::color::hdr_to_sdr_filter_no_zimg().to_string());
+        }
+    }
+    if let Some(f) = scale_plan.ffmpeg_filter() {
+        vf_parts.push(f);
+    }
+    vf_parts.push("format=yuv420p".to_string());
+    if !vf_parts.is_empty() {
+        cmd.arg("-vf").arg(vf_parts.join(","));
+    }
 
     let vcodec = match cfg.stream_encoder.as_str() {
         "nvenc" => "h264_nvenc",
         "qsv" => "h264_qsv",
         "amf" => "h264_amf",
+        "videotoolbox" | "vt" => "h264_videotoolbox",
         _ => "libx264",
     };
     cmd.arg("-c:v").arg(vcodec);
+    // Pipe fallback is still VOD-over-HTTP (disk-like buffering by the
+    // player), so use balanced presets — one rate-control mode only:
+    // pure CQ/CRF here (no -b:v stack). The capped path lives in HLS.
     if vcodec == "libx264" {
         cmd.arg("-preset")
-            .arg("ultrafast")
-            .arg("-tune")
-            .arg("zerolatency")
+            .arg("veryfast")
             .arg("-crf")
             .arg("23");
+    } else if vcodec == "h264_nvenc" {
+        cmd.arg("-preset").arg("p4").arg("-tune").arg("hq").arg("-rc").arg("vbr").arg("-cq").arg("23");
+    } else if vcodec == "h264_videotoolbox" {
+        cmd.arg("-allow_sw").arg("0").arg("-realtime").arg("1").arg("-cq").arg("23");
     }
-    if cfg.max_stream_bitrate_mbps > 0 {
-        let br = format!("{}M", cfg.max_stream_bitrate_mbps);
-        let buf = format!("{}M", cfg.max_stream_bitrate_mbps * 2);
-        cmd.arg("-maxrate").arg(br).arg("-bufsize").arg(buf);
-    }
-    cmd.arg("-g").arg("48").arg("-c:a").arg("aac").arg("-b:a").arg("128k");
+    let fps_hint = if src_fps > 1.0 { src_fps } else { 24.0 };
+    let gop = ((fps_hint * 2.0).round() as u32).clamp(12, 240);
+    cmd.arg("-g").arg(gop.to_string()).arg("-keyint_min").arg(gop.to_string()).arg("-sc_threshold").arg("0").arg("-c:a").arg("aac").arg("-b:a").arg("128k");
     if cfg.stream_force_stereo {
         cmd.arg("-ac").arg("2");
     }
@@ -1715,7 +2559,7 @@ fn serve_transcoded_stream(
         .arg("matroska")
         .arg("pipe:1")
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
 
     let Ok(mut child) = cmd.spawn() else {
         return false;
@@ -1724,6 +2568,25 @@ fn serve_transcoded_stream(
         let _ = child.kill();
         return false;
     };
+    if let Some(mut err_pipe) = child.stderr.take() {
+        std::thread::spawn(move || {
+            let mut tail = String::new();
+            let mut b = [0u8; 2048];
+            loop {
+                match err_pipe.read(&mut b) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        tail.push_str(&String::from_utf8_lossy(&b[..n]));
+                        if tail.len() > 4096 { tail = tail[tail.len()-4096..].to_string(); }
+                    }
+                }
+            }
+            let t = tail.trim();
+            if !t.is_empty() {
+                tracing::error!("share transcode ffmpeg: {}", t.lines().rev().take(3).collect::<Vec<_>>().join(" | "));
+            }
+        });
+    }
 
     let _guard = StreamCounterGuard::enter(active_streams);
     let _ = stream.set_write_timeout(None);
@@ -1802,8 +2665,17 @@ fn serve_file_range(
     } else {
         end.saturating_sub(start) + 1
     };
+    // HLS segments (seg_NNNNN.ts/.m4s, init.mp4) are immutable once written;
+    // cache them hard. Direct-play files never match these names. Playlist
+    // (.m3u8) stays short-cache via write_simple_gz, not this path.
+    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let cache_hdr = if fname.contains("seg_") || fname == "init.mp4" {
+        "Cache-Control: public, max-age=31536000, immutable\r\n"
+    } else {
+        ""
+    };
     let mut hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {len}\r\nConnection: close\r\n"
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\n{cache_hdr}Content-Length: {len}\r\nConnection: close\r\n"
     );
     if status.starts_with("206") {
         hdr.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
@@ -1839,9 +2711,21 @@ fn parse_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
     if total == 0 {
         return None;
     }
-    let spec = hdr.strip_prefix("bytes=")?.trim();
-    let (s_str, e_str) = spec.split_once('-')?;
+    let spec = hdr.trim().strip_prefix("bytes=")?.trim();
+    // Multipart ranges ("0-99, 200-299") are legal HTTP. A single-part
+    // server cannot answer them with a plain 206, so a range-aware
+    // client sending them (VLC, browsers) must get the whole entity
+    // (200 OK) instead of a 416 or a wrong partial. Cover only the
+    // first range in full: answering with the first part alone is what
+    // VLC's httpd does too.
+    let first = spec.split(',').next()?.trim();
+    let (s_str, e_str) = first.split_once('-')?;
+    let s_str = s_str.trim();
+    let e_str = e_str.trim();
     if s_str.is_empty() {
+        if e_str.is_empty() {
+            return None;
+        }
         let suffix: u64 = e_str.parse().ok()?;
         let start = total.saturating_sub(suffix);
         return Some((start, total - 1));
@@ -2102,7 +2986,58 @@ mod tests {
         assert_eq!(resolve_transcode_height("auto", Some(1080), Some(2500)), Some(480));
         assert_eq!(resolve_transcode_height("auto", Some(1080), Some(5000)), Some(720));
         assert_eq!(resolve_transcode_height("auto", Some(720), Some(5000)), None);
-        assert_eq!(resolve_transcode_height("auto", Some(2160), Some(25000)), None);
+        assert_eq!(resolve_transcode_height("auto", Some(2160), Some(25000)), Some(1080));
+        assert_eq!(resolve_transcode_height("1080p", Some(2160), None), Some(1080));
+    }
+
+    #[test]
+    fn range_header_is_tolerant_like_vlc_httpd() {
+        assert_eq!(parse_range("bytes=10-19", 100), Some((10, 19)));
+        assert_eq!(parse_range("bytes=10-", 100), Some((10, 99)));
+        assert_eq!(parse_range("bytes=-10", 100), Some((90, 99)));
+        // Whitespace around the spec and numbers (VLC trims tokens).
+        assert_eq!(parse_range("bytes= 5-9 ", 100), Some((5, 9)));
+        // Multipart: answer the first range, as VLC's httpd does.
+        assert_eq!(parse_range("bytes=0-9, 20-29", 100), Some((0, 9)));
+        // Clamped end and unsatisfiable ranges.
+        assert_eq!(parse_range("bytes=90-500", 100), Some((90, 99)));
+        assert_eq!(parse_range("bytes=100-200", 100), None);
+        assert_eq!(parse_range("items=0-9", 100), None);
+    }
+
+    #[test]
+    fn path_percent_decode_keeps_plus_literal() {
+        // Path segments: '+' is a literal plus (RFC 3986).
+        assert_eq!(percent_decode("abc+def"), "abc+def");
+        assert_eq!(percent_decode("a%20b"), "a b");
+        // Query values: form decoding, '+' means space.
+        assert_eq!(percent_decode_form("a+b"), "a b");
+        assert_eq!(percent_decode_form("a%2Bb"), "a+b");
+    }
+
+    #[test]
+    fn hls_start_offset_stamp_is_idempotent_and_correct() {
+        let pl = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg_00000.ts\n";
+        let once = stamp_hls_start_offset(pl.as_bytes(), 124.0);
+        assert!(once.contains("#EXT-X-START:TIME-OFFSET=124.000"), "{once}");
+        assert!(once.starts_with("#EXTM3U"), "{once}");
+        let twice = stamp_hls_start_offset(once.as_bytes(), 3662.5);
+        assert_eq!(twice.matches("#EXT-X-START").count(), 1, "{twice}");
+        assert!(twice.contains("TIME-OFFSET=3662.500"), "{twice}");
+        assert!(twice.contains("seg_00000.ts"), "{twice}");
+    }
+
+    #[test]
+    fn quality_ladder_and_auto_height_match_client_thresholds() {
+        assert_eq!(quality_ladder_for_height(Some(1080), true), vec!["Auto", "Original", "720p", "480p", "360p"]);
+        assert_eq!(quality_ladder_for_height(Some(720), true), vec!["Auto", "Original", "480p", "360p"]);
+        assert_eq!(quality_ladder_for_height(Some(480), false), vec!["Auto", "Original"]);
+        assert_eq!(auto_quality_height(0, Some(1080)), 360);
+        assert_eq!(auto_quality_height(1400, Some(1080)), 360);
+        assert_eq!(auto_quality_height(1401, Some(1080)), 480);
+        assert_eq!(auto_quality_height(3001, Some(1080)), 720);
+        assert_eq!(auto_quality_height(8001, Some(1080)), 1080);
+        assert_eq!(auto_quality_height(99_000, Some(720)), 720);
     }
 
     #[test]
@@ -2110,6 +3045,7 @@ mod tests {
         let public_item = mk_item("fp_pub", r"F:\Movies\Public.mkv");
         let secret_item = mk_item("fp_sec", r"F:\Private\Secret.mkv");
         let snap = ValorShareSnapshot {
+            rate_window: Default::default(),
             settings: ValorShareSettings {
                 enabled: true,
                 port: 9472,
@@ -2151,6 +3087,7 @@ mod tests {
             },
             items: vec![public_item, secret_item],
             positions: HashMap::new(),
+            telemetry: HashMap::new(),
             thumb_dir: None,
             sessions: HashMap::new(),
             hmac_secret: [7u8; 32],
@@ -2160,6 +3097,7 @@ mod tests {
             bytes_sent: Arc::new(AtomicU64::new(0)),
             recent_clients: Arc::new(Mutex::new(HashMap::new())),
             active_stream_detail: Arc::new(Mutex::new(None)),
+            hls_sessions: Arc::new(Mutex::new(HashMap::new())),
         };
 
         let anon = authorized_items_for(&snap, 1000, None);

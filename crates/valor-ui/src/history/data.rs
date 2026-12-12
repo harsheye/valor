@@ -355,9 +355,14 @@ pub fn build_history_snapshot(
             parent_folder(&file_path).to_string_lossy().to_string()
         };
 
+        // Same canonical key the cache is stored under: raw lowercase
+        // missed whenever the history title ("The Bear") differed from
+        // the library series key ("the bear").
+        let title_key = crate::shell_state::ShellState::tmdb_cache_key(&title);
         let rating = tmdb_cache
-            .get(&title.to_lowercase())
-            .map(|info| info.vote_average)
+            .iter()
+            .find(|(k, _)| crate::shell_state::ShellState::tmdb_cache_key(k.as_str()) == title_key)
+            .map(|(_, info)| info.vote_average)
             .filter(|r| *r > 0.0);
 
         let marked_done = optimistically_done.contains(&s.fingerprint) || progress >= 0.90;

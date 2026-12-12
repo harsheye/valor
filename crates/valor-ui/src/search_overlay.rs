@@ -430,6 +430,7 @@ fn run_search_pass<'a>(
 enum FlatRowKind {
     Series {
         series_id: String,
+        #[allow(dead_code)]
         title: String,
     },
     Episode {

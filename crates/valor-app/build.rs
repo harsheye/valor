@@ -3,6 +3,21 @@ use std::path::{Path, PathBuf};
 
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+
+    // macOS (Apple Silicon + Intel): link Metal/OpenGL frameworks for
+    // eframe "glow". Done here (not .cargo/config.toml) so it applies
+    // automatically in CI and locally without extra setup files.
+    if target_os == "macos" {
+        println!("cargo:rustc-link-lib=framework=Metal");
+        println!("cargo:rustc-link-lib=framework=OpenGL");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+        // Minimum deployment target: macOS 11 (first Apple Silicon release).
+        // Harmless if the toolchain default is already >= 11.
+        let min = std::env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".to_string());
+        println!("cargo:rustc-link-arg=-mmacosx-version-min={min}");
+        return;
+    }
+
     if target_os != "windows" {
         return;
     }

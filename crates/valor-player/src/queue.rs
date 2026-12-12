@@ -117,7 +117,18 @@ impl PlaybackQueue {
                 .current_id
                 .as_ref()
                 .and_then(|id| self.items.iter().position(|item| &item.id == id));
-            let mut seed = self.items.len() as u64 ^ 0x9E37_79B9;
+            // VLC reshuffles from a fresh random seed every time shuffle
+            // is turned on (playlist.c uses vlc_rand_bytes); a seed derived
+            // from the queue length made every toggle of the same queue
+            // produce the identical order.
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x9E37_79B9)
+                ^ (self.items.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if seed == 0 {
+                seed = 0x9E37_79B9;
+            }
             for index in (1..self.shuffle_order.len()).rev() {
                 seed ^= seed << 13;
                 seed ^= seed >> 7;
@@ -207,5 +218,50 @@ impl PlaybackQueue {
             .get(self.cursor)
             .and_then(|index| self.items.get(*index))
             .map(|item| item.id.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str) -> QueueItem {
+        QueueItem {
+            id: id.to_string(),
+            fingerprint: String::new(),
+            path: PathBuf::from(format!("/media/{id}.mkv")),
+            title: id.to_string(),
+            duration_secs: None,
+        }
+    }
+
+    #[test]
+    fn shuffle_keeps_current_first_and_is_a_permutation() {
+        let mut q = PlaybackQueue::default();
+        q.replace((0..8).map(|i| item(&format!("i{i}"))).collect(), 3);
+        let current = q.current().unwrap().id.clone();
+        q.set_shuffle(true);
+        assert_eq!(q.shuffle_order.len(), 8);
+        assert_eq!(q.current().unwrap().id, current);
+        let mut sorted = q.shuffle_order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..8).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn reshuffle_uses_a_fresh_seed() {
+        // The old seed was derived only from the queue length, so the
+        // same queue always produced the same order. With a time-based
+        // seed, toggling shuffle off/on repeatedly must eventually
+        // produce a different permutation.
+        let mut q = PlaybackQueue::default();
+        q.replace((0..24).map(|i| item(&format!("i{i}"))).collect(), 0);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8 {
+            q.set_shuffle(false);
+            q.set_shuffle(true);
+            seen.insert(q.shuffle_order.clone());
+        }
+        assert!(seen.len() > 1, "shuffle order never changed across toggles");
     }
 }

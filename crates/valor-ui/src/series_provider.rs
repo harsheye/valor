@@ -26,6 +26,13 @@ pub struct EpisodeInfo {
     pub resume_position: f64,
     pub watched_fraction: f32,
     pub is_current: bool,
+    /// False when this episode is only known from TMDB metadata and the
+    /// file is not present locally (or on the connected server). The UI
+    /// still lists it — greyed out, "Not downloaded" — but must not
+    /// offer it for playback. Defaults to false for old serialized
+    /// data; builders always set it explicitly.
+    #[serde(default)]
+    pub is_available: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -80,12 +87,22 @@ fn lookup_tmdb<'a>(
     tmdb_cache: &'a HashMap<String, TmdbSeriesInfo>,
     series_key: &str,
 ) -> Option<&'a TmdbSeriesInfo> {
-    let lower = series_key.trim().to_ascii_lowercase();
-    tmdb_cache.get(&lower).or_else(|| {
-        tmdb_cache
-            .values()
-            .find(|info| info.name.trim().eq_ignore_ascii_case(series_key.trim()))
-    })
+    // Same canonical shape the cache is written with: raw keys here are
+    // series ids / parsed titles ("The Bear", "the.bear.s01", ...), so a
+    // plain lowercase get() missed whenever the shapes differed.
+    let want = crate::shell_state::ShellState::tmdb_cache_key(series_key);
+    if want.is_empty() {
+        return None;
+    }
+    tmdb_cache
+        .iter()
+        .find(|(k, _)| crate::shell_state::ShellState::tmdb_cache_key(k.as_str()) == want)
+        .map(|(_, info)| info)
+        .or_else(|| {
+            tmdb_cache
+                .values()
+                .find(|info| crate::shell_state::ShellState::tmdb_cache_key(&info.name) == want)
+        })
 }
 
 fn compute_progress(
@@ -136,7 +153,12 @@ fn compute_next_episode(
     for season in seasons {
         for ep in &season.episodes {
             if found_current {
-                return Some(ep.clone());
+                // Only auto-advance to an episode that can actually be
+                // played; a TMDB-only episode must never be queued.
+                if ep.is_available {
+                    return Some(ep.clone());
+                }
+                continue;
             }
             if ep.is_current
                 || (season.season_number == current_season && ep.number == current_ep_num)
@@ -147,6 +169,44 @@ fn compute_next_episode(
         }
     }
     None
+}
+
+/// Merge TMDB's full episode list into a locally-built season map:
+/// episodes present in `present` (local files / server items) stay
+/// playable; every other TMDB episode is appended as
+/// `is_available = false` so the UI can list it greyed-out instead of
+/// silently dropping it (the old behaviour dropped ep 1–2 when only
+/// ep 3 was on disk). Seasons/numbers with no local file at all still
+/// appear, marked unavailable.
+fn append_unavailable_tmdb_episodes(
+    by_season: &mut BTreeMap<u32, Vec<EpisodeInfo>>,
+    tmdb: Option<&TmdbSeriesInfo>,
+) {
+    let Some(tmdb) = tmdb else { return };
+    for ((s_num, e_num), detail) in &tmdb.episode_details {
+        let eps = by_season.entry(*s_num).or_default();
+        if eps.iter().any(|e| e.number == *e_num) {
+            continue;
+        }
+        let title = if detail.title.trim().is_empty() {
+            format!("Episode {e_num}")
+        } else {
+            detail.title.clone()
+        };
+        eps.push(EpisodeInfo {
+            id: String::new(),
+            fingerprint: String::new(),
+            number: *e_num,
+            title,
+            description: detail.overview.clone(),
+            thumbnail_url: None,
+            duration: detail.runtime_mins.map(|m| m as f64 * 60.0).unwrap_or(0.0),
+            resume_position: 0.0,
+            watched_fraction: 0.0,
+            is_current: false,
+            is_available: false,
+        });
+    }
 }
 
 pub fn build_series_data(
@@ -219,8 +279,13 @@ pub fn build_series_data(
                 resume_position,
                 watched_fraction,
                 is_current: is_cur,
+                // Remote items come from a connected server's cached
+                // inventory — playable via its stream URL.
+                is_available: !r.stream_url.trim().is_empty(),
             });
         }
+
+        append_unavailable_tmdb_episodes(&mut by_season, tmdb);
 
         let seasons: Vec<SeasonInfo> = by_season
             .into_iter()
@@ -326,8 +391,13 @@ pub fn build_series_data(
             resume_position,
             watched_fraction,
             is_current: is_cur,
+            // Local inventory row (is_missing rows are skipped above):
+            // the file is on disk, so this episode is playable.
+            is_available: true,
         });
     }
+
+    append_unavailable_tmdb_episodes(&mut by_season, tmdb);
 
     let seasons: Vec<SeasonInfo> = by_season
         .into_iter()

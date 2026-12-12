@@ -9,10 +9,10 @@ use crate::{
     },
     CastDevice, CastPrepStage, CastProtocol, CastRouteMode, CastSnapshot, CastTrackInfo,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::RwLock;
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         mpsc::{self, Sender},
         Arc,
@@ -96,6 +96,7 @@ impl CastManager {
                     devices: devs_w,
                     encoders: enc_w,
                     hls: None,
+                    hls_prev: None,
                     chromecast: None,
                     active_device: None,
                     active_probe: None,
@@ -108,7 +109,7 @@ impl CastManager {
                 };
 
                 loop {
-                    match rx.recv_timeout(Duration::from_millis(650)) {
+                    match rx.recv_timeout(Duration::from_millis(1000)) {
                         Ok(cmd) => rt.handle(cmd),
                         Err(mpsc::RecvTimeoutError::Timeout) => rt.tick(),
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -222,7 +223,12 @@ struct CastRuntime {
     snapshot: Arc<RwLock<CastSnapshot>>,
     devices: Arc<RwLock<Vec<CastDevice>>>,
     encoders: AvailableEncoders,
-    hls: Option<HlsTranscodeSession>,
+    hls: Option<Arc<HlsTranscodeSession>>,
+    /// Previous encode kept for seek/replay reuse (cast cache): if the new
+    /// start is inside the old session's encoded frontier, resume checking
+    /// is skipped and a fresh session is only launched when needed. The old
+    /// Arc is dropped (child killed, dir removed) when replaced.
+    hls_prev: Option<Arc<HlsTranscodeSession>>,
     chromecast: Option<ChromecastClient>,
     active_device: Option<CastDevice>,
     active_probe: Option<SourceProbe>,
@@ -532,7 +538,10 @@ impl CastRuntime {
             format!("http://{lan_ip}:{}/subtitle?gen={}&fmt={fmt}", self.server_port, self.generation)
         });
 
-        self.hls = None;
+        // NOTE: self.hls is NOT cleared up-front any more — the HLS branch
+        // below first checks whether the live session already covers the
+        // seek target (reuse without an ffmpeg restart). DirectPlay drops
+        // it inside its arm.
         self.active_offset_secs = 0.0;
 
         let (stream_url, mime) = match plan.mode {
@@ -541,8 +550,11 @@ impl CastRuntime {
                     let mut g = st.write();
                     g.media_path = Some(probe.path.clone());
                     g.hls_dir = None;
+                    g.hls_session = None;
                     g.subtitle_source = sub_spec.clone();
                 }
+                self.hls = None;
+                self.hls_prev = None;
                 let url = format!("http://{lan_ip}:{}/file?gen={}", self.server_port, self.generation);
                 let mime = match probe.container.as_str() {
                     "mkv" => "video/x-matroska",
@@ -561,27 +573,73 @@ impl CastRuntime {
                     snap.burned_subtitles = plan.burn_subtitles;
                     snap.notice = Some(format!("Preparing cast ({})…", plan.reason));
                 }
-                match HlsTranscodeSession::start(
+                // Align to a 2s bucket: the device plays from segment 0,
+                // so reported position = begin + device position, and the
+                // web receiver is told to jump `within` seconds in.
+                let begin = (start_secs.floor() / 2.0 * 2.0).max(0.0);
+                // Small seek INSIDE already-encoded segments: reuse the live
+                // session (no ffmpeg restart). The device/receiver jumps
+                // within its existing playlist; seek_target below carries
+                // the within-session offset. Only relaunch when the target
+                // is beyond the encoded frontier.
+                let prev_arc = match (&self.hls, &self.hls_prev) {
+                    (Some(cur), _) if start_secs >= cur.begin_secs
+                        && cur.is_alive()
+                        && cur.encoded_upto_secs() >= start_secs + 4.0 => {
+                        Some(Arc::clone(cur))
+                    }
+                    (_, Some(prev)) if start_secs >= prev.begin_secs
+                        && prev.is_alive()
+                        && prev.encoded_upto_secs() >= start_secs + 4.0 => {
+                        Some(Arc::clone(prev))
+                    }
+                    _ => None,
+                };
+                if let Some(prev) = prev_arc {
+                    self.active_offset_secs = prev.begin_secs;
+                    self.hls_prev = self.hls.take();
+                    self.hls = Some(Arc::clone(&prev));
+                    if let Some(ref st) = self.server_state {
+                        let mut g = st.write();
+                        g.hls_dir = Some(prev.output_dir.clone());
+                        g.hls_session = Some(Arc::clone(&prev));
+                    }
+                    let url = format!(
+                        "http://{lan_ip}:{}/hls/{}/master.m3u8",
+                        self.server_port, session_id
+                    );
+                    (url, "application/vnd.apple.mpegurl".to_string())
+                } else {
+                match HlsTranscodeSession::start_with_cache(
                     &probe.path,
                     &session_id,
-                    start_secs,
+                    begin,
                     probe.duration_secs,
                     &plan,
+                    &crate::transcode::HlsCacheOptions::default(),
                 ) {
                     Ok(hls) => {
-                        self.active_offset_secs = start_secs;
+                        self.active_offset_secs = begin;
                         let hls_dir = hls.output_dir.clone();
-                        self.hls = Some(hls);
+                        // Keep the previous session alive briefly for seek-back
+                        // reuse; it is replaced on the next relaunch.
+                        self.hls_prev = self.hls.take();
+                        self.hls = Some(Arc::clone(&hls));
                         if let Some(ref st) = self.server_state {
                             let mut g = st.write();
                             g.media_path = Some(probe.path.clone());
                             g.hls_dir = Some(hls_dir.clone());
+                            g.hls_session = Some(Arc::clone(&hls));
                             g.subtitle_source = sub_spec.clone();
                         }
+                        // Wait for the first playlist via the session condvar
+                        // (notified by the progress reader thread).
                         let master = hls_dir.join("master.m3u8");
                         let deadline = Instant::now() + Duration::from_secs(6);
                         while !master.is_file() && Instant::now() < deadline {
-                            std::thread::sleep(Duration::from_millis(80));
+                            if !hls.wait_for_next_segment(Duration::from_millis(500)) {
+                                std::thread::sleep(Duration::from_millis(80));
+                            }
                         }
                         let url = format!(
                             "http://{lan_ip}:{}/hls/{}/master.m3u8",
@@ -593,6 +651,7 @@ impl CastRuntime {
                         self.set_error(&err);
                         return;
                     }
+                }
                 }
             }
         };
@@ -613,7 +672,7 @@ impl CastRuntime {
             g.receiver.seek_target_secs = if plan.mode == CastRouteMode::DirectPlay {
                 start_secs
             } else {
-                0.0
+                (start_secs - self.active_offset_secs).max(0.0)
             };
             g.receiver.seek_seq += 1;
         }
@@ -729,11 +788,37 @@ impl CastRuntime {
     }
 
     fn tick(&mut self) {
+        // Feed the throttle: playhead (absolute) vs encoded frontier.
+        // Suspends ffmpeg while >60s ahead; resumes below 30s ahead.
+        if let Some(ref hls) = self.hls {
+            let pos = self.snapshot.read().position_secs;
+            if pos > 0.0 {
+                hls.set_playhead_secs(pos);
+            }
+            hls.apply_throttle();
+        }
         if let Some(ref hls) = self.hls {
             let p = hls.progress.lock().clone();
-            self.snapshot.write().transcode_percent = p.percent;
+            {
+                let mut snap = self.snapshot.write();
+                // Only write when the rounded percent actually changed —
+                // otherwise every 650ms tick invalidates the UI snapshot.
+                if (snap.transcode_percent - p.percent).abs() >= 0.5 || p.finished {
+                    snap.transcode_percent = p.percent;
+                }
+            }
         }
-        if self.last_poll.elapsed() < Duration::from_secs(1) {
+        if let Some(ref hls) = self.hls {
+            if !hls.is_alive() {
+                if let Some(err) = hls.error_text() {
+                    let stage = self.snapshot.read().stage;
+                    if matches!(stage, CastPrepStage::Transcoding | CastPrepStage::Buffering | CastPrepStage::Connecting) {
+                        self.set_error(&format!("Transcoding failed: {err}"));
+                    }
+                }
+            }
+        }
+        if self.last_poll.elapsed() < Duration::from_secs(2) {
             return;
         }
         self.last_poll = Instant::now();
@@ -805,6 +890,7 @@ impl CastRuntime {
             g.receiver.media_url.clear();
             g.media_path = None;
             g.hls_dir = None;
+            g.hls_session = None;
         }
         if let Some(ref mut cc) = self.chromecast.take() {
             let _ = cc.stop();
@@ -885,12 +971,31 @@ fn build_receiver_url(port: u16) -> Option<String> {
 }
 
 fn cache_file_path() -> PathBuf {
-    std::env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir())
-        .join("valor")
-        .join("Valor")
+    valor_data_root()
         .join("cast_devices.json")
+}
+
+/// Cross-platform app data root (was %LOCALAPPDATA%-only, so on macOS this
+/// fell back to /tmp and lost the device cache every reboot).
+pub fn valor_data_root() -> PathBuf {
+    if let Ok(x) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(x).join("valor").join("Valor");
+    }
+    if cfg!(target_os = "macos") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("com.valor.Valor");
+        }
+    }
+    if let Ok(x) = std::env::var("XDG_DATA_HOME") {
+        return PathBuf::from(x).join("valor");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local").join("share").join("valor");
+    }
+    std::env::temp_dir().join("valor-data")
 }
 
 fn load_device_cache() -> Vec<CastDevice> {

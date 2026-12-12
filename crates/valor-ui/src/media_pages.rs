@@ -219,6 +219,7 @@ fn format_time(seconds: f64) -> Option<String> {
     })
 }
 
+#[allow(dead_code)]
 fn format_hms(seconds: f64) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
         return "--:--".to_string();
@@ -694,7 +695,7 @@ pub(crate) fn render_unified_media_card(
     let thumb_rect = Rect::from_min_size(card_rect.min, Vec2::new(card_rect.width(), thumb_h));
     let mut response = ui.interact(
         thumb_rect,
-        ui.scope_id().with((scope_salt, "card", card.id)),
+        ui.scope_id().with((scope_salt, "card", card.file_path)),
         Sense::click(),
     );
     if let Some(tip) = &card.tooltip {
@@ -705,10 +706,21 @@ pub(crate) fn render_unified_media_card(
     }
 
     let tile_radius = CornerRadius::same(10);
-    let thumb = thumbnail_path(card.fingerprint);
+    let details = state.tmdb_library_details.get(card.fingerprint);
+    if let Some(info) = details {
+        let cast = info.cast.iter().map(|p| p.name.as_str()).take(6).collect::<Vec<_>>().join(", ");
+        response = response.on_hover_ui(|ui| {
+            if !info.overview.is_empty() { ui.label(&info.overview); }
+            if !info.directors.is_empty() { ui.label(format!("Director: {}", info.directors.join(", "))); }
+            if !cast.is_empty() { ui.label(format!("Cast: {cast}")); }
+        });
+    }
+    let artwork = details.and_then(|info| if thumb_rect.width() >= thumb_rect.height() { info.backdrop_path.clone() } else { info.poster_path.clone() });
+    let texture_key = artwork.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| card.fingerprint.to_owned());
+    let thumb = artwork.or_else(|| thumbnail_path(card.fingerprint));
     if let Some(tex) = thumb
         .as_ref()
-        .and_then(|p| textures.get_or_request(ui.ctx(), card.fingerprint, Some(p)))
+        .and_then(|p| textures.get_or_request(ui.ctx(), &texture_key, Some(p)))
     {
         ui.painter().rect_filled(thumb_rect, tile_radius, tokens.content_surface);
         egui::Image::new(egui::load::SizedTexture::from_handle(tex))
@@ -2446,11 +2458,10 @@ fn render_series_grid(
                             }
 
                             let tmdb_poster = state
-                                .tmdb_series_cache
-                                .get(&item.series_key)
-                                .and_then(|i| i.poster_path.clone());
+                                .tmdb_info_for(&item.series_key)
+                                .and_then(|i| i.backdrop_path.clone());
                             let (tex_key, thumb_path) = if let Some(p) = tmdb_poster {
-                                (format!("series_poster_{}", item.series_key), Some(p))
+                                (format!("series_backdrop_{}", item.series_key), Some(p))
                             } else if let Some(p) = thumbnail_path(&item.primary_fingerprint) {
                                 (item.primary_fingerprint.clone(), Some(p))
                             } else if let Some((fp, p)) = item.episodes.iter().find_map(|e| {
@@ -2518,7 +2529,7 @@ fn render_series_grid(
                                     .color(if response.hovered() { tokens.accent } else { tokens.text_primary }),
                             );
 
-                            let tmdb_info = state.tmdb_series_cache.get(&item.series_key);
+                            let tmdb_info = state.tmdb_info_for(&item.series_key);
                             let sub_text = if let Some(info) = tmdb_info {
                                 let missing = (info.total_episodes as usize).saturating_sub(item.episode_count);
                                 if missing > 0 {
@@ -4207,7 +4218,7 @@ fn render_series_detail_page(
     };
 
     let mut action = ShellAction::None;
-    let tmdb_info = state.tmdb_series_cache.get(&item.series_key).cloned();
+    let tmdb_info = state.tmdb_info_for(&item.series_key).cloned();
 
     let full_rect = ui.max_rect();
     ui.painter().rect_filled(full_rect, CornerRadius::ZERO, colors::BG);
@@ -4317,9 +4328,16 @@ fn render_series_detail_page(
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                            // TMDB's own vote is the primary rating; IMDb is
+                            // only shown when TMDB has none, Trakt last.
                             let rating = tmdb_info
                                 .as_ref()
-                                .and_then(|i| i.imdb_rating.or((i.vote_average > 0.0).then_some(i.vote_average)));
+                                .and_then(|i| {
+                                    (i.vote_average > 0.0)
+                                        .then_some(i.vote_average)
+                                        .or_else(|| i.imdb_rating.filter(|r| *r > 0.0))
+                                        .or_else(|| state.display_rating(i))
+                                });
                             if let Some(r) = rating.filter(|&v| v > 0.0) {
                                 IMDbBadge::show(ui, r);
                             }
@@ -4361,15 +4379,27 @@ fn render_series_detail_page(
                         });
 
                         ui.add_space(12.0);
+                        let has_tmdb_key = !state.settings.tmdb_api_key.trim().is_empty();
+                        let is_syncing = state.tmdb_pending.contains(&item.series_key);
                         let synopsis = tmdb_info
                             .as_ref()
                             .map(|i| i.overview.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| {
-                                "Offline library series. Add a TMDB or OMDb API key in Settings to sync synopsis, cast, and episode details."
-                                    .to_string()
+                                if is_syncing {
+                                    "Syncing series details from TMDB…".to_string()
+                                } else if has_tmdb_key {
+                                    "TMDB is connected but this series hasn't matched yet. Open the series again in a few seconds — if it still shows this, the title may differ from TMDB's listing."
+                                        .to_string()
+                                } else {
+                                    "Offline library series. Add a TMDB or OMDb API key in Settings to sync synopsis, cast, and episode details."
+                                        .to_string()
+                                }
                             });
                         render_two_line_synopsis(ui, &synopsis);
+                        if let Some(info) = &tmdb_info {
+                            if !info.directors.is_empty() { ui.label(format!("Director: {}", info.directors.join(", "))); }
+                        }
 
                         ui.add_space(18.0);
                         ui.horizontal_wrapped(|ui| {
@@ -4430,6 +4460,23 @@ fn render_series_detail_page(
                                         series_key: item.series_key.clone(),
                                         mark_watched: !item.is_completed,
                                     };
+                                }
+                            }
+                            if has_tmdb_key && tmdb_info.is_none() {
+                                let sync_lbl = if is_syncing {
+                                    "Syncing TMDB…"
+                                } else {
+                                    "Sync TMDB"
+                                };
+                                if ActionButton::secondary(
+                                    ui.scope_id().with("series_hero_sync_tmdb"),
+                                    None,
+                                    sync_lbl,
+                                )
+                                .show(ui)
+                                .clicked()
+                                {
+                                    action = ShellAction::RefreshSeriesTmdb(item.series_key.clone());
                                 }
                             }
                             if let Some(fav_fp) = state
@@ -4784,9 +4831,8 @@ fn render_series_detail_page(
                             .map(|m| (m.duration / 60.0).round() as u32)
                     });
 
-                let ep_rating = ep_detail
-                    .map(|d| d.vote_average)
-                    .filter(|&v| v > 0.0);
+                // TMDB episode vote_average is primary; Trakt fallback in display_rating path.
+                let ep_rating = state.episode_display_rating(tmdb_info.as_ref(), active_season, ep_num);
 
                 let progress_ratio = local.and_then(|m| {
                     positions.get(&m.fingerprint).and_then(|p| {

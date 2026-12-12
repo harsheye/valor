@@ -27,6 +27,18 @@ pub struct VideoStreamInfo {
     pub is_hdr: bool,
     pub color_trc: String,
     pub pix_fmt: String,
+    /// BT.2020 primaries = wide-gamut HDR-style source even when trc is odd.
+    #[serde(default)]
+    pub color_primaries: String,
+    /// Full vs limited range matters for correct black levels after conversion.
+    #[serde(default)]
+    pub color_range: String,
+    /// Dolby Vision profile (0 = none / not signalled).
+    #[serde(default)]
+    pub dolby_vision_profile: u32,
+    /// Peak mastering-display luminance in nits (0 = unknown).
+    #[serde(default)]
+    pub peak_nits: u32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,7 +55,23 @@ pub struct SourceProbe {
 
 static PROBE_CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, u64), SourceProbe>>> = OnceLock::new();
 
+static BINARY_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+
 pub fn find_binary(name: &str) -> Option<PathBuf> {
+    // Filesystem + PATH scan on every call was surprisingly hot: plan_cast_route,
+    // every subtitle fetch, every transcode start all re-stat'ed PATH dirs.
+    // Cache the resolved path for the process lifetime (binaries don't move
+    // mid-session in any way that matters here).
+    let cache = BINARY_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(hit) = cache.lock().get(name) {
+        return hit.clone();
+    }
+    let resolved = find_binary_uncached(name);
+    cache.lock().insert(name.to_string(), resolved.clone());
+    resolved
+}
+
+fn find_binary_uncached(name: &str) -> Option<PathBuf> {
     let exe_name = if cfg!(windows) && !name.ends_with(".exe") {
         format!("{name}.exe")
     } else {
@@ -79,6 +107,47 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
             r"C:\ffmpeg\bin",
             r"C:\Program Files\ffmpeg\bin",
         ] {
+            let cand = Path::new(extra).join(&exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    // macOS: Homebrew (Apple Silicon /opt/homebrew, Intel /usr/local) and
+    // the app-bundle Contents/MacOS + Resources/tools locations. Without
+    // this, a bundled .app on Apple Silicon finds no ffmpeg at all.
+    #[cfg(target_os = "macos")]
+    {
+        for extra in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/opt/homebrew/opt/ffmpeg/bin",
+        ] {
+            let cand = Path::new(extra).join(&exe_name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Ok(cur) = std::env::current_exe() {
+            // .../Valor.app/Contents/MacOS/valor -> .../Resources/tools/<bin>
+            if let Some(contents) = cur.parent().and_then(|p| p.parent()) {
+                for cand in [
+                    contents.join("Resources").join("tools").join(&exe_name),
+                    contents.join("MacOS").join(&exe_name),
+                    contents.join("Frameworks").join(&exe_name),
+                ] {
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for extra in ["/usr/bin", "/usr/local/bin", "/snap/bin"] {
             let cand = Path::new(extra).join(&exe_name);
             if cand.is_file() {
                 return Some(cand);
@@ -140,7 +209,13 @@ pub fn probe_media(path: &Path, fallback_duration: f64, fallback_tracks: &[CastT
         ext_idx += 1;
     }
 
-    cache.lock().insert(key, probe.clone());
+    {
+        let mut guard = cache.lock();
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, probe.clone());
+    }
     probe
 }
 
@@ -220,12 +295,43 @@ pub(crate) fn parse_ffprobe_json(path: &Path, size_bytes: u64, json_str: &str) -
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
+                    let color_primaries = stream
+                        .get("color_primaries")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let color_range = stream
+                        .get("color_range")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
                     let pix_fmt = stream
                         .get("pix_fmt")
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_ascii_lowercase();
-                    let is_hdr = matches!(color_trc.as_str(), "smpte2084" | "arib-std-b67");
+                    // HDR if: PQ/HLG transfer, BT.2020 primaries at 10-bit,
+                    // or Dolby Vision side data. Catches files whose trc tag
+                    // is missing but which are clearly HDR10 masters.
+                    let is_10bit = pix_fmt.contains("10le")
+                        || pix_fmt.contains("10be")
+                        || pix_fmt.contains("p010")
+                        || pix_fmt.contains("p10");
+                    let has_dovi = stream
+                        .get("side_data_list")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|arr| {
+                            arr.iter().any(|sd| {
+                                sd.get("side_data_type")
+                                    .and_then(|v| v.as_str())
+                                    .is_some_and(|t| t.to_ascii_lowercase().contains("dolby"))
+                            })
+                        });
+                    let is_hdr = matches!(color_trc.as_str(), "smpte2084" | "arib-std-b67")
+                        || has_dovi
+                        || (color_primaries == "bt2020" && is_10bit);
+                    let dolby_vision_profile = if has_dovi { 5 } else { 0 };
+                    let peak_nits = parse_mastering_peak_nits(stream);
                     let fps = stream
                         .get("avg_frame_rate")
                         .and_then(|v| v.as_str())
@@ -241,6 +347,10 @@ pub(crate) fn parse_ffprobe_json(path: &Path, size_bytes: u64, json_str: &str) -
                         is_hdr,
                         color_trc,
                         pix_fmt,
+                        color_primaries,
+                        color_range,
+                        dolby_vision_profile,
+                        peak_nits,
                     });
                 }
                 "audio" => {
@@ -293,6 +403,44 @@ fn parse_rate(rate: &str) -> Option<f64> {
     let n: f64 = num.parse().ok()?;
     let d: f64 = den.parse().ok()?;
     if d > 0.0 { Some(n / d) } else { None }
+}
+
+/// Best-effort mastering-display peak from ffprobe side_data (max_luminance
+/// is in 0.0001 cd/m² units per SMPTE ST 2086). Returns 0 when unknown —
+/// callers must not treat 0 as "0 nits".
+fn parse_mastering_peak_nits(stream: &serde_json::Value) -> u32 {
+    let Some(arr) = stream.get("side_data_list").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    for sd in arr {
+        let t = sd
+            .get("side_data_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !t.contains("mastering") && !t.contains("content_light") {
+            continue;
+        }
+        // ffprobe exposes max_luminance as a string like "10000000" (×1e-4 nit)
+        // or as max_content_light_level in nit-like units; try both.
+        for key in ["max_luminance", "max_content_light_level", "max_cll"] {
+            if let Some(v) = sd.get(key) {
+                let raw = v
+                    .as_str()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .or_else(|| v.as_f64())
+                    .unwrap_or(0.0);
+                if raw > 10_000.0 {
+                    // stored ×10⁴ → nits
+                    return (raw / 10_000.0).round() as u32;
+                }
+                if raw >= 50.0 {
+                    return raw.round() as u32;
+                }
+            }
+        }
+    }
+    0
 }
 
 fn fallback_probe(

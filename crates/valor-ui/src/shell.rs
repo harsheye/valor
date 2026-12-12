@@ -25,6 +25,17 @@ pub enum ShellAction {
         start_secs: f64,
         audio_only: bool,
     },
+    /// Home hero: (re)start the muted preview trailer for this file at
+    /// this position. Handled in valor-app by the preview service.
+    HeroPreviewPlay {
+        path: PathBuf,
+        start_secs: f64,
+    },
+    /// Home hero: stop the muted preview trailer (leaving Home, opening
+    /// the main player, or the user paused it).
+    HeroPreviewStop,
+    /// Home hero: pause/resume the muted preview trailer.
+    HeroPreviewSetPlaying(bool),
     OpenWithApp(PathBuf),
     LocateEpisodeFile {
         series_key: String,
@@ -36,6 +47,9 @@ pub enum ShellAction {
         mark_watched: bool,
     },
     ToggleSeriesReminder(String),
+    /// Series detail page: force a fresh TMDB fetch for this series key
+    /// (clears the retry backoff so a failed lookup can be re-run on demand).
+    RefreshSeriesTmdb(String),
     ToggleFavourite(String),
     ShufflePlay(Vec<PathBuf>),
     ShufflePlaylist(String),
@@ -77,6 +91,12 @@ pub enum ShellAction {
     StartTraktDeviceAuth,
     PollTraktDeviceToken,
     DisconnectTrakt,
+    /// Integrations tab: live-check one API key (`tmdb`, `omdb`,
+    /// `theintrodb`, `opensubtitles`, `trakt`). valor-app runs the probe
+    /// on a worker thread and reports back through `trakt_tx`-style
+    /// channels / `api_connection_status` on ShellState.
+    CheckApiConnection(String),
+    CheckAllApiConnections,
     CreatePlaylist(String),
     CreatePlaylistWithItems {
         name: String,
@@ -141,12 +161,25 @@ pub enum ShellAction {
     OpenDefaultAppsSettings,
 }
 
+/// Result of a live Integrations "Check connection" probe, stored on
+/// `ShellState::api_connection_status` keyed by service id.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ApiConnectionStatus {
+    /// The key authenticated successfully.
+    Active,
+    /// The service rejected the key (401/403) or returned an error body.
+    Invalid(String),
+    /// Could not reach the service (network error / timeout).
+    Unreachable(String),
+}
+
 pub struct ShellRenderer<'a> {
     pub tokens: &'a ShellTokens,
     pub icons: &'a IconRegistry,
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 struct FlatTreeNode {
     name: String,
     path: PathBuf,
@@ -156,6 +189,7 @@ struct FlatTreeNode {
     has_subfolders: bool,
 }
 
+#[allow(dead_code)]
 fn flatten_tree(nodes: &[FolderTreeNode]) -> Vec<FlatTreeNode> {
     fn append(nodes: &[FolderTreeNode], depth: usize, output: &mut Vec<FlatTreeNode>) {
         for node in nodes {
@@ -340,6 +374,23 @@ impl<'a> ShellRenderer<'a> {
         sessions: &[valor_core::models::WatchSession],
         positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
         textures: &mut crate::texture_cache::LruTextureCache,
+    ) -> ShellAction {
+        self.show_with_hero(ui, state, total_videos, _total_photos, items, history, sessions, positions, textures, None::<&mut dyn crate::hero_preview::HeroPreviewSource>)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_hero(
+        &self,
+        ui: &mut Ui,
+        state: &mut ShellState,
+        total_videos: usize,
+        _total_photos: usize,
+        items: &[MediaItem],
+        history: &[HistoryEntry],
+        sessions: &[valor_core::models::WatchSession],
+        positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
+        textures: &mut crate::texture_cache::LruTextureCache,
+        mut hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
     ) -> ShellAction {
         crate::cnx_theme::install_cnx_fonts(ui.ctx());
         crate::ui_kit::install_palette(ui.ctx(), &self.tokens);
@@ -555,6 +606,7 @@ impl<'a> ShellRenderer<'a> {
             sessions,
             positions,
             textures,
+            hero,
         );
         if content_action != ShellAction::None {
             action = content_action;
@@ -786,8 +838,19 @@ impl<'a> ShellRenderer<'a> {
                 CursorIcon::ResizeHorizontal,
             ),
         ];
-        for (zone, direction, cursor) in zones {
-            let response = ui.allocate_rect(zone, Sense::click_and_drag());
+        for (zone_idx, (zone, direction, cursor)) in zones.into_iter().enumerate() {
+            // `interact`, not `allocate_rect`: allocate_rect *reserves*
+            // its rect in the layout, pushing a phantom cursor far past
+            // the window edge, and egui's hit-testing then let these
+            // invisible resize strips steal clicks meant for the
+            // titlebar controls (min/max/close) drawn underneath them.
+            // interact() hit-tests without touching layout.
+            // (ResizeDirection doesn't implement Hash, so salt by index.)
+            let response = ui.interact(
+                zone,
+                ui.scope_id().with(("win_resize_zone", zone_idx)),
+                Sense::click_and_drag(),
+            );
             if response.hovered() {
                 ui.ctx().set_cursor_icon(cursor);
             }
@@ -798,6 +861,7 @@ impl<'a> ShellRenderer<'a> {
         }
     }
 
+    #[allow(dead_code)]
     fn render_tree_flyout(
         &self,
         ui: &mut Ui,
@@ -1254,16 +1318,21 @@ impl<'a> ShellRenderer<'a> {
         let min_rect = max_rect.translate(vec2(-btn_w, 0.0));
         let is_maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
 
+        // `ui.interact` (not `allocate_rect`): allocate_rect registers the
+        // rect with the layout cursor, so these three buttons advanced the
+        // parent Ui's cursor far right and every control allocated AFTER
+        // them (settings/cast/theme/search) landed off-screen to the right.
+        // interact() hit-tests without consuming layout space.
         let min_resp = ui
-            .allocate_rect(min_rect, Sense::click())
+            .interact(min_rect, ui.id().with("win_minimize"), Sense::click())
             .on_hover_text("Minimize")
             .on_hover_cursor(CursorIcon::PointingHand);
         let max_resp = ui
-            .allocate_rect(max_rect, Sense::click())
+            .interact(max_rect, ui.id().with("win_maximize"), Sense::click())
             .on_hover_text(if is_maximized { "Restore" } else { "Maximize" })
             .on_hover_cursor(CursorIcon::PointingHand);
         let close_resp = ui
-            .allocate_rect(close_rect, Sense::click())
+            .interact(close_rect, ui.id().with("win_close"), Sense::click())
             .on_hover_text("Close")
             .on_hover_cursor(CursorIcon::PointingHand);
 
@@ -2653,6 +2722,7 @@ impl<'a> ShellRenderer<'a> {
         sessions: &[valor_core::models::WatchSession],
         positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
         textures: &mut crate::texture_cache::LruTextureCache,
+        mut hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
     ) -> ShellAction {
         let mut action = ShellAction::None;
 
@@ -3983,6 +4053,7 @@ impl<'a> ShellRenderer<'a> {
                 history,
                 positions,
                 textures,
+                hero,
             );
         } else if state.selected_nav == NavItem::Home
             || state.selected_nav == NavItem::Library
@@ -4007,10 +4078,7 @@ impl<'a> ShellRenderer<'a> {
                 let mut built: Vec<MediaItem> = items
                     .iter()
                     .filter(|item| {
-                        let is_remote = item.file_path.starts_with("http://")
-                            || item.file_path.starts_with("https://");
                         if !state.is_item_visible(item)
-                            || (!is_remote && item.size_bytes < 100 * 1024 * 1024)
                         {
                             return false;
                         }
@@ -4033,30 +4101,7 @@ impl<'a> ShellRenderer<'a> {
                     })
                     .cloned()
                     .collect();
-                {
-                    let mut ordered: Vec<MediaItem> = Vec::with_capacity(built.len());
-                    let mut fp_to_idx: std::collections::HashMap<String, usize> =
-                        std::collections::HashMap::new();
-                    let mut seen_paths: std::collections::HashSet<String> =
-                        std::collections::HashSet::new();
-                    for item in built {
-                        let norm_path = item.file_path.replace('/', "\\").to_lowercase();
-                        let fp_key = if item.fingerprint.is_empty() {
-                            norm_path.clone()
-                        } else {
-                            item.fingerprint.clone()
-                        };
-                        if let Some(&idx) = fp_to_idx.get(&fp_key) {
-                            if ordered[idx].duration <= 0.0 && item.duration > 0.0 {
-                                ordered[idx] = item;
-                            }
-                        } else if seen_paths.insert(norm_path) {
-                            fp_to_idx.insert(fp_key, ordered.len());
-                            ordered.push(item);
-                        }
-                    }
-                    built = ordered;
-                }
+                built = state.dedupe_visible_items(&built);
                 if state.filter_choice.progress != ProgressFilter::All
                     || state.filter_choice.resolution != crate::view_models::ResolutionFilter::All
                     || state.filter_choice.hdr_only
@@ -5037,11 +5082,10 @@ impl<'a> ShellRenderer<'a> {
                 {
                     let sk = crate::view_models::normalize_series_key(&item.title, &item.file_path);
                     state
-                        .tmdb_series_cache
-                        .get(&sk)
-                        .and_then(|i| i.poster_path.as_ref())
+                        .tmdb_info_for(&sk)
+                        .and_then(|i| i.backdrop_path.as_ref())
                         .filter(|p| p.is_file())
-                        .map(|p| (format!("series_poster_{sk}"), p.clone()))
+                        .map(|p| (format!("series_backdrop_{sk}"), p.clone()))
                 } else {
                     None
                 };
@@ -7469,23 +7513,6 @@ impl<'a> ShellRenderer<'a> {
         let total_bytes = state.folder_cache.total_bytes;
         let all_scope_paths = std::sync::Arc::clone(&state.folder_cache.all_scope_paths);
 
-        let page_title = match state.selected_folder.as_ref() {
-            Some(folder) => {
-                if crate::shell_state::parse_server_folder_path(folder).is_some() {
-                    state.server_folder_title(Some(folder.as_path()))
-                } else if state.root_folders.iter().any(|r| r.path == *folder) {
-                    "This PC".to_string()
-                } else {
-                    folder
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| "This PC".to_string())
-                }
-            }
-            None => "This PC".to_string(),
-        };
-
         let mut segs: Vec<(String, Option<PathBuf>)> = vec![("This PC".to_string(), None)];
         if let Some(folder) = state.selected_folder.as_ref() {
             if let Some((srv_id, maybe_lib_id)) =
@@ -7765,7 +7792,12 @@ impl<'a> ShellRenderer<'a> {
                                 }
                             }
 
-                            let right_controls_w = 356.0;
+                            // The three bulk actions live at the right end of
+                            // this bar (the old page header above the list
+                            // was removed): play/queue/shuffle everything in
+                            // the current scope.
+                            let actions_w = 330.0;
+                            let right_controls_w = 356.0 + actions_w;
                             let loc_w = (ui.available_width() - right_controls_w).max(140.0);
                             let (loc_r, _) = ui.allocate_exact_size(vec2(loc_w, 30.0), Sense::hover());
                             let is_editing = state.this_pc_editing_path.is_some();
@@ -8210,10 +8242,60 @@ impl<'a> ShellRenderer<'a> {
                                     }
                                 }
                             }
+
+                            ui.add_space(4.0);
+                            let play_lbl = format!("Play all ({})", all_scope_paths.len());
+                            if ActionButton::primary(
+                                ui.scope_id().with("this_pc_play_all"),
+                                Some(ButtonIcon::Play),
+                                &play_lbl,
+                            )
+                            .show(ui)
+                            .clicked()
+                                && !all_scope_paths.is_empty()
+                            {
+                                if let Some((first, rest)) = all_scope_paths.split_first() {
+                                    if rest.is_empty() {
+                                        action = ShellAction::PlayMedia(first.clone());
+                                    } else {
+                                        action = ShellAction::EnqueueMedia((*all_scope_paths).clone());
+                                    }
+                                }
+                            }
+                            if ActionButton::secondary(
+                                ui.scope_id().with("this_pc_queue_all"),
+                                Some(ButtonIcon::Queue),
+                                "Queue all",
+                            )
+                            .show(ui)
+                            .clicked()
+                                && !all_scope_paths.is_empty()
+                            {
+                                action = ShellAction::EnqueueMedia((*all_scope_paths).clone());
+                            }
+                            if ActionButton::secondary(
+                                ui.scope_id().with("this_pc_shuffle"),
+                                Some(ButtonIcon::Shuffle),
+                                "Shuffle",
+                            )
+                            .show(ui)
+                            .clicked()
+                                && !all_scope_paths.is_empty()
+                            {
+                                action = ShellAction::ShufflePlay((*all_scope_paths).clone());
+                            }
                         });
                     });
 
                 ui.add_space(10.0);
+                // The scroll gets the page height minus the permanent
+                // status bar's strip, so the bar is always visible at the
+                // bottom instead of being pushed out by the list.
+                let avail = ui.available_size();
+                ui.allocate_ui_with_layout(
+                    vec2(avail.x, (avail.y - 30.0).max(0.0)),
+                    Layout::top_down(Align::Min),
+                    |ui| {
                 crate::ui_helpers::slim_vscroll(ui, "this_pc_redesign_scroll", |ui| {
                     egui::Frame::new()
                         .inner_margin(egui::Margin {
@@ -8223,73 +8305,6 @@ impl<'a> ShellRenderer<'a> {
                             bottom: 48,
                         })
                         .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new(&page_title)
-                                .size(24.0)
-                                .strong()
-                                .color(colors::TEXT),
-                        );
-                        let video_count = all_scope_paths.len();
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} folder{} · {} video{} · {}",
-                                folder_cards.len(),
-                                if folder_cards.len() == 1 { "" } else { "s" },
-                                video_count,
-                                if video_count == 1 { "" } else { "s" },
-                                format_file_size(total_bytes)
-                            ))
-                            .size(12.5)
-                            .color(colors::MUTED),
-                        );
-                    });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                        let play_lbl = format!("Play all ({})", all_scope_paths.len());
-                        if ActionButton::primary(
-                            ui.scope_id().with("this_pc_play_all"),
-                            Some(ButtonIcon::Play),
-                            &play_lbl,
-                        )
-                        .show(ui)
-                        .clicked()
-                            && !all_scope_paths.is_empty()
-                        {
-                            if let Some((first, rest)) = all_scope_paths.split_first() {
-                                if rest.is_empty() {
-                                    action = ShellAction::PlayMedia(first.clone());
-                                } else {
-                                    action = ShellAction::EnqueueMedia((*all_scope_paths).clone());
-                                }
-                            }
-                        }
-                        if ActionButton::secondary(
-                            ui.scope_id().with("this_pc_queue_all"),
-                            Some(ButtonIcon::Queue),
-                            "Queue all",
-                        )
-                        .show(ui)
-                        .clicked()
-                            && !all_scope_paths.is_empty()
-                        {
-                            action = ShellAction::EnqueueMedia((*all_scope_paths).clone());
-                        }
-                        if ActionButton::secondary(
-                            ui.scope_id().with("this_pc_shuffle"),
-                            Some(ButtonIcon::Shuffle),
-                            "Shuffle",
-                        )
-                        .show(ui)
-                        .clicked()
-                            && !all_scope_paths.is_empty()
-                        {
-                            action = ShellAction::ShufflePlay((*all_scope_paths).clone());
-                        }
-                    });
-                });
 
                 let avail_w = ui.available_width().max(300.0);
 
@@ -9101,8 +9116,85 @@ impl<'a> ShellRenderer<'a> {
                 }
                 });
             });
+                    },
+                );
+
+        // Permanent explorer status bar: item counts, total size and the
+        // current selection, always visible at the bottom of the page.
+        self.render_this_pc_status_bar(
+            ui,
+            state,
+            folder_cards.len(),
+            visible_videos.len(),
+            total_bytes,
+            &visible_videos[..],
+        );
 
         action
+    }
+
+    /// Always-on footer for the This PC explorer: folder/video counts,
+    /// total size and the current selection summary. Pinned at the
+    /// bottom of the page, outside the scrolling list.
+    fn render_this_pc_status_bar(
+        &self,
+        ui: &mut Ui,
+        state: &mut ShellState,
+        folder_count: usize,
+        video_count: usize,
+        total_bytes: u64,
+        videos: &[MediaItem],
+    ) {
+        let (bar_rect, _) = ui.allocate_exact_size(
+            vec2(ui.available_width(), 30.0),
+            Sense::hover(),
+        );
+        ui.painter().rect_filled(
+            bar_rect,
+            CornerRadius::ZERO,
+            self.tokens.chrome_bg,
+        );
+        ui.painter().hline(
+            bar_rect.x_range(),
+            bar_rect.top(),
+            Stroke::new(1.0, self.tokens.divider),
+        );
+
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(format!(
+            "{} folder{}",
+            folder_count,
+            if folder_count == 1 { "" } else { "s" }
+        ));
+        parts.push(format!(
+            "{} video{}",
+            video_count,
+            if video_count == 1 { "" } else { "s" }
+        ));
+        let total = format_file_size(total_bytes);
+        if !total.is_empty() {
+            parts.push(total);
+        }
+        let sel_cnt = state.selected_media.len();
+        if sel_cnt > 0 {
+            let sel_bytes: u64 = videos
+                .iter()
+                .filter(|v| state.selected_media.contains(&v.id))
+                .map(|v| v.size_bytes)
+                .sum();
+            parts.push(format!(
+                "{} selected · {}",
+                sel_cnt,
+                format_file_size(sel_bytes)
+            ));
+        }
+        ui.painter().text(
+            Pos2::new(bar_rect.left() + 14.0, bar_rect.center().y),
+            Align2::LEFT_CENTER,
+            parts.join("   ·   "),
+            FontId::proportional(12.0),
+            self.tokens.text_secondary,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9115,11 +9207,10 @@ impl<'a> ShellRenderer<'a> {
         history: &[HistoryEntry],
         positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
         textures: &mut crate::texture_cache::LruTextureCache,
+        mut hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
     ) -> ShellAction {
-        use chrono::Timelike as _;
         let mut action = ShellAction::None;
         let orange_play = Color32::from_rgb(0xE8, 0x87, 0x3A);
-        let on_orange = Color32::WHITE;
         let purple = self.tokens.accent;
 
         state.ensure_library_models(items, positions);
@@ -9132,9 +9223,6 @@ impl<'a> ShellRenderer<'a> {
         );
         let active_items: &[MediaItem] = &active_items_arc;
         let series_cards: &[crate::view_models::SeriesCardViewModel] = &series_cards_arc;
-
-        let total_videos = active_items.len();
-        let total_bytes: u64 = active_items.iter().map(|i| i.size_bytes).sum();
 
         enum HomeContinueCard {
             Movie {
@@ -9363,39 +9451,39 @@ impl<'a> ShellRenderer<'a> {
 
         let all_paths: Vec<PathBuf> = active_items.iter().map(|i| PathBuf::from(&i.file_path)).collect();
 
-        let (scan_val, scan_sub, scan_col) = if state.root_folders.is_empty() {
-            ("No folders".to_string(), "Click to add a folder".to_string(), self.tokens.text_secondary)
-        } else if state.scan_status.values().any(|s| s.to_lowercase().contains("scanning")) {
-            ("Scanning…".to_string(), "Updating library index".to_string(), purple)
-        } else if let Some(err_status) = state.scan_status.values().find(|s| {
-            let l = s.to_lowercase();
-            l.contains("error") && !l.contains("0 errors")
-        }) {
-            (
-                "Needs review".to_string(),
-                err_status.split('·').next().unwrap_or("Check scans").trim().to_string(),
-                self.tokens.warning,
-            )
-        } else if let Some(done) = state.scan_status.values().find(|s| s.to_lowercase().contains("complete")) {
-            let sub = done.split('·').nth(1).map(|s| s.trim().to_string()).unwrap_or_else(|| {
-                format!("{} watched folder{}", state.root_folders.len(), if state.root_folders.len() == 1 { "" } else { "s" })
-            });
-            ("Scan complete".to_string(), sub, self.tokens.success)
-        } else {
-            (
-                format!("{} watched", state.root_folders.len()),
-                "Click to manage scans".to_string(),
-                self.tokens.success,
-            )
+        // --- Hero (Netflix billboard) data ---------------------------------
+        // Prefer the most-recently-played unfinished title (continue_items[0],
+        // already sorted by last_played desc). Fall back to resume_target's
+        // history/first-item chain, but only auto-preview a *local file*:
+        // remote streams stay poster-only (no preview decode cost).
+        let hero_card = continue_items.first();
+        let hero_target: Option<(PathBuf, f64, String)> = hero_card
+            .map(HomeContinueCard::resume_target)
+            .filter(|(p, _, _)| p.is_file());
+        let hero_has_resume = hero_card.is_some();
+        let hero_item: Option<MediaItem> = hero_card.map(|c| match c {
+            HomeContinueCard::Movie { item, .. } => item.clone(),
+            HomeContinueCard::Series { active_ep, .. } => active_ep.clone(),
+        });
+        let hero_series_key: Option<String> = match hero_card {
+            Some(HomeContinueCard::Series { card, .. }) => Some(card.series_key.clone()),
+            _ => None,
         };
-
-        let hour = chrono::Local::now().hour();
-        let greeting = match hour {
-            5..=11 => "Good morning",
-            12..=16 => "Good afternoon",
-            17..=20 => "Good evening",
-            _ => "Good night",
+        let hero_progress: f32 = match hero_card {
+            Some(HomeContinueCard::Movie { pos_secs, dur_secs, .. }) => {
+                (*pos_secs / (*dur_secs).max(1.0)).clamp(0.0, 1.0) as f32
+            }
+            Some(HomeContinueCard::Series { card, .. }) => card.progress.clamp(0.0, 1.0),
+            None => 0.0,
         };
+        let hero_left_secs: f64 = match hero_card {
+            Some(HomeContinueCard::Movie { pos_secs, dur_secs, .. }) => (*dur_secs - *pos_secs).max(0.0),
+            Some(HomeContinueCard::Series { pos_secs, ep_dur, .. }) => (*ep_dur - *pos_secs).max(0.0),
+            None => 0.0,
+        };
+        let hero_is_favourite: bool = hero_item
+            .as_ref()
+            .is_some_and(|i| !i.fingerprint.is_empty() && state.favourites.contains(&i.fingerprint));
 
         let open_series_page = |ui: &mut Ui, state: &mut ShellState, series_key: String| {
             state.selected_nav = NavItem::Library;
@@ -9435,389 +9523,484 @@ impl<'a> ShellRenderer<'a> {
                 .show(ui, |ui| {
                     let avail_w = ui.available_width().max(280.0);
 
-                    let draw_resume_name = |ui: &mut Ui, action: &mut ShellAction, max_w: f32| {
-                        if let Some((path, start_secs, media_name)) = &resume_target {
-                            let font = FontId::proportional(12.5);
-                            let text_max = (max_w - 30.0).max(56.0);
-                            let label = crate::ui_helpers::truncate_text_exact(
-                                ui.painter(),
-                                media_name,
-                                font.clone(),
-                                text_max,
-                            );
-                            let text_w = ui
-                                .painter()
-                                .layout_no_wrap(label.clone(), font.clone(), self.tokens.text_primary)
-                                .size()
-                                .x;
-                            let pill_w = (text_w + 30.0).clamp(96.0, max_w);
-                            let (pill_r, resp) = ui.allocate_exact_size(vec2(pill_w, 38.0), Sense::click());
-                            if resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    // ================= Netflix-style hero billboard =================
+                    // Full-bleed muted trailer for the last-played title,
+                    // looping from the saved resume position. The live mpv
+                    // preview (owned by valor-app) renders into hero_rect
+                    // via hero.take_shape(); the poster paints underneath
+                    // until the first preview frame lands. Watch/Resume and
+                    // clicking the hero hand off to the main player at the
+                    // exact saved position.
+                    {
+                        let hero_h = (avail_w * 9.0 / 21.0).clamp(240.0, 460.0);
+                        let (hero_rect, hero_resp) = ui.allocate_exact_size(
+                            vec2(avail_w, hero_h),
+                            Sense::click(),
+                        );
+                        if hero_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let hero_rad = CornerRadius::same(14);
+                        let prev_clip = ui.clip_rect();
+                        let frame_clip = ui.ctx().content_rect();
+                        let scrolling_home = ui.ctx().input(|i| i.smooth_scroll_delta.y.abs() > 0.5);
+                        ui.set_clip_rect(hero_rect.intersect(prev_clip));
+
+                        // 1) Poster underlay (permanent fallback for remote
+                        //    items / when no preview source is wired).
+                        let mut painted_poster = false;
+                        if let Some(item) = &hero_item {
+                            let poster_tex: Option<egui::TextureHandle> = (|| {
+                                if let Some(sk) = &hero_series_key {
+                                    if let Some(p) = state
+                                        .tmdb_info_for(sk)
+                                        .and_then(|i| i.backdrop_path.as_ref())
+                                        .filter(|p| p.is_file())
+                                    {
+                                        let key = format!("series_backdrop_{sk}");
+                                        if let Some(t) = textures.get_or_request(ui.ctx(), &key, Some(p)) {
+                                            return Some(t.clone());
+                                        }
+                                    }
+                                }
+                                if let Some(path) = state.tmdb_library_details.get(&item.fingerprint).and_then(|i| i.backdrop_path.as_ref()) {
+                                    if let Some(t) = textures.get_or_request(ui.ctx(), &path.to_string_lossy(), Some(path)) {
+                                        return Some(t.clone());
+                                    }
+                                }
+                                if let Some(p) = crate::media_pages::thumbnail_path(&item.fingerprint) {
+                                    if let Some(t) = textures.get_or_request(ui.ctx(), &item.fingerprint, Some(&p)) {
+                                        return Some(t.clone());
+                                    }
+                                }
+                                None
+                            })();
+                            if let Some(tex) = poster_tex {
+                                crate::design_tokens::paint_cover_image(ui, &tex, hero_rect, hero_rad);
+                                painted_poster = true;
                             }
-                            ui.painter().rect(
-                                pill_r,
-                                CornerRadius::same(9),
-                                if resp.hovered() {
-                                    self.tokens.hover_fill
-                                } else {
-                                    self.tokens.field_fill
-                                },
-                                Stroke::new(1.0, self.tokens.divider),
-                                StrokeKind::Inside,
-                            );
+                        }
+                        if !painted_poster {
+                            ui.painter().rect_filled(hero_rect, hero_rad, self.tokens.chrome_bg);
+                            let label = if hero_has_resume { "▶" } else { "⇄" };
                             ui.painter().text(
-                                Pos2::new(pill_r.left() + 12.0, pill_r.center().y),
-                                Align2::LEFT_CENTER,
+                                hero_rect.center(),
+                                Align2::CENTER_CENTER,
                                 label,
-                                font,
-                                self.tokens.text_primary,
+                                FontId::proportional(44.0),
+                                self.tokens.text_tertiary,
                             );
-                            if resp.has_focus() {
-                                ui.painter().rect_stroke(
-                                    pill_r.expand(1.5),
-                                    CornerRadius::same(10),
-                                    Stroke::new(2.0, purple),
-                                    StrokeKind::Outside,
+                        }
+
+                        // 2) Live muted preview trailer (local files only).
+                        if state.hero_preview_playing {
+                            if let Some((path, start_secs, _)) = &hero_target {
+                                action = ShellAction::HeroPreviewPlay {
+                                    path: path.clone(),
+                                    start_secs: *start_secs,
+                                };
+                            }
+                        }
+                        let visible_rect = hero_rect.intersect(frame_clip);
+                        let hero_area = (hero_rect.width().max(0.0) * hero_rect.height().max(0.0)).max(1.0);
+                        let visible_area = visible_rect.width().max(0.0) * visible_rect.height().max(0.0);
+                        let hero_visible = (visible_area / hero_area) >= 0.10;
+                        if hero_visible {
+                            if let Some(hero_src) = hero.as_deref_mut() {
+                                if let Some(shape) = hero_src.take_shape(hero_rect) {
+                                    ui.painter().add(shape);
+                                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+                                }
+                            }
+                        } else if state.hero_preview_playing {
+                            state.hero_preview_playing = false;
+                            action = ShellAction::HeroPreviewSetPlaying(false);
+                        }
+
+                        // 3) Netflix gradients (left for text legibility,
+                        //    bottom fade into the page).
+                        let grad_steps = 24;
+                        for i in 0..grad_steps {
+                            let t = i as f32 / grad_steps as f32;
+                            let alpha = (1.0 - t * t) * 190.0;
+                            let x0 = hero_rect.left() + hero_rect.width() * t * 0.62;
+                            let x1 = hero_rect.left() + hero_rect.width() * (t + 1.0 / grad_steps as f32) * 0.62;
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(x0, hero_rect.top()),
+                                    Pos2::new(x1, hero_rect.bottom()),
+                                ),
+                                CornerRadius::ZERO,
+                                Color32::from_black_alpha(alpha as u8),
+                            );
+                        }
+                        for i in 0..grad_steps {
+                            let t = i as f32 / grad_steps as f32;
+                            let alpha = t * t * 200.0;
+                            let y0 = hero_rect.bottom() - hero_rect.height() * (1.0 - t) * 0.55;
+                            let y1 = hero_rect.bottom() - hero_rect.height() * (1.0 - (t + 1.0 / grad_steps as f32)) * 0.55;
+                            ui.painter().rect_filled(
+                                Rect::from_min_max(
+                                    Pos2::new(hero_rect.left(), y0.min(y1)),
+                                    Pos2::new(hero_rect.right(), y0.max(y1)),
+                                ),
+                                CornerRadius::ZERO,
+                                Color32::from_black_alpha(alpha as u8),
+                            );
+                        }
+                        ui.painter().rect_stroke(
+                            hero_rect,
+                            hero_rad,
+                            Stroke::new(1.0, self.tokens.divider),
+                            StrokeKind::Inside,
+                        );
+                        ui.set_clip_rect(prev_clip);
+
+                        // 4) Bottom-left copy + actions.
+                        let pad = 26.0_f32;
+                        let text_max_w = (hero_rect.width() - pad * 2.0 - 190.0).max(180.0);
+                        let eyebrow = if hero_has_resume {
+                            "CONTINUE WATCHING"
+                        } else if active_items.is_empty() {
+                            "YOUR LIBRARY"
+                        } else {
+                            "SHUFFLE SOMETHING"
+                        };
+                        let hero_title = hero_target
+                            .as_ref()
+                            .map(|(_, _, n)| n.clone())
+                            .unwrap_or_else(|| {
+                                if active_items.is_empty() {
+                                    "Nothing here yet".to_string()
+                                } else {
+                                    "Surprise me".to_string()
+                                }
+                            });
+                        let meta_line: String = {
+                            let mut parts: Vec<String> = Vec::new();
+                            if let Some(item) = &hero_item {
+                                let res = format_resolution(item.width, item.height);
+                                if !res.is_empty() { parts.push(res.to_string()); }
+                                if item.is_hdr { parts.push("HDR".to_string()); }
+                                if let Some(codec) = &item.video_codec {
+                                    if !codec.is_empty() { parts.push(codec.to_uppercase()); }
+                                }
+                                if hero_has_resume && hero_left_secs > 0.0 {
+                                    parts.push(format!(
+                                        "{} left",
+                                        crate::view_models::format_duration_compact(hero_left_secs)
+                                    ));
+                                }
+                            }
+                            if let Some(sk) = &hero_series_key {
+                                if let Some(info) = state.tmdb_info_for(sk) {
+                                    if info.vote_average > 0.0 {
+                                        parts.push(format!("★ {:.1}", info.vote_average));
+                                    }
+                                    for g in info.genres.iter().take(2) {
+                                        parts.push(g.clone());
+                                    }
+                                }
+                            }
+                            parts.join(" · ")
+                        };
+                        let overview: String = hero_series_key
+                            .as_ref()
+                            .and_then(|sk| state.tmdb_info_for(sk))
+                            .map(|i| i.overview.clone())
+                            .unwrap_or_default();
+
+                        let title_font = FontId::proportional(34.0);
+                        let title_clip = crate::ui_helpers::truncate_text_exact(
+                            ui.painter(), &hero_title, title_font.clone(), text_max_w,
+                        );
+                        let title_h = 40.0_f32;
+                        let meta_h = if meta_line.is_empty() { 0.0 } else { 22.0 };
+                        let ov_h = if overview.is_empty() { 0.0 } else { 34.0 };
+                        let block_h = 18.0 + title_h + meta_h + ov_h + 14.0 + 42.0 + 10.0;
+                        let block_top = (hero_rect.bottom() - pad - block_h).max(hero_rect.top() + 12.0);
+                        let tx = hero_rect.left() + pad;
+                        let mut cy = block_top;
+
+                        ui.painter().text(
+                            Pos2::new(tx, cy + 9.0),
+                            Align2::LEFT_CENTER,
+                            eyebrow,
+                            FontId::proportional(11.0),
+                            orange_play,
+                        );
+                        cy += 18.0;
+                        ui.painter().text(
+                            Pos2::new(tx, cy + title_h * 0.5),
+                            Align2::LEFT_CENTER,
+                            title_clip,
+                            title_font,
+                            Color32::WHITE,
+                        );
+                        cy += title_h;
+                        if !meta_line.is_empty() {
+                            ui.painter().text(
+                                Pos2::new(tx, cy + 11.0),
+                                Align2::LEFT_CENTER,
+                                crate::ui_helpers::truncate_text_exact(
+                                    ui.painter(), &meta_line, FontId::proportional(12.5), text_max_w,
+                                ),
+                                FontId::proportional(12.5),
+                                Color32::from_white_alpha(205),
+                            );
+                            cy += meta_h;
+                        }
+                        if !overview.is_empty() {
+                            ui.painter().text(
+                                Pos2::new(tx, cy + 10.0),
+                                Align2::LEFT_TOP,
+                                crate::ui_helpers::truncate_text_exact(
+                                    ui.painter(), &overview, FontId::proportional(12.5), text_max_w,
+                                ),
+                                FontId::proportional(12.5),
+                                Color32::from_white_alpha(180),
+                            );
+                            cy += ov_h;
+                        }
+                        cy += 14.0;
+
+                        // Watch / Resume (white Netflix primary) + Shuffle.
+                        let btn_y = cy;
+                        let resume_label = if hero_has_resume {
+                            format!(
+                                "▶  Resume · {}",
+                                crate::view_models::format_duration_compact(
+                                    hero_target.as_ref().map(|(_, s, _)| *s).unwrap_or(0.0)
+                                )
+                            )
+                        } else {
+                            "▶  Play".to_string()
+                        };
+                        let watch_w = 190.0_f32;
+                        let watch_r = Rect::from_min_size(Pos2::new(tx, btn_y), vec2(watch_w, 42.0));
+                        let watch_resp = ui.interact(
+                            watch_r,
+                            ui.scope_id().with("home_hero_watch"),
+                            Sense::click(),
+                        );
+                        ui.painter().rect_filled(
+                            watch_r,
+                            CornerRadius::same(6),
+                            if watch_resp.hovered() { Color32::from_white_alpha(210) } else { Color32::WHITE },
+                        );
+                        ui.painter().text(
+                            watch_r.center(),
+                            Align2::CENTER_CENTER,
+                            resume_label,
+                            FontId::proportional(15.0),
+                            Color32::BLACK,
+                        );
+                        if watch_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+
+                        let shuffle_r = Rect::from_min_size(
+                            Pos2::new(tx + watch_w + 10.0, btn_y),
+                            vec2(150.0, 42.0),
+                        );
+                        let shuffle_resp = ui.interact(
+                            shuffle_r,
+                            ui.scope_id().with("home_hero_shuffle"),
+                            Sense::click(),
+                        );
+                        ui.painter().rect_filled(
+                            shuffle_r,
+                            CornerRadius::same(6),
+                            if shuffle_resp.hovered() {
+                                Color32::from_white_alpha(70)
+                            } else {
+                                Color32::from_white_alpha(45)
+                            },
+                        );
+                        ui.painter().text(
+                            shuffle_r.center(),
+                            Align2::CENTER_CENTER,
+                            "⇄  Shuffle",
+                            FontId::proportional(14.0),
+                            Color32::WHITE,
+                        );
+                        if shuffle_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+
+                        // Trailer pause/play + mute toggles, Netflix-style:
+                        // proper stroke icons on a soft dark disc, side by
+                        // side with a gap. Uses the shared cnx_kit icon set
+                        // (filled speaker cone + single slash when muted,
+                        // filled rounded play/pause) instead of the old
+                        // hand-drawn polygons that rendered as blobs.
+                        let mut hero_ctrl_clicked = false;
+                        let mut hero_mute_clicked = false;
+                        if hero_target.is_some() {
+                            let btn_d = 40.0_f32;
+                            let gap = 12.0_f32;
+                            let ctrl_cx = hero_rect.right() - pad - 20.0;
+                            let ctrl_cy = hero_rect.bottom() - pad - 21.0;
+                            let ctrl_r =
+                                Rect::from_center_size(Pos2::new(ctrl_cx, ctrl_cy), vec2(btn_d, btn_d));
+                            let mute_r = Rect::from_center_size(
+                                Pos2::new(ctrl_cx - btn_d - gap, ctrl_cy),
+                                vec2(btn_d, btn_d),
+                            );
+                            let ctrl_resp = ui
+                                .interact(
+                                    ctrl_r,
+                                    ui.scope_id().with("home_hero_trailer_toggle"),
+                                    Sense::click(),
+                                )
+                                .on_hover_text(if state.hero_preview_playing {
+                                    "Pause preview"
+                                } else {
+                                    "Play preview"
+                                });
+                            let mute_resp = ui
+                                .interact(
+                                    mute_r,
+                                    ui.scope_id().with("home_hero_mute_toggle"),
+                                    Sense::click(),
+                                )
+                                .on_hover_text(if state.hero_preview_muted {
+                                    "Unmute preview"
+                                } else {
+                                    "Mute preview"
+                                });
+                            for (rect, resp) in [(ctrl_r, &ctrl_resp), (mute_r, &mute_resp)] {
+                                ui.painter().circle_filled(
+                                    rect.center(),
+                                    20.0,
+                                    if resp.hovered() {
+                                        Color32::from_black_alpha(190)
+                                    } else {
+                                        Color32::from_black_alpha(135)
+                                    },
+                                );
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                            }
+                            crate::cnx_kit::draw_cnx_icon(
+                                ui.painter(),
+                                Rect::from_center_size(ctrl_r.center(), vec2(19.0, 19.0)),
+                                if state.hero_preview_playing {
+                                    crate::cnx_kit::CnxIcon::PauseFilled
+                                } else {
+                                    crate::cnx_kit::CnxIcon::PlayFilled
+                                },
+                                Color32::WHITE,
+                                1.6,
+                            );
+                            crate::cnx_kit::draw_cnx_icon(
+                                ui.painter(),
+                                Rect::from_center_size(mute_r.center(), vec2(21.0, 21.0)),
+                                if state.hero_preview_muted {
+                                    crate::cnx_kit::CnxIcon::Mute
+                                } else {
+                                    crate::cnx_kit::CnxIcon::Volume
+                                },
+                                Color32::WHITE,
+                                1.8,
+                            );
+                            hero_ctrl_clicked = ctrl_resp.clicked();
+                            hero_mute_clicked = mute_resp.clicked();
+                            if hero_ctrl_clicked {
+                                state.hero_preview_playing = !state.hero_preview_playing;
+                                action = ShellAction::HeroPreviewSetPlaying(
+                                    state.hero_preview_playing,
                                 );
                             }
-                            let resp = resp.on_hover_text(format!("Resume: {media_name}"));
-                            if resp.clicked() {
-                                *action = ShellAction::PlayMediaFromMiniBar {
+                            if hero_mute_clicked {
+                                state.hero_preview_muted = !state.hero_preview_muted;
+                            }
+                        }
+
+                        // Progress hairline at the hero's bottom edge.
+                        if hero_has_resume && hero_progress > 0.0 {
+                            let track = Rect::from_min_size(
+                                Pos2::new(hero_rect.left() + 10.0, hero_rect.bottom() - 6.0),
+                                vec2((hero_rect.width() - 20.0).max(10.0), 3.0),
+                            );
+                            ui.painter().rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(55));
+                            let fill = Rect::from_min_size(track.min, vec2(track.width() * hero_progress, 3.0));
+                            ui.painter().rect_filled(fill, CornerRadius::same(2), orange_play);
+                        }
+
+                        // Favourite star, top-right.
+                        if hero_item.is_some() {
+                            let star_r = Rect::from_center_size(
+                                Pos2::new(hero_rect.right() - pad - 20.0, hero_rect.top() + pad + 20.0),
+                                vec2(40.0, 40.0),
+                            );
+                            let star_resp = ui.interact(
+                                star_r,
+                                ui.scope_id().with("home_hero_favourite"),
+                                Sense::click(),
+                            );
+                            ui.painter().circle_filled(star_r.center(), 20.0, Color32::from_black_alpha(140));
+                            ui.painter().text(
+                                star_r.center(),
+                                Align2::CENTER_CENTER,
+                                if hero_is_favourite { "★" } else { "☆" },
+                                FontId::proportional(17.0),
+                                if hero_is_favourite { orange_play } else { Color32::WHITE },
+                            );
+                            let star_resp = star_resp.on_hover_text(if hero_is_favourite {
+                                "Remove from favourites"
+                            } else {
+                                "Add to favourites"
+                            });
+                            if star_resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if star_resp.clicked() {
+                                if let Some(item) = &hero_item {
+                                    action = ShellAction::ToggleFavourite(item.fingerprint.clone());
+                                }
+                            }
+                        }
+
+                        // Actions: Watch (exact saved position) > Shuffle >
+                        // whole-hero click-through to Watch / series page.
+                        if watch_resp.clicked() {
+                            if let Some((path, start_secs, _)) = &hero_target {
+                                action = ShellAction::PlayMediaFromMiniBar {
+                                    path: path.clone(),
+                                    start_secs: *start_secs,
+                                    audio_only: false,
+                                };
+                            } else if let Some((path, start_secs, _)) = &resume_target {
+                                action = ShellAction::PlayMediaFromMiniBar {
                                     path: path.clone(),
                                     start_secs: *start_secs,
                                     audio_only: false,
                                 };
                             }
                         }
-                    };
-
-                    let render_header_buttons =
-                        |ui: &mut Ui, action: &mut ShellAction, rtl: bool, pill_max_w: Option<f32>| {
-                        let resume_enabled = resume_target.is_some();
-                        let shuffle_enabled = !all_paths.is_empty();
-
-                        let draw_resume = |ui: &mut Ui, action: &mut ShellAction| {
-                            let btn = egui::Button::new(
-                                egui::RichText::new("▶  Resume last")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(if resume_enabled { on_orange } else { self.tokens.text_tertiary }),
-                            )
-                            .fill(if resume_enabled { orange_play } else { self.tokens.field_fill })
-                            .stroke(if resume_enabled {
-                                Stroke::NONE
-                            } else {
-                                Stroke::new(1.0, self.tokens.divider)
-                            })
-                            .corner_radius(CornerRadius::same(9))
-                            .min_size(vec2(132.0, 38.0));
-                            let mut resp = ui.add_enabled(resume_enabled, btn);
-                            if let Some((_, _, media_name)) = &resume_target {
-                                resp = resp.on_hover_text(format!("Resume: {media_name}"));
-                            }
-                            if resp.has_focus() {
-                                ui.painter().rect_stroke(resp.rect.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, purple), StrokeKind::Outside);
-                            }
-                            if resp.clicked() {
-                                if let Some((path, start_secs, _)) = &resume_target {
-                                    *action = ShellAction::PlayMediaFromMiniBar {
-                                        path: path.clone(),
-                                        start_secs: *start_secs,
-                                        audio_only: false,
-                                    };
-                                }
-                            }
-                        };
-
-                        let draw_shuffle = |ui: &mut Ui, action: &mut ShellAction| {
-                            let btn = egui::Button::new(
-                                egui::RichText::new("⇄  Shuffle library")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(if shuffle_enabled { self.tokens.text_primary } else { self.tokens.text_tertiary }),
-                            )
-                            .fill(self.tokens.field_fill)
-                            .stroke(Stroke::new(1.0, self.tokens.divider))
-                            .corner_radius(CornerRadius::same(9))
-                            .min_size(vec2(138.0, 38.0));
-                            let resp = ui.add_enabled(shuffle_enabled, btn);
-                            if resp.has_focus() {
-                                ui.painter().rect_stroke(resp.rect.expand(1.5), CornerRadius::same(10), Stroke::new(2.0, purple), StrokeKind::Outside);
-                            }
-                            if resp.clicked() && !all_paths.is_empty() {
-                                *action = ShellAction::ShufflePlay(all_paths.clone());
-                            }
-                        };
-
-                        if rtl {
-                            draw_shuffle(ui, action);
-                            draw_resume(ui, action);
-                            if let Some(mw) = pill_max_w {
-                                draw_resume_name(ui, action, mw);
-                            }
-                        } else {
-                            if let Some(mw) = pill_max_w {
-                                draw_resume_name(ui, action, mw);
-                            }
-                            draw_resume(ui, action);
-                            draw_shuffle(ui, action);
+                        if shuffle_resp.clicked() && !all_paths.is_empty() {
+                            action = ShellAction::ShufflePlay(all_paths.clone());
                         }
-                    };
-
-                    let subtitle = if active_items.is_empty() {
-                        "Add a folder with videos to build your personal media home."
-                    } else if !continue_items.is_empty() {
-                        "Pick up right where you left off or shuffle your collection."
-                    } else {
-                        "Browse recently added titles, favourites, and library health."
-                    };
-
-                    if avail_w >= 640.0 {
-                        let inline_pill_w = if resume_target.is_some() && avail_w >= 760.0 {
-                            Some((avail_w - 300.0 - 296.0 - 20.0).clamp(130.0, 250.0))
-                        } else {
-                            None
-                        };
-                        let right_w = 290.0 + inline_pill_w.map(|w| w + 10.0).unwrap_or(0.0);
-                        let left_w = (avail_w - right_w - 16.0).max(200.0);
-                        let hdr_h = if inline_pill_w.is_some() && avail_w < 860.0 {
-                            64.0
-                        } else {
-                            56.0
-                        };
-                        ui.allocate_ui_with_layout(vec2(avail_w, hdr_h), Layout::left_to_right(Align::Center), |ui| {
-                            ui.allocate_ui_with_layout(vec2(left_w, hdr_h), Layout::top_down(Align::Min), |ui| {
-                                ui.set_min_width(left_w);
-                                ui.set_max_width(left_w);
-                                ui.label(
-                                    egui::RichText::new(greeting)
-                                        .size(28.0)
-                                        .strong()
-                                        .color(self.tokens.text_primary),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(subtitle)
-                                        .size(13.5)
-                                        .color(self.tokens.text_secondary),
-                                );
-                            });
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                                render_header_buttons(ui, &mut action, true, inline_pill_w);
-                            });
-                        });
-                        if inline_pill_w.is_none() && resume_target.is_some() {
-                            ui.add_space(6.0);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                draw_resume_name(ui, &mut action, (avail_w * 0.6).min(320.0));
-                            });
+                        if hero_resp.clicked()
+                            && !watch_resp.clicked()
+                            && !shuffle_resp.clicked()
+                            && !hero_ctrl_clicked
+                            && !hero_mute_clicked
+                        {
+                            if let Some((path, start_secs, _)) = &hero_target {
+                                action = ShellAction::PlayMediaFromMiniBar {
+                                    path: path.clone(),
+                                    start_secs: *start_secs,
+                                    audio_only: false,
+                                };
+                            } else if let Some(sk) = &hero_series_key {
+                                open_series_page(ui, state, sk.clone());
+                            }
                         }
-                    } else {
-                        ui.label(
-                            egui::RichText::new(greeting)
-                                .size(26.0)
-                                .strong()
-                                .color(self.tokens.text_primary),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(subtitle)
-                                .size(13.0)
-                                .color(self.tokens.text_secondary),
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                            render_header_buttons(
-                                ui,
-                                &mut action,
-                                false,
-                                resume_target.as_ref().map(|_| (avail_w - 16.0).min(260.0)),
-                            );
-                        });
                     }
-
-                    ui.add_space(18.0);
-                    let stat_gap = 12.0;
-                    let stat_cols = if avail_w >= 680.0 { 4 } else { 2 };
-                    let stat_w = ((avail_w - stat_gap * (stat_cols - 1) as f32) / stat_cols as f32).max(130.0);
-                    let stat_h = 84.0;
-
-                    let render_home_stat = |ui: &mut Ui,
-                                            salt: &str,
-                                            w: f32,
-                                            label: &str,
-                                            val: &str,
-                                            sub: &str,
-                                            dot_col: Color32,
-                                            clickable: bool| -> bool {
-                        let (r, resp) = ui.allocate_exact_size(
-                            vec2(w, stat_h),
-                            if clickable { Sense::click() } else { Sense::hover() },
-                        );
-                        if clickable && resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        let border_col = if clickable && resp.hovered() {
-                            purple
-                        } else {
-                            self.tokens.divider
-                        };
-                        ui.painter().rect(
-                            r,
-                            CornerRadius::same(12),
-                            if clickable && resp.hovered() {
-                                self.tokens.hover_fill
-                            } else {
-                                self.tokens.chrome_bg
-                            },
-                            Stroke::new(1.0, border_col),
-                            StrokeKind::Inside,
-                        );
-                        if resp.has_focus() {
-                            ui.painter().rect_stroke(
-                                r.expand(1.0),
-                                CornerRadius::same(13),
-                                Stroke::new(2.0, purple),
-                                StrokeKind::Outside,
-                            );
-                        }
-                        let _ = salt;
-                        let accent_top = if dot_col == Color32::TRANSPARENT {
-                            purple
-                        } else {
-                            dot_col
-                        };
-                        ui.painter().hline(
-                            (r.left() + 14.0)..=(r.left() + 42.0),
-                            r.top() + 2.0,
-                            Stroke::new(2.5, accent_top),
-                        );
-                        ui.painter().text(
-                            Pos2::new(r.left() + 15.0, r.top() + 20.0),
-                            Align2::LEFT_CENTER,
-                            label,
-                            FontId::proportional(11.0),
-                            accent_top.gamma_multiply(0.92),
-                        );
-                        let val_clip = crate::ui_helpers::truncate_text_exact(
-                            ui.painter(),
-                            val,
-                            FontId::proportional(19.0),
-                            (w - 30.0).max(60.0),
-                        );
-                        ui.painter().text(
-                            Pos2::new(r.left() + 15.0, r.top() + 45.0),
-                            Align2::LEFT_CENTER,
-                            val_clip,
-                            FontId::proportional(19.0),
-                            self.tokens.text_primary,
-                        );
-                        let sub_clip = crate::ui_helpers::truncate_text_exact(
-                            ui.painter(),
-                            sub,
-                            FontId::proportional(11.5),
-                            (w - 30.0).max(60.0),
-                        );
-                        ui.painter().text(
-                            Pos2::new(r.left() + 15.0, r.top() + 67.0),
-                            Align2::LEFT_CENTER,
-                            sub_clip,
-                            FontId::proportional(11.5),
-                            self.tokens.text_secondary,
-                        );
-                        resp.clicked() || (clickable && resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
-                    };
-
-                    let local_count = active_items
-                        .iter()
-                        .filter(|i| !i.file_path.starts_with("http://") && !i.file_path.starts_with("https://"))
-                        .count();
-                    let local_bytes: u64 = active_items
-                        .iter()
-                        .filter(|i| !i.file_path.starts_with("http://") && !i.file_path.starts_with("https://"))
-                        .map(|i| i.size_bytes)
-                        .sum();
-                    let remote_count = active_items.len().saturating_sub(local_count);
-                    let remote_bytes: u64 = active_items
-                        .iter()
-                        .filter(|i| i.file_path.starts_with("http://") || i.file_path.starts_with("https://"))
-                        .map(|i| i.size_bytes)
-                        .sum();
-                    let server_count = state.settings.media_servers.len();
-
-                    let local_sub = format!(
-                        "{} · {} folder{}",
-                        format_file_size(local_bytes),
-                        state.root_folders.len(),
-                        if state.root_folders.len() == 1 { "" } else { "s" }
-                    );
-                    let remote_val = if server_count == 0 {
-                        "No servers".to_string()
-                    } else {
-                        format!("{remote_count} videos")
-                    };
-                    let remote_sub = if server_count == 0 {
-                        "Click to add Valor / Jellyfin / Plex".to_string()
-                    } else if remote_bytes > 0 {
-                        format!(
-                            "{server_count} server{} · {}",
-                            if server_count == 1 { "" } else { "s" },
-                            format_file_size(remote_bytes)
-                        )
-                    } else {
-                        format!(
-                            "{} across {server_count} server{}",
-                            state
-                                .settings
-                                .media_servers
-                                .iter()
-                                .map(|s| s.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", "),
-                            if server_count == 1 { "" } else { "s" }
-                        )
-                    };
-                    let fav_sub = if fav_items.is_empty() {
-                        "Click to add favourites".to_string()
-                    } else {
-                        "Click to manage".to_string()
-                    };
-                    let cards_data: [(&str, &str, String, String, Color32, bool, u8); 4] = [
-                        ("stat_videos", "LOCAL STORAGE", format!("{local_count} videos"), local_sub, purple, true, 0),
-                        ("stat_servers", "ONLINE SERVERS", remote_val, remote_sub, Color32::from_rgb(0x2D, 0xD4, 0xBF), true, 1),
-                        ("stat_favs", "FAVOURITES", fav_items.len().to_string(), fav_sub, orange_play, true, 2),
-                        ("stat_scan", "LAST SCAN", scan_val, scan_sub, scan_col, true, 3),
-                    ];
-                    let _ = total_videos;
-                    let _ = total_bytes;
-                    for chunk in cards_data.chunks(stat_cols) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = stat_gap;
-                            for (salt, lbl, val, sub, dot_col, clickable, kind) in chunk {
-                                if render_home_stat(ui, salt, stat_w, lbl, val, sub, *dot_col, *clickable) {
-                                    match kind {
-                                        0 => open_all_library(ui, state),
-                                        1 => {
-                                            state.selected_nav = NavItem::Servers;
-                                            state.selected_folder = None;
-                                            action = ShellAction::SelectNav(NavItem::Servers);
-                                        }
-                                        2 => open_favourites_search(ui, state),
-                                        3 => {
-                                            state.selected_nav = NavItem::Scans;
-                                            state.selected_folder = None;
-                                            action = ShellAction::SelectNav(NavItem::Scans);
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        });
-                        ui.add_space(stat_gap);
-                    }
+                    ui.add_space(6.0);
 
                     let render_section_header = |ui: &mut Ui, title: &str, link_label: &str| -> bool {
                         let mut link_clicked = false;
@@ -9943,8 +10126,7 @@ impl<'a> ShellRenderer<'a> {
                             match cw {
                                 HomeContinueCard::Series { card, active_ep, .. } => {
                                     let poster_path = state
-                                        .tmdb_series_cache
-                                        .get(&card.series_key)
+                                        .tmdb_info_for(&card.series_key)
                                         .and_then(|i| i.poster_path.as_ref())
                                         .filter(|p| p.is_file())
                                         .cloned();
@@ -10132,8 +10314,7 @@ impl<'a> ShellRenderer<'a> {
                                     }
                                     let tile_rad = CornerRadius::same(10);
                                     let poster_path = state
-                                        .tmdb_series_cache
-                                        .get(&sc.series_key)
+                                        .tmdb_info_for(&sc.series_key)
                                         .and_then(|i| i.poster_path.as_ref())
                                         .filter(|p| p.is_file())
                                         .cloned();
@@ -10437,7 +10618,7 @@ impl<'a> ShellRenderer<'a> {
                             std::collections::BTreeMap::new();
 
                         for sc in series_cards {
-                            if let Some(info) = state.tmdb_series_cache.get(&sc.series_key) {
+                            if let Some(info) = state.tmdb_info_for(&sc.series_key) {
                                 for g in &info.genres {
                                     let g_name = g.trim();
                                     if !g_name.is_empty() {
@@ -10514,8 +10695,7 @@ impl<'a> ShellRenderer<'a> {
                                             let (title, tex_key, img_path) = match card {
                                                 NfCard::Series(sc) => {
                                                     let p = state
-                                                        .tmdb_series_cache
-                                                        .get(&sc.series_key)
+                                                        .tmdb_info_for(&sc.series_key)
                                                         .and_then(|i| i.poster_path.as_ref())
                                                         .cloned()
                                                         .or_else(|| {
@@ -11229,6 +11409,23 @@ mod redesign_tests {
             stream_url: "http://192.168.31.10:9472/api/valor/stream/e1".into(),
             fingerprint: "fp_remote_1".into(),
             resolutions: vec![],
+            file_name: None,
+            folder: None,
+            tmdb_id: None,
+            imdb_id: None,
+            media_kind: None,
+            is_hdr: None,
+            audio_languages: Vec::new(),
+            subtitle_languages: Vec::new(),
+            bitrate_kbps: None,
+            container: None,
+            episode_title: None,
+            season_episode_count: None,
+            series_episode_total: None,
+            genres: Vec::new(),
+            tmdb_rating: None,
+            quality_ladder: Vec::new(),
+            detail_path: None,
         });
         let mut remote_mi = sample_item(
             "srv:srv1:e1",

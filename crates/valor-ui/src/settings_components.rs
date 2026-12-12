@@ -134,8 +134,13 @@ pub fn section_card<R>(ui: &mut Ui, tokens: &ShellTokens, add: impl FnOnce(&mut 
             let w = ui.available_width();
             if w.is_finite() && w > 0.0 {
                 ui.set_width(w);
+                ui.set_max_width(w);
             }
             ui.vertical(|ui| {
+                if w.is_finite() && w > 0.0 {
+                    ui.set_width(w);
+                    ui.set_max_width(w);
+                }
                 ui.spacing_mut().item_spacing.y = 0.0;
                 add(ui)
             })
@@ -164,23 +169,36 @@ pub fn setting_row<R>(
     stack_control: bool,
     add_control: impl FnOnce(&mut Ui) -> R,
 ) -> R {
-    let full_w = ui.available_width().max(220.0);
+    let avail_w = ui.available_width();
+    let full_w = if avail_w.is_finite() && avail_w > 0.0 {
+        avail_w
+    } else {
+        ui.clip_rect().width().max(220.0)
+    };
     let inner_w = (full_w - ROW_PAD_X * 2.0).max(160.0);
-    let should_stack = stack_control || inner_w < 520.0;
+    // Stack when the right-hand control needs the full row width. The old
+    // 520px threshold let a 250px field + Paste button (or a 200px field +
+    // Connected chip) share a row with the label column, spilling past the
+    // card edge — that was the Integrations tab rendering out of bounds.
+    let should_stack = stack_control || inner_w < 640.0;
 
     Frame::new()
         .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
         .show(ui, |ui| {
             ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
             if should_stack {
                 ui.vertical(|ui| {
+                    ui.set_width(inner_w);
                     render_row_text(ui, tokens, label, description, search_query, inner_w);
                     ui.add_space(12.0);
+                    // horizontal_wrapped inside the clamped width: controls
+                    // wrap onto the next line instead of overflowing.
                     ui.horizontal_wrapped(|ui| add_control(ui)).inner
                 })
                 .inner
             } else {
-                let left_w = (inner_w * 0.44).clamp(180.0, 320.0);
+                let left_w = (inner_w * 0.40).clamp(180.0, 300.0);
                 let gap = 16.0_f32;
                 let right_w = (inner_w - left_w - gap).max(160.0);
                 ui.horizontal(|ui| {
@@ -190,6 +208,7 @@ pub fn setting_row<R>(
                         Layout::top_down(Align::Min),
                         |ui| {
                             ui.set_width(left_w);
+                            ui.set_max_width(left_w);
                             render_row_text(ui, tokens, label, description, search_query, left_w);
                         },
                     );
@@ -198,9 +217,61 @@ pub fn setting_row<R>(
                         Layout::right_to_left(Align::Center),
                         |ui| {
                             ui.set_width(right_w);
+                            ui.set_max_width(right_w);
                             add_control(ui)
                         },
                     )
+                    .inner
+                })
+                .inner
+            }
+        })
+        .inner
+}
+
+pub fn setting_row_colored<R>(
+    ui: &mut Ui,
+    tokens: &ShellTokens,
+    label: &str,
+    description: &str,
+    search_query: &str,
+    stack_control: bool,
+    label_color: Color32,
+    add_control: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let avail_w = ui.available_width();
+    let full_w = if avail_w.is_finite() && avail_w > 0.0 { avail_w } else { ui.clip_rect().width().max(220.0) };
+    let inner_w = (full_w - ROW_PAD_X * 2.0).max(160.0);
+    let should_stack = stack_control || inner_w < 640.0;
+    Frame::new()
+        .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_max_width(inner_w);
+            if should_stack {
+                ui.vertical(|ui| {
+                    ui.set_width(inner_w);
+                    render_row_text_colored(ui, tokens, label, description, search_query, inner_w, label_color);
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| add_control(ui)).inner
+                })
+                .inner
+            } else {
+                let left_w = (inner_w * 0.40).clamp(180.0, 300.0);
+                let gap = 16.0_f32;
+                let right_w = (inner_w - left_w - gap).max(160.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(left_w);
+                        ui.set_max_width(left_w);
+                        render_row_text_colored(ui, tokens, label, description, search_query, left_w, label_color);
+                    });
+                    ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::right_to_left(Align::Center), |ui| {
+                        ui.set_width(right_w);
+                        ui.set_max_width(right_w);
+                        add_control(ui)
+                    })
                     .inner
                 })
                 .inner
@@ -217,11 +288,23 @@ fn render_row_text(
     search_query: &str,
     max_w: f32,
 ) {
+    render_row_text_colored(ui, tokens, label, description, search_query, max_w, tokens.text_primary);
+}
+
+fn render_row_text_colored(
+    ui: &mut Ui,
+    tokens: &ShellTokens,
+    label: &str,
+    description: &str,
+    search_query: &str,
+    max_w: f32,
+    label_color: Color32,
+) {
     let label_job = highlighted_layout_job(
         label,
         search_query,
         FontId::new(15.0, FontFamily::Proportional),
-        tokens.text_primary,
+        label_color,
         tokens,
         max_w,
     );

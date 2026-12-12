@@ -17,6 +17,10 @@ pub enum TraktSyncEvent {
     WatchedCacheUpdated(HashSet<String>),
     MarkSucceeded { fingerprint: String },
     MarkFailed { fingerprint: String },
+    /// Ratings the user gave on Trakt, keyed the same way as
+    /// `ShellState::trakt_ratings` (`movie:<tmdb>` / `show:<tmdb>` /
+    /// `episode:<tmdb>:<s>:<e>` + lowercase-title fallback).
+    RatingsUpdated(std::collections::HashMap<String, f32>),
 }
 
 #[derive(Debug, Default)]
@@ -52,6 +56,7 @@ impl TraktHistoryState {
                 self.revert_optimistic(&fingerprint);
                 Some("Couldn't reach Trakt. Try again.".to_string())
             }
+            TraktSyncEvent::RatingsUpdated(_) => None,
         }
     }
 

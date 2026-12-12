@@ -3,7 +3,7 @@
 
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id,
-    Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Key, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::time::{Duration, Instant};
 
@@ -12,7 +12,7 @@ use crate::{
     icons::IconRegistry,
     settings_components::{
         action_button, color_swatch_group, folder_row, paint_focus_ring, percentage_slider,
-        row_divider, section_card, segmented_control, setting_row, theme_card_grid, toggle,
+        row_divider, section_card, segmented_control, setting_row, setting_row_colored, theme_card_grid, toggle,
         ButtonVariant, ThemeOption, CONTROL_RADIUS, MIN_HIT_TARGET, ROW_PAD_X, ROW_PAD_Y,
     },
     shell::ShellAction,
@@ -335,7 +335,13 @@ pub fn render_modal(
                             }
                         }
                         "integrations" => {
-                            if render_integrations_tab(ui, state, tokens, stack_controls) {
+                            if render_integrations_tab(
+                                ui,
+                                state,
+                                tokens,
+                                stack_controls,
+                                &mut action,
+                            ) {
                                 temp_changed = true;
                             }
                         }
@@ -865,7 +871,7 @@ fn render_picture_tab(
             "Hardware decode",
             "Use the GPU to decode video, or fall back to CPU",
             "",
-            stack_controls || ui.available_width() < 700.0,
+            false,
             |ui| {
                 let keys = ["software", "nvdec", "d3d11va", "auto-safe"];
                 let mut idx = if state.settings.decoding_mode == "auto" {
@@ -988,7 +994,7 @@ fn render_audio_tab(
             "Output device",
             "Choose which audio output device Valor sends sound to",
             "",
-            stack_controls || ui.available_width() < 700.0,
+            false,
             |ui| {
                 let mut entries: Vec<(String, String)> = Vec::new();
                 if !state.available_audio_devices.iter().any(|(n, _)| n == "auto") {
@@ -1040,7 +1046,7 @@ fn render_audio_tab(
             "Preferred audio language",
             "Auto-select this track when a file offers it",
             "",
-            stack_controls || ui.available_width() < 700.0,
+            false,
             |ui| {
                 if let Some(code) = render_lang_select(
                     ui,
@@ -1158,7 +1164,7 @@ fn render_subtitles_tab(
             "Subtitle language",
             "Preferred subtitle track language",
             "",
-            stack_controls || ui.available_width() < 700.0,
+            false,
             |ui| {
                 let cur = if !state.settings.subtitles_overlay
                     || state.settings.default_sub_lang.eq_ignore_ascii_case("off")
@@ -1290,7 +1296,7 @@ fn render_casting_tab(
             ui,
             tokens,
             "Max resolution",
-            "Cap transcoded cast stream height to match TV / network speed",
+            "Fast mode: transcoding is capped at 720p with speed presets for instant starts",
             "",
             stack_controls || ui.available_width() < 640.0,
             |ui| {
@@ -1298,7 +1304,7 @@ fn render_casting_tab(
                 let mut idx = vals
                     .iter()
                     .position(|v| *v == state.settings.cast.max_height)
-                    .unwrap_or(2);
+                    .unwrap_or(3);
                 if segmented_control(
                     ui,
                     Id::new("set_cast_max_height"),
@@ -1731,11 +1737,36 @@ fn render_library_tab(
     out
 }
 
+fn api_status_color(state: &ShellState, service_id: &str, tokens: &ShellTokens) -> Color32 {
+    match state.api_connection_status.get(service_id) {
+        Some(crate::shell::ApiConnectionStatus::Active) => Color32::from_rgb(0x34, 0xD3, 0x99),
+        Some(crate::shell::ApiConnectionStatus::Invalid(_)) => Color32::from_rgb(0xF8, 0x71, 0x71),
+        Some(crate::shell::ApiConnectionStatus::Unreachable(_)) => Color32::from_rgb(0xFB, 0xBF, 0x24),
+        None => tokens.text_primary,
+    }
+}
+
+fn any_api_checking(state: &ShellState) -> bool {
+    ["tmdb", "omdb", "theintrodb", "opensubtitles"].iter().any(|id| state.api_connection_checking.contains(*id))
+}
+
+fn api_check_all_button(ui: &mut Ui, tokens: &ShellTokens, state: &ShellState, out_action: &mut ShellAction) {
+    let checking = any_api_checking(state);
+    if checking {
+        ui.ctx().request_repaint();
+    }
+    let label = if checking { "Checking\u{2026}" } else { "Check all connections" };
+    if action_button(ui, label, ButtonVariant::Primary, tokens).clicked() && !checking {
+        *out_action = ShellAction::CheckAllApiConnections;
+    }
+}
+
 fn render_integrations_tab(
     ui: &mut Ui,
     state: &mut ShellState,
     tokens: &ShellTokens,
     stack_controls: bool,
+    out_action: &mut ShellAction,
 ) -> bool {
     let prev = (
         state.settings.opensubtitles_api_key.clone(),
@@ -1745,6 +1776,20 @@ fn render_integrations_tab(
         state.settings.discord_rpc_enabled,
     );
 
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Connection check",
+            "Check TMDB, OMDb, TheIntroDB, OpenSubtitles and Trakt in one go. A green label means active, red means the key was rejected.",
+            "",
+            false,
+            |ui| {
+                api_check_all_button(ui, tokens, state, out_action);
+            },
+        );
+    });
+    ui.add_space(20.0);
     group_heading(ui, "Trakt.tv", tokens);
     section_card(ui, tokens, |ui| {
         setting_row(
@@ -1783,15 +1828,25 @@ fn render_integrations_tab(
             },
         );
         row_divider(ui, tokens);
-        setting_row(
+        // One account row: username field + status/action on the same line.
+        // The old split had a duplicate "Trakt username" row on top and a
+        // separate chip row below it. No description while connected
+        // (active services show green text only).
+        setting_row_colored(
             ui,
             tokens,
-            "Trakt username",
-            "Connected Trakt profile",
+            "Trakt account",
+            if !state.settings.trakt_access_token.trim().is_empty() {
+                ""
+            } else {
+                "Connect with a device code at trakt.tv/activate"
+            },
             "",
-            stack_controls,
+            true,
+            if state.api_connection_status.get("trakt") == Some(&crate::shell::ApiConnectionStatus::Active) || (!state.settings.trakt_access_token.trim().is_empty() && !state.api_connection_status.contains_key("trakt")) { Color32::from_rgb(0x34, 0xD3, 0x99) } else if state.api_connection_status.contains_key("trakt") { Color32::from_rgb(0xF8, 0x71, 0x71) } else { tokens.text_primary },
             |ui| {
-                ui.horizontal(|ui| {
+                let connected = !state.settings.trakt_access_token.trim().is_empty();
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     styled_text_input(
                         ui,
@@ -1799,23 +1854,55 @@ fn render_integrations_tab(
                         &mut state.settings.trakt_username,
                         "Username (optional)",
                         false,
-                        200.0,
+                        170.0,
                         tokens,
                     );
-                    if !state.settings.trakt_access_token.trim().is_empty() {
-                        Frame::new()
-                            .fill(tokens.active_nav_tint)
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(egui::Margin::symmetric(10, 6))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new("Connected")
-                                        .size(12.0)
-                                        .color(tokens.accent),
-                                );
-                            });
+                    if connected {
+                        // Green "Active" text (no description when active),
+                        // mirroring the other verified integrations.
+                        let green = Color32::from_rgb(0x34, 0xD3, 0x99);
+                        let username = state.settings.trakt_username.trim();
+                        if !username.is_empty() {
+                            ui.label(
+                                RichText::new(format!("@{username}"))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(green),
+                            );
+                        }
+                        if action_button(ui, "Disconnect", ButtonVariant::Danger, tokens).clicked() {
+                            *out_action = ShellAction::DisconnectTrakt;
+                        }
+                    } else if let Some((user_code, _device_code, verify_url)) =
+                        state.trakt_device_code.clone()
+                    {
+                        ui.label(
+                            RichText::new(format!("Code {user_code} — {verify_url}"))
+                                .size(12.5)
+                                .color(tokens.text_secondary),
+                        );
+                        if action_button(ui, "Verify activation", ButtonVariant::Primary, tokens).clicked() {
+                            *out_action = ShellAction::PollTraktDeviceToken;
+                        }
+                        if action_button(ui, "Cancel", ButtonVariant::Default, tokens).clicked() {
+                            state.trakt_device_code = None;
+                            state.trakt_status_msg =
+                                Some("Trakt activation cancelled.".to_string());
+                        }
+                    } else {
+                        if action_button(ui, "Connect Trakt", ButtonVariant::Primary, tokens).clicked() {
+                            *out_action = ShellAction::StartTraktDeviceAuth;
+                        }
                     }
                 });
+                if let Some(msg) = &state.trakt_status_msg {
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(msg.as_str())
+                            .size(12.5)
+                            .color(tokens.text_secondary),
+                    );
+                }
             },
         );
     });
@@ -1841,63 +1928,79 @@ fn render_integrations_tab(
             },
         );
         row_divider(ui, tokens);
-        setting_row(
+        setting_row_colored(
             ui,
             tokens,
             "TMDB API Key",
-            "Your v3 API key or v4 Read Access Token (masked and stored locally)",
+            // No description when TMDB is verified active (green label).
+            if state.api_connection_status.get("tmdb") == Some(&crate::shell::ApiConnectionStatus::Active) {
+                ""
+            } else {
+                "Your v3 API key or v4 Read Access Token (masked and stored locally)"
+            },
             "",
-            stack_controls,
+            false,
+            api_status_color(state, "tmdb", tokens),
             |ui| {
                 styled_text_input(
-                    ui,
-                    Id::new("set_tmdb_api_key"),
-                    &mut state.settings.tmdb_api_key,
-                    "Enter TMDB key or read token...",
-                    true,
-                    250.0,
-                    tokens,
-                );
+                        ui,
+                        Id::new("set_tmdb_api_key"),
+                        &mut state.settings.tmdb_api_key,
+                        "Enter TMDB key or read token...",
+                        true,
+                        250.0,
+                        tokens,
+                    );
             },
         );
         row_divider(ui, tokens);
-        setting_row(
+        setting_row_colored(
             ui,
             tokens,
             "OMDb API Key",
-            "Optional OMDb API key for IMDb ratings (stored locally)",
+            if state.api_connection_status.get("omdb") == Some(&crate::shell::ApiConnectionStatus::Active) {
+                ""
+            } else {
+                "Optional OMDb API key for IMDb ratings (stored locally)"
+            },
             "",
-            stack_controls,
+            false,
+            api_status_color(state, "omdb", tokens),
             |ui| {
                 styled_text_input(
-                    ui,
-                    Id::new("set_omdb_api_key"),
-                    &mut state.settings.omdb_api_key,
-                    "Enter OMDb API key...",
-                    true,
-                    250.0,
-                    tokens,
-                );
+                        ui,
+                        Id::new("set_omdb_api_key"),
+                        &mut state.settings.omdb_api_key,
+                        "Enter OMDb API key...",
+                        true,
+                        250.0,
+                        tokens,
+                    );
             },
         );
         row_divider(ui, tokens);
-        setting_row(
+        setting_row_colored(
             ui,
             tokens,
             "TheIntroDB API Key",
-            "Optional API key for reading & submitting intro/outro timestamps",
+            if state.api_connection_status.get("theintrodb") == Some(&crate::shell::ApiConnectionStatus::Active) {
+                ""
+            } else {
+                "Optional API key for reading & submitting intro/outro timestamps"
+            },
             "",
-            stack_controls,
+            false,
+            api_status_color(state, "theintrodb", tokens),
             |ui| {
                 styled_text_input(
-                    ui,
-                    Id::new("set_introdb_api_key"),
-                    &mut state.settings.theintrodb_api_key,
-                    "Enter TheIntroDB key...",
-                    true,
-                    250.0,
-                    tokens,
-                );
+                        ui,
+                        Id::new("set_introdb_api_key"),
+                        &mut state.settings.theintrodb_api_key,
+                        "Enter TheIntroDB key...",
+                        true,
+                        250.0,
+                        tokens,
+                    );
             },
         );
     });
@@ -1905,23 +2008,28 @@ fn render_integrations_tab(
     ui.add_space(20.0);
     group_heading(ui, "OpenSubtitles & Discord", tokens);
     section_card(ui, tokens, |ui| {
-        setting_row(
+        setting_row_colored(
             ui,
             tokens,
             "OpenSubtitles API Key",
-            "Your OpenSubtitles.com REST API key (stored locally)",
+            if state.api_connection_status.get("opensubtitles") == Some(&crate::shell::ApiConnectionStatus::Active) {
+                ""
+            } else {
+                "Your OpenSubtitles.com REST API key (stored locally)"
+            },
             "",
-            stack_controls,
+            false,
+            api_status_color(state, "opensubtitles", tokens),
             |ui| {
                 styled_text_input(
-                    ui,
-                    Id::new("set_osub_api_key"),
-                    &mut state.settings.opensubtitles_api_key,
-                    "Enter OpenSubtitles API key...",
-                    true,
-                    250.0,
-                    tokens,
-                );
+                        ui,
+                        Id::new("set_osub_api_key"),
+                        &mut state.settings.opensubtitles_api_key,
+                        "Enter OpenSubtitles API key...",
+                        true,
+                        250.0,
+                        tokens,
+                    );
             },
         );
         row_divider(ui, tokens);
@@ -2217,57 +2325,94 @@ fn styled_text_input(
     width: f32,
     tokens: &ShellTokens,
 ) {
-    let w = width.min(ui.available_width()).max(160.0);
-    let (rect, box_resp) = ui.allocate_exact_size(vec2(w, MIN_HIT_TARGET), Sense::hover());
-    if box_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::Text);
-    }
-    if box_resp.hovered() && ui.input(|i| i.pointer.primary_pressed()) {
-        ui.memory_mut(|m| m.request_focus(id));
-    }
-    let has_focus = ui.memory(|m| m.has_focus(id));
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(CONTROL_RADIUS),
-        tokens.field_fill,
-        Stroke::new(
-            if has_focus { 1.5 } else { 1.0 },
-            if has_focus {
-                tokens.accent
-            } else {
-                tokens.card_border
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    let font_id = FontId::new(13.5, FontFamily::Proportional);
-    let line_h = ui
-        .ctx()
-        .fonts_mut(|f| f.row_height(&font_id))
-        .ceil()
-        .max(18.0);
-    let inner = Rect::from_min_size(
-        pos2(rect.min.x + 12.0, rect.center().y - line_h * 0.5),
-        vec2((rect.width() - 24.0).max(40.0), line_h),
-    );
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    child.with_layout(Layout::left_to_right(Align::Center), |ui| {
-        ui.visuals_mut().widgets.inactive.bg_fill = Color32::TRANSPARENT;
-        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().widgets.hovered.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().widgets.active.bg_stroke = Stroke::NONE;
-        ui.visuals_mut().selection.bg_fill = tokens.active_nav_tint;
-        ui.visuals_mut().override_text_color = Some(tokens.text_primary);
-        ui.add_sized(
-            inner.size(),
-            egui::TextEdit::singleline(value)
-                .id(id)
-                .frame(Frame::NONE)
-                .password(masked)
-                .font(font_id)
-                .hint_text(RichText::new(hint).size(13.0).color(tokens.text_secondary)),
+    let gap = 4.0;
+    let paste_w = 32.0;
+    let buttons = if masked { 2.0 } else { 1.0 };
+    let available = ui.available_width();
+    let field_w = width.min((available - buttons * (paste_w + gap)).max(50.0));
+    let total_w = field_w + buttons * (paste_w + gap);
+    let mut paste_clicked = false;
+    ui.allocate_ui_with_layout(vec2(total_w, MIN_HIT_TARGET), Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let reveal_id = id.with("revealed");
+        let revealed = ui.data(|d| d.get_temp::<bool>(reveal_id)).unwrap_or(false);
+        ui.add_sized(vec2(field_w, MIN_HIT_TARGET), egui::TextEdit::singleline(value)
+            .id(id).password(masked && !revealed).hint_text(hint));
+        if masked {
+            let (rect, response) = ui.allocate_exact_size(vec2(paste_w, MIN_HIT_TARGET), Sense::click());
+            let center = rect.center();
+            let stroke = Stroke::new(1.5, tokens.text_secondary);
+            ui.painter().add(egui::epaint::EllipseShape::stroke(center, vec2(9.0, 5.5), stroke));
+            ui.painter().circle_filled(center, 2.5, tokens.text_secondary);
+            if revealed {
+                ui.painter().line_segment([center - vec2(8.0, 7.0), center + vec2(8.0, 7.0)], stroke);
+            }
+            if response.on_hover_text(if revealed { "Hide key" } else { "Show key to select and copy" }).clicked() {
+                ui.data_mut(|d| d.insert_temp(reveal_id, !revealed));
+            }
+        }
+        // Icon-only paste: clipboard glyph drawn as shapes, transparent by
+        // default with only a soft hover tint — no background, no border.
+        let (paste_rect, paste_resp) =
+            ui.allocate_exact_size(vec2(paste_w, MIN_HIT_TARGET), Sense::click());
+        if paste_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter().rect_filled(
+                paste_rect,
+                CornerRadius::same(8),
+                tokens.hover_fill.gamma_multiply(0.55),
+            );
+        }
+        let pcol = if paste_resp.hovered() {
+            tokens.text_primary
+        } else {
+            tokens.text_secondary
+        };
+        let pc = paste_rect.center();
+        let board = Rect::from_center_size(
+            Pos2::new(pc.x - 1.5, pc.y + 1.0),
+            vec2(13.0, 16.0),
         );
+        ui.painter().rect_stroke(
+            board,
+            CornerRadius::same(2),
+            Stroke::new(1.6, pcol),
+            StrokeKind::Inside,
+        );
+        let clip = Rect::from_center_size(
+            Pos2::new(pc.x - 1.5, board.top() + 1.0),
+            vec2(7.0, 5.0),
+        );
+        ui.painter().rect_stroke(
+            clip,
+            CornerRadius::same(2),
+            Stroke::new(1.6, pcol),
+            StrokeKind::Inside,
+        );
+        ui.painter().rect_filled(
+            Rect::from_center_size(
+                Pos2::new(pc.x - 1.5, board.top() + 1.0),
+                vec2(5.0, 3.0),
+            ),
+            CornerRadius::same(1),
+            pcol,
+        );
+        for i in 0..2 {
+            let y = board.top() + 8.0 + i as f32 * 4.0;
+            ui.painter().line_segment(
+                [
+                    Pos2::new(board.left() + 3.0, y),
+                    Pos2::new(board.right() - 3.0, y),
+                ],
+                Stroke::new(1.4, pcol),
+            );
+        }
+        paste_clicked = paste_resp.clicked();
     });
+    if paste_clicked {
+        ui.memory_mut(|m| m.request_focus(id));
+        ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+    }
 }
 
 fn render_confirmation_dialog(

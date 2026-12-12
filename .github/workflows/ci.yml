@@ -13,6 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # macos-latest runners are Apple Silicon (arm64) — this is the
+        # Apple Silicon build path; release.yml packages the .app bundle.
         os: [windows-latest, ubuntu-latest, macos-latest]
 
     steps:
@@ -36,7 +38,7 @@ jobs:
       - name: Install System Dependencies (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install mpv
+          brew install mpv ffmpeg
 
       - name: Setup libmpv on Windows
         if: runner.os == 'Windows'

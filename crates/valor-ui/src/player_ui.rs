@@ -385,6 +385,11 @@ pub struct PlayerUiState {
     pub seek_was_playing: bool,
     pub seek_hold: Option<(f64, Instant)>,
     pub resume_after_seek_at: Option<Instant>,
+    /// Netflix-style skip transition (black fade in → jump → cache →
+    /// fade out). `None` when idle. Started by `issue_skip*`, completed
+    /// by `poll_skip_transition` once the player core reports the target
+    /// cached and playback resumed.
+    pub skip_transition: Option<SkipTransitionState>,
     pub bookmarks: Vec<Bookmark>,
     pub bookmark_fingerprint: Option<String>,
     pub volume_popup_open: bool,
@@ -459,7 +464,6 @@ pub struct PlayerUiState {
     pub ambiance_glow: bool,
     pub queue_thumbnails: std::collections::HashMap<PathBuf, (egui::TextureId, Option<f64>)>,
     pub osd_island: Option<(String, String, Instant)>,
-    pub seek_edge_anim: Option<(bool, f64, Instant)>,
     pub active_skip_prompt_started: Option<(String, Instant)>,
     pub dismissed_segment_ids: std::collections::HashSet<String>,
     pub remote_resolutions: Vec<(String, String)>,
@@ -489,6 +493,7 @@ impl Default for PlayerUiState {
             seek_was_playing: false,
             seek_hold: None,
             resume_after_seek_at: None,
+            skip_transition: None,
             bookmarks: Vec::new(),
             bookmark_fingerprint: None,
             volume_popup_open: false,
@@ -563,7 +568,6 @@ impl Default for PlayerUiState {
             ambiance_glow: true,
             queue_thumbnails: std::collections::HashMap::new(),
             osd_island: None,
-            seek_edge_anim: None,
             active_skip_prompt_started: None,
             dismissed_segment_ids: std::collections::HashSet::new(),
             remote_resolutions: Vec::new(),
@@ -603,8 +607,179 @@ pub struct PlayerUiAction {
     pub open_cast_picker: bool,
     pub viewing_settings_dirty: bool,
     pub switch_remote_resolution: Option<usize>,
+    /// Retry the current item after a load/playback failure.
+    pub retry_playback: bool,
     pub play_item_id: Option<String>,
     pub report_issue: bool,
+}
+
+/// UI half of the Netflix-style skip: the black fade that wraps the jump.
+/// The player core does the pause → seek → cache → resume work; this only
+/// tracks the fade so every skin draws the same transition.
+#[derive(Debug, Clone)]
+pub struct SkipTransitionState {
+    pub started: Instant,
+    /// Jump committed (the core accepted the target).
+    pub target_secs: f64,
+    /// The core finished caching the target and resumed playback.
+    pub settled_at: Option<Instant>,
+    /// Forward skips fade through black; backwards ones use the same
+    /// fade (kept as a field so a skin can vary it later).
+    pub forward: bool,
+}
+
+/// Fade-in before the jump is visible (seconds).
+pub const SKIP_FADE_IN: f32 = 0.14;
+/// Hold at full black while the target caches (seconds, soft cap; the
+/// core's cache wait normally ends the hold earlier).
+pub const SKIP_HOLD: f32 = 0.24;
+/// Fade-out after resume (seconds): the new frame appears from black.
+pub const SKIP_FADE_OUT: f32 = 0.22;
+/// Safety cap: a stuck transition never covers the player forever.
+pub const SKIP_TOTAL_CAP: f32 = 7.0;
+
+impl SkipTransitionState {
+    pub fn new(target_secs: f64, forward: bool) -> Self {
+        Self {
+            started: Instant::now(),
+            target_secs,
+            settled_at: None,
+            forward,
+        }
+    }
+
+    /// 0.0 = clear, 1.0 = fully black. Rises over `SKIP_FADE_IN`, stays
+    /// black until the core reports the target cached, then falls over
+    /// `SKIP_FADE_OUT`. Eased so it reads as a transition, not a flash.
+    pub fn black_amount(&self, now: Instant) -> f32 {
+        let t = now.saturating_duration_since(self.started).as_secs_f32();
+        if t >= SKIP_TOTAL_CAP {
+            return 0.0;
+        }
+        let fade_in = (t / SKIP_FADE_IN).clamp(0.0, 1.0);
+        let settled = match self.settled_at {
+            Some(at) => at.saturating_duration_since(self.started).as_secs_f32(),
+            None => f32::INFINITY,
+        };
+        // Hold until settled (or the hold cap), then fade out.
+        let hold_end = settled.min(t.max(SKIP_FADE_IN + SKIP_HOLD));
+        let black = if t <= hold_end {
+            fade_in
+        } else {
+            let out_t = ((t - hold_end) / SKIP_FADE_OUT).clamp(0.0, 1.0);
+            fade_in * (1.0 - out_t)
+        };
+        // Smoothstep, no harsh edges.
+        black * black * (3.0 - 2.0 * black)
+    }
+
+    pub fn finished(&self, now: Instant) -> bool {
+        match self.settled_at {
+            Some(at) => now.saturating_duration_since(at).as_secs_f32() >= SKIP_FADE_OUT
+                || now.saturating_duration_since(self.started).as_secs_f32() >= SKIP_TOTAL_CAP,
+            None => now.saturating_duration_since(self.started).as_secs_f32() >= SKIP_TOTAL_CAP,
+        }
+    }
+}
+
+/// Per-frame bookkeeping for the skip fade, shared by every player surface.
+/// Marks the transition settled once the core says the skip is cached and
+/// playback resumed (or the player left the transition state), and drops it
+/// after the fade-out. Returns the current black amount for painting.
+pub fn poll_skip_transition(
+    state: &mut PlayerUiState,
+    snapshot: &valor_player::PlayerSnapshot,
+    ctx: &egui::Context,
+) -> f32 {
+    let now = Instant::now();
+    if let Some(tr) = state.skip_transition.as_mut() {
+        if tr.settled_at.is_none() && !snapshot.seek_in_progress {
+            tr.settled_at = Some(now);
+        }
+        let black = tr.black_amount(now);
+        if tr.finished(now) {
+            state.skip_transition = None;
+            return 0.0;
+        }
+        if black > 0.001 {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        black
+    } else {
+        0.0
+    }
+}
+
+/// Paint the skip fade over the video surface. Black at full strength hides
+/// the seek entirely, which is the point: the jump happens under the fade.
+pub fn paint_skip_fade(ui: &egui::Ui, rect: egui::Rect, black: f32) {
+    if black <= 0.001 {
+        return;
+    }
+    ui.painter().rect_filled(
+        rect,
+        egui::CornerRadius::ZERO,
+        Color32::from_black_alpha((black.clamp(0.0, 1.0) * 255.0) as u8),
+    );
+}
+
+/// Start the fade for a skip that was just sent, and send it.
+pub fn issue_skip(
+    state: &mut PlayerUiState,
+    snapshot: &valor_player::PlayerSnapshot,
+    seconds: f64,
+    exact: bool,
+    command_sender: &mut dyn FnMut(PlayerCommand),
+) {
+    let max_pos = if snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0 {
+        snapshot.duration_secs
+    } else {
+        f64::MAX
+    };
+    let target = seconds.clamp(0.0, max_pos);
+    let forward = target >= snapshot.position_secs;
+    state.skip_transition = Some(SkipTransitionState::new(target, forward));
+    state.seek_hold = Some((target, Instant::now()));
+    command_sender(PlayerCommand::Skip {
+        token: snapshot.token,
+        seconds: target,
+        exact,
+    });
+}
+
+/// Relative skip (keyboard/edge buttons): compounds with a skip already in
+/// flight so rapid presses accumulate instead of fighting each other.
+pub fn issue_skip_rel(
+    state: &mut PlayerUiState,
+    snapshot: &valor_player::PlayerSnapshot,
+    delta: f64,
+    command_sender: &mut dyn FnMut(PlayerCommand),
+) {
+    let base = state
+        .skip_transition
+        .as_ref()
+        .map(|tr| tr.target_secs)
+        .or_else(|| {
+            state
+                .seek_hold
+                .filter(|(_, ts)| ts.elapsed() < std::time::Duration::from_millis(900))
+                .map(|(pos, _)| pos)
+        })
+        .unwrap_or(snapshot.position_secs);
+    let target = base + delta;
+    let forward = target >= base;
+    let max_pos = if snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0 {
+        snapshot.duration_secs
+    } else {
+        f64::MAX
+    };
+    state.skip_transition =
+        Some(SkipTransitionState::new(target.clamp(0.0, max_pos), forward));
+    state.seek_hold = Some((target.clamp(0.0, max_pos), Instant::now()));
+    command_sender(PlayerCommand::SkipRel {
+        token: snapshot.token,
+        seconds: delta,
+    });
 }
 
 fn fmt_time(value: f64) -> Option<String> {
@@ -674,7 +849,7 @@ fn track_title(title: Option<&str>, language: Option<&str>, fallback: &str) -> S
 }
 
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, unused_variables)]
 pub fn show(
     ui: &mut Ui,
     snapshot: &PlayerSnapshot,
@@ -801,6 +976,10 @@ pub fn show(
     if let Some(shape) = video_shape {
         ui.painter().add(shape);
     }
+    // Netflix-style skip fade for the legacy surface too: every player
+    // theme shares one transition implementation.
+    let skip_black = poll_skip_transition(state, snapshot, ui.ctx());
+    paint_skip_fade(ui, rect, skip_black);
 
     let activity = ui.input(|input| {
         input.pointer.delta() != Vec2::ZERO
@@ -892,17 +1071,11 @@ pub fn show(
     }
     let skip_step = state.skip_secs.max(1.0);
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
-        command_sender(PlayerCommand::SeekRel {
-            token: snapshot.token,
-            seconds: -skip_step,
-        });
+        issue_skip_rel(state, snapshot, -skip_step, command_sender);
         action.skips_delta += 1;
     }
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
-        command_sender(PlayerCommand::SeekRel {
-            token: snapshot.token,
-            seconds: skip_step,
-        });
+        issue_skip_rel(state, snapshot, skip_step, command_sender);
         action.skips_delta += 1;
     }
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
@@ -2139,10 +2312,7 @@ pub fn show(
                 .tooltip(&format!("Skip backward {} seconds", skip_step as u32))
                 .show(ui, theme, icons);
             if left_resp.clicked() {
-                command_sender(PlayerCommand::SeekRel {
-                    token: snapshot.token,
-                    seconds: -skip_step,
-                });
+                issue_skip_rel(state, snapshot, -skip_step, command_sender);
             }
 
             match player_layout.play_button_style {
@@ -2177,10 +2347,7 @@ pub fn show(
                 .tooltip(&format!("Skip forward {} seconds", skip_step as u32))
                 .show(ui, theme, icons);
             if right_resp.clicked() {
-                command_sender(PlayerCommand::SeekRel {
-                    token: snapshot.token,
-                    seconds: skip_step,
-                });
+                issue_skip_rel(state, snapshot, skip_step, command_sender);
             }
         }
 
@@ -2504,9 +2671,15 @@ pub fn show(
                             ui.heading("Playback error");
                         });
                         ui.label(message);
-                        if ui.button("Back").clicked() {
-                            action.leave = true;
-                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Retry").clicked() {
+                                action.retry_playback = true;
+                                command_sender(PlayerCommand::Retry { token: snapshot.token });
+                            }
+                            if ui.button("Back").clicked() {
+                                action.leave = true;
+                            }
+                        });
                     });
             });
     }

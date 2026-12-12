@@ -1,4 +1,5 @@
 pub mod cinema;
+pub mod vlc;
 
 use crate::player_controller::PlayerController;
 use egui::Ui;
@@ -46,6 +47,15 @@ fn registry() -> &'static RwLock<BTreeMap<&'static str, SkinEntry>> {
                 id: cinema_skin.id(),
                 name: cinema_skin.name(),
                 skin: cinema_skin,
+            },
+        );
+        let vlc_skin: Arc<dyn PlayerSkin> = Arc::new(vlc::VlcSkin);
+        map.insert(
+            vlc_skin.id(),
+            SkinEntry {
+                id: vlc_skin.id(),
+                name: vlc_skin.name(),
+                skin: vlc_skin,
             },
         );
         RwLock::new(map)

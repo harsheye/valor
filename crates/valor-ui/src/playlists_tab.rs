@@ -235,7 +235,6 @@ pub fn render_playlists_view(
                 .iter()
                 .filter(|m| {
                     !m.is_missing
-                        && m.size_bytes >= 100 * 1024 * 1024
                         && valor_core::path_utils::path_is_within(
                             std::path::Path::new(&m.file_path),
                             &r.path,
@@ -429,7 +428,6 @@ pub fn render_add_to_playlist_modal(
             .iter()
             .filter(|m| {
                 !m.is_missing
-                    && m.size_bytes >= 100 * 1024 * 1024
                     && valor_core::path_utils::path_is_within(
                         std::path::Path::new(&m.file_path),
                         fpath,
