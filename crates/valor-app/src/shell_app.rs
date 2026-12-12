@@ -103,8 +103,8 @@ pub struct ValorShellApp {
     hero_handoff_pending: Option<std::time::Instant>,
     pre_pip_inner_size: Option<egui::Vec2>,
     file_dialog: Option<(FileDialogKind, String)>,
-    tmdb_tx: Sender<(String, Option<valor_ui::shell_state::TmdbSeriesInfo>)>,
-    tmdb_rx: Receiver<(String, Option<valor_ui::shell_state::TmdbSeriesInfo>)>,
+    tmdb_tx: Sender<(String, bool, Option<valor_ui::shell_state::TmdbSeriesInfo>)>,
+    tmdb_rx: Receiver<(String, bool, Option<valor_ui::shell_state::TmdbSeriesInfo>)>,
     tmdb_token: String,
     bookmark_sync_tx: Sender<BookmarkSyncResult>,
     bookmark_sync_rx: Receiver<BookmarkSyncResult>,
@@ -1374,8 +1374,11 @@ impl eframe::App for ValorShellApp {
                 }
             }
         }
-        while let Ok((key, info_opt)) = self.tmdb_rx.try_recv() {
-            self.state.tmdb_pending.remove(&key);
+        while let Ok((key, finished, info_opt)) = self.tmdb_rx.try_recv() {
+            if finished {
+                self.state.tmdb_pending.remove(&key);
+                self.state.bump_data_revision();
+            }
             if let Some(info) = info_opt {
                 // Store under the canonical key so a fetch triggered by a
                 // library card is found again from the detail page or the
@@ -1824,6 +1827,7 @@ impl eframe::App for ValorShellApp {
             self.tmdb_token = fresh;
             self.state.tmdb_pending.clear();
             self.state.tmdb_attempted_at.clear();
+            self.state.bump_data_revision();
             if !self.tmdb_token.is_empty() {
                 let items_snapshot = self.items.clone();
                 let tele_snapshot = self.state.media_telemetry.clone();
@@ -1851,20 +1855,23 @@ impl eframe::App for ValorShellApp {
                     || !self.state.settings.tmdb_api_key.trim().is_empty());
             if tmdb_usable {
             let now_unix = chrono::Utc::now().timestamp();
-            let tmdb_sig = (self.state.data_revision, self.items.len(), self.state.tmdb_series_cache.len(), now_unix / 60);
+            let tmdb_sig = (self.state.data_revision, self.items.len(), self.state.selected_series.clone(), self.state.selected_series_season, now_unix / 60);
             let tmdb_sig_id = egui::Id::new("valor_tmdb_series_scan_sig");
-            let should_scan = ctx.data(|d| d.get_temp::<(u64, usize, usize, i64)>(tmdb_sig_id)) != Some(tmdb_sig);
+            let should_scan = ctx.data(|d| d.get_temp::<(u64, usize, Option<String>, Option<u32>, i64)>(tmdb_sig_id)) != Some(tmdb_sig.clone());
             if should_scan {
                 ctx.data_mut(|d| d.insert_temp(tmdb_sig_id, tmdb_sig));
-                let series_cards = valor_ui::view_models::build_series_card_view_models(
+                let mut series_cards = valor_ui::view_models::build_series_card_view_models(
                     &self.items,
                     &self.positions,
                     &std::collections::HashMap::new(),
                 );
+                series_cards.sort_by_key(|c| self.state.selected_series.as_ref() != Some(&c.series_key));
                 for card in series_cards {
-                    if self.state.tmdb_pending.len() >= 3 { break; }
+                    let open = self.state.selected_series.as_ref() == Some(&card.series_key);
+                    if self.state.tmdb_pending.len() >= if open { 4 } else { 3 } { break; }
+                    let selected = self.state.selected_series_season.filter(|_| open);
                     if self.state.tmdb_info_for(&card.series_key).is_some_and(|info| {
-                        card.episodes.iter().filter_map(|ep| ep.season_number).all(|season|
+                        card.episodes.iter().map(|ep| ep.season_number.unwrap_or(1)).chain(selected).all(|season|
                             info.episode_details.keys().any(|(s, _)| *s == season))
                     }) {
                         continue;
@@ -1893,14 +1900,24 @@ impl eframe::App for ValorShellApp {
                     let token = self.tmdb_token.clone();
                     let key = card.series_key.clone();
                     let title = card.title.clone();
+                    let known = card.episodes.iter().find_map(|ep| {
+                        self.state.media_telemetry.get(&ep.fingerprint).and_then(|t| t.tmdb_id)
+                            .or_else(|| valor_library::parser::parse_media_filename(&ep.file_path).tmdb_id.map(u64::from))
+                    });
                     let seasons: Vec<u32> = card
                         .episodes
                         .iter()
-                        .filter_map(|e| e.season_number)
+                        .map(|e| e.season_number.unwrap_or(1))
+                        .chain(selected)
                         .collect();
+                    let repaint = ctx.clone();
                     std::thread::spawn(move || {
-                        let info = fetch_tmdb_series_info(&token, &title, &seasons);
-                        let _ = tx.send((key, info));
+                        let info = fetch_tmdb_series_info(&token, &title, known, &seasons, tmdb_get_json, |partial| {
+                            let _ = tx.send((key.clone(), false, Some(partial.clone())));
+                            repaint.request_repaint();
+                        });
+                        let _ = tx.send((key, true, info));
+                        repaint.request_repaint();
                     });
                 }
             }
@@ -4383,7 +4400,9 @@ fn load_env_key(keys: &[&str]) -> String {
 
 fn load_tmdb_token(settings_key: &str) -> String {
     if !settings_key.trim().is_empty() {
-        return settings_key.trim().to_string();
+        let key = settings_key.trim();
+        return key.strip_prefix("Bearer ").or_else(|| key.strip_prefix("bearer "))
+            .unwrap_or(key).trim().to_string();
     }
     load_env_key(&["VITE_TMDB_BEARER_TOKEN", "VITE_TMDB_API_KEY"])
 }
@@ -4435,7 +4454,10 @@ fn tmdb_get_json(token: &str, url: &str) -> Option<serde_json::Value> {
         Some((age, json))
     });
     if let Some((age, ref json)) = cached {
-        if age < std::time::Duration::from_secs(7 * 86400) { return Some(json.clone()); }
+        if age < std::time::Duration::from_secs(7 * 86400)
+            && !json["results"].as_array().is_some_and(Vec::is_empty) {
+            return Some(json.clone());
+        }
     }
     if token.trim().is_empty() {
         // Fallback to web folder backend TMDB proxy if running
@@ -4454,7 +4476,7 @@ fn tmdb_get_json(token: &str, url: &str) -> Option<serde_json::Value> {
     } else {
         url.to_string()
     };
-    let mut args: Vec<&str> = vec!["-sS", "--connect-timeout", "3", "--max-time", "6", "-H", "Accept: application/json"];
+    let mut args: Vec<&str> = vec!["-sS", "--connect-timeout", "6", "--max-time", "15", "-H", "Accept: application/json"];
     let auth;
     if token.contains('.') {
         auth = format!("Authorization: Bearer {token}");
@@ -4485,7 +4507,7 @@ fn tmdb_probe(token: &str) -> CurlJson {
     } else {
         "https://api.themoviedb.org/3/configuration".to_string()
     };
-    let mut args: Vec<&str> = vec!["-sS", "--connect-timeout", "3", "--max-time", "6", "-H", "Accept: application/json"];
+    let mut args: Vec<&str> = vec!["-sS", "--connect-timeout", "6", "--max-time", "15", "-H", "Accept: application/json"];
     let auth;
     if token.contains('.') {
         auth = format!("Authorization: Bearer {token}");
@@ -4757,22 +4779,36 @@ fn best_tmdb_search_hit<'a>(
         .or_else(|| results.first())
 }
 
+fn search_tmdb_id(token: &str, kind: &str, title: &str, year: Option<u32>) -> Option<u64> {
+    let cleaned = valor_ui::shell_state::ShellState::tmdb_cache_key(title);
+    let mut queries = vec![(title, year)];
+    if year.is_some() { queries.push((title, None)); }
+    if cleaned != title && !cleaned.is_empty() { queries.push((&cleaned, None)); }
+    for (query, year) in queries {
+        let mut url = format!("https://api.themoviedb.org/3/search/{kind}?query={}", url_encode_query(query));
+        if let Some(year) = year { url.push_str(&format!("&primary_release_year={year}")); }
+        let search = tmdb_get_json(token, &url)?;
+        if let Some(hit) = best_tmdb_search_hit(search["results"].as_array()?, query) {
+            return hit["id"].as_u64();
+        }
+    }
+    None
+}
+
 fn fetch_tmdb_series_info(
     token: &str,
     title: &str,
+    known: Option<u64>,
     local_seasons: &[u32],
+    get: impl Fn(&str, &str) -> Option<serde_json::Value>,
+    publish: impl Fn(&valor_ui::shell_state::TmdbSeriesInfo),
 ) -> Option<valor_ui::shell_state::TmdbSeriesInfo> {
-    let search_url = format!(
-        "https://api.themoviedb.org/3/search/tv?query={}",
-        url_encode_query(title)
-    );
-    let search_json = tmdb_get_json(token, &search_url)?;
-    let results = search_json.get("results")?.as_array()?;
-    let best = best_tmdb_search_hit(results, title)?;
-    let tmdb_id = best.get("id")?.as_u64()?;
-
-    let detail_url = format!("https://api.themoviedb.org/3/tv/{tmdb_id}?append_to_response=credits");
-    let detail_json = tmdb_get_json(token, &detail_url)?;
+    let details = |id| get(token, &format!("https://api.themoviedb.org/3/tv/{id}?append_to_response=credits"));
+    let detail_json = known.and_then(details).or_else(|| {
+        let id = search_tmdb_id(token, "tv", title, None)?;
+        details(id)
+    })?;
+    let tmdb_id = detail_json["id"].as_u64()?;
     let mut info = valor_ui::shell_state::TmdbSeriesInfo {
         tmdb_id,
         name: detail_json
@@ -4817,7 +4853,7 @@ fn fetch_tmdb_series_info(
         ..Default::default()
     };
 
-    fill_tmdb_details(&mut info, &detail_json, "tv");
+    parse_tmdb_details(&mut info, &detail_json, "tv");
     if let Some(seasons) = detail_json.get("seasons").and_then(|v| v.as_array()) {
         for s in seasons {
             let s_num = s.get("season_number").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -4828,18 +4864,21 @@ fn fetch_tmdb_series_info(
         }
     }
 
-    let mut seasons_to_fetch: Vec<u32> = local_seasons.to_vec();
-    for &s_num in info.season_episode_counts.keys() {
-        if !seasons_to_fetch.contains(&s_num) && seasons_to_fetch.len() < 12 {
-            seasons_to_fetch.push(s_num);
-        }
-    }
+    publish(&info);
+    load_tmdb_art(&mut info, &detail_json, "tv");
+    publish(&info);
+    let mut seasons_to_fetch = local_seasons.to_vec();
     seasons_to_fetch.sort_unstable();
     seasons_to_fetch.dedup();
+    let mut extras: Vec<_> = info.season_episode_counts.keys().copied()
+        .filter(|s| !seasons_to_fetch.contains(s)).collect();
+    extras.sort_unstable();
+    seasons_to_fetch.extend(extras.into_iter().take(12usize.saturating_sub(seasons_to_fetch.len())));
 
-    for s_num in seasons_to_fetch {
+    for (index, s_num) in seasons_to_fetch.into_iter().enumerate() {
+        if index == 1 { publish(&info); }
         let season_url = format!("https://api.themoviedb.org/3/tv/{tmdb_id}/season/{s_num}");
-        if let Some(s_json) = tmdb_get_json(token, &season_url) {
+        if let Some(s_json) = get(token, &season_url) {
             if let Some(eps) = s_json.get("episodes").and_then(|v| v.as_array()) {
                 for ep in eps {
                     for name in ep["crew"].as_array().into_iter().flatten()
@@ -4889,6 +4928,13 @@ fn fetch_tmdb_series_info(
         }
     }
 
+    if !info.episode_details.is_empty() { publish(&info); }
+    if let Some(images) = get(token, &format!("https://api.themoviedb.org/3/tv/{tmdb_id}/images?include_image_language=en,null")) {
+        let logo = images["logos"].as_array().into_iter().flatten()
+            .filter_map(|logo| logo["file_path"].as_str())
+            .find(|path| path.ends_with(".png"));
+        info.logo_path = tmdb_artwork(tmdb_id, "logo", "w500", logo);
+    }
     Some(info)
 }
 
@@ -5295,9 +5341,27 @@ fn tmdb_artwork(id: u64, kind: &str, size: &str, image: Option<&str>) -> Option<
     dest.is_file().then_some(dest)
 }
 
-fn fill_tmdb_details(info: &mut valor_ui::shell_state::TmdbSeriesInfo, json: &serde_json::Value, kind: &str) {
+fn load_tmdb_art(info: &mut valor_ui::shell_state::TmdbSeriesInfo, json: &serde_json::Value, kind: &str) {
     info.poster_path = tmdb_artwork(info.tmdb_id, kind, "w500", json["poster_path"].as_str());
     info.backdrop_path = tmdb_artwork(info.tmdb_id, kind, "w780", json["backdrop_path"].as_str());
+}
+
+fn parse_tmdb_details(info: &mut valor_ui::shell_state::TmdbSeriesInfo, json: &serde_json::Value, kind: &str) {
+    let tv = kind == "tv";
+    if let Some(name) = json[if tv { "name" } else { "title" }].as_str() {
+        info.name = name.to_owned();
+    }
+    info.release_year = json[if tv { "first_air_date" } else { "release_date" }]
+        .as_str().and_then(|date| date.get(..4)).unwrap_or_default().to_owned();
+    info.status = json["status"].as_str().unwrap_or_default().to_owned();
+    info.next_episode_to_air = json["next_episode_to_air"].as_object().and_then(|ep| {
+        Some(valor_ui::shell_state::TmdbNextEpisode {
+            season: ep.get("season_number")?.as_u64()? as u32,
+            episode: ep.get("episode_number")?.as_u64()? as u32,
+            title: ep.get("name")?.as_str()?.to_owned(),
+            air_date: ep.get("air_date")?.as_str()?.to_owned(),
+        })
+    });
     info.overview = json["overview"].as_str().unwrap_or_default().to_owned();
     info.cast = json["credits"]["cast"].as_array().into_iter().flatten().take(16).filter_map(|p|
         Some(valor_ui::shell_state::TmdbCastMember {
@@ -5327,13 +5391,7 @@ fn resolve_library_tmdb_and_recommendations(
         } else { None };
         let cache_key = (kind, title.to_owned(), known, year);
         let details = details_cache.entry(cache_key).or_insert_with(|| {
-            let id = known.or_else(|| {
-                let mut url = format!("https://api.themoviedb.org/3/search/{kind}?query={}", url_encode_query(title));
-                if let Some(year) = year { url.push_str(&format!("&primary_release_year={year}")); }
-                let search = tmdb_get_json(token, &url)?;
-                let results = search.get("results")?.as_array()?;
-                best_tmdb_search_hit(results, title)?.get("id")?.as_u64()
-            })?;
+            let id = known.or_else(|| search_tmdb_id(token, kind, title, year.map(|y| y as u32)))?;
             let json = tmdb_get_json(token, &format!("https://api.themoviedb.org/3/{kind}/{id}?append_to_response=credits"))?;
             json["id"].as_u64()?;
             let mut info = valor_ui::shell_state::TmdbSeriesInfo {
@@ -5342,7 +5400,8 @@ fn resolve_library_tmdb_and_recommendations(
                 vote_average: json["vote_average"].as_f64().unwrap_or_default() as f32,
                 ..Default::default()
             };
-            fill_tmdb_details(&mut info, &json, kind);
+            parse_tmdb_details(&mut info, &json, kind);
+            load_tmdb_art(&mut info, &json, kind);
             Some(info)
         });
         if let Some(info) = details {
@@ -6199,4 +6258,59 @@ fn fetch_server_library_items(
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tmdb_metadata_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn series_id_loads_credits_and_local_seasons_before_extras() {
+        let seasons: Vec<_> = (1..=16)
+            .map(|n| json!({"season_number": n, "episode_count": 10}))
+            .collect();
+        let mut local = vec![16; 20];
+        local.push(15);
+        let info = fetch_tmdb_series_info("fixture", "File", Some(42), &local, |_, url| {
+            if url.contains("/tv/42?") {
+                return Some(json!({
+                    "id":42, "name":"Example", "first_air_date":"2010-01-01",
+                    "overview":"Synopsis", "number_of_seasons":16, "number_of_episodes":160,
+                    "seasons": seasons, "credits":{"cast":[{"name":"Lead","character":"Hero"}]},
+                    "next_episode_to_air":{"season_number":16,"episode_number":2,"name":"Next","air_date":"2030-01-01"}
+                }));
+            }
+            if url.contains("/season/") {
+                return Some(json!({"episodes":[{
+                    "episode_number":1,"name":"Start","overview":"Episode story","runtime":45,
+                    "crew":[{"job":"Director","name":"Director A"}]
+                }]}));
+            }
+            assert!(url.contains("/images?"));
+            None
+        }, |partial| assert_eq!(partial.overview, "Synopsis")).unwrap();
+        assert_eq!(info.release_year, "2010");
+        assert_eq!(info.total_episodes, 160);
+        assert_eq!(info.season_episode_counts.len(), 16);
+        assert_eq!(info.cast[0].name, "Lead");
+        assert_eq!(info.directors, ["Director A"]);
+        assert_eq!(info.episode_details.len(), 12);
+        assert_eq!(info.episode_details[&(16, 1)].overview, "Episode story");
+        assert_eq!(info.episode_details[&(15, 1)].runtime_mins, Some(45));
+        assert_eq!(info.next_episode_to_air.unwrap().episode, 2);
+    }
+
+    #[test]
+    fn movie_details_and_bearer_prefix() {
+        let mut info = valor_ui::shell_state::TmdbSeriesInfo::default();
+        parse_tmdb_details(&mut info, &json!({
+            "title":"Film", "release_date":"2020-01-02",
+            "credits":{"crew":[{"job":"Director","name":"A"}]}
+        }), "movie");
+        assert_eq!(info.name, "Film");
+        assert_eq!(info.release_year, "2020");
+        assert_eq!(info.directors, ["A"]);
+        assert_eq!(load_tmdb_token(" Bearer a.b.c "), "a.b.c");
+    }
 }

@@ -461,6 +461,7 @@ pub struct TmdbSeriesInfo {
     pub poster_url: Option<String>,
     pub poster_path: Option<PathBuf>,
     pub backdrop_path: Option<PathBuf>,
+    pub logo_path: Option<PathBuf>,
     pub directors: Vec<String>,
     pub genres: Vec<String>,
     pub cast: Vec<TmdbCastMember>,

@@ -710,8 +710,9 @@ pub(crate) fn render_unified_media_card(
     if let Some(info) = details {
         let cast = info.cast.iter().map(|p| p.name.as_str()).take(6).collect::<Vec<_>>().join(", ");
         response = response.on_hover_ui(|ui| {
+            ui.strong(format!("{} {}", info.name, info.release_year));
             if !info.overview.is_empty() { ui.label(&info.overview); }
-            if !info.directors.is_empty() { ui.label(format!("Director: {}", info.directors.join(", "))); }
+            if !info.directors.is_empty() { ui.label(format!("Director: {}", info.directors.iter().take(4).cloned().collect::<Vec<_>>().join(", "))); }
             if !cast.is_empty() { ui.label(format!("Cast: {cast}")); }
         });
     }
@@ -2459,7 +2460,7 @@ fn render_series_grid(
 
                             let tmdb_poster = state
                                 .tmdb_info_for(&item.series_key)
-                                .and_then(|i| i.backdrop_path.clone());
+                                .and_then(|i| i.backdrop_path.clone().or_else(|| i.poster_path.clone()));
                             let (tex_key, thumb_path) = if let Some(p) = tmdb_poster {
                                 (format!("series_backdrop_{}", item.series_key), Some(p))
                             } else if let Some(p) = thumbnail_path(&item.primary_fingerprint) {
@@ -4253,7 +4254,8 @@ fn render_series_detail_page(
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(24.0, 16.0);
 
-                let poster_cache_key = format!("series_poster_{}", item.series_key);
+                let poster_cache_key = format!("series_poster_{}_{:?}", item.series_key,
+                    tmdb_info.as_ref().and_then(|i| i.poster_path.as_ref()));
                 let poster_path = tmdb_info
                     .as_ref()
                     .and_then(|i| i.poster_path.as_ref())
@@ -4318,13 +4320,15 @@ fn render_series_detail_page(
                         }
 
                         ui.add_space(6.0);
-                        ui.label(
-                            RichText::new(&item.title)
-                                .size(40.0)
-                                .strong()
-                                .color(colors::TEXT),
-                        );
-
+                        let title = tmdb_info.as_ref().map(|i| i.name.as_str())
+                            .filter(|name| !name.is_empty()).unwrap_or(&item.title);
+                        if let Some(logo) = tmdb_info.as_ref().and_then(|i| i.logo_path.as_ref())
+                            .and_then(|path| textures.get_or_request(ui.ctx(), &path.to_string_lossy(), Some(path))) {
+                            ui.add(egui::Image::new(egui::load::SizedTexture::from_handle(logo))
+                                .max_size(Vec2::new(middle_w.min(320.0), 80.0))).on_hover_text(title);
+                        } else {
+                            ui.label(RichText::new(title).size(40.0).strong().color(colors::TEXT));
+                        }
                         ui.add_space(10.0);
                         ui.horizontal_wrapped(|ui| {
                             ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
@@ -4386,19 +4390,24 @@ fn render_series_detail_page(
                             .map(|i| i.overview.trim().to_string())
                             .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| {
-                                if is_syncing {
-                                    "Syncing series details from TMDB…".to_string()
-                                } else if has_tmdb_key {
-                                    "TMDB is connected but this series hasn't matched yet. Open the series again in a few seconds — if it still shows this, the title may differ from TMDB's listing."
-                                        .to_string()
+                                if tmdb_info.is_some() {
+                                    "TMDB has no synopsis for this series.".to_string()
+                                } else if is_syncing {
+                                    "Syncing series details from TMDB...".to_string()
+                                } else if !has_tmdb_key {
+                                    "Add a TMDB key in Settings to see series and episode details.".to_string()
                                 } else {
-                                    "Offline library series. Add a TMDB or OMDb API key in Settings to sync synopsis, cast, and episode details."
-                                        .to_string()
+                                    use crate::shell::ApiConnectionStatus;
+                                    match state.api_connection_status.get("tmdb") {
+                                        Some(ApiConnectionStatus::Invalid(_)) => "TMDB rejected the key. Check Settings > Integrations.",
+                                        Some(ApiConnectionStatus::Unreachable(_)) => "Could not reach TMDB. Check your connection and retry.",
+                                        _ => "Series details unavailable. Check the title and TMDB connection, then retry.",
+                                    }.to_string()
                                 }
                             });
                         render_two_line_synopsis(ui, &synopsis);
                         if let Some(info) = &tmdb_info {
-                            if !info.directors.is_empty() { ui.label(format!("Director: {}", info.directors.join(", "))); }
+                            if !info.directors.is_empty() { ui.label(format!("Director: {}", info.directors.iter().take(4).cloned().collect::<Vec<_>>().join(", "))); }
                         }
 
                         ui.add_space(18.0);
@@ -4751,6 +4760,7 @@ fn render_series_detail_page(
                             || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
                             state.selected_series_season = Some(s_num);
+                            state.tmdb_attempted_at.remove(&item.series_key);
                         }
                     }
                 });
@@ -4874,6 +4884,9 @@ fn render_series_detail_page(
                             episode,
                         };
                     }
+                }
+                if let Some(description) = ep_detail.map(|d| d.overview.trim()).filter(|d| !d.is_empty()) {
+                    ui.label(RichText::new(description).size(14.0).color(colors::TEXT));
                 }
                 ui.add_space(8.0);
             }
