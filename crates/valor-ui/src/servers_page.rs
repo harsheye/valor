@@ -450,7 +450,11 @@ pub fn render_servers_page(
     // now uses the page width (capped only on very wide windows so
     // lines stay readable), with consistent 24px page padding.
     let pad_x = if avail_w < 760.0 { 16.0 } else { 24.0 };
-    let content_w = (avail_w - pad_x * 2.0).clamp(288.0, 1120.0);
+    let netflix=state.settings.skin_id.eq_ignore_ascii_case("netflix");
+    let content_w = (avail_w - pad_x * 2.0).clamp(288.0, if netflix {1200.} else {1120.});
+    if netflix {
+        if let Some(idx)=state.network_scroll_target.take(){state.network_active_section=idx.min(5);}
+    }
     let side_margin = ((avail_w - content_w) * 0.5).max(pad_x);
 
     let scroll_id = egui::Id::new("network_servers_scroll");
@@ -510,7 +514,41 @@ pub fn render_servers_page(
                         ui.set_width(content_w);
 
                 let wide_hdr = content_w >= 680.0;
-                if wide_hdr {
+                    if netflix {
+                        ui.spacing_mut().item_spacing=egui::vec2(12.,10.);
+                        Frame::new().fill(Color32::from_rgb(34,24,33)).corner_radius(22).inner_margin(24).show(ui,|ui|{
+                            ui.set_width((content_w-48.).max(200.));
+                            ui.label(RichText::new("Network").strong().size(34.).color(Color32::WHITE));
+                            ui.label(RichText::new(format!("{} saved servers   ·   {} nearby devices",state.settings.media_servers.len(),state.discovered_valor_peers.len())).size(15.).color(Color32::LIGHT_GRAY));
+                            ui.add_space(12.);
+                            ui.horizontal_wrapped(|ui|{
+                                for (n,label) in ["+ Share media",if state.network_scanning_lan {"Scanning…"}else{"Scan LAN"},if state.network_syncing_all {"Syncing…"}else{"Sync all"}].iter().enumerate(){
+                                    if ui.add(egui::Button::new(RichText::new(*label).color(Color32::WHITE).strong()).fill(if n==0 {Color32::from_rgb(198,17,39)}else{Color32::from_white_alpha(24)}).min_size(egui::vec2(112.,38.)).corner_radius(20)).clicked(){
+                                        match n {
+                                            0=>state.open_share_modal("all",""),
+                                            1 if !state.network_scanning_lan=>{request_lan_scan(state);*action=ShellAction::DiscoverValorPeers;}
+                                            2 if !state.network_syncing_all=>{state.network_syncing_all=true;*action=ShellAction::SyncAllServers;}
+                                            _=>{}
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(12.);
+                        ui.add_space(6.);
+                        Frame::new().fill(Color32::from_rgb(14,13,18)).corner_radius(20).inner_margin(6).show(ui,|ui|{
+                            ui.horizontal_wrapped(|ui|{
+                                ui.spacing_mut().item_spacing.x=5.;
+                                for (idx,name) in [(0,"Connect"),(4,"Servers"),(5,"Sharing"),(1,"This PC"),(2,"Transcoding"),(3,"Sync Play")] {
+                                    let active=idx==state.network_active_section;
+                                    let button=egui::Button::new(RichText::new(name).color(if active{Color32::WHITE}else{tokens.text_secondary}))
+                                        .fill(if active{Color32::from_rgb(72,53,100)}else{Color32::TRANSPARENT})
+                                        .corner_radius(17).min_size(egui::vec2(100.,34.));
+                                    if ui.add(button).clicked(){state.network_active_section=idx;}
+                                }
+                            });
+                        });
+                    } else if wide_hdr {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.set_max_width((content_w - 310.0).max(200.0));
@@ -593,7 +631,22 @@ pub fn render_servers_page(
                 ui.add_space(16.0);
                 render_status_strip(ui, state, tokens);
 
-                ui.add_space(24.0);
+                    ui.add_space(24.);
+                    if netflix {
+                        ui.separator();
+                        ui.add_space(16.);
+                        ui.spacing_mut().item_spacing=egui::vec2(12.,6.);
+                        match state.network_active_section {
+                            1=>render_this_pc_server_section(ui,state,tokens,action),
+                            2=>render_transcoding_section(ui,state,tokens,action),
+                            3=>render_sync_play_section(ui,state,tokens,action),
+                            4=>render_connected_servers_section(ui,state,tokens,textures,action),
+                            5=>render_share_rules_section(ui,state,tokens,action),
+                            _=>render_connect_server_section(ui,state,tokens,action),
+                        }
+                        ui.add_space(28.);
+                        return;
+                    }
 
                 section_tops[0] = ui.cursor().top();
                 render_connect_server_section(ui, state, tokens, action);
@@ -676,7 +729,7 @@ pub fn render_servers_page(
         ui.ctx().data_mut(|d| d.insert_temp(section_y_id, rel_offsets));
     }
 
-    if state.network_scroll_target.is_none() {
+    if !netflix && state.network_scroll_target.is_none() {
         let mut active_idx = 0usize;
         for (idx, &top_y) in section_tops.iter().enumerate() {
             if top_y <= viewport_top + 90.0 {
@@ -2820,10 +2873,10 @@ mod tests {
         );
         assert!(validate_server_url("").is_err());
 
-        assert_eq!(match_search_section("tone"), Some(1));
-        assert_eq!(match_search_section("port"), Some(0));
-        assert_eq!(match_search_section("plex"), Some(5));
-        assert_eq!(match_search_section("room"), Some(2));
+        assert_eq!(match_search_section("tone"), Some(2));
+        assert_eq!(match_search_section("port"), Some(1));
+        assert_eq!(match_search_section("plex"), Some(0));
+        assert_eq!(match_search_section("room"), Some(3));
     }
 
     #[test]

@@ -50,6 +50,7 @@ pub enum ShellAction {
     /// Series detail page: force a fresh TMDB fetch for this series key
     /// (clears the retry backoff so a failed lookup can be re-run on demand).
     RefreshSeriesTmdb(String),
+    ChangeTmdb(String),
     ToggleFavourite(String),
     ShufflePlay(Vec<PathBuf>),
     ShufflePlaylist(String),
@@ -416,7 +417,7 @@ impl<'a> ShellRenderer<'a> {
                     || ((i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::K))
             })
         {
-            if available_rect.width() < 720.0 {
+            if available_rect.width() < 720.0 || state.settings.skin_id.eq_ignore_ascii_case("netflix") {
                 state.active_popup = Some(ActivePopupMenu::SmallSearch);
                 state.request_search_focus = true;
             } else {
@@ -431,9 +432,13 @@ impl<'a> ShellRenderer<'a> {
             state.exclude_modal_root = None;
         }
 
+        let is_netflix_theme = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+        if !is_netflix_theme || state.selected_nav != NavItem::Library || state.library_tab != crate::view_models::LibraryTab::Movies {
+            ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new("netflix_movie")));
+        }
         let titlebar_rect = Rect::from_min_size(
             available_rect.min,
-            vec2(available_rect.width(), dimensions::TITLEBAR_HEIGHT),
+            vec2(available_rect.width(), if is_netflix_theme { 0.0 } else { dimensions::TITLEBAR_HEIGHT }),
         );
         state.ensure_library_models(items, positions);
         let active_items = std::sync::Arc::clone(&state.library_cache.active_items);
@@ -539,15 +544,17 @@ impl<'a> ShellRenderer<'a> {
         } else {
             None
         };
-        let titlebar_action = self.render_titlebar(
-            ui,
-            titlebar_rect,
-            state,
-            title_summary_owned.as_deref(),
-            history_stats.as_ref(),
-        );
-        if titlebar_action != ShellAction::None {
-            action = titlebar_action;
+        if !is_netflix_theme {
+            let titlebar_action = self.render_titlebar(
+                ui,
+                titlebar_rect,
+                state,
+                title_summary_owned.as_deref(),
+                history_stats.as_ref(),
+            );
+            if titlebar_action != ShellAction::None {
+                action = titlebar_action;
+            }
         }
 
         let _ = (sessions, history, positions);
@@ -555,16 +562,21 @@ impl<'a> ShellRenderer<'a> {
             state.mini_bar_dismissed_fingerprint.as_deref() != Some(np.fingerprint.as_str())
         }).cloned();
 
-        let is_narrow_shell = available_rect.width() < 760.0;
+        let is_narrow_shell = !is_netflix_theme && available_rect.width() < 760.0;
         let bottom_bar_h = if is_narrow_shell { 56.0 } else { 0.0 };
         let body_bottom = available_rect.max.y - bottom_bar_h;
 
-        let body_top = available_rect.min.y + dimensions::TITLEBAR_HEIGHT;
+        let body_top = available_rect.min.y
+            + if is_netflix_theme { 0.0 } else { dimensions::TITLEBAR_HEIGHT };
         let body_rect = Rect::from_min_max(
             Pos2::new(available_rect.min.x, body_top),
             Pos2::new(available_rect.max.x, body_bottom),
         );
 
+        if is_netflix_theme {
+            let slot = ui.painter().rect_filled(body_rect,0,Color32::from_rgb(21,20,26));
+            ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("showcase_bg"),(slot,body_rect)));
+        }
         let content_rect = if is_narrow_shell {
             body_rect
         } else {
@@ -582,6 +594,7 @@ impl<'a> ShellRenderer<'a> {
             )
         };
 
+        if !is_netflix_theme {
         ui.painter().rect_filled(
             content_rect,
             CornerRadius {
@@ -592,9 +605,13 @@ impl<'a> ShellRenderer<'a> {
             },
             self.tokens.content_surface,
         );
+        }
 
         let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
         content_ui.set_clip_rect(content_rect);
+        let original_view=state.library_view;
+        let pc=state.selected_folder.is_some() || (state.selected_nav==NavItem::Library && state.library_subview==crate::shell_state::LibrarySubView::Folders);
+        if is_netflix_theme && !pc {state.library_view=crate::view_models::ViewMode::Grid;}
         let content_action = self.render_content(
             &mut content_ui,
             content_rect,
@@ -611,6 +628,8 @@ impl<'a> ShellRenderer<'a> {
         if content_action != ShellAction::None {
             action = content_action;
         }
+        if is_netflix_theme && !pc {state.library_view=original_view;}
+        crate::showcase::previews(ui,state,textures,&mut action);
 
         if is_narrow_shell {
             let bottom_rect = Rect::from_min_max(
@@ -775,6 +794,7 @@ impl<'a> ShellRenderer<'a> {
             &mut action,
         );
         self.render_resize_edges(ui, available_rect);
+        if is_netflix_theme {crate::showcase::window_controls(ui,&mut action);}
 
         action
     }
@@ -2027,8 +2047,68 @@ impl<'a> ShellRenderer<'a> {
     }
 
     fn render_sidebar(&self, ui: &mut Ui, rect: Rect, state: &mut ShellState) -> ShellAction {
-        ui.painter()
-            .rect_filled(rect, CornerRadius::ZERO, self.tokens.chrome_bg);
+        if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+            let x = rect.center().x;
+            let mid = rect.center().y;
+            let pill = Rect::from_center_size(rect.center(), vec2(48.0, 252.0));
+            ui.painter().rect_filled(pill, 24, Color32::from_rgb(10, 9, 14));
+            let pc = egui::Id::new("valor_this_pc_main_view");
+            let folders = state.selected_folder.is_some() || ui.ctx().data(|d| d.get_temp::<bool>(pc)).unwrap_or(false);
+            for (y, icon, label, active) in [
+                (rect.top()+36.0, "menu", "Actions", false),
+                (mid-96.0, "search", "Search", state.search_focused),
+                (mid-48.0, "home", "Home", !folders && state.selected_nav == NavItem::Home),
+                (mid+0.0, "computer", "This PC", folders),
+                (mid+48.0, "nav.library", "Library", !folders && state.selected_nav == NavItem::Library),
+                (mid+96.0, "globe", "Network", state.selected_nav == NavItem::Servers),
+                (rect.bottom()-36.0, "settings", "Settings", false),
+            ] {
+                let c = Pos2::new(x,y);
+                let hit = Rect::from_center_size(c, vec2(40.0,40.0));
+                let r = ui.interact(hit, ui.id().with(("netflix",icon)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+                if active || r.hovered() || icon == "settings" {
+                    ui.painter().circle_filled(c,19.0, if active {self.tokens.accent} else {self.tokens.card_fill});
+                }
+                if icon == "menu" {
+                    for dy in [-6.0,0.0,6.0] {
+                        ui.painter().hline(x-10.0..=x+10.0,y+dy,Stroke::new(2.0,Color32::WHITE));
+                    }
+                } else {
+                    self.icons.paint_icon(ui,icon,hit.shrink(10.0),Color32::WHITE);
+                }
+                if r.clicked() {
+                    match icon {
+                        "search" => {
+                            state.titlebar_popup_anchor = Pos2::new(rect.right(),rect.top()+12.);
+                            state.request_search_focus = true;
+                            state.toggle_popup(ActivePopupMenu::SmallSearch);
+                        }
+                        "menu" => {
+                            state.file_menu_pos = Pos2::new(rect.right(),hit.top());
+                            state.active_popup = Some(ActivePopupMenu::Hamburger);
+                        }
+                        "settings" => state.settings_modal_open = true,
+                        _ => {
+                            let devices = icon == "computer";
+                            ui.ctx().data_mut(|d| d.insert_temp(pc,devices));
+                            state.selected_folder = None;
+                            state.selected_series = None;
+                            state.selected_series_season = None;
+                            state.library_subview = if devices { crate::shell_state::LibrarySubView::Folders } else { crate::shell_state::LibrarySubView::Category };
+                            state.selected_nav = match icon {
+                                "home" => NavItem::Home,
+                                "globe" => NavItem::Servers,
+                                _ => NavItem::Library,
+                            };
+                            if !devices { return ShellAction::SelectNav(state.selected_nav.clone()); }
+                        }
+                    }
+                }
+            }
+            return ShellAction::None;
+        }
+        ui.painter().rect_filled(rect, CornerRadius::ZERO, self.tokens.chrome_bg);
         ui.painter().vline(
             rect.max.x - 0.5,
             rect.min.y..=rect.max.y,
@@ -3876,7 +3956,7 @@ impl<'a> ShellRenderer<'a> {
             }
         } else if state.selected_nav == NavItem::Playlists && state.selected_folder.is_none() {
             let content_rect = Rect::from_min_max(
-                Pos2::new(header_left, body_y),
+                if state.settings.skin_id.eq_ignore_ascii_case("netflix") { rect.min + vec2(12.,0.) } else { Pos2::new(header_left, body_y) },
                 Pos2::new(rect.max.x, rect.max.y),
             );
             let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
@@ -5622,7 +5702,7 @@ impl<'a> ShellRenderer<'a> {
                         && ui.input(|i| {
                             i.pointer
                                 .latest_pos()
-                                .is_none_or(|p| p.y >= state.file_menu_pos.y)
+                                .is_none_or(|p| p.y >= state.file_menu_pos.y && (!state.settings.skin_id.eq_ignore_ascii_case("netflix") || p.x >= state.file_menu_pos.x))
                         })
                     {
                         state.close_popup();
@@ -5657,6 +5737,9 @@ impl<'a> ShellRenderer<'a> {
                                             .desired_width(s_w - 20.0),
                                     );
                                     state.search_focused = resp.has_focus();
+                                    if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                                        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_search_bar_rect"),resp.rect));
+                                    }
                                     if resp.gained_focus() || resp.changed() {
                                         state.search_dropdown_dismissed = false;
                                     }
@@ -5667,7 +5750,7 @@ impl<'a> ShellRenderer<'a> {
                         });
                     if ui.input(|i| i.pointer.any_click())
                         && !area_resp.response.contains_pointer()
-                        && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= pos.y))
+                        && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= pos.y && p.x >= pos.x))
                     {
                         state.close_popup();
                     }
@@ -7796,9 +7879,8 @@ impl<'a> ShellRenderer<'a> {
                             // this bar (the old page header above the list
                             // was removed): play/queue/shuffle everything in
                             // the current scope.
-                            let actions_w = 300.0;
-                            let right_controls_w = 356.0 + actions_w;
-                            let loc_w = (ui.available_width() - right_controls_w).max(140.0);
+                            let right_controls_w = 390.0 + 150.0;
+                            let loc_w = (ui.available_width() - right_controls_w).max(60.0);
                             let (loc_r, _) = ui.allocate_exact_size(vec2(loc_w, 30.0), Sense::hover());
                             let is_editing = state.this_pc_editing_path.is_some();
                             ui.painter().rect(
@@ -8246,15 +8328,13 @@ impl<'a> ShellRenderer<'a> {
                             ui.add_space(4.0);
                             // Compact height: these share the row with the
                             // 30px sort/filter/view controls.
-                            let bar_btn_h = 30.0;
+                            let bar_btn_h = 28.0;
                             let play_lbl = format!("Play all ({})", all_scope_paths.len());
                             if ActionButton::primary(
                                 ui.scope_id().with("this_pc_play_all"),
                                 Some(ButtonIcon::Play),
-                                &play_lbl,
-                            )
-                            .height(bar_btn_h)
-                            .show(ui)
+                                "",
+                            ).height(bar_btn_h).show(ui).on_hover_text(&play_lbl)
                             .clicked()
                                 && !all_scope_paths.is_empty()
                             {
@@ -8269,10 +8349,8 @@ impl<'a> ShellRenderer<'a> {
                             if ActionButton::secondary(
                                 ui.scope_id().with("this_pc_queue_all"),
                                 Some(ButtonIcon::Queue),
-                                "Queue all",
-                            )
-                            .height(bar_btn_h)
-                            .show(ui)
+                                "",
+                            ).height(bar_btn_h).show(ui).on_hover_text("Queue all")
                             .clicked()
                                 && !all_scope_paths.is_empty()
                             {
@@ -8281,10 +8359,8 @@ impl<'a> ShellRenderer<'a> {
                             if ActionButton::secondary(
                                 ui.scope_id().with("this_pc_shuffle"),
                                 Some(ButtonIcon::Shuffle),
-                                "Shuffle",
-                            )
-                            .height(bar_btn_h)
-                            .show(ui)
+                                "",
+                            ).height(bar_btn_h).show(ui).on_hover_text("Shuffle")
                             .clicked()
                                 && !all_scope_paths.is_empty()
                             {
@@ -8293,7 +8369,7 @@ impl<'a> ShellRenderer<'a> {
                         });
                     });
 
-                ui.add_space(10.0);
+                ui.add_space(if state.this_pc_view == crate::shell_state::ThisPcViewMode::Details { 4.0 } else { 10.0 });
                 // The scroll gets the page height minus the permanent
                 // status bar's strip, so the bar is always visible at the
                 // bottom instead of being pushed out by the list.
@@ -8331,7 +8407,7 @@ impl<'a> ShellRenderer<'a> {
                         ThisPcSortField::Quality => 6,
                     };
                     egui::ScrollArea::horizontal()
-                        .id_salt("this_pc_details_hscroll_header")
+                        .id_salt("this_pc_details_hscroll")
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
                             ui.set_min_width(total_table_w);
@@ -8345,7 +8421,6 @@ impl<'a> ShellRenderer<'a> {
                                 total_table_w,
                                 &self.tokens,
                             );
-                        });
                     state.this_pc_sort_asc = details_sort_asc;
                     state.this_pc_sort = match details_sort_col {
                         1 => ThisPcSortField::DateModified,
@@ -8356,25 +8431,8 @@ impl<'a> ShellRenderer<'a> {
                         _ => ThisPcSortField::Name,
                     };
                     ui.add_space(4.0);
-                }
-
-                crate::ui_helpers::slim_vscroll(ui, "this_pc_redesign_scroll", |ui| {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin {
-                            left: 0,
-                            right: 16,
-                            top: 0,
-                            bottom: 12,
-                        })
-                        .show(ui, |ui| {
-
-                if state.this_pc_view == crate::shell_state::ThisPcViewMode::Details {
-                    let total_table_w = state.this_pc_col_widths.iter().sum::<f32>().max(avail_w);
-                    egui::ScrollArea::horizontal()
-                        .id_salt("this_pc_details_hscroll")
-                        .auto_shrink([false; 2])
-                        .show(ui, |ui| {
-                            ui.set_min_width(total_table_w);
+                        crate::ui_helpers::slim_vscroll(ui, "pc_detail_rows", |ui| {
+                            ui.spacing_mut().item_spacing.y = 1.0;
                             let w = state.this_pc_col_widths;
                             let mut row_idx = 0usize;
 
@@ -8556,8 +8614,18 @@ impl<'a> ShellRenderer<'a> {
                                 row_idx += 1;
                             }
                         });
+                    });
                     return;
                 }
+                crate::ui_helpers::slim_vscroll(ui, "this_pc_redesign_scroll", |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 16,
+                            top: 0,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
 
                 if state.this_pc_view == crate::shell_state::ThisPcViewMode::Columns {
                     ui.add_space(12.0);
@@ -9230,6 +9298,7 @@ impl<'a> ShellRenderer<'a> {
         mut hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
     ) -> ShellAction {
         let mut action = ShellAction::None;
+        let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
         let orange_play = Color32::from_rgb(0xE8, 0x87, 0x3A);
         let purple = self.tokens.accent;
 
@@ -9381,7 +9450,7 @@ impl<'a> ShellRenderer<'a> {
             }
         }
         continue_items.sort_by(|a, b| b.last_played().cmp(&a.last_played()));
-        continue_items.truncate(8);
+        if !netflix {continue_items.truncate(8);}
 
         let display_name_for_item = |item: &MediaItem| -> String {
             if let Some(sc) = series_cards
@@ -9461,7 +9530,7 @@ impl<'a> ShellRenderer<'a> {
             };
             cb.cmp(&ca).then_with(|| valor_core::path_utils::natural_cmp(ta, tb))
         });
-        recent_items.truncate(8);
+        recent_items.truncate(if netflix {32}else{8});
 
         let fav_items: Vec<MediaItem> = active_items
             .iter()
@@ -9536,8 +9605,8 @@ impl<'a> ShellRenderer<'a> {
             egui::Frame::new()
                 .inner_margin(egui::Margin {
                     left: 0,
-                    right: content_pad_x as i8,
-                    top: 4,
+                    right: if netflix {12} else {content_pad_x as i8},
+                    top: if netflix {0} else {4},
                     bottom: 24,
                 })
                 .show(ui, |ui| {
@@ -9551,7 +9620,17 @@ impl<'a> ShellRenderer<'a> {
                     // until the first preview frame lands. Watch/Resume and
                     // clicking the hero hand off to the main player at the
                     // exact saved position.
-                    {
+                    if netflix {
+                        let feature = hero_item.as_ref().or_else(|| active_items.first());
+                        if let Some(item) = feature {
+                            let series = series_cards.iter().find(|s| s.episodes.iter().any(|e| e.fingerprint == item.fingerprint));
+                            let title = series.map_or(item.title.as_str(), |s| s.title.as_str());
+                            let start = hero_card.map(|c| c.resume_target().1).unwrap_or_default();
+                            if crate::showcase::feature(ui,state,textures,item,series.map(|s|s.series_key.as_str()),title,start,true) {
+                                action = ShellAction::PlayMediaFromMiniBar {path:item.file_path.clone().into(),start_secs:start,audio_only:false};
+                            }
+                        }
+                    } else {
                         let hero_h = (avail_w * 9.0 / 21.0).clamp(240.0, 460.0);
                         let (hero_rect, hero_resp) = ui.allocate_exact_size(
                             vec2(avail_w, hero_h),
@@ -10070,13 +10149,49 @@ impl<'a> ShellRenderer<'a> {
                     let card_w = ((avail_w - (cols - 1) as f32 * card_gap) / cols as f32).clamp(190.0, 380.0);
                     let thumb_h = (card_w * 9.0 / 16.0).round();
 
+                    if netflix {
+                        use crate::showcase::{lane,Entry};
+                        let start=|m:&MediaItem|positions.get(&m.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
+                        if !continue_items.is_empty(){
+                        if render_section_header(ui, "Continue watching", "See history →") {
+                            state.selected_nav = NavItem::History;
+                            state.selected_folder = None;
+                            action = ShellAction::SelectNav(NavItem::History);
+                        }
+                            let entries=continue_items.iter().map(|c|match c {
+                                HomeContinueCard::Series{card,active_ep,pos_secs,ep_dur,..}=>Entry(active_ep,Some(&card.series_key),&card.title,*pos_secs,*ep_dur),
+                                HomeContinueCard::Movie{item,pos_secs,dur_secs,..}=>Entry(item,None,&item.title,*pos_secs,*dur_secs),
+                            }).collect::<Vec<_>>();
+                            lane(ui,state,textures,&mut action,"continue",&entries);
+                        }
+                        if !recent_items.is_empty(){
+                        if render_section_header(ui, "Recently added", "All library →") {
+                            open_all_library(ui, state);
+                        }
+                            let entries=recent_items.iter().filter_map(|c|match c {
+                                HomeRecentCard::Series{card,..}=>card.next_episode_item.as_ref().or_else(||card.episodes.first()).map(|e|Entry(e,Some(&card.series_key),&card.title,start(e),e.duration)),
+                                HomeRecentCard::Movie(m)=>Some(Entry(m,None,&m.title,start(m),m.duration)),
+                            }).collect::<Vec<_>>();
+                            lane(ui,state,textures,&mut action,"recent",&entries);
+                        }
+                        if !fav_items.is_empty(){
+                        if render_section_header(ui, "Favourites", "Manage →") {
+                            open_favourites_search(ui, state);
+                        }
+                            let entries=fav_items.iter().map(|m|{
+                                let series=series_cards.iter().find(|c|c.episodes.iter().any(|e|e.fingerprint==m.fingerprint));
+                                Entry(m,series.map(|c|c.series_key.as_str()),series.map_or(&m.title,|c|&c.title),start(m),m.duration)
+                            }).collect::<Vec<_>>();
+                            lane(ui,state,textures,&mut action,"favourites",&entries);
+                        }
+                    }else{
                     if !continue_items.is_empty() {
                         if render_section_header(ui, "Continue watching", "See history →") {
                             state.selected_nav = NavItem::History;
                             state.selected_folder = None;
                             action = ShellAction::SelectNav(NavItem::History);
                         }
-                        let cw_h = thumb_h + 62.0;
+                        let cw_h = thumb_h + if netflix { 12.0 } else { 62.0 };
                         let (_, row_r) = ui.allocate_space(vec2(avail_w, cw_h));
                         for (c_idx, cw) in continue_items.iter().take(cols).enumerate() {
                             let cx = row_r.min.x + c_idx as f32 * (card_w + card_gap);
@@ -10226,6 +10341,7 @@ impl<'a> ShellRenderer<'a> {
                                     StrokeKind::Outside,
                                 );
                             }
+
 
                             if let Some(badge_txt) = &ep_badge {
                                 let badge_label = format!("SERIES · {badge_txt}");
@@ -10628,7 +10744,8 @@ impl<'a> ShellRenderer<'a> {
                         ui.add_space(12.0);
                     }
 
-                    if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                    }
+                    if netflix {
                         enum NfCard<'a> {
                             Series(&'a crate::view_models::SeriesCardViewModel),
                             Movie(&'a MediaItem),
@@ -10680,7 +10797,6 @@ impl<'a> ShellRenderer<'a> {
                             }
                         }
 
-                        let poster_row_h = 216.0_f32;
                         for genre in ordered_genres {
                             let Some(cards) = genre_map.get(&genre) else {
                                 continue;
@@ -10689,123 +10805,15 @@ impl<'a> ShellRenderer<'a> {
                                 continue;
                             }
                             render_section_header(ui, &genre, "");
-                            let est_row_rect = Rect::from_min_size(
-                                ui.cursor().min,
-                                vec2(ui.available_width(), poster_row_h + 12.0),
-                            );
-                            if !ui.is_rect_visible(est_row_rect) {
-                                ui.allocate_space(vec2(ui.available_width(), poster_row_h + 12.0));
-                                continue;
-                            }
-                            egui::ScrollArea::horizontal()
-                                .id_salt(("nf_genre_row", &genre))
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    let clip = ui.clip_rect();
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 12.0;
-                                        for (c_idx, card) in cards.iter().enumerate() {
-                                            let card_x = ui.cursor().left();
-                                            if card_x > clip.right() + 260.0 || card_x + 360.0 < clip.left() - 260.0 {
-                                                let fallback_w = (poster_row_h * (2.0 / 3.0)).round();
-                                                ui.allocate_space(vec2(fallback_w, poster_row_h));
-                                                continue;
-                                            }
-                                            let (title, tex_key, img_path) = match card {
-                                                NfCard::Series(sc) => {
-                                                    let p = state
-                                                        .tmdb_info_for(&sc.series_key)
-                                                        .and_then(|i| i.poster_path.as_ref())
-                                                        .cloned()
-                                                        .or_else(|| {
-                                                            sc.episodes.first().and_then(|e| {
-                                                                crate::media_pages::thumbnail_path(&e.fingerprint)
-                                                            })
-                                                        });
-                                                    (sc.title.clone(), format!("series_poster_{}", sc.series_key), p)
-                                                }
-                                                NfCard::Movie(m) => {
-                                                    let p = crate::media_pages::thumbnail_path(&m.fingerprint);
-                                                    (m.title.clone(), m.fingerprint.clone(), p)
-                                                }
-                                            };
-
-                                            let tex = img_path.as_ref().and_then(|p| {
-                                                textures.get_or_request(ui.ctx(), &tex_key, Some(p))
-                                            });
-                                            // River design: fit card width to poster's natural aspect ratio
-                                            let aspect = tex
-                                                .map(|t| {
-                                                    let sz = t.size_vec2();
-                                                    if sz.y > 0.0 { (sz.x / sz.y).clamp(0.55, 1.85) } else { 2.0 / 3.0 }
-                                                })
-                                                .unwrap_or(2.0 / 3.0);
-                                            let w = (poster_row_h * aspect).round();
-                                            let (rect, resp) = ui.allocate_exact_size(vec2(w, poster_row_h), Sense::click());
-                                            if resp.hovered() {
-                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                            }
-                                            let rad = CornerRadius::same(6);
-                                            if let Some(t) = tex {
-                                                egui::Image::new(egui::load::SizedTexture::from_handle(t))
-                                                    .uv(Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)))
-                                                    .corner_radius(rad)
-                                                    .paint_at(ui, rect);
-                                            } else {
-                                                crate::media_pages::render_named_poster_card(
-                                                    ui,
-                                                    rect,
-                                                    &title,
-                                                    None,
-                                                    None,
-                                                    false,
-                                                    &self.tokens,
-                                                );
-                                            }
-                                            if resp.hovered() {
-                                                ui.painter().rect_stroke(
-                                                    rect,
-                                                    rad,
-                                                    Stroke::new(2.0, self.tokens.accent),
-                                                    StrokeKind::Inside,
-                                                );
-                                                let scrim = Rect::from_min_max(
-                                                    Pos2::new(rect.left(), rect.bottom() - 40.0),
-                                                    rect.max,
-                                                );
-                                                ui.painter().rect_filled(
-                                                    scrim,
-                                                    CornerRadius::ZERO,
-                                                    Color32::from_black_alpha(190),
-                                                );
-                                                ui.painter().text(
-                                                    Pos2::new(scrim.left() + 8.0, scrim.center().y),
-                                                    Align2::LEFT_CENTER,
-                                                    crate::ui_helpers::truncate_text_exact(
-                                                        ui.painter(),
-                                                        &title,
-                                                        FontId::proportional(12.5),
-                                                        (w - 16.0).max(20.0),
-                                                    ),
-                                                    FontId::proportional(12.5),
-                                                    Color32::WHITE,
-                                                );
-                                            }
-                                            if resp.clicked() {
-                                                match card {
-                                                    NfCard::Series(sc) => {
-                                                        open_series_page(ui, state, sc.series_key.clone());
-                                                    }
-                                                    NfCard::Movie(m) => {
-                                                        action = ShellAction::PlayMedia(PathBuf::from(&m.file_path));
-                                                    }
-                                                }
-                                            }
-                                            let _ = c_idx;
-                                        }
-                                    });
-                                });
-                            ui.add_space(14.0);
+                            let entries=cards.iter().filter_map(|card|{
+                                let (m,key,title)=match card {
+                                    NfCard::Movie(m)=>(*m,None,m.title.as_str()),
+                                    NfCard::Series(sc)=>(sc.next_episode_item.as_ref().or_else(||sc.episodes.first())?,Some(sc.series_key.as_str()),sc.title.as_str()),
+                                };
+                                let start=positions.get(&m.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
+                                Some(crate::showcase::Entry(m,key,title,start,m.duration))
+                            }).collect::<Vec<_>>();
+                            crate::showcase::lane(ui,state,textures,&mut action,&genre,&entries);
                         }
                     }
 
@@ -10939,6 +10947,60 @@ mod redesign_tests {
             is_missing: false,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    #[test]
+    fn clips_movies_and_series_have_separate_tabs() {
+        use crate::view_models::{classify_media_item, MediaCategory, build_other_media_card_view_models};
+        let mut clip = sample_item("1", "Clip", "a", "F:/20260209 CourteousQu.mp4");
+        clip.duration = 5.0;
+        let movie = sample_item("2", "Colony", "b", "F:/Colony.2160p.mkv");
+        let episode = sample_item("3", "Tantara", "c", "F:/Tantara.S01E01.mkv");
+        assert_eq!(classify_media_item(&clip), MediaCategory::OtherMedia);
+        assert_eq!(classify_media_item(&movie), MediaCategory::Movie);
+        assert_eq!(classify_media_item(&episode), MediaCategory::Series);
+        let videos = build_other_media_card_view_models(&[clip, movie, episode], &Default::default(), &Default::default());
+        assert_eq!(videos.len(), 1);
+    }
+
+    #[test]
+    fn details_rows_start_under_header() {
+        let mut state = ShellState::new();
+        state.settings.skin_id = "amber-dark".into();
+        state.selected_nav = NavItem::Library;
+        state.library_subview = crate::shell_state::LibrarySubView::Folders;
+        state.this_pc_view = crate::shell_state::ThisPcViewMode::Details;
+        let ctx = egui::Context::default();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("valor_this_pc_main_view"), true));
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let items: Vec<_> = (0..21).map(|i| sample_item(&i.to_string(), &format!("Row{i:02}"), &i.to_string(), &format!("F:/Row{i}.mkv"))).collect();
+        for width in [1280., 1920.] {
+            let out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 760.))),
+                ..Default::default()
+            }, |ui| {
+                renderer.show_with_data(ui, &mut state, items.len(), 0, &items, &[], &[], &Default::default(), &mut textures);
+            });
+            let mut delta = out.textures_delta;
+            delta.clear();
+            let mut rows = vec![];
+            let mut header = None;
+            let mut first_entry = None;
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    if t.galley.text() == "Date modified" { header = Some(t.pos.y); }
+                    if matches!(t.galley.text(), "File folder" | "Video") && shape.clip_rect.contains(t.pos) {
+                        first_entry.get_or_insert(t.pos.y);
+                    }
+                    if t.galley.text().starts_with("Row") && shape.clip_rect.contains(t.pos) { rows.push(t.pos.y); }
+                }
+            }
+            assert!(rows.len() >= 12, "{rows:?}");
+            assert!((0.0..50.0).contains(&(first_entry.unwrap() - header.unwrap())), "{header:?} {first_entry:?} {rows:?}");
         }
     }
 
@@ -11183,13 +11245,182 @@ mod redesign_tests {
     }
 
     #[test]
+    fn netflix_corner_requires_half_second() {
+        let ctx = egui::Context::default();
+        for time in [0.,0.49,0.51,0.7,0.8] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),
+                events: vec![egui::Event::PointerMoved(Pos2::new(890.,12.))],
+                ..Default::default()
+            }, |ui| crate::showcase::window_controls(ui,&mut ShellAction::None));
+            let visible = out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{..}));
+            out.textures_delta.clear();
+            if time < 0.5 || time >= 0.8 { assert_eq!(visible,time>=0.5); }
+        }
+    }
+
+    #[test]
+    fn netflix_details_stay_in_parent_and_open_series() {
+        let ctx=egui::Context::default();
+        let mut state=ShellState::new();
+        state.settings.skin_id="netflix".into();
+        state.settings_reduce_motion=true;
+        let mut textures=crate::texture_cache::LruTextureCache::new();
+        let movie=sample_item("test","Test","test","F:/Test.mkv");
+        let bounds=Rect::from_min_max(Pos2::new(90.,100.),Pos2::new(870.,660.));
+        let mut pointer=Pos2::new(120.,130.);
+        for frame in 0..6 {
+            let mut events=vec![egui::Event::PointerMoved(pointer)];
+            if frame>=4 {events.push(egui::Event::PointerButton{pos:pointer,button:egui::PointerButton::Primary,pressed:frame==4,modifiers:Default::default()});}
+            let mut out=ctx.run_ui(egui::RawInput{
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),events,..Default::default()
+            },|ui|{
+                ui.set_clip_rect(bounds);
+                let r=Rect::from_min_size(bounds.min,vec2(220.,124.));
+                let resp=ui.interact(r,ui.id().with("test"),Sense::click());
+                crate::showcase::tile(ui,&state,&movie,Some("show"),"Test",r,&resp,0.);
+                crate::showcase::previews(ui,&mut state,&mut textures,&mut ShellAction::None);
+            });
+            out.textures_delta.clear();
+            for shape in out.shapes {
+                match shape.shape {
+                    egui::Shape::Rect(r) if r.fill==Color32::from_gray(24)=>{
+                        assert_eq!(r.rect.min,bounds.min);
+                        assert!(bounds.contains_rect(r.rect));
+                    }
+                    egui::Shape::Text(t) if t.galley.text()=="More details"=>pointer=t.pos+t.galley.size()*0.5,
+                    _=>{}
+                }
+            }
+        }
+        assert_eq!(state.selected_series.as_deref(),Some("show"));
+    }
+
+    #[test]
+    fn netflix_lane_pages_only_on_arrow_click() {
+        let ctx=egui::Context::default();
+        for frame in 0..5 {
+            let pos=Pos2::new(885.,68.);
+            let mut events=vec![egui::Event::PointerMoved(pos)];
+            if frame==2 || frame==3 {events.push(egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed:frame==2,modifiers:Default::default()});}
+            let mut range=0..0;
+            let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),events,..Default::default()},|ui|{
+                range=crate::showcase::lane_range(ui,ui.id().with("test"),10,4,136.);
+            });
+            out.textures_delta.clear();
+            assert_eq!(range,if frame<3{0..4}else{4..8});
+        }
+    }
+
+    #[test]
+    fn netflix_preview_switches_after_close() {
+        let ctx=egui::Context::default();
+        let mut state=ShellState::new();
+        state.settings.skin_id="netflix".into();
+        state.settings_reduce_motion=false;
+        let mut textures=crate::texture_cache::LruTextureCache::new();
+        for time in [0.,0.1,0.4,0.5,0.62,0.76,0.8,1.1] {
+            let mut out=ctx.run_ui(egui::RawInput{
+                time:Some(time),
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),
+                events:vec![egui::Event::PointerMoved(Pos2::new(if time<0.5{90.}else{800.},280.))],
+                ..Default::default()
+            },|ui|{
+                for (x,title) in [(10.,"First"),(590.,"Second")] {
+                    let r=Rect::from_min_size(Pos2::new(x,200.),vec2(300.,169.));
+                    let resp=ui.interact(r,ui.id().with(title),Sense::click());
+                    let m=sample_item(title,title,title,title);
+                    crate::showcase::tile(ui,&state,&m,None,title,r,&resp,0.);
+                }
+                crate::showcase::previews(ui,&mut state,&mut textures,&mut ShellAction::None);
+            });
+            out.textures_delta.clear();
+            let panels:Vec<_>=out.shapes.iter().filter_map(|s|match &s.shape {
+                egui::Shape::Rect(r) if r.fill==Color32::from_gray(24)=>Some(r.rect),
+                _=>None
+            }).collect();
+            assert!(panels.len()<=1);
+            if time==0.4 || time==0.62 {assert_eq!(panels[0].left(),10.);}
+            if time==0.62 {assert!(panels[0].width()<456.);}
+            if time==1.1 {assert_eq!(panels[0].right(),890.);}
+        }
+    }
+
+    #[test]
+    fn netflix_preview_keeps_wheel_scrolling() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        state.settings_reduce_motion = true;
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let movie = sample_item("test", "Test Film", "test", "F:/Test Film.mkv");
+        let mut offset = 0.;
+        let mut preview = false;
+        for frame in 0..6 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),
+                ..Default::default()
+            };
+            input.events.push(egui::Event::PointerMoved(Pos2::new(200.,280.)));
+            if frame == 3 {
+                input.events.push(egui::Event::MouseWheel {
+                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Point, delta: vec2(0.,-48.), modifiers: Default::default()
+                });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                offset = egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.add_space(210.);
+                    let (r,resp)=ui.allocate_exact_size(vec2(300.,169.),Sense::click());
+                    crate::showcase::resume(ui,&state,&mut textures,&movie,None,"Test Film",r,&resp,600.,3600.,&mut ShellAction::None);
+                    ui.add_space(1000.);
+                }).state.clamped_offset().y;
+                crate::showcase::previews(ui,&mut state,&mut textures,&mut ShellAction::None);
+            });
+            preview |= out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="10 of 60m"));
+            out.textures_delta.clear();
+        }
+        assert!(preview);
+        assert!(offset > 0.);
+    }
+
+    #[test]
+    fn netflix_switch_restores_standard_chrome() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut state = ShellState::new();
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let items = [sample_item("film", "Test Film", "movie", "F:/Test Film.mkv")];
+        for skin in ["amber-dark", "netflix", "amber-dark"] {
+            state.settings.skin_id = skin.into();
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.,800.))),
+                ..Default::default()
+            }, |ui| {
+                renderer.show_with_data(ui,&mut state,1,0,&items,&[],&[],&Default::default(),&mut textures);
+            });
+            let rail = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.size()==vec2(48.,252.) && r.rect.center().y==400.));
+            out.textures_delta.clear();
+            assert_eq!(rail, skin=="netflix");
+            let hero = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.width()>800. && r.rect.height()>460. && r.corner_radius.nw==22));
+            assert_eq!(hero,skin=="netflix");
+        }
+    }
+
+    #[test]
     fn switching_from_this_pc_to_library_nav_shows_library() {
+        for (skin, library_y) in [("amber-dark", 130.), ("netflix", 448.)] {
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
         let tokens = ShellTokens::from_accent_and_mode("orchid", "dark", false);
         let icons = IconRegistry::new();
         let renderer = ShellRenderer::new(&tokens, &icons);
         let mut state = ShellState::new();
+        state.settings.skin_id = skin.into();
         state.selected_nav = NavItem::Library;
         state.library_subview = crate::shell_state::LibrarySubView::Folders;
         ctx.data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), true));
@@ -11219,7 +11450,7 @@ mod redesign_tests {
 
         let click_pos = Pos2::new(
             crate::shell_tokens::dimensions::NAV_WIDTH_COLLAPSED * 0.5,
-            crate::shell_tokens::dimensions::TITLEBAR_HEIGHT + 30.0 + 48.0,
+            library_y,
         );
         for pressed in [true, false] {
             let mut out = ctx.run_ui(
@@ -11261,6 +11492,7 @@ mod redesign_tests {
             .data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")))
             .unwrap_or(false);
         assert!(!this_pc_flag);
+        }
     }
 
     #[test]

@@ -434,6 +434,8 @@ pub struct TmdbEpisodeDetail {
     pub runtime_mins: Option<u32>,
     pub vote_average: f32,
     pub overview: String,
+    #[serde(default)]
+    pub still_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -1475,6 +1477,7 @@ mod tests {
                 runtime_mins: Some(52),
                 vote_average: 7.9,
                 overview: "Pilot".to_string(),
+                still_path: Some("/pilot.jpg".into()),
             },
         );
         let json = serde_json::to_string(&info).expect("serialize TmdbSeriesInfo");

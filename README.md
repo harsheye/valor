@@ -23,9 +23,13 @@ Valor is a multi-platform media playback ecosystem consisting of:
   - **Trakt.tv & TMDB**: Device-code Trakt pairing, **Sync to Trakt** button on media completion, TMDB metadata & ratings, and personalized recommendations unlocked after 30+ hours watched.
 
 ### Build & Run (Rust)
-```bash
+On Windows, install [7-Zip](https://www.7-zip.org/) and fetch the libmpv development files before building:
+
+```powershell
+.\download-mpv.ps1
 cargo build --release -p valor-app
-# Binary output: target/release/valor-app.exe
+Copy-Item .\libmpv\libmpv-2.dll .\target\release\
+.\target\release\valor-app.exe
 ```
 
 ---

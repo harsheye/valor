@@ -245,9 +245,15 @@ pub fn classify_media_item(item: &MediaItem) -> MediaCategory {
         .and_then(|n| n.to_str())
         .unwrap_or(&item.title)
         .to_lowercase();
-
+    let date_prefixed_capture = file_name.len() >= 8
+        && file_name.as_bytes()[..8].iter().all(|b| b.is_ascii_digit())
+        && !file_name.contains("movie")
+        && !file_name.contains("film");
     if contains_tv_pattern(&file_name) || contains_tv_pattern(&lower_path) {
         return MediaCategory::Series;
+    }
+    if date_prefixed_capture || (item.duration > 0.0 && item.duration < 60.0) {
+        return MediaCategory::OtherMedia;
     }
 
 
@@ -467,7 +473,7 @@ pub fn build_other_media_card_view_models(
     positions: &HashMap<String, PlaybackPosition>,
     overrides: &HashMap<String, MetadataOverride>,
 ) -> Vec<MovieCardViewModel> {
-    items.iter().flat_map(|item| {
+    items.iter().filter(|it| classify_media_item(it) == MediaCategory::OtherMedia).flat_map(|item| {
         build_movie_card_view_models_from_items(std::slice::from_ref(item), positions, overrides)
     }).collect()
 }
@@ -2264,7 +2270,7 @@ mod tests {
         use crate::shell_state::ShellState;
 
         let state = ShellState::new();
-        assert_eq!(state.movie_list_col_widths.len(), 6);
+        assert_eq!(state.movie_list_col_widths.len(), 9);
         assert_eq!(state.series_list_col_widths.len(), 5);
         assert!(state.movie_list_col_widths[0] >= 200.0);
 

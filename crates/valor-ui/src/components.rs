@@ -322,6 +322,7 @@ impl Poster {
 pub struct EpisodeRowData<'a> {
     pub season: u32,
     pub episode: u32,
+    pub description: Option<&'a str>,
     pub title: &'a str,
     pub air_date: Option<&'a str>,
     pub runtime_mins: Option<u32>,
@@ -351,8 +352,11 @@ impl EpisodeRow {
         shell_action: &mut ShellAction,
     ) -> EpisodeRowOutcome {
         let mut outcome = EpisodeRowOutcome::None;
-        let row_h = 72.0;
         let w = ui.available_width().max(320.0);
+        let description = ep.description.map(|text| ui.painter().layout(
+            text.to_owned(), FontId::proportional(12.5), colors::MUTED, w - 90.0,
+        ));
+        let row_h = 72.0 + description.as_ref().map_or(0.0, |g| g.size().y);
         let (row_rect, row_resp) =
             ui.allocate_exact_size(vec2(w, row_h), Sense::click());
         if !ui.is_rect_visible(row_rect) {
@@ -387,7 +391,7 @@ impl EpisodeRow {
 
         let ep_badge_x = row_rect.left() + 18.0;
         ui.painter().text(
-            Pos2::new(ep_badge_x, row_rect.center().y),
+            Pos2::new(ep_badge_x, row_rect.top() + 36.0),
             Align2::LEFT_CENTER,
             format!("E{:02}", ep.episode),
             FontId::proportional(16.0),
@@ -399,6 +403,9 @@ impl EpisodeRow {
         let right_reserved = btn_w + rating_w + 36.0;
 
         let text_x = ep_badge_x + 48.0;
+        if let Some(g) = description {
+            ui.painter().galley(Pos2::new(text_x, row_rect.top() + 61.0), g, colors::MUTED);
+        }
         let text_max_w = (row_rect.width() - (text_x - row_rect.left()) - right_reserved).max(100.0);
 
         let disp_title = truncate_text_exact(
@@ -471,7 +478,7 @@ impl EpisodeRow {
         let right_edge = row_rect.right() - 14.0;
         let btn_rect = if btn_w > 0.0 {
             let r = Rect::from_min_size(
-                Pos2::new(right_edge - btn_w, row_rect.center().y - 22.0),
+                Pos2::new(right_edge - btn_w, row_rect.top() + 14.0),
                 vec2(btn_w, metrics::MIN_BUTTON_HEIGHT),
             );
             let mut btn_ui = ui.new_child(egui::UiBuilder::new().max_rect(r));
@@ -505,7 +512,7 @@ impl EpisodeRow {
         if let Some(rating) = ep.imdb_rating.filter(|&r| r > 0.0) {
             let rating_x = btn_rect.map(|r| r.left() - 16.0).unwrap_or(right_edge);
             ui.painter().text(
-                Pos2::new(rating_x, row_rect.center().y),
+                Pos2::new(rating_x, row_rect.top() + 36.0),
                 Align2::RIGHT_CENTER,
                 format!("★ {rating:.1}"),
                 FontId::proportional(13.0),

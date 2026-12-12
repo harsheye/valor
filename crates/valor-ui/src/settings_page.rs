@@ -2719,7 +2719,7 @@ mod tests {
     }
 
     #[test]
-    fn modal_categories_preserve_all_seven_tabs() {
+    fn modal_categories_preserve_all_eight_tabs() {
         let ids: Vec<&str> = SETTINGS_CATEGORIES.iter().map(|c| c.id).collect();
         assert_eq!(
             ids,
@@ -2728,6 +2728,7 @@ mod tests {
                 "picture",
                 "audio",
                 "subtitles",
+                "casting",
                 "library",
                 "integrations",
                 "general"

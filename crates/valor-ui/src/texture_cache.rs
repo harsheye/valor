@@ -107,11 +107,19 @@ impl LruTextureCache {
             match decoded.image {
                 Some(img) => {
                     self.rejected_at.remove(&decoded.fingerprint);
+                    let mut sum = [0u32; 3];
+                    let mut count = 0;
+                    for pixel in img.pixels.iter().step_by((img.pixels.len()/256).max(1)) {
+                        for (s, v) in sum.iter_mut().zip(pixel.to_array()) { *s += v as u32; }
+                        count += 1;
+                    }
+                    let rgb = sum.map(|s| (s/count.max(1)) as u8);
                     let handle = ctx.load_texture(
                         format!("thumb_{}", decoded.fingerprint),
                         img,
                         TextureOptions::LINEAR,
                     );
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("ambient",handle.id())),rgb));
                     self.insert_texture(decoded.fingerprint, handle);
                     pumped = true;
                 }

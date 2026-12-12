@@ -64,6 +64,9 @@ pub struct ValorShellApp {
     positions: HashMap<String, PlaybackPosition>,
     folders: Vec<PathBuf>,
     pending_remove: Option<PathBuf>,
+    matcher: Option<TmdbPicker>,
+    last_backfill: std::time::Instant,
+    confirmed_series: std::collections::HashMap<String, u64>,
     player: PlayerService,
     hero_preview: valor_player::HeroPreviewService,
     hero_preview_error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
@@ -451,6 +454,9 @@ impl ValorShellApp {
             positions,
             folders,
             pending_remove: None,
+            matcher: None,
+            last_backfill: std::time::Instant::now(),
+            confirmed_series: Default::default(),
             player: PlayerService::spawn(None),
             hero_preview: valor_player::HeroPreviewService::spawn(),
             hero_preview_error: std::sync::Arc::new(parking_lot::Mutex::new(None)),
@@ -1224,6 +1230,10 @@ impl Default for ValorShellApp {
 
 impl eframe::App for ValorShellApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.ctx().all_styles_mut(|s| {
+            s.interaction.tooltip_delay = 31_536_000.;
+            s.interaction.tooltip_grace_time = 0.;
+        });
         let ctx = ui.ctx().clone();
         if self.tray_icon.is_none() {
             let menu = tray_icon::menu::Menu::new();
@@ -1385,6 +1395,7 @@ impl eframe::App for ValorShellApp {
                 // player, whatever shape their series key has.
                 let canon = valor_ui::shell_state::ShellState::tmdb_cache_key(&key);
                 let canon = if canon.is_empty() { key } else { canon };
+                if self.confirmed_series.get(&canon).is_some_and(|&id| id != info.tmdb_id) { continue; }
                 self.state.tmdb_series_cache.insert(canon, info);
                 // Nudge the UI so the series page swaps the offline placeholder
                 // for the fetched overview even if the user is already viewing it.
@@ -1392,6 +1403,7 @@ impl eframe::App for ValorShellApp {
             }
         }
         while let Ok((fp, tmdb_id, genres, vote, details)) = self.telemetry_rx.try_recv() {
+            if self.state.media_telemetry.get(&fp).and_then(|t| t.tmdb_id).is_some_and(|id| id != tmdb_id) { continue; }
             self.state.tmdb_library_details.insert(fp.clone(), details);
             self.state.bump_data_revision();
             let _ = self.db.update_media_tmdb(&fp, tmdb_id, &genres, vote);
@@ -1854,6 +1866,15 @@ impl eframe::App for ValorShellApp {
                 && (self.state.settings.tmdb_enabled
                     || !self.state.settings.tmdb_api_key.trim().is_empty());
             if tmdb_usable {
+            if self.last_backfill.elapsed().as_secs() >= 300 {
+                self.last_backfill = std::time::Instant::now();
+                let missing = self.items.iter().filter(|item| {
+                    !item.is_missing && !self.state.tmdb_library_details.get(&item.fingerprint)
+                        .is_some_and(|info| info.poster_path.is_some() || info.backdrop_path.is_some())
+                    && valor_ui::view_models::classify_media_item(item) != valor_ui::view_models::MediaCategory::OtherMedia
+                }).cloned().collect::<Vec<_>>();
+                if !missing.is_empty() { self.refresh_matches(missing); }
+            }
             let now_unix = chrono::Utc::now().timestamp();
             let tmdb_sig = (self.state.data_revision, self.items.len(), self.state.selected_series.clone(), self.state.selected_series_season, now_unix / 60);
             let tmdb_sig_id = egui::Id::new("valor_tmdb_series_scan_sig");
@@ -3018,10 +3039,21 @@ impl eframe::App for ValorShellApp {
                 s.animation_time = if reduce_motion { 0.0 } else { 1.0 / 12.0 };
             });
         }
+        valor_ui::media_pages::STILL_FETCH.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<String>(48);
+            std::thread::spawn(move || {
+                while let Ok(image) = rx.recv() {
+                    tmdb_artwork(0, "episode", "w500", Some(&image));
+                }
+            });
+            tx
+        });
         let renderer = ShellRenderer::new(&self.tokens, &self.icons);
         // Pump the muted hero preview while Home is showing so its
         // FileLoaded/seek/loop events land before the next frame paints.
-        let on_home = self.state.selected_nav == NavItem::Home && self.state.selected_folder.is_none();
+        let on_home = self.state.selected_nav == NavItem::Home
+            && self.state.selected_folder.is_none()
+            && !self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
         if on_home && self.state.hero_preview_playing {
             self.hero_preview.pump();
         }
@@ -3090,7 +3122,57 @@ impl eframe::App for ValorShellApp {
                     });
                 });
         }
+        if let Some(mut picker) = self.matcher.take() {
+            let mut close = false;
+            let modal = egui::Modal::new(egui::Id::unique("tmdb_picker")).show(&ctx, |ui| {
+                if let Some(id) = picker.show(ui, &self.tmdb_token, &mut close) {
+                    if let Err(err) = self.db.set_tmdb_matches(&picker.files, id) {
+                        picker.status = format!("Could not save match — {err}");
+                        return;
+                    }
+                    for fp in &picker.files {
+                        let entry = self.state.media_telemetry.entry(fp.clone()).or_default();
+                        entry.fingerprint = fp.clone();
+                        entry.tmdb_id = Some(id);
+                        entry.genres.clear();
+                        entry.vote_average = 0.0;
+                        self.state.tmdb_library_details.remove(fp);
+                    }
+                    if let Some(key) = &picker.series {
+                        let canon = valor_ui::shell_state::ShellState::tmdb_cache_key(key);
+                        self.state.tmdb_series_cache.remove(&canon);
+                        self.confirmed_series.insert(canon, id);
+                        self.state.tmdb_attempted_at.remove(key);
+                    }
+                    self.state.bump_data_revision();
+                    self.refresh_matches(self.items.iter().filter(|it| picker.files.contains(&it.fingerprint)).cloned().collect());
+                    close = true;
+                }
+            });
+            if !close && !modal.should_close() { self.matcher = Some(picker); }
+        }
         match action {
+            ShellAction::ChangeTmdb(fp) => {
+                if let Some(item) = self.items.iter().find(|it| it.fingerprint == fp) {
+                    let mut picker = TmdbPicker { query: item.title.clone(), files: vec![fp.clone()], ..Default::default() };
+                    if let Some(card) = valor_ui::view_models::build_series_card_view_models(&self.items, &self.positions, &Default::default())
+                        .into_iter().find(|c| c.episodes.iter().any(|ep| ep.fingerprint == fp)) {
+                        picker.series = Some(card.series_key);
+                        picker.query = card.title;
+                        picker.files = card.episodes.into_iter().map(|ep| ep.fingerprint).collect();
+                    }
+                    self.matcher = Some(picker);
+                    ctx.request_repaint();
+                }
+            }
+            ShellAction::CloseWindow if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") => {
+                let _ = self.player.send(PlayerCommand::Pause {token:self.player.snapshot().read().token});
+                if self.tray_icon.is_some() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                } else {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                }
+            }
             ShellAction::CloseWindow => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             ShellAction::CheckAllApiConnections => {
                 let keyed: Vec<&str> = [
@@ -4787,8 +4869,9 @@ fn search_tmdb_id(token: &str, kind: &str, title: &str, year: Option<u32>) -> Op
     for (query, year) in queries {
         let mut url = format!("https://api.themoviedb.org/3/search/{kind}?query={}", url_encode_query(query));
         if let Some(year) = year { url.push_str(&format!("&primary_release_year={year}")); }
-        let search = tmdb_get_json(token, &url)?;
-        if let Some(hit) = best_tmdb_search_hit(search["results"].as_array()?, query) {
+        let Some(search) = tmdb_get_json(token, &url) else { continue };
+        let Some(results) = search["results"].as_array() else { continue };
+        if let Some(hit) = best_tmdb_search_hit(results, query) {
             return hit["id"].as_u64();
         }
     }
@@ -4899,6 +4982,7 @@ fn fetch_tmdb_series_info(
                     // this was never populated, so every panel showed no text.
                     if let Some(ep_num) = ep.get("episode_number").and_then(|v| v.as_u64()) {
                         let detail = valor_ui::shell_state::TmdbEpisodeDetail {
+                            still_path: ep["still_path"].as_str().map(str::to_owned),
                             title: ep
                                 .get("name")
                                 .and_then(|v| v.as_str())
@@ -5372,6 +5456,117 @@ fn parse_tmdb_details(info: &mut valor_ui::shell_state::TmdbSeriesInfo, json: &s
         .filter(|p| p["job"] == "Director").filter_map(|p| p["name"].as_str().map(String::from)).collect();
 }
 
+impl ValorShellApp {
+    fn refresh_matches(&self, items: Vec<valor_core::models::MediaItem>) {
+        let tele = self.state.media_telemetry.clone();
+        let token = self.tmdb_token.clone();
+        let tx = self.telemetry_tx.clone();
+        let recs = self.recs_tx.clone();
+        std::thread::spawn(move || resolve_library_tmdb_and_recommendations(&items, &tele, &token, &tx, &recs));
+    }
+}
+
+type TmdbHits = Vec<(u64, String, String)>;
+
+#[derive(Default)]
+struct TmdbPicker {
+    query: String,
+    series: Option<String>,
+    files: Vec<String>,
+    results: TmdbHits,
+    pending: Option<Receiver<Option<TmdbHits>>>,
+    selected: Option<u64>,
+    status: String,
+}
+
+impl TmdbPicker {
+    fn show(&mut self, ui: &mut egui::Ui, token: &str, close: &mut bool) -> Option<u64> {
+        ui.set_width(420.0);
+        ui.heading("Change TMDB ID");
+        let kind = if self.series.is_some() { "tv" } else { "movie" };
+        ui.label(if kind == "tv" { "Series title or TMDB ID" } else { "Movie title or TMDB ID" });
+        if let Some(rx) = &self.pending {
+            if let Ok(result) = rx.try_recv() {
+                self.status = match &result {
+                    None => "Search failed. Check the TMDB connection.",
+                    Some(v) if v.is_empty() => "No matches. Try another title.",
+                    _ => "",
+                }.into();
+                self.results = result.unwrap_or_default();
+                self.pending = None;
+            }
+        }
+        ui.horizontal(|ui| {
+            let input = ui.text_edit_singleline(&mut self.query);
+            if input.changed() {
+                self.pending = None;
+                self.results.clear();
+                self.selected = None;
+                self.status.clear();
+            }
+            let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui.button("Search").clicked() || enter) && !self.query.trim().is_empty() {
+                if token.is_empty() {
+                    self.status = "Configure TMDB in Settings first.".into();
+                    return;
+                }
+                self.selected = None;
+                self.results.clear();
+                self.status.clear();
+                let (tx, rx) = mpsc::channel();
+                self.pending = Some(rx);
+                let token = token.to_owned();
+                let q = self.query.trim().to_owned();
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let _ = tx.send(tmdb_candidates(&token, kind, &q));
+                    ctx.request_repaint();
+                });
+            }
+        });
+        if self.pending.is_some() { ui.spinner(); }
+        if !self.status.is_empty() { ui.label(&self.status); }
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            for (id, title, overview) in &self.results {
+                ui.selectable_value(&mut self.selected, Some(*id), title);
+                if self.selected == Some(*id) { ui.label(overview); }
+            }
+        });
+        if let Some(id) = self.selected {
+            ui.label(format!("Apply TMDB #{id} to {} file(s)?", self.files.len()));
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Cancel").clicked() { *close = true; }
+            if ui.add_enabled(self.selected.is_some(), egui::Button::new("Confirm match")).clicked() {
+                return self.selected;
+            }
+            None
+        }).inner
+    }
+}
+
+fn tmdb_candidates(token: &str, kind: &str, query: &str) -> Option<TmdbHits> {
+    let base = "https://api.themoviedb.org/3";
+    let url = format!("{base}/search/{kind}?query={}", url_encode_query(query));
+    let mut hits = Vec::new();
+    if let Ok(id) = query.parse::<u32>() {
+        if let Some(hit) = tmdb_get_json(token, &format!("{base}/{kind}/{id}")) {
+            hits.push(hit);
+        }
+    }
+    if let Some(json) = tmdb_get_json(token, &url) {
+        hits.extend(json["results"].as_array()?.iter().cloned());
+    } else if hits.is_empty() { return None; }
+    let mut seen = std::collections::HashSet::new();
+    Some(hits.iter().filter_map(|hit| {
+        let id = hit["id"].as_u64()?;
+        if !seen.insert(id) { return None; }
+        let title = hit["name"].as_str().or_else(|| hit["title"].as_str())?;
+        let date = hit["first_air_date"].as_str().or_else(|| hit["release_date"].as_str()).unwrap_or_default();
+        Some((id, format!("{title}  {date}  ·  #{id}"), hit["overview"].as_str().unwrap_or_default().to_owned()))
+    }).collect())
+}
+
 fn resolve_library_tmdb_and_recommendations(
     items: &[valor_core::models::MediaItem],
     tele: &std::collections::HashMap<String, valor_core::models::MediaTelemetry>,
@@ -5383,7 +5578,12 @@ fn resolve_library_tmdb_and_recommendations(
     if token.trim().is_empty() { return; }
     let mut details_cache = std::collections::HashMap::new();
     for item in items.iter().filter(|i| !i.is_missing) {
-        let kind = if item.series_id.is_some() || item.episode_number.is_some() || item.season_number.is_some() { "tv" } else { "movie" };
+        use valor_ui::view_models::{classify_media_item, MediaCategory};
+        let kind = match classify_media_item(item) {
+            MediaCategory::Series => "tv",
+            MediaCategory::Movie => "movie",
+            MediaCategory::OtherMedia => continue,
+        };
         let title = item.series_id.as_deref().unwrap_or(&item.title);
         let known = tele.get(&item.fingerprint).and_then(|t| t.tmdb_id);
         let year = if kind == "movie" {

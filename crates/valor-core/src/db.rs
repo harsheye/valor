@@ -640,6 +640,22 @@ impl Database {
         Ok(())
     }
 
+    pub fn set_tmdb_matches(&self, files: &[String], id: u64) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for fp in files {
+            tx.execute(
+                "INSERT INTO media_telemetry (fingerprint, tmdb_id, genres_json, vote_average)
+                 VALUES (?1, ?2, '[]', 0)
+                 ON CONFLICT(fingerprint) DO UPDATE SET tmdb_id = excluded.tmdb_id,
+                 genres_json = '[]', vote_average = 0",
+                params![fp, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn update_media_tmdb(
         &self,
         fingerprint: &str,

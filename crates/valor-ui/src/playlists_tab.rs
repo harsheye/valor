@@ -1777,6 +1777,10 @@ fn render_playlist_detail_page(
                                 vec2(col_thumb_w, thumb_h),
                             );
                             let thumb_rad = CornerRadius::same(6);
+                            if let Some(m) = media {
+                                let hover = ui.interact(thumb_r, row_resp.id.with("preview"), Sense::hover());
+                                crate::showcase::tile(ui,state,m,None,&title,thumb_r,&hover,0.);
+                            }
                             let drawn = media.and_then(|m| {
                                 crate::media_pages::thumbnail_path(&m.fingerprint).and_then(|p| {
                                     textures.get_or_request(ui.ctx(), &m.fingerprint, Some(&p))

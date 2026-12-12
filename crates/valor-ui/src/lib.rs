@@ -20,6 +20,7 @@ pub mod servers_page;
 pub mod settings_components;
 pub mod settings_page;
 pub mod shell;
+mod showcase;
 pub mod shell_state;
 pub mod shell_tokens;
 pub mod skin;
