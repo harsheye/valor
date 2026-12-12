@@ -8330,8 +8330,10 @@ impl<'a> ShellRenderer<'a> {
                         ThisPcSortField::Quality => 6,
                     };
                     let mut sort_asc = state.this_pc_sort_asc;
+                    // Column header is pinned above the scrolling rows so
+                    // it stays visible while the list scrolls.
                     egui::ScrollArea::horizontal()
-                        .id_salt("this_pc_details_hscroll")
+                        .id_salt("this_pc_details_hscroll_header")
                         .auto_shrink([false; 2])
                         .show(ui, |ui| {
                             ui.set_min_width(total_table_w);
@@ -8345,16 +8347,22 @@ impl<'a> ShellRenderer<'a> {
                                 total_table_w,
                                 &self.tokens,
                             );
-                            state.this_pc_sort = match sort_col {
-                                1 => ThisPcSortField::DateModified,
-                                2 | 3 => ThisPcSortField::Type,
-                                4 => ThisPcSortField::Size,
-                                5 => ThisPcSortField::Duration,
-                                6 => ThisPcSortField::Quality,
-                                _ => ThisPcSortField::Name,
-                            };
-                            state.this_pc_sort_asc = sort_asc;
-                            ui.add_space(2.0);
+                        });
+                    state.this_pc_sort = match sort_col {
+                        1 => ThisPcSortField::DateModified,
+                        2 | 3 => ThisPcSortField::Type,
+                        4 => ThisPcSortField::Size,
+                        5 => ThisPcSortField::Duration,
+                        6 => ThisPcSortField::Quality,
+                        _ => ThisPcSortField::Name,
+                    };
+                    state.this_pc_sort_asc = sort_asc;
+                    ui.add_space(2.0);
+                    egui::ScrollArea::horizontal()
+                        .id_salt("this_pc_details_hscroll")
+                        .auto_shrink([false; 2])
+                        .show(ui, |ui| {
+                            ui.set_min_width(total_table_w);
                             let w = state.this_pc_col_widths;
                             let mut row_idx = 0usize;
 
