@@ -213,6 +213,49 @@ pub fn directed_broadcast(ip: Ipv4Addr, mask: Ipv4Addr) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::from(ip_u | !mask_u))
 }
 
+/// The listener sleeps in accept until a connection or a shutdown wakeup
+/// arrives. A bounded queue keeps a burst of segments from spawning threads.
+pub fn serve_tcp(
+    listener: std::net::TcpListener,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    workers: usize,
+    handle: impl Fn(std::net::TcpStream) + Send + Sync + 'static,
+) {
+    use std::sync::{atomic::Ordering, mpsc, Arc};
+    let (tx, rx) = mpsc::sync_channel::<std::net::TcpStream>(workers * 2);
+    let rx = Arc::new(parking_lot::Mutex::new(rx));
+    let handler = Arc::new(handle);
+    for _ in 0..workers {
+        let (queue, handler, stopping) = (rx.clone(), handler.clone(), stop.clone());
+        std::thread::spawn(move || loop {
+            let received = queue.lock().recv();
+            let Ok(stream) = received else { break };
+            if stopping.load(Ordering::Acquire) { break; }
+            let _ = stream.set_nodelay(true);
+            handler(stream);
+        });
+    }
+    drop(rx);
+    while !stop.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                if stop.load(Ordering::Acquire) { break; }
+                if let Err(e) = tx.try_send(stream) {
+                    use std::io::Write;
+                    let mut stream = match e {
+                        mpsc::TrySendError::Full(s) => s,
+                        mpsc::TrySendError::Disconnected(_) => break,
+                    };
+                    let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(100)));
+                    let _ = stream.write_all(b"HTTP/1.1 503 Busy\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

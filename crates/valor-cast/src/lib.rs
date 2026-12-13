@@ -1,5 +1,6 @@
 
 pub mod color;
+pub mod cpu;
 pub mod discovery;
 pub mod manager;
 pub mod probe;

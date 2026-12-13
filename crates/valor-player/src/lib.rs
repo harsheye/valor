@@ -2,6 +2,7 @@
 pub const MAX_VOLUME: f64 = 200.0;
 
 pub mod audio_graph;
+mod auto_quality;
 pub mod preview;
 pub mod queue;
 pub mod service;
@@ -90,10 +91,7 @@ pub struct PlayerSnapshot {
     pub retry_in_progress: bool,
     /// Next automatic retry instant (epoch millis); 0 = no retry scheduled.
     pub next_retry_at_ms: u64,
-    /// True while a user skip/seek is in its Netflix-style transition:
-    /// the target is committed, the pipeline is caching it, and playback
-    /// resumes (with the black fade lifting) once it is ready. UIs use
-    /// this to hold the target position and show the transition state.
+    /// Keep the playhead at the requested destination while mpv seeks.
     pub seek_in_progress: bool,
 }
 
@@ -189,10 +187,7 @@ pub enum PlayerCommand {
         token: u64,
         seconds: f64,
     },
-    /// Netflix-style skip: plays a short "pause → seek → cache → resume"
-    /// transition under a black fade instead of jumping straight to the
-    /// target. Used by skip buttons, skip-intro/outro prompts and the
-    /// keyboard skip keys. Scrubbing keeps plain `Seek`/`SeekRel`.
+    /// Jump to a target while retaining the visible frame. Scrubbing uses Seek.
     Skip {
         token: u64,
         seconds: f64,

@@ -22,7 +22,8 @@ use std::{
 use valor_core::settings::CastPreferences;
 
 enum WorkerCmd {
-    Rescan,
+    Rescan(Sender<WorkerCmd>),
+    Discovered(Vec<CastDevice>),
     AddManual {
         ip: String,
         name: Option<String>,
@@ -61,7 +62,7 @@ pub struct CastManager {
     tx: Sender<WorkerCmd>,
     snapshot: Arc<RwLock<CastSnapshot>>,
     devices: Arc<RwLock<Vec<CastDevice>>>,
-    encoders: AvailableEncoders,
+    encoders: Arc<std::sync::OnceLock<AvailableEncoders>>,
     server_port: u16,
 }
 
@@ -70,7 +71,7 @@ impl CastManager {
         let server = LocalVideoServer::start().ok();
         let server_port = server.as_ref().map(|s| s.port).unwrap_or(0);
         let server_state = server.as_ref().map(|s| Arc::clone(&s.state));
-        let encoders = probe_available_encoders();
+        let encoders = Arc::new(std::sync::OnceLock::new());
         let snapshot = Arc::new(RwLock::new(CastSnapshot {
             receiver_url: build_receiver_url(server_port),
             ..Default::default()
@@ -85,6 +86,9 @@ impl CastManager {
         let devs_w = Arc::clone(&devices);
         let enc_w = encoders.clone();
 
+        // Discovery and CPU-only casts can proceed during driver probing.
+        let _ = std::thread::Builder::new().name("valor-encoder-probe".into())
+            .spawn(move || { enc_w.get_or_init(probe_available_encoders); });
         std::thread::Builder::new()
             .name("valor-cast-worker".into())
             .spawn(move || {
@@ -94,7 +98,6 @@ impl CastManager {
                     server_port,
                     snapshot: snap_w,
                     devices: devs_w,
-                    encoders: enc_w,
                     hls: None,
                     hls_prev: None,
                     chromecast: None,
@@ -108,11 +111,28 @@ impl CastManager {
                     last_poll: Instant::now(),
                 };
 
+                let mut next_tick = Instant::now() + Duration::from_secs(1);
                 loop {
-                    match rx.recv_timeout(Duration::from_millis(1000)) {
+                    let message = if rt.active_device.is_none() && rt.hls.is_none() {
+                        rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                    } else {
+                        rx.recv_timeout(next_tick.saturating_duration_since(Instant::now()))
+                    };
+                    match message {
+                        Ok(WorkerCmd::Rescan(tx)) if !rt.snapshot.read().scanning => {
+                            rt.snapshot.write().scanning = true;
+                            std::thread::spawn(move || {
+                                let devices = discover_lan_devices(Duration::from_millis(1600));
+                                let _ = tx.send(WorkerCmd::Discovered(devices));
+                            });
+                        }
                         Ok(cmd) => rt.handle(cmd),
-                        Err(mpsc::RecvTimeoutError::Timeout) => rt.tick(),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    if Instant::now() >= next_tick {
+                        rt.tick();
+                        next_tick = Instant::now() + Duration::from_secs(1);
                     }
                 }
             })
@@ -128,7 +148,7 @@ impl CastManager {
     }
 
     pub fn rescan(&self) {
-        let _ = self.tx.send(WorkerCmd::Rescan);
+        let _ = self.tx.send(WorkerCmd::Rescan(self.tx.clone()));
     }
 
     pub fn add_manual_device(&self, ip: &str, name: Option<String>, protocol: CastProtocol) {
@@ -207,13 +227,27 @@ impl CastManager {
         self.devices.read().clone()
     }
 
+    pub fn detected_encoders(&self) -> Option<&AvailableEncoders> {
+        self.encoders.get()
+    }
+
     pub fn encoders(&self) -> &AvailableEncoders {
-        &self.encoders
+        self.encoders.get_or_init(probe_available_encoders)
     }
 
     pub fn server_port(&self) -> u16 {
         self.server_port
     }
+}
+
+fn status_interval(stage: CastPrepStage) -> Option<Duration> {
+    let seconds = match stage {
+        CastPrepStage::Buffering => 1,
+        CastPrepStage::Playing => 2,
+        CastPrepStage::Paused => 6,
+        _ => return None,
+    };
+    Some(Duration::from_secs(seconds))
 }
 
 struct CastRuntime {
@@ -222,7 +256,6 @@ struct CastRuntime {
     server_port: u16,
     snapshot: Arc<RwLock<CastSnapshot>>,
     devices: Arc<RwLock<Vec<CastDevice>>>,
-    encoders: AvailableEncoders,
     hls: Option<Arc<HlsTranscodeSession>>,
     /// Previous encode kept for seek/replay reuse (cast cache): if the new
     /// start is inside the old session's encoded frontier, resume checking
@@ -243,9 +276,8 @@ struct CastRuntime {
 impl CastRuntime {
     fn handle(&mut self, cmd: WorkerCmd) {
         match cmd {
-            WorkerCmd::Rescan => {
-                self.snapshot.write().scanning = true;
-                let discovered = discover_lan_devices(Duration::from_millis(1600));
+            WorkerCmd::Rescan(_) => {}
+            WorkerCmd::Discovered(discovered) => {
                 let mut guard = self.devices.write();
                 let manual_or_active: Vec<CastDevice> = guard
                     .iter()
@@ -299,6 +331,8 @@ impl CastRuntime {
                     return;
                 };
                 self.stop_active_transport();
+                self.hls = None;
+                self.hls_prev = None;
                 self.active_device = Some(device.clone());
                 self.active_prefs = prefs;
                 {
@@ -335,6 +369,8 @@ impl CastRuntime {
                 };
                 let pos = self.snapshot.read().position_secs.max(0.0);
                 self.stop_active_transport();
+                self.hls = None;
+                self.hls_prev = None;
                 self.active_device = Some(device.clone());
                 self.active_prefs = prefs;
                 self.snapshot.write().device = Some(device);
@@ -462,12 +498,16 @@ impl CastRuntime {
                 }
             }
             WorkerCmd::SelectAudio { idx, prefs } => {
+                self.hls = None;
+                self.hls_prev = None;
                 self.active_audio_idx = idx;
                 self.active_prefs = prefs;
                 let pos = self.snapshot.read().position_secs.max(0.0);
                 self.launch_current_pipeline(pos);
             }
             WorkerCmd::SelectSubtitle { idx, prefs } => {
+                self.hls = None;
+                self.hls_prev = None;
                 self.active_sub_idx = idx;
                 self.active_prefs = prefs;
                 let pos = self.snapshot.read().position_secs.max(0.0);
@@ -476,6 +516,7 @@ impl CastRuntime {
             WorkerCmd::Disconnect => {
                 self.stop_active_transport();
                 self.hls = None;
+                self.hls_prev = None;
                 self.active_device = None;
                 self.active_probe = None;
                 let mut snap = self.snapshot.write();
@@ -503,13 +544,14 @@ impl CastRuntime {
 
         self.generation += 1;
         let session_id = format!("s{}", self.generation);
-        let plan = plan_cast_route(
+        let caps = crate::transcode::encoders_for(&self.active_prefs);
+        let mut plan = plan_cast_route(
             &probe,
             device.protocol,
             self.active_audio_idx,
             self.active_sub_idx,
             &self.active_prefs,
-            &self.encoders,
+            &caps,
         );
 
         let sub_spec = if !plan.burn_subtitles {
@@ -576,7 +618,7 @@ impl CastRuntime {
                 // Align to a 2s bucket: the device plays from segment 0,
                 // so reported position = begin + device position, and the
                 // web receiver is told to jump `within` seconds in.
-                let begin = (start_secs.floor() / 2.0 * 2.0).max(0.0);
+                let begin = (start_secs / 2.0).floor().max(0.0) * 2.0;
                 // Small seek INSIDE already-encoded segments: reuse the live
                 // session (no ffmpeg restart). The device/receiver jumps
                 // within its existing playlist; seek_target below carries
@@ -584,12 +626,12 @@ impl CastRuntime {
                 // is beyond the encoded frontier.
                 let prev_arc = match (&self.hls, &self.hls_prev) {
                     (Some(cur), _) if start_secs >= cur.begin_secs
-                        && cur.is_alive()
+                        && (cur.is_alive() || cur.progress.lock().finished)
                         && cur.encoded_upto_secs() >= start_secs + 4.0 => {
                         Some(Arc::clone(cur))
                     }
                     (_, Some(prev)) if start_secs >= prev.begin_secs
-                        && prev.is_alive()
+                        && (prev.is_alive() || prev.progress.lock().finished)
                         && prev.encoded_upto_secs() >= start_secs + 4.0 => {
                         Some(Arc::clone(prev))
                     }
@@ -597,8 +639,10 @@ impl CastRuntime {
                 };
                 if let Some(prev) = prev_arc {
                     self.active_offset_secs = prev.begin_secs;
-                    self.hls_prev = self.hls.take();
-                    self.hls = Some(Arc::clone(&prev));
+                    if !self.hls.as_ref().is_some_and(|h| Arc::ptr_eq(h, &prev)) {
+                        self.hls_prev = self.hls.take();
+                        self.hls = Some(Arc::clone(&prev));
+                    }
                     if let Some(ref st) = self.server_state {
                         let mut g = st.write();
                         g.hls_dir = Some(prev.output_dir.clone());
@@ -610,20 +654,41 @@ impl CastRuntime {
                     );
                     (url, "application/vnd.apple.mpegurl".to_string())
                 } else {
-                match HlsTranscodeSession::start_with_cache(
-                    &probe.path,
-                    &session_id,
-                    begin,
-                    probe.duration_secs,
-                    &plan,
-                    &crate::transcode::HlsCacheOptions::default(),
-                ) {
+                if plan.ffmpeg_encoder == "libx264" && !caps.x264 {
+                    self.set_error("CPU encoding requires FFmpeg with libx264.");
+                    return;
+                }
+                let start = |plan: &crate::CastPlan| {
+                    let hls = HlsTranscodeSession::start_with_cache(
+                        &probe.path, &session_id, begin, probe.duration_secs, plan,
+                        &crate::transcode::HlsCacheOptions::default(),
+                    )?;
+                    hls.set_playhead_secs(begin.max(0.001));
+                    let master = hls.output_dir.join("master.m3u8");
+                    let timeout = if plan.ffmpeg_encoder == "libx264" { 20 } else { 6 };
+                    let deadline = Instant::now() + Duration::from_secs(timeout);
+                    while !master.is_file() && Instant::now() < deadline && hls.is_alive() {
+                        hls.wait_for_next_segment(Duration::from_millis(250));
+                    }
+                    if master.is_file() { Ok(hls) } else {
+                        Err(hls.error_text().unwrap_or_else(|| "Cast playlist did not become ready".into()))
+                    }
+                };
+                let mut result = start(&plan);
+                if result.is_err() && plan.mode == CastRouteMode::HlsTranscode
+                    && plan.ffmpeg_encoder != "libx264" && caps.x264 {
+                    plan.ffmpeg_encoder = "libx264";
+                    plan.encoder_label = "CPU (x264 fallback)".into();
+                    plan.nvdec = false;
+                    plan.hevc_hw = false;
+                    result = start(&plan);
+                }
+                match result {
                     Ok(hls) => {
                         self.active_offset_secs = begin;
                         let hls_dir = hls.output_dir.clone();
-                        // Keep the previous session alive briefly for seek-back
-                        // reuse; it is replaced on the next relaunch.
-                        self.hls_prev = self.hls.take();
+                        // A superseded CPU job must not keep encoding after a seek.
+                        self.hls_prev = self.hls.take().filter(|old| old.progress.lock().finished);
                         self.hls = Some(Arc::clone(&hls));
                         if let Some(ref st) = self.server_state {
                             let mut g = st.write();
@@ -631,15 +696,6 @@ impl CastRuntime {
                             g.hls_dir = Some(hls_dir.clone());
                             g.hls_session = Some(Arc::clone(&hls));
                             g.subtitle_source = sub_spec.clone();
-                        }
-                        // Wait for the first playlist via the session condvar
-                        // (notified by the progress reader thread).
-                        let master = hls_dir.join("master.m3u8");
-                        let deadline = Instant::now() + Duration::from_secs(6);
-                        while !master.is_file() && Instant::now() < deadline {
-                            if !hls.wait_for_next_segment(Duration::from_millis(500)) {
-                                std::thread::sleep(Duration::from_millis(80));
-                            }
                         }
                         let url = format!(
                             "http://{lan_ip}:{}/hls/{}/master.m3u8",
@@ -798,14 +854,10 @@ impl CastRuntime {
             hls.apply_throttle();
         }
         if let Some(ref hls) = self.hls {
-            let p = hls.progress.lock().clone();
-            {
-                let mut snap = self.snapshot.write();
-                // Only write when the rounded percent actually changed —
-                // otherwise every 650ms tick invalidates the UI snapshot.
-                if (snap.transcode_percent - p.percent).abs() >= 0.5 || p.finished {
-                    snap.transcode_percent = p.percent;
-                }
+            let percent = hls.progress.lock().percent;
+            let previous = self.snapshot.read().transcode_percent;
+            if (previous - percent).abs() >= 0.5 || (percent == 100.0 && previous != percent) {
+                self.snapshot.write().transcode_percent = percent;
             }
         }
         if let Some(ref hls) = self.hls {
@@ -818,17 +870,11 @@ impl CastRuntime {
                 }
             }
         }
-        if self.last_poll.elapsed() < Duration::from_secs(2) {
-            return;
-        }
-        self.last_poll = Instant::now();
-        let Some(ref dev) = self.active_device else {
-            return;
-        };
+        let Some(ref dev) = self.active_device else { return };
         let stage = self.snapshot.read().stage;
-        if !matches!(stage, CastPrepStage::Playing | CastPrepStage::Paused | CastPrepStage::Buffering) {
-            return;
-        }
+        let Some(interval) = status_interval(stage) else { return };
+        if self.last_poll.elapsed() < interval { return; }
+        self.last_poll = Instant::now();
         match dev.protocol {
             CastProtocol::Dlna => {
                 if let Some(ref ctrl) = dev.av_transport_url {
@@ -1023,6 +1069,14 @@ fn save_device_cache(devices: &[CastDevice]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_polling_tracks_playback_activity() {
+        assert_eq!(status_interval(CastPrepStage::Buffering), Some(Duration::from_secs(1)));
+        assert_eq!(status_interval(CastPrepStage::Playing), Some(Duration::from_secs(2)));
+        assert_eq!(status_interval(CastPrepStage::Paused), Some(Duration::from_secs(6)));
+        assert_eq!(status_interval(CastPrepStage::Connecting), None);
+    }
 
     #[test]
     fn picks_preferred_track_language() {

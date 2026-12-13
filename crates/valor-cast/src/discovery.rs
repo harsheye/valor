@@ -146,19 +146,23 @@ fn discover_ssdp(bind_ip: Ipv4Addr, timeout: Duration) -> Vec<CastDevice> {
         }
     }
 
-    let mut out = Vec::new();
-    for (loc, (st, server, usn)) in seen_locations {
-        if st.eq_ignore_ascii_case("roku:ecp") || loc.contains(":8060") {
-            if let Some(dev) = probe_roku_descriptor(&loc, &usn) {
-                out.push(dev);
-                continue;
-            }
+    // Resolve descriptors concurrently, keeping the number of outstanding
+    // requests bounded even on networks with many UPnP responders.
+    let pending = std::sync::Mutex::new(seen_locations.into_iter());
+    let result = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| loop {
+                let next = pending.lock().unwrap().next();
+                let Some((loc, (st, server, usn))) = next else { break };
+                let roku = st.eq_ignore_ascii_case("roku:ecp") || loc.contains(":8060");
+                let device = roku.then(|| probe_roku_descriptor(&loc, &usn))
+                    .flatten().or_else(|| probe_upnp_descriptor(&loc, &st, &server, &usn));
+                if let Some(device) = device { result.lock().unwrap().push(device); }
+            });
         }
-        if let Some(dev) = probe_upnp_descriptor(&loc, &st, &server, &usn) {
-            out.push(dev);
-        }
-    }
-    out
+    });
+    result.into_inner().unwrap()
 }
 
 pub(crate) fn parse_ssdp_headers(raw: &str) -> Option<(String, String, String, String)> {

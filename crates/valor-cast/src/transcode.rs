@@ -42,50 +42,115 @@ pub struct AvailableEncoders {
 }
 
 static ENCODER_CACHE: OnceLock<AvailableEncoders> = OnceLock::new();
+static CUDA_SCALE_READY: AtomicBool = AtomicBool::new(false);
+
+fn encoder_works(ffmpeg: &Path, encoder: &str, warm_scaler: bool) -> bool {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i",
+        "color=size=512x512:rate=24"]);
+    if warm_scaler {
+        cmd.args(["-vf", "format=nv12,hwupload_cuda,scale_cuda=-2:256:format=nv12"]);
+    }
+    cmd.args(["-frames:v", "1", "-c:v", encoder, "-f", "null", "-"])
+        .stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let Ok(mut child) = cmd.spawn() else { return false };
+    // Driver initialization can be delayed on a CPU-saturated host. The
+    // result is process-wide, so check for a completed child before timing
+    // out even if this worker was descheduled past its deadline.
+    let deadline = Instant::now() + Duration::from_secs(if warm_scaler { 25 } else { 10 });
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    false
+}
+
+fn ffmpeg_list(ffmpeg: &Path, flag: &str) -> String {
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", flag]);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.output().ok().filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string()).unwrap_or_default()
+}
+
+fn software_requested(prefs: &CastPreferences) -> bool {
+    prefs.force_software_encode || ["software", "cpu", "libx264", "x264"].iter()
+        .any(|s| s.eq_ignore_ascii_case(&prefs.preferred_encoder))
+}
+
+/// A CPU-only request must not wait for hardware initialization.
+pub fn encoders_for(prefs: &CastPreferences) -> AvailableEncoders {
+    if !software_requested(prefs) { return probe_available_encoders(); }
+    static CPU: OnceLock<AvailableEncoders> = OnceLock::new();
+    CPU.get_or_init(|| {
+        let (x264, zimg) = if let Some(all) = ENCODER_CACHE.get() {
+            (all.x264, all.zimg)
+        } else if let Some(binary) = find_binary("ffmpeg") {
+            (ffmpeg_list(&binary, "-encoders").split_whitespace().any(|e| e == "libx264"),
+             ffmpeg_list(&binary, "-filters").contains("zscale"))
+        } else { (false, false) };
+        AvailableEncoders { x264, zimg, ..Default::default() }
+    }).clone()
+}
 
 pub fn probe_available_encoders() -> AvailableEncoders {
-    ENCODER_CACHE
-        .get_or_init(|| {
-            let Some(ffmpeg) = find_binary("ffmpeg") else {
-                return AvailableEncoders::default();
-            };
-            let mut cmd = Command::new(ffmpeg);
-            cmd.args(["-hide_banner", "-encoders", "-filters"]);
-            #[cfg(windows)]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            let txt = cmd
-                .output()
-                .ok()
-                .map(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase())
-                .unwrap_or_default();
-            // `-filters` lists "zscale" when zimg is compiled in.
-            AvailableEncoders {
-                nvenc: txt.contains("h264_nvenc"),
-                qsv: txt.contains("h264_qsv"),
-                amf: txt.contains("h264_amf"),
-                mf: txt.contains("h264_mf"),
-                x264: txt.contains("libx264"),
-                videotoolbox: txt.contains("h264_videotoolbox"),
-                zimg: txt.contains("zscale"),
-                hevc_nvenc: txt.contains("hevc_nvenc"),
-                // NVDEC is part of every CUDA-capable ffmpeg build; presence
-                // of h264_nvenc + a working driver is validated at spawn by
-                // ffmpeg itself — if the GPU/driver is missing ffmpeg fails
-                // loudly into progress.error instead of silently CPU-decoding.
-                nvdec: txt.contains("h264_cuvid") || txt.contains("h264_nvenc"),
+    ENCODER_CACHE.get_or_init(|| {
+        let Some(ffmpeg) = find_binary("ffmpeg") else {
+            tracing::warn!("FFmpeg unavailable, only direct playback is available");
+            return AvailableEncoders::default();
+        };
+        let list = |flag: &str| ffmpeg_list(&ffmpeg, flag);
+        let encoders = list("-encoders");
+        let supports = |name: &str| encoders.contains(name) && encoder_works(&ffmpeg, name, false);
+        // Probe independent adapters concurrently, keeping at most one test
+        // per vendor in flight. Advertised hardware often has no usable driver.
+        let available = std::thread::scope(|scope| {
+            let intel = scope.spawn(|| supports("h264_qsv"));
+            let amd = scope.spawn(|| supports("h264_amf"));
+            let mf = scope.spawn(|| supports("h264_mf"));
+            let nvenc = supports("h264_nvenc");
+            let filters = list("-filters");
+            let nvdec = nvenc && list("-decoders").contains("h264_cuvid");
+            let hevc_nvenc = nvenc && supports("hevc_nvenc");
+            if nvdec && filters.contains("scale_cuda") && filters.contains("hwupload_cuda") {
+                // The first CUDA kernel compilation can take seconds. Keep
+                // using CPU scaling until a real resize has succeeded.
+                let binary = ffmpeg.clone();
+                std::thread::spawn(move || {
+                    if encoder_works(&binary, "h264_nvenc", true) {
+                        CUDA_SCALE_READY.store(true, Ordering::Release);
+                    }
+                });
             }
-        })
-        .clone()
+            AvailableEncoders {
+                nvenc, hevc_nvenc, nvdec,
+                qsv: intel.join().unwrap_or(false),
+                amf: amd.join().unwrap_or(false),
+                mf: mf.join().unwrap_or(false),
+                x264: encoders.split_whitespace().any(|e| e == "libx264"),
+                videotoolbox: supports("h264_videotoolbox"),
+                zimg: filters.contains("zscale"),
+            }
+        });
+        tracing::info!(?available, "FFmpeg encoder check completed");
+        available
+    }).clone()
 }
 
 pub fn select_video_encoder(
     prefs: &CastPreferences,
     avail: &AvailableEncoders,
 ) -> (&'static str, &'static str) {
-    if prefs.force_software_encode || prefs.preferred_encoder.eq_ignore_ascii_case("software") {
-        if avail.x264 {
-            return ("libx264", "Software (x264)");
-        }
+    if software_requested(prefs) {
+        return ("libx264", "CPU (x264)");
     }
     match prefs.preferred_encoder.to_ascii_lowercase().as_str() {
         "nvenc" if avail.nvenc => return ("h264_nvenc", "NVIDIA (NVENC)"),
@@ -106,10 +171,10 @@ pub fn select_video_encoder(
     } else if avail.videotoolbox {
         // Apple Silicon / Mac: VideoToolbox is the only hardware encoder.
         ("h264_videotoolbox", "Apple (VideoToolbox)")
-    } else if avail.mf {
+    } else if avail.mf && !avail.x264 {
         ("h264_mf", "Windows (Media Foundation)")
     } else {
-        ("libx264", "Software (x264)")
+        ("libx264", "CPU (x264)")
     }
 }
 
@@ -121,6 +186,7 @@ pub struct CastPlan {
     pub reason: String,
     pub selected_audio_idx: usize,
     pub selected_subtitle_idx: Option<usize>,
+    pub source_hdr: bool,
     pub burn_subtitles: bool,
     pub burn_subtitle_background: bool,
     pub external_sub_path: Option<PathBuf>,
@@ -291,6 +357,7 @@ pub fn plan_cast_route(
             encoder_label: "Direct Play".into(),
             reason: format!("{container} native direct play"),
             selected_audio_idx: selected_audio,
+            source_hdr: is_hdr,
             selected_subtitle_idx: selected_subtitle,
             burn_subtitles: false,
             burn_subtitle_background: false,
@@ -320,6 +387,7 @@ pub fn plan_cast_route(
             encoder_label: "Direct Play (FFmpeg not found)".into(),
             reason: "FFmpeg binary unavailable; falling back to direct stream".into(),
             selected_audio_idx: selected_audio,
+            source_hdr: is_hdr,
             selected_subtitle_idx: selected_subtitle,
             burn_subtitles: false,
             burn_subtitle_background: false,
@@ -359,6 +427,7 @@ pub fn plan_cast_route(
             encoder_label: "Stream Copy + AAC".into(),
             reason: reasons.join(" · "),
             selected_audio_idx: selected_audio,
+            source_hdr: is_hdr,
             selected_subtitle_idx: selected_subtitle,
             burn_subtitles: false,
             burn_subtitle_background: false,
@@ -408,6 +477,7 @@ pub fn plan_cast_route(
         encoder_label: enc_name.to_string(),
         reason: reasons.join(" · "),
         selected_audio_idx: selected_audio,
+        source_hdr: is_hdr,
         selected_subtitle_idx: selected_subtitle,
         burn_subtitles,
         burn_subtitle_background: prefs.burned_subtitle_background,
@@ -424,7 +494,8 @@ pub fn plan_cast_route(
         peak_nits,
         tonemap_no_zimg: !avail.zimg,
         source_fps,
-        nvdec: avail.nvdec,
+        nvdec: avail.nvdec && CUDA_SCALE_READY.load(Ordering::Acquire)
+            && probe.video.as_ref().is_some_and(|v| v.codec == "h264" && v.pix_fmt == "yuv420p"),
         hevc_hw: avail.hevc_nvenc,
         capped: prefs.max_bitrate_mbps > 0,
         audio_track_count,
@@ -442,7 +513,8 @@ pub fn build_ffmpeg_hls_args_with_cache(
     // ABR ladder (Share/browser): one decode -> multiple renditions in a
     // single ffmpeg, identical GOP timing, one master playlist. hls.js
     // then adapts to *measured* throughput instead of a static guess.
-    if cache.abr_ladder && plan.mode == CastRouteMode::HlsTranscode {
+    if cache.abr_ladder && plan.mode == CastRouteMode::HlsTranscode
+        && !plan.burn_subtitles && plan.subtitle_track_count == 0 {
         return build_ffmpeg_abr_args(input_path, output_dir, start_secs, plan, cache);
     }
     let seg_secs = if cache.segment_seconds > 0.0 { cache.segment_seconds } else { 2.0 };
@@ -450,48 +522,28 @@ pub fn build_ffmpeg_hls_args_with_cache(
     // keyframe. The old -g 24 at forced 30fps made 0.8s GOPs inside 2s
     // segments: +~30% bitrate and un-switchable ABR boundaries.
     let fps_hint = if plan.source_fps > 1.0 { plan.source_fps } else { 24.0 };
-    let gop = ((fps_hint * seg_secs).round() as u32).clamp(12, 240);
+    let gop = ((fps_hint.min(60.0) * seg_secs).round() as u32).clamp(12, 240);
     let mut args = vec!["-hide_banner".to_string(), "-y".to_string()];
-    if start_secs > 1.0 {
+    if start_secs > 0.0 {
         args.push("-ss".into());
         args.push(format!("{start_secs:.3}"));
     }
-    args.push("-fflags".into());
-    args.push("+genpts+nobuffer".into());
-    // Bound mux queue: prevents RAM ballooning on bitrate spikes, which
-    // otherwise shows up as system-wide UI stutter during transcode.
-    args.push("-max_muxing_queue_size".into());
-    args.push("1024".into());
-    args.push("-flags".into());
-    args.push("low_delay".into());
-    // Hardware decode: NVDEC (cuda) when the encoder is NVENC and no CPU
-    // filter chain forces a download first. -hwaccel_output_format keeps
-    // frames on the GPU for scale_cuda/hwupload-free NVENC paths; when a
-    // CPU filter (tonemap/zscale/subtitles burn-in) is present ffmpeg
-    // auto-downloads — still decode-side savings, no bounce back up.
-    let encoder_is_nvenc = matches!(plan.ffmpeg_encoder, "h264_nvenc" | "hevc_nvenc");
-    let cpu_filter_forces_download =
-        plan.force_sdr || plan.burn_subtitles || plan.scale_plan.ffmpeg_filter().is_some();
-    if plan.mode == CastRouteMode::HlsTranscode && plan.ffmpeg_encoder != "libx264" {
-        if encoder_is_nvenc && plan.nvdec && !cpu_filter_forces_download {
-            args.push("-hwaccel".into());
-            args.push("cuda".into());
-            args.push("-hwaccel_output_format".into());
-            args.push("cuda".into());
-        } else {
-            args.push("-hwaccel".into());
-            args.push("auto".into());
-        }
+    args.extend(["-nostdin".into(), "-fflags".into(), "+genpts".into()]);
+    // The share server can retry in software on decoder failure. Keep the
+    // entire SDR downscale on the NVIDIA device when no CPU filter is needed.
+    let cuda = cache.keep_segments && plan.mode == CastRouteMode::HlsTranscode
+        && plan.ffmpeg_encoder == "h264_nvenc" && plan.nvdec && !plan.source_hdr
+        && !plan.burn_subtitles && !plan.force_sdr && fps_hint <= 60.0
+        && matches!(plan.scale_plan, crate::color::ScalePlan::Down(_));
+    if plan.ffmpeg_encoder == "libx264" {
+        args.extend(crate::cpu::CpuBudget::local().input_args(false));
+    } else if cuda {
+        args.extend(["-threads:v".into(), "2".into(), "-hwaccel".into(), "cuda".into(), "-hwaccel_output_format".into(), "cuda".into()]);
+    } else if plan.mode == CastRouteMode::HlsTranscode && plan.ffmpeg_encoder != "libx264" {
+        args.extend(["-hwaccel".into(), "auto".into()]);
     }
-    args.push("--".into());
-    args.push("-i".into());
-    args.push(input_path.to_string_lossy().to_string());
-    if plan.burn_subtitles {
-        if let Some(ext) = &plan.external_sub_path {
-            args.push("-i".into());
-            args.push(ext.to_string_lossy().to_string());
-        }
-    }
+    args.extend(["-i".into(), input_path.to_string_lossy().into_owned(),
+        "-max_muxing_queue_size".into(), "1024".into()]);
 
     args.push("-map".into());
     args.push("0:v:0?".into());
@@ -518,10 +570,7 @@ pub fn build_ffmpeg_hls_args_with_cache(
         let cq = 23u32;
         match plan.ffmpeg_encoder {
             "libx264" => {
-                // VOD (disk-buffered segments): veryfast without zerolatency
-                // lookahead-killer. zerolatency is for live cameras.
-                args.push("-preset".into());
-                args.push("veryfast".into());
+                args.extend(crate::cpu::CpuBudget::local().output_args(plan.scale_height.unwrap_or(1080), None));
                 if !plan.capped {
                     args.push("-crf".into());
                     args.push(cq.to_string());
@@ -583,8 +632,6 @@ pub fn build_ffmpeg_hls_args_with_cache(
             }
             _ => {}
         }
-        args.push("-threads".into());
-        args.push("0".into());
         // pix_fmt is decided AFTER the filter chain is known (HDR10 keep vs
         // SDR8). See below — pushed here to keep arg order stable.
         args.push("-g".into());
@@ -619,22 +666,17 @@ pub fn build_ffmpeg_hls_args_with_cache(
         if fps_hint > 60.0 {
             vf_parts.push("fps=60".to_string());
         }
-        // Order matters: tonemap FIRST at native res in float, then scale
-        // in SDR (cheap + no double-conversion). Old code scaled 10-bit
-        // HDR then tonemapped — more aliasing on gradients, more CPU.
-        if plan.force_sdr {
-            if plan.tonemap_no_zimg {
-                vf_parts.push(crate::color::hdr_to_sdr_filter_no_zimg().to_string());
-            } else {
-                vf_parts.push(crate::color::hdr_to_sdr_filter(plan.peak_nits));
-            }
-        }
-        if let Some(f) = plan.scale_plan.ffmpeg_filter() {
-            vf_parts.push(f);
+        if plan.force_sdr && !plan.tonemap_no_zimg {
+            vf_parts.push(crate::color::tonemap_scaled(plan.peak_nits, plan.scale_plan));
+        } else if let (true, crate::color::ScalePlan::Down(height)) = (cuda, plan.scale_plan) {
+            vf_parts.push(format!("scale_cuda=-2:{height}:format=nv12"));
+        } else {
+            if let Some(f) = plan.scale_plan.ffmpeg_filter() { vf_parts.push(f); }
+            if plan.force_sdr { vf_parts.push(crate::color::hdr_to_sdr_filter_no_zimg().to_owned()); }
         }
         // HDR passthrough to a capable screen: keep 10-bit + BT.2020 tags so
         // the TV tonemaps natively. Forcing yuv420p8 here was washing HDR out.
-        let keep_hdr10 = !plan.force_sdr
+        let keep_hdr10 = plan.source_hdr && !plan.force_sdr
             && matches!(
                 plan.ffmpeg_encoder,
                 "h264_videotoolbox" | "h264_nvenc" | "h264_qsv" | "h264_amf" | "h264_mf"
@@ -674,7 +716,7 @@ pub fn build_ffmpeg_hls_args_with_cache(
             args.push("smpte2084".into());
             args.push("-colorspace".into());
             args.push("bt2020nc".into());
-        } else {
+        } else if !cuda {
             args.push("-pix_fmt".into());
             args.push("yuv420p".into());
             if plan.force_sdr {
@@ -755,7 +797,6 @@ pub fn build_ffmpeg_hls_args_with_cache(
         // Progress callbacks are throttled in the reader thread below, so
         // this only costs a line-parse, not a UI wakeup per frame.
         "pipe:1".into(),
-        playlist_path.to_string_lossy().to_string(),
     ]);
     if cache.fmp4 {
         args.push("-hls_segment_type".into());
@@ -763,6 +804,7 @@ pub fn build_ffmpeg_hls_args_with_cache(
         args.push("-hls_fmp4_init_filename".into());
         args.push("init.mp4".into());
     }
+    args.push(hls_path(&playlist_path));
     args
 }
 
@@ -823,8 +865,7 @@ pub fn abr_ladder_for(top_height: u32, hevc_hw: bool) -> Vec<AbrRung> {
 /// GOP timing (shared -g/-keyint_min/-sc_threshold), capped-VBR per rung
 /// (ABR needs a known bandwidth per rendition — CQ would defeat switching),
 /// fMP4 segments, ffmpeg writes master.m3u8 via -var_stream_map.
-/// Audio is encoded once and mapped into the first (H.264) variant only;
-/// hls.js/Safari accept audio in just one rendition.
+/// Audio tracks are encoded once and shared by every variant.
 fn build_ffmpeg_abr_args(
     input_path: &Path,
     output_dir: &Path,
@@ -834,207 +875,110 @@ fn build_ffmpeg_abr_args(
 ) -> Vec<String> {
     let seg_secs = if cache.segment_seconds > 0.0 { cache.segment_seconds } else { 2.0 };
     let fps_hint = if plan.source_fps > 1.0 { plan.source_fps } else { 24.0 };
-    let gop = ((fps_hint * seg_secs).round() as u32).clamp(12, 240);
+    let gop = ((fps_hint.min(60.0) * seg_secs).round() as u32).clamp(12, 240);
     let top = plan.scale_height.unwrap_or(1080).min(1080);
-    let rungs = abr_ladder_for(top, plan.hevc_hw);
-    let nvenc = matches!(plan.ffmpeg_encoder, "h264_nvenc" | "hevc_nvenc")
-        || plan.ffmpeg_encoder == "h264_nvenc";
-    let use_nvenc = nvenc || plan.hevc_hw;
-
-    let mut args = vec!["-hide_banner".to_string(), "-y".to_string()];
-    if start_secs > 1.0 {
-        args.push("-ss".into());
-        args.push(format!("{start_secs:.3}"));
+    let mut rungs = abr_ladder_for(top, plan.hevc_hw && plan.ffmpeg_encoder == "h264_nvenc");
+    let cpu = crate::cpu::CpuBudget::local();
+    let mut args = vec!["-hide_banner".to_string(), "-nostdin".into(), "-y".into()];
+    if plan.ffmpeg_encoder == "libx264" {
+        // Encode the requested top quality and a low-bandwidth escape rung.
+        if rungs.len() > 2 { rungs.drain(1..rungs.len()-1); }
+        args.extend(cpu.input_args(true));
     }
-    args.push("-fflags".into());
-    args.push("+genpts+nobuffer".into());
-    args.push("-max_muxing_queue_size".into());
-    args.push("1024".into());
-    args.push("-flags".into());
-    args.push("low_delay".into());
-    // NVDEC when available and no CPU-forced filter chain (tonemap/burn-in
-    // force ffmpeg to download frames automatically — decode still GPU-side).
-    let cpu_chain = plan.force_sdr || plan.burn_subtitles;
-    if use_nvenc && plan.nvdec && !cpu_chain {
-        args.push("-hwaccel".into());
-        args.push("cuda".into());
-        args.push("-hwaccel_output_format".into());
-        args.push("cuda".into());
-    } else if plan.ffmpeg_encoder != "libx264" {
-        args.push("-hwaccel".into());
-        args.push("auto".into());
+    if start_secs > 0.0 {
+        args.extend(["-ss".into(), format!("{start_secs:.3}")]);
     }
-    args.push("--".into());
-    args.push("-i".into());
-    args.push(input_path.to_string_lossy().to_string());
-    if plan.burn_subtitles {
-        if let Some(ext) = &plan.external_sub_path {
-            args.push("-i".into());
-            args.push(ext.to_string_lossy().to_string());
-        }
+    // Decode once and keep all ladder branches in device memory when
+    // no tone mapping or CPU frame-rate filter is required.
+    let cuda = plan.ffmpeg_encoder == "h264_nvenc" && plan.nvdec && !plan.source_hdr
+        && !plan.force_sdr && fps_hint <= 60.0;
+    if cuda {
+        args.extend(["-threads:v".into(), "2".into(), "-hwaccel".into(), "cuda".into(), "-hwaccel_output_format".into(),
+            "cuda".into(), "-extra_hw_frames".into(), "6".into()]);
     }
-
-    args.push("-map".into());
-    args.push("0:v:0?".into());
-    for ai in 0..hls_audio_map_count(plan) {
-        args.push("-map".into());
-        args.push(format!("0:a:{}?", ai));
-    }
-    for si in 0..hls_subtitle_map_count(plan) {
-        args.push("-map".into());
-        args.push(format!("0:s:{}?", si));
-    }
-
-    // Shared front filter: tonemap (CPU, native res) then split. Rung
-    // scales happen per-output so each encoder gets its exact height.
-    let mut fc: Vec<String> = Vec::new();
+    args.extend(["-i".into(), input_path.to_string_lossy().into_owned(),
+        "-max_muxing_queue_size".into(), "1024".into()]);
+    let mut filters = Vec::new();
     if plan.force_sdr {
-        if plan.tonemap_no_zimg {
-            fc.push(crate::color::hdr_to_sdr_filter_no_zimg().to_string());
+        filters.push(if plan.tonemap_no_zimg {
+            crate::color::hdr_to_sdr_filter_no_zimg().to_owned()
         } else {
-            fc.push(crate::color::hdr_to_sdr_filter(plan.peak_nits));
+            crate::color::tonemap_scaled(plan.peak_nits, plan.scale_plan)
+        });
+    }
+    if fps_hint > 60.0 { filters.push("fps=60".into()); }
+    filters.push(format!("split={}", rungs.len()));
+    let mut graph = format!("[0:v:0]{}", filters.join(","));
+    for i in 0..rungs.len() {
+        graph.push_str(&format!("[s{i}]"));
+    }
+    for (i, rung) in rungs.iter().enumerate() {
+        if cuda {
+            graph.push_str(&format!(";[s{i}]scale_cuda=-2:{}:format=nv12:passthrough=0[v{i}]", rung.height));
+        } else {
+            graph.push_str(&format!(";[s{i}]scale=-2:{}:flags=fast_bilinear,format=yuv420p[v{i}]", rung.height));
         }
     }
-    if fps_hint > 60.0 {
-        fc.push("fps=60".to_string());
-    }
-    fc.push(format!("split={}", rungs.len()));
+    args.extend(["-filter_complex".into(), graph]);
+    let mut variants = Vec::new();
     for (i, rung) in rungs.iter().enumerate() {
-        if rung.height > 0 {
-            fc.push(format!("scale=-2:{}:flags=fast_bilinear,format=yuv420p[v{}]", rung.height, i));
-        } else {
-            fc.push(format!("format=yuv420p[v{}]", i));
-        }
-    }
-    args.push("-filter_complex".into());
-    args.push(fc.join(";"));
-
-    let mut var_map: Vec<String> = Vec::new();
-    for (i, rung) in rungs.iter().enumerate() {
-        let vlabel = format!("[v{}]", i);
-        args.push("-map".into());
-        args.push(vlabel);
-        let enc = if rung.hevc {
-            "hevc_nvenc"
-        } else if use_nvenc && plan.ffmpeg_encoder == "h264_nvenc" {
-            "h264_nvenc"
-        } else {
-            plan.ffmpeg_encoder
-        };
-        args.push("-c:v:{}".into());
-        args.push(enc.to_string());
-        let br = format!("{}k", rung.video_kbps);
-        let buf = format!("{}k", rung.video_kbps * 2);
+        let enc = if rung.hevc { "hevc_nvenc" } else { plan.ffmpeg_encoder };
+        args.extend(["-map".into(), format!("[v{i}]"), format!("-c:v:{i}"), enc.into()]);
         match enc {
-            "h264_nvenc" | "hevc_nvenc" => {
-                args.push("-preset:{}".into());
-                args.push("p4".into());
-                args.push("-tune:{}".into());
-                args.push("hq".into());
-                args.push("-rc:{}".into());
-                args.push("vbr".into());
-            }
-            "libx264" => {
-                args.push("-preset:{}".into());
-                args.push("veryfast".into());
-            }
+            "h264_nvenc" | "hevc_nvenc" => args.extend([
+                format!("-preset:v:{i}"), "p4".into(), format!("-rc:v:{i}"), "vbr".into()]),
+            "libx264" => args.extend(cpu.output_args(rung.height, Some(i))),
             _ => {}
         }
-        args.push("-b:v:{}".into());
-        args.push(br.clone());
-        args.push("-maxrate:{}".into());
-        args.push(br);
-        args.push("-bufsize:{}".into());
-        args.push(buf);
-        args.push("-g:{}".into());
-        args.push(gop.to_string());
-        args.push("-keyint_min:{}".into());
-        args.push(gop.to_string());
-        args.push("-sc_threshold:{}".into());
-        args.push("0".into());
-        args.push("-pix_fmt:{}".into());
-        args.push("yuv420p".into());
-        // Every audio track rides the first variant (top H.264 rung) as
-        // named renditions a0..aN; other variants carry video only.
-        if i == 0 {
-            let mut entry = format!("v:{} name:{}", i, rung.name);
-            for ai in 0..hls_audio_map_count(plan) {
-                entry.push_str(&format!(",a:{} name:a{}", ai, ai));
-            }
-            var_map.push(entry);
+        let kbps = if plan.max_bitrate_mbps > 0 {
+            rung.video_kbps.min(plan.max_bitrate_mbps.saturating_mul(1000))
+        } else { rung.video_kbps };
+        args.extend([
+            format!("-b:v:{i}"), format!("{kbps}k"),
+            format!("-maxrate:v:{i}"), format!("{kbps}k"),
+            format!("-bufsize:v:{i}"), format!("{}k", kbps * 2),
+            format!("-g:{i}"), gop.to_string(),
+            format!("-keyint_min:v:{i}"), gop.to_string(),
+            format!("-sc_threshold:v:{i}"), "0".into(),
+        ]);
+        let audio = if plan.audio_track_count > 0 { ",agroup:audio" } else { "" };
+        variants.push(format!("v:{i},name:{}{audio}", rung.name));
+    }
+    for i in 0..plan.audio_track_count {
+        args.extend(["-map".into(), format!("0:a:{i}")]);
+        let default = if i == plan.selected_audio_idx { "yes" } else { "no" };
+        variants.push(format!("a:{i},agroup:audio,default:{default},name:a{i}"));
+    }
+    if plan.audio_track_count > 0 {
+        if plan.audio_copy && plan.audio_track_count == 1 {
+            args.extend(["-c:a".into(), "copy".into()]);
         } else {
-            var_map.push(format!("v:{} name:{}", i, rung.name));
+            args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "128k".into()]);
+            if plan.force_stereo { args.extend(["-ac".into(), "2".into()]); }
+            if plan.normalize_loudness { args.extend(["-af".into(), "loudnorm".into()]); }
         }
     }
-    let sub_maps = hls_subtitle_map_count(plan);
-    for si in 0..sub_maps {
-        var_map.push(format!("s:{} name:sub{}", si, si));
-    }
-
-    // Audio: copy AAC when legal and single-track, else one AAC encode
-    // per mapped track (a0..aN in the var stream map above).
-    let abr_copies = plan.audio_copy && hls_audio_map_count(plan) <= 1;
-    for ai in 0..hls_audio_map_count(plan) {
-        if abr_copies {
-            args.push(format!("-c:a:{}", ai));
-            args.push("copy".into());
-        } else {
-            args.push(format!("-c:a:{}", ai));
-            args.push("aac".into());
-            args.push(format!("-b:a:{}", ai));
-            args.push("128k".into());
-            if plan.force_stereo {
-                args.push(format!("-ac:{}", ai));
-                args.push("2".into());
-            }
-            if plan.normalize_loudness {
-                args.push(format!("-filter:a:{}", ai));
-                args.push("loudnorm".into());
-            }
-        }
-    }
-    if sub_maps > 0 {
-        args.push("-c:s".into());
-        args.push("webvtt".into());
-    }
-
-    let seg_pattern = output_dir.join("%v").join("seg_%05d.m4s");
-    let hls_time_str = if (seg_secs - seg_secs.round()).abs() < f64::EPSILON {
-        format!("{}", seg_secs as u64)
-    } else {
-        format!("{seg_secs:.2}")
-    };
-    let mut hls_flags = String::from("independent_segments+temp_file");
-    if !cache.keep_segments {
-        hls_flags.push_str("+delete_segments");
-    }
-    let master = output_dir.join("master.m3u8");
+    // Use distinct media playlists and init files. Flat paths keep relative
+    // references valid on Windows and in all HTTP clients.
     args.extend([
-        "-f".into(),
-        "hls".into(),
-        "-hls_time".into(),
-        hls_time_str,
-        "-hls_playlist_type".into(),
-        "event".into(),
-        "-hls_list_size".into(),
-        "0".into(),
-        "-hls_flags".into(),
-        hls_flags,
-        "-hls_segment_type".into(),
-        "fmp4".into(),
-        "-hls_fmp4_init_filename".into(),
-        "init.mp4".into(),
-        "-hls_segment_filename".into(),
-        seg_pattern.to_string_lossy().to_string(),
-        "-master_pl_name".into(),
-        "master.m3u8".into(),
-        "-var_stream_map".into(),
-        var_map.join(" "),
-        "-progress".into(),
-        "pipe:1".into(),
-        master.to_string_lossy().to_string(),
+        "-f".into(), "hls".into(), "-hls_time".into(), seg_secs.to_string(),
+        "-hls_playlist_type".into(), "event".into(), "-hls_list_size".into(), "0".into(),
+        "-hls_flags".into(), "independent_segments+temp_file".into(),
+        "-hls_segment_type".into(), "fmp4".into(),
+        "-hls_fmp4_init_filename".into(), "init_%v.mp4".into(),
+        "-hls_segment_filename".into(), hls_path(&output_dir.join("seg_%v_%05d.m4s")),
+        "-master_pl_name".into(), "master.m3u8".into(),
+        "-var_stream_map".into(), variants.join(" "),
+        "-progress".into(), "pipe:1".into(),
+        hls_path(&output_dir.join("%v.m3u8")),
     ]);
     args
+}
+
+// FFmpeg derives the fMP4 init directory from URL-style separators.
+fn hls_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if cfg!(windows) { path.replace('\\', "/") } else { path.into_owned() }
 }
 
 fn escape_ffmpeg_filter_path(path: &Path) -> String {
@@ -1086,13 +1030,18 @@ pub struct TranscodeProgress {
 fn suspend_child(child: &Child, suspend: bool) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
-    // NtSuspendProcess/NtResumeProcess are not exported by windows-sys 0.59's
-    // public Win32::System::Threading surface. SuspendThread per thread is
-    // invasive and unsafe to enumerate here, so throttling stays a no-op on
-    // Windows: the encoder keeps running (correctness over efficiency).
-    let _ = child.as_raw_handle() as HANDLE;
-    let _ = suspend;
-    false
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSuspendProcess(process: HANDLE) -> i32;
+        fn NtResumeProcess(process: HANDLE) -> i32;
+    }
+    // SAFETY: the locked Child owns the live FFmpeg process handle for
+    // the entire call. No PID lookup or handle to another app is used.
+    let handle = child.as_raw_handle() as HANDLE;
+    let status = unsafe {
+        if suspend { NtSuspendProcess(handle) } else { NtResumeProcess(handle) }
+    };
+    status >= 0
 }
 
 #[cfg(unix)]
@@ -1133,6 +1082,19 @@ pub struct HlsTranscodeSession {
 }
 
 impl HlsTranscodeSession {
+    /// Open a verified, immutable recording without launching a process.
+    pub fn completed(dir: PathBuf, duration: f64) -> Arc<Self> {
+        Arc::new(Self {
+            output_dir: dir, begin_secs: 0.0, keep_on_drop: true,
+            progress: Arc::new(Mutex::new(TranscodeProgress {
+                finished: true, percent: 100.0, encoded_upto_secs: duration, ..Default::default()
+            })),
+            child: Default::default(), stop: Default::default(), playhead_secs: Default::default(),
+            throttle_ahead_secs: 0.0, suspended: Default::default(),
+            ready: Default::default(),
+        })
+    }
+
     pub fn start(
         input_path: &Path,
         session_id: &str,
@@ -1241,7 +1203,7 @@ impl HlsTranscodeSession {
         throttle_ahead_secs: f64,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(ffmpeg);
-        cmd.args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        cmd.args(["-stats_period", "0.25"]).args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
         #[cfg(windows)]
         cmd.creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd.spawn().map_err(|e| format!("Could not launch ffmpeg: {e}"))?;
@@ -1268,7 +1230,9 @@ impl HlsTranscodeSession {
                         tail.push_str(&line);
                         tail.push('\n');
                         if tail.len() > 4096 {
-                            tail = tail[tail.len() - 4096..].to_string();
+                            let mut start = tail.len() - 4096;
+                            while !tail.is_char_boundary(start) { start += 1; }
+                            tail.drain(..start);
                         }
                     }
                     let trimmed = tail.trim().to_string();
@@ -1295,17 +1259,14 @@ impl HlsTranscodeSession {
                 .name("valor-cast-transcode".into())
                 .spawn(move || {
                     let reader = BufReader::with_capacity(8 * 1024, out);
-                    let mut last_write = Instant::now();
-                    let mut last_seg_notify = Instant::now();
+                    // FFmpeg already rate limits progress to one packet per 250 ms.
+                    // Avoid filtering out a packet arriving just before the boundary.
                     for line in reader.lines().map_while(Result::ok) {
                         if stop_clone.load(Ordering::Relaxed) {
                             break;
                         }
                         if let Some(us_str) = line.strip_prefix("out_time_us=") {
-                            if last_write.elapsed() < Duration::from_millis(250) {
-                                continue;
-                            }
-                            last_write = Instant::now();
+
                             if let Ok(us) = us_str.trim().parse::<f64>() {
                                 let media_secs = us / 1_000_000.0;
                                 let pct = (media_secs / remaining * 100.0).clamp(0.0, 99.5) as f32;
@@ -1319,11 +1280,7 @@ impl HlsTranscodeSession {
                                     g.encoded_upto_secs = upto;
                                 }
                             }
-                            // Wake HTTP handlers waiting for the next segment
-                            // (replaces 80ms filesystem busy-polls).
-                            if last_seg_notify.elapsed() >= Duration::from_millis(400) {
-                                last_seg_notify = Instant::now();
-                                let mut n = ready_clone.0.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Ok(mut n) = ready_clone.0.lock() {
                                 *n = n.wrapping_add(1);
                                 ready_clone.1.notify_all();
                             }
@@ -1374,12 +1331,12 @@ impl HlsTranscodeSession {
     /// session bookkeeping (last served segment end ≈ playhead anchor).
     pub fn set_playhead_secs(&self, secs: f64) {
         if secs.is_finite() && secs > 0.0 {
-            self.playhead_secs.store(secs as u64, Ordering::Relaxed);
+            self.playhead_secs.store(secs.to_bits(), Ordering::Relaxed);
         }
     }
 
     pub fn playhead_secs(&self) -> f64 {
-        self.playhead_secs.load(Ordering::Relaxed) as f64
+        f64::from_bits(self.playhead_secs.load(Ordering::Relaxed))
     }
 
     /// Jellyfin/Plex-style throttling: suspend ffmpeg while it has encoded
@@ -1414,6 +1371,8 @@ impl HlsTranscodeSession {
             return;
         }
         let mut guard = self.child.lock();
+        // Segment delivery and the timer can both request a transition.
+        if self.suspended.load(Ordering::Relaxed) == want_suspended { return; }
         let Some(child) = guard.as_mut() else { return };
         match child.try_wait() {
             Ok(None) => {}
@@ -1468,7 +1427,9 @@ impl Drop for HlsTranscodeSession {
         if let Some(mut c) = self.child.lock().take() {
             // Resume first: killing a suspended process is fine on Windows
             // but SIGCONT-then-kill is the portable order on Unix.
-            let _ = suspend_child(&c, false);
+            if self.suspended.load(Ordering::Relaxed) {
+                let _ = suspend_child(&c, false);
+            }
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -1493,40 +1454,53 @@ pub fn segment_cache_dir(root: &Path, fingerprint: &str, height: u32, encoder: &
     root.join(format!("{safe_fp}_{height}p_{safe_enc}_{}", if accel { "a" } else { "s" }))
 }
 
-/// Prune oldest segment-cache dirs until total size fits the budget.
+/// Account for nested rendition folders without following symlinks.
+fn cache_size(dir: &Path) -> (u64, std::time::SystemTime) {
+    let (mut total, mut newest) = (0, std::time::UNIX_EPOCH);
+    let Ok(entries) = fs::read_dir(dir) else { return (total, newest) };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_symlink() { continue; }
+        if meta.is_dir() {
+            let (bytes, time) = cache_size(&entry.path());
+            total += bytes;
+            newest = newest.max(time);
+        } else {
+            total += meta.len();
+            newest = newest.max(meta.modified().unwrap_or(std::time::UNIX_EPOCH));
+        }
+    }
+    (total, newest)
+}
+
 pub fn prune_segment_cache(root: &Path, max_bytes: u64) {
+    prune_inactive_segments(root, max_bytes, &[]);
+}
+
+/// Live streams take precedence over the soft disk limit.
+pub fn prune_inactive_segments(root: &Path, max_bytes: u64, live: &[PathBuf]) {
+    prune_segments_unless(root, max_bytes, |path| live.iter().any(|p| p.starts_with(path)));
+}
+
+/// Check ownership immediately before eviction, including sessions started
+/// while walking the cache. No filesystem traversal holds the session lock.
+pub fn prune_segments_unless(root: &Path, max_bytes: u64, is_live: impl Fn(&Path) -> bool) {
     let Ok(entries) = fs::read_dir(root) else { return };
-    let mut dirs: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total: u64 = 0;
-    for e in entries.flatten() {
-        let path = e.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let (mut size, mut newest) = (0u64, std::time::UNIX_EPOCH);
-        if let Ok(iter) = fs::read_dir(&path) {
-            for f in iter.flatten() {
-                if let Ok(m) = f.metadata() {
-                    size += m.len();
-                    if let Ok(t) = m.modified() {
-                        if t > newest { newest = t; }
-                    }
-                }
-            }
-        }
-        total += size;
-        dirs.push((path, size, newest));
+    let mut total = 0;
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+        let path = entry.path();
+        let (bytes, newest) = cache_size(&path);
+        total += bytes;
+        dirs.push((newest, path, bytes));
     }
-    if total <= max_bytes {
-        return;
-    }
-    dirs.sort_by_key(|d| d.2);
-    for (path, size, _) in dirs {
-        if total <= max_bytes {
-            break;
+    dirs.sort_unstable();
+    for (_, path, bytes) in dirs {
+        if total <= max_bytes { break; }
+        if !is_live(&path) && fs::remove_dir_all(path).is_ok() {
+            total = total.saturating_sub(bytes);
         }
-        let _ = fs::remove_dir_all(&path);
-        total = total.saturating_sub(size);
     }
 }
 
@@ -1618,6 +1592,7 @@ mod tests {
             encoder_label: "NVIDIA (NVENC)".into(),
             reason: String::new(),
             selected_audio_idx: 0,
+            source_hdr: false,
             selected_subtitle_idx: None,
             burn_subtitles: false,
             burn_subtitle_background: false,
@@ -1651,6 +1626,17 @@ mod tests {
         assert_eq!(arg_after(&args, "-preset"), Some("p4"));
         assert_eq!(arg_after(&args, "-tune"), Some("hq"));
 
+        let mut down = plan.clone();
+        down.scale_plan = crate::color::ScalePlan::Down(720);
+        let cached = HlsCacheOptions { keep_segments: true, abr_ladder: false, ..Default::default() };
+        let build = |p: &CastPlan| build_ffmpeg_hls_args_with_cache(Path::new("in.mp4"), Path::new("out"), 0.0, p, &cached);
+        let gpu = build(&down);
+        assert_eq!(arg_after(&gpu, "-hwaccel_output_format"), Some("cuda"));
+        assert_eq!(arg_after(&gpu, "-vf"), Some("scale_cuda=-2:720:format=nv12"));
+        assert!(!gpu.iter().any(|a| a == "-pix_fmt"));
+        down.force_sdr = true;
+        assert!(!build(&down).iter().any(|a| a == "-hwaccel_output_format"));
+
         // 25fps PAL -> -g 50.
         plan.source_fps = 25.0;
         let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
@@ -1663,12 +1649,29 @@ mod tests {
         assert_eq!(arg_after(&args, "-b:v"), Some("6M"));
         assert!(!args.iter().any(|a| a == "-cq"), "CQ must not stack on capped VBR");
 
-        // libx264 fallback: veryfast, no zerolatency tune.
+        // Software fallback must not retain GPU flags or auto-size x264.
         plan.ffmpeg_encoder = "libx264";
         plan.capped = false;
         let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
-        assert_eq!(arg_after(&args, "-preset"), Some("veryfast"));
+        let expected = crate::cpu::CpuBudget::local().output_args(1080, None);
+        assert_eq!(arg_after(&args, "-preset"), Some(expected[1].as_str()));
+        assert!(!args.iter().any(|s| s == "-hwaccel" || s.contains("scale_cuda")));
+        assert!(args.windows(2).any(|w| w[0] == "-threads:v" && w[1] == expected[3]));
         assert!(!args.iter().any(|a| a == "zerolatency"));
+    }
+
+    #[test]
+    fn cpu_selection_is_explicit_or_automatic_without_a_gpu() {
+        let mut prefs = CastPreferences::default();
+        let mut caps = AvailableEncoders { x264: true, mf: true, ..Default::default() };
+        assert_eq!(select_video_encoder(&prefs, &caps).0, "libx264");
+        caps.nvenc = true;
+        assert_eq!(select_video_encoder(&prefs, &caps).0, "h264_nvenc");
+        prefs.preferred_encoder = "CPU".into();
+        assert_eq!(select_video_encoder(&prefs, &caps).0, "libx264");
+        prefs.preferred_encoder = "qsv".into();
+        prefs.force_software_encode = true;
+        assert_eq!(select_video_encoder(&prefs, &caps).0, "libx264");
     }
 
     #[test]
@@ -1694,6 +1697,7 @@ mod tests {
             encoder_label: "NVIDIA (NVENC)".into(),
             reason: String::new(),
             selected_audio_idx: 0,
+            source_hdr: false,
             selected_subtitle_idx: None,
             burn_subtitles: false,
             burn_subtitle_background: false,
@@ -1719,6 +1723,10 @@ mod tests {
         assert_eq!(arg_after(&args, "-g:0"), Some("48"));
         assert_eq!(arg_after(&args, "-hls_segment_type"), Some("fmp4"));
         assert!(args.iter().any(|a| a == "-var_stream_map"));
-        assert!(args.iter().any(|a| a.contains("seg_%05d.m4s")));
+        assert!(args.iter().any(|a| a.contains("seg_%v_%05d.m4s")));
+        assert!(args.last().unwrap().ends_with("%v.m3u8"));
+        assert!(args.iter().all(|a| !a.contains("{}")));
+        assert_eq!(arg_after(&args, "-g:5"), Some("48"));
+        assert!(arg_after(&args, "-var_stream_map").unwrap().contains("v:1,name:v720,agroup:audio"));
     }
 }

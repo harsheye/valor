@@ -6,7 +6,7 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     process::Command,
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::UNIX_EPOCH,
 };
 
@@ -53,7 +53,8 @@ pub struct SourceProbe {
     pub subtitle_tracks: Vec<CastTrackInfo>,
 }
 
-static PROBE_CACHE: OnceLock<Mutex<HashMap<(PathBuf, u64, u64), SourceProbe>>> = OnceLock::new();
+type ProbeCache = HashMap<(PathBuf, u64, u128), Arc<OnceLock<SourceProbe>>>;
+static PROBE_CACHE: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
 
 static BINARY_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
 
@@ -163,15 +164,26 @@ pub fn probe_media(path: &Path, fallback_duration: f64, fallback_tracks: &[CastT
     let mtime = meta
         .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
 
     let cache = PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = (path.to_path_buf(), size_bytes, mtime);
-    if let Some(cached) = cache.lock().get(&key).cloned() {
-        return cached;
-    }
+    // A detail request and playback commonly arrive together. Share one
+    // ffprobe run for this version of the file, without blocking other files.
+    let cell = {
+        let mut guard = cache.lock();
+        if guard.len() >= 256 && !guard.contains_key(&key) {
+            if let Some(old) = guard.iter().find(|(_, v)| v.get().is_some()).map(|(k, _)| k.clone()) {
+                guard.remove(&old);
+            }
+        }
+        guard.entry(key).or_default().clone()
+    };
+    cell.get_or_init(|| probe_uncached(path, size_bytes, fallback_duration, fallback_tracks)).clone()
+}
 
+fn probe_uncached(path: &Path, size_bytes: u64, fallback_duration: f64, fallback_tracks: &[CastTrackInfo]) -> SourceProbe {
     let mut probe = if let Some(ffprobe) = find_binary("ffprobe") {
         run_ffprobe(&ffprobe, path, size_bytes)
     } else {
@@ -209,13 +221,6 @@ pub fn probe_media(path: &Path, fallback_duration: f64, fallback_tracks: &[CastT
         ext_idx += 1;
     }
 
-    {
-        let mut guard = cache.lock();
-        if guard.len() > 256 {
-            guard.clear();
-        }
-        guard.insert(key, probe.clone());
-    }
     probe
 }
 

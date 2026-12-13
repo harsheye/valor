@@ -12,8 +12,7 @@
 //!    browser = no unless it advertises HLS-HDR, AirPlay to Apple TV = yes).
 //!  * HDR native + capable target  -> passthrough (DirectPlay / copy, keep
 //!    BT.2020 + 10-bit tagging so the TV does its own tonemapping — best).
-//!  * HDR native + SDR-only target -> tonemap to BT.709 SDR8 (bt2390 is the
-//!    broadcast-standard curve; `peak_nits` tunes the white point when known).
+//!  * HDR native + SDR-only target -> tonemap to BT.709 SDR8 using Hable.
 //!  * SDR target accepts VP9/AV1 etc via the usual transcode path.
 //!  * Scaling: downscale with a cheap filter; upscale ONLY when the target
 //!    panel is larger AND the gain is >1.25× (receiver-side scaling on a TV
@@ -123,21 +122,24 @@ pub fn decide_scale(
 /// Output is always BT.709 limited-range yuv420p8, tagged correctly, so
 /// dumb receivers don't crush blacks (the old chain missed range tagging).
 pub fn hdr_to_sdr_filter(peak_nits: u32) -> String {
-    let npl = if peak_nits >= 100 && peak_nits <= 10_000 {
-        peak_nits
-    } else {
-        1000
-    };
-    format!(
-        "zscale=t=linear:npl={npl},format=gbrpf32le,tonemap=tonemap=bt2390:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p,setsar=1"
-    )
+    tonemap_scaled(peak_nits, ScalePlan::Native)
 }
 
-/// Fast path when zscale/zimg is unavailable in the local ffmpeg build:
-/// ffmpeg's built-in tonemap is cheaper (no float round-trip) and looks
-/// ~95% as good for a cast target. Used as fallback only, never primary.
+/// Fuse downsizing and conversion into zscale so that the expensive float
+/// tone mapper processes the requested size, even for a 4K input.
+pub fn tonemap_scaled(peak_nits: u32, scale: ScalePlan) -> String {
+    let peak = if (100..=10000).contains(&peak_nits) { peak_nits as f64 / 100.0 } else { 10.0 };
+    let resize = match scale {
+        ScalePlan::Native => String::new(),
+        ScalePlan::Down(h) => format!("w=-2:h={h}:filter=bilinear:"),
+        ScalePlan::Up(h) => format!("w=-2:h={h}:filter=lanczos:"),
+    };
+    format!("zscale={resize}t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0:peak={peak},zscale=t=bt709:m=bt709:r=tv,format=yuv420p")
+}
+
+/// Approximate fallback for FFmpeg builds without zimg.
 pub fn hdr_to_sdr_filter_no_zimg() -> &'static str {
-    "tonemap=tonemap=bt2390:desat=0,format=yuv420p,colorspace=all=bt709:range=tv"
+    "format=gbrpf32le,tonemap=tonemap=hable:desat=0,scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709"
 }
 
 /// Decide whether this stream must be tonemapped to SDR.

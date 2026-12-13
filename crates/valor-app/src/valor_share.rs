@@ -1,3 +1,8 @@
+#[path = "share_runtime.rs"]
+mod runtime;
+#[path = "share_changes.rs"]
+pub(crate) mod changes;
+
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -113,6 +118,14 @@ pub struct ValorSession {
     pub authorized_rule_ids: Vec<String>,
     pub aead_key: [u8; 32],
     pub expires_at: i64,
+    catalog: Arc<Mutex<PeerCatalog>>,
+}
+
+#[derive(Default)]
+struct PeerCatalog {
+    revision: String,
+    versions: HashMap<String, (u64, String)>,
+    last_poll: Option<std::time::Instant>,
 }
 
 pub struct ShareHlsSession {
@@ -126,15 +139,51 @@ pub struct ShareHlsSession {
     pub started: std::time::Instant,
     /// True when this session is the multi-rendition ABR ladder (fMP4).
     pub abr: bool,
-    /// Last playhead anchor reported by segment serving (throttle input):
-    /// begin + segments served so far is approximated by encoded frontier
-    /// minus consumed... we track max segment end requested by clients.
-    pub last_served_end_secs: std::sync::atomic::AtomicU64,
+    pub last_access: std::time::Instant,
+    pub profile: String,
+    viewers: Viewers,
+    cpu: bool,
+    encoder: &'static str,
+    contexts: usize,
+    pace: runtime::Pace,
+}
+
+// A desktop sends its random viewer id on every stream open. Keep the
+// normal idle timeout for browsers and older peers that cannot signal a
+// switch. A viewer id is never used to authorize a media request.
+#[derive(Default)]
+struct Viewers {
+    desktop: std::collections::HashSet<u128>,
+    anonymous: bool,
+}
+
+impl Viewers {
+    fn join(&mut self, viewer: Option<u128>) {
+        if let Some(id) = viewer { self.desktop.insert(id); }
+        else { self.anonymous = true; }
+    }
+
+    fn abandoned(&self) -> bool {
+        !self.anonymous && self.desktop.is_empty()
+    }
+}
+
+const MAX_HLS_ENCODERS: usize = 6;
+const SHARE_WORKERS: usize = 12;
+
+fn detach_viewer(map: &mut HashMap<String, ShareHlsSession>, viewer: u128) {
+    for session in map.values_mut() {
+        session.viewers.desktop.remove(&viewer);
+    }
 }
 
 pub struct ValorShareSnapshot {
     pub settings: ValorShareSettings,
     pub items: Vec<MediaItem>,
+    index: HashMap<String, usize>,
+    revision: u64,
+    item_versions: HashMap<String, u64>,
+    counts: Mutex<Option<(String, usize, usize)>>,
     pub positions: HashMap<String, PlaybackPosition>,
     pub telemetry: HashMap<String, valor_core::models::MediaTelemetry>,
     pub thumb_dir: Option<PathBuf>,
@@ -142,6 +191,9 @@ pub struct ValorShareSnapshot {
     pub hmac_secret: [u8; 32],
     pub sync_rooms: HashMap<String, SyncPlayRoom>,
     pub pending_invites: Vec<SyncPlayInviteDto>,
+    stream_opens: Arc<AtomicUsize>,
+    cpu_pipes: Arc<AtomicUsize>,
+    archives: Arc<runtime::Archives>,
     pub active_streams: Arc<AtomicUsize>,
     pub bytes_sent: Arc<AtomicU64>,
     pub recent_clients: Arc<Mutex<HashMap<String, i64>>>,
@@ -151,6 +203,8 @@ pub struct ValorShareSnapshot {
     /// players get `.../stream/<fp>?t&quality` → redirect to
     /// `/api/valor/hls/<id>/master.m3u8`; segments are disk-cached.
     pub hls_sessions: Arc<Mutex<HashMap<String, ShareHlsSession>>>,
+    #[cfg(test)]
+    segment_dir: tempfile::TempDir,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -169,6 +223,10 @@ impl Default for ValorShareSnapshot {
         Self {
             settings: ValorShareSettings::default(),
             items: Vec::new(),
+            index: HashMap::new(),
+            revision: 0,
+            item_versions: HashMap::new(),
+            counts: Default::default(),
             positions: HashMap::new(),
             telemetry: HashMap::new(),
             thumb_dir: None,
@@ -176,12 +234,17 @@ impl Default for ValorShareSnapshot {
             hmac_secret,
             sync_rooms: HashMap::new(),
             pending_invites: Vec::new(),
+            stream_opens: Default::default(),
+            cpu_pipes: Default::default(),
+            archives: Default::default(),
             active_streams: Arc::new(AtomicUsize::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
             recent_clients: Arc::new(Mutex::new(HashMap::new())),
             rate_window: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             active_stream_detail: Arc::new(Mutex::new(None)),
             hls_sessions: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(test)]
+            segment_dir: tempfile::tempdir().unwrap(),
         }
     }
 }
@@ -232,26 +295,88 @@ impl ValorShareManager {
         positions: &HashMap<String, PlaybackPosition>,
         telemetry: &HashMap<String, valor_core::models::MediaTelemetry>,
     ) {
-        {
+        if !settings.enabled {
+            self.stop();
             let mut snap = self.snapshot.write();
+            if snap.settings.enabled {
+                snap.items.clear();
+                snap.index.clear();
+                snap.item_versions.clear();
+                snap.positions.clear();
+                snap.telemetry.clear();
+                snap.sessions.clear();
+                snap.revision = snap.revision.wrapping_add(1);
+            }
             snap.settings = settings.clone();
-            snap.items = items
-                .iter()
-                .filter(|it| {
-                    !it.is_missing
-                        && !it.file_path.starts_with("http://")
-                        && !it.file_path.starts_with("https://")
-                })
-                .cloned()
-                .collect();
-            snap.positions = positions.clone();
-            snap.telemetry = telemetry.clone();
+            return;
+        }
+        let local = items.iter().filter(|it| !it.is_missing
+            && !it.file_path.starts_with("http://") && !it.file_path.starts_with("https://"));
+        // A change to playback history should not clone every title, path
+        // and thumbnail in the library. Only local items affect the feed.
+        let same_catalog = {
+            let snap = self.snapshot.read();
+            snap.settings == *settings && snap.items.iter().eq(local.clone())
+        };
+        if same_catalog {
+            let changed = {
+                let snap = self.snapshot.read();
+                snap.index.keys().filter(|fp|
+                    snap.positions.get(*fp) != positions.get(*fp) ||
+                    snap.telemetry.get(*fp) != telemetry.get(*fp)
+                ).cloned().collect::<Vec<_>>()
+            };
+            if !changed.is_empty() {
+                let mut snap = self.snapshot.write();
+                let revision = snap.revision.wrapping_add(1);
+                for fp in changed {
+                    if let Some(value) = positions.get(&fp) {
+                        snap.positions.insert(fp.clone(), value.clone());
+                    } else {
+                        snap.positions.remove(&fp);
+                    }
+                    if let Some(value) = telemetry.get(&fp) {
+                        snap.telemetry.insert(fp.clone(), value.clone());
+                    } else {
+                        snap.telemetry.remove(&fp);
+                    }
+                    snap.item_versions.insert(fp, revision);
+                }
+                snap.revision = revision;
+            }
+        } else {
+            let items: Vec<_> = local.cloned().collect();
+            let index: HashMap<_, _> = items.iter().enumerate().map(|(i, item)| (item.fingerprint.clone(), i)).collect();
+            let positions: HashMap<_, _> = positions.iter().filter(|(fp, _)| index.contains_key(*fp))
+                .map(|(fp, v)| (fp.clone(), v.clone())).collect();
+            let telemetry: HashMap<_, _> = telemetry.iter().filter(|(fp, _)| index.contains_key(*fp))
+                .map(|(fp, v)| (fp.clone(), v.clone())).collect();
+            let snap = self.snapshot.read();
+            let revision = snap.revision.wrapping_add(1);
+            let config_changed = snap.settings != *settings;
+            let versions = items.iter().map(|it| {
+                let fp = &it.fingerprint;
+                let same = !config_changed && snap.index.get(fp).and_then(|&i| snap.items.get(i)) == Some(it)
+                    && snap.positions.get(fp) == positions.get(fp) && snap.telemetry.get(fp) == telemetry.get(fp);
+                let version = if same { snap.item_versions.get(fp).copied().unwrap_or(revision) } else { revision };
+                (fp.clone(), version)
+            }).collect();
+            drop(snap);
+            let mut snap = self.snapshot.write();
+            if snap.settings.rules != settings.rules { snap.sessions.clear(); }
+            snap.settings = settings.clone();
+            snap.revision = revision;
+            snap.index = index;
+            snap.item_versions = versions;
+            snap.items = items;
+            snap.positions = positions;
+            snap.telemetry = telemetry;
         }
 
         let now_unix = chrono::Utc::now().timestamp();
         let has_active_rule = settings.rules.iter().any(|r| r.is_active_at(now_unix));
         let has_sync_room = !self.snapshot.read().sync_rooms.is_empty();
-        if !settings.enabled || (!has_active_rule && !has_sync_room) {
+        if !has_active_rule && !has_sync_room {
             self.stop();
             return;
         }
@@ -267,6 +392,17 @@ impl ValorShareManager {
                 Ok(stop_flag) => {
                     self.shutdown = Some(stop_flag);
                     self.running_port = Some(desired_port);
+                    // Populate the same process-wide cache used by stream opens.
+                    // Explicit CPU preferences skip hardware initialization.
+                    if has_active_rule && settings.allow_transcoding {
+                        let prefs = share_prefs(settings, settings.max_stream_height);
+                        let _ = std::thread::Builder::new()
+                            .name("share-encoder-probe".into())
+                            .spawn(move || {
+                                valor_cast::transcode::encoders_for(&prefs);
+                            });
+                    }
+                    changes::announce(settings);
                     let urls = detect_local_lan_urls(desired_port);
                     self.listen_url = urls.first().cloned().or_else(|| {
                         let lan = detect_local_lan_ip();
@@ -284,7 +420,15 @@ impl ValorShareManager {
         }
     }
 
+    pub fn refresh_lan_urls(&mut self, interfaces: &[(std::net::Ipv4Addr, std::net::Ipv4Addr)]) {
+        if let Some(port) = self.running_port {
+            self.listen_urls = interfaces.iter().map(|(ip, _)| format!("http://{ip}:{port}")).collect();
+            self.listen_url = self.listen_urls.first().cloned();
+        }
+    }
+
     pub fn stop(&mut self) {
+        if self.running_port.is_some() { changes::announce(&self.snapshot.read().settings); }
         if let Some(flag) = self.shutdown.take() {
             flag.store(true, Ordering::SeqCst);
             if let Some(port) = self.running_port {
@@ -293,6 +437,13 @@ impl ValorShareManager {
                     Duration::from_millis(80),
                 );
             }
+        }
+        if self.running_port.is_some() {
+            let mut snap = self.snapshot.write();
+            snap.archives = Default::default();
+            let old = std::mem::take(&mut *snap.hls_sessions.lock());
+            drop(snap);
+            drop(old);
         }
         self.running_port = None;
         self.listen_url = None;
@@ -316,11 +467,6 @@ impl ValorShareManager {
     pub fn stats(&self) -> ValorShareStats {
         let now_unix = chrono::Utc::now().timestamp();
         let snap = self.snapshot.read();
-        let session_clients = snap
-            .sessions
-            .values()
-            .filter(|s| s.expires_at > now_unix)
-            .count();
         let recent_count = {
             let mut rc = snap.recent_clients.lock();
             rc.retain(|_, ts| now_unix - *ts <= 15);
@@ -340,7 +486,11 @@ impl ValorShareManager {
             }
         };
         let raw_active = snap.active_streams.load(Ordering::Relaxed);
-        let active_streams = if detail.is_some() { raw_active.max(1) } else { raw_active };
+        let viewers = snap.hls_sessions.lock().values()
+            .filter(|s| s.last_access.elapsed() < Duration::from_secs(15))
+            .map(|s| s.viewers.desktop.len() + usize::from(s.viewers.anonymous))
+            .sum::<usize>();
+        let active_streams = raw_active.max(viewers).max(usize::from(detail.is_some()));
         let bytes_now = snap.bytes_sent.load(Ordering::Relaxed);
         let mbps = {
             let mut w = snap.rate_window.lock();
@@ -363,7 +513,7 @@ impl ValorShareManager {
             }
         };
         ValorShareStats {
-            clients_connected: session_clients.max(recent_count),
+            clients_connected: recent_count,
             active_streams,
             bytes_sent: bytes_now,
             outgoing_mbps: mbps,
@@ -396,43 +546,42 @@ pub fn discover_valor_peers(
     self_instance_id: &str,
     self_port: u16,
 ) -> Vec<ValorDiscoveryReplyWithAddr> {
-    let mut found = Vec::new();
     let ifaces = valor_core::net::detect_all_local_lan_interfaces();
+    discover_on_interfaces(timeout, self_instance_id, self_port, &ifaces)
+}
+
+pub(crate) fn discover_on_interfaces(
+    timeout: Duration, self_instance_id: &str, self_port: u16,
+    ifaces: &[(std::net::Ipv4Addr, std::net::Ipv4Addr)],
+) -> Vec<ValorDiscoveryReplyWithAddr> {
+    let mut found = Vec::new();
     let local_ips: std::collections::HashSet<std::net::IpAddr> = ifaces
         .iter()
         .map(|(ip, _)| std::net::IpAddr::V4(*ip))
         .collect();
 
     let mut sockets: Vec<UdpSocket> = Vec::new();
-    let per_socket_timeout = Duration::from_millis(80);
-
-    for (ip, mask) in &ifaces {
+    let mut sent = std::collections::HashSet::new();
+    for (ip, mask) in ifaces {
+        let Some(bcast) = valor_core::net::directed_broadcast(*ip, *mask) else { continue };
+        if sent.contains(&(*ip, bcast)) { continue; }
         if let Ok(sock) = UdpSocket::bind(SocketAddr::from((*ip, 0))) {
             let _ = sock.set_broadcast(true);
-            let _ = sock.set_read_timeout(Some(per_socket_timeout));
-            if let Some(bcast) = valor_core::net::directed_broadcast(*ip, *mask) {
-                let _ = sock.send_to(VALOR_DISCOVER_MAGIC, (bcast, VALOR_DISCOVERY_PORT));
+            let _ = sock.set_nonblocking(true);
+            if sock.send_to(VALOR_DISCOVER_MAGIC, (bcast, VALOR_DISCOVERY_PORT)).is_ok() {
+                sent.insert((*ip,bcast));
             }
-            let _ = sock.send_to(
-                VALOR_DISCOVER_MAGIC,
-                SocketAddr::from(([255, 255, 255, 255], VALOR_DISCOVERY_PORT)),
-            );
             sockets.push(sock);
         }
     }
 
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        let _ = sock.set_broadcast(true);
-        let _ = sock.set_read_timeout(Some(per_socket_timeout));
-        let _ = sock.send_to(
-            VALOR_DISCOVER_MAGIC,
-            SocketAddr::from(([255, 255, 255, 255], VALOR_DISCOVERY_PORT)),
-        );
-        let _ = sock.send_to(
-            VALOR_DISCOVER_MAGIC,
-            SocketAddr::from(([127, 0, 0, 1], VALOR_DISCOVERY_PORT)),
-        );
-        sockets.push(sock);
+    if sent.is_empty() {
+        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
+            let _ = sock.set_broadcast(true);
+            let _ = sock.set_nonblocking(true);
+            let _ = sock.send_to(VALOR_DISCOVER_MAGIC, SocketAddr::from(([255,255,255,255], VALOR_DISCOVERY_PORT)));
+            sockets.push(sock);
+        }
     }
 
     if sockets.is_empty() {
@@ -446,7 +595,8 @@ pub fn discover_valor_peers(
     while std::time::Instant::now() < deadline {
         let mut any_received = false;
         for sock in &sockets {
-            while let Ok((n, src)) = sock.recv_from(&mut buf) {
+            for _ in 0..32 {
+                let Ok((n, src)) = sock.recv_from(&mut buf) else { break };
                 any_received = true;
                 if let Ok(reply) = serde_json::from_slice::<ValorDiscoveryReply>(&buf[..n]) {
                     let is_self_id = !self_instance_id.is_empty()
@@ -473,8 +623,8 @@ pub fn discover_valor_peers(
                 }
             }
         }
-        if !any_received && std::time::Instant::now() >= deadline {
-            break;
+        if !any_received {
+            std::thread::sleep(Duration::from_millis(15).min(deadline.saturating_duration_since(std::time::Instant::now())));
         }
     }
     found
@@ -494,33 +644,69 @@ fn start_share_server(
     snapshot: Arc<RwLock<ValorShareSnapshot>>,
     handshakes: HandshakeStore,
 ) -> Result<Arc<AtomicBool>, String> {
-    let listener = TcpListener::bind(("0.0.0.0", port))
+    let host = if cfg!(test) { "127.0.0.1" } else { "0.0.0.0" };
+    let listener = TcpListener::bind((host, port))
         .map_err(|e| format!("Could not bind Valor Share Server on port {port}: {e}"))?;
-    let _ = listener.set_nonblocking(true);
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let flag_http = Arc::clone(&shutdown);
     let snap_http = Arc::clone(&snapshot);
     let hs_http = Arc::clone(&handshakes);
+    let changes_tx = changes::start(snapshot.clone(), shutdown.clone());
     std::thread::Builder::new()
         .name("valor-share-http".into())
         .spawn(move || {
-            while !flag_http.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _addr)) => {
-                        let snap = Arc::clone(&snap_http);
-                        let hs = Arc::clone(&hs_http);
-                        std::thread::spawn(move || handle_http_client(stream, snap, hs));
-                    }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(35));
-                    }
-                    Err(_) => break,
-                }
-            }
+            valor_core::net::serve_tcp(listener, flag_http, SHARE_WORKERS, move |stream| {
+                handle_http_client(stream, snap_http.clone(), hs_http.clone(), &changes_tx)
+            });
         })
         .map_err(|e| format!("Failed to spawn HTTP server thread: {e}"))?;
 
+    let stopping = shutdown.clone();
+    let sessions = snapshot.read().hls_sessions.clone();
+    let archives = snapshot.read().archives.clone();
+    let cleanup = snapshot.clone();
+    let root = share_segment_cache_root(&snapshot);
+    std::thread::spawn(move || {
+        let mut ticks = 0;
+        while !stopping.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_secs(1));
+            if stopping.load(Ordering::Acquire) { break; }
+            ticks += 1;
+            if ticks % 60 == 0 && !cleanup.read().sessions.is_empty() {
+                expire_peer_catalogs(&mut cleanup.write(), chrono::Utc::now().timestamp());
+            }
+            let mut expired = Vec::new();
+            let has_sessions = {
+                let mut map = sessions.lock();
+                let now = std::time::Instant::now();
+                for session in map.values_mut() {
+                    session.handle.apply_throttle();
+                    let p = session.handle.progress.lock();
+                    session.pace.sample(now, p.encoded_upto_secs - session.begin_secs, p.finished || p.throttled);
+                }
+                let idle: Vec<_> = map.iter().filter(|(_, s)| {
+                    let timeout = if s.handle.progress.lock().finished { 600 }
+                        else if s.viewers.abandoned() { 5 }
+                        else if !s.handle.is_alive() { 0 }
+                        else { 180 };
+                    s.last_access.elapsed() >= Duration::from_secs(timeout) && Arc::strong_count(&s.handle) == 1
+                }).map(|(id, _)| id.clone()).collect();
+                for id in idle { expired.push(map.remove(&id)); }
+                !map.is_empty()
+            };
+            let prune = !expired.is_empty() || ticks == 1 || (ticks % 60 == 0 && has_sessions);
+            for session in expired.iter().flatten() { archives.remember(session); }
+            drop(expired);
+            if prune {
+                valor_cast::transcode::prune_segments_unless(&root, 4 * 1024 * 1024 * 1024, |dir| {
+                    sessions.lock().values().any(|s| s.dir == dir)
+                });
+            }
+        }
+    });
+
+    #[cfg(not(test))]
     if let Ok(udp) = UdpSocket::bind(("0.0.0.0", VALOR_DISCOVERY_PORT)) {
         let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
         let flag_udp = Arc::clone(&shutdown);
@@ -536,8 +722,7 @@ fn start_share_server(
                             let now = chrono::Utc::now().timestamp();
                             let has_active_rule = snap.settings.rules.iter().any(|r| r.is_active_at(now));
                             if snap.settings.enabled && !snap.settings.private_sharing && has_active_rule {
-                                let open_count = count_items_by_mode(&snap, now, "open");
-                                let protected_count = count_items_by_mode(&snap, now, "password");
+                                let (open_count, protected_count) = share_counts(&snap, now);
                                 let reply = ValorDiscoveryReply {
                                     instance_id: snap.settings.instance_id.clone(),
                                     name: snap.settings.server_name.clone(),
@@ -713,6 +898,36 @@ pub fn credentials_match_rule(rule: &ValorShareRule, creds: Option<&(String, Str
     }
 }
 
+fn expire_peer_catalogs(snap: &mut ValorShareSnapshot, now_unix: i64) {
+    snap.sessions.retain(|_, s| {
+        if s.expires_at <= now_unix { return false; }
+        let mut history = s.catalog.lock();
+        if history.last_poll.is_some_and(|last| last.elapsed() > Duration::from_secs(300)) {
+            *history = PeerCatalog::default();
+        }
+        true
+    });
+}
+
+fn catalog_revision(snap: &ValorShareSnapshot, now: i64) -> String {
+    // Time-based rules can change visibility without a settings write.
+    let active: String = snap.settings.rules.iter()
+        .map(|r| if r.is_active_at(now) { '1' } else { '0' }).collect();
+    format!("{}-{active}", snap.revision)
+}
+
+fn share_counts(snap: &ValorShareSnapshot, now: i64) -> (usize, usize) {
+    let key = catalog_revision(snap, now);
+    let mut counts = snap.counts.lock();
+    if let Some((cached, open, protected)) = &*counts {
+        if *cached == key { return (*open, *protected); }
+    }
+    let open = count_items_by_mode(snap, now, "open");
+    let protected = count_items_by_mode(snap, now, "password");
+    *counts = Some((key, open, protected));
+    (open, protected)
+}
+
 fn count_items_by_mode(snap: &ValorShareSnapshot, now_unix: i64, access_mode: &str) -> usize {
     let active_rules: Vec<&ValorShareRule> = snap
         .settings
@@ -745,6 +960,21 @@ pub fn authorized_items_for_session<'a>(
     creds: Option<&(String, String)>,
     stream_auth: Option<(&str, &str)>,
 ) -> Vec<(&'a MediaItem, &'a ValorShareRule)> {
+    authorized_matches(snap, now_unix, session_tok, creds, stream_auth, &snap.items)
+}
+
+fn authorized_item<'a>(snap: &'a ValorShareSnapshot, now: i64, auth: &ParsedAuth, fp: &str)
+    -> Option<(&'a MediaItem, &'a ValorShareRule)> {
+    let item = snap.items.get(*snap.index.get(fp)?)?;
+    let stream_auth = auth.stream_st.as_deref().map(|st| (fp, st));
+    authorized_matches(snap, now, auth.session_token.as_deref(), auth.creds.as_ref(),
+        stream_auth, std::slice::from_ref(item)).into_iter().next()
+}
+
+fn authorized_matches<'a>(
+    snap: &'a ValorShareSnapshot, now_unix: i64, session_tok: Option<&str>,
+    creds: Option<&(String, String)>, stream_auth: Option<(&str, &str)>, items: &'a [MediaItem],
+) -> Vec<(&'a MediaItem, &'a ValorShareRule)> {
     let sess_rule_ids: Vec<String> = session_tok
         .and_then(|t| snap.sessions.get(t))
         .filter(|s| now_unix < s.expires_at)
@@ -765,7 +995,7 @@ pub fn authorized_items_for_session<'a>(
     }
 
     let mut out = Vec::new();
-    for it in &snap.items {
+    for it in items {
         let mut best_spec: Option<(u8, usize)> = None;
         let mut winning: Vec<&ValorShareRule> = Vec::new();
         for &r in &active_rules {
@@ -936,6 +1166,7 @@ fn handle_http_client(
     mut stream: TcpStream,
     snapshot: Arc<RwLock<ValorShareSnapshot>>,
     handshakes: HandshakeStore,
+    changes_tx: &changes::Sender,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -1015,6 +1246,11 @@ fn handle_http_client(
 
     let now_unix = chrono::Utc::now().timestamp();
 
+    if method == "GET" && path_only == "/api/valor/changes" {
+        changes::subscribe(stream, &snapshot, changes_tx, &headers, &query, now_unix);
+        return;
+    }
+
     if method == "GET" && path_only == "/api/valor/handshake" {
         let rng = SystemRandom::new();
         let Ok(priv_key) = agreement::EphemeralPrivateKey::generate(&agreement::X25519, &rng) else {
@@ -1035,10 +1271,17 @@ fn handle_http_client(
             }
             hs.insert(key_id.clone(), (priv_key, now_unix + 120));
         }
+        let (device_id, name) = {
+            let snap = snapshot.read();
+            (snap.settings.instance_id.clone(), snap.settings.server_name.clone())
+        };
         write_json_gz(
             &mut stream,
             "200 OK",
             &serde_json::json!({
+                "device_id": device_id,
+                "name": name,
+                "changes_v1": true,
                 "key_id": key_id,
                 "server_pubkey": server_pubkey,
                 "cipher": "X25519+HKDF-SHA256+ChaCha20-Poly1305",
@@ -1050,15 +1293,17 @@ fn handle_http_client(
 
     if method == "GET" && path_only == "/api/valor/info" {
         let snap = snapshot.read();
+        let (open_count, protected_count) = share_counts(&snap, now_unix);
         let info = serde_json::json!({
             "device_id": snap.settings.instance_id,
             "name": snap.settings.server_name,
             "version": "1.1.0",
             "cipher": "X25519+HKDF-SHA256+ChaCha20-Poly1305+PBKDF2",
             "port": snap.settings.port,
-            "open_count": count_items_by_mode(&snap, now_unix, "open"),
-            "protected_count": count_items_by_mode(&snap, now_unix, "password"),
+            "open_count": open_count,
+            "protected_count": protected_count,
         });
+        drop(snap);
         write_json_gz(&mut stream, "200 OK", &info, client_accepts_gzip);
         return;
     }
@@ -1146,15 +1391,12 @@ fn handle_http_client(
             (req.username, req.password)
         };
 
-        let mut snap = snapshot.write();
-        let has_pwd_rules = snap
-            .settings
-            .rules
+        // Password verification can be slow. Allow concurrent segment reads.
+        let rules = snapshot.read().settings.rules.clone();
+        let has_pwd_rules = rules
             .iter()
             .any(|r| r.is_active_at(now_unix) && r.access_mode == "password");
-        let matched_rule_ids: Vec<String> = snap
-            .settings
-            .rules
+        let matched_rule_ids: Vec<String> = rules
             .iter()
             .filter(|r| {
                 r.is_active_at(now_unix)
@@ -1163,10 +1405,8 @@ fn handle_http_client(
             })
             .map(|r| r.id.clone())
             .collect();
-        let pwd_matched = snap.settings.rules.iter().any(|r| {
-            r.is_active_at(now_unix)
-                && r.access_mode == "password"
-                && credentials_match_rule(r, Some(&creds))
+        let pwd_matched = rules.iter().any(|r| {
+            r.access_mode == "password" && matched_rule_ids.contains(&r.id)
         });
 
         if has_pwd_rules && !pwd_matched && (!creds.0.is_empty() || !creds.1.is_empty()) {
@@ -1187,11 +1427,17 @@ fn handle_http_client(
             AUTH_FAILURES.lock().remove(&peer_ip);
         }
         if has_pwd_rules && creds.0.is_empty() && creds.1.is_empty() {
-            let open_cnt = count_items_by_mode(&snap, now_unix, "open");
+            let open_cnt = share_counts(&snapshot.read(), now_unix).0;
             if open_cnt == 0 {
                 write_simple(&mut stream, "401 Unauthorized", "application/json", b"{\"error\":\"Password required\"}");
                 return;
             }
+        }
+        let mut snap = snapshot.write();
+        if snap.settings.rules != rules || !snap.settings.enabled {
+            drop(snap);
+            write_simple(&mut stream, "409 Conflict", "text/plain", b"Share changed, retry");
+            return;
         }
         let raw_tok = generate_random_hex(24);
         let hmac_k = hmac::Key::new(hmac::HMAC_SHA256, &snap.hmac_secret);
@@ -1203,26 +1449,31 @@ fn handle_http_client(
             let _ = SystemRandom::new().fill(&mut k);
             k
         });
-        snap.sessions.retain(|_, s| s.expires_at > now_unix);
+        expire_peer_catalogs(&mut snap, now_unix);
         snap.sessions.insert(
             token.clone(),
             ValorSession {
                 authorized_rule_ids: matched_rule_ids,
                 aead_key: session_aead,
                 expires_at: now_unix + 12 * 3600,
+                catalog: Default::default(),
             },
         );
+        drop(snap);
+        let snap = snapshot.read();
         let unlocked = authorized_items_for_session(
             &snap,
             now_unix,
             Some(&token),
-            Some(&creds),
+            None,
             None,
         )
         .len();
+        let server_name = snap.settings.server_name.clone();
+        drop(snap);
         let plain_payload = serde_json::json!({
             "token": token,
-            "server_name": snap.settings.server_name,
+            "server_name": server_name,
             "unlocked_count": unlocked,
             "cipher": "X25519+HKDF-SHA256+ChaCha20-Poly1305",
         });
@@ -1251,13 +1502,42 @@ fn handle_http_client(
     if method == "GET" && path_only == "/api/valor/items" {
         let snap = snapshot.read();
         let parsed_auth = extract_request_credentials(&headers, &query, &snap, now_unix);
-        let authorized = authorized_items_for_session(
-            &snap,
-            now_unix,
-            parsed_auth.session_token.as_deref(),
-            parsed_auth.creds.as_ref(),
-            None,
-        );
+        let session = parsed_auth.session_token.as_deref().and_then(|t| snap.sessions.get(t))
+            .filter(|s| s.expires_at > now_unix).cloned();
+        if session.is_none() && headers.contains_key("x-valor-delta") {
+            drop(snap);
+            write_simple(&mut stream, "401 Unauthorized", "application/json", br#"{"error":"Session expired"}"#);
+            return;
+        }
+        let revision = catalog_revision(&snap, now_unix);
+        let since = query.get("since").map(String::as_str);
+        // Only incremental clients need a per-session list of visible files.
+        let mut history = session.as_ref().filter(|_| headers.contains_key("x-valor-delta") || since.is_some())
+            .map(|s| s.catalog.lock());
+        if let Some(h) = history.as_mut() { h.last_poll = Some(std::time::Instant::now()); }
+        let delta = history.as_ref().is_some_and(|h| !h.revision.is_empty() && Some(h.revision.as_str()) == since);
+        let unchanged = delta && since == Some(revision.as_str());
+        let mut removed = Vec::new();
+        let mut authorized = if unchanged { Vec::new() } else {
+            authorized_items_for_session(&snap, now_unix, parsed_auth.session_token.as_deref(),
+                parsed_auth.creds.as_ref(), None)
+        };
+        if let Some(previous) = history.as_mut().filter(|_| !unchanged) {
+            let mut versions = HashMap::with_capacity(authorized.len());
+            authorized.retain(|(it, rule)| {
+                let version = (snap.item_versions.get(&it.fingerprint).copied().unwrap_or(0), rule.id.clone());
+                let changed = previous.versions.get(&it.fingerprint) != Some(&version);
+                versions.insert(it.fingerprint.clone(), version);
+                !delta || changed
+            });
+            if delta {
+                removed.extend(previous.versions.keys().filter(|fp| !versions.contains_key(*fp)).cloned());
+            }
+            previous.versions = versions;
+            previous.revision = revision.clone();
+        }
+        drop(history);
+        let limit = transcode_limit(&snap.settings);
 
         let list: Vec<ValorRemoteItemDto> = authorized
             .into_iter()
@@ -1282,14 +1562,9 @@ fn handle_http_client(
                 };
                 let tele = snap.telemetry.get(&it.fingerprint);
                 let tmdb_id = tele.and_then(|t| t.tmdb_id).or_else(|| parsed.tmdb_id.map(|n| n as u64));
-                let ladder = quality_ladder_for_height(it.height, snap.settings.allow_transcoding);
-                let stream_path = format!("/api/valor/stream/{}{}", it.fingerprint, st_tok);
-                let hls_path = if snap.settings.allow_transcoding {
-                    // stream_path already carries ?st=... for password
-                    // rules; append quality with the right separator.
-                    let sep = if stream_path.contains('?') { '&' } else { '?' };
-                    Some(format!("{stream_path}{sep}quality=auto"))
-                } else { None };
+                let ladder = share_quality_ladder(it.height, limit);
+                let stream_path = share_stream_path(&it.fingerprint, &st_tok, it.height, limit);
+                let hls_path = (limit > 0).then(|| format!("{stream_path}&quality=auto"));
                 ValorRemoteItemDto {
                     fingerprint: it.fingerprint.clone(),
                     title: it.title.clone(),
@@ -1337,34 +1612,40 @@ fn handle_http_client(
             })
             .collect();
 
-        let catalog_json = serde_json::json!({
-            "server_name": snap.settings.server_name,
-            "items": list,
-        });
+        let name = snap.settings.server_name.clone();
+        drop(snap);
+        #[derive(Serialize)]
+        struct Catalog {
+            server_name: String,
+            items: Vec<ValorRemoteItemDto>,
+            revision: String,
+            delta: bool,
+            removed: Vec<String>,
+            unchanged: bool,
+        }
+        let catalog = Catalog { server_name: name, items: list, revision, delta, removed, unchanged };
+        let Ok(bytes) = serde_json::to_vec(&catalog) else {
+            write_simple(&mut stream, "500 Internal Server Error", "text/plain", b"Catalog unavailable");
+            return;
+        };
         if headers.get("x-valor-enc").is_some_and(|v| v.contains("chacha20")) {
-            if let Some(sess_tok) = parsed_auth.session_token.as_deref() {
-                if let Some(sess) = snap.sessions.get(sess_tok) {
-                    if let Ok(pt_bytes) = serde_json::to_vec(&catalog_json) {
-                        if let Ok((nonce, ciphertext)) =
-                            aead_seal(&sess.aead_key, b"valor-items-v1", &pt_bytes)
-                        {
-                            write_json_gz(
-                                &mut stream,
-                                "200 OK",
-                                &serde_json::json!({
-                                    "encrypted": true,
-                                    "nonce": nonce,
-                                    "ciphertext": ciphertext,
-                                }),
-                                client_accepts_gzip,
-                            );
-                            return;
-                        }
-                    }
+            if let Some(sess) = session {
+                // Compress repetitive metadata before encryption. The negotiated
+                // format is authenticated separately from the original v1 payload.
+                let pack = headers.get("x-valor-pack").is_some_and(|v| v == "gzip") && bytes.len() >= 1024;
+                let (payload, packed) = if pack { gzip_request_body(&bytes) } else { (bytes, false) };
+                let aad: &[u8] = if packed { b"valor-items-gzip-v1" } else { b"valor-items-v1" };
+                if let Ok((nonce, ciphertext)) = aead_seal(&sess.aead_key, aad, &payload) {
+                    write_json_gz(&mut stream, "200 OK", &serde_json::json!({
+                        "encrypted": true, "nonce": nonce, "ciphertext": ciphertext, "packed": packed,
+                    }), client_accepts_gzip && !packed);
+                } else {
+                    write_simple(&mut stream, "500 Internal Server Error", "text/plain", b"Catalog unavailable");
                 }
+                return;
             }
         }
-        write_json_gz(&mut stream, "200 OK", &catalog_json, client_accepts_gzip);
+        write_simple_gz(&mut stream, "200 OK", "application/json", &bytes, client_accepts_gzip);
         return;
     }
 
@@ -1377,18 +1658,17 @@ fn handle_http_client(
         let found = {
             let snap = snapshot.read();
             let parsed_auth = extract_request_credentials(&headers, &query, &snap, now_unix);
-            let stream_auth = parsed_auth.stream_st.as_deref().map(|st| (fp.as_str(), st));
-            authorized_items_for_session(&snap, now_unix, parsed_auth.session_token.as_deref(), parsed_auth.creds.as_ref(), stream_auth)
-                .into_iter()
-                .find(|(it, _)| it.fingerprint == fp)
-                .map(|(it, rule)| {
-                    let secret = snap.hmac_secret;
-                    let allow = snap.settings.allow_transcoding;
-                    build_detail_json(&secret, &snap, it, rule, now_unix, allow)
-                })
+            authorized_item(&snap, now_unix, &parsed_auth, &fp)
+                .map(|(it, rule)| (snap.hmac_secret, snap.settings.clone(), it.clone(), rule.clone(),
+                    snap.telemetry.get(&fp).cloned(), snap.positions.get(&fp).cloned()))
         };
         match found {
-            Some(payload) => write_json_gz(&mut stream, "200 OK", &payload, client_accepts_gzip),
+            Some((secret, settings, item, rule, tele, pos)) => {
+                // ffprobe can wait for a sleeping disk. Release the catalog
+                // lock before any filesystem access or response writes.
+                let payload = build_detail_json(&secret, &settings, &item, &rule, now_unix, tele.as_ref(), pos.as_ref());
+                write_json_gz(&mut stream, "200 OK", &payload, client_accepts_gzip);
+            }
             None => write_simple(&mut stream, "404 Not Found", "application/json", b"{\"error\":\"Not found or not authorized\"}"),
         }
         return;
@@ -1403,22 +1683,22 @@ fn handle_http_client(
         let target_info = {
             let snap = snapshot.read();
             let parsed_auth = extract_request_credentials(&headers, &query, &snap, now_unix);
-            let stream_auth = parsed_auth.stream_st.as_deref().map(|st| (fp.as_str(), st));
-            authorized_items_for_session(
-                &snap,
-                now_unix,
-                parsed_auth.session_token.as_deref(),
-                parsed_auth.creds.as_ref(),
-                stream_auth,
-            )
-            .into_iter()
-            .find(|(it, _)| it.fingerprint == fp)
+            authorized_item(&snap, now_unix, &parsed_auth, &fp)
             .map(|(it, _)| (PathBuf::from(&it.file_path), it.title.clone(), it.height, snap.settings.clone()))
         };
         let Some((file_path, media_title, src_height, share_cfg)) = target_info else {
             write_simple(&mut stream, "403 Forbidden", "text/plain", b"Unauthorized or expired share");
             return;
         };
+        // Leave workers available for playlist, segment and control requests,
+        // even if multiple opens are waiting for the same cold encoder.
+        let opens = snapshot.read().stream_opens.clone();
+        let Some(_open) = StreamCounterGuard::try_enter(&opens, SHARE_WORKERS - 3) else {
+            write_simple(&mut stream, "503 Service Unavailable", "text/plain", b"Stream capacity reached");
+            return;
+        };
+        let viewer = query.get("viewer").filter(|s| s.len() == 32)
+            .and_then(|s| u128::from_str_radix(s, 16).ok()).filter(|&id| id != 0);
         let peer_ip = stream
             .peer_addr()
             .map(|a| a.ip().to_string())
@@ -1443,10 +1723,19 @@ fn handle_http_client(
             )
         };
         recent_clients.lock().insert(peer_ip.clone(), now_unix);
-        if method == "GET" && share_cfg.allow_transcoding {
-            if let Some(mut target_h) = resolve_transcode_height(quality, src_height, bw_kbps) {
-                if share_cfg.max_stream_height > 0 {
-                    target_h = target_h.min(share_cfg.max_stream_height);
+        if method == "GET" && transcode_limit(&share_cfg) > 0 && !quality.eq_ignore_ascii_case("original") {
+            let src_height = src_height.filter(|h| *h > 0).or_else(|| {
+                valor_cast::probe_media(&file_path, 0.0, &[]).video.map(|v| v.height).filter(|h| *h > 0)
+            });
+            let explicit = query.get("rung").filter(|_| quality.eq_ignore_ascii_case("auto"))
+                .and_then(|s| s.parse::<u32>().ok()).filter(|h| matches!(h, 360 | 480 | 720 | 1080) || Some(*h) == src_height);
+            let target = explicit.or_else(|| resolve_transcode_height(quality, None, bw_kbps))
+                .map(|h| if share_cfg.max_stream_height > 0 { h.min(share_cfg.max_stream_height) } else { h })
+                .filter(|h| src_height.filter(|src| *src > 0).is_none_or(|src| *h < src));
+            if let Some(target_h) = target {
+                let mut share_cfg = share_cfg;
+                if quality.eq_ignore_ascii_case("auto") {
+                    share_cfg.max_stream_bitrate_mbps = auto_video_cap(target_h, share_cfg.max_stream_bitrate_mbps);
                 }
                 *stream_detail.lock() = Some((
                     media_title.clone(),
@@ -1459,24 +1748,34 @@ fn handle_http_client(
                 // segments survive for replay). The legacy Matroska pipe
                 // remains as fallback when session start fails.
                 if share_cfg.stream_method != "pipe" {
-                    if serve_hls_transcoded(
-                        &mut stream,
+                    let start_hls = |stream: &mut TcpStream, cfg: &ValorShareSettings| serve_hls_transcoded(
+                        stream,
                         &snapshot,
                         &fp,
                         &media_title,
                         &file_path,
                         target_h,
                         start_secs,
-                        &share_cfg,
+                        cfg,
                         want_audio,
                         want_sub,
-                    ) {
-                        return;
+                        quality.eq_ignore_ascii_case("auto") && !query.contains_key("desktop"),
+                        viewer,
+                    );
+                    if start_hls(&mut stream, &share_cfg) { return; }
+                    let prefs = share_prefs(&share_cfg, target_h);
+                    let available = valor_cast::transcode::encoders_for(&prefs);
+                    if available.x264 && valor_cast::transcode::select_video_encoder(&prefs, &available).0 != "libx264" {
+                        share_cfg.stream_encoder = "software".to_owned();
+                        tracing::warn!("Retrying HLS using software encoding");
+                        if start_hls(&mut stream, &share_cfg) { return; }
                     }
-                    tracing::warn!("HLS share session start failed for {fp}; falling back to pipe transcode");
+                    tracing::warn!("HLS startup failed for {fp}, falling back to pipe");
                 }
+                if let Some(id) = viewer { detach_viewer(&mut snapshot.read().hls_sessions.lock(), id); }
                 if serve_transcoded_stream(
                     &mut stream,
+                    &snapshot,
                     &file_path,
                     target_h,
                     start_secs,
@@ -1487,6 +1786,9 @@ fn handle_http_client(
                     return;
                 }
             }
+        }
+        if method == "GET" {
+            if let Some(id) = viewer { detach_viewer(&mut snapshot.read().hls_sessions.lock(), id); }
         }
         // Original / direct play with a resume offset: a 302 to the same
         // stream URL without `t` (and without `quality`, which would
@@ -1533,9 +1835,10 @@ fn handle_http_client(
         // file_part keeps the FULL remainder (not split_once) so ABR nested
         // paths like "v720/seg_00001.m4s" survive intact.
         if let Some((sid, file_part)) = rest.split_once('/') {
-            let _ = file_part;
             let range_hdr = headers.get("range").map(|s| s.as_str());
-            if serve_share_hls_file(&mut stream, &snapshot, sid, &rest[sid.len() + 1..], method == "HEAD", range_hdr, client_accepts_gzip) {
+            let offset = query.get("offset").and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
+            if serve_share_hls_file(&mut stream, &snapshot, sid, file_part, method == "HEAD", range_hdr, client_accepts_gzip, offset) {
                 return;
             }
         }
@@ -1548,16 +1851,7 @@ fn handle_http_client(
         let thumb_path = {
             let snap = snapshot.read();
             let parsed_auth = extract_request_credentials(&headers, &query, &snap, now_unix);
-            let stream_auth = parsed_auth.stream_st.as_deref().map(|st| (fp.as_str(), st));
-            let allowed = authorized_items_for_session(
-                &snap,
-                now_unix,
-                parsed_auth.session_token.as_deref(),
-                parsed_auth.creds.as_ref(),
-                stream_auth,
-            )
-            .into_iter()
-            .any(|(it, _)| it.fingerprint == fp);
+            let allowed = authorized_item(&snap, now_unix, &parsed_auth, &fp).is_some();
             if allowed {
                 snap.thumb_dir
                     .as_ref()
@@ -1680,10 +1974,6 @@ fn handle_http_client(
     write_simple(&mut stream, "404 Not Found", "text/plain", b"Not found");
 }
 
-fn write_json<T: Serialize>(stream: &mut TcpStream, status: &str, payload: &T) {
-    write_json_gz(stream, status, payload, false);
-}
-
 fn write_json_gz<T: Serialize>(stream: &mut TcpStream, status: &str, payload: &T, accept_gzip: bool) {
     if let Ok(bytes) = serde_json::to_vec(payload) {
         write_simple_gz(stream, status, "application/json", &bytes, accept_gzip);
@@ -1727,7 +2017,7 @@ pub(crate) fn maybe_gzip(
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use std::io::Write as _;
-        let mut enc = GzEncoder::new(Vec::with_capacity(body.len() / 3), Compression::best());
+        let mut enc = GzEncoder::new(Vec::with_capacity(body.len() / 3), Compression::fast());
         if enc.write_all(body).is_ok() {
             if let Ok(out) = enc.finish() {
                 if out.len() < body.len() {
@@ -1754,13 +2044,7 @@ fn write_simple_gz(
     accept_gzip: bool,
 ) {
     let (payload, gzipped) = maybe_gzip(body, content_type, accept_gzip);
-    let cache = if content_type.contains("mpegurl") {
-        "Cache-Control: public, max-age=4\r\n"
-    } else if content_type.contains("json") {
-        "Cache-Control: no-store\r\n"
-    } else {
-        "Cache-Control: no-store\r\n"
-    };
+    let cache = "Cache-Control: no-store\r\n";
     let encoding = if gzipped { "Content-Encoding: gzip\r\n" } else { "" };
     let vary = if accept_gzip && is_compressible_type(content_type) {
         "Vary: Accept-Encoding\r\n"
@@ -1780,14 +2064,13 @@ fn write_simple_gz(
 /// Decompress a gzipped request/response body. Returns None on any
 /// error (caller falls back to the raw bytes).
 pub(crate) fn gunzip_body(body: &[u8]) -> Option<Vec<u8>> {
-    use flate2::read::GzDecoder;
-    use std::io::Read as _;
-    let mut dec = GzDecoder::new(body);
-    let mut out = Vec::with_capacity(body.len().saturating_mul(3));
-    // Cap output to avoid zip-bomb style blowups from untrusted peers.
-    let mut limited = dec.take(8 * 1024 * 1024);
-    limited.read_to_end(&mut out).ok()?;
-    Some(out)
+    gunzip_limited(body, 8 * 1024 * 1024)
+}
+
+pub(crate) fn gunzip_limited(body: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut decoded = Vec::with_capacity(body.len().min(1024 * 1024));
+    flate2::read::GzDecoder::new(body).take((limit + 1) as u64).read_to_end(&mut decoded).ok()?;
+    (decoded.len() <= limit).then_some(decoded)
 }
 
 /// Gzip a JSON request body for sync peers (>= 256 bytes only; tiny
@@ -1813,16 +2096,39 @@ fn mime_for_path(path: &Path) -> &'static str {
     }
 }
 
+fn transcode_limit(cfg: &ValorShareSettings) -> u32 {
+    if !cfg.allow_transcoding || valor_cast::find_binary("ffmpeg").is_none() { 0 }
+    else if cfg.max_stream_height == 0 { 1080 } else { cfg.max_stream_height.min(1080) }
+}
+
+fn auto_video_cap(height: u32, configured: u32) -> u32 {
+    let budget = match height { 0..=360 => 1, 361..=480 => 2, 481..=720 => 4, _ => 8 };
+    if configured > 0 { budget.min(configured) } else { budget }
+}
+
+fn share_quality_ladder(height: Option<u32>, limit: u32) -> Vec<String> {
+    let mut ladder = quality_ladder_for_height(height, limit > 0);
+    ladder.retain(|q| q.trim_end_matches('p').parse::<u32>().map_or(true, |h| h <= limit));
+    ladder
+}
+
+fn share_stream_path(fp: &str, suffix: &str, height: Option<u32>, limit: u32) -> String {
+    let sep = if suffix.is_empty() { "?" } else { "&" };
+    format!("/api/valor/stream/{fp}{suffix}{sep}src_h={}&limit_h={limit}", height.unwrap_or(0))
+}
+
 fn build_detail_json(
     secret: &[u8; 32],
-    snap: &ValorShareSnapshot,
+    settings: &ValorShareSettings,
     it: &MediaItem,
     rule: &ValorShareRule,
     now_unix: i64,
-    allow_transcoding: bool,
+    tele: Option<&valor_core::models::MediaTelemetry>,
+    pos: Option<&PlaybackPosition>,
 ) -> serde_json::Value {
     let parsed = valor_library::parser::parse_media_filename(&it.file_path);
-    let tele = snap.telemetry.get(&it.fingerprint);
+    let limit = transcode_limit(settings);
+    let allow_transcoding = limit > 0;
     let tmdb_id = tele.and_then(|t| t.tmdb_id).or_else(|| parsed.tmdb_id.map(|n| n as u64));
     let probe = valor_cast::probe_media(Path::new(&it.file_path), it.duration, &[]);
     let duration = if probe.duration_secs > 0.0 { probe.duration_secs } else { it.duration };
@@ -1831,12 +2137,11 @@ fn build_detail_json(
     let st_suffix = if rule.access_mode == "password" {
         format!("?st={}", sign_stream_url_token(secret, &it.fingerprint, now_unix + 12 * 3600))
     } else { String::new() };
-    let join_q = |base: &str, q: &str| -> String {
-        if st_suffix.is_empty() { format!("{base}?quality={q}") } else { format!("{base}{st_suffix}&quality={q}") }
-    };
-    let stream_base = format!("/api/valor/stream/{}", it.fingerprint);
-    let ladder = quality_ladder_for_height(it.height.or_else(|| probe.video.as_ref().map(|v| v.height)).filter(|h| *h > 0), allow_transcoding);
-    let stream_url = if allow_transcoding { join_q(&stream_base, "auto") } else { format!("{stream_base}{st_suffix}") };
+    let height = it.height.filter(|h| *h > 0).or_else(|| probe.video.as_ref().map(|v| v.height).filter(|h| *h > 0));
+    let stream_base = share_stream_path(&it.fingerprint, &st_suffix, height, limit);
+    let join_q = |base: &str, q: &str| format!("{base}&quality={q}");
+    let ladder = share_quality_ladder(height, limit);
+    let stream_url = if allow_transcoding { join_q(&stream_base, "auto") } else { stream_base.clone() };
     let qualities: Vec<serde_json::Value> = ladder.iter().map(|label| {
         let q = label.to_ascii_lowercase();
         let token = if q == "original" { "original".to_string() } else { q.clone() };
@@ -1852,7 +2157,6 @@ fn build_detail_json(
     let subtitle_tracks: Vec<serde_json::Value> = probe.subtitle_tracks.iter().map(|t| serde_json::json!({
         "index": t.index, "language": t.language, "title": t.title, "codec": t.codec, "external": t.external_path.is_some(),
     })).collect();
-    let pos = snap.positions.get(&it.fingerprint);
     serde_json::json!({
         "fingerprint": it.fingerprint,
         "title": it.title,
@@ -1866,7 +2170,7 @@ fn build_detail_json(
         "duration_secs": duration,
         "size_bytes": size,
         "width": it.width.or_else(|| probe.video.as_ref().map(|v| v.width)),
-        "height": it.height.or_else(|| probe.video.as_ref().map(|v| v.height)).filter(|h| *h > 0),
+        "height": height,
         "video_codec": it.video_codec.clone().or_else(|| probe.video.as_ref().map(|v| v.codec.clone())),
         "audio_codec": it.audio_codec.clone().or_else(|| probe.audio_tracks.first().map(|a| a.codec.clone())),
         "container": Path::new(&it.file_path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()),
@@ -1880,13 +2184,13 @@ fn build_detail_json(
         "position_secs": pos.map(|pp| pp.position_secs).unwrap_or(0.0),
         "completed": pos.map(|pp| pp.completed).unwrap_or(false),
         "stream_url": stream_url,
-        "direct_stream_url": format!("{stream_base}{st_suffix}"),
+        "direct_stream_url": stream_base,
         "hls_stream_url": if allow_transcoding { Some(join_q(&stream_base, "auto")) } else { None },
         "thumb_url": format!("/api/valor/thumb/{}{}", it.fingerprint, st_suffix),
         "qualities": qualities,
         "quality_ladder": ladder,
         "transcoding": allow_transcoding,
-        "server_name": snap.settings.server_name,
+        "server_name": settings.server_name,
     })
 }
 
@@ -1904,18 +2208,7 @@ pub fn quality_ladder_for_height(src_height: Option<u32>, allow_transcoding: boo
 }
 
 pub fn auto_quality_height(bw_kbps: u32, src_height: Option<u32>) -> u32 {
-    let max_h = src_height.unwrap_or(1080).max(360);
-    let want = match bw_kbps {
-        0..=1400 => 360,
-        1401..=3000 => 480,
-        3001..=8000 => 720,
-        _ => 1080,
-    };
-    want.min(max_h)
-}
-
-fn quality_token_for_height(target_h: u32) -> String {
-    format!("{}p", target_h)
+    valor_player::service::auto_height_for_bw(bw_kbps, src_height.unwrap_or(1080))
 }
 
 /// Insert (or refresh) `#EXT-X-START:TIME-OFFSET=<begin>` in an HLS
@@ -1960,13 +2253,7 @@ pub fn resolve_transcode_height(
         "720p" | "720" => Some(720),
         "480p" | "480" => Some(480),
         "360p" | "360" => Some(360),
-        "auto" => match bw_kbps {
-            Some(bw) if bw < 1400 => Some(360),
-            Some(bw) if bw < 3000 => Some(480),
-            Some(bw) if bw < 8000 => Some(720),
-            Some(bw) if bw < 16000 => Some(1080),
-            _ => Some(720),
-        },
+        "auto" => Some(bw_kbps.map_or(720, |bw| auto_quality_height(bw, Some(1080)))),
         _ => None,
     }?;
     if desired >= max_h {
@@ -1982,12 +2269,40 @@ fn http_json_request<R: serde::de::DeserializeOwned>(
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<R, String> {
+    peer_json_request(base_url, method, path, body, &[])
+}
+
+pub(crate) fn peer_json_request<R: serde::de::DeserializeOwned>(
+    base_url: &str, method: &str, path: &str, body: Option<&[u8]>, headers: &[(&str, &str)],
+) -> Result<R, String> {
+    peer_request(base_url, method, path, body, headers, |bytes| {
+        serde_json::from_slice(bytes).map_err(|e| format!("Invalid JSON response: {e}"))
+    })
+}
+
+pub(crate) fn thumbnail_bytes(base: &str, path: &str) -> Result<Vec<u8>, String> {
+    peer_request(base, "GET", path, None, &[], |bytes| {
+        if bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]) {
+            Ok(bytes.to_vec())
+        } else {
+            Err("Invalid JPEG thumbnail".into())
+        }
+    })
+}
+
+fn peer_request<R>(
+    base_url: &str, method: &str, path: &str, body: Option<&[u8]>, headers: &[(&str, &str)],
+    decode: impl FnOnce(&[u8]) -> Result<R, String>,
+) -> Result<R, String> {
+    if path.contains(['\r','\n']) || base_url.contains(['\r','\n']) { return Err("Invalid URL".into()); }
     let trimmed = base_url
         .trim()
         .trim_start_matches("http://")
         .trim_start_matches("https://")
         .trim_end_matches('/');
-    let host_port = trimmed.split('/').next().unwrap_or(trimmed);
+    let (authority, prefix) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+    let host_port = if authority.contains(':') { authority.to_owned() } else { format!("{authority}:80") };
+    let path = if prefix.is_empty() { path.to_owned() } else { format!("/{prefix}{path}") };
     let addr: SocketAddr = host_port
         .parse()
         .or_else(|_| {
@@ -2002,7 +2317,8 @@ fn http_json_request<R: serde::de::DeserializeOwned>(
 
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1800))
         .map_err(|e| format!("Connection failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(2500)));
+    let timeout = if path.starts_with("/api/valor/items") { 10 } else { 3 };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(timeout)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(2500)));
 
     let payload = body.unwrap_or(&[]);
@@ -2014,6 +2330,10 @@ fn http_json_request<R: serde::de::DeserializeOwned>(
     let mut req = format!(
         "{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n"
     );
+    for (name, value) in headers {
+        if value.contains(['\r', '\n']) { return Err("Invalid header".into()); }
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
     if body.is_some() {
         req.push_str(&format!(
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
@@ -2036,7 +2356,9 @@ fn http_json_request<R: serde::de::DeserializeOwned>(
         .map_err(|e| format!("Write failed: {e}"))?;
 
     let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
+    let max = if path.contains("/api/valor/items") { 64 * 1024 * 1024 } else { 8 * 1024 * 1024 };
+    stream.take((max + 1) as u64).read_to_end(&mut raw).map_err(|e| format!("Reading peer reply failed: {e}"))?;
+    if raw.len() > max { return Err("Peer response exceeds size limit".into()); }
     let header_end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -2056,12 +2378,12 @@ fn http_json_request<R: serde::de::DeserializeOwned>(
         });
     let resp_body_owned: Vec<u8>;
     let resp_body: &[u8] = if resp_body_gzipped {
-        match gunzip_body(&raw[header_end + 4..]) {
+        match gunzip_limited(&raw[header_end + 4..], max) {
             Some(decoded) => {
                 resp_body_owned = decoded;
                 &resp_body_owned
             }
-            None => &raw[header_end + 4..],
+            None => return Err("Invalid or excessive compressed response".into()),
         }
     } else {
         &raw[header_end + 4..]
@@ -2070,7 +2392,7 @@ fn http_json_request<R: serde::de::DeserializeOwned>(
         let msg = String::from_utf8_lossy(resp_body);
         return Err(format!("HTTP {status_code}: {}", msg.trim()));
     }
-    serde_json::from_slice(resp_body).map_err(|e| format!("Invalid JSON response: {e}"))
+    decode(resp_body)
 }
 
 pub fn sync_play_join(
@@ -2118,6 +2440,11 @@ struct StreamCounterGuard<'a> {
 }
 
 impl<'a> StreamCounterGuard<'a> {
+    fn try_enter(counter: &'a AtomicUsize, limit: usize) -> Option<Self> {
+        counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1))
+            .ok().map(|_| Self { counter })
+    }
+
     fn enter(counter: &'a AtomicUsize) -> Self {
         counter.fetch_add(1, Ordering::Relaxed);
         Self { counter }
@@ -2130,10 +2457,11 @@ impl Drop for StreamCounterGuard<'_> {
     }
 }
 
-fn share_segment_cache_root() -> PathBuf {
-    // Segment cache lives beside mpv cache (same cross-platform root the
-    // player uses) so cleanup/pruning is discoverable in one place.
-    valor_player::service::valor_cache_root().join("share-hls")
+fn share_segment_cache_root(_snapshot: &Arc<RwLock<ValorShareSnapshot>>) -> PathBuf {
+    #[cfg(test)]
+    { _snapshot.read().segment_dir.path().to_owned() }
+    #[cfg(not(test))]
+    { valor_player::service::valor_cache_root().join("share-hls") }
 }
 
 fn share_prefs(cfg: &ValorShareSettings, target_height: u32) -> valor_core::settings::CastPreferences {
@@ -2162,24 +2490,22 @@ fn serve_hls_transcoded(
     cfg: &ValorShareSettings,
     want_audio: Option<usize>,
     want_sub: Option<usize>,
+    adaptive_client: bool,
+    viewer: Option<u128>,
 ) -> bool {
     if !file_path.is_file() {
         return false;
     }
+    let started = std::time::Instant::now();
     let probe = valor_cast::probe_media(file_path, 0.0, &[]);
-    let avail = valor_cast::probe_available_encoders();
-    // ABR ladder is the default Share path: one decode feeds 1080/720/480
-    // (+ HEVC twins on NVENC-class hardware) so hls.js adapts to measured
-    // throughput instead of a static quality guess. Only fall back to the
-    // single-rendition encode when no hardware encoder exists.
-    let use_abr = avail.nvenc || avail.qsv || avail.amf;
     let prefs = share_prefs(cfg, target_height);
+    let avail = valor_cast::transcode::encoders_for(&prefs);
     let sel_audio = want_audio
         .filter(|&a| a < probe.audio_tracks.len())
         .unwrap_or(0);
     let sel_sub = want_sub.filter(|&si| si < probe.subtitle_tracks.len());
     // Browser/share clients: SDR H.264 only for the base plan.
-    let plan = valor_cast::plan_cast_route(
+    let mut plan = valor_cast::plan_cast_route(
         &probe,
         valor_cast::CastProtocol::WebReceiver,
         sel_audio,
@@ -2187,155 +2513,141 @@ fn serve_hls_transcoded(
         &prefs,
         &avail,
     );
-    let encoder = plan.ffmpeg_encoder.to_string();
-    let accel = encoder != "libx264" && encoder != "copy";
-    let root = share_segment_cache_root();
-    let _ = std::fs::create_dir_all(&root);
-    let begin = (start_secs.floor() / 2.0 * 2.0).max(0.0);
-    let within = start_secs - begin;
-    let cache_tag = format!(
-        "{}-a{}",
-        if use_abr { "abr2" } else { "single1" },
-        sel_audio
-    );
-    let dir = valor_cast::transcode::segment_cache_dir(&root, fingerprint, target_height, &encoder, accel)
-        .join(cache_tag)
-        .join(format!("b{}", begin as u64));
-
-    // Reuse a live session for the same fingerprint+height whose begin
-    // bucket covers the requested start (seek-back/replay is then free).
-    let sessions = {
-        let snap = snapshot.read();
-        snap.hls_sessions.clone()
-    };
-    {
-        // Reuse a live session whose playlist covers the requested time.
-        // The playlist's time 0 is the session's begin bucket, so the
-        // redirect fragment must carry `start - begin` (not 0, and not
-        // the fresh-session `within`): browsers seek to #t=, and the
-        // embedded player reads the same value from its URL to set its
-        // media-time offset. Getting this wrong made resumed/restored
-        // playback restart at the session begin instead of the resume
-        // point. Segments are 2s, so clamp to the 2s bucket grid.
-        let reuse: Option<(String, f64)> = {
-            let map = sessions.lock();
-            map.iter()
-                .find(|(_, sess)| {
-                    if sess.fingerprint != fingerprint
-                        || sess.height != target_height
-                        || sess.abr != use_abr
-                        || sess.dir != dir
-                        || start_secs < sess.begin_secs
-                        || sess.started.elapsed() >= Duration::from_secs(6 * 3600)
-                        || !sess.handle.is_alive()
-                    {
-                        return false;
-                    }
-                    let finished = sess.handle.progress.lock().finished;
-                    // Reuse anywhere inside the encoded frontier (seek-back
-                    // and replay are free); previously only <=6s ahead.
-                    finished || sess.handle.encoded_upto_secs() >= start_secs + 2.0
-                })
-                .map(|(id, sess)| (id.clone(), (start_secs - sess.begin_secs).max(0.0)))
-        };
-        if let Some((id, offset)) = reuse {
-            let bucketed = (offset * 2.0).round() / 2.0;
-            return write_hls_redirect(stream, &id, bucketed);
-        }
-        // Stop any older in-flight session for this same item+height so it
-        // doesn't compete for CPU/GPU after a random skip.
-        {
-            let mut map = sessions.lock();
-            map.retain(|_, sess| {
-                !(sess.fingerprint == fingerprint
-                    && sess.height == target_height
-                    && !sess.handle.progress.lock().finished)
-            });
-        }
+    let cpu = plan.ffmpeg_encoder == "libx264";
+    let budget = valor_cast::cpu::CpuBudget::local();
+    if cpu && !avail.x264 {
+        write_simple(stream, "503 Service Unavailable", "text/plain", b"CPU encoding requires FFmpeg with libx264");
+        return true;
     }
-
-    let session_id = format!(
-        "s{}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    );
-    let cache_opts = valor_cast::transcode::HlsCacheOptions {
-        keep_segments: true,
-        segment_seconds: 2.0,
-        fmp4: use_abr,
-        abr_ladder: use_abr,
-        throttle_ahead_secs: 60.0,
-    };
-    let handle = match valor_cast::transcode::HlsTranscodeSession::start_in_dir_arc(
-        file_path, &dir, begin, probe.duration_secs.max(1.0), &plan, &cache_opts,
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::error!("share HLS start failed: {e}");
-            return false;
+    let use_abr = adaptive_client && target_height >= 480 && plan.mode == valor_cast::CastRouteMode::HlsTranscode
+        && (matches!(plan.ffmpeg_encoder, "h264_nvenc" | "h264_qsv" | "h264_amf" | "h264_videotoolbox")
+            || (cpu && !plan.force_sdr && budget.can_run_ladder(target_height, plan.source_fps)))
+        && !plan.burn_subtitles && plan.subtitle_track_count == 0;
+    let root = share_segment_cache_root(snapshot);
+    // Profile excludes the seek time. A single writer owns each output
+    // directory and all clients in its encoded range may share the files.
+    // Decoder warm-up can complete between simultaneous opens. It does
+    // not change the encoded format, so it must not split a live session.
+    let mut profile_plan = plan.clone();
+    profile_plan.nvdec = false;
+    let policy = format!("{profile_plan:?}/{use_abr}/{target_height}/{}/{:?}", probe.size_bytes, cfg.stream_encoder);
+    let hash = runtime::key(file_path, fingerprint, &policy);
+    let profile = hash.clone().unwrap_or(policy);
+    let archives = snapshot.read().archives.clone();
+    let eligible = !use_abr && !plan.burn_subtitles && plan.subtitle_track_count == 0 && probe.duration_secs > 0.0;
+    let saved = hash.as_ref().filter(|_| eligible && start_secs < probe.duration_secs)
+        .and_then(|key| archives.find(&root, key)).filter(|dir| runtime::valid(dir, probe.duration_secs));
+    let sessions = snapshot.read().hls_sessions.clone();
+    let pipes = snapshot.read().cpu_pipes.clone();
+    // Terminating an old FFmpeg process can block. Release the map first.
+    let mut retired = None;
+    let (session_id, handle, offset, reused, encoder) = {
+        let mut map = sessions.lock();
+        if let Some(id) = viewer { detach_viewer(&mut map, id); }
+        let reuse = map.iter_mut().find(|(_, s)| {
+            let offset = start_secs - s.begin_secs;
+            if s.fingerprint != fingerprint || s.profile != profile || offset < 0.0
+                || (use_abr && offset > 0.001) { return false; }
+            let finished = s.handle.progress.lock().finished;
+            if finished {
+                return start_secs < s.handle.encoded_upto_secs() && s.dir.join("master.m3u8").is_file();
+            }
+            s.handle.is_alive() && (offset < 0.001 || s.handle.encoded_upto_secs() >= start_secs + 2.0)
+        });
+        if let Some((id, s)) = reuse {
+            s.viewers.join(viewer);
+            s.last_access = std::time::Instant::now();
+            (id.clone(), s.handle.clone(), start_secs - s.begin_secs, true, s.encoder)
+        } else if let Some(dir) = saved.filter(|d| d.join("master.m3u8").is_file()) {
+            let id = generate_random_hex(16);
+            let handle = valor_cast::HlsTranscodeSession::completed(dir.clone(), probe.duration_secs);
+            let mut viewers = Viewers::default();
+            viewers.join(viewer);
+            map.insert(id.clone(), ShareHlsSession {
+                title: media_title.to_owned(), encoder_label: "HLS (disk cache)".into(),
+                dir, fingerprint: fingerprint.to_owned(), height: target_height,
+                begin_secs: 0.0, handle: handle.clone(), started, abr: false,
+                last_access: started, profile, viewers, cpu: false,
+                encoder: "cache", contexts: 0, pace: Default::default(),
+            });
+            (id, handle, start_secs, true, "cache")
+        } else {
+            let busy = map.values().filter(|s| s.handle.is_alive() && !s.handle.progress.lock().finished).count();
+            let cpu_capacity = cpu_jobs(&map, &pipes) < budget.max_jobs();
+            if cfg.stream_encoder.eq_ignore_ascii_case("auto") && (!use_abr || (!plan.force_sdr && budget.can_run_ladder(target_height, plan.source_fps))) {
+                runtime::schedule(&mut plan, &avail, &map, cpu_capacity);
+            }
+            let encoder = plan.ffmpeg_encoder;
+            let cpu = encoder == "libx264";
+            let cpu_full = cpu && !cpu_capacity;
+            if cpu_full || busy >= MAX_HLS_ENCODERS {
+                // Rapid seeks may fill all slots during the grace period.
+                // Only reclaim an abandoned encoder with no in-flight readers.
+                let stale = map.iter().filter(|(_, s)| (!cpu_full || s.cpu) && s.viewers.abandoned()
+                    && Arc::strong_count(&s.handle) == 1 && s.handle.is_alive() && !s.handle.progress.lock().finished)
+                    .min_by_key(|(_, s)| s.last_access).map(|(id, _)| id.clone());
+                if let Some(stale) = stale {
+                    retired = map.remove(&stale);
+                } else {
+                    drop(map);
+                    write_simple(stream, "503 Service Unavailable", "text/plain", b"Encoder capacity reached");
+                    return true;
+                }
+            }
+            let id = generate_random_hex(16);
+            let dir = match hash {
+                Some(key) if eligible && start_secs == 0.0 => root.join(format!("{key}_{id}")),
+                _ => root.join(&id),
+            };
+            let contexts = if !use_abr { 1 } else if cpu { 2 } else {
+                valor_cast::transcode::abr_ladder_for(target_height, plan.hevc_hw && encoder == "h264_nvenc").len()
+            };
+            let opts = valor_cast::transcode::HlsCacheOptions {
+                keep_segments: true, segment_seconds: 2.0, fmp4: use_abr,
+                abr_ladder: use_abr, throttle_ahead_secs: if busy >= 2 { 36.0 } else { 60.0 },
+            };
+            let handle = match valor_cast::HlsTranscodeSession::start_in_dir_arc(
+                file_path, &dir, start_secs, probe.duration_secs.max(1.0), &plan, &opts,
+            ) {
+                Ok(h) => h,
+                Err(err) => {
+                    tracing::warn!("HLS startup failed: {err}");
+                    return false;
+                }
+            };
+            handle.set_playhead_secs(start_secs.max(0.001));
+            let mut viewers = Viewers::default();
+            viewers.join(viewer);
+            map.insert(id.clone(), ShareHlsSession {
+                title: media_title.to_owned(), encoder_label: format!("HLS ({encoder})"),
+                dir, fingerprint: fingerprint.to_string(), height: target_height,
+                begin_secs: start_secs, handle: handle.clone(), started, abr: use_abr,
+                last_access: started, profile, viewers, cpu, encoder, contexts, pace: Default::default(),
+            });
+            (id, handle, 0.0, false, encoder)
         }
     };
-    // Wait for the first playlist so the redirect lands on a ready
-    // asset. Cold starts (ffmpeg encoder init + first GOP on a large
-    // file) regularly exceed 2s; giving up then made the client fall
-    // back to the pipe transcode or fail with raw mpv -13. 25s matches
-    // the player's patience while still failing truly dead encodes.
-    // Wait on the session condvar instead of polling the filesystem.
-    let master = dir.join("master.m3u8");
+    drop(retired);
+    let master = handle.output_dir.join("master.m3u8");
     let deadline = std::time::Instant::now() + Duration::from_secs(25);
-    while !master.is_file() && std::time::Instant::now() < deadline {
-        if !handle.is_alive() {
-            break;
-        }
-        if !handle.wait_for_next_segment(Duration::from_millis(500)) {
-            std::thread::sleep(Duration::from_millis(60));
-        }
+    while !master.is_file() && std::time::Instant::now() < deadline && handle.is_alive() {
+        // FFmpeg progress reports can trail the atomic playlist rename by 250 ms.
+        handle.wait_for_next_segment(Duration::from_millis(50));
     }
     if !master.is_file() {
-        if let Some(err) = handle.error_text() {
-            tracing::error!("share HLS produced no playlist: {err}");
-        }
+        sessions.lock().remove(&session_id);
+        tracing::warn!(error = ?handle.error_text(), "HLS produced no playlist");
         return false;
     }
-    // Prune cache to ~4 GiB after starting a new encode.
-    valor_cast::transcode::prune_segment_cache(&root, 4 * 1024 * 1024 * 1024);
-    sessions.lock().insert(
-        session_id.clone(),
-        ShareHlsSession {
-            title: media_title.to_owned(),
-            encoder_label: format!("HLS ({encoder})"),
-            dir: dir.clone(),
-            fingerprint: fingerprint.to_string(),
-            height: target_height,
-            begin_secs: begin,
-            handle,
-            started: std::time::Instant::now(),
-            abr: use_abr,
-            last_served_end_secs: std::sync::atomic::AtomicU64::new(0),
-        },
-    );
-    // Bound the live-session map: drop oldest finished/expired entries.
-    {
-        let mut map = sessions.lock();
-        while map.len() > 8 {
-            let oldest = map
-                .iter()
-                .min_by_key(|(_, v)| v.started)
-                .map(|(k, _)| k.clone());
-            match oldest {
-                Some(k) => { map.remove(&k); }
-                None => break,
-            }
-        }
-    }
-    write_hls_redirect(stream, &session_id, within)
+    tracing::info!(elapsed_ms = started.elapsed().as_millis(), reused, target_height, encoder, use_abr, "HLS ready");
+    // The response is committed even if the client disconnects mid-write.
+    let _ = write_hls_redirect(stream, &session_id, offset);
+    true
 }
 
 fn write_hls_redirect(stream: &mut TcpStream, session_id: &str, within_secs: f64) -> bool {
-    let loc = if within_secs > 0.5 {
-        format!("/api/valor/hls/{session_id}/master.m3u8#t={:.2}", within_secs)
+    let loc = if within_secs > 0.001 {
+        format!("/api/valor/hls/{session_id}/master.m3u8?offset={within_secs:.3}")
     } else {
         format!("/api/valor/hls/{session_id}/master.m3u8")
     };
@@ -2345,10 +2657,36 @@ fn write_hls_redirect(stream: &mut TcpStream, session_id: &str, within_secs: f64
     stream.write_all(hdr.as_bytes()).is_ok()
 }
 
-/// Serve playlist/segments for share HLS sessions. Playlists are
-/// rewritten to absolute media time via `#EXT-X-START` offset comments
-/// the local player reads from the `t` it requested (see player offset
-/// plumbing); segments themselves are plain files with Range support.
+/// Present a cached seek as a new media timeline without modifying another
+/// client's playlist. Use the actual EXTINF durations, including fractional GOPs.
+fn seek_playlist(bytes: &[u8], offset: f64) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    if offset <= 0.0 || text.contains("#EXT-X-STREAM-INF") { return text.into_owned(); }
+    let mut skip = 0u64;
+    let mut remaining = offset;
+    let mut dropping = false;
+    let mut result = String::new();
+    for line in text.lines() {
+        if let Some(info) = line.strip_prefix("#EXTINF:") {
+            let length = info.split(',').next().and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+            dropping = length > 0.0 && remaining >= length;
+            if dropping {
+                remaining -= length;
+                skip += 1;
+                continue;
+            }
+        }
+        if dropping && !line.starts_with('#') {
+            dropping = false;
+            continue;
+        }
+        result.push_str(line);
+        result.push('\n');
+    }
+    let result = result.replace("#EXT-X-MEDIA-SEQUENCE:0\n", &format!("#EXT-X-MEDIA-SEQUENCE:{skip}\n"));
+    stamp_hls_start_offset(result.as_bytes(), remaining)
+}
+
 fn serve_share_hls_file(
     stream: &mut TcpStream,
     snapshot: &Arc<RwLock<ValorShareSnapshot>>,
@@ -2357,6 +2695,7 @@ fn serve_share_hls_file(
     head_only: bool,
     range_hdr: Option<&str>,
     accept_gzip: bool,
+    offset: f64,
 ) -> bool {
     // ABR ladder files nest one level deep: /v720/seg_00001.m4s and
     // /v720.m3u8. Allow exactly one safe sub-directory component.
@@ -2370,14 +2709,16 @@ fn serve_share_hls_file(
     }
     let (dir, begin_secs, sess_handle, title, height, mode) = {
         let snap = snapshot.read();
-        let map = snap.hls_sessions.lock();
-        match map.get(session_id) {
-            Some(sess) => (
+        let mut map = snap.hls_sessions.lock();
+        match map.get_mut(session_id) {
+            Some(sess) => {
+                sess.last_access = std::time::Instant::now();
+                (
                 sess.dir.clone(),
                 sess.begin_secs,
                 Arc::clone(&sess.handle),
                 sess.title.clone(), sess.height, sess.encoder_label.clone(),
-            ),
+            ) },
             None => return false,
         }
     };
@@ -2396,11 +2737,10 @@ fn serve_share_hls_file(
         // First segment of a cold transcode can lag the playlist;
         // 6s was short enough to 404 healthy slow starts. Wait on the
         // session condvar (segment-ready notifications) instead of polling.
+        if !sess_handle.is_alive() { return false; }
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while !target.is_file() && std::time::Instant::now() < deadline {
-            if !sess_handle.wait_for_next_segment(Duration::from_millis(500)) {
-                std::thread::sleep(Duration::from_millis(80));
-            }
+            sess_handle.wait_for_next_segment(Duration::from_millis(50));
             if !sess_handle.is_alive() {
                 break;
             }
@@ -2411,7 +2751,9 @@ fn serve_share_hls_file(
     }
     if !head_only {
         if let Ok(peer) = stream.peer_addr() {
-            *snapshot.read().active_stream_detail.lock() = Some((
+            let snap = snapshot.read();
+            snap.recent_clients.lock().insert(peer.ip().to_string(), chrono::Utc::now().timestamp());
+            *snap.active_stream_detail.lock() = Some((
                 title, peer.ip().to_string(), height, mode, std::time::Instant::now()
             ));
         }
@@ -2422,30 +2764,41 @@ fn serve_share_hls_file(
         .rsplit('/')
         .next()
         .and_then(|f| f.strip_prefix("seg_"))
-        .and_then(|n| n.split('.').next())
+        .and_then(|n| n.rsplit('_').next()?.split('.').next())
         .and_then(|n| n.parse::<f64>().ok())
     {
         let approx_playhead = begin_secs + n * 2.0;
-        sess_handle.set_playhead_secs(approx_playhead);
+        sess_handle.set_playhead_secs(approx_playhead.max(sess_handle.playhead_secs()));
         sess_handle.apply_throttle();
     }
     if file_part.ends_with(".m3u8") {
         if let Ok(bytes) = std::fs::read(&target) {
-            // Stamp the session begin so every client (mpv fragment `#t=`,
-            // hls.js STARTING_AT, Safari) can anchor playlist time 0 to
-            // absolute media time. `#EXT-X-START:TIME-OFFSET` is the
-            // standard attribute for exactly this.
-            let body = stamp_hls_start_offset(&bytes, begin_secs);
-            write_simple_gz(stream, "200 OK", "application/vnd.apple.mpegurl", body.as_bytes(), accept_gzip);
+            let body = seek_playlist(&bytes, offset);
+            if head_only {
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            } else {
+                write_simple_gz(stream, "200 OK", "application/vnd.apple.mpegurl", body.as_bytes(), accept_gzip);
+            }
+            return true;
         }
-        return true;
+        return false;
     }
-    serve_file_range(stream, &target, head_only, range_hdr, &Arc::new(AtomicUsize::new(0)), &Arc::new(AtomicU64::new(0)));
+    let (active, bytes) = {
+        let snap = snapshot.read();
+        (snap.active_streams.clone(), snap.bytes_sent.clone())
+    };
+    serve_file_range(stream, &target, head_only, range_hdr, &active, &bytes);
     true
+}
+
+fn cpu_jobs(map: &HashMap<String, ShareHlsSession>, pipes: &AtomicUsize) -> usize {
+    pipes.load(Ordering::Relaxed) + map.values()
+        .filter(|s| s.cpu && s.handle.is_alive() && !s.handle.progress.lock().finished).count()
 }
 
 fn serve_transcoded_stream(
     stream: &mut TcpStream,
+    snapshot: &Arc<RwLock<ValorShareSnapshot>>,
     path: &Path,
     target_height: u32,
     start_secs: f64,
@@ -2459,7 +2812,23 @@ fn serve_transcoded_stream(
     let Some(ffmpeg_bin) = valor_cast::probe::find_binary("ffmpeg") else {
         return false;
     };
+    let prefs = share_prefs(cfg, target_height);
+    let available = valor_cast::transcode::encoders_for(&prefs);
+    let (vcodec, _) = valor_cast::transcode::select_video_encoder(&prefs, &available);
+    let budget = valor_cast::cpu::CpuBudget::local();
+    let pipes = snapshot.read().cpu_pipes.clone();
     let mut cmd = std::process::Command::new(ffmpeg_bin);
+    let _cpu_slot = if vcodec == "libx264" {
+        let sessions = snapshot.read().hls_sessions.clone();
+        let map = sessions.lock();
+        if !available.x264 || cpu_jobs(&map, &pipes) >= budget.max_jobs() {
+            drop(map);
+            write_simple(stream, "503 Service Unavailable", "text/plain", b"CPU encoder unavailable or busy");
+            return true;
+        }
+        cmd.args(budget.input_args(false));
+        Some(StreamCounterGuard::enter(&pipes))
+    } else { None };
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -2469,10 +2838,7 @@ fn serve_transcoded_stream(
     cmd.arg("-hide_banner")
         .arg("-loglevel")
         .arg("error")
-        .arg("-fflags")
-        .arg("+nobuffer")
-        .arg("-flags")
-        .arg("low_delay");
+        .arg("-nostdin");
     if start_secs > 0.5 {
         cmd.arg("-ss").arg(format!("{start_secs:.2}"));
     }
@@ -2496,7 +2862,7 @@ fn serve_transcoded_stream(
     let caps = valor_cast::color::ScreenCaps::sdr_browser();
     let do_tonemap = valor_cast::color::needs_tonemap(&probe, caps, cfg.stream_force_sdr);
     let peak_nits = valor_cast::color::source_peak_nits(&probe);
-    let fast_height = target_height.min(720).max(2);
+    let fast_height = target_height.clamp(2, 1080);
     let scale_plan = valor_cast::color::ScalePlan::Down(fast_height);
     let src_fps = probe.video.as_ref().map(|v| v.fps).unwrap_or(0.0);
 
@@ -2505,45 +2871,30 @@ fn serve_transcoded_stream(
     if src_fps > 60.0 {
         vf_parts.push("fps=60".to_string());
     }
-    if do_tonemap {
-        let avail = valor_cast::probe_available_encoders();
-        if avail.zimg {
-            vf_parts.push(valor_cast::color::hdr_to_sdr_filter(peak_nits));
-        } else {
-            vf_parts.push(valor_cast::color::hdr_to_sdr_filter_no_zimg().to_string());
-        }
-    }
-    if let Some(f) = scale_plan.ffmpeg_filter() {
-        vf_parts.push(f);
+    if do_tonemap && available.zimg {
+        vf_parts.push(valor_cast::color::tonemap_scaled(peak_nits, scale_plan));
+    } else {
+        if let Some(f) = scale_plan.ffmpeg_filter() { vf_parts.push(f); }
+        if do_tonemap { vf_parts.push(valor_cast::color::hdr_to_sdr_filter_no_zimg().to_owned()); }
     }
     vf_parts.push("format=yuv420p".to_string());
     if !vf_parts.is_empty() {
         cmd.arg("-vf").arg(vf_parts.join(","));
     }
 
-    let vcodec = match cfg.stream_encoder.as_str() {
-        "nvenc" => "h264_nvenc",
-        "qsv" => "h264_qsv",
-        "amf" => "h264_amf",
-        "videotoolbox" | "vt" => "h264_videotoolbox",
-        _ => "libx264",
-    };
     cmd.arg("-c:v").arg(vcodec);
-    // Pipe fallback is still VOD-over-HTTP (disk-like buffering by the
-    // player), so use balanced presets — one rate-control mode only:
-    // pure CQ/CRF here (no -b:v stack). The capped path lives in HLS.
-    if vcodec == "libx264" {
-        cmd.arg("-preset")
-            .arg("veryfast")
-            .arg("-crf")
-            .arg("23");
+    if vcodec == "libx264" { cmd.args(budget.output_args(fast_height, None)); }
+    if vcodec == "h264_nvenc" { cmd.args(["-preset", "p4", "-rc", "vbr"]); }
+    if cfg.max_stream_bitrate_mbps > 0 {
+        let cap = cfg.max_stream_bitrate_mbps.min(100);
+        cmd.args(["-b:v", &format!("{cap}M"), "-maxrate", &format!("{cap}M"), "-bufsize", &format!("{}M", 2 * cap)]);
+    } else if vcodec == "libx264" {
+        cmd.args(["-crf", "23"]);
     } else if vcodec == "h264_nvenc" {
-        cmd.arg("-preset").arg("p4").arg("-tune").arg("hq").arg("-rc").arg("vbr").arg("-cq").arg("23");
-    } else if vcodec == "h264_videotoolbox" {
-        cmd.arg("-allow_sw").arg("0").arg("-realtime").arg("1").arg("-cq").arg("23");
+        cmd.args(["-cq", "23"]);
     }
     let fps_hint = if src_fps > 1.0 { src_fps } else { 24.0 };
-    let gop = ((fps_hint * 2.0).round() as u32).clamp(12, 240);
+    let gop = ((fps_hint.min(60.0) * 2.0).round() as u32).clamp(12, 120);
     cmd.arg("-g").arg(gop.to_string()).arg("-keyint_min").arg(gop.to_string()).arg("-sc_threshold").arg("0").arg("-c:a").arg("aac").arg("-b:a").arg("128k");
     if cfg.stream_force_stereo {
         cmd.arg("-ac").arg("2");
@@ -2577,7 +2928,11 @@ fn serve_transcoded_stream(
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         tail.push_str(&String::from_utf8_lossy(&b[..n]));
-                        if tail.len() > 4096 { tail = tail[tail.len()-4096..].to_string(); }
+                        if tail.len() > 4096 {
+                            let mut start = tail.len() - 4096;
+                            while !tail.is_char_boundary(start) { start += 1; }
+                            tail.drain(..start);
+                        }
                     }
                 }
             }
@@ -2589,7 +2944,6 @@ fn serve_transcoded_stream(
     }
 
     let _guard = StreamCounterGuard::enter(active_streams);
-    let _ = stream.set_write_timeout(None);
     let hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
     if stream.write_all(hdr.as_bytes()).is_err() {
         let _ = child.kill();
@@ -2614,9 +2968,7 @@ fn serve_transcoded_stream(
                             bytes_sent.fetch_add(w as u64, Ordering::Relaxed);
                         }
                         Err(ref e)
-                            if e.kind() == std::io::ErrorKind::Interrupted
-                                || e.kind() == std::io::ErrorKind::WouldBlock
-                                || e.kind() == std::io::ErrorKind::TimedOut =>
+                            if e.kind() == std::io::ErrorKind::Interrupted =>
                         {
                             std::thread::sleep(Duration::from_millis(10));
                         }
@@ -2744,10 +3096,10 @@ fn parse_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn mk_item(fp: &str, path: &str) -> MediaItem {
+    pub(crate) fn mk_item(fp: &str, path: &str) -> MediaItem {
         let now = chrono::Utc::now();
         MediaItem {
             id: fp.to_string(),
@@ -2768,6 +3120,389 @@ mod tests {
             created_at: now,
             updated_at: now,
         }
+    }
+
+    pub(crate) fn test_settings() -> ValorShareSettings {
+        let port = TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port();
+        ValorShareSettings {
+            enabled: true, port, private_sharing: true, allow_transcoding: true,
+            stream_method: "hls".into(), stream_encoder: "software".into(),
+            rules: vec![ValorShareRule {
+                id: "test".into(), scope_kind: "all".into(), access_mode: "open".into(),
+                enabled: true, ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+    #[test]
+    fn auto_caps_respect_server_and_source() {
+        assert_eq!(auto_video_cap(360, 0), 1);
+        assert_eq!(auto_video_cap(1080, 3), 3);
+        assert_eq!(auto_video_cap(720, 25), 4);
+        assert_eq!(share_quality_ladder(Some(1080), 480), ["Auto", "Original", "480p", "360p"]);
+    }
+
+
+    #[test]
+    fn abandoned_encoders_require_all_viewers_to_leave() {
+        let mut viewers = Viewers::default();
+        viewers.join(Some(1));
+        viewers.join(Some(2));
+        viewers.desktop.remove(&1);
+        assert!(!viewers.abandoned());
+        viewers.desktop.remove(&2);
+        assert!(viewers.abandoned());
+        viewers.join(None);
+        assert!(!viewers.abandoned());
+
+        let counter = AtomicUsize::new(0);
+        let held = StreamCounterGuard::try_enter(&counter, 1).unwrap();
+        assert!(StreamCounterGuard::try_enter(&counter, 1).is_none());
+        drop(held);
+        assert!(StreamCounterGuard::try_enter(&counter, 1).is_some());
+    }
+
+    #[test]
+    #[ignore = "uses FFmpeg and a three-minute test stream"]
+    fn cpu_stream_throttles_resumes_and_switches() {
+        use std::{process::Command, time::Instant};
+        let ffmpeg = valor_cast::find_binary("ffmpeg").expect("FFmpeg required");
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("seed.mp4");
+        let movie = tmp.path().join("long.mp4");
+        assert!(Command::new(&ffmpeg).args(["-v", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=960x540:rate=24", "-f", "lavfi", "-i", "anullsrc", "-t", "6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-c:a", "aac"])
+            .arg(&seed).status().unwrap().success());
+        assert!(Command::new(&ffmpeg).args(["-v", "error", "-stream_loop", "29", "-i"])
+            .arg(seed).args(["-c", "copy"]).arg(&movie).status().unwrap().success());
+        let mut cfg = test_settings();
+        let mut manager = ValorShareManager::new();
+        let mut item = mk_item("long", movie.to_str().unwrap());
+        item.height = Some(540);
+        item.duration = 180.0;
+        manager.update_data(&cfg, &[item.clone()], &HashMap::new());
+        let port = cfg.port;
+        let get = |path: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            write!(stream, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut data = vec![];
+            stream.read_to_end(&mut data).unwrap();
+            data
+        };
+        let link = "/api/valor/stream/long?desktop=1&viewer=00000000000000000000000000000001&quality=auto&rung=480";
+        let start = Instant::now();
+        let reply = String::from_utf8(get(link)).unwrap();
+        let playlist = reply.lines().find_map(|l| l.strip_prefix("Location: ")).unwrap();
+        let cold = start.elapsed();
+        let sessions = manager.snapshot.read().hls_sessions.clone();
+        let handle = {
+            let map = sessions.lock();
+            let session = map.values().next().unwrap();
+            assert!(session.cpu && !session.abr);
+            session.handle.clone()
+        };
+        let wait = |condition: &dyn Fn() -> bool| {
+            let until = Instant::now() + Duration::from_secs(90);
+            while !condition() {
+                assert!(Instant::now() < until && handle.is_alive(), "{:?}", handle.error_text());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        wait(&|| handle.is_throttled());
+        let frontier = handle.encoded_upto_secs();
+        let elapsed = start.elapsed();
+        assert!(frontier > 60.0 && frontier < 180.0);
+        assert!(get("/api/valor/info").starts_with(b"HTTP/1.1 200"));
+        let cpu = valor_cast::cpu::CpuBudget::local();
+        if cpu.max_jobs() == 1 {
+            let second = link.replace("01&quality", "02&quality").replace("480", "360");
+            assert!(get(&second).starts_with(b"HTTP/1.1 503"));
+            assert!(get(link).starts_with(b"HTTP/1.1 302"));
+        }
+        let n = (frontier / 2.0) as usize - 3;
+        let segment = playlist.replace("master.m3u8", &format!("seg_{n:05}.ts"));
+        assert!(get(&segment).starts_with(b"HTTP/1.1 200"));
+        wait(&|| handle.encoded_upto_secs() > frontier + 3.0);
+        let prior = Arc::downgrade(&handle);
+        drop(handle);
+        assert!(get(&link.replace("480", "360")).starts_with(b"HTTP/1.1 302"));
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while prior.upgrade().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(prior.upgrade().is_none());
+        eprintln!("CPU check {cpu:?}, cold={cold:?}, encoded={frontier:.1}s in {elapsed:?}, throttle/resume and switch passed");
+        sessions.lock().clear();
+        let browser = String::from_utf8(get("/api/valor/stream/long?quality=auto&rung=480")).unwrap();
+        let location = browser.lines().find_map(|l| l.strip_prefix("Location: ")).unwrap();
+        let master = String::from_utf8(get(location)).unwrap();
+        let expected = cpu.can_run_ladder(480, 24.0);
+        assert_eq!(master.matches("#EXT-X-STREAM-INF").count(), if expected { 2 } else { 0 });
+        assert_eq!(sessions.lock().values().next().unwrap().abr, expected);
+        eprintln!("CPU check browser adaptive={expected}");
+        sessions.lock().clear();
+        cfg.stream_method = "pipe".into();
+        manager.update_data(&cfg, &[item], &HashMap::new());
+        let pipe = get(&format!("{link}&t=176"));
+        let start = pipe.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        assert!(pipe.starts_with(b"HTTP/1.1 200"));
+        let file = tmp.path().join("pipe.mkv");
+        std::fs::write(&file, &pipe[start..]).unwrap();
+        assert!(Command::new(ffmpeg).args(["-v", "error", "-xerror", "-i"]).arg(file)
+            .args(["-map", "0:v:0", "-map", "0:a:0", "-t", "0.3", "-f", "null", "-"])
+            .status().unwrap().success());
+    }
+
+    #[test]
+    #[ignore = "one minute of simultaneous loopback playback with FFmpeg"]
+    fn sustained_independent_streams() {
+        use std::{process::Command, time::Instant};
+        let ffmpeg = valor_cast::find_binary("ffmpeg").expect("FFmpeg required");
+        let caps = valor_cast::probe_available_encoders();
+        let devices = [caps.nvenc, caps.qsv, caps.amf, caps.videotoolbox]
+            .into_iter().filter(|v| *v).count().min(2);
+        let tmp = tempfile::tempdir().unwrap();
+        let seed = tmp.path().join("seed.mp4");
+        let movie = tmp.path().join("long.mp4");
+        assert!(Command::new(&ffmpeg).args(["-v", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=1280x720:rate=24", "-f", "lavfi", "-i", "anullsrc", "-t", "6",
+            "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-c:a", "aac"])
+            .arg(&seed).status().unwrap().success());
+        assert!(Command::new(&ffmpeg).args(["-v", "error", "-stream_loop", "49", "-i"])
+            .arg(seed).args(["-c", "copy"]).arg(&movie).status().unwrap().success());
+        let mut cfg = test_settings();
+        let mut manager = ValorShareManager::new();
+        let items = (0..=devices).map(|i| {
+            let mut item = mk_item(&format!("long{i}"), movie.to_str().unwrap());
+            item.height = Some(720);
+            item.duration = 300.0;
+            item
+        }).collect::<Vec<_>>();
+        let port = cfg.port;
+        let get = |path: &str| {
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+            write!(socket, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut bytes = Vec::new();
+            socket.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        let open = |i: usize| {
+            let path = format!("/api/valor/stream/long{i}?desktop=1&viewer={:032x}&quality=auto&rung=480", i+1);
+            let data = get(&path);
+            let reply = String::from_utf8_lossy(&data);
+            assert!(reply.starts_with("HTTP/1.1 302"), "{:.180}", reply);
+            reply.lines().find_map(|l| l.strip_prefix("Location: ")).unwrap().to_owned()
+        };
+        cfg.stream_encoder = "auto".into();
+        manager.update_data(&cfg, &items, &HashMap::new());
+        let mut playlists = std::thread::scope(|scope| {
+            let threads = (0..devices).map(|i| scope.spawn(move || open(i))).collect::<Vec<_>>();
+            threads.into_iter().map(|t| t.join().unwrap()).collect::<Vec<_>>()
+        });
+        cfg.stream_encoder = "software".into();
+        manager.update_data(&cfg, &items, &HashMap::new());
+        playlists.push(open(devices));
+        let sessions = manager.snapshot.read().hls_sessions.clone();
+        let handles = {
+            let map = sessions.lock();
+            assert_eq!(map.len(), playlists.len());
+            let encoders = map.values().map(|s| s.encoder).collect::<std::collections::HashSet<_>>();
+            eprintln!("Share bench simultaneous encoders {encoders:?}");
+            assert!(encoders.contains("libx264"));
+            assert_eq!(encoders.len(), devices+1);
+            map.values().map(|s| Arc::downgrade(&s.handle)).collect::<Vec<_>>()
+        };
+        let mut latency = Vec::new();
+        let start = Instant::now();
+        for n in 0..30 {
+            std::thread::scope(|scope| {
+                for playlist in &playlists {
+                    let path = playlist.replace("master.m3u8", &format!("seg_{n:05}.ts"));
+                    scope.spawn(move || {
+                        let data = get(&path);
+                        assert!(data.starts_with(b"HTTP/1.1 200") && data.len() > 188);
+                    });
+                }
+                let at = Instant::now();
+                assert!(get("/api/valor/info").starts_with(b"HTTP/1.1 200"));
+                latency.push(at.elapsed());
+            });
+            std::thread::sleep(Duration::from_secs((n+1)*2).saturating_sub(start.elapsed()));
+        }
+        latency.sort_unstable();
+        eprintln!("Share bench streams={}, elapsed={:?}, control p95={:?}, max={:?}",
+            playlists.len(), start.elapsed(), latency[28], latency[29]);
+        for handle in &handles {
+            let live = handle.upgrade().unwrap();
+            assert!(live.is_alive() && live.encoded_upto_secs() >= 60.0);
+        }
+        manager.stop();
+        let deadline = Instant::now()+Duration::from_secs(5);
+        while handles.iter().any(|h| h.upgrade().is_some()) {
+            assert!(Instant::now() < deadline, "renderer survived server shutdown");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn only_local_history_advances_the_catalog() {
+        let mut manager = ValorShareManager::new();
+        let cfg = test_settings();
+        let items = [mk_item("a", "a.mp4"), mk_item("b", "b.mp4")];
+        let mut positions = HashMap::new();
+        manager.update_data(&cfg, &items, &positions);
+        let original = manager.snapshot.read().revision;
+        for fp in ["remote", "a"] {
+            positions.insert(fp.to_owned(), PlaybackPosition {
+                fingerprint: fp.into(), position_secs: 4.0, duration_secs: 10.0,
+                completed: false, updated_at: chrono::Utc::now(),
+            });
+            manager.update_data(&cfg, &items, &positions);
+            let snap = manager.snapshot.read();
+            assert_eq!(snap.revision, original + u64::from(fp == "a"));
+            assert_eq!(snap.item_versions["b"], original);
+            assert!(!snap.positions.contains_key("remote"));
+        }
+        positions.clear();
+        manager.update_data(&cfg, &items, &positions);
+        let snap = manager.snapshot.read();
+        assert!(snap.positions.is_empty());
+        assert_eq!(snap.item_versions["a"], original+2);
+    }
+
+    #[test]
+    fn real_share_reuses_completed_segments_across_seeks() {
+        exercise_share("software", 3);
+    }
+
+    #[test]
+    #[ignore = "local FFmpeg performance check"]
+    fn benchmark_concurrent_share() {
+        let started = std::time::Instant::now();
+        let available = valor_cast::probe_available_encoders();
+        eprintln!("Share bench hardware probe {:?}, {available:?}", started.elapsed());
+        for encoder in ["auto", "qsv", "software", "auto"] {
+            exercise_share(encoder, 8);
+        }
+    }
+
+    fn exercise_share(encoder: &str, clients: usize) {
+        use std::time::Instant;
+        let (Some(ffmpeg), Some(_)) = (valor_cast::find_binary("ffmpeg"), valor_cast::find_binary("ffprobe")) else {
+            eprintln!("Skipping media test, FFmpeg tools unavailable");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let input = tmp.path().join("source.mp4");
+        let output = std::process::Command::new(ffmpeg).args(["-v", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=960x540:rate=24", "-f", "lavfi", "-i", "sine=frequency=440", "-t", "5",
+            "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac"]).arg(&input).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut settings = test_settings();
+        settings.stream_encoder = encoder.to_owned();
+        let mut manager = ValorShareManager::new();
+        let mut item = mk_item("movie", input.to_str().unwrap());
+        item.height = Some(540);
+        manager.update_data(&settings, &[item], &HashMap::new());
+        assert!(manager.last_error.is_none(), "{:?}", manager.last_error);
+        let fetch = |path: &str| {
+            let mut socket = TcpStream::connect(("127.0.0.1", settings.port)).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(40))).unwrap();
+            write!(&mut socket, "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut bytes = vec![];
+            socket.read_to_end(&mut bytes).unwrap();
+            if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&bytes[..pos]);
+                if headers.contains("Content-Type: video/") {
+                    let len = headers.lines().find_map(|s| s.strip_prefix("Content-Length: ")).unwrap();
+                    assert_eq!(bytes.len() - pos - 4, len.parse::<usize>().unwrap());
+                    return headers.into_owned();
+                }
+            }
+            String::from_utf8_lossy(&bytes).into_owned()
+        };
+        let redirect = |url: &str| {
+            let reply = fetch(url);
+            assert!(reply.starts_with("HTTP/1.1 302"), "{:.180}", reply);
+            reply.lines().find_map(|l| l.strip_prefix("Location: ")).unwrap().to_owned()
+        };
+        let link = "/api/valor/stream/movie?desktop=1&quality=auto&rung=480";
+        let gate = std::sync::Barrier::new(clients);
+        let t0 = Instant::now();
+        let first = std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for client in 1..=clients {
+                let gate = &gate;
+                let redirect = &redirect;
+                jobs.push(scope.spawn(move || {
+                    gate.wait();
+                    redirect(&format!("{link}&viewer={client:032x}"))
+                }));
+            }
+            let urls = jobs.into_iter().map(|j| j.join().unwrap()).collect::<Vec<_>>();
+            assert!(urls.iter().all(|u| u == &urls[0]));
+            urls[0].clone()
+        });
+        let cold = t0.elapsed();
+        let sessions = manager.snapshot.read().hls_sessions.clone();
+        assert_eq!(sessions.lock().len(), 1);
+        assert_eq!(manager.stats().active_streams, clients);
+        let (handle, actual) = {
+            let map = sessions.lock();
+            let session = map.values().next().unwrap();
+            (session.handle.clone(), session.encoder_label.clone())
+        };
+        assert!(handle.playhead_secs() > 0.0, "throttling must be active before the first segment");
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !handle.progress.lock().finished && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(handle.progress.lock().finished);
+        let seek = Instant::now();
+        let cached = redirect(&format!("{link}&viewer={:032x}&t=2.25", 1));
+        let warm = seek.elapsed();
+        assert_eq!(cached, format!("{first}?offset=2.250"));
+        let trimmed = fetch(&cached);
+        assert!(trimmed.contains("#EXT-X-MEDIA-SEQUENCE:1"), "{trimmed}");
+        assert!(!trimmed.contains("seg_00000.ts"));
+        assert!(fetch(&first).contains("seg_00000.ts"));
+        assert_ne!(redirect(&format!("{}&viewer={:032x}", link.replace("480", "360"), 1)), first);
+        assert_eq!(manager.stats().active_streams, clients);
+        let before = manager.stats().bytes_sent;
+        let start = Instant::now();
+        let mut times = std::thread::scope(|scope| {
+            let jobs = (0..clients).map(|_| scope.spawn(|| {
+                (0..8).map(|i| {
+                    let t = Instant::now();
+                    let segment = fetch(&first.replace("master.m3u8", &format!("seg_{:05}.ts", i % 2)));
+                    assert!(segment.starts_with("HTTP/1.1 200"));
+                    t.elapsed()
+                }).collect::<Vec<_>>()
+            })).collect::<Vec<_>>();
+            assert!(fetch("/api/valor/info").starts_with("HTTP/1.1 200"));
+            jobs.into_iter().flat_map(|j| j.join().unwrap()).collect::<Vec<_>>()
+        });
+        times.sort();
+        let bytes = manager.stats().bytes_sent - before;
+        assert!(bytes > 1024);
+        eprintln!("Share bench {encoder} -> {actual}, clients={clients}, cold={cold:?}, cached_seek={warm:?}, requests={}, p95={:?}, bytes={bytes}, elapsed={:?}",
+            times.len(), times[times.len() * 95 / 100], start.elapsed());
+        assert_eq!(sessions.lock().len(), 2);
+        // Simulate a cold server losing its in-memory index and session IDs.
+        sessions.lock().clear();
+        manager.snapshot.write().archives = Default::default();
+        let restored = redirect(link);
+        assert_ne!(restored, first);
+        let map = sessions.lock();
+        let replay = map.values().next().unwrap();
+        assert_eq!(replay.encoder, "cache");
+        assert_eq!(replay.dir, handle.output_dir);
+        assert!(!replay.handle.is_alive());
+        drop(map);
+        assert!(fetch(&restored.replace("master.m3u8", "seg_00000.ts")).starts_with("HTTP/1.1 200"));
     }
 
     #[test]
@@ -3089,15 +3824,23 @@ mod tests {
             positions: HashMap::new(),
             telemetry: HashMap::new(),
             thumb_dir: None,
+            index: Default::default(),
+            revision: 0,
+            item_versions: Default::default(),
+            counts: Default::default(),
             sessions: HashMap::new(),
             hmac_secret: [7u8; 32],
             sync_rooms: HashMap::new(),
             pending_invites: Vec::new(),
+            stream_opens: Default::default(),
+            cpu_pipes: Default::default(),
+            archives: Default::default(),
             active_streams: Arc::new(AtomicUsize::new(0)),
             bytes_sent: Arc::new(AtomicU64::new(0)),
             recent_clients: Arc::new(Mutex::new(HashMap::new())),
             active_stream_detail: Arc::new(Mutex::new(None)),
             hls_sessions: Arc::new(Mutex::new(HashMap::new())),
+            segment_dir: tempfile::tempdir().unwrap(),
         };
 
         let anon = authorized_items_for(&snap, 1000, None);

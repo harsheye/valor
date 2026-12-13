@@ -21,8 +21,7 @@ enum PendingSeekTarget {
     Absolute { seconds: f64, exact: bool },
     #[allow(dead_code)]
     Relative { seconds: f64 },
-    /// A clicky skip (button / skip-intro / arrow key) rather than a scrub:
-    /// runs through the pause→seek→cache→resume transition.
+    /// Button, keyboard, and intro skips track the target until the seek settles.
     SkipAbsolute { seconds: f64, exact: bool },
 }
 
@@ -71,6 +70,9 @@ pub struct RenderBridge {
 }
 
 struct PlayerCore {
+    // Stable address for libmpv until the render context is freed.
+    repaint: Option<Box<Sender<()>>>,
+    refresh_frame: bool,
     mpv: Option<Mpv>,
     render_context: Option<NonNull<mpv_sys::mpv_render_context>>,
     snapshot: SharedSnapshot,
@@ -87,6 +89,7 @@ struct PlayerCore {
     pending_restart_secs: Option<f64>,
     last_snapshot: Instant,
     last_tracks: Instant,
+    last_meter_miss: Option<Instant>,
     last_picture: (i32, i32, i32, i32, i32, i32, bool, i32),
     dovi_filter_applied: bool,
     preferred_audio_lang: String,
@@ -121,73 +124,31 @@ struct PlayerCore {
     /// Media time / quality to restore when retrying a server-started
     /// (transcoded) stream whose restart failed mid-seek.
     retry_resume_secs: f64,
-    /// Live ABR state (Valor Share Auto quality): EWMA of mpv
-    /// `cache-speed` (bytes/sec), the height currently being delivered,
-    /// and the last instant an Auto switch was committed (cooldown so
-    /// a jittery LAN link does not thrash transcode sessions).
-    bw_ewma_kbps: f64,
-    auto_current_height: u32,
-    auto_last_switch: Instant,
-    /// Source height hint for the ladder (from snapshot video height,
-    /// refreshed in pump). 0 = unknown yet.
-    auto_src_height: u32,
+    auto: crate::auto_quality::AutoQuality,
+    recent_rates: crate::auto_quality::RecentRates,
     /// Netflix-style skip transition (see `SkipTransition`). `None` when
     /// the player is not skipping.
     skip: Option<SkipTransition>,
 }
 
-/// A user skip in flight: what Netflix does invisibly in its player we do
-/// explicitly around mpv. The order of operations is the whole point:
-///
-/// 1. **Pause** the media where it is (the old frame stays on screen while
-///    the UI fades to black),
-/// 2. **Seek** the pipeline to the target,
-/// 3. **Cache** it: mpv demuxes/decodes around the target while paused; the
-///    seek is complete only once it is no longer `seeking` and
-///    `paused-for-cache` has cleared (i.e. the target is decodable now),
-/// 4. **Resume** playback, and only then does the UI fade the black out.
-///
-/// Because the target is already cached before the first frame after the
-/// seek is shown, the jump feels instant instead of showing a stutter.
+/// Tracks a dispatched seek without changing the user's pause state.
 struct SkipTransition {
     token: u64,
-    target_secs: f64,
-    exact: bool,
-    /// When the pipeline was told to seek (post pause settle).
-    seek_issued_at: Option<Instant>,
-    /// When the whole transition started (fade budget / safety).
     started_at: Instant,
-    /// True once the target was committed and playback resumed.
-    done: bool,
 }
-
-impl SkipTransition {
-    fn new(token: u64, target_secs: f64, exact: bool) -> Self {
-        Self {
-            token,
-            target_secs: target_secs.max(0.0),
-            exact,
-            seek_issued_at: None,
-            started_at: Instant::now(),
-            done: false,
-        }
-    }
-}
-
-/// How long the media stays paused before the seek is issued. Netflix
-/// seeks under the fade; 60 ms is long enough for the pause to land in
-/// mpv (so the old frame is not torn mid-seek) and short enough that a
-/// user with the fade disabled barely notices.
-const SKIP_PAUSE_SETTLE: std::time::Duration = std::time::Duration::from_millis(60);
-/// Hard ceiling for the "cache the target" phase: a dead stream must not
-/// leave the player black forever; the normal retry/watchdog paths take
-/// over after this.
-const SKIP_CACHE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 
 unsafe impl Send for PlayerCore {}
 
 impl PlayerService {
-    pub fn spawn(_repaint: Option<Sender<()>>) -> Self {
+    pub fn with_frame_notifications(wake: impl Fn() + Send + 'static) -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            while rx.recv().is_ok() { wake(); }
+        });
+        Self::spawn(Some(tx))
+    }
+
+    pub fn spawn(repaint: Option<Sender<()>>) -> Self {
         let (event_tx, events) = unbounded();
         let snapshot = Arc::new(RwLock::new(PlayerSnapshot::default()));
         let mpv = Mpv::with_initializer(|init| {
@@ -262,7 +223,7 @@ impl PlayerService {
             let _ = init.set_option("cache-secs", 120.0_f64);
             let _ = init.set_option("cache-pause", "yes");
             let _ = init.set_option("cache-pause-initial", "yes");
-            let _ = init.set_option("cache-pause-wait", 8.0_f64);
+            let _ = init.set_option("cache-pause-wait", 0.5_f64);
             let _ = init.set_option("cache-on-disk", "yes");
             let _ = init.set_option("demuxer-readahead-secs", 30.0_f64);
             // Cold Valor Share transcodes can take several seconds before
@@ -309,6 +270,8 @@ impl PlayerService {
         let core = PlayerCore {
             mpv,
             render_context: None,
+            repaint: repaint.map(Box::new),
+            refresh_frame: true,
             snapshot: Arc::clone(&snapshot),
             event_tx,
             queue: PlaybackQueue::default(),
@@ -321,6 +284,7 @@ impl PlayerService {
             pending_restart_secs: None,
             last_snapshot: Instant::now(),
             last_tracks: Instant::now(),
+            last_meter_miss: None,
             last_picture: (0, 0, 0, 0, 0, 0, true, 0),
             dovi_filter_applied: false,
             preferred_audio_lang: "eng".to_string(),
@@ -339,10 +303,8 @@ impl PlayerService {
             load_started_at: Instant::now(),
             ever_loaded: false,
             retry_resume_secs: 0.0,
-            bw_ewma_kbps: 0.0,
-            auto_current_height: 0,
-            auto_last_switch: Instant::now() - std::time::Duration::from_secs(60),
-            auto_src_height: 0,
+            auto: Default::default(),
+            recent_rates: Default::default(),
             skip: None,
         };
         let core = Arc::new(Mutex::new(core));
@@ -353,7 +315,7 @@ impl PlayerService {
             .name("valor-seek-coalescer".into())
             .spawn(move || {
                 loop {
-                    let next = {
+                    {
                         let (lock, cv) = &*worker_slot;
                         let mut guard = match lock.lock() {
                             Ok(g) => g,
@@ -368,38 +330,13 @@ impl PlayerService {
                         if guard.shutdown {
                             break;
                         }
-                        // Debounce scrub bursts: wait briefly for a newer
-                        // target to replace this one so a random-click
-                        // drag fires one restart, not one per pixel.
-                        // The target is taken before sleeping: once it is
-                        // out of the slot, a newer seek can fill it again
-                        // and wake us, while an idle player never blocks
-                        // the dispatch below (the old loop kept waiting
-                        // forever because `pending` was only cleared by
-                        // the take() it never reached).
-                        let mut target = guard.pending.take();
-                        loop {
-                            match cv.wait_timeout(guard, std::time::Duration::from_millis(90)) {
-                                Ok((g, _)) => {
-                                    guard = g;
-                                    if guard.shutdown {
-                                        target = None;
-                                        break;
-                                    }
-                                    if let Some(newer) = guard.pending.take() {
-                                        target = Some(newer);
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                Err(_) => {
-                                    // Poisoned lock: the guard is dropped
-                                    // with the loop; dispatch what we have.
-                                    break;
-                                }
-                            }
-                        }
-                        target
+                    }
+                    // Take the newest request only after the decoder becomes available.
+                    let mut core = worker_core.lock();
+                    let next = {
+                        let Ok(mut slot) = worker_slot.0.lock() else { return };
+                        if slot.shutdown { return; }
+                        slot.pending.take()
                     };
                     if let Some((token, target)) = next {
                         let cmd = match target {
@@ -413,7 +350,7 @@ impl PlayerService {
                                 PlayerCommand::Skip { token, seconds, exact }
                             }
                         };
-                        let _ = worker_core.lock().handle_command(cmd);
+                        let _ = core.handle_command(cmd);
                     }
                 }
             });
@@ -526,9 +463,7 @@ impl PlayerService {
                         let clamped = seconds.max(0.0);
                         let target = if dur > 0.0 { clamped.min(dur) } else { clamped };
                         snap.position_secs = target;
-                        // The UI holds the target position and shows the
-                        // transition (black fade) until the core clears it
-                        // after the target is cached and playback resumes.
+                        // Keep the requested playhead position until the seek settles.
                         snap.seek_in_progress = true;
                         target
                     } else {
@@ -589,7 +524,56 @@ impl PlayerService {
     }
 
     pub fn pump(&self) {
-        self.core.lock().pump();
+        if let Some(mut core) = self.core.try_lock() { core.pump(); }
+    }
+
+    pub fn recent_bandwidth(&self, url: &str) -> Option<u32> {
+        self.core.try_lock()?.recent_rates.get(url, Instant::now())
+    }
+
+    /// Apply a short-lived hint only to the peer and rendition being played.
+    pub fn encoder_slow(&self, base: &str, height: u32) {
+        let mut core = self.core.lock();
+        let Some(path) = core.active_path.as_ref() else { return };
+        let url = path.to_string_lossy();
+        if url.strip_prefix(base.trim_end_matches('/')).is_some_and(|s| s.starts_with("/api/valor/stream/"))
+            && quality_token_of(&url).as_deref() == Some("auto")
+            && stream_track_index_of(&url, "rung").map(|v| v as u32).unwrap_or(720).min(auto_ceiling(&url)) == height {
+            core.auto.encoder_slow(Instant::now());
+        }
+    }
+
+    /// Discard observations from the previous network. Rebase active
+    /// playback too, so a retry after DHCP renewal uses the new address.
+    pub fn network_changed(&self, rebase: Option<(&str, &str)>) {
+        let mut core = self.core.lock();
+        core.auto = Default::default();
+        core.snapshot.write().measured_bw_kbps = 0;
+        core.recent_rates = Default::default();
+        let Some((old, new)) = rebase else { return };
+        let mut queue_changed = false;
+        for entry in &mut core.queue.items {
+            if let Some(path) = rebase_valor_path(&entry.path, old, new) {
+                entry.path = path;
+                queue_changed = true;
+            }
+        }
+        if queue_changed { core.publish_queue(); }
+        let Some(path) = core.active_path.as_deref().and_then(|p| rebase_valor_path(p, old, new)) else { return };
+        core.active_path = Some(path.clone());
+        let (state, position) = {
+            let mut snap = core.snapshot.write();
+            snap.path = Some(path);
+            (snap.state, snap.position_secs)
+        };
+        if core.next_retry_at.is_some() {
+            core.next_retry_at = Some(Instant::now());
+        } else if matches!(state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading) {
+            // mpv still holds the old playlist origin, even when the local
+            // queue URL is updated. Leave deliberately paused media paused.
+            let resume = position.max(core.start_offset_secs).max(core.pending_seek_secs);
+            core.restart_at_media_time(resume);
+        }
     }
 
     pub fn events(&self) -> &Receiver<PlayerEvent> {
@@ -659,11 +643,11 @@ impl Drop for PlayerService {
 }
 
 impl RenderBridge {
-    pub fn render_frame(&self, fbo: i32, width: i32, height: i32) -> Result<(), String> {
-        if width <= 0 || height <= 0 {
-            return Ok(());
-        }
-        self.core.lock().render_frame(fbo, width, height)
+    /// A busy decoder leaves the caller's previous framebuffer untouched.
+    pub fn render_frame(&self, fbo: i32, width: i32, height: i32, cached: bool) -> Result<bool, String> {
+        if width <= 0 || height <= 0 { return Ok(false); }
+        let Some(mut core) = self.core.try_lock() else { return Ok(false) };
+        core.render_frame(fbo, width, height, cached)
     }
 }
 
@@ -759,10 +743,7 @@ impl PlayerCore {
                 } else {
                     self.start_offset_secs = if server_started { start_position_secs.max(0.0) } else { 0.0 };
                     self.server_started_stream = server_started;
-                    self.bw_ewma_kbps = 0.0;
-                    self.auto_current_height = 0;
-                    self.auto_src_height = 0;
-                    self.auto_last_switch = Instant::now();
+                    self.auto = Default::default();
                     // Original/direct streams ignore `t` server-side, so the
                     // client must apply the resume seek after FileLoaded;
                     // transcoded sessions start at the offset themselves.
@@ -828,6 +809,8 @@ impl PlayerCore {
             PlayerCommand::Play { token } if token == active_token => {
                 let mpv = self.mpv()?;
                 mpv.set_property("pause", false).map_err(|e| e.to_string())?;
+                self.refresh_frame = true;
+                if let Some(tx) = &self.repaint { let _ = tx.try_send(()); }
                 self.snapshot.write().state = PlaybackState::Playing;
                 let _ = self.event_tx.send(PlayerEvent::StateChanged {
                     token,
@@ -837,6 +820,8 @@ impl PlayerCore {
             PlayerCommand::Pause { token } if token == active_token => {
                 let mpv = self.mpv()?;
                 mpv.set_property("pause", true).map_err(|e| e.to_string())?;
+                self.refresh_frame = true;
+                if let Some(tx) = &self.repaint { let _ = tx.try_send(()); }
                 self.snapshot.write().state = PlaybackState::Paused;
                 let _ = self.event_tx.send(PlayerEvent::StateChanged {
                     token,
@@ -853,6 +838,8 @@ impl PlayerCore {
                 } else {
                     PlaybackState::Playing
                 };
+                self.refresh_frame = true;
+                if let Some(tx) = &self.repaint { let _ = tx.try_send(()); }
                 self.snapshot.write().state = new_state;
                 let _ = self.event_tx.send(PlayerEvent::StateChanged {
                     token,
@@ -993,56 +980,8 @@ impl PlayerCore {
                 } else {
                     self.user_audio_track_id = Some(id);
                 }
-                // Server-transcoded (HLS) streams only carry the tracks the
-                // server muxed: switching audio mid-playback must restart
-                // the session with the new aid (server-side -ss at the
-                // playhead) or nothing changes. Subtitle switches are
-                // client-side (renditions are already in the playlist).
-                if property == "aid" && self.server_started_stream {
-                    let pos = self.snapshot.read().position_secs.max(0.0);
-                    if let Some(cur) = self.active_path.clone() {
-                        let url = cur.to_string_lossy().to_string();
-                        if url.contains("/api/valor/stream/") {
-                            let q = quality_token_of(&url);
-                            let base = url.split('?').next().unwrap_or(&url).to_string();
-                            let mut new_url = valor_stream_url_with_bw(
-                                &base,
-                                pos,
-                                q.as_deref(),
-                                if q.as_deref() == Some("auto") {
-                                    self.bw_ewma_kbps.round() as u32
-                                } else {
-                                    0
-                                },
-                            );
-                            new_url.push_str(&stream_track_params(
-                                id.max(0) as usize,
-                                self.user_sub_track_id.map(|sid| sid.max(0) as usize),
-                            ));
-                            self.start_offset_secs = pos;
-                            self.pending_seek_secs = 0.0;
-                            self.retry_resume_secs = pos;
-                            self.active_path = Some(std::path::PathBuf::from(new_url.clone()));
-                            {
-                                let mut snap = self.snapshot.write();
-                                snap.state = PlaybackState::Buffering;
-                                snap.position_secs = pos;
-                                snap.start_offset_secs = pos;
-                                snap.server_started_stream = true;
-                            }
-                            let _ = self.event_tx.send(PlayerEvent::StateChanged {
-                                token: self.token,
-                                state: PlaybackState::Buffering,
-                            });
-                            self.load_started_at = Instant::now();
-                            self.ever_loaded = false;
-                            let mpv2 = self.mpv()?;
-                            let _ = mpv2.command("loadfile", &[&new_url, "replace"]);
-                            let _ = mpv2.set_property("pause", false);
-                            return Ok(());
-                        }
-                    }
-                }
+                // All mapped audio tracks can be selected directly in mpv.
+                // Reopening here would discard the stream query and cache.
                 let mpv = self.mpv()?;
                 if property == "sid" {
                     let _ = mpv.set_property("sub-visibility", true);
@@ -1545,12 +1484,6 @@ impl PlayerCore {
         Ok(())
     }
 
-    /// Netflix-style skip, phase 1: commit the target and pause the media.
-    /// The seek itself is issued ~60 ms later from `advance_skip` so the
-    /// pause has landed in mpv (the old frame stays up while the UI fades
-    /// to black) and the seek is not torn mid-flight. A second skip while
-    /// one is in flight simply retargets: the transition keeps running on
-    /// its original fade budget and the newest target wins.
     fn begin_skip(&mut self, target_secs: f64, exact: bool) {
         let target = {
             let mut snap = self.snapshot.write();
@@ -1561,108 +1494,30 @@ impl PlayerCore {
             snap.seek_in_progress = true;
             target
         };
-        if let Some(skip) = self.skip.as_mut() {
-            skip.target_secs = target;
-            skip.exact = exact;
-            skip.done = false;
-            if skip.seek_issued_at.is_some() {
-                // Already seeking for a previous target: re-issue now so
-                // the newest target is the one that gets cached.
-                skip.seek_issued_at = Some(Instant::now());
-                self.issue_skip_seek(target, exact);
-            }
-            return;
-        }
-        self.skip = Some(SkipTransition::new(self.token, target, exact));
-        if let Ok(mpv) = self.mpv() {
-            let _ = mpv.set_property("pause", true);
-        }
-    }
-
-    /// Netflix-style skip, phases 2-4, called from the pump every frame:
-    /// issue the seek once the pause settled, then wait for the target to be
-    /// cached (seek complete + cache buffer healthy) before resuming.
-    fn advance_skip(&mut self) {
-        let Some(skip) = self.skip.as_ref() else {
-            return;
-        };
-        let token = skip.token;
-        if token != self.token {
+        if self.server_started_stream {
             self.skip = None;
             self.snapshot.write().seek_in_progress = false;
+            self.restart_at_media_time(target);
             return;
         }
-        let target = skip.target_secs;
-        let exact = skip.exact;
-        let started = skip.started_at;
-        let seek_at = skip.seek_issued_at;
-
-        // Phase 2: pause → seek.
-        if seek_at.is_none() {
-            if started.elapsed() >= SKIP_PAUSE_SETTLE {
-                if self.server_started_stream {
-                    // Transcoded stream: a seek is a server restart at the
-                    // target; it already caches server-side before the first
-                    // frame, so it runs its own buffering state.
-                    self.skip = None;
-                    self.snapshot.write().seek_in_progress = false;
-                    self.restart_at_media_time(target);
-                    return;
-                }
-                if let Some(skip) = self.skip.as_mut() {
-                    skip.seek_issued_at = Some(Instant::now());
-                }
-                self.issue_skip_seek(target, exact);
-            }
-            return;
-        }
-
-        // Phase 3: cache the target. mpv reports a seek as done once the
-        // demuxer is positioned; `paused-for-cache` then tells whether the
-        // decoder still lacks data. Resuming only when both are clear is
-        // what makes the jump feel instant: the first frame after the fade
-        // is already there.
-        let (seeking, cache_paused) = match self.mpv() {
-            Ok(mpv) => (
-                mpv.get_property::<bool>("seeking").unwrap_or(false),
-                mpv.get_property::<bool>("paused-for-cache").unwrap_or(false),
-            ),
-            Err(_) => (false, false),
-        };
-        let ready = !seeking && !cache_paused;
-        let timed_out = started.elapsed() >= SKIP_CACHE_TIMEOUT;
-        if ready || timed_out {
-            // Phase 4: resume. The UI lifts the black fade when it sees
-            // seek_in_progress clear (or the state return to Playing).
-            if let Ok(mpv) = self.mpv() {
-                let _ = mpv.set_property("pause", false);
-            }
-            self.skip = None;
-            let mut snap = self.snapshot.write();
-            snap.seek_in_progress = false;
-            snap.state = PlaybackState::Playing;
-            let _ = self.event_tx.send(PlayerEvent::StateChanged {
-                token,
-                state: PlaybackState::Playing,
-            });
-            let _ = self.event_tx.send(PlayerEvent::Position {
-                token,
-                position_secs: snap.position_secs,
-                duration_secs: snap.duration_secs,
-            });
+        let mode = if exact { "absolute+exact" } else { "absolute+keyframes" };
+        let issued = self.mpv().is_ok_and(|mpv| mpv.command("seek", &[&target.to_string(), mode]).is_ok());
+        self.skip = issued.then(|| SkipTransition { token: self.token, started_at: Instant::now() });
+        if !issued {
+            self.snapshot.write().seek_in_progress = false;
+            *self.seek_guard.lock() = None;
         }
     }
 
-    fn issue_skip_seek(&mut self, target: f64, exact: bool) {
-        if let Ok(mpv) = self.mpv() {
-            let _ = mpv.command(
-                "seek",
-                &[
-                    &target.to_string(),
-                    if exact { "absolute+exact" } else { "absolute+keyframes" },
-                ],
-            );
+    fn advance_skip(&mut self) {
+        let Some(skip) = &self.skip else { return };
+        if skip.token == self.token && skip.started_at.elapsed().as_secs() < 2
+            && self.mpv.as_ref().is_some_and(|mpv| mpv.get_property::<bool>("seeking").unwrap_or(false)) {
+            return;
         }
+        self.skip = None;
+        self.snapshot.write().seek_in_progress = false;
+        *self.seek_guard.lock() = None;
     }
 
     /// Seek on an unseekable server-transcoded stream = reopen the URL
@@ -1670,9 +1525,9 @@ impl PlayerCore {
     /// before input (instant start); mpv must not seek afterwards.
     /// Debounced: rapid scrubbing coalesces to the last target.
     fn restart_at_media_time(&mut self, target_secs: f64) {
-        if self.seek_restart_in_flight.elapsed() < std::time::Duration::from_millis(350) {
+        if self.seek_restart_in_flight.elapsed() < std::time::Duration::from_millis(120) {
             // Record the newest target: snapshot shows it immediately and
-            // the pump tail re-fires restart once the 350ms gate opens,
+            // the pump tail re-fires restart once the 120ms gate opens,
             // so the burst's final target always wins (previously dropped).
             self.snapshot.write().position_secs = target_secs;
             self.pending_restart_secs = Some(target_secs.max(0.0));
@@ -1682,52 +1537,16 @@ impl PlayerCore {
         self.pending_restart_secs = None;
         let Some(current) = self.active_path.clone() else { return };
         let url = current.to_string_lossy().to_string();
-        let last_q = url
-            .split("quality=")
-            .nth(1)
-            .map(|v| v.split('&').next().unwrap_or(""))
-            .filter(|v| !v.is_empty())
-            .map(|v| v.to_string());
-        let q_for_url: Option<String> = match last_q.as_deref() {
-            Some("auto") => {
-                // Keep Auto semantics across a seek: send the live EWMA so
-                // the server starts the rung we are actually sustaining.
-                None
-            }
-            other => other.map(|v| v.to_string()),
-        };
-        let bw_hint = if last_q.as_deref() == Some("auto") {
-            self.bw_ewma_kbps.round() as u32
-        } else { 0 };
-        let mut new_url = if last_q.as_deref() == Some("auto") {
-            valor_stream_url_with_bw(&url, target_secs, Some("auto"), bw_hint)
-        } else {
-            valor_stream_url_with(&url, target_secs, q_for_url.as_deref())
-        };
-        // Same-item restarts must not silently reset the user's audio /
-        // subtitle picks back to server defaults.
-        let carry_audio = self
-            .user_audio_track_id
-            .map(|id| id.max(0) as usize)
-            .or_else(|| stream_track_index_of(&url, "aid"));
-        let carry_sub = if self.user_subs_off {
-            None
-        } else {
-            self.user_sub_track_id
-                .map(|id| id.max(0) as usize)
-                .or_else(|| stream_track_index_of(&url, "sid"))
-        };
-        if let Some(aid) = carry_audio {
-            new_url.push_str(&stream_track_params(aid, carry_sub));
-        }
-        self.start_offset_secs = target_secs;
-        self.server_started_stream = true;
-        self.pending_seek_secs = 0.0;
+        let new_url = self.restart_url(&url, target_secs);
+        self.server_started_stream = valor_server_started(&new_url);
+        self.start_offset_secs = if self.server_started_stream { target_secs } else { 0.0 };
+        self.pending_seek_secs = if self.server_started_stream { 0.0 } else { target_secs };
         {
             let mut snap = self.snapshot.write();
+            snap.path = Some(PathBuf::from(&new_url));
             snap.position_secs = target_secs;
-            snap.start_offset_secs = target_secs;
-            snap.server_started_stream = true;
+            snap.start_offset_secs = self.start_offset_secs;
+            snap.server_started_stream = self.server_started_stream;
             snap.state = PlaybackState::Buffering;
         }
         let _ = self.event_tx.send(PlayerEvent::StateChanged {
@@ -1743,6 +1562,22 @@ impl PlayerCore {
             let _ = mpv.command("loadfile", &[&path.to_string_lossy(), "replace"]);
             let _ = mpv.set_property("pause", false);
         }
+    }
+
+    fn restart_url(&self, url: &str, pos: f64) -> String {
+        let q = quality_token_of(url);
+        let mut next = valor_stream_url_with_bw(url, pos, q.as_deref(), self.auto.kbps.round() as u32);
+        // mpv numbers audio and subtitle tracks from 1. The server uses
+        // zero-based indices within each kind.
+        let index = |id: i64| id.saturating_sub(1).max(0) as usize;
+        let aid = self.user_audio_track_id.map(index).or_else(|| stream_track_index_of(url, "aid"));
+        let sid = if self.user_subs_off { None } else {
+            self.user_sub_track_id.map(index).or_else(|| stream_track_index_of(url, "sid"))
+        };
+        if aid.is_some() || sid.is_some() {
+            next.push_str(&stream_track_params(aid.unwrap_or(0), sid));
+        }
+        next
     }
 
     /// Reload the current path immediately (used by automatic retries and
@@ -1761,34 +1596,7 @@ impl PlayerCore {
         if self.server_started_stream {
             let resume = self.retry_resume_secs.max(self.start_offset_secs).max(0.0);
             let url = current.to_string_lossy().to_string();
-            let last_q = url
-                .split("quality=")
-                .nth(1)
-                .map(|v| v.split('&').next().unwrap_or(""))
-                .filter(|v| !v.is_empty())
-                .map(|v| v.to_string());
-            let bw_hint = if last_q.as_deref() == Some("auto") {
-                self.bw_ewma_kbps.round() as u32
-            } else { 0 };
-            let mut new_url = if last_q.as_deref() == Some("auto") {
-                valor_stream_url_with_bw(&url, resume, Some("auto"), bw_hint)
-            } else {
-                valor_stream_url_with(&url, resume, last_q.as_deref())
-            };
-            let carry_audio = self
-                .user_audio_track_id
-                .map(|id| id.max(0) as usize)
-                .or_else(|| stream_track_index_of(&url, "aid"));
-            let carry_sub = if self.user_subs_off {
-                None
-            } else {
-                self.user_sub_track_id
-                    .map(|id| id.max(0) as usize)
-                    .or_else(|| stream_track_index_of(&url, "sid"))
-            };
-            if let Some(aid) = carry_audio {
-                new_url.push_str(&stream_track_params(aid, carry_sub));
-            }
+            let new_url = self.restart_url(&url, resume);
             self.start_offset_secs = resume;
             self.pending_seek_secs = 0.0;
             let path = PathBuf::from(new_url);
@@ -1939,92 +1747,45 @@ impl PlayerCore {
         });
     }
 
-    /// Netflix-style Auto quality: while a Valor Share stream requested
-    /// with `quality=auto` is playing, watch the EWMA throughput and
-    /// re-open at a concrete rung when the sustainable height changes
-    /// (one rung up at a time, any distance down, 8s cooldown). Manual
-    /// qualities and local files are never touched. Switching goes
-    /// through `restart_at_media_time`, so position is preserved and
-    /// the server starts the new transcode at the right media time.
     fn pump_auto_quality(&mut self) {
-        let Some(current) = self.active_path.clone() else { return };
-        let url = current.to_string_lossy().to_string();
-        if quality_token_of(&url).as_deref() != Some("auto") {
+        let now = Instant::now();
+        if !self.ever_loaded || self.next_retry_at.is_some() || !self.auto.due(now)
+            || self.pending_restart_secs.is_some() || self.skip.is_some() { return; }
+        let Some(path) = &self.active_path else { return };
+        let url = path.to_string_lossy();
+        if !url.contains("/api/valor/stream/") || quality_token_of(&url).as_deref() != Some("auto") {
             return;
         }
-        let state = self.snapshot.read().state;
-        if !matches!(state, PlaybackState::Playing | PlaybackState::Buffering) {
-            return;
-        }
-        // Source height from the live video params (updated in pump).
-        let src_h = {
-            let snap = self.snapshot.read();
-            snap.video_height.max(0) as u32
+        let (state, height, pos, duration, seeking) = {
+            let s = self.snapshot.read();
+            (s.state, s.video_height.max(0) as u32, s.position_secs, s.duration_secs, s.seek_in_progress)
         };
-        if src_h > 0 {
-            self.auto_src_height = src_h;
+        if seeking || !matches!(state, PlaybackState::Playing | PlaybackState::Buffering) { return; }
+        let Some(mpv) = self.mpv.as_ref() else { return };
+        let rate = mpv.get_property::<i64>("cache-speed").unwrap_or(0).max(0) as u64;
+        let kbps = (rate / 125).min(u32::MAX as u64) as u32;
+        let buffer = mpv.get_property::<f64>("demuxer-cache-duration").ok();
+        let stalled = mpv.get_property::<bool>("paused-for-cache").unwrap_or(false);
+        let ceiling = auto_ceiling(&url);
+        let current = stream_track_index_of(&url, "rung").map(|v| v as u32).unwrap_or(height).min(ceiling);
+        // A fully buffered tail drains even on a fast link. Never reopen it.
+        let tail = duration > pos && buffer.is_some_and(|s| s >= duration - pos - 0.5);
+        let next = self.auto.observe(now, current, ceiling, kbps, buffer, stalled);
+        if stalled || next.is_some_and(|h| h < current) {
+            self.recent_rates.record(&url, now, 0);
+        } else if !tail && kbps > 0 && buffer.is_some_and(|s| s >= 5.0) {
+            self.recent_rates.record(&url, now, (self.auto.kbps * 0.8) as u32);
         }
-        let src = if self.auto_src_height > 0 { self.auto_src_height } else { 1080 };
-        let bw = self.bw_ewma_kbps.round() as u32;
-        if bw == 0 {
-            return;
-        }
-        if self.auto_current_height == 0 {
-            self.auto_current_height = auto_height_for_bw(bw, src);
-            self.snapshot.write().auto_quality_height = self.auto_current_height;
-            return;
-        }
-        if self.auto_last_switch.elapsed() < std::time::Duration::from_secs(8) {
-            return;
-        }
-        let want = auto_next_height(self.auto_current_height, bw, src);
-        if want == self.auto_current_height || want == 0 {
-            return;
-        }
-        // Ignore micro-flaps: only cross rungs on a clear margin.
-        let cur_kbps_needed = match self.auto_current_height {
-            0..=360 => 1_400u32,
-            361..=480 => 3_000,
-            481..=720 => 8_000,
-            _ => 16_000,
-        };
-        if want > self.auto_current_height && bw < cur_kbps_needed + 800 {
-            return;
-        }
-        self.auto_current_height = want;
-        self.auto_last_switch = Instant::now();
-        let pos = self.snapshot.read().position_secs.max(0.0);
-        let token = format!("{want}p");
-        // Publish before restarting so the UI shows where Auto landed.
         {
             let mut snap = self.snapshot.write();
-            snap.auto_quality_height = want;
-            snap.active_quality = "auto".to_string();
+            snap.measured_bw_kbps = self.auto.kbps.round() as u32;
+            snap.auto_quality_height = height;
         }
-        let _ = self.event_tx.send(PlayerEvent::Toast(format!(
-            "Auto quality → {token} ({bw} kbps)"
-        )));
-        // Concrete rung replaces `auto` in the URL from here on; Auto
-        // re-arms only when the user picks it again (Netflix model:
-        // the player, not the manifest, owns rendition switching).
-        let mut new_url = valor_stream_url_with(&url, pos, Some(&token));
-        let carry_audio = self
-            .user_audio_track_id
-            .map(|id| id.max(0) as usize)
-            .or_else(|| stream_track_index_of(&url, "aid"));
-        let carry_sub = if self.user_subs_off {
-            None
-        } else {
-            self.user_sub_track_id
-                .map(|id| id.max(0) as usize)
-                .or_else(|| stream_track_index_of(&url, "sid"))
-        };
-        if let Some(aid) = carry_audio {
-            new_url.push_str(&stream_track_params(aid, carry_sub));
-        }
-        self.active_path = Some(PathBuf::from(new_url));
-        self.snapshot.write().active_quality = token;
-        self.restart_at_media_time(pos);
+        let Some(want) = next else { return };
+        if tail { return; }
+        // Keep the user's mode and requested rendition independent.
+        self.active_path = Some(PathBuf::from(with_auto_rung(&url, want)));
+        self.restart_at_media_time(pos.max(0.0));
     }
 
     fn pump_retries(&mut self) {
@@ -2050,10 +1811,7 @@ impl PlayerCore {
             self.retry_count = 0;
             self.retry_path = None;
             self.next_retry_at = None;
-            self.bw_ewma_kbps = 0.0;
-            self.auto_current_height = 0;
-            self.auto_src_height = 0;
-            self.auto_last_switch = Instant::now();
+            self.auto = Default::default();
             let audio_lang = self.preferred_audio_lang.clone();
             let sub_lang = self.preferred_sub_lang.clone();
             let subs_on = self.subtitles_enabled;
@@ -2133,6 +1891,7 @@ impl PlayerCore {
             };
             match event {
                 Event::FileLoaded => {
+                    self.last_meter_miss = None;
                     self.ever_loaded = true;
                     self.retry_count = 0;
                     self.retry_path = None;
@@ -2183,6 +1942,7 @@ impl PlayerCore {
                     let file_size_bytes = self
                         .active_path
                         .as_ref()
+                        .filter(|p| !is_remote_stream_path(p))
                         .and_then(|p| std::fs::metadata(p).ok())
                         .map(|m| m.len())
                         .unwrap_or(0);
@@ -2204,11 +1964,10 @@ impl PlayerCore {
                     });
                 }
                 Event::PlaybackRestart => {
-                    self.snapshot.write().state = PlaybackState::Playing;
-                    let _ = self.event_tx.send(PlayerEvent::StateChanged {
-                        token: self.token,
-                        state: PlaybackState::Playing,
-                    });
+                    let paused = self.mpv.as_ref().is_some_and(|mpv| mpv.get_property::<bool>("pause").unwrap_or(false));
+                    let state = if paused { PlaybackState::Paused } else { PlaybackState::Playing };
+                    self.snapshot.write().state = state;
+                    let _ = self.event_tx.send(PlayerEvent::StateChanged { token: self.token, state });
                 }
                 Event::EndFile(0) => {
                     if let Some(path) = self.active_path.clone() {
@@ -2272,20 +2031,25 @@ impl PlayerCore {
         {
             self.handle_load_failure(-13, "load timed out");
         }
+        self.advance_skip();
         if self.last_snapshot.elapsed().as_millis() >= 34 {
             // While a skip transition runs, the snapshot position is the
             // committed target held by the UI; mpv's time-pos still reports
             // the pre-seek frame, so do not overwrite it mid-transition.
             let skip_running = self.skip.is_some();
-            if let Some(mpv) = self.mpv.as_mut() {
+            // During a remote reopen mpv can still report the prior stream's
+            // timestamps. Don't combine them with the new stream's offset.
+            if let Some(mpv) = self.mpv.as_mut().filter(|_| self.ever_loaded) {
                 if !skip_running {
                     if let Ok(value) = mpv.get_property::<f64>("time-pos") {
-                        let is_seeking_prop = mpv.get_property::<bool>("seeking").unwrap_or(false);
+                        let position = media_position(value, self.start_offset_secs);
+                        let guarded = self.seek_guard.lock().is_some();
+                        let is_seeking_prop = guarded && mpv.get_property::<bool>("seeking").unwrap_or(false);
                         let hold_guard = {
                             let mut guard = self.seek_guard.lock();
                             if let Some((gtok, gpos, gt)) = *guard {
                                 if gtok == self.token && gt.elapsed().as_millis() < 900 {
-                                    if is_seeking_prop || (value - gpos).abs() > 1.75 {
+                                    if is_seeking_prop || (position - gpos).abs() > 1.75 {
                                         true
                                     } else {
                                         *guard = None;
@@ -2300,40 +2064,12 @@ impl PlayerCore {
                             }
                         };
                         if !hold_guard {
-                            self.snapshot.write().position_secs = value + self.start_offset_secs;
+                            self.snapshot.write().position_secs = position;
                         }
                     }
                 }
                 if let Ok(value) = mpv.get_property::<f64>("duration") {
-                    let (measured, fsize) = {
-                        let snap = self.snapshot.read();
-                        (snap.measured_bw_kbps, snap.file_size_bytes)
-                    };
-                    // Live throughput for Auto ABR: mpv `cache-speed` is
-                    // the demuxer's current read rate (bytes/sec) — the
-                    // real network number, unlike file size / duration
-                    // (which only describes the source bitrate). EWMA so
-                    // one slow segment does not thrash the ladder.
-                    let sample_kbps: f64 = match mpv.get_property::<f64>("cache-speed") {
-                        Ok(bytes_per_sec) if bytes_per_sec > 0.0 => bytes_per_sec * 8.0 / 1000.0,
-                        _ if measured == 0 && fsize > 0 && value > 0.0 => {
-                            estimate_bw_kbps(fsize, value + self.start_offset_secs) as f64
-                        }
-                        _ => 0.0,
-                    };
-                    if sample_kbps > 0.0 {
-                        self.bw_ewma_kbps = if self.bw_ewma_kbps <= 0.0 {
-                            sample_kbps
-                        } else {
-                            self.bw_ewma_kbps * 0.7 + sample_kbps * 0.3
-                        };
-                    }
-                    let mut snap = self.snapshot.write();
-                    snap.duration_secs = value + self.start_offset_secs;
-                    if self.bw_ewma_kbps > 0.0 {
-                        snap.measured_bw_kbps = self.bw_ewma_kbps.round() as u32;
-                    }
-                    drop(snap);
+                    self.snapshot.write().duration_secs = value + self.start_offset_secs;
                 }
                 if self.last_tracks.elapsed().as_millis() >= 250 {
                     if let Ok(gamma) = mpv.get_property::<String>("video-params/gamma") {
@@ -2387,18 +2123,12 @@ impl PlayerCore {
                 if let Ok(value) = mpv.get_property::<bool>("mute") {
                     self.snapshot.write().muted = value;
                 }
-                // Live loudness for UI meters (Netflix-style dancing equalizer):
-                // mpv exposes per-second buckets under `audio-1024/<i>/peak`.
-                {
-                    let mut peak = 0.0f32;
-                    for i in 0..16 {
-                        let key = format!("audio-1024/{i}/peak");
-                        if let Ok(v) = mpv.get_property::<f64>(&key) {
-                            peak = peak.max(v as f32);
-                        }
-                    }
-                    let mut snap = self.snapshot.write();
-                    snap.audio_peak = peak.clamp(0.0, 1.0);
+                // Some mpv builds expose no meter. Retry after a track change
+                // or delayed audio startup without polling 16 missing keys per tick.
+                if self.last_meter_miss.is_none_or(|t| t.elapsed().as_secs() >= 1) {
+                    let peak = meter_peak(|key| mpv.get_property::<f64>(key).ok());
+                    self.last_meter_miss = peak.is_none().then(Instant::now);
+                    self.snapshot.write().audio_peak = peak.unwrap_or_default();
                 }
                 if let Ok(paused) = mpv.get_property::<bool>("pause") {
                     // Resume gate: while mpv pre-buffers into cache-pause
@@ -2410,9 +2140,8 @@ impl PlayerCore {
                     // window is satisfied (cache-pause-wait), at which
                     // point paused-for-cache clears and we go Playing.
                     let cache_paused = mpv.get_property::<bool>("paused-for-cache").unwrap_or(false);
-                    let buffering = cache_paused || matches!(self.snapshot.read().state, PlaybackState::Buffering);
                     let mut snap = self.snapshot.write();
-                    if snap.state == PlaybackState::Playing && paused {
+                    if snap.state == PlaybackState::Playing && (paused || cache_paused) {
                         snap.state = if cache_paused { PlaybackState::Buffering } else { PlaybackState::Paused };
                     } else if snap.state == PlaybackState::Paused && !paused && !cache_paused {
                         snap.state = PlaybackState::Playing;
@@ -2423,7 +2152,6 @@ impl PlayerCore {
                     {
                         snap.state = PlaybackState::Playing;
                     }
-                    let _ = buffering;
                 }
                 if self.last_tracks.elapsed().as_millis() >= 250 {
                     let mut tracks = read_tracks(mpv);
@@ -2523,21 +2251,21 @@ impl PlayerCore {
                 }
             }
             self.pump_auto_quality();
-            // Netflix-style skip transition (pause → seek → cache →
-            // resume). Runs every frame while a skip is in flight.
-            self.advance_skip();
             if let Some(target) = self.pending_restart_secs {
-                if self.seek_restart_in_flight.elapsed() >= std::time::Duration::from_millis(350) {
+                if self.seek_restart_in_flight.elapsed() >= std::time::Duration::from_millis(120) {
                     self.pending_restart_secs = None;
                     self.restart_at_media_time(target);
                 }
             }
-            let state = self.snapshot.read().clone();
-            let _ = self.event_tx.send(PlayerEvent::Position {
-                token: state.token,
-                position_secs: state.position_secs,
-                duration_secs: state.duration_secs,
-            });
+            let position = {
+                let state = self.snapshot.read();
+                PlayerEvent::Position {
+                    token: state.token,
+                    position_secs: state.position_secs,
+                    duration_secs: state.duration_secs,
+                }
+            };
+            let _ = self.event_tx.send(position);
             self.last_snapshot = Instant::now();
         }
     }
@@ -2591,7 +2319,8 @@ impl PlayerCore {
             mpv_sys::mpv_render_context_set_update_callback(
                 context,
                 Some(on_mpv_update),
-                std::ptr::null_mut(),
+                self.repaint.as_deref().map_or(std::ptr::null_mut(), |tx|
+                    std::ptr::from_ref(tx).cast_mut().cast()),
             );
         }
         let _ = mpv.set_property("vo", "libmpv");
@@ -2601,7 +2330,7 @@ impl PlayerCore {
         let _ = mpv.set_property("cache", "yes");
         let _ = mpv.set_property("cache-pause", "yes");
         let _ = mpv.set_property("cache-pause-initial", "yes");
-        let _ = mpv.set_property("cache-pause-wait", 8.0_f64);
+        let _ = mpv.set_property("cache-pause-wait", 0.5_f64);
         let _ = mpv.set_property("cache-secs", 120.0_f64);
         let _ = mpv.set_property("network-timeout", 60.0_f64);
         let _ = mpv.set_property("demuxer-readahead-secs", 30.0_f64);
@@ -2612,24 +2341,24 @@ impl PlayerCore {
         Ok(())
     }
 
-    fn render_frame(&mut self, fbo: i32, width: i32, height: i32) -> Result<(), String> {
+    fn render_frame(&mut self, fbo: i32, width: i32, height: i32, cached: bool) -> Result<bool, String> {
         if self.mpv.is_none() {
-            return Ok(());
+            return Ok(false);
         }
         self.ensure_render_context()?;
         let context = self
             .render_context
             .as_ref()
             .ok_or_else(|| "video render context unavailable".to_owned())?;
-        unsafe {
-            mpv_sys::mpv_render_context_update(context.as_ptr());
-        }
+        let updates = unsafe { mpv_sys::mpv_render_context_update(context.as_ptr()) };
+        if cached && !self.refresh_frame && updates == 0 { return Ok(false); }
         let mut target = mpv_sys::mpv_opengl_fbo {
             fbo,
             w: width,
             h: height,
             internal_format: 0,
         };
+        let mut block_for_target = i32::from(self.snapshot.read().state == PlaybackState::Playing);
         let mut flip_y = 1;
         let mut params = [
             mpv_sys::mpv_render_param {
@@ -2641,6 +2370,10 @@ impl PlayerCore {
                 data: (&mut flip_y as *mut i32).cast(),
             },
             mpv_sys::mpv_render_param {
+                type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                data: (&mut block_for_target as *mut i32).cast(),
+            },
+            mpv_sys::mpv_render_param {
                 type_: 0,
                 data: std::ptr::null_mut(),
             },
@@ -2650,8 +2383,9 @@ impl PlayerCore {
         if result < 0 {
             return Err(format!("Video frame render failed (mpv error {result})"));
         }
+        self.refresh_frame = false;
         unsafe { mpv_sys::mpv_render_context_report_swap(context.as_ptr()) };
-        Ok(())
+        Ok(true)
     }
 
     fn shutdown(&mut self) {
@@ -2663,6 +2397,20 @@ impl PlayerCore {
         }
         self.snapshot.write().state = PlaybackState::Idle;
     }
+}
+
+fn media_position(time_pos: f64, stream_start: f64) -> f64 {
+    time_pos + stream_start
+}
+
+fn meter_peak(mut sample: impl FnMut(&str) -> Option<f64>) -> Option<f32> {
+    let mut peak = None::<f64>;
+    for i in 0..16 {
+        if let Some(value) = sample(&format!("audio-1024/{i}/peak")) {
+            peak = Some(peak.unwrap_or_default().max(value));
+        }
+    }
+    peak.map(|value| value.min(1.0) as f32)
 }
 
 fn read_tracks(mpv: &Mpv) -> Vec<crate::PlayerTrack> {
@@ -2835,7 +2583,12 @@ unsafe fn node_string(node: &mpv_sys::mpv_node) -> Option<String> {
     )
 }
 
-unsafe extern "C" fn on_mpv_update(_context: *mut c_void) {}
+unsafe extern "C" fn on_mpv_update(context: *mut c_void) {
+    // Only signal the UI here. Calling mpv or waiting on its lock can deadlock.
+    if let Some(tx) = unsafe { context.cast::<Sender<()>>().as_ref() } {
+        let _ = tx.try_send(());
+    }
+}
 
 unsafe extern "C" fn mpv_get_gl_proc(
     _context: *mut c_void,
@@ -3034,6 +2787,12 @@ fn read_audio_devices(mpv: &Mpv) -> Vec<PlayerAudioDevice> {
     devices
 }
 
+fn rebase_valor_path(path: &std::path::Path, old: &str, new: &str) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    let rest = raw.strip_prefix(old.trim_end_matches('/'))?;
+    rest.starts_with("/api/valor/stream/").then(|| PathBuf::from(format!("{}{rest}", new.trim_end_matches('/'))))
+}
+
 /// Rebuild a Valor Share stream URL at a new media time / quality.
 /// Preserves the `st` auth token; drops any previous `t`/`quality`.
 /// Returns the input unchanged for non-Valor URLs.
@@ -3058,6 +2817,7 @@ pub fn valor_stream_url_with_bw(url: &str, t_secs: f64, quality: Option<&str>, b
         let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
         let key_lc = key.to_ascii_lowercase();
         if key_lc == "t" || key_lc == "quality" || key_lc == "bw_kbps" || key_lc == "aid" || key_lc == "sid" { continue; }
+        if key_lc == "rung" && quality != Some("auto") { continue; }
         params.push(pair.to_string());
     }
     if t_secs > 0.5 {
@@ -3082,11 +2842,34 @@ pub fn valor_stream_url_with_bw(url: &str, t_secs: f64, quality: Option<&str>, b
 
 const AUTO_LADDER: [u32; 4] = [360, 480, 720, 1080];
 
-/// Map measured throughput (kbps) to the Auto transcode height. Mirrors
-/// the server `auto_quality_height` thresholds exactly so client and
-/// server agree on the first session; the client then stays in charge
-/// (it re-opens with a concrete `quality=<h>p` on switches, like
-/// Netflix abandoning a rendition).
+fn auto_ceiling(url: &str) -> u32 {
+    let src = stream_track_index_of(url, "src_h").filter(|&h| h > 0).unwrap_or(1080);
+    let limit = stream_track_index_of(url, "limit_h").unwrap_or(1080);
+    src.min(limit).min(1080) as u32
+}
+
+pub fn with_auto_rung(url: &str, height: u32) -> String {
+    let Some((base, query)) = url.split_once('?') else { return url.to_owned() };
+    let params = query.split('&').filter(|p| !p.starts_with("rung=")).collect::<Vec<_>>();
+    format!("{base}?{}&rung={height}", params.join("&"))
+}
+
+/// Share serves a file directly at native resolution. Only a server seek
+/// changes the origin of the decoded timeline.
+pub fn valor_server_started(url: &str) -> bool {
+    let Some(q) = quality_token_of(url) else { return false };
+    let limit = auto_ceiling(url);
+    if limit == 0 { return false; }
+    let target = if q == "auto" {
+        stream_track_index_of(url, "rung").map(|v| v as u32).unwrap_or_else(|| {
+            stream_track_index_of(url, "bw_kbps").map_or(720, |v| auto_height_for_bw(v as u32, 1080))
+        })
+    } else if let Ok(h) = q.trim_end_matches('p').parse::<u32>() { h }
+    else { return false };
+    stream_track_index_of(url, "src_h").filter(|&h| h > 0)
+        .is_none_or(|src| (target.min(limit) as usize) < src)
+}
+
 pub fn auto_height_for_bw(bw_kbps: u32, src_height: u32) -> u32 {
     let max_h = if src_height > 0 { src_height } else { 1080 };
     let want = match bw_kbps {
@@ -3142,15 +2925,7 @@ pub fn quality_token_of(url: &str) -> Option<String> {
     None
 }
 
-/// `&aid=N[&sid=M]` query suffix for Valor Share stream URLs. The server
-/// reads these as per-kind *indexes* (`valor_share` `want_audio` /
-/// `want_sub`), and the mpv track ids the UI hands us are unique across
-/// kinds but ordered by demuxer appearance — for homogeneous layouts
-/// (video, then all audio, then all subs) id == index, which is how the
-/// old code got away with passing the raw id. Keeping the params in one
-/// place means every restart path (audio switch, seek restart, retry,
-/// Auto-quality) carries the user's picks identically instead of each
-/// builder dropping whichever param it forgot.
+/// Server-side track indexes for same-item restarts.
 fn stream_track_params(audio_idx: usize, sub_idx: Option<usize>) -> String {
     let mut out = format!("&aid={audio_idx}");
     if let Some(sid) = sub_idx {
@@ -3342,10 +3117,10 @@ fn load_path(
     if is_remote {
         // Deep, smooth profile: 120s cache window + 60s readahead keeps
         // LAN/WAN jitter invisible. cache-pause (-initial) ON means the
-        // first play pre-buffers ~10s before the first frame instead of
+        // first play pre-buffers briefly before the first frame instead of
         // stalling on segment 1 (the old cache-pause=off profile).
         let _ = mpv.set_property("cache-secs", 120.0_f64);
-        let _ = mpv.set_property("cache-pause-wait", 10.0_f64);
+        let _ = mpv.set_property("cache-pause-wait", 0.5_f64);
         let _ = mpv.set_property("network-timeout", 60.0_f64);
         let _ = mpv.set_property("demuxer-readahead-secs", 60.0_f64);
         let _ = mpv.set_property("demuxer-max-bytes", "600MiB");
@@ -3353,6 +3128,7 @@ fn load_path(
         let _ = mpv.set_property("cache-on-disk", "yes");
         let _ = mpv.set_property("hr-seek", "no");
     } else {
+        let _ = mpv.set_property("cache-pause-wait", 0.1_f64);
         let _ = mpv.set_property("cache-secs", 30.0_f64);
         let _ = mpv.set_property("demuxer-readahead-secs", 20.0_f64);
         let _ = mpv.set_property("demuxer-max-bytes", "150MiB");
@@ -3468,6 +3244,19 @@ mod tests {
     use std::path::Path;
 
     #[test]
+    fn server_seek_uses_absolute_playhead() {
+        assert_eq!(super::media_position(0.25, 720.0), 720.25);
+        assert_eq!(super::media_position(720.25, 0.0), 720.25);
+    }
+
+    #[test]
+    fn meter_distinguishes_missing_samples_from_silence() {
+        assert_eq!(super::meter_peak(|_| None), None);
+        assert_eq!(super::meter_peak(|_| Some(0.0)), Some(0.0));
+        assert_eq!(super::meter_peak(|key| (key == "audio-1024/15/peak").then_some(0.75)), Some(0.75));
+    }
+
+    #[test]
     fn remote_display_name_follows_vlc_item_naming() {
         // Last path segment, query stripped, percent-decoded, '/' -> ' '.
         assert_eq!(
@@ -3524,6 +3313,32 @@ mod tests {
         assert!(u.contains("st=tok"), "{u}");
         let u2 = valor_stream_url_with_bw("http://h/api/valor/stream/x", 0.0, Some("720p"), 5000);
         assert!(!u2.contains("bw_kbps"), "{u2}");
+    }
+
+    #[test]
+    fn auto_survives_seek_and_native_transition() {
+        let url = "http://h/api/valor/stream/a?src_h=1080&limit_h=1080&quality=auto&st=x";
+        let lower = super::with_auto_rung(url, 480);
+        let seek = valor_stream_url_with_bw(&lower, 91.0, Some("auto"), 20000);
+        assert!(super::valor_server_started(&seek));
+        let native = super::with_auto_rung(&seek, 1080);
+        assert!(!super::valor_server_started(&native));
+        assert_eq!(quality_token_of(&native).as_deref(), Some("auto"));
+        assert_eq!(native.matches("rung=").count(), 1);
+        assert!(native.contains("st=x"));
+        assert!(!super::valor_server_started(&lower.replace("limit_h=1080", "limit_h=0")));
+        assert!(!valor_stream_url_with_bw(&lower, 0.0, Some("720p"), 0).contains("rung="));
+    }
+
+    #[test]
+    fn network_rebase_matches_the_exact_peer_and_preserves_playback_params() {
+        let old = "http://192.168.1.7:9000";
+        let new = "http://192.168.1.10:9000";
+        let tail = "/api/valor/stream/clip?quality=auto&rung=480&t=15&aid=1";
+        let from = |s: &str| super::rebase_valor_path(std::path::Path::new(s), old, new);
+        assert_eq!(from(&format!("{old}{tail}")), Some(std::path::PathBuf::from(format!("{new}{tail}"))));
+        assert_eq!(from(&format!("{old}1{tail}")), None);
+        assert_eq!(from(&format!("{old}/movie.mkv")), None);
     }
 
     #[test]

@@ -72,7 +72,6 @@ impl LocalVideoServer {
             .local_addr()
             .map_err(|e| format!("Failed reading server port: {e}"))?
             .port();
-        let _ = listener.set_nonblocking(true);
 
         let state = Arc::new(RwLock::new(ServerSharedState::default()));
         let stop = Arc::new(AtomicBool::new(false));
@@ -82,18 +81,9 @@ impl LocalVideoServer {
         std::thread::Builder::new()
             .name("valor-cast-http".into())
             .spawn(move || {
-                while !stop_clone.load(Ordering::Relaxed) {
-                    match listener.accept() {
-                        Ok((stream, _addr)) => {
-                            let s = Arc::clone(&st_clone);
-                            std::thread::spawn(move || handle_client(stream, s));
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(25));
-                        }
-                        Err(_) => break,
-                    }
-                }
+                valor_core::net::serve_tcp(listener, stop_clone, 6, move |stream| {
+                    handle_client(stream, Arc::clone(&st_clone))
+                });
             })
             .map_err(|e| format!("Failed spawning HTTP server thread: {e}"))?;
 
@@ -104,6 +94,7 @@ impl LocalVideoServer {
 impl Drop for LocalVideoServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect_timeout(&([127, 0, 0, 1], self.port).into(), Duration::from_millis(80));
     }
 }
 
@@ -164,9 +155,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
             while !target.is_file() && Instant::now() < deadline {
                 match &hls_session {
                     Some(sess) => {
-                        if !sess.wait_for_next_segment(Duration::from_millis(500)) {
-                            break;
-                        }
+                        if !sess.is_alive() { break; }
+                        sess.wait_for_next_segment(Duration::from_millis(250));
                     }
                     None => {
                         std::thread::sleep(Duration::from_millis(80));
@@ -650,9 +640,12 @@ async function report() {
     });
   } catch(_) {}
 }
-setInterval(poll, 1200);
-setInterval(report, 2000);
-poll();
+async function repeat(action, delay) {
+  await action();
+  setTimeout(() => repeat(action, delay), delay());
+}
+repeat(poll, () => curUrl ? 750 : 2000);
+repeat(report, () => v.paused ? 5000 : 2000);
 </script>
 </body>
 </html>"##;
