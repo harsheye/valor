@@ -3461,6 +3461,7 @@ fn native_gl_proc(_: &(), _: &str) -> *mut c_void {
 #[cfg(test)]
 mod tests {
     use super::{
+        auto_height_for_bw, auto_next_height, quality_token_of, valor_stream_url_with_bw,
         display_name_from_url, friendly_load_error, is_remote_stream_path,
         is_retryable_load_error, mpv_error_from_end_file, percent_decode_uri_component,
     };

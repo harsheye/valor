@@ -59,6 +59,7 @@ pub struct ValorShellApp {
     tokens: ShellTokens,
     icons: IconRegistry,
     items: Vec<MediaItem>,
+    playback_item_lookup: Option<(PathBuf, Option<usize>)>,
     history: Vec<HistoryEntry>,
     sessions: Vec<WatchSession>,
     positions: HashMap<String, PlaybackPosition>,
@@ -100,6 +101,8 @@ pub struct ValorShellApp {
     remote_resolve_rx: Receiver<RemoteResolveMsg>,
     /// Media name while a magnet is resolving (metadata + first pieces).
     resolving_magnet: Option<String>,
+    progress_poll: Option<std::thread::JoinHandle<()>>,
+    last_progress_poll: Option<std::time::Instant>,
     video_fade_done_token: u64,
     video_fade_started: Option<std::time::Instant>,
     resume_save_state: ResumeSaveState,
@@ -476,6 +479,7 @@ impl ValorShellApp {
             tokens: ShellTokens::default(),
             icons: IconRegistry::new(),
             items,
+            playback_item_lookup: None,
             history,
             sessions,
             positions,
@@ -513,6 +517,8 @@ impl ValorShellApp {
             remote_resolve_tx,
             remote_resolve_rx,
             resolving_magnet: None,
+            progress_poll: None,
+            last_progress_poll: None,
             video_fade_done_token: 0,
             video_fade_started: None,
             resume_save_state: ResumeSaveState::default(),
@@ -1116,6 +1122,7 @@ impl ValorShellApp {
             tracing::warn!(%error, "Could not register played media item in library");
         }
         self.items.push(item);
+        self.playback_item_lookup = None;
     }
 
     fn save_playback_session(
@@ -1457,6 +1464,7 @@ impl ValorShellApp {
             });
         }
         self.items = items;
+        self.playback_item_lookup = None;
         self.state.folder_counts = self.db.folder_media_counts().unwrap_or_default();
         spawn_background_thumbnailer(&self.items, &self.state.excluded_paths);
     }
@@ -2445,13 +2453,15 @@ impl eframe::App for ValorShellApp {
                 self.player_error = Some(render_error);
             }
             let matched_item = snapshot.path.as_ref().and_then(|path| {
-                self.items
-                    .iter()
-                    .find(|item| {
-                        let p = std::path::Path::new(&item.file_path);
-                        p == path.as_path() || item.file_path.eq_ignore_ascii_case(&path.to_string_lossy())
-                    })
-                    .cloned()
+                if !self.playback_item_lookup.as_ref().is_some_and(|(previous, _)| previous == path) {
+                    let path_str = path.to_string_lossy();
+                    let index = self.items.iter().position(|item| {
+                        std::path::Path::new(&item.file_path) == path ||
+                            item.file_path.eq_ignore_ascii_case(&path_str)
+                    });
+                    self.playback_item_lookup = Some((path.clone(), index));
+                }
+                self.playback_item_lookup.as_ref()?.1.and_then(|i| self.items.get(i))
             });
             let fingerprint = snapshot.path.as_ref().map(|path| {
                 matched_item
@@ -3176,8 +3186,14 @@ impl eframe::App for ValorShellApp {
         if self.resolving_magnet.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
             // Refresh aria2 progress for the status line.
-            let torrent = Arc::clone(&self.torrent);
-            std::thread::spawn(move || torrent.poll_progress());
+            let poll_due = self.last_progress_poll.is_none_or(|last| {
+                last.elapsed() >= std::time::Duration::from_millis(400)
+            });
+            if poll_due && self.progress_poll.as_ref().is_none_or(|task| task.is_finished()) {
+                let torrent = Arc::clone(&self.torrent);
+                self.last_progress_poll = Some(std::time::Instant::now());
+                self.progress_poll = Some(std::thread::spawn(move || torrent.poll_progress()));
+            }
         }
 
         // Loading gate: the opening overlay (poster + spinner + title)
