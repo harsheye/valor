@@ -109,11 +109,11 @@ pub fn panel_open_amount(
         return 0.0;
     }
     let open_at = state.panel_anim_changed_at.unwrap_or_else(Instant::now);
-    let t = open_at.elapsed().as_secs_f32() / 0.22;
+    let t = open_at.elapsed().as_secs_f32() / 0.12;
     if t < 1.0 {
         ctx.request_repaint_after(Duration::from_millis(16));
     }
-    ease_out_cubic(t.clamp(0.0, 1.0))
+    0.65 + 0.35 * ease_out_cubic(t.clamp(0.0, 1.0))
 }
 
 pub fn begin_panel_close(state: &mut CinemaState) {
@@ -251,6 +251,7 @@ pub fn render_next_episode_panel(
     let panel_rect = panel_rect_with_anim(base_rect, anim, tk);
 
     egui::Area::new(Id::new("cinema_panel_next_ep"))
+        .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
         .show(ctx, |ui| {
@@ -308,24 +309,7 @@ pub fn render_next_episode_panel(
                     crate::media_pages::request_still_fetch(ui, u);
                 }
             }
-            let next_tex = controller
-                .ui_state()
-                .episode_thumbnails
-                .get(&next_ep.id)
-                .copied()
-                .or_else(|| {
-                    next_ep
-                        .thumbnail_url
-                        .as_deref()
-                        .and_then(crate::media_pages::still_path_for)
-                        .and_then(|pp| {
-                            controller
-                                .ui_state()
-                                .episode_thumbnails
-                                .get(&pp.to_string_lossy().to_string())
-                                .copied()
-                        })
-                });
+            let next_tex = controller.visible_artwork(ui, thumb_rect, next_ep);
             if let Some(tex_id) = next_tex {
                 p.image(
                     tex_id,
@@ -468,6 +452,7 @@ pub fn render_episodes_panel(
     let mut eq_peaks = state.eq_peaks;
 
     egui::Area::new(Id::new("cinema_panel_episodes"))
+        .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
         .show(ctx, |ui| {
@@ -647,11 +632,6 @@ pub fn render_episodes_panel(
                         .or_else(|| series.seasons.first())
                     {
                         for ep in &season.episodes {
-                            if let Some(u) = ep.thumbnail_url.as_deref() {
-                                if u.starts_with('/') {
-                                    crate::media_pages::request_still_fetch(ui, u);
-                                }
-                            }
                             // Episodes known only from TMDB (not on disk /
                             // not on the connected server) are listed but
                             // greyed out and non-playable.
@@ -679,6 +659,14 @@ pub fn render_episodes_panel(
                                 state.scroll_current_ep_into_view = false;
                             }
 
+                            if !ui.is_rect_visible(row_rect) {
+                                continue;
+                            }
+                            if let Some(u) = ep.thumbnail_url.as_deref() {
+                                if u.starts_with('/') {
+                                    crate::media_pages::request_still_fetch(ui, u);
+                                }
+                            }
                             if selected {
                                 // Netflix: current episode gets a solid panel, a
                                 // left white rail, and a dimmed thumbnail with
@@ -712,7 +700,7 @@ pub fn render_episodes_panel(
                                     fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim),
                                 );
                                 if let Some(tex_id) =
-                                    controller.ui_state().episode_thumbnails.get(&ep.id).copied()
+                                    controller.visible_artwork(ui, thumb_rect, ep)
                                 {
                                     ui.painter().image(
                                         tex_id,
@@ -803,7 +791,7 @@ pub fn render_episodes_panel(
                                         fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim),
                                     );
                                     if let Some(tex_id) =
-                                        controller.ui_state().episode_thumbnails.get(&ep.id).copied()
+                                        controller.visible_artwork(ui, thumb_rect, ep)
                                     {
                                         ui.painter().image(
                                             tex_id,
@@ -862,7 +850,7 @@ pub fn render_episodes_panel(
                                     fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim),
                                 );
                                 if let Some(tex_id) =
-                                    controller.ui_state().episode_thumbnails.get(&ep.id).copied()
+                                    controller.visible_artwork(ui, thumb_rect, ep)
                                 {
                                     ui.painter().image(
                                         tex_id,
@@ -1046,6 +1034,7 @@ pub fn render_audio_subtitles_panel(
     let active_sub = controller.active_subtitle;
 
     egui::Area::new(Id::new("cinema_panel_audio_subs"))
+        .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
         .show(ctx, |ui| {
@@ -1335,6 +1324,7 @@ pub fn render_speed_panel(
     ];
 
     egui::Area::new(Id::new("cinema_panel_speed"))
+        .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
         .show(ctx, |ui| {

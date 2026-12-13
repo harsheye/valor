@@ -354,6 +354,20 @@ fn issue_smooth_seek(
     });
 }
 
+fn active_player_panel(state: &PlayerUiState) -> Option<PanelKind> {
+    if state.subtitles_popup_open {
+        Some(PanelKind::SubsAudio)
+    } else {
+        match state.panel {
+            Some(PlayerPanel::Viewing | PlayerPanel::Picture | PlayerPanel::Speed) => Some(PanelKind::Viewing),
+            Some(PlayerPanel::Queue) => Some(PanelKind::Queue),
+            Some(PlayerPanel::Bookmarks) => Some(PanelKind::Bookmarks),
+            Some(PlayerPanel::Tracks) => Some(PanelKind::SubsAudio),
+            None => None,
+        }
+    }
+}
+
 pub fn show_cnx_player(
     ui: &mut Ui,
     snapshot: &PlayerSnapshot,
@@ -377,17 +391,7 @@ pub fn show_cnx_player(
     let win_rect = ui.max_rect();
     let cur_ppp = ui.ctx().pixels_per_point();
 
-    let active_panel = if state.subtitles_popup_open {
-        Some(PanelKind::SubsAudio)
-    } else {
-        match state.panel {
-            Some(PlayerPanel::Viewing | PlayerPanel::Picture | PlayerPanel::Speed) => Some(PanelKind::Viewing),
-            Some(PlayerPanel::Queue) => Some(PanelKind::Queue),
-            Some(PlayerPanel::Bookmarks) => Some(PanelKind::Bookmarks),
-            Some(PlayerPanel::Tracks) => Some(PanelKind::SubsAudio),
-            None => None,
-        }
-    };
+    let active_panel = active_player_panel(state);
 
     // Quality switching only exists for network streams; local files
     // have one native resolution, so the selector (and its pill space)
@@ -607,9 +611,11 @@ pub fn show_cnx_player(
         PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking
     ) {
         let center = layout.video.center();
-        let t = ui.input(|i| i.time);
+        let t = if state.prefers_reduced_motion { 0.0 } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(16));
+            ui.input(|i| i.time)
+        };
         crate::spinner::render_red_arc_spinner(ui, center, 26.0, t);
-        ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
 
     let target_sub_margin = compute_static_sub_margin_y(&layout);
@@ -1220,7 +1226,13 @@ pub fn show_cnx_player(
         ui.data_mut(|d| d.insert_temp(qual_pop_id, qual_pop_open));
     }
 
-    if let (Some(pk), Some(p_rect)) = (active_panel, layout.panel) {
+    let selected_panel = active_player_panel(state);
+    let panel_rect = if selected_panel == active_panel {
+        layout.panel
+    } else {
+        compute_layout(win_rect, 1.0, state.is_fullscreen, selected_panel, show_quality_btn).panel
+    };
+    if let (Some(pk), Some(p_rect)) = (selected_panel, panel_rect) {
         match pk {
             PanelKind::Viewing => show_viewing_panel(ui, p_rect, layout.is_sheet, snapshot, state, &mut action, command_sender, panel_just_opened),
             PanelKind::SubsAudio => show_subs_audio_panel(ui, p_rect, layout.is_sheet, snapshot, state, &mut action, command_sender, panel_just_opened),
@@ -1440,6 +1452,7 @@ fn show_viewing_panel(
     let mut is_dragging_now = false;
 
     egui::Area::new(Id::new("cnx_viewing_panel"))
+        .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(p_rect.min)
         .constrain(false)
@@ -3156,6 +3169,31 @@ mod tests {
                 "subtitle margin ({scaled_px}px) must sit above timeline ({timeline_from_bottom}px) at {w}x{h}"
             );
         }
+    }
+
+    #[test]
+    fn viewing_button_registers_panel_on_release_frame() {
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0));
+        let layout = compute_layout(rect, 1.0, false, None, false);
+        let button = layout.right_pill.min + vec2(5.0 + 2.0 * 38.0 + 18.0, 23.0);
+        let mut state = PlayerUiState::default();
+        let snapshot = PlayerSnapshot { state: PlaybackState::Paused, ..Default::default() };
+        let tokens = crate::shell_tokens::ShellTokens::default();
+        for press in [None, Some(true), Some(false)] {
+            let mut events = vec![egui::Event::PointerMoved(button)];
+            if let Some(pressed) = press {
+                events.push(egui::Event::PointerButton {
+                    pos: button, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                show_cnx_player(ui, &snapshot, &tokens, None, &mut state, None, &mut |_| {});
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(state.panel, Some(PlayerPanel::Viewing));
+        assert!(ctx.memory(|m| m.area_rect(Id::new("cnx_viewing_panel")).is_some()));
     }
 
     #[test]

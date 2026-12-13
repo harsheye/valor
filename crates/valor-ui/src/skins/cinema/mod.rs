@@ -421,7 +421,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    let series_opt = controller.series().cloned();
+    let series_opt = controller.ui_state().series_data.clone();
     let has_series = series_opt.as_ref().is_some_and(|s| s.has_episodes());
     let next_ep_opt = series_opt.as_ref().and_then(|s| s.next_episode.clone());
     let credits_trigger = series_opt
@@ -584,7 +584,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             .collect();
         ui.painter().add(Shape::line(pts, Stroke::new(tk.px(5.0), tk.accent)));
         if !prefers_reduced {
-            ctx.request_repaint();
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 

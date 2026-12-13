@@ -2795,82 +2795,24 @@ impl eframe::App for ValorShellApp {
                     &self.positions,
                     &self.player_ui.bookmarks,
                     &self.state.tmdb_series_cache,
-                );
+                ).map(Arc::new);
             }
-            self.player_ui.episode_thumbnails.clear();
-            if let Some(ref ser) = self.player_ui.series_data {
-                for season in &ser.seasons {
-                    for ep in &season.episodes {
-                        let thumb_path = valor_ui::media_pages::thumbnail_path(&ep.fingerprint)
-                            .or_else(|| {
-                                ep.thumbnail_url
-                                    .as_deref()
-                                    .map(std::path::PathBuf::from)
-                                    .filter(|p| p.exists())
-                                    .or_else(|| {
-                                        ep.thumbnail_url
-                                            .as_deref()
-                                            .filter(|u| !u.trim().is_empty())
-                                            .and_then(valor_ui::media_pages::still_path_for)
-                                    })
-                            });
-                        let key = if ep.fingerprint.is_empty() {
-                            ep.id.as_str()
-                        } else {
-                            ep.fingerprint.as_str()
-                        };
-                        if let Some(tex) =
-                            self.textures.get_or_request(&ctx, key, thumb_path.as_ref())
-                        {
-                            self.player_ui
-                                .episode_thumbnails
-                                .insert(ep.id.clone(), tex.id());
-                        }
-                    }
-                }
-            }
-            // Queue entries (used when there is no series data) carry only
-            // a path + title; resolve their thumbnails by path so the
-            // next-episode card shows one too.
-            {
-                let next_path = snapshot
-                    .queue
-                    .get(snapshot.queue_index + 1)
-                    .map(|e| e.path.clone());
-                if let Some(path) = next_path {
-                    let fp = self
-                        .items
-                        .iter()
-                        .find(|it| {
-                            it.file_path.eq_ignore_ascii_case(&path.to_string_lossy())
-                                || valor_ui::series_provider::norm_path_eq(
-                                    &it.file_path,
-                                    &path.to_string_lossy(),
-                                )
-                        })
-                        .map(|it| it.fingerprint.clone());
-                    let thumb_path = fp
-                        .as_deref()
-                        .and_then(valor_ui::media_pages::thumbnail_path);
-                    if let Some(tp) = thumb_path {
-                        let key = fp.as_deref().unwrap_or("");
-                        if let Some(tex) =
-                            self.textures.get_or_request(&ctx, key, Some(&tp))
-                        {
-                            let tex_id = tex.id();
-                            let path_str = path.to_string_lossy().to_string();
-                            self.player_ui
-                                .episode_thumbnails
-                                .insert(path_str.clone(), tex_id);
-                            self.player_ui
-                                .episode_thumbnails
-                                .insert(path.to_string_lossy().to_string(), tex_id);
-                        }
-                    }
-                }
-            }
-
-            let action = valor_ui::player_ui::show(
+            let mut artwork = |ep: &valor_ui::series_provider::EpisodeInfo| {
+                let fingerprint = if ep.fingerprint.is_empty() && snapshot.queue.get(snapshot.queue_index + 1).is_some_and(|entry| entry.path.to_string_lossy() == ep.id) {
+                    self.items.iter().find(|item| valor_ui::series_provider::norm_path_eq(&item.file_path, &ep.id))
+                        .map(|item| item.fingerprint.as_str()).unwrap_or("")
+                } else {
+                    &ep.fingerprint
+                };
+                let path = valor_ui::media_pages::thumbnail_path(fingerprint).or_else(|| {
+                    let url = ep.thumbnail_url.as_deref()?;
+                    let path = std::path::Path::new(url);
+                    if path.is_file() { Some(path.to_owned()) } else { valor_ui::media_pages::still_path_for(url) }
+                });
+                let key = if fingerprint.is_empty() { &ep.id } else { fingerprint };
+                self.textures.get_or_request(&ctx, key, path.as_ref()).map(|tex| tex.id())
+            };
+            let action = valor_ui::player_ui::show_with_artwork(
                 &mut player_ui,
                 &snapshot,
                 tokens,
@@ -2879,6 +2821,7 @@ impl eframe::App for ValorShellApp {
                 &mut self.player_ui,
                 player_error_display.as_deref(),
                 &mut send,
+                Some(&mut artwork),
             );
             if action.toggle_auto_next {
                 self.state.settings.auto_next = self.player_ui.auto_next;
@@ -2889,9 +2832,6 @@ impl eframe::App for ValorShellApp {
                 // just clears the terminal error card so the retry
                 // progress (Buffering) is what the user sees.
                 self.player_error = None;
-                let _ = self.player.send(valor_player::PlayerCommand::Retry {
-                    token: snapshot.token,
-                });
             }
             if action.open_cast_picker {
                 self.state.cast_target_path = snapshot.path.clone();
@@ -3210,7 +3150,7 @@ impl eframe::App for ValorShellApp {
             let elapsed = self.opening_since.elapsed().as_secs_f64();
             let fade = valor_ui::ui_helpers::arke_ease_out(((elapsed / 0.18).clamp(0.0, 1.0)) as f32);
             let alpha = (fade * 255.0) as u8;
-            let show_spinner = elapsed > 0.4;
+            let show_spinner = elapsed > 0.4 && !self.state.settings.prefers_reduced_motion;
             let status_line = if self.resolving_magnet.is_some() {
                 match self.torrent.progress() {
                     Some(p) if p.ready && p.total_bytes > 0 => {
@@ -3235,8 +3175,10 @@ impl eframe::App for ValorShellApp {
                 .path
                 .as_deref()
                 .and_then(|pp| self.fingerprint_for_path(pp))
-                .and_then(|fp| valor_ui::media_pages::thumbnail_path(&fp))
-                .and_then(|tp| self.textures.get_or_request(&ctx, "opening_poster", Some(&tp)).cloned());
+                .and_then(|fp| {
+                    let path = valor_ui::media_pages::thumbnail_path(&fp)?;
+                    self.textures.get_or_request(&ctx, &fp, Some(&path)).cloned()
+                });
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
                 .show(ui, |ui| {

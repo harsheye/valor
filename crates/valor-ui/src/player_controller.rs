@@ -72,6 +72,8 @@ impl PlayerEventTracker {
     }
 }
 
+pub type EpisodeArtwork<'a> = dyn FnMut(&crate::series_provider::EpisodeInfo) -> Option<egui::TextureId> + 'a;
+
 pub struct PlayerController<'a> {
     pub playing: bool,
     pub current_time: f64,
@@ -93,6 +95,7 @@ pub struct PlayerController<'a> {
     /// True when audio is actually playing (not paused, muted, or silent).
     pub audio_active: bool,
 
+    pub artwork: Option<&'a mut EpisodeArtwork<'a>>,
     events: Vec<PlayerEvent>,
     snapshot: &'a PlayerSnapshot,
     tokens: &'a ShellTokens,
@@ -200,6 +203,7 @@ impl<'a> PlayerController<'a> {
             ui_state,
             error,
             action: PlayerUiAction::default(),
+            artwork: None,
             command_sender,
         }
     }
@@ -378,7 +382,15 @@ impl<'a> PlayerController<'a> {
     }
 
     pub fn series(&self) -> Option<&SeriesData> {
-        self.ui_state.series_data.as_ref()
+        self.ui_state.series_data.as_deref()
+    }
+
+    pub fn visible_artwork(&mut self, ui: &egui::Ui, rect: egui::Rect, ep: &crate::series_provider::EpisodeInfo) -> Option<egui::TextureId> {
+        if !ui.is_rect_visible(rect) { return None; }
+        match self.artwork.as_mut() {
+            Some(resolve) => resolve(ep),
+            None => self.ui_state.episode_thumbnails.get(&ep.id).copied(),
+        }
     }
 
     pub fn snapshot(&self) -> &PlayerSnapshot {

@@ -59,5 +59,5 @@ pub fn render_red_arc_spinner(ui: &mut Ui, center: Pos2, radius: f32, time_secs:
             egui::Stroke::new(stroke_w, Color32::from_rgba_unmultiplied(229, 9, 20, alpha)),
         );
     }
-    ui.ctx().request_repaint();
+
 }

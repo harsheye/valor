@@ -471,7 +471,7 @@ pub struct PlayerUiState {
     pub remote_title: Option<String>,
     pub player_skin: String,
     pub mounted_skin_id: String,
-    pub series_data: Option<crate::series_provider::SeriesData>,
+    pub series_data: Option<std::sync::Arc<crate::series_provider::SeriesData>>,
     pub current_subtitle_cue: String,
     pub preferred_audio_lang: String,
     pub preferred_sub_lang: String,
@@ -850,15 +850,16 @@ fn track_title(title: Option<&str>, language: Option<&str>, fallback: &str) -> S
 
 
 #[allow(clippy::too_many_arguments, unused_variables)]
-pub fn show(
+pub fn show_with_artwork<'a>(
     ui: &mut Ui,
-    snapshot: &PlayerSnapshot,
-    tokens: &ShellTokens,
+    snapshot: &'a PlayerSnapshot,
+    tokens: &'a ShellTokens,
     icons: &IconRegistry,
     video_shape: Option<egui::Shape>,
-    state: &mut PlayerUiState,
-    error: Option<&str>,
-    command_sender: &mut dyn FnMut(PlayerCommand),
+    state: &'a mut PlayerUiState,
+    error: Option<&'a str>,
+    command_sender: &'a mut dyn FnMut(PlayerCommand),
+    artwork: Option<&'a mut crate::player_controller::EpisodeArtwork<'a>>,
 ) -> PlayerUiAction {
     let requested_skin = state.player_skin.clone();
     let mut controller = crate::player_controller::PlayerController::new(
@@ -869,8 +870,23 @@ pub fn show(
         error,
         command_sender,
     );
+    controller.artwork = artwork;
     crate::skins::SkinHost::render(ui, &requested_skin, &mut controller);
-    return controller.finish();
+    controller.finish()
+}
+
+pub fn show(
+    ui: &mut Ui,
+    snapshot: &PlayerSnapshot,
+    tokens: &ShellTokens,
+    icons: &IconRegistry,
+    video_shape: Option<egui::Shape>,
+    state: &mut PlayerUiState,
+    error: Option<&str>,
+    command_sender: &mut dyn FnMut(PlayerCommand),
+) -> PlayerUiAction {
+    return show_with_artwork(ui, snapshot, tokens, icons, video_shape, state, error, command_sender, None);
+
     #[allow(unreachable_code)]
     {
     let mut action = PlayerUiAction::default();
