@@ -101,6 +101,7 @@ impl Database {
         };
         db.run_migrations()?;
         let _ = db.purge_excluded_items();
+        db.prune_orphan_overrides();
         Ok(db)
     }
 
@@ -114,6 +115,19 @@ impl Database {
         };
         db.run_migrations()?;
         Ok(db)
+    }
+
+    /// Drop metadata_overrides whose fingerprint no longer exists in
+    /// items (files deleted from disk / folders removed). Manual
+    /// matches are keyed by fingerprint, which changes when a file is
+    /// replaced — without this, orphans accumulate forever and keep
+    /// the COALESCE upsert guard matching stale rows.
+    pub fn prune_orphan_overrides(&self) {
+        let conn = self.conn.lock();
+        let _ = conn.execute(
+            "DELETE FROM metadata_overrides WHERE fingerprint NOT IN (SELECT fingerprint FROM items)",
+            [],
+        );
     }
 
     pub fn open_reader(&self) -> Result<Connection, DbError> {
@@ -1072,8 +1086,38 @@ impl Database {
 
     pub fn purge_excluded_items(&self) -> Result<usize, DbError> {
         let excluded_paths = self.get_all_excluded_paths()?;
-        let conn = self.conn.lock();
+        self.purge_items_matching(&excluded_paths, 0)
+    }
 
+    /// Startup purge: delete every indexed item that no longer belongs
+    /// in the library —
+    /// - its file lives under an excluded path, or
+    /// - its file lives under a folder that is no longer in `folders`
+    ///   (removed folder; soft-removed rows from older builds included),
+    /// - or it is smaller than `min_size_bytes` (0 = no size floor).
+    ///
+    /// Runs once at startup (see shell_app::new) so stale rows from
+    /// removed folders, excluded subfolders, and pre-rule scans
+    /// (< 5 MiB) disappear from the DB instead of lingering forever.
+    /// Returns the number of media_files rows deleted.
+    pub fn purge_stale_items(&self, min_size_bytes: u64) -> Result<usize, DbError> {
+        let excluded_paths = self.get_all_excluded_paths()?;
+        let folder_roots: Vec<String> = {
+            let conn = self.conn.lock();
+            let mut stmt = conn.prepare("SELECT path FROM folders")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<String>, _>>()?
+        };
+        self.purge_items_matching(&excluded_paths, min_size_bytes)
+            .map(|n| {
+                n + self
+                    .purge_items_outside_folders(&folder_roots)
+                    .unwrap_or(0)
+            })
+    }
+
+    fn purge_items_outside_folders(&self, folder_roots: &[String]) -> Result<usize, DbError> {
+        let conn = self.conn.lock();
         let files: Vec<(String, String, String)> = {
             let mut stmt = conn.prepare("SELECT id, path, fingerprint FROM media_files")?;
             let rows = stmt.query_map([], |row| {
@@ -1081,15 +1125,63 @@ impl Database {
             })?;
             rows.collect::<Result<_, _>>()?
         };
+        let mut ids_to_delete = Vec::new();
+        let mut fps_to_delete = Vec::new();
+        for (id, path, fp) in files {
+            let p = Path::new(&path);
+            let inside_any = folder_roots
+                .iter()
+                .any(|root| path_is_within(p, Path::new(root)));
+            if !inside_any {
+                ids_to_delete.push(id);
+                fps_to_delete.push(fp);
+            }
+        }
+        let deleted_count = ids_to_delete.len();
+        if deleted_count > 0 {
+            for chunk in ids_to_delete.chunks(400) {
+                for id in chunk {
+                    let _ = conn.execute("DELETE FROM items WHERE file_id = ?1", params![id]);
+                    let _ = conn.execute("DELETE FROM media_files WHERE id = ?1", params![id]);
+                }
+            }
+            for chunk in fps_to_delete.chunks(400) {
+                for fp in chunk {
+                    let _ = conn.execute("DELETE FROM items WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
+                    let _ = conn.execute("DELETE FROM analysis_queue WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
+                }
+            }
+        }
+        drop(conn);
+        let _ = self.rebuild_folder_media_counts();
+        Ok(deleted_count)
+    }
+
+    fn purge_items_matching(
+        &self,
+        excluded_paths: &[String],
+        min_size_bytes: u64,
+    ) -> Result<usize, DbError> {
+        let conn = self.conn.lock();
+
+        let files: Vec<(String, String, String, i64)> = {
+            let mut stmt =
+                conn.prepare("SELECT id, path, fingerprint, size_bytes FROM media_files")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })?;
+            rows.collect::<Result<_, _>>()?
+        };
 
         let mut ids_to_delete = Vec::new();
         let mut fps_to_delete = Vec::new();
 
-        for (id, path, fp) in files {
+        for (id, path, fp, size_bytes) in files {
             let is_excluded = excluded_paths
                 .iter()
                 .any(|ex| path_is_within(Path::new(&path), Path::new(ex)));
-            if is_excluded {
+            let is_too_small = min_size_bytes > 0 && (size_bytes.max(0) as u64) < min_size_bytes;
+            if is_excluded || is_too_small {
                 ids_to_delete.push(id);
                 fps_to_delete.push(fp);
             }
@@ -1112,7 +1204,7 @@ impl Database {
         }
 
         let _ = conn.execute(
-            "DELETE FROM items WHERE file_id NOT IN (SELECT id FROM media_files) 
+            "DELETE FROM items WHERE file_id NOT IN (SELECT id FROM media_files)
              AND fingerprint NOT IN (SELECT fingerprint FROM media_files)",
             [],
         );
@@ -1219,19 +1311,48 @@ impl Database {
         };
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let files: Vec<(String, String)> = {
-            let mut statement = tx.prepare("SELECT id, path FROM media_files")?;
+        let files: Vec<(String, String, String)> = {
+            let mut statement = tx.prepare("SELECT id, path, fingerprint FROM media_files")?;
             let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
                 .collect::<Result<_, _>>()?;
             rows
         };
-        for (id, path) in files {
+        // Hard-delete (not a soft 'removed' flag): soft-removed rows
+        // resurrect the moment any scan/watcher upsert touches the
+        // path again (ON CONFLICT sets status='active'), and stale
+        // `items` rows keep showing in joins that don't filter on
+        // status. Deleting the rows makes removal instant and final.
+        // Watch history/bookmarks live in other tables keyed by
+        // fingerprint and are untouched.
+        let mut ids_to_delete = Vec::new();
+        let mut fps_to_delete = Vec::new();
+        for (id, path, fp) in files {
             if path_is_within(Path::new(&path), root) {
-                tx.execute(
-                    "UPDATE media_files SET status = 'removed', folder_id = NULL WHERE id = ?1",
+                ids_to_delete.push(id);
+                fps_to_delete.push(fp);
+            }
+        }
+        for chunk in ids_to_delete.chunks(400) {
+            for id in chunk {
+                let _ = tx.execute("DELETE FROM items WHERE file_id = ?1", params![id]);
+                let _ = tx.execute(
+                    "DELETE FROM library_fts WHERE item_id IN (SELECT id FROM items WHERE file_id = ?1)",
                     params![id],
-                )?;
+                );
+                let _ = tx.execute("DELETE FROM media_files WHERE id = ?1", params![id]);
+            }
+        }
+        for chunk in fps_to_delete.chunks(400) {
+            for fp in chunk {
+                let _ = tx.execute(
+                    "DELETE FROM items WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)",
+                    params![fp],
+                );
+                let _ = tx.execute(
+                    "DELETE FROM analysis_queue WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)",
+                    params![fp],
+                );
             }
         }
         tx.execute(
@@ -1316,6 +1437,24 @@ impl Database {
         };
         self.save_folder(&folder)?;
         self.restore_removed_media_under(path)?;
+
+        // Scan rule 2: every immediate subfolder of a newly added
+        // folder starts out excluded. Only files directly inside the
+        // added folder are scanned; the user includes a subfolder
+        // explicitly ("Include subfolder") when they want it.
+        // Note: `exclude_subfolder` also purges any already-indexed
+        // media under it, so a re-added folder can't resurrect items
+        // from its subfolders via `restore_removed_media_under`.
+        if path.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    // Symlinked dirs count too: is_dir follows links.
+                    if entry.path().is_dir() {
+                        let _ = self.exclude_subfolder(&folder.id, &entry.path());
+                    }
+                }
+            }
+        }
         Ok(folder)
     }
 
@@ -1523,6 +1662,12 @@ impl Database {
             Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
             Err(e) => Err(DbError::Sqlite(e)),
         }
+    }
+
+    pub fn get_all_metadata_overrides(
+        &self,
+    ) -> Result<std::collections::HashMap<String, crate::models::MetadataOverride>, DbError> {
+        self.get_metadata_overrides()
     }
 
     pub fn get_metadata_overrides(
@@ -1830,9 +1975,9 @@ impl Database {
                     is_hdr = excluded.is_hdr,
                     video_codec = excluded.video_codec,
                     audio_codec = excluded.audio_codec,
-                    series_id = excluded.series_id,
-                    season_number = excluded.season_number,
-                    episode_number = excluded.episode_number,
+                    series_id = COALESCE((SELECT series_title FROM metadata_overrides WHERE fingerprint = items.fingerprint), excluded.series_id),
+                    season_number = COALESCE((SELECT season_number FROM metadata_overrides WHERE fingerprint = items.fingerprint), excluded.season_number),
+                    episode_number = COALESCE((SELECT episode_number FROM metadata_overrides WHERE fingerprint = items.fingerprint), excluded.episode_number),
                     is_missing = excluded.is_missing,
                     updated_at = excluded.updated_at;"
             )?;
@@ -2049,9 +2194,9 @@ impl Database {
                 is_hdr = excluded.is_hdr,
                 video_codec = excluded.video_codec,
                 audio_codec = excluded.audio_codec,
-                series_id = excluded.series_id,
-                season_number = excluded.season_number,
-                episode_number = excluded.episode_number,
+                series_id = COALESCE((SELECT series_title FROM metadata_overrides WHERE fingerprint = items.fingerprint), excluded.series_id),
+                season_number = COALESCE((SELECT season_number FROM metadata_overrides WHERE fingerprint = items.fingerprint), excluded.season_number),
+                episode_number = COALESCE((SELECT episode_number FROM metadata_overrides WHERE fingerprint = items.fingerprint), excluded.episode_number),
                 is_missing = excluded.is_missing,
                 updated_at = excluded.updated_at;",
             params![

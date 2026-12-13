@@ -8,6 +8,19 @@ static RE_TV: LazyLock<Regex> = LazyLock::new(|| {
 });
 static RE_EP_STANDALONE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:episode|ep)\s*(\d{1,3})\b").unwrap());
+/// Bare season-only packs, e.g. `Show.S01.1080p.WEB-DL...E03.mkv` or
+/// `Show.S02.1080p...mkv`. The episode number often sits at the very end
+/// of the filename (`...Com.E01`), long after the quality tags, or is
+/// missing entirely (whole-season single file). RE_TV only matches
+/// `S01E01` packed together, so these fell through to the movie branch
+/// and every episode became a standalone "Made in Korea" movie card.
+static RE_SEASON_PACK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\bseason\s*(\d{1,2})\b|\bs(\d{1,2})\b").unwrap()
+});
+/// Trailing episode tag searched for *after* a bare-season match, e.g.
+/// the final `E03` in `Show.S01.1080p.WEB-DL...E03.mkv`.
+static RE_TRAILING_EP: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\be(\d{1,3})\b").unwrap());
 static RE_ANIME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\[(.*?)\]\s*(.*?)\s*-\s*(\d{1,4})(?:v\d+)?\b").unwrap());
 static RE_CRC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[([a-fA-F0-9]{8})\]").unwrap());
@@ -205,6 +218,72 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
             confidence: ConfidenceLevel::High,
             is_ambiguous: false,
         };
+    }
+
+    // Bare-season packs with a separated/trailing episode tag, e.g.
+    // `Made.in.Korea.S01.1080p.DSNP.WEB-DL.DDP5.1.H.264-E01.mkv` (the
+    // `E01` survives extract_release_group as a trailing token) and
+    // `Show.S02.1080p...E03.mkv`. RE_TV needs `S01E03` packed together,
+    // so without this every episode of such a pack was parsed as a
+    // movie named after the folder-cleaned title ("Made in Korea" x8).
+    // A bare `S02`/`Season 2` with quality tags means a TV pack, never
+    // a movie — no real movie filename carries a standalone season token.
+    if let Some(caps) = RE_SEASON_PACK.captures(&clean) {
+        let season = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .and_then(|m| m.as_str().parse().ok());
+        if let Some(season) = season {
+            let match_start = caps.get(0).unwrap().start();
+            let match_end = caps.get(0).unwrap().end();
+            let raw_title = clean[..match_start].trim();
+            // Episode tag may trail the whole filename (after the
+            // quality tags) — search only after the season token so a
+            // title word can't be mistaken for one. extract_release_group
+            // usually eats a trailing `-E01`/`-4kHdHub.Com.E01` suffix,
+            // so also scan the raw stem and take its last `E##` token.
+            let episode = RE_TRAILING_EP
+                .captures(&clean[match_end..])
+                .and_then(|c| c.get(1))
+                .and_then(|m| m.as_str().parse().ok())
+                .or_else(|| {
+                    RE_TRAILING_EP
+                        .find_iter(stem)
+                        .last()
+                        .and_then(|m| RE_TRAILING_EP.captures(m.as_str()))
+                        .and_then(|c| c.get(1))
+                        .and_then(|m| m.as_str().parse().ok())
+                })
+                .or_else(|| {
+                    RE_EP_STANDALONE
+                        .captures(&clean)
+                        .and_then(|c| c.get(1))
+                        .and_then(|m| m.as_str().parse().ok())
+                });
+            let (title, year) = extract_year_from_title(raw_title);
+            let mut final_title = clean_title_str(&title, stem);
+            if raw_title.is_empty() || final_title == stem {
+                if let Some(series) = get_parent_series_title(p) {
+                    final_title = series;
+                }
+            }
+            return ParsedFilename {
+                title: final_title,
+                track_no,
+                year,
+                season: Some(season),
+                episode,
+                episode_end: None,
+                resolution,
+                source,
+                video_codec,
+                audio_codec,
+                release_group,
+                tmdb_id,
+                confidence: ConfidenceLevel::High,
+                is_ambiguous: false,
+            };
+        }
     }
 
     let mut detected_season = None;
@@ -1044,5 +1123,63 @@ mod tests {
         assert_eq!(parsed_list[1].title, "Second Lecture");
         assert_eq!(parsed_list[2].track_no, Some(3));
         assert_eq!(parsed_list[2].title, "Third Lecture");
+    }
+    #[test]
+    fn test_bare_season_pack_with_trailing_episode() {
+        // Screenshot regression: `Made.in.Korea.S01.1080p...Com.E01.mkv`
+        // packs carry the season bare and the episode as a trailing
+        // token after the quality tags. They used to parse as movies
+        // ("Made in Korea" x every episode in Recently Scanned).
+        let cases = [
+            (
+                "Made.in.Korea.S01.1080p.DSNP.WEB-DL.DDP5.1.H.264-4kHdHub.Com.E01.mkv",
+                "Made in Korea",
+                Some(1),
+                Some(1),
+            ),
+            (
+                "Made.in.Korea.S02.1080p.DSNP.WEB-DL.DUAL.DDP5.1.DV.HDR10P.H.265-4kHdHub.Com.E06.mkv",
+                "Made in Korea",
+                Some(2),
+                Some(6),
+            ),
+            (
+                "Made.in.Korea.S01.1080p.DSNP.WEB-DL.DDP5.1.H.264-E02.mkv",
+                "Made in Korea",
+                Some(1),
+                Some(2),
+            ),
+            // Whole-season single file: season known, episode unknown —
+            // still TV, never a movie.
+            (
+                "Made.in.Korea.S02.1080p.DSNP.WEB-DL.mkv",
+                "Made in Korea",
+                Some(2),
+                None,
+            ),
+            (
+                "Some.Show.Season.2.Episode.3.1080p.mkv",
+                "Some Show",
+                Some(2),
+                Some(3),
+            ),
+        ];
+        for (input, exp_title, exp_season, exp_episode) in cases {
+            let parsed = parse_media_filename(input);
+            assert_eq!(parsed.title, exp_title, "title for {input}");
+            assert_eq!(parsed.season, exp_season, "season for {input}");
+            assert_eq!(parsed.episode, exp_episode, "episode for {input}");
+        }
+        // Movies must not be swallowed by the season-pack branch.
+        for movie in [
+            "Troy.2004.2160p.UHD.BluRay.x265.mkv",
+            "300.Rise.of.an.Empire.2014.2160p.mkv",
+            "Prince.of.Persia.The.Sands.of.Time.2010.1080p.mkv",
+            "2001.A.Space.Odyssey.1968.2160p.mkv",
+        ] {
+            let parsed = parse_media_filename(movie);
+            assert_eq!(parsed.season, None, "season must stay None for {movie}");
+            assert_eq!(parsed.episode, None, "episode must stay None for {movie}");
+        }
     }
 }

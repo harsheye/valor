@@ -1,10 +1,11 @@
 use crate::shell::ShellAction;
 use crate::shell_state::{NavItem, ShellState};
 use crate::shell_tokens::ShellTokens;
+use crate::texture_cache::LruTextureCache;
 use crate::view_models::{classify_media_item, MediaCategory, SeriesCardViewModel};
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Key,
-    Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui,
+    Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -497,6 +498,315 @@ fn letter_badge_color(title: &str) -> Color32 {
     PALETTE[hash % PALETTE.len()]
 }
 
+/// Exact palette from the reference mock: deep-red signal on near-black
+/// panels. These override the skin accent inside the search modal only so
+/// it matches the reference pixel-for-pixel regardless of the active skin.
+pub const RED: Color32 = Color32::from_rgb(0xE9, 0x06, 0x24);
+pub const RED_BRIGHT: Color32 = Color32::from_rgb(0xFF, 0x0C, 0x2B);
+pub const RED_DARK: Color32 = Color32::from_rgb(0xB8, 0x04, 0x1C);
+pub const PANEL_BG: Color32 = Color32::from_rgb(0x14, 0x14, 0x17);
+pub const PANEL_STROKE: Color32 = Color32::from_rgb(0x2E, 0x2B, 0x30);
+pub const FIELD_BG: Color32 = Color32::from_rgb(0x16, 0x15, 0x17);
+pub const ROW_BG: Color32 = Color32::from_rgb(0x17, 0x16, 0x18);
+pub const ROW_STROKE: Color32 = Color32::from_rgb(0x2A, 0x28, 0x2D);
+pub const CHIP_BG: Color32 = Color32::from_rgb(0x1C, 0x1B, 0x1E);
+pub const CHIP_STROKE: Color32 = Color32::from_rgb(0x33, 0x31, 0x35);
+pub fn sel_bg() -> Color32 { Color32::from_rgba_unmultiplied(0xE9, 0x06, 0x24, 30) }
+pub const HOVER_BG: Color32 = Color32::from_rgb(0x1E, 0x1D, 0x21);
+pub const TRACK: Color32 = Color32::from_rgb(0x2C, 0x2A, 0x2E);
+pub const SUCCESS_GREEN: Color32 = Color32::from_rgb(0x3D, 0xC8, 0x71);
+pub fn backdrop() -> Color32 { Color32::from_rgba_unmultiplied(10, 2, 4, 214) }
+
+const F_TITLE: f32 = 19.0;
+const F_INPUT: f32 = 20.0;
+const F_HEAD: f32 = 17.0;
+const F_ROW: f32 = 17.0;
+const F_META: f32 = 13.5;
+const F_COUNT: f32 = 15.0;
+const F_CHIP: f32 = 15.0;
+const F_SECTION: f32 = 14.0;
+const F_FOOT: f32 = 13.0;
+const F_EP: f32 = 14.0;
+
+fn semi_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("OutfitSemiBold".into()))
+}
+fn medium(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("OutfitMedium".into()))
+}
+fn regular(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("OutfitRegular".into()))
+}
+
+fn fmt_watched_meta(watched: usize, total: usize) -> String {
+    format!("{watched}/{total} watched · {total} eps")
+}
+
+/// Wide 16:9 backdrop thumb. Uses the real extracted thumbnail when one is
+/// ready; falls back to a darkened letter tile so rows never look empty.
+fn paint_thumb(
+    ui: &Ui,
+    rect: Rect,
+    fingerprint: &str,
+    title: &str,
+    textures: &mut LruTextureCache,
+) {
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x0E, 0x0D, 0x10));
+    let path = crate::media_pages::thumbnail_path(fingerprint);
+    let tex = textures.get_or_request(ui.ctx(), fingerprint, path.as_ref());
+    if let Some(tex) = tex {
+        egui::Image::new(egui::load::SizedTexture::from_handle(tex))
+            .corner_radius(8.0)
+            .paint_at(ui, rect);
+    } else {
+        let base = letter_badge_color(title);
+        let dim = Color32::from_rgb(
+            (base.r() as f32 * 0.45) as u8,
+            (base.g() as f32 * 0.45) as u8,
+            (base.b() as f32 * 0.45) as u8,
+        );
+        painter.rect_filled(rect.shrink(1.0), CornerRadius::same(7), dim);
+        let letter = title
+            .chars()
+            .find(|c| c.is_alphanumeric())
+            .unwrap_or('•')
+            .to_ascii_uppercase()
+            .to_string();
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            &letter,
+            semi_bold(22.0),
+            Color32::from_white_alpha(150),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.0, Color32::from_white_alpha(18)),
+        StrokeKind::Inside,
+    );
+}
+
+/// Row chevron rotated -90° (closed) / 0° (open), drawn as a polyline so it
+/// renders identically in every font setup.
+fn paint_chevron(painter: &egui::Painter, center: Pos2, open: bool, color: Color32) {
+    let pts: Vec<Pos2> = if open {
+        vec![
+            center + vec2(-5.0, -2.5),
+            center + vec2(0.0, 2.5),
+            center + vec2(5.0, -2.5),
+        ]
+    } else {
+        vec![
+            center + vec2(-2.5, -5.0),
+            center + vec2(2.5, 0.0),
+            center + vec2(-2.5, 5.0),
+        ]
+    };
+    painter.add(Shape::line(pts, Stroke::new(1.8, color)));
+}
+
+/// Selected row: red border + soft red wash, like the mock's active state.
+fn row_paint(painter: &egui::Painter, rect: Rect, is_sel: bool, hovered: bool) {
+    let fill = if is_sel {
+        sel_bg()
+    } else if hovered {
+        HOVER_BG
+    } else {
+        ROW_BG
+    };
+    painter.rect(
+        rect,
+        CornerRadius::same(10),
+        fill,
+        if is_sel {
+            Stroke::new(1.4, RED)
+        } else {
+            Stroke::new(1.0, ROW_STROKE)
+        },
+        StrokeKind::Inside,
+    );
+    if is_sel {
+        painter.rect_stroke(
+            rect.expand(1.0),
+            CornerRadius::same(11),
+            Stroke::new(1.0, RED.gamma_multiply(0.45)),
+            StrokeKind::Outside,
+        );
+    }
+}
+
+/// Section heading: red tick + bold uppercase label + muted count.
+fn section_heading(ui: &mut Ui, label: &str, count: usize) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        let (bar_r, _) = ui.allocate_exact_size(vec2(4.0, 16.0), Sense::hover());
+        ui.painter()
+            .rect_filled(bar_r, CornerRadius::same(2), RED_BRIGHT);
+        ui.label(RichText::new(label).font(semi_bold(F_SECTION)).color(Color32::WHITE));
+        ui.label(
+            RichText::new(format!("{count}"))
+                .font(regular(F_SECTION))
+                .color(Color32::from_white_alpha(150)),
+        );
+    });
+}
+
+/// Kbd chip used in the header ("Ctrl" "K") and footer ("Esc").
+fn kbd_chip(ui: &mut Ui, label: &str) {
+    let font = medium(12.5);
+    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
+    let r = Rect::from_min_size(
+        ui.available_rect_before_wrap().min,
+        vec2(galley.size().x + 14.0, 24.0),
+    );
+    let (r, _) = ui.allocate_exact_size(r.size(), Sense::hover());
+    ui.painter().rect(
+        r,
+        CornerRadius::same(6),
+        Color32::from_rgb(0x2A, 0x27, 0x2E),
+        Stroke::new(1.0, PANEL_STROKE),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font, Color32::WHITE);
+}
+
+/// Small list-lines glyph for the Comfortable / Compact footer buttons.
+fn paint_lines(painter: &egui::Painter, center: Pos2, color: Color32) {
+    for dy in [-4.0_f32, 0.0, 4.0] {
+        painter.line_segment(
+            [
+                center + vec2(-6.0, dy),
+                center + vec2(6.0, dy),
+            ],
+            Stroke::new(1.7, color),
+        );
+    }
+}
+
+/// The search modal header + input, shared by the Ctrl+K modal and the
+/// standalone title-bar search. `on_submit` fires on Enter; `on_change`
+/// fires on any edit (used by the modal to reset dismissal state).
+pub fn render_search_header_input(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    _tc: &ShellTokens,
+    hint: &str,
+    on_submit: &mut dyn FnMut(),
+    on_change: &mut dyn FnMut(),
+) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Search your library")
+                .font(semi_bold(F_TITLE))
+                .color(Color32::WHITE),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            ui.label(
+                RichText::new("to close")
+                    .font(regular(14.0))
+                    .color(Color32::from_white_alpha(170)),
+            );
+            kbd_chip(ui, "K");
+            kbd_chip(ui, "Ctrl");
+        });
+    });
+
+    ui.add_space(14.0);
+
+    // Custom-framed TextEdit: we paint the fill/stroke ourselves and place
+    // the editor with ui.put so text starts after the magnifier — matching
+    // the reference exactly (frameless editor, red focus ring, 10px radius).
+    let slot = Rect::from_min_size(
+        ui.available_rect_before_wrap().min,
+        vec2(ui.available_width(), 48.0),
+    );
+    let (slot, _) = ui.allocate_exact_size(slot.size(), Sense::hover());
+    let focused = ui.memory(|m| m.has_focus(egui::Id::new("centered_library_search")));
+    ui.painter().rect(
+        slot,
+        CornerRadius::same(10),
+        FIELD_BG,
+        Stroke::new(1.4, if focused { RED } else { PANEL_STROKE }),
+        StrokeKind::Inside,
+    );
+    if focused {
+        ui.painter().rect_stroke(
+            slot.expand(1.5),
+            CornerRadius::same(11),
+            Stroke::new(1.0, RED.gamma_multiply(0.5)),
+            StrokeKind::Outside,
+        );
+    }
+    // Magnifier, left inside the field.
+    let mag_c = pos2(slot.min.x + 26.0, slot.center().y - 1.0);
+    let mag_col = if focused { RED_BRIGHT } else { Color32::WHITE };
+    ui.painter().circle_stroke(mag_c, 7.5, Stroke::new(2.0, mag_col));
+    ui.painter().line_segment(
+        [mag_c + vec2(5.0, 5.0), mag_c + vec2(10.5, 10.5)],
+        Stroke::new(2.2, mag_col),
+    );
+    let clear_w = if state.search_query.is_empty() { 0.0 } else { 46.0 };
+    let text_r = Rect::from_min_max(
+        pos2(slot.min.x + 52.0, slot.min.y + 5.0),
+        pos2(slot.max.x - clear_w - 10.0, slot.max.y - 5.0),
+    );
+    let resp = ui.put(
+        text_r,
+        egui::TextEdit::singleline(&mut state.search_query)
+            .id(egui::Id::new("centered_library_search"))
+            .hint_text(hint)
+            .font(regular(F_INPUT))
+            .text_color(Color32::WHITE)
+            .frame(Frame::NONE)
+            .align(Align2::LEFT_CENTER)
+            .desired_width(text_r.width()),
+    );
+    // Clear button (×) — full-height hit strip on the right edge.
+    if !state.search_query.is_empty() {
+        let clear_r = Rect::from_min_size(
+            pos2(slot.max.x - 46.0, slot.min.y),
+            vec2(46.0, slot.height()),
+        );
+        let cref = ui.allocate_rect(clear_r, Sense::click());
+        let col = if cref.hovered() {
+            Color32::WHITE
+        } else {
+            Color32::from_white_alpha(170)
+        };
+        let c = clear_r.center();
+        let s = 6.5;
+        ui.painter().line_segment(
+            [c + vec2(-s, -s), c + vec2(s, s)],
+            Stroke::new(2.0, col),
+        );
+        ui.painter().line_segment(
+            [c + vec2(-s, s), c + vec2(s, -s)],
+            Stroke::new(2.0, col),
+        );
+        if cref.clicked() {
+            state.search_query.clear();
+            on_change();
+            resp.request_focus();
+        }
+    }
+    if resp.changed() {
+        on_change();
+    }
+    if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        on_submit();
+    }
+    // Publish the field rect so the dropdown anchors flush beneath it.
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::new("valor_search_bar_rect"), slot));
+    if resp.has_focus() {
+        state.search_focused = true;
+    }
+}
+
 fn fmt_runtime(secs: f64) -> String {
     let mins = (secs / 60.0).round() as u64;
     if mins >= 60 {
@@ -513,10 +823,11 @@ pub fn render_search_overlay(
     ui: &mut Ui,
     window_rect: Rect,
     state: &mut ShellState,
-    tokens: &ShellTokens,
+    _tokens: &ShellTokens,
     active_items: &[MediaItem],
     positions: &HashMap<String, PlaybackPosition>,
     history: &[HistoryEntry],
+    textures: &mut LruTextureCache,
     action: &mut ShellAction,
 ) {
     let q_raw = state.search_query.trim().to_string();
@@ -545,7 +856,10 @@ pub fn render_search_overlay(
         (search_r.center().x - drop_w * 0.5)
             .clamp(window_rect.left() + 12.0, (window_rect.right() - drop_w - 12.0).max(12.0))
     });
-    let drop_y = modal_bounds.map(|_| search_r.bottom() + 16.0)
+    // Modal mode: the dropdown continues the search card directly (the
+    // card's bottom corners open up and this surface takes over), so it
+    // starts flush under the input. Standalone mode: anchored drop.
+    let drop_y = modal_bounds.map(|_| search_r.bottom() + 2.0)
         .unwrap_or_else(|| (search_r.max.y - 8.0).min(window_rect.bottom() - 140.0));
     let max_h = (window_rect.bottom() - drop_y - 20.0).clamp(200.0, 560.0);
 
@@ -687,10 +1001,7 @@ pub fn render_search_overlay(
         }
     }
 
-    let card_bg = tokens.content_surface;
-    let row_bg = tokens.field_fill;
-    let row_sel_bg = tokens.accent.gamma_multiply(0.16);
-    let accent = tokens.accent;
+    let card_bg = PANEL_BG;
 
     let area_resp = egui::Area::new(egui::Id::new("valor_global_search_dropdown"))
         .order(egui::Order::Foreground)
@@ -698,40 +1009,45 @@ pub fn render_search_overlay(
         .show(ui.ctx(), |ui| {
             Frame::new()
                 .fill(card_bg)
-                .stroke(Stroke::new(1.2, accent.gamma_multiply(0.75)))
+                .stroke(Stroke::new(1.2, PANEL_STROKE))
                 .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 14, se: 14 })
                 .shadow(egui::Shadow {
-                    offset: [0, 12],
-                    blur: 32,
+                    offset: [0, 16],
+                    blur: 48,
                     spread: 0,
-                    color: Color32::from_black_alpha(170),
+                    color: Color32::from_black_alpha(160),
                 })
                 .inner_margin(egui::Margin::ZERO)
                 .show(ui, |ui| {
                     ui.set_width(drop_w);
 
                     Frame::new()
-                        .inner_margin(egui::Margin::symmetric(16, 12))
+                        .inner_margin(egui::Margin::symmetric(22, 14))
                         .show(ui, |ui| {
-                            ui.set_width(drop_w - 32.0);
+                            ui.set_width(drop_w - 44.0);
                             if q_raw.is_empty() {
-                                ui.label(
-                                    RichText::new("Search your library")
-                                        .size(13.5)
-                                        .strong()
-                                        .color(tokens.text_primary),
-                                );
-                                ui.add_space(8.0);
+                                // In modal mode the card header already says
+                                // "Search your library" — don't repeat it.
+                                if modal_bounds.is_none() {
+                                    ui.label(
+                                        RichText::new("Search your library")
+                                            .font(semi_bold(F_TITLE))
+                                            .color(Color32::WHITE),
+                                    );
+                                    ui.add_space(8.0);
+                                }
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                                     ui.label(
                                         RichText::new("Try:")
-                                            .size(12.0)
-                                            .color(tokens.text_tertiary),
+                                            .font(regular(13.5))
+                                            .color(Color32::from_white_alpha(150)),
                                     );
                                     for ex in ["the", "s1e1", "ep 12", "season 1"] {
+                                        let font = medium(13.5);
+                                        let g = ui.painter().layout_no_wrap(ex.to_string(), font.clone(), Color32::WHITE);
                                         let (r, resp) = ui.allocate_exact_size(
-                                            vec2(62.0, 26.0),
+                                            vec2(g.size().x + 22.0, 30.0),
                                             Sense::click(),
                                         );
                                         if resp.hovered() {
@@ -739,21 +1055,17 @@ pub fn render_search_overlay(
                                         }
                                         ui.painter().rect(
                                             r,
-                                            CornerRadius::same(13),
-                                            if resp.hovered() {
-                                                tokens.hover_fill
-                                            } else {
-                                                tokens.control_track
-                                            },
-                                            Stroke::new(1.0, tokens.card_border),
+                                            CornerRadius::same(15),
+                                            if resp.hovered() { HOVER_BG } else { CHIP_BG },
+                                            Stroke::new(1.0, CHIP_STROKE),
                                             StrokeKind::Inside,
                                         );
                                         ui.painter().text(
                                             r.center(),
                                             Align2::CENTER_CENTER,
                                             ex,
-                                            FontId::proportional(12.0),
-                                            tokens.text_primary,
+                                            font,
+                                            Color32::WHITE,
                                         );
                                         if resp.clicked() {
                                             state.search_query = ex.to_string();
@@ -765,8 +1077,8 @@ pub fn render_search_overlay(
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         RichText::new(format!("Search results for “{q_raw}”"))
-                                            .size(13.0)
-                                            .color(tokens.text_secondary),
+                                            .font(semi_bold(F_HEAD))
+                                            .color(Color32::WHITE),
                                     );
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.label(
@@ -774,8 +1086,8 @@ pub fn render_search_overlay(
                                                 "{total_count} result{}",
                                                 if total_count == 1 { "" } else { "s" }
                                             ))
-                                            .size(12.0)
-                                            .color(tokens.text_tertiary),
+                                            .font(regular(F_COUNT))
+                                            .color(Color32::from_white_alpha(170)),
                                         );
                                     });
                                 });
@@ -784,54 +1096,54 @@ pub fn render_search_overlay(
                                     ui.add_space(4.0);
                                     ui.label(
                                         RichText::new("No word-start matches — showing substring matches")
-                                            .size(11.5)
-                                            .color(accent),
+                                            .font(regular(12.5))
+                                            .color(RED_BRIGHT),
                                     );
                                 }
 
-                                ui.add_space(10.0);
+                                ui.add_space(12.0);
 
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
+                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                                     let chips = [
-                                        (SearchFilterTab::All, format!("All {total_count}")),
-                                        (SearchFilterTab::Series, format!("Series {s_count}")),
-                                        (SearchFilterTab::Movies, format!("Movies {m_count}")),
-                                        (SearchFilterTab::Videos, format!("Videos {v_count}")),
+                                        (SearchFilterTab::All, format!("All ({total_count})")),
+                                        (SearchFilterTab::Series, format!("Series ({s_count})")),
+                                        (SearchFilterTab::Movies, format!("Movies ({m_count})")),
+                                        (SearchFilterTab::Videos, format!("Videos ({v_count})")),
                                     ];
                                     for (tab, lbl) in chips {
                                         let active = filter_tab == tab;
-                                        let font = FontId::proportional(12.0);
+                                        let font = if active { semi_bold(F_CHIP) } else { medium(F_CHIP) };
                                         let galley = ui.painter().layout_no_wrap(
                                             lbl.clone(),
                                             font.clone(),
-                                            tokens.text_primary,
+                                            Color32::WHITE,
                                         );
-                                        let w = galley.size().x + 22.0;
+                                        let w = galley.size().x + 30.0;
                                         let (r, resp) =
-                                            ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+                                            ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
                                         if resp.hovered() {
                                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                         }
                                         let fill = if active {
-                                            accent
+                                            RED
                                         } else if resp.hovered() {
-                                            tokens.hover_fill
+                                            HOVER_BG
                                         } else {
-                                            tokens.control_track
+                                            CHIP_BG
                                         };
                                         let fg = if active {
-                                            tokens.text_on_accent
+                                            Color32::WHITE
                                         } else {
-                                            tokens.text_secondary
+                                            Color32::from_white_alpha(210)
                                         };
                                         ui.painter().rect(
                                             r,
-                                            CornerRadius::same(14),
+                                            CornerRadius::same(17),
                                             fill,
                                             Stroke::new(
                                                 1.0,
-                                                if active { accent } else { tokens.card_border },
+                                                if active { RED } else { CHIP_STROKE },
                                             ),
                                             StrokeKind::Inside,
                                         );
@@ -852,15 +1164,16 @@ pub fn render_search_overlay(
                         });
 
                     if !q_raw.is_empty() {
+                        ui.add_space(14.0);
                         ui.painter().hline(
                             ui.available_rect_before_wrap().x_range(),
                             ui.cursor().top(),
-                            Stroke::new(1.0, tokens.row_divider),
+                            Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
                         );
 
-                        let body_max_h = (max_h - 130.0).max(120.0);
-                        let row_h = if compact { 38.0 } else { 48.0 };
-                        let ep_h = if compact { 30.0 } else { 36.0 };
+                        let body_max_h = (max_h - 150.0).max(120.0);
+                        let row_h = if compact { 44.0 } else { 64.0 };
+                        let ep_h = if compact { 36.0 } else { 44.0 };
                         let mut row_counter = 0usize;
 
                         egui::ScrollArea::vertical()
@@ -869,16 +1182,16 @@ pub fn render_search_overlay(
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                                 Frame::new()
-                                    .inner_margin(egui::Margin::symmetric(14, 10))
+                                    .inner_margin(egui::Margin::symmetric(22, 12))
                                     .show(ui, |ui| {
-                                        ui.set_width(drop_w - 28.0);
+                                        ui.set_width(drop_w - 44.0);
                                         if total_count == 0 {
                                             ui.add_space(16.0);
                                             ui.vertical_centered(|ui| {
                                                 ui.label(
                                                     RichText::new("No matching media found")
-                                                        .size(13.5)
-                                                        .color(tokens.text_secondary),
+                                                        .font(regular(15.0))
+                                                        .color(Color32::from_white_alpha(170)),
                                                 );
                                             });
                                             ui.add_space(16.0);
@@ -890,21 +1203,8 @@ pub fn render_search_overlay(
                                             SearchFilterTab::All | SearchFilterTab::Series
                                         ) && !results.series.is_empty()
                                         {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.0;
-                                                ui.label(
-                                                    RichText::new("SERIES")
-                                                        .size(11.0)
-                                                        .strong()
-                                                        .color(accent),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!("{s_count}"))
-                                                        .size(11.0)
-                                                        .color(tokens.text_tertiary),
-                                                );
-                                            });
-                                            ui.add_space(6.0);
+                                            section_heading(ui, "SERIES", s_count);
+                                            ui.add_space(10.0);
 
                                             for ms in &results.series {
                                                 let cur_idx = row_counter;
@@ -920,64 +1220,36 @@ pub fn render_search_overlay(
                                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                                 }
 
-                                                let fill = if is_sel {
-                                                    row_sel_bg
-                                                } else if resp.hovered() {
-                                                    tokens.hover_fill
-                                                } else {
-                                                    row_bg
-                                                };
-                                                let stroke = if is_sel {
-                                                    Stroke::new(1.0, accent)
-                                                } else {
-                                                    Stroke::new(1.0, tokens.card_border)
-                                                };
-                                                ui.painter().rect(
-                                                    r,
-                                                    CornerRadius::same(10),
-                                                    fill,
-                                                    stroke,
-                                                    StrokeKind::Inside,
-                                                );
+                                                row_paint(ui.painter(), r, is_sel, resp.hovered());
 
-                                                let arrow_r = Rect::from_min_size(
-                                                    pos2(r.min.x + 8.0, r.center().y - 12.0),
-                                                    vec2(22.0, 24.0),
+                                                let arrow_c = pos2(r.min.x + 22.0, r.center().y);
+                                                paint_chevron(
+                                                    ui.painter(),
+                                                    arrow_c,
+                                                    is_exp,
+                                                    if is_exp {
+                                                        RED_BRIGHT
+                                                    } else {
+                                                        Color32::from_white_alpha(190)
+                                                    },
                                                 );
-                                                ui.painter().text(
-                                                    arrow_r.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    if is_exp { "⌄" } else { "›" },
-                                                    FontId::proportional(14.0),
-                                                    tokens.text_secondary,
-                                                );
+                                                let arrow_r = Rect::from_center_size(arrow_c, vec2(28.0, 28.0));
 
-                                                let badge_sz = if compact { 24.0 } else { 30.0 };
-                                                let badge_r = Rect::from_min_size(
-                                                    pos2(arrow_r.max.x + 6.0, r.center().y - badge_sz * 0.5),
-                                                    vec2(badge_sz, badge_sz),
+                                                // Wide 16:9 backdrop thumb (reference rows are ~76×44).
+                                                let thumb_w = if compact { 58.0 } else { 82.0 };
+                                                let thumb_h = thumb_w * 9.0 / 16.0;
+                                                let thumb_r = Rect::from_min_size(
+                                                    pos2(arrow_r.max.x + 8.0, r.center().y - thumb_h * 0.5),
+                                                    vec2(thumb_w, thumb_h),
                                                 );
-                                                ui.painter().rect_filled(
-                                                    badge_r,
-                                                    CornerRadius::same(6),
-                                                    letter_badge_color(&ms.card.title),
-                                                );
-                                                let letter = ms
-                                                    .card
-                                                    .title
-                                                    .chars()
-                                                    .find(|c| c.is_alphanumeric())
-                                                    .unwrap_or('S')
-                                                    .to_ascii_uppercase()
-                                                    .to_string();
-                                                ui.painter().text(
-                                                    badge_r.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    &letter,
-                                                    FontId::new(13.0, FontFamily::Proportional),
-                                                    Color32::WHITE,
-                                                );
+                                                let thumb_fp = ms.episodes.first().map(|e| e.item.fingerprint.clone())
+                                                    .unwrap_or_else(|| ms.card.primary_fingerprint.clone());
+                                                paint_thumb(ui, thumb_r, &thumb_fp, &ms.card.title, textures);
 
+                                                let title_x = thumb_r.max.x + 16.0;
+
+                                                // Right meta block: watched counter on top,
+                                                // progress track beneath (series rows only).
                                                 let meta_txt = if ms.matched_by_episode {
                                                     format!(
                                                         "{} matching episode{}",
@@ -985,38 +1257,66 @@ pub fn render_search_overlay(
                                                         if ms.episodes.len() == 1 { "" } else { "s" }
                                                     )
                                                 } else {
-                                                    format!(
-                                                        "{}/{} watched · {} eps",
-                                                        ms.card.watched_count,
-                                                        ms.card.episode_count,
-                                                        ms.card.episode_count
-                                                    )
+                                                    fmt_watched_meta(ms.card.watched_count, ms.card.episode_count)
                                                 };
+                                                let meta_font = regular(F_META);
                                                 let meta_galley = ui.painter().layout_no_wrap(
-                                                    meta_txt,
-                                                    FontId::proportional(11.5),
-                                                    accent,
+                                                    meta_txt.clone(),
+                                                    meta_font.clone(),
+                                                    Color32::WHITE,
                                                 );
                                                 let meta_w = meta_galley.size().x;
+                                                let prog_frac = if ms.card.episode_count > 0 {
+                                                    (ms.card.progress).clamp(0.0, 1.0)
+                                                } else {
+                                                    0.0
+                                                };
+                                                let meta_cy = if ms.matched_by_episode {
+                                                    r.center().y
+                                                } else {
+                                                    r.center().y - 9.0
+                                                };
                                                 ui.painter().galley(
-                                                    pos2(r.max.x - 14.0 - meta_w, r.center().y - meta_galley.size().y * 0.5),
+                                                    pos2(r.max.x - 18.0 - meta_w, meta_cy - meta_galley.size().y * 0.5),
                                                     meta_galley,
-                                                    accent,
+                                                    Color32::WHITE,
                                                 );
+                                                if !ms.matched_by_episode {
+                                                    let bar_w = meta_w.max(150.0);
+                                                    let bar_r = Rect::from_min_size(
+                                                        pos2(r.max.x - 18.0 - bar_w, meta_cy + 12.0),
+                                                        vec2(bar_w, 5.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        bar_r,
+                                                        CornerRadius::same(3),
+                                                        TRACK,
+                                                    );
+                                                    if prog_frac > 0.005 {
+                                                        let fill_r = Rect::from_min_size(
+                                                            bar_r.min,
+                                                            vec2(bar_r.width() * prog_frac, 5.0),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            fill_r,
+                                                            CornerRadius::same(3),
+                                                            RED,
+                                                        );
+                                                    }
+                                                }
 
-                                                let title_x = badge_r.max.x + 12.0;
                                                 let title_job = build_highlighted_job(
                                                     &ms.card.title,
                                                     &ms.title_highlights,
-                                                    FontId::proportional(13.5),
-                                                    tokens.text_primary,
-                                                    accent,
+                                                    semi_bold(F_ROW),
+                                                    Color32::WHITE,
+                                                    RED_BRIGHT,
                                                 );
                                                 let title_galley = ui.painter().layout_job(title_job);
                                                 ui.painter().galley(
                                                     pos2(title_x, r.center().y - title_galley.size().y * 0.5),
                                                     title_galley,
-                                                    tokens.text_primary,
+                                                    Color32::WHITE,
                                                 );
 
                                                 if resp.clicked() {
@@ -1056,14 +1356,14 @@ pub fn render_search_overlay(
                                                                     pos2(sr.min.x + 24.0, sr.top()),
                                                                     pos2(sr.min.x + 24.0, sr.bottom()),
                                                                 ],
-                                                                Stroke::new(1.0, tokens.divider),
+                                                                Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
                                                             );
                                                             ui.painter().text(
                                                                 pos2(sr.min.x + 38.0, sr.center().y),
                                                                 Align2::LEFT_CENTER,
                                                                 format!("Season {}", ep.season),
-                                                                FontId::proportional(11.0),
-                                                                tokens.text_tertiary,
+                                                                regular(12.5),
+                                                                Color32::from_white_alpha(150),
                                                             );
                                                         }
 
@@ -1084,14 +1384,14 @@ pub fn render_search_overlay(
                                                                 pos2(tree_x, er.top()),
                                                                 pos2(tree_x, er.bottom()),
                                                             ],
-                                                            Stroke::new(1.0, tokens.divider),
+                                                            Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
                                                         );
                                                         ui.painter().line_segment(
                                                             [
                                                                 pos2(tree_x, er.center().y),
                                                                 pos2(tree_x + 12.0, er.center().y),
                                                             ],
-                                                            Stroke::new(1.0, tokens.divider),
+                                                            Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
                                                         );
 
                                                         let card_r = Rect::from_min_max(
@@ -1102,13 +1402,9 @@ pub fn render_search_overlay(
                                                             ui.painter().rect(
                                                                 card_r,
                                                                 CornerRadius::same(7),
+                                                                if ep_sel { sel_bg() } else { HOVER_BG },
                                                                 if ep_sel {
-                                                                    row_sel_bg
-                                                                } else {
-                                                                    tokens.hover_fill
-                                                                },
-                                                                if ep_sel {
-                                                                    Stroke::new(1.0, accent)
+                                                                    Stroke::new(1.2, RED)
                                                                 } else {
                                                                     Stroke::NONE
                                                                 },
@@ -1121,25 +1417,25 @@ pub fn render_search_overlay(
                                                             pos2(card_r.min.x + 10.0, card_r.center().y),
                                                             Align2::LEFT_CENTER,
                                                             &enum_txt,
-                                                            FontId::new(11.5, FontFamily::Monospace),
-                                                            accent,
+                                                            FontId::new(12.5, FontFamily::Name("JetBrainsMono".into())),
+                                                            RED_BRIGHT,
                                                         );
 
                                                         let ep_title_job = build_highlighted_job(
                                                             &ep.item.title,
                                                             &ep.highlights,
-                                                            FontId::proportional(12.5),
-                                                            tokens.text_primary,
-                                                            accent,
+                                                            regular(F_EP),
+                                                            Color32::WHITE,
+                                                            RED_BRIGHT,
                                                         );
                                                         let ep_galley = ui.painter().layout_job(ep_title_job);
                                                         ui.painter().galley(
                                                             pos2(
-                                                                card_r.min.x + 48.0,
+                                                                card_r.min.x + 52.0,
                                                                 card_r.center().y - ep_galley.size().y * 0.5,
                                                             ),
                                                             ep_galley,
-                                                            tokens.text_primary,
+                                                            Color32::WHITE,
                                                         );
 
                                                         let rt = fmt_runtime(ep.item.duration);
@@ -1170,31 +1466,31 @@ pub fn render_search_overlay(
                                                             })
                                                             .unwrap_or(0.0);
 
-                                                        let right_x = card_r.max.x - 10.0;
+                                                        let right_x = card_r.max.x - 12.0;
                                                         if watched {
                                                             ui.painter().text(
                                                                 pos2(right_x, card_r.center().y),
                                                                 Align2::RIGHT_CENTER,
                                                                 format!("{rt}  ✓"),
-                                                                FontId::proportional(11.5),
-                                                                Color32::from_rgb(0x22, 0xC5, 0x5E),
+                                                                regular(12.5),
+                                                                SUCCESS_GREEN,
                                                             );
                                                         } else if ratio > 0.01 {
                                                             ui.painter().text(
-                                                                pos2(right_x - 42.0, card_r.center().y),
+                                                                pos2(right_x - 48.0, card_r.center().y),
                                                                 Align2::RIGHT_CENTER,
                                                                 &rt,
-                                                                FontId::proportional(11.5),
-                                                                tokens.text_tertiary,
+                                                                regular(12.5),
+                                                                Color32::from_white_alpha(170),
                                                             );
                                                             let bar_r = Rect::from_min_size(
-                                                                pos2(right_x - 36.0, card_r.center().y - 2.0),
-                                                                vec2(36.0, 4.0),
+                                                                pos2(right_x - 42.0, card_r.center().y - 2.0),
+                                                                vec2(42.0, 4.0),
                                                             );
                                                             ui.painter().rect_filled(
                                                                 bar_r,
                                                                 CornerRadius::same(2),
-                                                                tokens.control_track,
+                                                                TRACK,
                                                             );
                                                             let fill_r = Rect::from_min_size(
                                                                 bar_r.min,
@@ -1203,15 +1499,15 @@ pub fn render_search_overlay(
                                                             ui.painter().rect_filled(
                                                                 fill_r,
                                                                 CornerRadius::same(2),
-                                                                accent,
+                                                                RED,
                                                             );
                                                         } else {
                                                             ui.painter().text(
                                                                 pos2(right_x, card_r.center().y),
                                                                 Align2::RIGHT_CENTER,
                                                                 &rt,
-                                                                FontId::proportional(11.5),
-                                                                tokens.text_tertiary,
+                                                                regular(12.5),
+                                                                Color32::from_white_alpha(170),
                                                             );
                                                         }
 
@@ -1228,26 +1524,15 @@ pub fn render_search_overlay(
                                         }
 
                                         let mut render_flat_group =
-                                            |heading: &str, items: &[MatchedItem<'_>]| {
+                                            |heading: &str,
+                                             items: &[MatchedItem<'_>],
+                                             textures: &mut LruTextureCache| {
                                                 if items.is_empty() {
                                                     return;
                                                 }
-                                                ui.add_space(6.0);
-                                                ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                                    ui.label(
-                                                        RichText::new(heading)
-                                                            .size(11.0)
-                                                            .strong()
-                                                            .color(accent),
-                                                    );
-                                                    ui.label(
-                                                        RichText::new(format!("{}", items.len()))
-                                                            .size(11.0)
-                                                            .color(tokens.text_tertiary),
-                                                    );
-                                                });
-                                                ui.add_space(6.0);
+                                                ui.add_space(14.0);
+                                                section_heading(ui, heading, items.len());
+                                                ui.add_space(10.0);
                                                 for mi in items {
                                                     let cur_idx = row_counter;
                                                     row_counter += 1;
@@ -1259,76 +1544,41 @@ pub fn render_search_overlay(
                                                     if resp.hovered() {
                                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                                     }
-                                                    ui.painter().rect(
-                                                        r,
-                                                        CornerRadius::same(10),
-                                                        if is_sel {
-                                                            row_sel_bg
-                                                        } else if resp.hovered() {
-                                                            tokens.hover_fill
-                                                        } else {
-                                                            row_bg
-                                                        },
-                                                        Stroke::new(
-                                                            1.0,
-                                                            if is_sel {
-                                                                accent
-                                                            } else {
-                                                                tokens.card_border
-                                                            },
-                                                        ),
-                                                        StrokeKind::Inside,
+                                                    row_paint(ui.painter(), r, is_sel, resp.hovered());
+                                                    // Movies/Videos: thumb starts near the
+                                                    // row's left edge (no chevron column).
+                                                    let thumb_w = if compact { 58.0 } else { 82.0 };
+                                                    let thumb_h = thumb_w * 9.0 / 16.0;
+                                                    let thumb_r = Rect::from_min_size(
+                                                        pos2(r.min.x + 14.0, r.center().y - thumb_h * 0.5),
+                                                        vec2(thumb_w, thumb_h),
                                                     );
-                                                    let badge_sz = if compact { 24.0 } else { 30.0 };
-                                                    let badge_r = Rect::from_min_size(
-                                                        pos2(r.min.x + 12.0, r.center().y - badge_sz * 0.5),
-                                                        vec2(badge_sz, badge_sz),
-                                                    );
-                                                    ui.painter().rect_filled(
-                                                        badge_r,
-                                                        CornerRadius::same(6),
-                                                        letter_badge_color(&mi.item.title),
-                                                    );
-                                                    let letter = mi
-                                                        .item
-                                                        .title
-                                                        .chars()
-                                                        .find(|c| c.is_alphanumeric())
-                                                        .unwrap_or('M')
-                                                        .to_ascii_uppercase()
-                                                        .to_string();
-                                                    ui.painter().text(
-                                                        badge_r.center(),
-                                                        Align2::CENTER_CENTER,
-                                                        &letter,
-                                                        FontId::proportional(13.0),
-                                                        Color32::WHITE,
-                                                    );
+                                                    paint_thumb(ui, thumb_r, &mi.item.fingerprint, &mi.item.title, textures);
 
                                                     let title_job = build_highlighted_job(
                                                         &mi.item.title,
                                                         &mi.highlights,
-                                                        FontId::proportional(13.5),
-                                                        tokens.text_primary,
-                                                        accent,
+                                                        semi_bold(F_ROW),
+                                                        Color32::WHITE,
+                                                        RED_BRIGHT,
                                                     );
                                                     let title_galley = ui.painter().layout_job(title_job);
                                                     ui.painter().galley(
                                                         pos2(
-                                                            badge_r.max.x + 12.0,
+                                                            thumb_r.max.x + 16.0,
                                                             r.center().y - title_galley.size().y * 0.5,
                                                         ),
                                                         title_galley,
-                                                        tokens.text_primary,
+                                                        Color32::WHITE,
                                                     );
 
                                                     let rt = fmt_runtime(mi.item.duration);
                                                     ui.painter().text(
-                                                        pos2(r.max.x - 14.0, r.center().y),
+                                                        pos2(r.max.x - 18.0, r.center().y),
                                                         Align2::RIGHT_CENTER,
                                                         &rt,
-                                                        FontId::proportional(11.5),
-                                                        tokens.text_tertiary,
+                                                        regular(F_META),
+                                                        Color32::from_white_alpha(190),
                                                     );
 
                                                     if resp.clicked() {
@@ -1337,7 +1587,7 @@ pub fn render_search_overlay(
                                                             PathBuf::from(&mi.item.file_path),
                                                         );
                                                     }
-                                                    ui.add_space(6.0);
+                                                    ui.add_space(8.0);
                                                 }
                                             };
 
@@ -1345,13 +1595,13 @@ pub fn render_search_overlay(
                                             filter_tab,
                                             SearchFilterTab::All | SearchFilterTab::Movies
                                         ) {
-                                            render_flat_group("MOVIES", &results.movies);
+                                            render_flat_group("MOVIES", &results.movies, textures);
                                         }
                                         if matches!(
                                             filter_tab,
                                             SearchFilterTab::All | SearchFilterTab::Videos
                                         ) {
-                                            render_flat_group("VIDEOS", &results.videos);
+                                            render_flat_group("VIDEOS", &results.videos, textures);
                                         }
                                     });
                             });
@@ -1359,50 +1609,63 @@ pub fn render_search_overlay(
                         ui.painter().hline(
                             ui.available_rect_before_wrap().x_range(),
                             ui.cursor().top(),
-                            Stroke::new(1.0, tokens.row_divider),
+                            Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
                         );
 
                         Frame::new()
-                            .inner_margin(egui::Margin::symmetric(16, 8))
+                            .inner_margin(egui::Margin::symmetric(22, 12))
                             .show(ui, |ui| {
-                                ui.set_width(drop_w - 32.0);
+                                ui.set_width(drop_w - 44.0);
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("↑↓ move  ←→ expand  Enter open  Esc close")
-                                            .size(11.0)
-                                            .color(tokens.text_tertiary),
-                                    );
+                                    ui.spacing_mut().item_spacing.x = 10.0;
+                                    let hint_font = regular(F_FOOT);
+                                    let hint_col = Color32::from_white_alpha(170);
+                                    // ↑↓ move → open ←→ expand [Esc] close
+                                    ui.label(RichText::new("↑↓").font(hint_font.clone()).color(Color32::WHITE));
+                                    ui.label(RichText::new("move").font(hint_font.clone()).color(hint_col));
+                                    ui.label(RichText::new("→").font(hint_font.clone()).color(Color32::WHITE));
+                                    ui.label(RichText::new("open").font(hint_font.clone()).color(hint_col));
+                                    ui.label(RichText::new("←→").font(hint_font.clone()).color(Color32::WHITE));
+                                    ui.label(RichText::new("expand").font(hint_font.clone()).color(hint_col));
+                                    kbd_chip(ui, "Esc");
+                                    ui.label(RichText::new("close").font(hint_font).color(hint_col));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         ui.spacing_mut().item_spacing.x = 8.0;
                                         for (is_c, lbl) in [(true, "Compact"), (false, "Comfortable")] {
                                             let act = compact == is_c;
-                                            let w = if is_c { 68.0 } else { 90.0 };
+                                            let font = if act { semi_bold(F_FOOT) } else { medium(F_FOOT) };
+                                            let g = ui.painter().layout_no_wrap(lbl.to_string(), font.clone(), Color32::WHITE);
+                                            let w = g.size().x + 42.0;
                                             let (r, resp) =
-                                                ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
+                                                ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
                                             if resp.hovered() {
                                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                             }
                                             ui.painter().rect(
                                                 r,
-                                                CornerRadius::same(6),
+                                                CornerRadius::same(8),
                                                 if act {
-                                                    accent
+                                                    RED
+                                                } else if resp.hovered() {
+                                                    HOVER_BG
                                                 } else {
-                                                    tokens.control_track
+                                                    CHIP_BG
                                                 },
-                                                Stroke::NONE,
+                                                Stroke::new(1.0, if act { RED } else { CHIP_STROKE }),
                                                 StrokeKind::Inside,
                                             );
+                                            let fg = if act {
+                                                Color32::WHITE
+                                            } else {
+                                                Color32::from_white_alpha(210)
+                                            };
+                                            paint_lines(ui.painter(), pos2(r.min.x + 18.0, r.center().y), fg);
                                             ui.painter().text(
-                                                r.center(),
-                                                Align2::CENTER_CENTER,
+                                                pos2(r.min.x + 30.0, r.center().y),
+                                                Align2::LEFT_CENTER,
                                                 lbl,
-                                                FontId::proportional(11.0),
-                                                if act {
-                                                    tokens.text_on_accent
-                                                } else {
-                                                    tokens.text_secondary
-                                                },
+                                                font,
+                                                fg,
                                             );
                                             if resp.clicked() {
                                                 compact = is_c;
@@ -1410,8 +1673,8 @@ pub fn render_search_overlay(
                                         }
                                         ui.label(
                                             RichText::new(format!("{} rows shown", flat_rows.len()))
-                                                .size(11.0)
-                                                .color(tokens.text_tertiary),
+                                                .font(regular(F_FOOT))
+                                                .color(Color32::from_white_alpha(170)),
                                         );
                                     });
                                 });

@@ -74,6 +74,10 @@ impl SeriesData {
     }
 }
 
+pub fn norm_path_eq(a: &str, b: &str) -> bool {
+    norm_path_str(a) == norm_path_str(b)
+}
+
 fn norm_path_str(p: &str) -> String {
     let stripped = p
         .split_once("&t=")
@@ -199,7 +203,12 @@ fn append_unavailable_tmdb_episodes(
             number: *e_num,
             title,
             description: detail.overview.clone(),
-            thumbnail_url: None,
+            thumbnail_url: detail
+                .still_path
+                .as_deref()
+                .and_then(crate::media_pages::still_path_for)
+                .map(|p| p.to_string_lossy().to_string())
+                .or_else(|| detail.still_path.clone()),
             duration: detail.runtime_mins.map(|m| m as f64 * 60.0).unwrap_or(0.0),
             resume_position: 0.0,
             watched_fraction: 0.0,
@@ -267,6 +276,12 @@ pub fn build_series_data(
                 format!("Episode {e_num}")
             };
             let description = tmdb_ep.map(|d| d.overview.clone()).unwrap_or_default();
+            let thumb_url = tmdb_ep
+                .and_then(|d| d.still_path.as_deref())
+                .and_then(crate::media_pages::still_path_for)
+                .filter(|p| p.is_file())
+                .map(|p| p.to_string_lossy().to_string())
+                .or_else(|| r.thumb_url.clone());
 
             by_season.entry(s_num).or_default().push(EpisodeInfo {
                 id: r.stream_url.clone(),
@@ -274,7 +289,7 @@ pub fn build_series_data(
                 number: e_num,
                 title,
                 description,
-                thumbnail_url: r.thumb_url.clone(),
+                thumbnail_url: thumb_url,
                 duration: r.duration_secs,
                 resume_position,
                 watched_fraction,
@@ -377,8 +392,17 @@ pub fn build_series_data(
             format!("Episode {e_num}")
         };
         let description = tmdb_ep.map(|d| d.overview.clone()).unwrap_or_default();
-        let thumb_url = crate::media_pages::thumbnail_path(&item.fingerprint)
-            .map(|p| p.to_string_lossy().to_string());
+        let thumb_url = tmdb_ep
+            .and_then(|d| d.still_path.as_deref())
+            .and_then(crate::media_pages::still_path_for)
+            .filter(|p| p.is_file())
+            .or_else(|| crate::media_pages::thumbnail_path(&item.fingerprint))
+            .map(|p| p.to_string_lossy().to_string())
+            .or_else(|| {
+                tmdb_ep
+                    .and_then(|d| d.still_path.clone())
+                    .filter(|sp| !sp.trim().is_empty())
+            });
 
         by_season.entry(s_num).or_default().push(EpisodeInfo {
             id: item.file_path.clone(),

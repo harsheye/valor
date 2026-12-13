@@ -66,6 +66,7 @@ pub struct ValorShellApp {
     pending_remove: Option<PathBuf>,
     matcher: Option<TmdbPicker>,
     last_backfill: std::time::Instant,
+    tmdb_in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     confirmed_series: std::collections::HashMap<String, u64>,
     player: PlayerService,
     hero_preview: valor_player::HeroPreviewService,
@@ -135,6 +136,16 @@ pub struct ValorShellApp {
     sync_rx: Receiver<SyncWorkerMsg>,
     last_sync_poll: std::time::Instant,
     ipc_rx: Option<Receiver<PathBuf>>,
+    /// LAN server polling state machine (see poll_lan_servers):
+    /// discovery scans every 120s until every known Valor server is
+    /// found on the LAN, then stops scanning and polls the known
+    /// servers every 60s. `lan_discovery_done` flips when all known
+    /// servers have been seen at least once since startup.
+    lan_last_discovery: std::time::Instant,
+    lan_last_poll: std::time::Instant,
+    lan_in_flight: bool,
+    lan_discovery_done: bool,
+    lan_seen_device_ids: HashSet<String>,
 }
 
 /// Adapts [`valor_player::HeroPreviewService`] to the shell's
@@ -407,6 +418,15 @@ impl ValorShellApp {
         }
         let db = Database::open(&db_path)
             .unwrap_or_else(|_| Database::in_memory().expect("open fallback database"));
+        // Startup purge: drop DB rows for media whose folder was
+        // removed, media under excluded subfolders, and anything
+        // below the 5 MiB scan floor (rows indexed before the rule
+        // existed). Runs before the first get_all_items.
+        match db.purge_stale_items(valor_library::scanner::MIN_MEDIA_SIZE_BYTES) {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("startup purge removed {n} stale media rows"),
+            Err(e) => tracing::warn!("startup purge failed: {e}"),
+        }
         let mut items = db.get_all_items().unwrap_or_default();
         items.retain(|i| !i.is_missing && std::path::Path::new(&i.file_path).exists());
         let history = db.get_history(50).unwrap_or_default();
@@ -436,6 +456,13 @@ impl ValorShellApp {
         state.excluded_paths = excluded_paths;
         state.folder_counts = db.folder_media_counts().unwrap_or_default();
         state.media_telemetry = db.get_all_media_telemetry().unwrap_or_default();
+        // Self-heal rows scanned before parser fixes (bare-season packs
+        // etc.) and load manual TMDB matches so classification uses
+        // ground truth from the first frame instead of filename guesses.
+        db.prune_orphan_overrides();
+        valor_library::scanner::repair_misparsed_items(&db);
+        state.tmdb_overrides =
+            db.get_all_metadata_overrides().unwrap_or_default();
         if let Ok(Some(cached_json)) = db.get_kv("cached_remote_items") {
             if let Ok(cached_items) =
                 serde_json::from_str::<Vec<valor_ui::shell_state::ServerMediaItem>>(&cached_json)
@@ -456,6 +483,7 @@ impl ValorShellApp {
             pending_remove: None,
             matcher: None,
             last_backfill: std::time::Instant::now(),
+            tmdb_in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             confirmed_series: Default::default(),
             player: PlayerService::spawn(None),
             hero_preview: valor_player::HeroPreviewService::spawn(),
@@ -520,6 +548,11 @@ impl ValorShellApp {
             sync_rx: std::sync::mpsc::channel().1,
             last_sync_poll: std::time::Instant::now(),
             ipc_rx: None,
+            lan_last_discovery: std::time::Instant::now() - std::time::Duration::from_secs(3600),
+            lan_last_poll: std::time::Instant::now() - std::time::Duration::from_secs(3600),
+            lan_in_flight: false,
+            lan_discovery_done: false,
+            lan_seen_device_ids: HashSet::new(),
         };
         let (trakt_tx, trakt_rx) = std::sync::mpsc::channel();
         app.trakt_tx = trakt_tx;
@@ -726,6 +759,78 @@ impl ValorShellApp {
                     self.play_any_source(trimmed);
                 }
             }
+        }
+    }
+
+    fn export_history_to_file(&self, kind: u8) {
+        let (ext, filter) = match kind {
+            1 => ("csv", "CSV spreadsheet"),
+            2 => ("txt", "Text file"),
+            _ => ("json", "JSON data"),
+        };
+        let Some(save_path) = rfd::FileDialog::new()
+            .set_file_name(format!("valor-history.{ext}"))
+            .add_filter(filter, &[ext])
+            .save_file()
+        else {
+            return;
+        };
+        let content = match kind {
+            1 => {
+                let mut s = String::from("title,episode,device,date,watched,duration,progress_percent,completed,path\n");
+                for sess in &self.sessions {
+                    let q = |v: &str| format!("\"{}\"", v.replace('\"', "\"\""));
+                    s.push_str(&format!(
+                        "{},{},{},{},{},{},{},{},{}\n",
+                        q(&sess.item_title),
+                        q(""),
+                        q("This PC"),
+                        q(&sess.start_time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M").to_string()),
+                        q(&duration_hms((sess.end_pos_secs - sess.start_pos_secs).abs())),
+                        q(&duration_hms(sess.end_pos_secs)),
+                        "",
+                        if sess.completed { "yes" } else { "no" },
+                        q("")
+                    ));
+                }
+                s
+            }
+            2 => {
+                let mut s = String::new();
+                for sess in &self.sessions {
+                    s.push_str(&format!(
+                        "{} | {} | watched {} | paused at {} | {}\n",
+                        sess.start_time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"),
+                        sess.item_title,
+                        duration_hms((sess.end_pos_secs - sess.start_pos_secs).abs()),
+                        duration_hms(sess.end_pos_secs),
+                        if sess.completed { "completed" } else if sess.stopped_early { "stopped early" } else { "in progress" }
+                    ));
+                }
+                s
+            }
+            _ => {
+                let rows: Vec<serde_json::Value> = self
+                    .sessions
+                    .iter()
+                    .map(|sess| {
+                        serde_json::json!({
+                            "title": sess.item_title,
+                            "fingerprint": sess.fingerprint,
+                            "date": sess.start_time.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M:%S").to_string(),
+                            "watched_secs": (sess.end_pos_secs - sess.start_pos_secs).abs(),
+                            "paused_at_secs": sess.end_pos_secs,
+                            "completed": sess.completed,
+                            "stopped_early": sess.stopped_early,
+                            "device": "This PC",
+                        })
+                    })
+                    .collect();
+                serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".to_string())
+            }
+        };
+        if let Err(error) = std::fs::write(&save_path, content) {
+            tracing::error!(%error, "Failed to export watch history");
         }
     }
 
@@ -1189,10 +1294,156 @@ impl ValorShellApp {
         self.state.playlists = self.db.get_all_collections().unwrap_or_default();
     }
 
+    /// LAN server polling state machine, run once per frame:
+    ///
+    /// - While any known Valor server (saved in settings with a
+    ///   device_id) has not been seen on the LAN since startup, run
+    ///   discovery scans every 120s.
+    /// - Once every known server has been found at least once, stop
+    ///   scanning entirely and instead poll (sync) the known servers
+    ///   every 60s. Valor peers are located by device_id and their
+    ///   base_url rebased if DHCP moved them (handled in the
+    ///   lan_scan_rx drain); Plex/Jellyfin servers are polled by URL.
+    /// - A successful poll stamps `last_seen_at` on the server config
+    ///   and refreshes its cached items. Servers unseen for 7 days
+    ///   have their cached remote items (and cached thumbnails)
+    ///   purged.
+    ///
+    /// One discovery/sync is in flight at a time (`lan_in_flight`),
+    /// cleared when its results are drained.
+    fn poll_lan_servers(&mut self, ctx: &egui::Context) {
+        if self.lan_in_flight {
+            return;
+        }
+        let now = std::time::Instant::now();
+
+        // Which known Valor servers are still missing this session?
+        let known_valor: Vec<String> = self
+            .state
+            .settings
+            .media_servers
+            .iter()
+            .filter(|s| s.kind == "valor" && !s.device_id.is_empty())
+            .map(|s| s.device_id.clone())
+            .collect();
+        let all_found = known_valor
+            .iter()
+            .all(|id| self.lan_seen_device_ids.contains(id));
+        if all_found && !known_valor.is_empty() {
+            self.lan_discovery_done = true;
+        }
+
+        if !self.lan_discovery_done {
+            // Discovery phase: scan every 120s until all known found
+            // (or immediately on the first frame if there are none —
+            // the scan still surfaces new peers for the user).
+            if now.duration_since(self.lan_last_discovery) >= std::time::Duration::from_secs(120) {
+                self.lan_last_discovery = now;
+                self.lan_in_flight = true;
+                self.state.network_scanning_lan = true;
+                self.state.network_lan_scan_done = false;
+                self.state.network_lan_scan_started_at = Some(now);
+                ctx.request_repaint();
+                let port = self.state.settings.valor_share.port;
+                let instance_id = self.state.settings.valor_share.instance_id.clone();
+                let tx = self.lan_scan_tx.clone();
+                std::thread::spawn(move || {
+                    let peers = crate::valor_share::discover_valor_peers(
+                        std::time::Duration::from_millis(1200),
+                        &instance_id,
+                        port,
+                    );
+                    let _ = tx.send(peers);
+                });
+            }
+            return;
+        }
+
+        // Polling phase: sync known servers every 60s.
+        if now.duration_since(self.lan_last_poll) >= std::time::Duration::from_secs(60) {
+            self.lan_last_poll = now;
+            self.lan_in_flight = true;
+            self.state.network_syncing_all = true;
+            let servers: Vec<_> = self
+                .state
+                .settings
+                .media_servers
+                .iter()
+                .filter(|s| s.auto_sync)
+                .cloned()
+                .collect();
+            if servers.is_empty() {
+                self.lan_in_flight = false;
+                self.state.network_syncing_all = false;
+                return;
+            }
+            let tx = self.server_tx.clone();
+            std::thread::spawn(move || {
+                for srv in servers {
+                    let pass = srv.password.clone();
+                    match connect_and_browse_server(srv, &pass, true) {
+                        Ok(msg) => {
+                            let _ = tx.send(msg);
+                        }
+                        Err(e) => {
+                            let _ = tx.send(ServerWorkerMsg::Error(e));
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// Drop cached remote items (and their cached thumbnails) for
+    /// servers not successfully polled in the last 7 days. Called
+    /// from the poll loop after sync results land.
+    fn purge_stale_remote_cache(&mut self) {
+        const SEVEN_DAYS: i64 = 7 * 24 * 3600;
+        let now_unix = chrono::Utc::now().timestamp();
+        let stale_ids: Vec<String> = self
+            .state
+            .settings
+            .media_servers
+            .iter()
+            .filter(|s| s.last_seen_at > 0 && now_unix - s.last_seen_at > SEVEN_DAYS)
+            .map(|s| s.id.clone())
+            .collect();
+        if stale_ids.is_empty() {
+            return;
+        }
+        let before = self.state.all_remote_items.len();
+        let stale_fps: Vec<String> = self
+            .state
+            .all_remote_items
+            .iter()
+            .filter(|r| stale_ids.contains(&r.server_id))
+            .map(|r| r.fingerprint.clone())
+            .collect();
+        self.state
+            .all_remote_items
+            .retain(|r| !stale_ids.contains(&r.server_id));
+        if self.state.all_remote_items.len() != before {
+            if let Ok(json) = serde_json::to_string(&self.state.all_remote_items) {
+                let _ = self.db.set_kv("cached_remote_items", &json);
+            }
+            // Best-effort thumbnail eviction for purged fingerprints.
+            if let Some(dir) = valor_ui::media_pages::cached_thumbnail_dir() {
+                for fp in &stale_fps {
+                    if !fp.is_empty() && fp.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                        let _ = std::fs::remove_file(dir.join(format!("{fp}.jpg")));
+                    }
+                }
+            }
+            self.state.bump_data_revision();
+        }
+    }
+
     fn refresh_scanned_items(&mut self) {
         let _ = self.db.purge_excluded_items();
         let mut items = self.db.get_all_items().unwrap_or_default();
         items.retain(|i| !i.is_missing && std::path::Path::new(&i.file_path).exists());
+        self.state.tmdb_overrides =
+            self.db.get_all_metadata_overrides().unwrap_or_default();
         let previous: std::collections::HashSet<_> = self.items.iter().map(|i| &i.fingerprint).collect();
         let added: Vec<_> = items.iter().filter(|i| !previous.contains(&i.fingerprint)).cloned().collect();
         if !added.is_empty() && !self.tmdb_token.is_empty() {
@@ -1235,6 +1486,7 @@ impl eframe::App for ValorShellApp {
             s.interaction.tooltip_grace_time = 0.;
         });
         let ctx = ui.ctx().clone();
+        self.poll_lan_servers(&ctx);
         if self.tray_icon.is_none() {
             let menu = tray_icon::menu::Menu::new();
             let show_item = tray_icon::menu::MenuItem::new("Open Valor", true, None);
@@ -1405,16 +1657,55 @@ impl eframe::App for ValorShellApp {
         }
         while let Ok((fp, tmdb_id, genres, vote, details)) = self.telemetry_rx.try_recv() {
             if self.state.media_telemetry.get(&fp).and_then(|t| t.tmdb_id).is_some_and(|id| id != tmdb_id) { continue; }
-            self.state.tmdb_library_details.insert(fp.clone(), details);
+            self.state.tmdb_library_details.insert(fp.clone(), details.clone());
             self.state.bump_data_revision();
             let _ = self.db.update_media_tmdb(&fp, tmdb_id, &genres, vote);
             let entry = self.state.media_telemetry.entry(fp.clone()).or_insert_with(|| valor_core::models::MediaTelemetry {
-                fingerprint: fp,
+                fingerprint: fp.clone(),
                 ..Default::default()
             });
             entry.tmdb_id = Some(tmdb_id);
             entry.genres = genres;
             entry.vote_average = vote;
+            // Adopt the match into the in-memory item immediately, so
+            // tab placement (Movies vs Videos, Series grouping) is
+            // correct this frame instead of next rescan.
+            let is_tv = details.media_type.eq_ignore_ascii_case("tv");
+            if let Some(item) = self.items.iter_mut().find(|it| it.fingerprint == fp) {
+                if is_tv {
+                    let series_title = if details.name.trim().is_empty() {
+                        item.series_id.clone().unwrap_or_else(|| item.title.clone())
+                    } else {
+                        details.name.clone()
+                    };
+                    let ov = valor_core::models::MetadataOverride {
+                        fingerprint: fp.clone(),
+                        title: Some(series_title.clone()),
+                        year: details.release_year.parse().ok(),
+                        series_title: Some(series_title.clone()),
+                        season_number: item.season_number,
+                        episode_number: item.episode_number,
+                        updated_at: chrono::Utc::now(),
+                    };
+                    valor_ui::view_models::accept_override_locally(item, &ov);
+                    self.state.tmdb_overrides.insert(fp.clone(), ov);
+                } else {
+                    let ov = valor_core::models::MetadataOverride {
+                        fingerprint: fp.clone(),
+                        title: Some(if details.name.trim().is_empty() { item.title.clone() } else { details.name.clone() }),
+                        year: details.release_year.parse().ok(),
+                        series_title: None,
+                        season_number: None,
+                        episode_number: None,
+                        updated_at: chrono::Utc::now(),
+                    };
+                    valor_ui::view_models::accept_override_locally(item, &ov);
+                    self.state.tmdb_overrides.insert(fp.clone(), ov);
+                    if item.series_id.is_some() && item.season_number.is_none() && item.episode_number.is_none() {
+                        item.series_id = None;
+                    }
+                }
+            }
         }
         while let Ok(recs) = self.recs_rx.try_recv() {
             let total_time_secs: f64 = self
@@ -1465,10 +1756,28 @@ impl eframe::App for ValorShellApp {
                     } else {
                         self.state.settings.media_servers.push(server.clone());
                     }
+                    // Successful poll: stamp last_seen (drives the
+                    // 7-day cache purge) and remember this Valor
+                    // device as found-on-LAN for the discovery phase.
+                    let now_unix = chrono::Utc::now().timestamp();
+                    if let Some(saved) = self
+                        .state
+                        .settings
+                        .media_servers
+                        .iter_mut()
+                        .find(|s| s.id == server.id || (!server.device_id.is_empty() && s.device_id == server.device_id))
+                    {
+                        saved.last_seen_at = now_unix;
+                        if !saved.device_id.is_empty() {
+                            self.lan_seen_device_ids.insert(saved.device_id.clone());
+                        }
+                    }
                     // Sync-all replies must not jump the active server or
                     // rewrite settings N times — cache once per reply,
                     // settle flags only when the batch finishes.
                     let _ = self.state.settings.save();
+                    self.state.bump_data_revision();
+                    spawn_remote_thumbnail_cache(&items);
                     if !sync_all {
                         self.state.active_server_id = Some(server.id.clone());
                         self.state.server_libraries = libs;
@@ -1593,6 +1902,8 @@ impl eframe::App for ValorShellApp {
             self.state.network_syncing_all = false;
             self.state.network_syncing_server_id = None;
             self.state.server_status = Some("Connected!".to_string());
+            self.lan_in_flight = false;
+            self.purge_stale_remote_cache();
         }
         if self.state.network_scanning_lan {
             let timed_out = self
@@ -1607,6 +1918,7 @@ impl eframe::App for ValorShellApp {
                 self.state.network_last_scan_peers = self.state.discovered_valor_peers.len();
                 self.state.network_last_scan_secs = Some(3.0);
                 self.state.network_last_scan_at = Some(std::time::Instant::now());
+                self.lan_in_flight = false;
             }
         }
         while let Ok(peers) = self.lan_scan_rx.try_recv() {
@@ -1694,6 +2006,12 @@ impl eframe::App for ValorShellApp {
                 .map(|t| t.elapsed().as_secs_f64());
             self.state.network_last_scan_at = Some(std::time::Instant::now());
             self.state.network_lan_scan_started_at = None;
+            for p in &self.state.discovered_valor_peers {
+                if !p.device_id.is_empty() {
+                    self.lan_seen_device_ids.insert(p.device_id.clone());
+                }
+            }
+            self.lan_in_flight = false;
         }
         while let Ok(res) = self.bookmark_sync_rx.try_recv() {
             if self.player_ui.bookmark_fingerprint.as_deref() == Some(res.fingerprint.as_str()) {
@@ -1867,12 +2185,29 @@ impl eframe::App for ValorShellApp {
                 && (self.state.settings.tmdb_enabled
                     || !self.state.settings.tmdb_api_key.trim().is_empty());
             if tmdb_usable {
-            if self.last_backfill.elapsed().as_secs() >= 300 {
+            if self.last_backfill.elapsed().as_secs() >= 45 {
                 self.last_backfill = std::time::Instant::now();
+                // Candidates: classified Movie/Series, PLUS feature-length
+                // OtherMedia with a clean title. The classifier now
+                // promotes those to Movie, but rows cached before that
+                // fix (and files under 5 MiB the scan skipped are never
+                // here) still need a pass; the resolver re-classifies
+                // and skips true clips/captures on its own via
+                // classify_media_item_with_overrides.
                 let missing = self.items.iter().filter(|item| {
-                    !item.is_missing && !self.state.tmdb_library_details.get(&item.fingerprint)
-                        .is_some_and(|info| info.poster_path.is_some() || info.backdrop_path.is_some())
-                    && valor_ui::view_models::classify_media_item(item) != valor_ui::view_models::MediaCategory::OtherMedia
+                    if item.is_missing { return false; }
+                    if self.state.tmdb_library_details.get(&item.fingerprint)
+                        .is_some_and(|info| info.poster_path.is_some() || info.backdrop_path.is_some()) {
+                        return false;
+                    }
+                    match valor_ui::view_models::classify_media_item_with_overrides(item, &self.state.tmdb_overrides) {
+                        valor_ui::view_models::MediaCategory::OtherMedia => {
+                            item.duration >= 2400.0
+                                && !item.title.trim().is_empty()
+                                && item.title.chars().any(|c| c.is_alphabetic())
+                        }
+                        _ => true,
+                    }
                 }).cloned().collect::<Vec<_>>();
                 if !missing.is_empty() { self.refresh_matches(missing); }
             }
@@ -2194,6 +2529,7 @@ impl eframe::App for ValorShellApp {
                                     let _ = self.player.send(PlayerCommand::SelectTrack {
                                         token: snapshot.token,
                                         id: aid,
+                                        kind: "audio".to_string(),
                                     });
                                 }
                             }
@@ -2206,6 +2542,7 @@ impl eframe::App for ValorShellApp {
                                     let _ = self.player.send(PlayerCommand::SelectTrack {
                                         token: snapshot.token,
                                         id: sid,
+                                        kind: "sub".to_string(),
                                     });
                                 }
                             }
@@ -2460,6 +2797,12 @@ impl eframe::App for ValorShellApp {
                                     .as_deref()
                                     .map(std::path::PathBuf::from)
                                     .filter(|p| p.exists())
+                                    .or_else(|| {
+                                        ep.thumbnail_url
+                                            .as_deref()
+                                            .filter(|u| !u.trim().is_empty())
+                                            .and_then(valor_ui::media_pages::still_path_for)
+                                    })
                             });
                         let key = if ep.fingerprint.is_empty() {
                             ep.id.as_str()
@@ -2472,6 +2815,46 @@ impl eframe::App for ValorShellApp {
                             self.player_ui
                                 .episode_thumbnails
                                 .insert(ep.id.clone(), tex.id());
+                        }
+                    }
+                }
+            }
+            // Queue entries (used when there is no series data) carry only
+            // a path + title; resolve their thumbnails by path so the
+            // next-episode card shows one too.
+            {
+                let next_path = snapshot
+                    .queue
+                    .get(snapshot.queue_index + 1)
+                    .map(|e| e.path.clone());
+                if let Some(path) = next_path {
+                    let fp = self
+                        .items
+                        .iter()
+                        .find(|it| {
+                            it.file_path.eq_ignore_ascii_case(&path.to_string_lossy())
+                                || valor_ui::series_provider::norm_path_eq(
+                                    &it.file_path,
+                                    &path.to_string_lossy(),
+                                )
+                        })
+                        .map(|it| it.fingerprint.clone());
+                    let thumb_path = fp
+                        .as_deref()
+                        .and_then(valor_ui::media_pages::thumbnail_path);
+                    if let Some(tp) = thumb_path {
+                        let key = fp.as_deref().unwrap_or("");
+                        if let Some(tex) =
+                            self.textures.get_or_request(&ctx, key, Some(&tp))
+                        {
+                            let tex_id = tex.id();
+                            let path_str = path.to_string_lossy().to_string();
+                            self.player_ui
+                                .episode_thumbnails
+                                .insert(path_str.clone(), tex_id);
+                            self.player_ui
+                                .episode_thumbnails
+                                .insert(path.to_string_lossy().to_string(), tex_id);
                         }
                     }
                 }
@@ -3138,7 +3521,40 @@ impl eframe::App for ValorShellApp {
                         entry.genres.clear();
                         entry.vote_average = 0.0;
                         self.state.tmdb_library_details.remove(fp);
+                        // Persist + adopt the match locally right now
+                        // (previously only media_telemetry was written,
+                        // so tab placement waited for a rescan rewrite).
+                        let is_series_match = picker.series.is_some();
+                        if let Some(item) = self.items.iter_mut().find(|it| it.fingerprint == *fp) {
+                            let ov = valor_core::models::MetadataOverride {
+                                fingerprint: fp.clone(),
+                                title: Some(if is_series_match {
+                                    picker.series.clone().unwrap_or_else(|| item.title.clone())
+                                } else {
+                                    item.title.clone()
+                                }),
+                                year: None,
+                                series_title: if is_series_match {
+                                    picker.series.clone()
+                                } else {
+                                    None
+                                },
+                                season_number: if is_series_match { item.season_number } else { None },
+                                episode_number: if is_series_match { item.episode_number } else { None },
+                                updated_at: chrono::Utc::now(),
+                            };
+                            let _ = self.db.save_metadata_override(&ov);
+                            valor_ui::view_models::accept_override_locally(item, &ov);
+                            if !is_series_match {
+                                item.series_id = None;
+                                item.season_number = None;
+                                item.episode_number = None;
+                            }
+                            self.state.tmdb_overrides.insert(fp.clone(), ov);
+                            let _ = self.db.upsert_item(item);
+                        }
                     }
+                    self.state.tmdb_overrides = self.db.get_all_metadata_overrides().unwrap_or_else(|_| self.state.tmdb_overrides.clone());
                     if let Some(key) = &picker.series {
                         let canon = valor_ui::shell_state::ShellState::tmdb_cache_key(key);
                         self.state.tmdb_series_cache.remove(&canon);
@@ -3444,6 +3860,64 @@ impl eframe::App for ValorShellApp {
                     }
                 }
             }
+            ShellAction::SyncTraktHistory => {
+                let token = self.state.settings.trakt_access_token.trim().to_string();
+                let username = self.state.settings.trakt_username.trim().to_string();
+                let tx = self.trakt_tx.clone();
+                if token.is_empty() {
+                    let _ = tx.send(valor_ui::history::trakt::TraktSyncEvent::MarkFailed {
+                        fingerprint: String::new(),
+                    });
+                } else {
+                    let _ = std::thread::Builder::new()
+                        .name("valor-trakt-sync".into())
+                        .spawn(move || {
+                            let keys = fetch_trakt_watched_keys(&token, &username);
+                            if keys.is_empty() {
+                                let _ = tx.send(valor_ui::history::trakt::TraktSyncEvent::MarkFailed {
+                                    fingerprint: String::new(),
+                                });
+                            } else {
+                                let _ = tx.send(valor_ui::history::trakt::TraktSyncEvent::WatchedCacheUpdated(keys));
+                            }
+                        });
+                }
+            }
+            ShellAction::ExportHistory(kind) => {
+                self.export_history_to_file(kind);
+            }
+            ShellAction::SaveBookmark(req) => {
+                let bm = valor_core::models::Bookmark {
+                    id: format!("bm-{}-{}", req.fingerprint, req.start_secs as i64),
+                    fingerprint: req.fingerprint.clone(),
+                    title: req.title.clone(),
+                    start_secs: req.start_secs,
+                    end_secs: None,
+                    category: "History".to_string(),
+                    created_at: chrono::Utc::now(),
+                };
+                let db = self.db.clone();
+                let _ = std::thread::Builder::new()
+                    .name("valor-save-bookmark".into())
+                    .spawn(move || {
+                        let _ = db.save_bookmark(&bm);
+                    });
+            }
+            ShellAction::DeleteBookmark(fp) => {
+                let db = self.db.clone();
+                let fp2 = fp.clone();
+                let _ = std::thread::Builder::new()
+                    .name("valor-delete-bookmark".into())
+                    .spawn(move || {
+                        if let Ok(list) = db.get_bookmarks(&fp2) {
+                            for b in list {
+                                if b.category.eq_ignore_ascii_case("History") {
+                                    let _ = db.delete_bookmark(&b.id);
+                                }
+                            }
+                        }
+                    });
+            }
             ShellAction::MarkTraktWatched(payload) => {
                 let token = self.state.settings.trakt_access_token.trim().to_string();
                 let tx = self.trakt_tx.clone();
@@ -3642,6 +4116,47 @@ impl eframe::App for ValorShellApp {
                     self.state.selected_playlist_id = Some(id);
                 }
             }
+            ShellAction::CreatePlaylistWithItems { name, item_paths } => {
+                // Previously unhandled (fell into the `_ => {}` catch-all):
+                // folder/queue playlist creation silently did nothing.
+                let id = format!(
+                    "pl_{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0)
+                );
+                let mut item_ids: Vec<String> = Vec::new();
+                for p in &item_paths {
+                    if let Some(item) = self.items.iter().find(|i| i.file_path.eq_ignore_ascii_case(p)) {
+                        // Stable key the playlist resolver understands.
+                        item_ids.push(item.fingerprint.clone());
+                    } else if std::path::Path::new(p).exists() {
+                        item_ids.push(p.clone());
+                    }
+                }
+                // Sort by title for a sane default order within a folder.
+                item_ids.sort_by(|a, b| {
+                    let ta = self.items.iter().find(|i| i.fingerprint == *a).map(|i| i.title.to_lowercase()).unwrap_or_else(|| a.to_lowercase());
+                    let tb = self.items.iter().find(|i| i.fingerprint == *b).map(|i| i.title.to_lowercase()).unwrap_or_else(|| b.to_lowercase());
+                    ta.cmp(&tb)
+                });
+                let coll = valor_core::models::Collection {
+                    id: id.clone(),
+                    name,
+                    collection_type: "playlist".to_string(),
+                    item_ids,
+                    current_index: 0,
+                    last_played_at: None,
+                    is_pinned: false,
+                };
+                if let Err(err) = self.db.save_collection(&coll) {
+                    tracing::error!("Failed to save playlist: {err}");
+                } else {
+                    self.state.playlists = self.db.get_all_collections().unwrap_or_default();
+                    self.state.selected_playlist_id = Some(id);
+                }
+            }
             ShellAction::DeletePlaylist(id) => {
                 let _ = self.db.delete_collection(&id);
                 if self.state.selected_playlist_id.as_deref() == Some(id.as_str()) {
@@ -3762,6 +4277,7 @@ impl eframe::App for ValorShellApp {
                         username: user,
                         password: pass.clone(),
                         auto_sync: true,
+                        last_seen_at: 0,
                     };
                     match connect_and_browse_server(srv, &pass, false) {
                         Ok(msg) => {
@@ -4551,7 +5067,7 @@ fn tmdb_get_json(token: &str, url: &str) -> Option<serde_json::Value> {
     } else {
         url.to_string()
     };
-    let mut args: Vec<&str> = vec!["-sS", "--connect-timeout", "6", "--max-time", "15", "-H", "Accept: application/json"];
+    let mut args: Vec<&str> = vec!["-sS", "--retry", "2", "--retry-all-errors", "--retry-delay", "1", "--connect-timeout", "6", "--max-time", "15", "-H", "Accept: application/json"];
     let auth;
     if token.contains('.') {
         auth = format!("Authorization: Bearer {token}");
@@ -4582,7 +5098,7 @@ fn tmdb_probe(token: &str) -> CurlJson {
     } else {
         "https://api.themoviedb.org/3/configuration".to_string()
     };
-    let mut args: Vec<&str> = vec!["-sS", "--connect-timeout", "6", "--max-time", "15", "-H", "Accept: application/json"];
+    let mut args: Vec<&str> = vec!["-sS", "--retry", "2", "--retry-all-errors", "--retry-delay", "1", "--connect-timeout", "6", "--max-time", "15", "-H", "Accept: application/json"];
     let auth;
     if token.contains('.') {
         auth = format!("Authorization: Bearer {token}");
@@ -5334,6 +5850,63 @@ fn poll_trakt_device_token(device_code: &str) -> Result<(String, String, String)
 /// rating source when TMDB has no `vote_average` for a title.
 /// `GET /users/{username}/ratings/{movies|shows|episodes}` — the `me` slug
 /// works too, but we have the username stored from device auth.
+fn duration_hms(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+fn fetch_trakt_watched_keys(access_token: &str, username: &str) -> std::collections::HashSet<String> {
+    let mut out: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let token = access_token.trim();
+    if token.is_empty() {
+        return out;
+    }
+    let slug = if username.trim().is_empty() { "me" } else { username.trim() };
+    let cid = trakt_client_id();
+    let auth = format!("Bearer {token}");
+    let headers: Vec<(String, String)> = vec![
+        ("Authorization".to_string(), auth),
+        ("trakt-api-version".to_string(), "2".to_string()),
+        ("trakt-api-key".to_string(), cid),
+        ("User-Agent".to_string(), "Valor/1.0.0".to_string()),
+    ];
+    let header_refs: Vec<(String, String)> = headers;
+    let hrefs: Vec<(&str, &str)> = header_refs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+
+    let mut ingest = |v: &serde_json::Value, out: &mut std::collections::HashSet<String>| {
+        let Some(arr) = v.as_array() else { return };
+        for entry in arr {
+            let obj = entry.get("movie").or_else(|| entry.get("show")).or_else(|| entry.get("episode")).unwrap_or(entry);
+            if let Some(tmdb) = obj.get("ids").and_then(|ids| ids.get("tmdb")).and_then(|x| x.as_u64()) {
+                out.insert(format!("tmdb:{tmdb}"));
+            }
+            if let Some(imdb) = obj.get("ids").and_then(|ids| ids.get("imdb")).and_then(|x| x.as_str()) {
+                if !imdb.is_empty() {
+                    out.insert(imdb.to_string());
+                }
+            }
+            if let (Some(tmdb), Some(season), Some(ep)) = (
+                obj.get("ids").and_then(|ids| ids.get("tmdb")).and_then(|x| x.as_u64()),
+                entry.get("season").and_then(|x| x.as_u64()),
+                entry.get("episode").and_then(|x| x.as_u64()),
+            ) {
+                out.insert(format!("episode:{tmdb}:{season}:{ep}"));
+            }
+            if let Some(title) = obj.get("title").and_then(|x| x.as_str()) {
+                out.insert(title.to_lowercase());
+            }
+        }
+    };
+
+    for kind in ["movies", "shows", "episodes"] {
+        let url = format!("https://api.trakt.tv/users/{slug}/watched/{kind}?limit=1000");
+        if let Ok(v) = http_get_json_headers(&url, &hrefs) {
+            ingest(&v, &mut out);
+        }
+    }
+    out
+}
+
 fn fetch_trakt_ratings(access_token: &str, username: &str) -> std::collections::HashMap<String, f32> {
     let mut out: std::collections::HashMap<String, f32> = std::collections::HashMap::new();
     let token = access_token.trim();
@@ -5450,12 +6023,45 @@ fn parse_tmdb_details(info: &mut valor_ui::shell_state::TmdbSeriesInfo, json: &s
 }
 
 impl ValorShellApp {
+    // Cap concurrent library-wide TMDB passes. Startup, token-change,
+    // picker-accept and the periodic backfill each spawn a full pass;
+    // without a cap a slow network turned into N overlapping single-
+    // threaded curl chains hammering TMDB (429s) and starving artwork
+    // downloads — the "nothing updates for 15 minutes" freeze. Passes
+    // beyond the cap are dropped: the backfill re-runs within a minute
+    // and every result is disk-cached, so nothing is lost.
+    const TMDB_MAX_CONCURRENT_PASSES: usize = 2;
+
     fn refresh_matches(&self, items: Vec<valor_core::models::MediaItem>) {
+        use std::sync::atomic::Ordering;
+        if self.tmdb_in_flight.load(Ordering::SeqCst) >= Self::TMDB_MAX_CONCURRENT_PASSES {
+            return;
+        }
+        self.tmdb_in_flight.fetch_add(1, Ordering::SeqCst);
+        // Drop fingerprints already resolved with artwork this session.
+        let items: Vec<valor_core::models::MediaItem> = items
+            .into_iter()
+            .filter(|it| {
+                !self.state.tmdb_library_details.get(&it.fingerprint)
+                    .is_some_and(|info| info.poster_path.is_some() || info.backdrop_path.is_some())
+            })
+            .collect();
+        if items.is_empty() {
+            self.tmdb_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
         let tele = self.state.media_telemetry.clone();
         let token = self.tmdb_token.clone();
         let tx = self.telemetry_tx.clone();
         let recs = self.recs_tx.clone();
-        std::thread::spawn(move || resolve_library_tmdb_and_recommendations(&items, &tele, &token, &tx, &recs));
+        let counter = std::sync::Arc::clone(&self.tmdb_in_flight);
+        std::thread::spawn(move || {
+            resolve_library_tmdb_and_recommendations(&items, &tele, &token, &tx, &recs);
+            counter.fetch_sub(1, Ordering::SeqCst);
+            // Decrement-then-recheck closes the race where a pass queued
+            // behind the cap was dropped while slots were freeing — the
+            // backfill picks the remainder up on its next tick.
+        });
     }
 }
 
@@ -5575,7 +6181,19 @@ fn resolve_library_tmdb_and_recommendations(
         let kind = match classify_media_item(item) {
             MediaCategory::Series => "tv",
             MediaCategory::Movie => "movie",
-            MediaCategory::OtherMedia => continue,
+            MediaCategory::OtherMedia => {
+                // Feature-length clean-title "Videos" rows are the
+                // misclassified movies from the report; give them one
+                // movie search instead of skipping enrichment forever.
+                if item.duration >= 2400.0
+                    && !item.title.trim().is_empty()
+                    && item.title.chars().any(|c| c.is_alphabetic())
+                {
+                    "movie"
+                } else {
+                    continue;
+                }
+            }
         };
         let title = item.series_id.as_deref().unwrap_or(&item.title);
         let known = tele.get(&item.fingerprint).and_then(|t| t.tmdb_id);
@@ -5716,6 +6334,68 @@ fn read_clipboard_text() -> Option<String> {
         }
     }
     None
+}
+
+
+/// Download remote thumbnails (thumb_url) into the shared thumbnail
+/// cache dir as {fingerprint}.jpg — the same place local thumbnails
+/// live — so polled server media renders with artwork everywhere
+/// local media does, offline included. Runs on a background thread;
+/// already-cached fingerprints are skipped. Fingerprints must be a
+/// plain cache stem (no path separators) — anything else is skipped.
+fn spawn_remote_thumbnail_cache(items: &[valor_ui::shell_state::ServerMediaItem]) {
+    let Some(dir) = valor_ui::media_pages::cached_thumbnail_dir().cloned() else {
+        return;
+    };
+    let jobs: Vec<(String, String)> = items
+        .iter()
+        .filter_map(|r| {
+            let url = r.thumb_url.as_ref()?;
+            let fp = &r.fingerprint;
+            if fp.is_empty()
+                || !fp
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return None;
+            }
+            if dir.join(format!("{fp}.jpg")).exists() {
+                return None;
+            }
+            Some((fp.clone(), url.clone()))
+        })
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = std::fs::create_dir_all(&dir);
+        for (fp, url) in jobs {
+            let dest = dir.join(format!("{fp}.jpg"));
+            if dest.exists() {
+                continue;
+            }
+            let mut cmd = silent_curl();
+            cmd.args([
+                "-sS",
+                "--connect-timeout",
+                "3",
+                "--max-time",
+                "8",
+                "-o",
+            ])
+            .arg(&dest)
+            .arg(&url);
+            match cmd.status() {
+                Ok(st) if st.success() => {
+                    valor_ui::media_pages::register_thumbnail_ready(&fp);
+                }
+                _ => {
+                    let _ = std::fs::remove_file(&dest);
+                }
+            }
+        }
+    });
 }
 
 fn spawn_background_thumbnailer(

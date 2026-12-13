@@ -100,6 +100,20 @@ mod tests {
             tmdb_id: None,
             season_number: None,
             episode_number: None,
+            kind: crate::history::data::MediaKind::Movie,
+            overview: String::new(),
+            backdrop_path: None,
+            poster_path: None,
+            thumbnail_path: None,
+            width: None,
+            height: None,
+            video_codec: None,
+            audio_codec: None,
+            source_label: String::new(),
+            series_key: None,
+            last_watched: chrono::Local::now(),
+            sessions: Vec::new(),
+            episode_title: None,
         }
     }
 

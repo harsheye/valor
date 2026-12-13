@@ -476,7 +476,6 @@ pub fn tile(
             }
             if d.get_temp::<Tile>(active).is_some_and(|v| v.id == id) {
                 d.insert_temp(active, tile);
-                d.insert_temp(Id::new("nf_visible"), true);
             }
         }
     });
@@ -525,16 +524,11 @@ pub fn previews(
     action: &mut crate::shell::ShellAction,
 ) {
     let active = Id::new("nf_active");
-    let (previous, target, visible) = ui.ctx().data_mut(|d| {
+    let (previous, target) = ui.ctx().data_mut(|d| {
         let key = Id::new("nf_target");
         let target = d.get_temp::<Tile>(key);
         d.remove::<Tile>(key);
-        (
-            d.get_temp::<Tile>(active),
-            target,
-            d.remove_temp::<bool>(Id::new("nf_visible"))
-                .unwrap_or(false),
-        )
+        (d.get_temp::<Tile>(active), target)
     });
     let arrow = ui
         .ctx()
@@ -559,8 +553,8 @@ pub fn previews(
             d.insert_temp(dwell_id, (next.id, since));
             since
         });
-        if now - since < 0.3 { ui.ctx().request_repaint_after(std::time::Duration::from_millis(16)); }
-        now - since >= 0.3
+        if now - since < 0.7 { ui.ctx().request_repaint_after(std::time::Duration::from_millis(16)); }
+        now - since >= 0.7
     } else {
         ui.ctx().data_mut(|d| d.remove::<(Id, f64)>(dwell_id));
         false
@@ -570,9 +564,14 @@ pub fn previews(
     };
     let end = expanded(&tile, ui.ctx().content_rect().shrink(6.));
     let over = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| end.contains(p)));
-    let want = target
-        .as_ref()
-        .map_or(visible && over, |next| next.id == tile.id);
+    // Once the tile has expanded, the expanded panel IS the tile:
+    // staying anywhere inside it (or back over the original tile)
+    // keeps it open. The old logic keyed `want` off `target` — the
+    // tile registered under the *small* rect — so moving into the
+    // expanded area (where no tile registers hover) set target=None
+    // and fired the close animation.
+    let within = over || target.as_ref().is_some_and(|next| next.id == tile.id);
+    let want = within;
     let now = ui.input(|i| i.time);
     let timer = active.with("time");
     let (since, from, opening) = ui
@@ -725,22 +724,32 @@ pub fn previews(
             .iter()
             .any(|m| m.primary_fingerprint == item.fingerprint);
     if key.is_some() || movie {
-        let details = Rect::from_min_size(pos2(panel.right() - 122., p.y), vec2(108., 34.));
+        // Icon-only affordance: a round button carrying a downward chevron
+        // (⌄) instead of a "More details" pill — it reads as "expand this
+        // tile" without spending horizontal space on a text label.
+        let details = Rect::from_center_size(
+            pos2(panel.right() - 33., p.y + 17.),
+            vec2(34., 34.),
+        );
         let button = popup
             .interact(details, id.with("details"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        painter.rect_filled(
-            details,
-            17,
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text("More details");
+        painter.circle_filled(
+            details.center(),
+            17.,
             Color32::from_gray(if button.hovered() { 85 } else { 47 }),
         );
-        painter.text(
-            details.center(),
-            Align2::CENTER_CENTER,
-            "More details",
-            FontId::proportional(13.),
-            Color32::WHITE,
-        );
+        let c = details.center();
+        let r = 4.6_f32;
+        painter.add(Shape::line(
+            vec![
+                c + vec2(-r, -r * 0.55),
+                c + vec2(0., r * 0.65),
+                c + vec2(r, -r * 0.55),
+            ],
+            Stroke::new(1.8, Color32::WHITE),
+        ));
         if button.clicked() {
             state.selected_folder = None;
             state.selected_nav = crate::shell_state::NavItem::Library;

@@ -55,7 +55,7 @@ pub fn compute_static_sub_margin_y(layout: &CnxLayout) -> i64 {
     }
 }
 
-pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>) -> CnxLayout {
+pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>, show_quality_btn: bool) -> CnxLayout {
     let w = win.width();
     let h = win.height();
     let is_compact = w < 480.0 || h < 420.0;
@@ -107,7 +107,7 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>) 
     let stage_cx = (video.left() + stage_right) * 0.5;
     let center_cluster = Rect::from_center_size(pos2(stage_cx, ctrl_y), vec2(center_w, 54.0 * s));
 
-    let has_quality_btn = true;
+    let has_quality_btn = show_quality_btn;
     let right_cnt = if stage_narrow { 3.0 } else { 4.0 } + if has_quality_btn { 1.0 } else { 0.0 };
     let right_w = right_cnt * 36.0 * s + (right_cnt - 1.0) * 2.0 * s + 10.0 * s;
     let right_pill = Rect::from_min_size(
@@ -389,7 +389,14 @@ pub fn show_cnx_player(
         }
     };
 
-    let layout = compute_layout(win_rect, 1.0, state.is_fullscreen, active_panel);
+    // Quality switching only exists for network streams; local files
+    // have one native resolution, so the selector (and its pill space)
+    // is hidden entirely.
+    let show_quality_btn = snapshot
+        .path
+        .as_deref()
+        .is_some_and(valor_player::is_network_source);
+    let layout = compute_layout(win_rect, 1.0, state.is_fullscreen, active_panel, show_quality_btn);
 
     if snapshot.path != state.active_path {
         state.active_path = snapshot.path.clone();
@@ -1063,22 +1070,18 @@ pub fn show_cnx_player(
         ui.painter().rect_filled(layout.right_pill, CornerRadius::same(14), PILL_BG);
         let qual_pop_id = Id::new("cnx_quality_pop_open");
         let mut qual_pop_open: bool = ui.data(|d| d.get_temp(qual_pop_id)).unwrap_or(false);
-        let right_btns: Vec<(CnxIcon, &str, bool, u8)> = if layout.is_narrow {
-            vec![
-                (CnxIcon::SpeedGauge, "Stream quality", qual_pop_open, 4),
-                (CnxIcon::Captions, "Subtitles & Audio", state.subtitles_popup_open, 1),
-                (CnxIcon::Sliders, "Viewing options", state.panel == Some(PlayerPanel::Viewing), 2),
-                (if state.is_fullscreen { CnxIcon::ExitFullscreen } else { CnxIcon::Fullscreen }, "Fullscreen (F)", false, 3),
-            ]
+        let mut right_btns: Vec<(CnxIcon, &str, bool, u8)> = Vec::new();
+        if show_quality_btn {
+            right_btns.push((CnxIcon::SpeedGauge, "Stream quality", qual_pop_open, 4));
+        }
+        if layout.is_narrow {
+            right_btns.push((CnxIcon::Captions, "Subtitles & Audio", state.subtitles_popup_open, 1));
         } else {
-            vec![
-                (CnxIcon::SpeedGauge, "Stream quality", qual_pop_open, 4),
-                (CnxIcon::Bookmark, "Bookmarks (K / Ctrl+B)", state.panel == Some(PlayerPanel::Bookmarks), 0),
-                (CnxIcon::Captions, "Subtitles & Audio (V / B)", state.subtitles_popup_open, 1),
-                (CnxIcon::Sliders, "Viewing options", state.panel == Some(PlayerPanel::Viewing), 2),
-                (if state.is_fullscreen { CnxIcon::ExitFullscreen } else { CnxIcon::Fullscreen }, "Fullscreen (F)", false, 3),
-            ]
-        };
+            right_btns.push((CnxIcon::Bookmark, "Bookmarks (K / Ctrl+B)", state.panel == Some(PlayerPanel::Bookmarks), 0));
+            right_btns.push((CnxIcon::Captions, "Subtitles & Audio (V / B)", state.subtitles_popup_open, 1));
+        }
+        right_btns.push((CnxIcon::Sliders, "Viewing options", state.panel == Some(PlayerPanel::Viewing), 2));
+        right_btns.push((if state.is_fullscreen { CnxIcon::ExitFullscreen } else { CnxIcon::Fullscreen }, "Fullscreen (F)", false, 3));
         let mut qual_anchor_rect = layout.right_pill;
         for (idx, (ico, tip, act, kind)) in right_btns.iter().enumerate() {
             let br = Rect::from_min_size(pos2(layout.right_pill.left() + 5.0 + idx as f32 * 38.0, layout.right_pill.top() + 5.0), vec2(36.0, 36.0));
@@ -1111,7 +1114,7 @@ pub fn show_cnx_player(
                     }
                     4 => {
                         qual_pop_open = !qual_pop_open;
-                        if qual_pop_open {
+                        if qual_pop_open && show_quality_btn {
                             state.panel = None;
                             state.subtitles_popup_open = false;
                         }
@@ -2077,7 +2080,7 @@ fn show_subs_audio_panel(
                     let opts: Vec<&str> = track_labels.iter().map(|s| s.as_str()).collect();
                     if let Some(i) = cnx_select(ui, Id::new("mob_tr_sel"), ui.available_width(), 34.0, sel_lbl, &opts, opts.is_empty()) {
                         if let Some(tr) = tracks.get(i) {
-                            command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: tr.id });
+                            command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: tr.id, kind: kind.to_string() });
                         }
                     }
                     ui.add_space(16.0);
@@ -2120,7 +2123,7 @@ fn show_subs_audio_panel(
                         if tr.selected {
                             draw_cnx_icon(ui.painter(), Rect::from_center_size(pos2(rr.right() - 16.0, rr.center().y), vec2(16.0, 16.0)), CnxIcon::Check, ACCENT_CONTAINER_TEXT, 1.8);
                         }
-                        if r_resp.clicked() { command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: tr.id }); }
+                        if r_resp.clicked() { command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: tr.id, kind: kind.to_string() }); }
                         ui.add_space(4.0);
                     }
                 });
@@ -2706,6 +2709,7 @@ fn cycle_subtitle_track(
             command_sender(PlayerCommand::SelectTrack {
                 token: snapshot.token,
                 id: t.id,
+                kind: "sub".to_string(),
             });
             format!("Subtitles: {}", format_track_label(t, 0))
         }
@@ -2714,6 +2718,7 @@ fn cycle_subtitle_track(
             command_sender(PlayerCommand::SelectTrack {
                 token: snapshot.token,
                 id: t.id,
+                kind: "sub".to_string(),
             });
             format!("Subtitles: {}", format_track_label(t, idx + 1))
         }
@@ -2740,6 +2745,7 @@ fn cycle_audio_track(
     command_sender(PlayerCommand::SelectTrack {
         token: snapshot.token,
         id: t.id,
+        kind: "audio".to_string(),
     });
     format!("Audio: {}", format_track_label(t, next_idx))
 }
@@ -3118,7 +3124,7 @@ mod tests {
                 Some(PanelKind::Queue),
                 Some(PanelKind::Bookmarks),
             ] {
-                let l = compute_layout(win, 1.0, false, pk);
+                let l = compute_layout(win, 1.0, false, pk, true);
                 assert!(win.contains_rect(l.title_bar), "title_bar outside {w}x{h}");
                 assert!(win.contains_rect(l.video), "video outside {w}x{h}");
                 assert!(win.contains_rect(l.top_pill), "top_pill outside {w}x{h}");
@@ -3136,8 +3142,8 @@ mod tests {
     fn static_sub_margin_sits_above_timeline_across_resolutions() {
         for (w, h) in [(1280.0_f32, 720.0_f32), (1920.0, 1080.0), (2560.0, 1440.0), (3840.0, 2160.0)] {
             let win = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
-            let l_windowed = compute_layout(win, 1.0, false, None);
-            let l_fullscreen = compute_layout(win, 1.0, true, None);
+            let l_windowed = compute_layout(win, 1.0, false, None, true);
+            let l_fullscreen = compute_layout(win, 1.0, true, None, true);
             assert_eq!(
                 compute_static_sub_margin_y(&l_windowed),
                 compute_static_sub_margin_y(&l_fullscreen)
@@ -3573,9 +3579,30 @@ mod tests {
     }
 
     #[test]
+    fn local_file_layout_shrinks_right_pill_by_one_quality_button() {
+        // Local files have no stream-quality selector: the right pill
+        // must be exactly one 36px button (+2px gap) narrower than the
+        // streaming layout at every window size tested.
+        for (w, h) in [(480.0_f32, 360.0_f32), (1280.0, 720.0), (1920.0, 1080.0)] {
+            let win = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
+            let streaming = compute_layout(win, 1.0, false, None, true);
+            let local = compute_layout(win, 1.0, false, None, false);
+            assert!(
+                (streaming.right_pill.width() - local.right_pill.width() - 38.0).abs() < 0.01,
+                "right pill must shrink by one button at {w}x{h}: {} vs {}",
+                streaming.right_pill.width(),
+                local.right_pill.width()
+            );
+            // Right edge stays anchored; the freed space goes to the left.
+            assert!((streaming.right_pill.right() - local.right_pill.right()).abs() < 0.01);
+            assert!(local.right_pill.left() > streaming.right_pill.left());
+        }
+    }
+
+    #[test]
     fn queue_panel_fills_video_height_in_compact_window() {
         let win = Rect::from_min_size(pos2(0.0, 0.0), vec2(540.0, 420.0));
-        let l = compute_layout(win, 1.0, false, Some(PanelKind::Queue));
+        let l = compute_layout(win, 1.0, false, Some(PanelKind::Queue), true);
         let q = l.panel.expect("queue rect");
         assert_eq!(q.height(), l.video.height());
         assert_eq!(q.top(), l.video.top());

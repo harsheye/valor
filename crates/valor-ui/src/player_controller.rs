@@ -293,6 +293,7 @@ impl<'a> PlayerController<'a> {
         (self.command_sender)(PlayerCommand::SelectTrack {
             token: self.snapshot.token,
             id,
+            kind: "audio".to_string(),
         });
     }
 
@@ -302,6 +303,7 @@ impl<'a> PlayerController<'a> {
                 (self.command_sender)(PlayerCommand::SelectTrack {
                     token: self.snapshot.token,
                     id: track_id,
+                    kind: "sub".to_string(),
                 });
             }
             None => {

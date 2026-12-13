@@ -95,6 +95,19 @@ struct PlayerCore {
     preferred_audio_device: String,
     last_audio_devices: Instant,
     auto_sub_resolved_path: Option<PathBuf>,
+    /// Explicit user track picks for the current item, remembered across
+    /// same-item restarts (quality switch, Auto-quality re-open, seek
+    /// restart, retry): a restart re-runs mpv's auto-selection from
+    /// `alang`/`slang`, which silently undid the user's audio/subtitle
+    /// choice — and because the server muxes tracks from the URL params,
+    /// a dropped `aid`/`sid` also changed what the stream carried.
+    /// Cleared on Open of a new item (and on Stop).
+    user_audio_track_id: Option<i64>,
+    user_sub_track_id: Option<i64>,
+    /// True once the user explicitly turned subtitles off this item;
+    /// distinguishes "off by choice" from "nothing picked yet" so
+    /// restarts don't resurrect subtitles via the auto-resolve below.
+    user_subs_off: bool,
     seek_guard: Arc<Mutex<Option<(u64, f64, Instant)>>>,
     /// Automatic recovery state for load failures (mpv EndFile(ERROR,..)
     /// / loadfile errors): attempts made for `retry_path`, the next
@@ -316,6 +329,9 @@ impl PlayerService {
             preferred_audio_device: "auto".to_string(),
             last_audio_devices: Instant::now(),
             auto_sub_resolved_path: None,
+            user_audio_track_id: None,
+            user_sub_track_id: None,
+            user_subs_off: false,
             seek_guard: Arc::clone(&seek_guard),
             retry_count: 0,
             retry_path: None,
@@ -758,6 +774,13 @@ impl PlayerCore {
                     } else {
                         start_position_secs.max(0.0)
                     };
+                    // A fresh Open (new item, episode hop, quality switch
+                    // from the shell) starts track selection clean: the
+                    // shell re-applies saved per-file prefs via
+                    // SelectTrack, and mpv alang/slang covers the rest.
+                    self.user_audio_track_id = None;
+                    self.user_sub_track_id = None;
+                    self.user_subs_off = false;
                     self.auto_sub_resolved_path = None;
                     let audio_lang = self.preferred_audio_lang.clone();
                     let sub_lang = self.preferred_sub_lang.clone();
@@ -841,6 +864,9 @@ impl PlayerCore {
                     .command("stop", &[])
                     .map_err(|e| e.to_string())?;
                 self.queue = PlaybackQueue::default();
+                self.user_audio_track_id = None;
+                self.user_sub_track_id = None;
+                self.user_subs_off = false;
                 *self.snapshot.write() = PlayerSnapshot::default();
                 self.active_path = None;
                 // Cancel any pending automatic retry / watchdog state so
@@ -929,15 +955,28 @@ impl PlayerCore {
                 .mpv()?
                 .set_property("vid", if enabled { "no" } else { "auto" })
                 .map_err(|e| e.to_string())?,
-            PlayerCommand::SelectTrack { token, id } if token == active_token => {
-                let kind = self
-                    .snapshot
-                    .read()
-                    .tracks
-                    .iter()
-                    .find(|track| track.id == id)
-                    .map(|track| track.kind.clone())
-                    .unwrap_or_default();
+            PlayerCommand::SelectTrack { token, id, kind } if token == active_token => {
+                // The kind comes from the caller (the list the user
+                // clicked). Only legacy external callers that send an
+                // empty kind fall back to resolving it from the current
+                // track list — and even then the lookup is kind-agnostic
+                // by id, never guessed. Deriving the kind from the
+                // (possibly stale) snapshot list was the root cause of
+                // "picking a subtitle changes the audio (and vice
+                // versa)": during a load/restart the list is empty or
+                // belongs to the previous file, so the pick silently
+                // no-opped or landed on the wrong track.
+                let kind = if kind == "audio" || kind == "sub" {
+                    kind
+                } else {
+                    self.snapshot
+                        .read()
+                        .tracks
+                        .iter()
+                        .find(|track| track.id == id)
+                        .map(|track| track.kind.clone())
+                        .unwrap_or_default()
+                };
                 let property = match kind.as_str() {
                     "audio" => "aid",
                     "sub" => "sid",
@@ -945,6 +984,14 @@ impl PlayerCore {
                 };
                 if property == "sid" {
                     self.auto_sub_resolved_path = self.active_path.clone();
+                    self.user_sub_track_id = Some(id);
+                    // A fresh explicit pick wins over an earlier
+                    // "subs off" this item: without this the track pump
+                    // re-applies sid=no within 250ms and the picked
+                    // subtitle visibly snaps back to Off.
+                    self.user_subs_off = false;
+                } else {
+                    self.user_audio_track_id = Some(id);
                 }
                 // Server-transcoded (HLS) streams only carry the tracks the
                 // server muxed: switching audio mid-playback must restart
@@ -968,7 +1015,10 @@ impl PlayerCore {
                                     0
                                 },
                             );
-                            new_url.push_str(&format!("&aid={}", id.max(0)));
+                            new_url.push_str(&stream_track_params(
+                                id.max(0) as usize,
+                                self.user_sub_track_id.map(|sid| sid.max(0) as usize),
+                            ));
                             self.start_offset_secs = pos;
                             self.pending_seek_secs = 0.0;
                             self.retry_resume_secs = pos;
@@ -1009,8 +1059,11 @@ impl PlayerCore {
             }
             PlayerCommand::DisableSubtitles { token } if token == active_token => {
                 self.auto_sub_resolved_path = self.active_path.clone();
-                self.mpv()?
-                    .set_property("sid", "no")
+                self.user_sub_track_id = None;
+                self.user_subs_off = true;
+                let mpv = self.mpv()?;
+                let _ = mpv.set_property("sub-visibility", false);
+                mpv.set_property("sid", "no")
                     .map_err(|e| e.to_string())?;
                 let mut snap = self.snapshot.write();
                 for t in &mut snap.tracks {
@@ -1343,6 +1396,13 @@ impl PlayerCore {
                 self.preferred_audio_lang = default_audio_lang.clone();
                 self.preferred_sub_lang = default_sub_lang.clone();
                 self.subtitles_enabled = subtitles_enabled;
+                // Changing the global subtitle preference must not undo
+                // an explicit per-item pick (or an explicit Off): the
+                // pump re-applies picks every 250ms, so only adopt the
+                // new default when the user has not chosen this item.
+                if self.user_sub_track_id.is_none() && !self.user_subs_off {
+                    self.auto_sub_resolved_path = None;
+                }
                 let dev = if audio_device.trim().is_empty() {
                     "auto".to_string()
                 } else {
@@ -1639,11 +1699,27 @@ impl PlayerCore {
         let bw_hint = if last_q.as_deref() == Some("auto") {
             self.bw_ewma_kbps.round() as u32
         } else { 0 };
-        let new_url = if last_q.as_deref() == Some("auto") {
+        let mut new_url = if last_q.as_deref() == Some("auto") {
             valor_stream_url_with_bw(&url, target_secs, Some("auto"), bw_hint)
         } else {
             valor_stream_url_with(&url, target_secs, q_for_url.as_deref())
         };
+        // Same-item restarts must not silently reset the user's audio /
+        // subtitle picks back to server defaults.
+        let carry_audio = self
+            .user_audio_track_id
+            .map(|id| id.max(0) as usize)
+            .or_else(|| stream_track_index_of(&url, "aid"));
+        let carry_sub = if self.user_subs_off {
+            None
+        } else {
+            self.user_sub_track_id
+                .map(|id| id.max(0) as usize)
+                .or_else(|| stream_track_index_of(&url, "sid"))
+        };
+        if let Some(aid) = carry_audio {
+            new_url.push_str(&stream_track_params(aid, carry_sub));
+        }
         self.start_offset_secs = target_secs;
         self.server_started_stream = true;
         self.pending_seek_secs = 0.0;
@@ -1694,11 +1770,25 @@ impl PlayerCore {
             let bw_hint = if last_q.as_deref() == Some("auto") {
                 self.bw_ewma_kbps.round() as u32
             } else { 0 };
-            let new_url = if last_q.as_deref() == Some("auto") {
+            let mut new_url = if last_q.as_deref() == Some("auto") {
                 valor_stream_url_with_bw(&url, resume, Some("auto"), bw_hint)
             } else {
                 valor_stream_url_with(&url, resume, last_q.as_deref())
             };
+            let carry_audio = self
+                .user_audio_track_id
+                .map(|id| id.max(0) as usize)
+                .or_else(|| stream_track_index_of(&url, "aid"));
+            let carry_sub = if self.user_subs_off {
+                None
+            } else {
+                self.user_sub_track_id
+                    .map(|id| id.max(0) as usize)
+                    .or_else(|| stream_track_index_of(&url, "sid"))
+            };
+            if let Some(aid) = carry_audio {
+                new_url.push_str(&stream_track_params(aid, carry_sub));
+            }
             self.start_offset_secs = resume;
             self.pending_seek_secs = 0.0;
             let path = PathBuf::from(new_url);
@@ -1917,7 +2007,21 @@ impl PlayerCore {
         // Concrete rung replaces `auto` in the URL from here on; Auto
         // re-arms only when the user picks it again (Netflix model:
         // the player, not the manifest, owns rendition switching).
-        let new_url = valor_stream_url_with(&url, pos, Some(&token));
+        let mut new_url = valor_stream_url_with(&url, pos, Some(&token));
+        let carry_audio = self
+            .user_audio_track_id
+            .map(|id| id.max(0) as usize)
+            .or_else(|| stream_track_index_of(&url, "aid"));
+        let carry_sub = if self.user_subs_off {
+            None
+        } else {
+            self.user_sub_track_id
+                .map(|id| id.max(0) as usize)
+                .or_else(|| stream_track_index_of(&url, "sid"))
+        };
+        if let Some(aid) = carry_audio {
+            new_url.push_str(&stream_track_params(aid, carry_sub));
+        }
         self.active_path = Some(PathBuf::from(new_url));
         self.snapshot.write().active_quality = token;
         self.restart_at_media_time(pos);
@@ -1937,6 +2041,9 @@ impl PlayerCore {
             self.pending_seek_secs = 0.0;
             self.start_offset_secs = 0.0;
             self.server_started_stream = false;
+            self.user_audio_track_id = None;
+            self.user_sub_track_id = None;
+            self.user_subs_off = false;
             self.auto_sub_resolved_path = None;
             self.load_started_at = Instant::now();
             self.ever_loaded = false;
@@ -2037,6 +2144,20 @@ impl PlayerCore {
                     if let Some(mpv) = self.mpv.as_mut() {
                         let _ = mpv.set_property("vo", "libmpv");
                         let _ = mpv.set_property("vid", "auto");
+                        // Re-apply explicit picks after a same-file
+                        // restart (retry / queue replay): loadfile resets
+                        // aid/sid to auto-selection, which made the
+                        // user's sub/audio choices silently revert.
+                        if let Some(aid) = self.user_audio_track_id {
+                            let _ = mpv.set_property("aid", aid);
+                        }
+                        if self.user_subs_off {
+                            let _ = mpv.set_property("sub-visibility", false);
+                            let _ = mpv.set_property("sid", "no");
+                        } else if let Some(sid) = self.user_sub_track_id {
+                            let _ = mpv.set_property("sub-visibility", true);
+                            let _ = mpv.set_property("sid", sid);
+                        }
                     }
                     if self.pending_seek_secs > 0.0 {
                         if let Some(mpv) = self.mpv.as_mut() {
@@ -2306,6 +2427,52 @@ impl PlayerCore {
                 }
                 if self.last_tracks.elapsed().as_millis() >= 250 {
                     let mut tracks = read_tracks(mpv);
+                    // Explicit user picks (this item) beat the one-shot
+                    // auto-resolve below: applying them here keeps the
+                    // snapshot truthful and stops the auto path from
+                    // stomping a subtitle/audio choice made moments ago.
+                    if let Some(aid) = self.user_audio_track_id {
+                        if tracks.iter().any(|t| t.kind == "audio" && t.id == aid) {
+                            let audio_sel = tracks.iter().any(|t| t.kind == "audio" && t.id == aid && t.selected);
+                            if !audio_sel {
+                                let _ = mpv.set_property("aid", aid);
+                            }
+                            for t in &mut tracks {
+                                if t.kind == "audio" {
+                                    t.selected = t.id == aid;
+                                }
+                            }
+                        }
+                    }
+                    if self.user_subs_off {
+                        let sub_sel = tracks.iter().any(|t| t.kind == "sub" && t.selected);
+                        if sub_sel {
+                            let _ = mpv.set_property("sub-visibility", false);
+                            let _ = mpv.set_property("sid", "no");
+                            for t in &mut tracks {
+                                if t.kind == "sub" {
+                                    t.selected = false;
+                                }
+                            }
+                        }
+                        if !tracks.is_empty() {
+                            self.auto_sub_resolved_path = self.active_path.clone();
+                        }
+                    } else if let Some(sid) = self.user_sub_track_id {
+                        if tracks.iter().any(|t| t.kind == "sub" && t.id == sid) {
+                            let _ = mpv.set_property("sub-visibility", true);
+                            let sub_sel = tracks.iter().any(|t| t.kind == "sub" && t.id == sid && t.selected);
+                            if !sub_sel {
+                                let _ = mpv.set_property("sid", sid);
+                            }
+                            for t in &mut tracks {
+                                if t.kind == "sub" {
+                                    t.selected = t.id == sid;
+                                }
+                            }
+                            self.auto_sub_resolved_path = self.active_path.clone();
+                        }
+                    }
                     let sub_tracks: Vec<_> = tracks.iter().filter(|t| t.kind == "sub").cloned().collect();
                     let allow_auto_sub =
                         self.subtitles_enabled && !self.preferred_sub_lang.eq_ignore_ascii_case("off");
@@ -2890,7 +3057,7 @@ pub fn valor_stream_url_with_bw(url: &str, t_secs: f64, quality: Option<&str>, b
         if pair.is_empty() { continue; }
         let key = pair.split_once('=').map(|(k, _)| k).unwrap_or(pair);
         let key_lc = key.to_ascii_lowercase();
-        if key_lc == "t" || key_lc == "quality" || key_lc == "bw_kbps" { continue; }
+        if key_lc == "t" || key_lc == "quality" || key_lc == "bw_kbps" || key_lc == "aid" || key_lc == "sid" { continue; }
         params.push(pair.to_string());
     }
     if t_secs > 0.5 {
@@ -2975,6 +3142,40 @@ pub fn quality_token_of(url: &str) -> Option<String> {
     None
 }
 
+/// `&aid=N[&sid=M]` query suffix for Valor Share stream URLs. The server
+/// reads these as per-kind *indexes* (`valor_share` `want_audio` /
+/// `want_sub`), and the mpv track ids the UI hands us are unique across
+/// kinds but ordered by demuxer appearance — for homogeneous layouts
+/// (video, then all audio, then all subs) id == index, which is how the
+/// old code got away with passing the raw id. Keeping the params in one
+/// place means every restart path (audio switch, seek restart, retry,
+/// Auto-quality) carries the user's picks identically instead of each
+/// builder dropping whichever param it forgot.
+fn stream_track_params(audio_idx: usize, sub_idx: Option<usize>) -> String {
+    let mut out = format!("&aid={audio_idx}");
+    if let Some(sid) = sub_idx {
+        out.push_str(&format!("&sid={sid}"));
+    }
+    out
+}
+
+/// Parse an `aid=`/`sid=` per-kind index back out of a stream URL.
+/// Used to keep restart URLs carrying the tracks the current session
+/// was muxed with when the user has not made an explicit pick.
+fn stream_track_index_of(url: &str, key: &str) -> Option<usize> {
+    let query = url.split_once('?').map(|(_, q)| q).unwrap_or(url);
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.eq_ignore_ascii_case(key) {
+                if let Ok(n) = v.trim().parse::<usize>() {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Estimate LAN throughput (kbps) from a completed/playing item's size
 /// and elapsed wall time is unreliable inside mpv; instead callers pass
 /// the snapshot file size + duration for direct streams. 0 = unknown.
@@ -3049,12 +3250,7 @@ fn unix_millis_from_now(ms: u64) -> u64 {
 }
 
 fn is_remote_stream_path(path: &std::path::Path) -> bool {
-    let s = path.to_string_lossy();
-    let lower = s.trim_start().to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("rtsp://")
-        || lower.starts_with("rtmp://")
+    crate::is_network_source(path)
 }
 
 /// Display name for a remote URL, mirroring VLC's item naming in
@@ -3174,6 +3370,9 @@ fn load_path(
         audio_device,
     );
     let subs_on = subtitles_enabled && !default_sub_lang.eq_ignore_ascii_case("off");
+    // NOTE: callers that reload the same item (retry) patch sid/aid back
+    // to the remembered picks on FileLoaded and in the track pump; a
+    // fresh Open clears those picks first, so auto-selection applies.
     let _ = mpv.set_property("sid", if subs_on { "auto" } else { "no" });
     let _ = mpv.set_property("aid", "auto");
     mpv.command("loadfile", &[&path.to_string_lossy(), "replace"])
@@ -3338,6 +3537,46 @@ mod tests {
         assert_eq!(mpv_error_from_end_file(4), -13);
         assert!(friendly_load_error(mpv_error_from_end_file(4), "")
             .contains("could not be loaded"));
+    }
+
+    #[test]
+    fn restart_urls_carry_track_params_and_drop_stale_ones() {
+        use super::{stream_track_index_of, stream_track_params, valor_stream_url_with};
+        // Rebuilds drop previous aid/sid so a stale pick can never ride
+        // along after the user switched tracks.
+        let rebuilt = valor_stream_url_with(
+            "http://h/api/valor/stream/x?st=tok&aid=1&sid=2&quality=720p&t=9",
+            42.0,
+            Some("480p"),
+        );
+        assert!(!rebuilt.contains("aid="), "{rebuilt}");
+        assert!(!rebuilt.contains("sid="), "{rebuilt}");
+        assert!(rebuilt.contains("quality=480p"), "{rebuilt}");
+        assert!(rebuilt.contains("st=tok"), "{rebuilt}");
+        // The suffix every restart path appends carries both kinds.
+        let suffix = stream_track_params(2, Some(1));
+        assert_eq!(suffix, "&aid=2&sid=1");
+        let with_tracks = format!("{rebuilt}{suffix}");
+        assert_eq!(stream_track_index_of(&with_tracks, "aid"), Some(2));
+        assert_eq!(stream_track_index_of(&with_tracks, "sid"), Some(1));
+        assert_eq!(stream_track_index_of(&with_tracks, "AID"), Some(2));
+        assert_eq!(stream_track_index_of("http://h/x", "aid"), None);
+        // Subs-off restarts carry audio only.
+        assert_eq!(stream_track_params(0, None), "&aid=0");
+    }
+
+    #[test]
+    fn network_source_detection_matches_stream_paths() {
+        use crate::is_network_source;
+        use std::path::Path;
+        assert!(is_network_source(Path::new(
+            "http://192.168.1.5:9472/api/valor/stream/abc?st=1"
+        )));
+        assert!(is_network_source(Path::new("https://example.com/movie.mkv")));
+        assert!(is_network_source(Path::new("rtsp://10.0.0.5:554/stream")));
+        assert!(!is_network_source(Path::new(r"F:\Movies\Heat.mkv")));
+        assert!(!is_network_source(Path::new("C:/Movies/Heat.mkv")));
+        assert!(!is_network_source(Path::new("")));
     }
 
     #[test]

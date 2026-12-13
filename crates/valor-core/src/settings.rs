@@ -323,6 +323,11 @@ pub struct MediaServerConfig {
     pub password: String,
     #[serde(default = "default_true")]
     pub auto_sync: bool,
+    /// Unix seconds of the last successful poll/sync against this
+    /// server. 0 = never synced. Drives the 7-day remote-cache purge:
+    /// a server not polled for 7 days has its cached items dropped.
+    #[serde(default)]
+    pub last_seen_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

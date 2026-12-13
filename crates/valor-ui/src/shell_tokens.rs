@@ -10,9 +10,9 @@ pub mod dimensions {
     pub const SEARCH_HEIGHT: f32 = 34.0;
     pub const SEARCH_MIN_WIDTH: f32 = 200.0;
     pub const SEARCH_MAX_WIDTH: f32 = 640.0;
-    pub const NAV_WIDTH_DEFAULT: f32 = crate::layout::EXPANDED_W;
-    pub const NAV_WIDTH_MIN: f32 = 220.0;
-    pub const NAV_WIDTH_MAX: f32 = 360.0;
+    pub const NAV_WIDTH_DEFAULT: f32 = 272.0;
+    pub const NAV_WIDTH_MIN: f32 = 240.0;
+    pub const NAV_WIDTH_MAX: f32 = 320.0;
     pub const NAV_WIDTH_COLLAPSED: f32 = crate::layout::RAIL_W;
     pub const HAMBURGER_SIZE: f32 = 32.0;
     pub const NAV_ROW_HEIGHT: f32 = crate::layout::ROW_PITCH;

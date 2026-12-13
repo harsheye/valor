@@ -75,7 +75,9 @@ pub fn render_playlists_view(
     let mut rename_id: Option<String> = ui.data(|d| d.get_temp(rename_id_key)).flatten();
     let mut rename_buf: String = ui.data(|d| d.get_temp(rename_buf_key)).unwrap_or_default();
 
-    ui.painter().rect_filled(ui.max_rect(), CornerRadius::ZERO, tokens.window_bg);
+    // No flat page fill: playlists sit on the shell's window_bg base +
+    // accent gradient (a solid rect here made this page read as plain
+    // black next to every gradient page).
 
     if let Some(sel_id) = state.selected_playlist_id.clone() {
         if let Some(pl) = playlists.iter().find(|p| p.id == sel_id).cloned() {
@@ -221,17 +223,31 @@ pub fn render_playlists_view(
 
     if new_modal_open {
         let mut open = true;
-        let mut sources: Vec<(String, Vec<String>)> = vec![("Empty playlist".to_string(), Vec::new())];
+        // (label, sublabel, suggested name, paths). Folder entries use
+        // the folder's DISPLAY name on line 1 and the full path + count
+        // on line 2 — raw release names ("Made.in.Korea.S01.1080p...")
+        // used to be crammed into one truncated selectable label.
+        let mut sources: Vec<(String, String, String, Vec<String>)> = vec![(
+            "Empty playlist".to_string(),
+            "Start blank, add videos later".to_string(),
+            String::new(),
+            Vec::new(),
+        )];
         if !state.active_queue_paths.is_empty() {
             let q_paths: Vec<String> = state
                 .active_queue_paths
                 .iter()
                 .map(|p| p.to_string_lossy().to_string())
                 .collect();
-            sources.push((format!("Current queue ({} items)", q_paths.len()), q_paths));
+            sources.push((
+                "Current queue".to_string(),
+                format!("{} items in the playing queue", q_paths.len()),
+                "Now playing".to_string(),
+                q_paths,
+            ));
         }
         for r in &state.root_folders {
-            let folder_paths: Vec<String> = items
+            let mut folder_paths: Vec<String> = items
                 .iter()
                 .filter(|m| {
                     !m.is_missing
@@ -243,8 +259,11 @@ pub fn render_playlists_view(
                 .map(|m| m.file_path.clone())
                 .collect();
             if !folder_paths.is_empty() {
+                folder_paths.sort();
                 sources.push((
-                    format!("Folder: {} ({} videos)", r.name, folder_paths.len()),
+                    r.name.clone(),
+                    format!("{} · {} videos", r.path.display(), folder_paths.len()),
+                    r.name.clone(),
                     folder_paths,
                 ));
             }
@@ -263,40 +282,48 @@ pub fn render_playlists_view(
                     .inner_margin(egui::Margin::same(18)),
             )
             .show(ui.ctx(), |ui| {
-                ui.set_width(360.0);
+                ui.set_width(420.0);
                 ui.label(RichText::new("Playlist name").size(13.0).color(colors::MUTED));
                 ui.add_space(6.0);
-                ui.add(
+                let name_edit = ui.add(
                     egui::TextEdit::singleline(&mut state.new_playlist_name)
                         .hint_text("Playlist name...")
-                        .desired_width(350.0),
+                        .desired_width(410.0),
                 );
                 ui.add_space(12.0);
                 ui.label(
-                    RichText::new("Populate from folder or queue")
+                    RichText::new("Populate from")
                         .size(13.0)
                         .color(colors::MUTED),
                 );
                 ui.add_space(6.0);
                 let active_idx = selected_source_idx.unwrap_or(0).min(sources.len().saturating_sub(1));
-                egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
-                    for (s_idx, (s_lbl, _)) in sources.iter().enumerate() {
+                egui::ScrollArea::vertical().max_height(190.0).show(ui, |ui| {
+                    for (s_idx, (s_lbl, s_sub, s_name, _)) in sources.iter().enumerate() {
                         let picked = s_idx == active_idx;
-                        let resp = ui.selectable_label(picked, RichText::new(s_lbl).size(13.0).color(colors::TEXT));
-                        if resp.clicked() {
+                        let row = ui.selectable_label(
+                            picked,
+                            RichText::new(s_lbl.clone()).size(13.5).strong().color(colors::TEXT),
+                        );
+                        if !s_sub.is_empty() {
+                            ui.label(RichText::new(s_sub.clone()).size(11.5).color(colors::MUTED));
+                        }
+                        row.clone().on_hover_text(s_lbl.clone());
+                        if row.clicked() {
                             selected_source_idx = Some(s_idx);
-                            if state.new_playlist_name.trim().is_empty() && s_idx > 0 {
-                                if let Some(clean) = s_lbl
-                                    .strip_prefix("Folder: ")
-                                    .and_then(|s| s.split(" (").next())
-                                {
-                                    state.new_playlist_name = clean.to_string();
-                                }
+                            if state.new_playlist_name.trim().is_empty() && !s_name.is_empty() {
+                                state.new_playlist_name = s_name.clone();
                             }
+                        }
+                        if s_idx + 1 < sources.len() {
+                            ui.add_space(4.0);
                         }
                     }
                 });
                 ui.add_space(14.0);
+                let enter_pressed = name_edit.lost_focus()
+                    && ui.input(|i| i.key_pressed(Key::Enter));
+                let name_ok = !state.new_playlist_name.trim().is_empty();
                 ui.horizontal(|ui| {
                     if ActionButton::secondary(
                         ui.scope_id().with("pl_create_cancel"),
@@ -308,19 +335,19 @@ pub fn render_playlists_view(
                     {
                         new_modal_open = false;
                     }
-                    if ActionButton::primary(
+                    let create_clicked = ActionButton::primary(
                         ui.scope_id().with("pl_create_submit"),
                         Some(ButtonIcon::Plus),
                         "Create",
                     )
                     .show(ui)
-                    .clicked()
-                        && !state.new_playlist_name.trim().is_empty()
+                    .clicked();
+                    if name_ok && (create_clicked || enter_pressed)
                     {
                         let name = state.new_playlist_name.trim().to_string();
                         let picked_paths = sources
                             .get(active_idx)
-                            .map(|(_, p)| p.clone())
+                            .map(|(_, _, _, p)| p.clone())
                             .unwrap_or_default();
                         *action = if picked_paths.is_empty() {
                             ShellAction::CreatePlaylist(name)

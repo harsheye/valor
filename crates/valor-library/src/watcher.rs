@@ -1,5 +1,5 @@
 use crate::parser::parse_media_filename;
-use crate::scanner::is_media_file;
+use crate::scanner::{is_media_file, MIN_MEDIA_SIZE_BYTES};
 use chrono::Utc;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
@@ -174,6 +174,11 @@ impl ActiveWatcher {
         self.pending_writes = still_pending;
 
         for (path, size_bytes) in ready_to_ingest {
+            // Same 5 MiB floor as the scanner: samples/clips dropped
+            // by watchers never re-enter the library.
+            if size_bytes < MIN_MEDIA_SIZE_BYTES {
+                continue;
+            }
             if db.is_path_excluded(&path).unwrap_or(false) {
                 continue;
             }

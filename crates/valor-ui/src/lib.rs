@@ -10,6 +10,7 @@ pub mod history;
 pub mod icons;
 pub mod layout;
 pub mod media_pages;
+
 pub mod player_controller;
 pub mod player_ui;
 pub mod playlists_tab;

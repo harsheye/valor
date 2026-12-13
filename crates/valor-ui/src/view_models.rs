@@ -284,7 +284,72 @@ pub fn classify_media_item(item: &MediaItem) -> MediaCategory {
         return MediaCategory::Movie;
     }
 
+    // Clean-titled theatrical movies with no year/quality tag in the
+    // *filename* ("Troy.mkv", "300 Rise Of An Empire.mkv" in a plain
+    // Videos folder) used to fall through to OtherMedia ("Videos")
+    // forever, even after TMDB matched them perfectly. A clean title +
+    // feature-length runtime is a movie; genuine clips/captures are
+    // already handled above (generic names, date prefixes, <60s), and
+    // the TMDB resolver only enriches Movie/Series, so promoting here
+    // is what lets enrichment + poster art reach these files at all.
+    let clean_title = !item.title.trim().is_empty()
+        && item.title.chars().any(|c| c.is_alphabetic())
+        && !is_unidentified_title(&item.title);
+    if !is_generic_recording && clean_title && item.duration >= 2400.0 {
+        return MediaCategory::Movie;
+    }
+
     MediaCategory::OtherMedia
+}
+
+/// Classify with a manual TMDB/override match applied first. A manual
+/// match is ground truth: a *tv* match makes the item a Series episode
+/// even when the filename has no SxxExx tag, and a *movie* match makes
+/// it a Movie even when the heuristic would call it OtherMedia. The
+/// overrides map is keyed by fingerprint (see `get_metadata_overrides`).
+pub fn classify_media_item_with_overrides(
+    item: &MediaItem,
+    overrides: &std::collections::HashMap<String, MetadataOverride>,
+) -> MediaCategory {
+    if let Some(ov) = overrides.get(&item.fingerprint) {
+        if ov.series_title.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || ov.season_number.is_some()
+            || ov.episode_number.is_some()
+        {
+            return MediaCategory::Series;
+        }
+        if ov.title.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            return MediaCategory::Movie;
+        }
+    }
+    classify_media_item(item)
+}
+
+/// Accept a TMDB match locally: fold the match into the in-memory item
+/// so classification, grouping and card titles are correct immediately,
+/// before (and regardless of whether) the DB write lands. Mirrors what
+/// the scanner persists (title, series_id, season/episode numbers).
+pub fn accept_override_locally(
+    item: &mut MediaItem,
+    ov: &MetadataOverride,
+) {
+    if let Some(t) = &ov.title {
+        if !t.trim().is_empty() {
+            item.title = t.clone();
+        }
+    }
+    if let Some(st) = &ov.series_title {
+        if !st.trim().is_empty() {
+            item.series_id = Some(st.clone());
+            item.title = st.clone();
+        }
+    }
+    if ov.season_number.is_some() {
+        item.season_number = ov.season_number;
+    }
+    if ov.episode_number.is_some() {
+        item.episode_number = ov.episode_number;
+    }
 }
 
 pub fn build_movie_card_view_models_from_items(
@@ -462,7 +527,7 @@ pub fn build_movie_card_view_models(
 ) -> Vec<MovieCardViewModel> {
     let movie_items: Vec<MediaItem> = items
         .iter()
-        .filter(|it| classify_media_item(it) == MediaCategory::Movie)
+        .filter(|it| classify_media_item_with_overrides(it, overrides) == MediaCategory::Movie)
         .cloned()
         .collect();
     build_movie_card_view_models_from_items(&movie_items, positions, overrides)
@@ -473,7 +538,7 @@ pub fn build_other_media_card_view_models(
     positions: &HashMap<String, PlaybackPosition>,
     overrides: &HashMap<String, MetadataOverride>,
 ) -> Vec<MovieCardViewModel> {
-    items.iter().filter(|it| classify_media_item(it) == MediaCategory::OtherMedia).flat_map(|item| {
+    items.iter().filter(|it| classify_media_item_with_overrides(it, overrides) == MediaCategory::OtherMedia).flat_map(|item| {
         build_movie_card_view_models_from_items(std::slice::from_ref(item), positions, overrides)
     }).collect()
 }
@@ -486,7 +551,7 @@ pub fn build_series_card_view_models(
     let mut unique_eps: Vec<MediaItem> = Vec::new();
     let mut seen = HashSet::new();
     for it in items {
-        if classify_media_item(it) != MediaCategory::Series {
+        if classify_media_item_with_overrides(it, overrides) != MediaCategory::Series {
             continue;
         }
         if seen.insert(it.fingerprint.clone()) {

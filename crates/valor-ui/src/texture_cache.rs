@@ -70,7 +70,9 @@ impl LruTextureCache {
                         }
                     };
                     let (fp, path) = item;
-                    let decoded = decode_disk_thumbnail(&path);
+                    let decoded = decode_disk_thumbnail(&path).filter(|image| {
+                        !fp.starts_with("history-thumb:") || !is_blank_history_frame(image)
+                    });
                     {
                         let mut st = shared.state.lock();
                         st.in_flight.remove(&fp);
@@ -299,5 +301,31 @@ mod tests {
         assert!(cache.gpu_textures.contains_key("fp_2"));
         assert!(cache.gpu_textures.contains_key("fp_3"));
         assert!(cache.gpu_textures.contains_key("fp_4"));
+    }
+}
+
+// Reject nearly uniform opening frames only for History thumbnails. Artwork and
+// thumbnails used by other pages retain their existing loading behavior.
+fn is_blank_history_frame(image: &egui::ColorImage) -> bool {
+    let mut min = [255u8; 3];
+    let mut max = [0u8; 3];
+    for pixel in image.pixels.iter().step_by((image.pixels.len() / 512).max(1)) {
+        for (i, value) in [pixel.r(), pixel.g(), pixel.b()].into_iter().enumerate() {
+            min[i] = min[i].min(value);
+            max[i] = max[i].max(value);
+        }
+    }
+    (0..3).all(|i| max[i].saturating_sub(min[i]) < 12)
+}
+
+#[cfg(test)]
+mod history_thumbnail_tests {
+    use super::*;
+    #[test]
+    fn blank_history_frames_are_rejected_but_real_images_are_kept() {
+        let mut image = egui::ColorImage::filled([16, 16], egui::Color32::WHITE);
+        assert!(is_blank_history_frame(&image));
+        image.pixels[128] = egui::Color32::BLACK;
+        assert!(!is_blank_history_frame(&image));
     }
 }

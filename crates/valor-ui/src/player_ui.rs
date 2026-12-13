@@ -1749,8 +1749,7 @@ pub fn show(
         if vol_resp.hovered() {
             let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll_y.abs() > 0.0 {
-                let delta = if scroll_y > 0.0 { 5.0 } else { -5.0 };
-                let volume = (snapshot.volume + delta).clamp(0.0, 100.0);
+                let volume = (snapshot.volume + scroll_y as f64).clamp(0.0, 100.0);
                 command_sender(PlayerCommand::SetVolume {
                     token: snapshot.token,
                     volume,
@@ -2034,7 +2033,7 @@ pub fn show(
                                                     .corner_radius(CornerRadius::same(8))
                                                     .min_size(Vec2::new(cols[0].available_width() - 8.0, 34.0)),
                                             ).clicked() {
-                                                command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: track.id });
+                                                command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: track.id, kind: track.kind.clone() });
                                             }
                                             cols[0].add_space(6.0);
                                         }
@@ -2182,7 +2181,7 @@ pub fn show(
                                                     .corner_radius(CornerRadius::same(8))
                                                     .min_size(Vec2::new(cols[0].available_width() - 8.0, 28.0)),
                                             ).clicked() {
-                                                command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: track.id });
+                                                command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: track.id, kind: track.kind.clone() });
                                             }
                                             cols[0].add_space(4.0);
                                         }
@@ -4006,7 +4005,7 @@ pub fn show(
                                             ui.painter().rect_filled(row, CornerRadius::same(3), if track.selected { Color32::from_rgb(61, 61, 61) } else if response.hovered() { Color32::from_rgb(49, 49, 49) } else { Color32::TRANSPARENT });
                                             ui.painter().text(Pos2::new(row.left() + if track.selected { 30.0 } else { 10.0 }, row.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), Color32::WHITE);
                                             if track.selected { icons.paint_icon(ui, "check", Rect::from_center_size(Pos2::new(row.left() + 12.0, row.center().y), Vec2::splat(16.0)), Color32::from_gray(210)); }
-                                            if response.clicked() { command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: track.id }); }
+                                            if response.clicked() { command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: track.id, kind: track.kind.clone() }); }
                                             let language = track.language.as_deref().map(language_name);
                                             let codec = track.codec.as_deref().map(str::to_ascii_uppercase);
                                             let detail = [language.as_deref(), codec.as_deref(), track.channels.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -4033,7 +4032,7 @@ pub fn show(
                                             ui.painter().rect_filled(row, CornerRadius::same(3), if track.selected { Color32::from_rgb(61, 61, 61) } else if response.hovered() { Color32::from_rgb(49, 49, 49) } else { Color32::TRANSPARENT });
                                             ui.painter().text(Pos2::new(row.left() + if track.selected { 30.0 } else { 10.0 }, row.center().y), Align2::LEFT_CENTER, name, FontId::proportional(13.0), Color32::WHITE);
                                             if track.selected { icons.paint_icon(ui, "check", Rect::from_center_size(Pos2::new(row.left() + 12.0, row.center().y), Vec2::splat(16.0)), Color32::from_gray(210)); }
-                                            if response.clicked() { command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: track.id }); }
+                                            if response.clicked() { command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: track.id, kind: track.kind.clone() }); }
                                         }
                                     });
                             }

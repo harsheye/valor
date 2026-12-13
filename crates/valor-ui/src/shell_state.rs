@@ -484,7 +484,6 @@ pub struct ShellState {
     pub skin_load_error: Option<String>,
     pub settings_section: usize,
     pub settings_search: String,
-    pub settings_scroll_speed: u16,
     pub settings_reduce_motion: bool,
     pub nav_width: f32,
     pub is_nav_collapsed: bool,
@@ -549,6 +548,12 @@ pub struct ShellState {
     pub series_reminders: HashSet<String>,
     pub tmdb_library_details: std::collections::HashMap<String, TmdbSeriesInfo>,
     pub tmdb_series_cache: std::collections::HashMap<String, TmdbSeriesInfo>,
+    /// Manual TMDB matches by fingerprint (DB `metadata_overrides`),
+    /// loaded at startup and on picker accept. The library model
+    /// builder classifies with ground truth from this map, so a
+    /// matched movie lands in Movies and a matched show in Series
+    /// immediately instead of waiting for a rescan to rewrite the row.
+    pub tmdb_overrides: std::collections::HashMap<String, valor_core::models::MetadataOverride>,
     pub tmdb_pending: std::collections::HashSet<String>,
     /// Last TMDB series fetch attempt per series key (unix secs). Failed
     /// fetches are retried after a backoff instead of being marked done
@@ -673,10 +678,12 @@ pub struct ShellState {
 #[derive(Clone, PartialEq, Eq)]
 pub struct LibraryModelSig {
     pub data_rev: u64,
+    pub overrides_len: usize,
     pub items_ptr: usize,
     pub items_len: usize,
     pub positions_len: usize,
     pub excluded_len: usize,
+    pub remote_len: usize,
 }
 
 #[derive(Default)]
@@ -790,7 +797,6 @@ impl ShellState {
             skin_load_error: None,
             settings_section: 0,
             settings_search: String::new(),
-            settings_scroll_speed: 100,
             settings_reduce_motion: false,
             nav_width: dimensions::NAV_WIDTH_DEFAULT,
             is_nav_collapsed: true,
@@ -855,6 +861,7 @@ impl ShellState {
             series_reminders: HashSet::new(),
             tmdb_library_details: Default::default(),
             tmdb_series_cache: std::collections::HashMap::new(),
+            tmdb_overrides: std::collections::HashMap::new(),
             tmdb_pending: std::collections::HashSet::new(),
             tmdb_attempted_at: std::collections::HashMap::new(),
             movie_list_col_widths: [250.0, 130.0, 70.0, 72.0, 72.0, 62.0, 124.0, 88.0, 56.0],
@@ -1261,24 +1268,76 @@ impl ShellState {
     ) {
         let sig = LibraryModelSig {
             data_rev: self.data_revision,
+            overrides_len: self.tmdb_overrides.len(),
             items_ptr: items.as_ptr() as usize,
             items_len: items.len(),
             positions_len: positions.len(),
             excluded_len: self.excluded_paths.len(),
+            remote_len: self.all_remote_items.len(),
         };
         if self.library_cache.sig.as_ref() == Some(&sig) {
             return;
         }
-        let active: Vec<valor_core::models::MediaItem> = items
+        let mut active: Vec<valor_core::models::MediaItem> = items
             .iter()
             .filter(|i| self.is_item_visible(i))
             .cloned()
             .collect();
-        let empty_meta = HashMap::new();
-        let movies = crate::view_models::build_movie_card_view_models(&active, positions, &empty_meta);
-        let series = crate::view_models::build_series_card_view_models(&active, positions, &empty_meta);
+        // Polled remote media joins Library/Home/History alongside
+        // local items. Converted with file_path = stream_url (http…),
+        // which is what makes cards render the REMOTE tag and play
+        // through the existing remote resolve path. Local copies win
+        // on fingerprint clash. Excluded-path filtering does not
+        // apply (URLs are never within a local excluded folder).
+        {
+            let local_fps: std::collections::HashSet<String> =
+                active.iter().map(|i| i.fingerprint.clone()).collect();
+            for r in &self.all_remote_items {
+                let fp = if r.fingerprint.is_empty() {
+                    r.stream_url.clone()
+                } else {
+                    r.fingerprint.clone()
+                };
+                if local_fps.contains(fp.as_str()) {
+                    continue;
+                }
+                active.push(valor_core::models::MediaItem {
+                    id: format!("remote:{}:{}", r.server_id, r.id),
+                    fingerprint: fp,
+                    file_path: r.stream_url.clone(),
+                    title: r.title.clone(),
+                    duration: r.duration_secs,
+                    size_bytes: r.size_bytes,
+                    width: r.width,
+                    height: r.height,
+                    is_hdr: r.is_hdr.unwrap_or(false),
+                    video_codec: r.video_codec.clone(),
+                    audio_codec: r.audio_codec.clone(),
+                    series_id: r.series_name.clone(),
+                    season_number: r.season_number,
+                    episode_number: r.episode_number,
+                    is_missing: false,
+                    created_at: chrono::Utc::now(),
+                    updated_at: chrono::Utc::now(),
+                });
+            }
+        }
+        // Manual TMDB matches are ground truth for tab placement: fold
+        // them into the items first (so grouping/titles are right even
+        // before the next rescan persists them), then pass the real map
+        // so the builders' classifier sees them too. Previously this
+        // passed an empty map, so a matched movie with a clean filename
+        // stayed in Videos until a rescan happened to rewrite its row.
+        let overrides = self.tmdb_overrides.clone();
+        for it in active.iter_mut() {
+            if let Some(ov) = overrides.get(&it.fingerprint) {
+                crate::view_models::accept_override_locally(it, ov);
+            }
+        }
+        let movies = crate::view_models::build_movie_card_view_models(&active, positions, &overrides);
+        let series = crate::view_models::build_series_card_view_models(&active, positions, &overrides);
         let other_videos =
-            crate::view_models::build_other_media_card_view_models(&active, positions, &empty_meta);
+            crate::view_models::build_other_media_card_view_models(&active, positions, &overrides);
         let mut series_index = HashMap::with_capacity(series.len());
         for (idx, s) in series.iter().enumerate() {
             series_index.insert(s.series_key.clone(), idx);

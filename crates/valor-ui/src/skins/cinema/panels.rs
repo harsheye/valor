@@ -178,6 +178,55 @@ pub fn panel_rect_with_anim(base_rect: Rect, anim: f32, tk: &CinemaTokens) -> Re
     base_rect.translate(egui::Vec2::new(0.0, dy))
 }
 
+/// Hard wheel fallback for the panel scroll areas.
+///
+/// The panels live in `egui::Area`s; depending on layer ordering egui
+/// hands the wheel to whatever claims it first, and the `ScrollArea`
+/// sometimes never receives a MouseWheel event at all — reported as
+/// "episodes / subtitles don't register the scroll". So while the
+/// pointer is over `region`, translate the raw wheel delta into a
+/// scroll offset ourselves. The stored offset only seeds the
+/// `ScrollArea`; the area's own (native) wheel handling still works
+/// when it does receive the event, and its state remains the source
+/// of truth rendered on screen. We persist the offset we applied so
+/// repeated wheel ticks accumulate instead of jumping back.
+pub(crate) fn panel_wheel_scroll<R>(
+    ui: &mut Ui,
+    offset_id: Id,
+    region: Rect,
+    content_h: f32,
+    viewport_h: f32,
+    mut make_area: impl FnMut() -> ScrollArea,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let max_offset = (content_h.max(viewport_h) - viewport_h).max(0.0);
+    let stored = ui.ctx().data(|d| d.get_temp::<f32>(offset_id)).unwrap_or(0.0);
+    let mut area = make_area();
+    if max_offset > 0.5 {
+        area = area.vertical_scroll_offset(stored.clamp(0.0, max_offset));
+    }
+    let hovered = ui.ctx().input(|i| {
+        i.pointer.hover_pos().is_some_and(|p| region.contains(p))
+    });
+    if max_offset > 0.5 && hovered {
+        let delta = ui.input(|i| i.smooth_scroll_delta.y);
+        if delta.abs() > 0.1 {
+            let cur = (stored - delta).clamp(0.0, max_offset);
+            ui.ctx().data_mut(|d| d.insert_temp(offset_id, cur));
+            area = area.vertical_scroll_offset(cur);
+        }
+    }
+    let out = area.show(ui, add_contents);
+    let real = out.state.clamped_offset().y;
+    let max_real = (out.content_size.y.max(viewport_h) - viewport_h).max(0.0);
+    if max_real > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(offset_id, real));
+    } else if stored != 0.0 {
+        ui.ctx().data_mut(|d| d.remove_temp::<f32>(offset_id));
+    }
+    out
+}
+
 pub fn render_next_episode_panel(
     ctx: &egui::Context,
     win_rect: Rect,
@@ -254,7 +303,30 @@ pub fn render_next_episode_panel(
                 Vec2::new(tk.next_ep_thumb_w, tk.next_ep_thumb_h),
             );
             p.rect_filled(thumb_rect, CornerRadius::ZERO, fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim));
-            if let Some(tex_id) = controller.ui_state().episode_thumbnails.get(&next_ep.id).copied() {
+            if let Some(u) = next_ep.thumbnail_url.as_deref() {
+                if u.starts_with('/') {
+                    crate::media_pages::request_still_fetch(ui, u);
+                }
+            }
+            let next_tex = controller
+                .ui_state()
+                .episode_thumbnails
+                .get(&next_ep.id)
+                .copied()
+                .or_else(|| {
+                    next_ep
+                        .thumbnail_url
+                        .as_deref()
+                        .and_then(crate::media_pages::still_path_for)
+                        .and_then(|pp| {
+                            controller
+                                .ui_state()
+                                .episode_thumbnails
+                                .get(&pp.to_string_lossy().to_string())
+                                .copied()
+                        })
+                });
+            if let Some(tex_id) = next_tex {
                 p.image(
                     tex_id,
                     thumb_rect,
@@ -488,12 +560,41 @@ pub fn render_episodes_panel(
 
             let mut child_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
             child_ui.set_clip_rect(content_rect);
-            ScrollArea::vertical()
-                .id_salt(("cinema_episodes_scroll", active_season_num, state.season_picker_open))
-                .max_height(content_rect.height())
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .auto_shrink([false, false])
-                .show(&mut child_ui, |ui| {
+            let ep_content_h = if state.season_picker_open {
+                tk.season_row_h * series.seasons.len() as f32
+            } else if let Some(season) = series
+                .seasons
+                .iter()
+                .find(|sn| sn.season_number == active_season_num)
+                .or_else(|| series.seasons.first())
+            {
+                let mut h = 0.0;
+                for ep in &season.episodes {
+                    let sel = state
+                        .selected_episode
+                        .as_ref()
+                        .map_or(ep.is_current, |id| id == &ep.id);
+                    h += if sel { tk.episodes_expanded_h } else { tk.episodes_row_h };
+                }
+                h
+            } else {
+                0.0
+            };
+            let season_open = state.season_picker_open;
+            panel_wheel_scroll(
+                &mut child_ui,
+                Id::new(("cinema_episodes_wheel", active_season_num, season_open)),
+                content_rect,
+                ep_content_h,
+                content_rect.height(),
+                || {
+                    ScrollArea::vertical()
+                        .id_salt(("cinema_episodes_scroll", active_season_num, season_open))
+                        .max_height(content_rect.height())
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .auto_shrink([false, false])
+                },
+                |ui| {
                     if state.season_picker_open {
                         for season in &series.seasons {
                             let (row_rect, resp) = ui.allocate_exact_size(
@@ -546,6 +647,11 @@ pub fn render_episodes_panel(
                         .or_else(|| series.seasons.first())
                     {
                         for ep in &season.episodes {
+                            if let Some(u) = ep.thumbnail_url.as_deref() {
+                                if u.starts_with('/') {
+                                    crate::media_pages::request_still_fetch(ui, u);
+                                }
+                            }
                             // Episodes known only from TMDB (not on disk /
                             // not on the connected server) are listed but
                             // greyed out and non-playable.
@@ -685,13 +791,53 @@ pub fn render_episodes_panel(
                                 if unavailable {
                                     // Listed but not playable: muted text, no
                                     // hover fill, no progress bar.
+                                    let thumb_w = tk.episodes_thumb_w * 0.42;
+                                    let thumb_h = tk.episodes_thumb_h * 0.42;
+                                    let thumb_rect = Rect::from_min_size(
+                                        Pos2::new(row_rect.left() + tk.px(28.0), row_rect.center().y - thumb_h * 0.5),
+                                        Vec2::new(thumb_w, thumb_h),
+                                    );
+                                    ui.painter().rect_filled(
+                                        thumb_rect,
+                                        CornerRadius::ZERO,
+                                        fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim),
+                                    );
+                                    if let Some(tex_id) =
+                                        controller.ui_state().episode_thumbnails.get(&ep.id).copied()
+                                    {
+                                        ui.painter().image(
+                                            tex_id,
+                                            thumb_rect,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
+                                        );
+                                    }
                                     ui.painter().text(
-                                        Pos2::new(row_rect.left() + tk.px(28.0), row_rect.center().y),
+                                        Pos2::new(thumb_rect.right() + tk.px(20.0), row_rect.center().y - tk.px(12.0)),
                                         Align2::LEFT_CENTER,
                                         format!("{}   {}", ep.number, ep.title),
                                         FontId::proportional(tk.px(26.0)),
                                         fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
                                     );
+                                    if !ep.description.trim().is_empty() {
+                                        let max_desc_w = (row_rect.right() - tk.px(220.0) - thumb_rect.right() - tk.px(20.0)).max(tk.px(100.0));
+                                        let mut job = egui::text::LayoutJob::single_section(
+                                            ep.description.clone(),
+                                            egui::TextFormat {
+                                                font_id: FontId::proportional(tk.px(18.0)),
+                                                color: fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        job.wrap.max_width = max_desc_w;
+                                        job.wrap.max_rows = 1;
+                                        let galley = ui.painter().layout_job(job);
+                                        ui.painter().galley(
+                                            Pos2::new(thumb_rect.right() + tk.px(20.0), row_rect.center().y + tk.px(6.0)),
+                                            galley,
+                                            fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
+                                        );
+                                    }
                                     ui.painter().text(
                                         Pos2::new(row_rect.right() - tk.px(28.0), row_rect.center().y),
                                         Align2::RIGHT_CENTER,
@@ -704,6 +850,27 @@ pub fn render_episodes_panel(
                                 if resp.hovered() {
                                     ui.painter().rect_filled(row_rect, tk.panel_radius, hover_bg);
                                 }
+                                let thumb_w = tk.episodes_thumb_w * 0.42;
+                                let thumb_h = tk.episodes_thumb_h * 0.42;
+                                let thumb_rect = Rect::from_min_size(
+                                    Pos2::new(row_rect.left() + tk.px(28.0), row_rect.center().y - thumb_h * 0.5),
+                                    Vec2::new(thumb_w, thumb_h),
+                                );
+                                ui.painter().rect_filled(
+                                    thumb_rect,
+                                    CornerRadius::ZERO,
+                                    fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim),
+                                );
+                                if let Some(tex_id) =
+                                    controller.ui_state().episode_thumbnails.get(&ep.id).copied()
+                                {
+                                    ui.painter().image(
+                                        tex_id,
+                                        thumb_rect,
+                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                        fade_color(Color32::WHITE, anim),
+                                    );
+                                }
                                 let has_desc = !ep.description.trim().is_empty();
                                 let title_y = if has_desc {
                                     row_rect.center().y - tk.px(14.0)
@@ -711,14 +878,14 @@ pub fn render_episodes_panel(
                                     row_rect.center().y
                                 };
                                 ui.painter().text(
-                                    Pos2::new(row_rect.left() + tk.px(28.0), title_y),
+                                    Pos2::new(thumb_rect.right() + tk.px(20.0), title_y),
                                     Align2::LEFT_CENTER,
                                     format!("{}   {}", ep.number, ep.title),
                                     FontId::proportional(tk.px(26.0)),
                                     fg,
                                 );
                                 if has_desc {
-                                    let max_desc_w = (row_rect.width() - tk.px(250.0)).max(tk.px(100.0));
+                                    let max_desc_w = (row_rect.right() - tk.px(230.0) - thumb_rect.right() - tk.px(20.0)).max(tk.px(100.0));
                                     let mut job = egui::text::LayoutJob::single_section(
                                         ep.description.clone(),
                                         egui::TextFormat {
@@ -731,7 +898,7 @@ pub fn render_episodes_panel(
                                     job.wrap.max_rows = 1;
                                     let galley = ui.painter().layout_job(job);
                                     ui.painter().galley(
-                                        Pos2::new(row_rect.left() + tk.px(56.0), row_rect.center().y + tk.px(8.0)),
+                                        Pos2::new(thumb_rect.right() + tk.px(20.0), row_rect.center().y + tk.px(8.0)),
                                         galley,
                                         fg2,
                                     );
@@ -763,6 +930,22 @@ pub fn render_episodes_panel(
                     }
                 });
             state.eq_peaks = eq_peaks;
+            let fade_h = tk.px(36.0);
+            let fade_rect = Rect::from_min_max(
+                Pos2::new(panel_rect.left(), panel_rect.bottom() - fade_h),
+                panel_rect.max,
+            );
+            let mut mesh = egui::Mesh::default();
+            let top_col = Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 0);
+            let bot_col = fade_color(tk.panel_bg, anim);
+            let i0 = mesh.vertices.len() as u32;
+            mesh.colored_vertex(fade_rect.left_top(), top_col);
+            mesh.colored_vertex(fade_rect.right_top(), top_col);
+            mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
+            mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
+            mesh.add_triangle(i0, i0 + 1, i0 + 2);
+            mesh.add_triangle(i0, i0 + 2, i0 + 3);
+            ui.painter().add(Shape::mesh(mesh));
         });
 
     panel_rect
@@ -927,12 +1110,20 @@ pub fn render_audio_subtitles_panel(
             let mut audio_ui = ui.new_child(egui::UiBuilder::new().max_rect(audio_rect));
             audio_ui.set_clip_rect(audio_rect);
             apply_dark_scrollbar_style(&mut audio_ui, tk);
-            ScrollArea::vertical()
-                .id_salt("cinema_audio_col_scroll")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .auto_shrink([false, false])
-                .max_height(audio_rect.height())
-                .show(&mut audio_ui, |ui| {
+            panel_wheel_scroll(
+                &mut audio_ui,
+                Id::new("cinema_audio_wheel"),
+                audio_rect,
+                tk.tracks_row_h * audio_tracks.len() as f32,
+                audio_rect.height(),
+                || {
+                    ScrollArea::vertical()
+                        .id_salt("cinema_audio_col_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .auto_shrink([false, false])
+                        .max_height(audio_rect.height())
+                },
+                |ui| {
                     let mut pref_list = Vec::new();
                     let mut rest_list = Vec::new();
                     for tr in &audio_tracks {
@@ -993,12 +1184,20 @@ pub fn render_audio_subtitles_panel(
             let mut sub_ui = ui.new_child(egui::UiBuilder::new().max_rect(sub_rect));
             sub_ui.set_clip_rect(sub_rect);
             apply_dark_scrollbar_style(&mut sub_ui, tk);
-            ScrollArea::vertical()
-                .id_salt("cinema_sub_col_scroll")
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .auto_shrink([false, false])
-                .max_height(sub_rect.height())
-                .show(&mut sub_ui, |ui| {
+            panel_wheel_scroll(
+                &mut sub_ui,
+                Id::new("cinema_sub_wheel"),
+                sub_rect,
+                tk.tracks_row_h * (sub_tracks.len() + 1) as f32,
+                sub_rect.height(),
+                || {
+                    ScrollArea::vertical()
+                        .id_salt("cinema_sub_col_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .auto_shrink([false, false])
+                        .max_height(sub_rect.height())
+                },
+                |ui| {
                     let (off_r, off_resp) = ui.allocate_exact_size(Vec2::new(sub_row_w, tk.tracks_row_h), Sense::click());
                     off_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Subtitles Off"));
                     let off_sel = active_sub.is_none();

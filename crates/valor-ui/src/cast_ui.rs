@@ -4,7 +4,7 @@ use crate::{
     cnx_theme::{font_mono, font_outfit_medium, font_outfit_regular, font_outfit_semibold},
     shell_state::ShellState,
     shell_tokens::ShellTokens,
-    ui_helpers::{modal_checkbox_pill, modal_close_button, modal_text_input, paint_modal_card},
+    ui_helpers::{modal_checkbox_pill, modal_close_button, paint_modal_card},
     ui_kit::{contrast_on_accent, layout_single_line_ellipsis},
 };
 use egui::{
@@ -130,7 +130,7 @@ pub fn render_cast_picker_modal(
         .fixed_pos(window_rect.min)
         .show(ui.ctx(), |ui| {
             let backdrop = ui.allocate_rect(window_rect, Sense::click());
-            let scrim_alpha = ((if tokens.is_light_mode { 110 } else { 185 }) as f32 * open_t) as u8;
+            let scrim_alpha = ((if tokens.is_light_mode { 110 } else { 120 }) as f32 * open_t) as u8;
             ui.painter().rect_filled(
                 window_rect,
                 CornerRadius::ZERO,

@@ -46,6 +46,11 @@ pub fn is_media_file(path: &Path) -> bool {
     }
 }
 
+/// Minimum size for a file to count as media (5 MiB). Anything smaller
+/// is treated as a sample/clip/junk and never enters the library —
+/// enforced in the scanner, the watcher, and the DB upsert guard.
+pub const MIN_MEDIA_SIZE_BYTES: u64 = 5 * 1024 * 1024;
+
 pub fn scan_directory<F>(
     root_dir: &Path,
     db: &Database,
@@ -162,6 +167,12 @@ where
 
         let size_bytes = meta.len();
 
+        // Scan rule 1: nothing under 5 MiB counts as media.
+        if size_bytes < MIN_MEDIA_SIZE_BYTES {
+            progress.files_skipped += 1;
+            continue;
+        }
+
         if excluded.iter().any(|ex| path_is_within(p, Path::new(ex))) {
             progress.files_skipped += 1;
             continue;
@@ -229,8 +240,18 @@ where
         let path_hash = blake3::hash(path_str.as_bytes()).to_hex();
 
         let is_series = parsed.season.is_some() || parsed.episode.is_some();
+        // Series key must be the bare show title. Anything the parser
+        // leaves behind (trailing episode names/tags) splits one show
+        // into per-episode pseudo-series ("Made in Korea" x8); strip by
+        // cutting at the first " - S##"/" S##" marker.
         let series_id = if is_series {
-            Some(parsed.title.clone())
+            let t = parsed.title.trim();
+            let cut = [" - S", " S", ".S", "-S"].iter()
+                .filter_map(|m| t.find(m).map(|i| (i, m.len())))
+                .min_by_key(|(i, _)| *i)
+                .map(|(i, _)| i)
+                .unwrap_or(t.len());
+            Some(t[..cut].trim().trim_matches(['.', '-', ' ']).to_string())
         } else {
             None
         };
@@ -482,4 +503,63 @@ fn probe_ffprobe_duration(path: &Path) -> Option<f64> {
         return None;
     }
     String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok()
+}
+
+
+/// Re-parse titles already in the library and repair rows the fixed
+/// parser now understands (e.g. bare-season packs scanned before the
+/// parser learned them stayed "Made in Korea" movies forever — the
+/// incremental scanner skips unchanged files, so without this they
+/// would never heal). Rows with a manual TMDB/override match are left
+/// alone; the upsert's COALESCE guard also protects them at the SQL
+/// level. Cheap: one get_all_items + filename parses, no file IO.
+pub fn repair_misparsed_items(db: &Database) {
+    let items = match db.get_all_items() {
+        Ok(v) => v,
+        Err(_) => return,
+    };
+    let overrides = db.get_metadata_overrides().unwrap_or_default();
+    if items.is_empty() {
+        return;
+    }
+    let mut fixed = Vec::with_capacity(items.len());
+    for item in &items {
+        if item.is_missing || overrides.contains_key(&item.fingerprint) {
+            continue;
+        }
+        let parsed = parse_media_filename(&item.file_path);
+        let is_series = parsed.season.is_some() || parsed.episode.is_some();
+        let want_series = if is_series {
+            let t = parsed.title.trim();
+            let cut = [" - S", " S", ".S", "-S"].iter()
+                .filter_map(|m| t.find(m).map(|i| (i, m.len())))
+                .min_by_key(|(i, _)| *i)
+                .map(|(i, _)| i)
+                .unwrap_or(t.len());
+            Some(t[..cut].trim().trim_matches(['.', '-', ' ']).to_string())
+        } else {
+            None
+        };
+        let dirty = want_series != item.series_id
+            || parsed.season != item.season_number
+            || parsed.episode != item.episode_number
+            || (!parsed.title.trim().is_empty() && parsed.title != item.title);
+        if dirty {
+            let mut fixed_item = item.clone();
+            if !parsed.title.trim().is_empty() {
+                fixed_item.title = parsed.title.clone();
+            }
+            fixed_item.series_id = want_series;
+            fixed_item.season_number = parsed.season;
+            fixed_item.episode_number = parsed.episode;
+            fixed.push(fixed_item);
+        }
+    }
+    if fixed.is_empty() {
+        return;
+    }
+    info!("Repairing {} misparsed library item(s) with the current filename parser", fixed.len());
+    for item in &fixed {
+        let _ = db.upsert_item(item);
+    }
 }

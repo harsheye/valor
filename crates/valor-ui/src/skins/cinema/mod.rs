@@ -769,6 +769,30 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             controller.exit();
         }
 
+        // Cast lives at the top-right corner (mirroring Back at the
+        // top-left), not in the bottom control row.
+        {
+            let cast_top_rect = Rect::from_center_size(
+                Pos2::new(
+                    win_rect.right() - tk.top_back_left - tk.top_back_glyph * 0.5,
+                    tk.top_back_top + tk.top_back_glyph * 0.5,
+                ),
+                Vec2::splat(tk.top_back_glyph),
+            );
+            let cast_top_resp = accessible_button(ui, cast_top_rect, Id::new("cinema_top_cast"), "Cast to device", &tk);
+            draw_icon(
+                ui.painter(),
+                cast_top_rect.center(),
+                tk.top_back_glyph,
+                tk.icon_stroke,
+                if cast_top_resp.hovered() { tk.text_primary } else { Color32::from_rgb(0xe8, 0xe8, 0xe8) },
+                CinemaIcon::Cast,
+            );
+            if cast_top_resp.clicked() {
+                controller.action_mut().open_cast_picker = true;
+            }
+        }
+
         render_seek_bar(ui, win_rect, &tk, controller, &mut state);
 
         let row_y = win_rect.bottom() - tk.control_row_bottom - tk.control_row_h;
@@ -870,23 +894,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
 
         let mut rx = win_rect.right() - tk.px(28.0);
-
-        rx -= tk.slot_w;
-        let cast_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
-        let cast_resp = draw_slot_button(
-            ui,
-            cast_rect,
-            Id::new("cinema_btn_cast"),
-            "Cast to device",
-            CinemaIcon::Cast,
-            false,
-            false,
-            &tk,
-            prefers_reduced,
-        );
-        if cast_resp.clicked() {
-            controller.action_mut().open_cast_picker = true;
-        }
 
         rx -= tk.slot_w;
         let fs_rect = Rect::from_min_size(Pos2::new(rx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
@@ -1143,6 +1150,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                     let snapshot = controller.snapshot();
                     let entry = snapshot.queue.get(snapshot.queue_index + 1)?;
                     Some(crate::series_provider::EpisodeInfo {
+                        id: entry.path.to_string_lossy().to_string(),
                         number: (snapshot.queue_index + 2) as u32,
                         title: entry.title.clone(),
                         ..Default::default()
@@ -1486,8 +1494,7 @@ fn render_volume_popup(
             if interact.hovered() {
                 let scroll_y = ctx.input(|i| i.smooth_scroll_delta.y);
                 if scroll_y.abs() > 0.1 {
-                    let delta = if scroll_y > 0.0 { 5.0 } else { -5.0 };
-                    let next_v = (controller.volume + delta).clamp(0.0, valor_player::MAX_VOLUME);
+                    let next_v = (controller.volume + scroll_y as f64).clamp(0.0, valor_player::MAX_VOLUME);
                     controller.set_muted(false);
                     controller.set_volume(next_v);
                     trigger_volume_osd(state, next_v, false);

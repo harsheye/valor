@@ -23,23 +23,38 @@ use crate::view_models::{
 
 pub static STILL_FETCH: OnceLock<std::sync::mpsc::SyncSender<String>> = OnceLock::new();
 
-pub(crate) fn still(ui: &Ui, image: Option<&str>) -> Option<PathBuf> {
-    let image = image?;
+pub fn still_path_for(image: &str) -> Option<PathBuf> {
     let name = image.strip_prefix('/')?;
     if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) { return None; }
-    let path = cached_thumbnail_dir()?.join("tmdb").join(format!("episode-0-w500-{name}"));
+    Some(cached_thumbnail_dir()?.join("tmdb").join(format!("episode-0-w500-{name}")))
+}
+
+pub(crate) fn still(ui: &Ui, image: Option<&str>) -> Option<PathBuf> {
+    let image = image?;
+    let path = still_path_for(image)?;
     if path.is_file() { return Some(path); }
-    let id = egui::Id::new(("still_fetch", image));
+    request_still_fetch(ui, image);
+    None
+}
+
+/// Kick off the background TMDB still download for `image` (a
+/// `/…​.jpg` still_path) if it isn't on disk yet. Used by the player
+/// panels so episode thumbnails fetched from TMDB actually arrive.
+pub fn request_still_fetch(ui: &Ui, image: &str) {
+    let Some(path) = still_path_for(image) else { return };
+    if path.is_file() { return; }
+    let id = egui::Id::new(("still_fetch_req", image));
     let age = ui.ctx().data(|d| d.get_temp::<Instant>(id)).map(|t| t.elapsed());
     if age.is_none_or(|t| t.as_secs() > 90) {
-        if STILL_FETCH.get()?.try_send(image.to_owned()).is_ok() {
-            ui.ctx().data_mut(|d| d.insert_temp(id, Instant::now()));
+        if let Some(tx) = STILL_FETCH.get() {
+            if tx.try_send(image.to_owned()).is_ok() {
+                ui.ctx().data_mut(|d| d.insert_temp(id, Instant::now()));
+            }
         }
     }
     if age.is_none_or(|t| t.as_secs() < 60) {
         ui.ctx().request_repaint_after(Duration::from_millis(400));
     }
-    None
 }
 
 pub fn cached_thumbnail_dir() -> Option<&'static PathBuf> {
@@ -502,6 +517,12 @@ pub(crate) fn attach_media_context_menu(
     });
 }
 
+/// True when a card's file path is a remote stream URL (polled
+/// server media merged into the library), as opposed to a local file.
+pub(crate) fn card_is_remote(file_path: &str) -> bool {
+    file_path.starts_with("http://") || file_path.starts_with("https://")
+}
+
 pub(crate) struct UnifiedMediaCard<'a> {
     pub id: &'a str,
     pub title: &'a str,
@@ -515,6 +536,7 @@ pub(crate) struct UnifiedMediaCard<'a> {
     pub resume_pos_secs: Option<f64>,
     pub is_watched: bool,
     pub tooltip: Option<String>,
+    pub is_remote: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -827,6 +849,29 @@ pub(crate) fn render_unified_media_card(
             "HDR",
             FontId::proportional(10.0),
             Color32::BLACK,
+        );
+    }
+
+    // REMOTE tag: polled server media (stream_url file_path). Derived
+    // from the card's is_remote flag (set from the URL scheme by the
+    // card builders / library merge).
+    if card.is_remote {
+        let remote_w = 52.0_f32;
+        let remote_badge = Rect::from_min_size(
+            egui::pos2(thumb_rect.min.x + 8.0, thumb_rect.bottom() - 26.0),
+            Vec2::new(remote_w, 18.0),
+        );
+        ui.painter().rect_filled(
+            remote_badge,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(20, 24, 40, 225),
+        );
+        ui.painter().text(
+            remote_badge.center(),
+            Align2::CENTER_CENTER,
+            "REMOTE",
+            FontId::proportional(10.0),
+            Color32::from_rgb(140, 180, 255),
         );
     }
 
@@ -1428,7 +1473,6 @@ fn render_favourites_view(
                 it.title.to_lowercase().contains(&typed)
                     || it.file_path.to_lowercase().contains(&typed)
             })
-            .take(15)
             .collect();
 
         let pop_w = search_rect.width().max(420.0).min(hdr_w);
@@ -2090,6 +2134,7 @@ fn render_movie_grid(
                             resume_pos_secs: movie.resume_pos_secs,
                             is_watched: movie.is_watched,
                             tooltip: None,
+                            is_remote: card_is_remote(&movie.primary_file_path),
                         };
                         render_unified_media_card(
                             ui,
@@ -2534,6 +2579,14 @@ fn render_series_grid(
                                 let hdr_badge = Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(34.0, 18.0));
                                 ui.painter().rect_filled(hdr_badge, CornerRadius::same(4), Color32::from_rgba_unmultiplied(210, 150, 20, 220));
                                 ui.painter().text(hdr_badge.center(), Align2::CENTER_CENTER, "HDR", FontId::proportional(10.0), Color32::BLACK);
+                            }
+                            if card_is_remote(&item.primary_file_path) {
+                                let remote_badge = Rect::from_min_size(
+                                    egui::pos2(rect.min.x + 8.0, rect.bottom() - 26.0),
+                                    Vec2::new(52.0, 18.0),
+                                );
+                                ui.painter().rect_filled(remote_badge, CornerRadius::same(4), Color32::from_rgba_unmultiplied(20, 24, 40, 225));
+                                ui.painter().text(remote_badge.center(), Align2::CENTER_CENTER, "REMOTE", FontId::proportional(10.0), Color32::from_rgb(140, 180, 255));
                             }
 
                             if response.clicked() {
@@ -3442,9 +3495,7 @@ pub fn render_history(
 
             let current_year = chrono::Datelike::year(&chrono::Local::now().date_naive());
             let year_state_id = ui.scope_id().with("gh_selected_year");
-            let limit_state_id = ui.scope_id().with("gh_visible_groups");
             let mut selected_year: Option<i32> = ui.data(|d| d.get_temp(year_state_id)).unwrap_or(Some(current_year));
-            let mut visible_groups: usize = ui.data(|d| d.get_temp(limit_state_id)).unwrap_or(6);
 
             let mut years: Vec<i32> = display_sessions
                 .iter()
@@ -3903,8 +3954,7 @@ pub fn render_history(
                                 );
                             });
                     } else {
-                        let total_groups = date_groups.len();
-                        for group in date_groups.into_iter().take(visible_groups) {
+                        for group in date_groups.into_iter() {
                             let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(left_col_w, 22.0), Sense::hover());
                             let date_galley = ui.painter().layout_no_wrap(
                                 group.date_label.clone(),
@@ -4175,23 +4225,6 @@ pub fn render_history(
 
                             ui.add_space(12.0);
                         }
-
-                        if total_groups > visible_groups {
-                            ui.add_space(6.0);
-                            let more_btn = egui::Button::new(
-                                RichText::new("Show more activity")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(gh_link),
-                            )
-                            .fill(gh_card_bg)
-                            .stroke(Stroke::new(1.0, gh_card_border))
-                            .corner_radius(CornerRadius::same(6))
-                            .min_size(Vec2::new(left_col_w, 34.0));
-                            if ui.add(more_btn).clicked() {
-                                visible_groups += 6;
-                            }
-                        }
                     }
                 });
 
@@ -4199,7 +4232,6 @@ pub fn render_history(
 
             ui.data_mut(|d| {
                 d.insert_temp(year_state_id, selected_year);
-                d.insert_temp(limit_state_id, visible_groups);
             });
             ui.add_space(spacing::PAD_16);
                 });

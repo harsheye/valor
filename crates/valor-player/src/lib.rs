@@ -109,6 +109,18 @@ pub struct PlayerChapter {
     pub start_secs: f64,
 }
 
+/// True when a playback path is a network stream (http/https/rtsp/rtmp)
+/// rather than a local file. This is the single "is this remote?" test
+/// shared by the player core (cache profiles, file checks) and every
+/// player UI (quality selector only makes sense for streams).
+pub fn is_network_source(path: &std::path::Path) -> bool {
+    let lower = path.to_string_lossy().trim_start().to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtmp://")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerTrack {
     pub id: i64,
@@ -210,7 +222,17 @@ pub enum PlayerCommand {
     },
     SelectTrack {
         token: u64,
+        /// mpv track-list id (unique across kinds within one file).
         id: i64,
+        /// Track kind the user picked ("audio"/"sub"), carried explicitly
+        /// instead of being re-derived from the snapshot's track list.
+        /// The snapshot list is refreshed asynchronously, so a click can
+        /// race a stale/empty list (new load, reload, quality restart);
+        /// deriving the kind from it then silently no-ops or, on id
+        /// collisions, flips the wrong track — the reported "changing
+        /// subtitles changes audio (and vice versa)" bug. Empty means
+        /// legacy callers that only know the id.
+        kind: String,
     },
     DisableSubtitles {
         token: u64,

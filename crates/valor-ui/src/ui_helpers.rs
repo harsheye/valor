@@ -289,7 +289,7 @@ pub fn paint_modal_card(ui: &Ui, rect: Rect, radius: u8, tokens: &ShellTokens) {
     ui.painter().rect(
         rect,
         CornerRadius::same(radius),
-        tokens.chrome_bg,
+        tokens.window_bg,
         Stroke::new(1.0, tokens.card_border),
         egui::StrokeKind::Inside,
     );
