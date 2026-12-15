@@ -3,6 +3,8 @@
 use eframe::egui;
 use tracing::{info, Level};
 use tracing_subscriber::FmtSubscriber;
+#[cfg(windows)]
+mod frameless;
 use valor_app::{ipc, shell_app::ValorShellApp};
 
 fn main() -> eframe::Result<()> {
@@ -34,6 +36,22 @@ fn main() -> eframe::Result<()> {
     }
 
     let launch_paths = ipc::extract_launch_paths(&args);
+
+    // Single-instance guard FIRST, before any heavy startup: if a Valor
+    // is already running, forward this launch (files, or a bare
+    // "activate" when there are none) and exit — never spawn a second
+    // window/process. `--bench` is exempt so benchmarks stay isolated.
+    let _single_instance_guard = match ipc::SingleInstanceGuard::try_acquire() {
+        Ok(Some(guard)) => Some(guard),
+        Ok(None) => {
+            let _ = ipc::try_forward_to_existing_instance(&args);
+            return Ok(());
+        }
+        Err(err) => {
+            eprintln!("Single-instance mutex unavailable ({err}); continuing without it.");
+            None
+        }
+    };
 
     if let Ok(true) = ipc::try_forward_to_existing_instance(&args) {
         println!("Forwarded arguments to existing Valor instance and exiting.");
@@ -72,6 +90,9 @@ fn main() -> eframe::Result<()> {
         "Valor",
         native_options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            frameless::install(cc);
+
             if let Some(scale) = custom_scale {
                 cc.egui_ctx.set_pixels_per_point(scale);
             }
@@ -90,8 +111,13 @@ fn main() -> eframe::Result<()> {
                 .insert(0, "Inter".to_owned());
             cc.egui_ctx.set_fonts(fonts);
 
-            let mut app = ValorShellApp::new_with_launch(launch_paths);
+            let mut app = ValorShellApp::new_with_launch(launch_paths, cc.egui_ctx.clone());
             app.attach_ipc_receiver(ipc_rx, cc.egui_ctx.clone());
+            // Keep the single-instance mutex alive for the process
+            // lifetime. It is deliberately leaked here (never dropped)
+            // so the guard cannot be released while the primary runs.
+            let _ = _single_instance_guard;
+            std::mem::forget(_single_instance_guard);
             Ok(Box::new(app))
         }),
     )

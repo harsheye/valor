@@ -372,6 +372,8 @@ pub struct Settings {
     pub custom_skin_path: String,
     #[serde(default)]
     pub accent_color: String,
+    #[serde(default)]
+    pub theme_background: String,
     pub icon_pack_id: String,
     pub animation_speed: f64,
     pub prefers_reduced_motion: bool,
@@ -452,6 +454,7 @@ impl Default for Settings {
             library_view_mode: default_library_view_mode(),
             custom_skin_path: String::new(),
             accent_color: String::new(),
+            theme_background: String::new(),
             icon_pack_id: "lucide-default".to_string(),
             animation_speed: 1.0,
             prefers_reduced_motion: false,
@@ -540,7 +543,10 @@ mod tests {
         assert!(parsed.opensubtitles_hash_match);
         assert!(!parsed.discord_rpc_enabled);
 
+        assert!(parsed.theme_background.is_empty());
         let mut custom = parsed;
+        custom.theme_background = "#182331".to_string();
+        custom.accent_color = "#FF6380".to_string();
         custom.theintrodb_api_key = "tidb_user_key".to_string();
         custom.opensubtitles_api_key = "osub_user_key".to_string();
         custom.opensubtitles_language = "Japanese (ja)".to_string();
@@ -550,6 +556,8 @@ mod tests {
 
         let encoded = toml::to_string_pretty(&custom).expect("serialize settings");
         let roundtrip: Settings = toml::from_str(&encoded).expect("roundtrip settings");
+        assert_eq!(roundtrip.theme_background, "#182331");
+        assert_eq!(roundtrip.accent_color, "#FF6380");
         assert_eq!(roundtrip.theintrodb_api_key, "tidb_user_key");
         assert_eq!(roundtrip.opensubtitles_api_key, "osub_user_key");
         assert_eq!(roundtrip.opensubtitles_language, "Japanese (ja)");

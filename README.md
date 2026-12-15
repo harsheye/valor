@@ -80,6 +80,7 @@ Valor is a **100% native Rust** media player — no Electron, no Tauri, no WebVi
 git clone https://github.com/harsheye/valor.git
 cd valor
 powershell -ExecutionPolicy Bypass -File .\download-mpv.ps1
+powershell -ExecutionPolicy Bypass -File .\download-ffmpeg.ps1  # optional for casting and Valor Share transcoding
 cargo run -p valor-app --release
 ```
 
@@ -179,7 +180,8 @@ Guidelines for contributors:
 - **`libmpv-2.dll` not found (Windows):** copy `libmpv\libmpv-2.dll` next to `valor-app.exe`, or re-run `download-mpv.ps1`.
 - **`7z.exe` required:** the Windows libmpv fetch script extracts a `.7z` archive — install 7-Zip and make sure it's on your `PATH` (or at `C:\Program Files\7-Zip\7z.exe`).
 - **Nothing plays on Linux:** make sure the `libmpv-dev` package (not just the `mpv` player) is installed, then rebuild.
-- **Casting/transcoding fails:** casting needs `ffmpeg` on your `PATH`; magnet streaming additionally needs `aria2c`. Both fail soft with an in-app explanation if missing.
+- **Casting and transcoding** use `ffmpeg` and `ffprobe`. On Windows x64, `download-ffmpeg.ps1` verifies the archive checksum and installs both in `target\debug\tools` and `target\release\tools`. Restart Valor after installation. On other systems install both tools on your `PATH`. Magnet streaming also uses `aria2c`.
+- **NVENC API 13.0 on Windows** can use the pinned FFmpeg 8.1.1 compatibility build. Run `.\download-ffmpeg.ps1 -Nvenc13` and add `-Force` only when replacing existing local tools. Use `.\download-ffmpeg.ps1 -Force` to return to the default build.
 - **Black video but audio works:** try a different hardware-decoding mode in Settings, and update your GPU drivers.
 
 ## 📖 Documentation

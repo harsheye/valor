@@ -519,10 +519,8 @@ pub fn backdrop() -> Color32 { Color32::from_rgba_unmultiplied(10, 2, 4, 214) }
 
 const F_TITLE: f32 = 19.0;
 const F_INPUT: f32 = 20.0;
-const F_HEAD: f32 = 17.0;
 const F_ROW: f32 = 17.0;
 const F_META: f32 = 13.5;
-const F_COUNT: f32 = 15.0;
 const F_CHIP: f32 = 15.0;
 const F_SECTION: f32 = 14.0;
 const F_FOOT: f32 = 13.0;
@@ -654,7 +652,7 @@ fn section_heading(ui: &mut Ui, label: &str, count: usize) {
     });
 }
 
-/// Kbd chip used in the header ("Ctrl" "K") and footer ("Esc").
+/// Kbd chip used in the header ("Esc") and footer ("Esc").
 fn kbd_chip(ui: &mut Ui, label: &str) {
     let font = medium(12.5);
     let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
@@ -710,8 +708,7 @@ pub fn render_search_header_input(
                     .font(regular(14.0))
                     .color(Color32::from_white_alpha(170)),
             );
-            kbd_chip(ui, "K");
-            kbd_chip(ui, "Ctrl");
+            kbd_chip(ui, "Esc");
         });
     });
 
@@ -733,14 +730,6 @@ pub fn render_search_header_input(
         Stroke::new(1.4, if focused { RED } else { PANEL_STROKE }),
         StrokeKind::Inside,
     );
-    if focused {
-        ui.painter().rect_stroke(
-            slot.expand(1.5),
-            CornerRadius::same(11),
-            Stroke::new(1.0, RED.gamma_multiply(0.5)),
-            StrokeKind::Outside,
-        );
-    }
     // Magnifier, left inside the field.
     let mag_c = pos2(slot.min.x + 26.0, slot.center().y - 1.0);
     let mag_col = if focused { RED_BRIGHT } else { Color32::WHITE };
@@ -830,9 +819,16 @@ pub fn render_search_overlay(
     textures: &mut LruTextureCache,
     action: &mut ShellAction,
 ) {
+    // Modal-gated themes (Default family + Netflix): the anchored
+    // dropdown only paints as the continuation of the centered modal
+    // card. Inline typing can no longer summon it under the titlebar.
+    if _tokens.search_dropdown_modal_gated
+        && state.active_popup != Some(crate::shell_state::ActivePopupMenu::SmallSearch)
+    {
+        return;
+    }
     let q_raw = state.search_query.trim().to_string();
-    let show_empty_examples = q_raw.is_empty() && state.search_focused;
-    if (q_raw.is_empty() && !show_empty_examples)
+    if q_raw.is_empty()
         || state.search_dropdown_dismissed
         || state.settings_modal_open
         || state.theme_modal_open
@@ -859,7 +855,7 @@ pub fn render_search_overlay(
     // Modal mode: the dropdown continues the search card directly (the
     // card's bottom corners open up and this surface takes over), so it
     // starts flush under the input. Standalone mode: anchored drop.
-    let drop_y = modal_bounds.map(|_| search_r.bottom() + 2.0)
+    let drop_y = modal_bounds.map(|_| search_r.bottom() + 18.0)
         .unwrap_or_else(|| (search_r.max.y - 8.0).min(window_rect.bottom() - 140.0));
     let max_h = (window_rect.bottom() - drop_y - 20.0).clamp(200.0, 560.0);
 
@@ -890,17 +886,7 @@ pub fn render_search_overlay(
     let series_list = std::sync::Arc::clone(&state.library_cache.series);
     let dedup_items = std::sync::Arc::clone(&state.library_cache.active_items);
 
-    let results = if q_raw.is_empty() {
-        SearchResults {
-            parsed: parse_search_query(""),
-            series: Vec::new(),
-            movies: Vec::new(),
-            videos: Vec::new(),
-            used_fallback: false,
-        }
-    } else {
-        execute_tree_search(&q_raw, &series_list, &dedup_items)
-    };
+    let results = execute_tree_search(&q_raw, &series_list, &dedup_items);
 
     if prev_q != q_raw {
         sel_idx = 0;
@@ -1005,6 +991,7 @@ pub fn render_search_overlay(
 
     let area_resp = egui::Area::new(egui::Id::new("valor_global_search_dropdown"))
         .order(egui::Order::Foreground)
+        .constrain(modal_bounds.is_none())
         .fixed_pos(Pos2::new(drop_x, drop_y))
         .show(ui.ctx(), |ui| {
             Frame::new()
@@ -1025,193 +1012,468 @@ pub fn render_search_overlay(
                         .inner_margin(egui::Margin::symmetric(22, 14))
                         .show(ui, |ui| {
                             ui.set_width(drop_w - 44.0);
-                            if q_raw.is_empty() {
-                                // In modal mode the card header already says
-                                // "Search your library" — don't repeat it.
-                                if modal_bounds.is_none() {
-                                    ui.label(
-                                        RichText::new("Search your library")
-                                            .font(semi_bold(F_TITLE))
-                                            .color(Color32::WHITE),
+                            if results.used_fallback {
+                                ui.label(
+                                    RichText::new("No word-start matches — showing substring matches")
+                                        .font(regular(12.5))
+                                        .color(RED_BRIGHT),
+                                );
+                                ui.add_space(10.0);
+                            }
+
+
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                let chips = [
+                                    (SearchFilterTab::All, format!("All ({total_count})")),
+                                    (SearchFilterTab::Series, format!("Series ({s_count})")),
+                                    (SearchFilterTab::Movies, format!("Movies ({m_count})")),
+                                    (SearchFilterTab::Videos, format!("Videos ({v_count})")),
+                                ];
+                                let mut chip_slots: Vec<(SearchFilterTab, String, Rect, egui::Response, bool)> = Vec::with_capacity(chips.len());
+                                let mut chip_active_rect = None;
+                                for (tab, lbl) in chips {
+                                    let active = filter_tab == tab;
+                                    let font = if active { semi_bold(F_CHIP) } else { medium(F_CHIP) };
+                                    let galley = ui.painter().layout_no_wrap(
+                                        lbl.clone(),
+                                        font.clone(),
+                                        Color32::WHITE,
                                     );
-                                    ui.add_space(8.0);
-                                }
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                                    ui.label(
-                                        RichText::new("Try:")
-                                            .font(regular(13.5))
-                                            .color(Color32::from_white_alpha(150)),
-                                    );
-                                    for ex in ["the", "s1e1", "ep 12", "season 1"] {
-                                        let font = medium(13.5);
-                                        let g = ui.painter().layout_no_wrap(ex.to_string(), font.clone(), Color32::WHITE);
-                                        let (r, resp) = ui.allocate_exact_size(
-                                            vec2(g.size().x + 22.0, 30.0),
-                                            Sense::click(),
-                                        );
-                                        if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                        }
-                                        ui.painter().rect(
-                                            r,
-                                            CornerRadius::same(15),
-                                            if resp.hovered() { HOVER_BG } else { CHIP_BG },
-                                            Stroke::new(1.0, CHIP_STROKE),
-                                            StrokeKind::Inside,
-                                        );
-                                        ui.painter().text(
-                                            r.center(),
-                                            Align2::CENTER_CENTER,
-                                            ex,
-                                            font,
-                                            Color32::WHITE,
-                                        );
-                                        if resp.clicked() {
-                                            state.search_query = ex.to_string();
-                                            state.search_dropdown_dismissed = false;
-                                        }
+                                    let w = galley.size().x + 30.0;
+                                    let (r, resp) =
+                                        ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                                    if resp.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                     }
-                                });
-                            } else {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("Search results for “{q_raw}”"))
-                                            .font(semi_bold(F_HEAD))
-                                            .color(Color32::WHITE),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{total_count} result{}",
-                                                if total_count == 1 { "" } else { "s" }
-                                            ))
-                                            .font(regular(F_COUNT))
-                                            .color(Color32::from_white_alpha(170)),
-                                        );
-                                    });
-                                });
-
-                                if results.used_fallback {
-                                    ui.add_space(4.0);
-                                    ui.label(
-                                        RichText::new("No word-start matches — showing substring matches")
-                                            .font(regular(12.5))
-                                            .color(RED_BRIGHT),
+                                    if active {
+                                        chip_active_rect = Some(r);
+                                    }
+                                    chip_slots.push((tab, lbl, r, resp, active));
+                                }
+                                if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
+                                    ui,
+                                    egui::Id::new("valor_search_chip_glide"),
+                                    Some(filter_tab),
+                                    chip_active_rect,
+                                    state.settings_reduce_motion,
+                                ) {
+                                    ui.painter().rect(
+                                        glide_r,
+                                        CornerRadius::same(17),
+                                        RED,
+                                        Stroke::new(1.0, RED),
+                                        StrokeKind::Inside,
                                     );
                                 }
-
-                                ui.add_space(12.0);
-
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                                    let chips = [
-                                        (SearchFilterTab::All, format!("All ({total_count})")),
-                                        (SearchFilterTab::Series, format!("Series ({s_count})")),
-                                        (SearchFilterTab::Movies, format!("Movies ({m_count})")),
-                                        (SearchFilterTab::Videos, format!("Videos ({v_count})")),
-                                    ];
-                                    for (tab, lbl) in chips {
-                                        let active = filter_tab == tab;
-                                        let font = if active { semi_bold(F_CHIP) } else { medium(F_CHIP) };
-                                        let galley = ui.painter().layout_no_wrap(
-                                            lbl.clone(),
-                                            font.clone(),
-                                            Color32::WHITE,
-                                        );
-                                        let w = galley.size().x + 30.0;
-                                        let (r, resp) =
-                                            ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
-                                        if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                        }
-                                        let fill = if active {
-                                            RED
-                                        } else if resp.hovered() {
-                                            HOVER_BG
-                                        } else {
-                                            CHIP_BG
-                                        };
-                                        let fg = if active {
-                                            Color32::WHITE
-                                        } else {
-                                            Color32::from_white_alpha(210)
-                                        };
+                                for (tab, lbl, r, resp, active) in chip_slots {
+                                    let fill = if resp.hovered() && !active {
+                                        HOVER_BG
+                                    } else {
+                                        CHIP_BG
+                                    };
+                                    let fg = if active {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_white_alpha(210)
+                                    };
+                                    let font = if active { semi_bold(F_CHIP) } else { medium(F_CHIP) };
+                                    if !active {
                                         ui.painter().rect(
                                             r,
                                             CornerRadius::same(17),
                                             fill,
-                                            Stroke::new(
-                                                1.0,
-                                                if active { RED } else { CHIP_STROKE },
-                                            ),
+                                            Stroke::new(1.0, CHIP_STROKE),
                                             StrokeKind::Inside,
                                         );
-                                        ui.painter().text(
-                                            r.center(),
-                                            Align2::CENTER_CENTER,
-                                            &lbl,
-                                            font,
-                                            fg,
-                                        );
-                                        if resp.clicked() {
-                                            filter_tab = tab;
-                                            sel_idx = 0;
-                                        }
                                     }
-                                });
-                            }
+                                    ui.painter().text(
+                                        r.center(),
+                                        Align2::CENTER_CENTER,
+                                        &lbl,
+                                        font,
+                                        fg,
+                                    );
+                                    if resp.clicked() {
+                                        filter_tab = tab;
+                                        sel_idx = 0;
+                                    }
+                                }
+                            });
                         });
 
-                    if !q_raw.is_empty() {
-                        ui.add_space(14.0);
-                        ui.painter().hline(
-                            ui.available_rect_before_wrap().x_range(),
-                            ui.cursor().top(),
-                            Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
-                        );
+                    ui.painter().hline(
+                        ui.available_rect_before_wrap().x_range(),
+                        ui.cursor().top(),
+                        Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
+                    );
 
-                        let body_max_h = (max_h - 150.0).max(120.0);
-                        let row_h = if compact { 44.0 } else { 64.0 };
-                        let ep_h = if compact { 36.0 } else { 44.0 };
-                        let mut row_counter = 0usize;
+                    let body_max_h = (max_h - 150.0).max(120.0);
+                    let row_h = if compact { 44.0 } else { 64.0 };
+                    let ep_h = if compact { 36.0 } else { 44.0 };
+                    let mut row_counter = 0usize;
 
-                        egui::ScrollArea::vertical()
-                            .id_salt("valor_search_tree_scroll")
-                            .max_height(body_max_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                Frame::new()
-                                    .inner_margin(egui::Margin::symmetric(22, 12))
-                                    .show(ui, |ui| {
-                                        ui.set_width(drop_w - 44.0);
-                                        if total_count == 0 {
-                                            ui.add_space(16.0);
-                                            ui.vertical_centered(|ui| {
-                                                ui.label(
-                                                    RichText::new("No matching media found")
-                                                        .font(regular(15.0))
-                                                        .color(Color32::from_white_alpha(170)),
+                    egui::ScrollArea::vertical()
+                        .id_salt("valor_search_tree_scroll")
+                        .max_height(body_max_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            Frame::new()
+                                .inner_margin(egui::Margin::symmetric(22, 12))
+                                .show(ui, |ui| {
+                                    ui.set_width(drop_w - 44.0);
+                                    if total_count == 0 {
+                                        ui.add_space(16.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new("No matching media found")
+                                                    .font(regular(15.0))
+                                                    .color(Color32::from_white_alpha(170)),
+                                            );
+                                        });
+                                        ui.add_space(16.0);
+                                        return;
+                                    }
+
+                                    if matches!(
+                                        filter_tab,
+                                        SearchFilterTab::All | SearchFilterTab::Series
+                                    ) && !results.series.is_empty()
+                                    {
+                                        section_heading(ui, "SERIES", s_count);
+                                        ui.add_space(10.0);
+
+                                        for ms in &results.series {
+                                            let cur_idx = row_counter;
+                                            row_counter += 1;
+                                            let is_sel = cur_idx == sel_idx;
+                                            let is_exp = expanded.contains(&ms.card.series_key);
+
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), row_h),
+                                                Sense::click(),
+                                            );
+                                            if resp.hovered() {
+                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            }
+
+                                            row_paint(ui.painter(), r, is_sel, resp.hovered());
+
+                                            let arrow_c = pos2(r.min.x + 22.0, r.center().y);
+                                            paint_chevron(
+                                                ui.painter(),
+                                                arrow_c,
+                                                is_exp,
+                                                if is_exp {
+                                                    RED_BRIGHT
+                                                } else {
+                                                    Color32::from_white_alpha(190)
+                                                },
+                                            );
+                                            let arrow_r = Rect::from_center_size(arrow_c, vec2(28.0, 28.0));
+
+                                            // Wide 16:9 backdrop thumb (reference rows are ~76×44).
+                                            let thumb_w = if compact { 58.0 } else { 82.0 };
+                                            let thumb_h = thumb_w * 9.0 / 16.0;
+                                            let thumb_r = Rect::from_min_size(
+                                                pos2(arrow_r.max.x + 8.0, r.center().y - thumb_h * 0.5),
+                                                vec2(thumb_w, thumb_h),
+                                            );
+                                            let thumb_fp = ms.episodes.first().map(|e| e.item.fingerprint.clone())
+                                                .unwrap_or_else(|| ms.card.primary_fingerprint.clone());
+                                            paint_thumb(ui, thumb_r, &thumb_fp, &ms.card.title, textures);
+
+                                            let title_x = thumb_r.max.x + 16.0;
+
+                                            // Right meta block: watched counter on top,
+                                            // progress track beneath (series rows only).
+                                            let meta_txt = if ms.matched_by_episode {
+                                                format!(
+                                                    "{} matching episode{}",
+                                                    ms.episodes.len(),
+                                                    if ms.episodes.len() == 1 { "" } else { "s" }
+                                                )
+                                            } else {
+                                                fmt_watched_meta(ms.card.watched_count, ms.card.episode_count)
+                                            };
+                                            let meta_font = regular(F_META);
+                                            let meta_galley = ui.painter().layout_no_wrap(
+                                                meta_txt.clone(),
+                                                meta_font.clone(),
+                                                Color32::WHITE,
+                                            );
+                                            let meta_w = meta_galley.size().x;
+                                            let prog_frac = if ms.card.episode_count > 0 {
+                                                (ms.card.progress).clamp(0.0, 1.0)
+                                            } else {
+                                                0.0
+                                            };
+                                            let meta_cy = if ms.matched_by_episode {
+                                                r.center().y
+                                            } else {
+                                                r.center().y - 9.0
+                                            };
+                                            ui.painter().galley(
+                                                pos2(r.max.x - 18.0 - meta_w, meta_cy - meta_galley.size().y * 0.5),
+                                                meta_galley,
+                                                Color32::WHITE,
+                                            );
+                                            if !ms.matched_by_episode {
+                                                let bar_w = meta_w.max(150.0);
+                                                let bar_r = Rect::from_min_size(
+                                                    pos2(r.max.x - 18.0 - bar_w, meta_cy + 12.0),
+                                                    vec2(bar_w, 5.0),
                                                 );
-                                            });
-                                            ui.add_space(16.0);
-                                            return;
+                                                ui.painter().rect_filled(
+                                                    bar_r,
+                                                    CornerRadius::same(3),
+                                                    TRACK,
+                                                );
+                                                if prog_frac > 0.005 {
+                                                    let fill_r = Rect::from_min_size(
+                                                        bar_r.min,
+                                                        vec2(bar_r.width() * prog_frac, 5.0),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        fill_r,
+                                                        CornerRadius::same(3),
+                                                        RED,
+                                                    );
+                                                }
+                                            }
+
+                                            let title_job = build_highlighted_job(
+                                                &ms.card.title,
+                                                &ms.title_highlights,
+                                                semi_bold(F_ROW),
+                                                Color32::WHITE,
+                                                RED_BRIGHT,
+                                            );
+                                            let title_galley = ui.painter().layout_job(title_job);
+                                            ui.painter().galley(
+                                                pos2(title_x, r.center().y - title_galley.size().y * 0.5),
+                                                title_galley,
+                                                Color32::WHITE,
+                                            );
+
+                                            if resp.clicked() {
+                                                let clicked_arrow = resp
+                                                    .interact_pointer_pos()
+                                                    .map(|p| arrow_r.expand(6.0).contains(p))
+                                                    .unwrap_or(false);
+                                                if clicked_arrow {
+                                                    if is_exp {
+                                                        expanded.remove(&ms.card.series_key);
+                                                    } else {
+                                                        expanded.insert(ms.card.series_key.clone());
+                                                    }
+                                                } else {
+                                                    state.selected_nav = NavItem::Library;
+                                                    state.selected_folder = None;
+                                                    state.selected_series = Some(ms.card.series_key.clone());
+                                                    state.search_dropdown_dismissed = true;
+                                                    *action = ShellAction::SelectNav(NavItem::Library);
+                                                }
+                                            }
+
+                                            if is_exp {
+                                                let mut last_season: Option<u32> = None;
+                                                for ep in &ms.episodes {
+                                                    if last_season != Some(ep.season) {
+                                                        last_season = Some(ep.season);
+                                                        ui.add_space(4.0);
+                                                        let sr = ui
+                                                            .allocate_exact_size(
+                                                                vec2(ui.available_width(), 20.0),
+                                                                Sense::hover(),
+                                                            )
+                                                            .0;
+                                                        ui.painter().line_segment(
+                                                            [
+                                                                pos2(sr.min.x + 24.0, sr.top()),
+                                                                pos2(sr.min.x + 24.0, sr.bottom()),
+                                                            ],
+                                                            Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
+                                                        );
+                                                        ui.painter().text(
+                                                            pos2(sr.min.x + 38.0, sr.center().y),
+                                                            Align2::LEFT_CENTER,
+                                                            format!("Season {}", ep.season),
+                                                            regular(12.5),
+                                                            Color32::from_white_alpha(150),
+                                                        );
+                                                    }
+
+                                                    let ep_idx = row_counter;
+                                                    row_counter += 1;
+                                                    let ep_sel = ep_idx == sel_idx;
+
+                                                    let (er, e_resp) = ui.allocate_exact_size(
+                                                        vec2(ui.available_width(), ep_h),
+                                                        Sense::click(),
+                                                    );
+                                                    if e_resp.hovered() {
+                                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                                    }
+                                                    let tree_x = er.min.x + 24.0;
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            pos2(tree_x, er.top()),
+                                                            pos2(tree_x, er.bottom()),
+                                                        ],
+                                                        Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [
+                                                            pos2(tree_x, er.center().y),
+                                                            pos2(tree_x + 12.0, er.center().y),
+                                                        ],
+                                                        Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
+                                                    );
+
+                                                    let card_r = Rect::from_min_max(
+                                                        pos2(tree_x + 14.0, er.top() + 2.0),
+                                                        pos2(er.max.x, er.bottom() - 2.0),
+                                                    );
+                                                    if ep_sel || e_resp.hovered() {
+                                                        ui.painter().rect(
+                                                            card_r,
+                                                            CornerRadius::same(7),
+                                                            if ep_sel { sel_bg() } else { HOVER_BG },
+                                                            if ep_sel {
+                                                                Stroke::new(1.2, RED)
+                                                            } else {
+                                                                Stroke::NONE
+                                                            },
+                                                            StrokeKind::Inside,
+                                                        );
+                                                    }
+
+                                                    let enum_txt = format!("E{}", ep.episode);
+                                                    ui.painter().text(
+                                                        pos2(card_r.min.x + 10.0, card_r.center().y),
+                                                        Align2::LEFT_CENTER,
+                                                        &enum_txt,
+                                                        FontId::new(12.5, FontFamily::Name("JetBrainsMono".into())),
+                                                        RED_BRIGHT,
+                                                    );
+
+                                                    let ep_title_job = build_highlighted_job(
+                                                        &ep.item.title,
+                                                        &ep.highlights,
+                                                        regular(F_EP),
+                                                        Color32::WHITE,
+                                                        RED_BRIGHT,
+                                                    );
+                                                    let ep_galley = ui.painter().layout_job(ep_title_job);
+                                                    ui.painter().galley(
+                                                        pos2(
+                                                            card_r.min.x + 52.0,
+                                                            card_r.center().y - ep_galley.size().y * 0.5,
+                                                        ),
+                                                        ep_galley,
+                                                        Color32::WHITE,
+                                                    );
+
+                                                    let rt = fmt_runtime(ep.item.duration);
+                                                    let pos_entry = positions.get(&ep.item.fingerprint);
+                                                    let dur = ep.item.duration.max(
+                                                        pos_entry.map(|p| p.duration_secs).unwrap_or(0.0),
+                                                    );
+                                                    let watched = pos_entry
+                                                        .map(|p| {
+                                                            p.completed
+                                                                || (dur > 1.0 && p.position_secs / dur >= 0.95)
+                                                        })
+                                                        .unwrap_or(false)
+                                                        || history
+                                                            .iter()
+                                                            .any(|h| {
+                                                                h.current_item_fingerprint
+                                                                    == ep.item.fingerprint
+                                                                    && h.progress_ratio >= 0.95
+                                                            });
+                                                    let ratio = pos_entry
+                                                        .and_then(|p| {
+                                                            if dur > 1.0 && p.position_secs > 1.0 {
+                                                                Some((p.position_secs / dur).clamp(0.0, 1.0))
+                                                            } else {
+                                                                None
+                                                            }
+                                                        })
+                                                        .unwrap_or(0.0);
+
+                                                    let right_x = card_r.max.x - 12.0;
+                                                    if watched {
+                                                        ui.painter().text(
+                                                            pos2(right_x, card_r.center().y),
+                                                            Align2::RIGHT_CENTER,
+                                                            format!("{rt}  ✓"),
+                                                            regular(12.5),
+                                                            SUCCESS_GREEN,
+                                                        );
+                                                    } else if ratio > 0.01 {
+                                                        ui.painter().text(
+                                                            pos2(right_x - 48.0, card_r.center().y),
+                                                            Align2::RIGHT_CENTER,
+                                                            &rt,
+                                                            regular(12.5),
+                                                            Color32::from_white_alpha(170),
+                                                        );
+                                                        let bar_r = Rect::from_min_size(
+                                                            pos2(right_x - 42.0, card_r.center().y - 2.0),
+                                                            vec2(42.0, 4.0),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            bar_r,
+                                                            CornerRadius::same(2),
+                                                            TRACK,
+                                                        );
+                                                        let fill_r = Rect::from_min_size(
+                                                            bar_r.min,
+                                                            vec2(bar_r.width() * ratio as f32, 4.0),
+                                                        );
+                                                        ui.painter().rect_filled(
+                                                            fill_r,
+                                                            CornerRadius::same(2),
+                                                            RED,
+                                                        );
+                                                    } else {
+                                                        ui.painter().text(
+                                                            pos2(right_x, card_r.center().y),
+                                                            Align2::RIGHT_CENTER,
+                                                            &rt,
+                                                            regular(12.5),
+                                                            Color32::from_white_alpha(170),
+                                                        );
+                                                    }
+
+                                                    if e_resp.clicked() {
+                                                        state.search_dropdown_dismissed = true;
+                                                        *action = ShellAction::PlayMedia(
+                                                            PathBuf::from(&ep.item.file_path),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            ui.add_space(6.0);
                                         }
+                                    }
 
-                                        if matches!(
-                                            filter_tab,
-                                            SearchFilterTab::All | SearchFilterTab::Series
-                                        ) && !results.series.is_empty()
-                                        {
-                                            section_heading(ui, "SERIES", s_count);
+                                    let mut render_flat_group =
+                                        |heading: &str,
+                                         items: &[MatchedItem<'_>],
+                                         textures: &mut LruTextureCache| {
+                                            if items.is_empty() {
+                                                return;
+                                            }
+                                            ui.add_space(14.0);
+                                            section_heading(ui, heading, items.len());
                                             ui.add_space(10.0);
-
-                                            for ms in &results.series {
+                                            for mi in items {
                                                 let cur_idx = row_counter;
                                                 row_counter += 1;
                                                 let is_sel = cur_idx == sel_idx;
-                                                let is_exp = expanded.contains(&ms.card.series_key);
-
                                                 let (r, resp) = ui.allocate_exact_size(
                                                     vec2(ui.available_width(), row_h),
                                                     Sense::click(),
@@ -1219,467 +1481,160 @@ pub fn render_search_overlay(
                                                 if resp.hovered() {
                                                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                                 }
-
                                                 row_paint(ui.painter(), r, is_sel, resp.hovered());
-
-                                                let arrow_c = pos2(r.min.x + 22.0, r.center().y);
-                                                paint_chevron(
-                                                    ui.painter(),
-                                                    arrow_c,
-                                                    is_exp,
-                                                    if is_exp {
-                                                        RED_BRIGHT
-                                                    } else {
-                                                        Color32::from_white_alpha(190)
-                                                    },
-                                                );
-                                                let arrow_r = Rect::from_center_size(arrow_c, vec2(28.0, 28.0));
-
-                                                // Wide 16:9 backdrop thumb (reference rows are ~76×44).
+                                                // Movies/Videos: thumb starts near the
+                                                // row's left edge (no chevron column).
                                                 let thumb_w = if compact { 58.0 } else { 82.0 };
                                                 let thumb_h = thumb_w * 9.0 / 16.0;
                                                 let thumb_r = Rect::from_min_size(
-                                                    pos2(arrow_r.max.x + 8.0, r.center().y - thumb_h * 0.5),
+                                                    pos2(r.min.x + 14.0, r.center().y - thumb_h * 0.5),
                                                     vec2(thumb_w, thumb_h),
                                                 );
-                                                let thumb_fp = ms.episodes.first().map(|e| e.item.fingerprint.clone())
-                                                    .unwrap_or_else(|| ms.card.primary_fingerprint.clone());
-                                                paint_thumb(ui, thumb_r, &thumb_fp, &ms.card.title, textures);
-
-                                                let title_x = thumb_r.max.x + 16.0;
-
-                                                // Right meta block: watched counter on top,
-                                                // progress track beneath (series rows only).
-                                                let meta_txt = if ms.matched_by_episode {
-                                                    format!(
-                                                        "{} matching episode{}",
-                                                        ms.episodes.len(),
-                                                        if ms.episodes.len() == 1 { "" } else { "s" }
-                                                    )
-                                                } else {
-                                                    fmt_watched_meta(ms.card.watched_count, ms.card.episode_count)
-                                                };
-                                                let meta_font = regular(F_META);
-                                                let meta_galley = ui.painter().layout_no_wrap(
-                                                    meta_txt.clone(),
-                                                    meta_font.clone(),
-                                                    Color32::WHITE,
-                                                );
-                                                let meta_w = meta_galley.size().x;
-                                                let prog_frac = if ms.card.episode_count > 0 {
-                                                    (ms.card.progress).clamp(0.0, 1.0)
-                                                } else {
-                                                    0.0
-                                                };
-                                                let meta_cy = if ms.matched_by_episode {
-                                                    r.center().y
-                                                } else {
-                                                    r.center().y - 9.0
-                                                };
-                                                ui.painter().galley(
-                                                    pos2(r.max.x - 18.0 - meta_w, meta_cy - meta_galley.size().y * 0.5),
-                                                    meta_galley,
-                                                    Color32::WHITE,
-                                                );
-                                                if !ms.matched_by_episode {
-                                                    let bar_w = meta_w.max(150.0);
-                                                    let bar_r = Rect::from_min_size(
-                                                        pos2(r.max.x - 18.0 - bar_w, meta_cy + 12.0),
-                                                        vec2(bar_w, 5.0),
-                                                    );
-                                                    ui.painter().rect_filled(
-                                                        bar_r,
-                                                        CornerRadius::same(3),
-                                                        TRACK,
-                                                    );
-                                                    if prog_frac > 0.005 {
-                                                        let fill_r = Rect::from_min_size(
-                                                            bar_r.min,
-                                                            vec2(bar_r.width() * prog_frac, 5.0),
-                                                        );
-                                                        ui.painter().rect_filled(
-                                                            fill_r,
-                                                            CornerRadius::same(3),
-                                                            RED,
-                                                        );
-                                                    }
-                                                }
+                                                paint_thumb(ui, thumb_r, &mi.item.fingerprint, &mi.item.title, textures);
 
                                                 let title_job = build_highlighted_job(
-                                                    &ms.card.title,
-                                                    &ms.title_highlights,
+                                                    &mi.item.title,
+                                                    &mi.highlights,
                                                     semi_bold(F_ROW),
                                                     Color32::WHITE,
                                                     RED_BRIGHT,
                                                 );
                                                 let title_galley = ui.painter().layout_job(title_job);
                                                 ui.painter().galley(
-                                                    pos2(title_x, r.center().y - title_galley.size().y * 0.5),
+                                                    pos2(
+                                                        thumb_r.max.x + 16.0,
+                                                        r.center().y - title_galley.size().y * 0.5,
+                                                    ),
                                                     title_galley,
                                                     Color32::WHITE,
                                                 );
 
+                                                let rt = fmt_runtime(mi.item.duration);
+                                                ui.painter().text(
+                                                    pos2(r.max.x - 18.0, r.center().y),
+                                                    Align2::RIGHT_CENTER,
+                                                    &rt,
+                                                    regular(F_META),
+                                                    Color32::from_white_alpha(190),
+                                                );
+
                                                 if resp.clicked() {
-                                                    let clicked_arrow = resp
-                                                        .interact_pointer_pos()
-                                                        .map(|p| arrow_r.expand(6.0).contains(p))
-                                                        .unwrap_or(false);
-                                                    if clicked_arrow {
-                                                        if is_exp {
-                                                            expanded.remove(&ms.card.series_key);
-                                                        } else {
-                                                            expanded.insert(ms.card.series_key.clone());
-                                                        }
-                                                    } else {
-                                                        state.selected_nav = NavItem::Library;
-                                                        state.selected_folder = None;
-                                                        state.selected_series = Some(ms.card.series_key.clone());
-                                                        state.search_dropdown_dismissed = true;
-                                                        *action = ShellAction::SelectNav(NavItem::Library);
-                                                    }
+                                                    state.search_dropdown_dismissed = true;
+                                                    *action = ShellAction::PlayMedia(
+                                                        PathBuf::from(&mi.item.file_path),
+                                                    );
                                                 }
-
-                                                if is_exp {
-                                                    let mut last_season: Option<u32> = None;
-                                                    for ep in &ms.episodes {
-                                                        if last_season != Some(ep.season) {
-                                                            last_season = Some(ep.season);
-                                                            ui.add_space(4.0);
-                                                            let sr = ui
-                                                                .allocate_exact_size(
-                                                                    vec2(ui.available_width(), 20.0),
-                                                                    Sense::hover(),
-                                                                )
-                                                                .0;
-                                                            ui.painter().line_segment(
-                                                                [
-                                                                    pos2(sr.min.x + 24.0, sr.top()),
-                                                                    pos2(sr.min.x + 24.0, sr.bottom()),
-                                                                ],
-                                                                Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
-                                                            );
-                                                            ui.painter().text(
-                                                                pos2(sr.min.x + 38.0, sr.center().y),
-                                                                Align2::LEFT_CENTER,
-                                                                format!("Season {}", ep.season),
-                                                                regular(12.5),
-                                                                Color32::from_white_alpha(150),
-                                                            );
-                                                        }
-
-                                                        let ep_idx = row_counter;
-                                                        row_counter += 1;
-                                                        let ep_sel = ep_idx == sel_idx;
-
-                                                        let (er, e_resp) = ui.allocate_exact_size(
-                                                            vec2(ui.available_width(), ep_h),
-                                                            Sense::click(),
-                                                        );
-                                                        if e_resp.hovered() {
-                                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                                        }
-                                                        let tree_x = er.min.x + 24.0;
-                                                        ui.painter().line_segment(
-                                                            [
-                                                                pos2(tree_x, er.top()),
-                                                                pos2(tree_x, er.bottom()),
-                                                            ],
-                                                            Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
-                                                        );
-                                                        ui.painter().line_segment(
-                                                            [
-                                                                pos2(tree_x, er.center().y),
-                                                                pos2(tree_x + 12.0, er.center().y),
-                                                            ],
-                                                            Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
-                                                        );
-
-                                                        let card_r = Rect::from_min_max(
-                                                            pos2(tree_x + 14.0, er.top() + 2.0),
-                                                            pos2(er.max.x, er.bottom() - 2.0),
-                                                        );
-                                                        if ep_sel || e_resp.hovered() {
-                                                            ui.painter().rect(
-                                                                card_r,
-                                                                CornerRadius::same(7),
-                                                                if ep_sel { sel_bg() } else { HOVER_BG },
-                                                                if ep_sel {
-                                                                    Stroke::new(1.2, RED)
-                                                                } else {
-                                                                    Stroke::NONE
-                                                                },
-                                                                StrokeKind::Inside,
-                                                            );
-                                                        }
-
-                                                        let enum_txt = format!("E{}", ep.episode);
-                                                        ui.painter().text(
-                                                            pos2(card_r.min.x + 10.0, card_r.center().y),
-                                                            Align2::LEFT_CENTER,
-                                                            &enum_txt,
-                                                            FontId::new(12.5, FontFamily::Name("JetBrainsMono".into())),
-                                                            RED_BRIGHT,
-                                                        );
-
-                                                        let ep_title_job = build_highlighted_job(
-                                                            &ep.item.title,
-                                                            &ep.highlights,
-                                                            regular(F_EP),
-                                                            Color32::WHITE,
-                                                            RED_BRIGHT,
-                                                        );
-                                                        let ep_galley = ui.painter().layout_job(ep_title_job);
-                                                        ui.painter().galley(
-                                                            pos2(
-                                                                card_r.min.x + 52.0,
-                                                                card_r.center().y - ep_galley.size().y * 0.5,
-                                                            ),
-                                                            ep_galley,
-                                                            Color32::WHITE,
-                                                        );
-
-                                                        let rt = fmt_runtime(ep.item.duration);
-                                                        let pos_entry = positions.get(&ep.item.fingerprint);
-                                                        let dur = ep.item.duration.max(
-                                                            pos_entry.map(|p| p.duration_secs).unwrap_or(0.0),
-                                                        );
-                                                        let watched = pos_entry
-                                                            .map(|p| {
-                                                                p.completed
-                                                                    || (dur > 1.0 && p.position_secs / dur >= 0.95)
-                                                            })
-                                                            .unwrap_or(false)
-                                                            || history
-                                                                .iter()
-                                                                .any(|h| {
-                                                                    h.current_item_fingerprint
-                                                                        == ep.item.fingerprint
-                                                                        && h.progress_ratio >= 0.95
-                                                                });
-                                                        let ratio = pos_entry
-                                                            .and_then(|p| {
-                                                                if dur > 1.0 && p.position_secs > 1.0 {
-                                                                    Some((p.position_secs / dur).clamp(0.0, 1.0))
-                                                                } else {
-                                                                    None
-                                                                }
-                                                            })
-                                                            .unwrap_or(0.0);
-
-                                                        let right_x = card_r.max.x - 12.0;
-                                                        if watched {
-                                                            ui.painter().text(
-                                                                pos2(right_x, card_r.center().y),
-                                                                Align2::RIGHT_CENTER,
-                                                                format!("{rt}  ✓"),
-                                                                regular(12.5),
-                                                                SUCCESS_GREEN,
-                                                            );
-                                                        } else if ratio > 0.01 {
-                                                            ui.painter().text(
-                                                                pos2(right_x - 48.0, card_r.center().y),
-                                                                Align2::RIGHT_CENTER,
-                                                                &rt,
-                                                                regular(12.5),
-                                                                Color32::from_white_alpha(170),
-                                                            );
-                                                            let bar_r = Rect::from_min_size(
-                                                                pos2(right_x - 42.0, card_r.center().y - 2.0),
-                                                                vec2(42.0, 4.0),
-                                                            );
-                                                            ui.painter().rect_filled(
-                                                                bar_r,
-                                                                CornerRadius::same(2),
-                                                                TRACK,
-                                                            );
-                                                            let fill_r = Rect::from_min_size(
-                                                                bar_r.min,
-                                                                vec2(bar_r.width() * ratio as f32, 4.0),
-                                                            );
-                                                            ui.painter().rect_filled(
-                                                                fill_r,
-                                                                CornerRadius::same(2),
-                                                                RED,
-                                                            );
-                                                        } else {
-                                                            ui.painter().text(
-                                                                pos2(right_x, card_r.center().y),
-                                                                Align2::RIGHT_CENTER,
-                                                                &rt,
-                                                                regular(12.5),
-                                                                Color32::from_white_alpha(170),
-                                                            );
-                                                        }
-
-                                                        if e_resp.clicked() {
-                                                            state.search_dropdown_dismissed = true;
-                                                            *action = ShellAction::PlayMedia(
-                                                                PathBuf::from(&ep.item.file_path),
-                                                            );
-                                                        }
-                                                    }
-                                                }
-                                                ui.add_space(6.0);
+                                                ui.add_space(8.0);
                                             }
+                                        };
+
+                                    if matches!(
+                                        filter_tab,
+                                        SearchFilterTab::All | SearchFilterTab::Movies
+                                    ) {
+                                        render_flat_group("MOVIES", &results.movies, textures);
+                                    }
+                                    if matches!(
+                                        filter_tab,
+                                        SearchFilterTab::All | SearchFilterTab::Videos
+                                    ) {
+                                        render_flat_group("VIDEOS", &results.videos, textures);
+                                    }
+                                });
+                        });
+
+                    ui.painter().hline(
+                        ui.available_rect_before_wrap().x_range(),
+                        ui.cursor().top(),
+                        Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
+                    );
+
+                    Frame::new()
+                        .inner_margin(egui::Margin::symmetric(22, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(drop_w - 44.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let hint_font = regular(F_FOOT);
+                                let hint_col = Color32::from_white_alpha(170);
+                                // ↑↓ move Enter open ←→ expand [Esc] close
+                                ui.label(RichText::new("↑↓").font(hint_font.clone()).color(Color32::WHITE));
+                                ui.label(RichText::new("move").font(hint_font.clone()).color(hint_col));
+                                ui.label(RichText::new("Enter").font(hint_font.clone()).color(Color32::WHITE));
+                                ui.label(RichText::new("open").font(hint_font.clone()).color(hint_col));
+                                ui.label(RichText::new("←→").font(hint_font.clone()).color(Color32::WHITE));
+                                ui.label(RichText::new("expand").font(hint_font.clone()).color(hint_col));
+                                kbd_chip(ui, "Esc");
+                                ui.label(RichText::new("close").font(hint_font).color(hint_col));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    let mut mode_slots: Vec<(bool, Rect, egui::Response, bool)> = Vec::with_capacity(2);
+                                    let mut mode_active_rect = None;
+                                    for (is_c, _lbl) in [(true, "Compact"), (false, "Comfortable")] {
+                                        let act = compact == is_c;
+                                        let font = if act { semi_bold(F_FOOT) } else { medium(F_FOOT) };
+                                        let g = ui.painter().layout_no_wrap(_lbl.to_string(), font.clone(), Color32::WHITE);
+                                        let w = g.size().x + 42.0;
+                                        let (r, resp) =
+                                            ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+                                        if resp.hovered() {
+                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                         }
-
-                                        let mut render_flat_group =
-                                            |heading: &str,
-                                             items: &[MatchedItem<'_>],
-                                             textures: &mut LruTextureCache| {
-                                                if items.is_empty() {
-                                                    return;
-                                                }
-                                                ui.add_space(14.0);
-                                                section_heading(ui, heading, items.len());
-                                                ui.add_space(10.0);
-                                                for mi in items {
-                                                    let cur_idx = row_counter;
-                                                    row_counter += 1;
-                                                    let is_sel = cur_idx == sel_idx;
-                                                    let (r, resp) = ui.allocate_exact_size(
-                                                        vec2(ui.available_width(), row_h),
-                                                        Sense::click(),
-                                                    );
-                                                    if resp.hovered() {
-                                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                                    }
-                                                    row_paint(ui.painter(), r, is_sel, resp.hovered());
-                                                    // Movies/Videos: thumb starts near the
-                                                    // row's left edge (no chevron column).
-                                                    let thumb_w = if compact { 58.0 } else { 82.0 };
-                                                    let thumb_h = thumb_w * 9.0 / 16.0;
-                                                    let thumb_r = Rect::from_min_size(
-                                                        pos2(r.min.x + 14.0, r.center().y - thumb_h * 0.5),
-                                                        vec2(thumb_w, thumb_h),
-                                                    );
-                                                    paint_thumb(ui, thumb_r, &mi.item.fingerprint, &mi.item.title, textures);
-
-                                                    let title_job = build_highlighted_job(
-                                                        &mi.item.title,
-                                                        &mi.highlights,
-                                                        semi_bold(F_ROW),
-                                                        Color32::WHITE,
-                                                        RED_BRIGHT,
-                                                    );
-                                                    let title_galley = ui.painter().layout_job(title_job);
-                                                    ui.painter().galley(
-                                                        pos2(
-                                                            thumb_r.max.x + 16.0,
-                                                            r.center().y - title_galley.size().y * 0.5,
-                                                        ),
-                                                        title_galley,
-                                                        Color32::WHITE,
-                                                    );
-
-                                                    let rt = fmt_runtime(mi.item.duration);
-                                                    ui.painter().text(
-                                                        pos2(r.max.x - 18.0, r.center().y),
-                                                        Align2::RIGHT_CENTER,
-                                                        &rt,
-                                                        regular(F_META),
-                                                        Color32::from_white_alpha(190),
-                                                    );
-
-                                                    if resp.clicked() {
-                                                        state.search_dropdown_dismissed = true;
-                                                        *action = ShellAction::PlayMedia(
-                                                            PathBuf::from(&mi.item.file_path),
-                                                        );
-                                                    }
-                                                    ui.add_space(8.0);
-                                                }
-                                            };
-
-                                        if matches!(
-                                            filter_tab,
-                                            SearchFilterTab::All | SearchFilterTab::Movies
-                                        ) {
-                                            render_flat_group("MOVIES", &results.movies, textures);
+                                        if act {
+                                            mode_active_rect = Some(r);
                                         }
-                                        if matches!(
-                                            filter_tab,
-                                            SearchFilterTab::All | SearchFilterTab::Videos
-                                        ) {
-                                            render_flat_group("VIDEOS", &results.videos, textures);
-                                        }
-                                    });
-                            });
-
-                        ui.painter().hline(
-                            ui.available_rect_before_wrap().x_range(),
-                            ui.cursor().top(),
-                            Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
-                        );
-
-                        Frame::new()
-                            .inner_margin(egui::Margin::symmetric(22, 12))
-                            .show(ui, |ui| {
-                                ui.set_width(drop_w - 44.0);
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 10.0;
-                                    let hint_font = regular(F_FOOT);
-                                    let hint_col = Color32::from_white_alpha(170);
-                                    // ↑↓ move → open ←→ expand [Esc] close
-                                    ui.label(RichText::new("↑↓").font(hint_font.clone()).color(Color32::WHITE));
-                                    ui.label(RichText::new("move").font(hint_font.clone()).color(hint_col));
-                                    ui.label(RichText::new("→").font(hint_font.clone()).color(Color32::WHITE));
-                                    ui.label(RichText::new("open").font(hint_font.clone()).color(hint_col));
-                                    ui.label(RichText::new("←→").font(hint_font.clone()).color(Color32::WHITE));
-                                    ui.label(RichText::new("expand").font(hint_font.clone()).color(hint_col));
-                                    kbd_chip(ui, "Esc");
-                                    ui.label(RichText::new("close").font(hint_font).color(hint_col));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.spacing_mut().item_spacing.x = 8.0;
-                                        for (is_c, lbl) in [(true, "Compact"), (false, "Comfortable")] {
-                                            let act = compact == is_c;
-                                            let font = if act { semi_bold(F_FOOT) } else { medium(F_FOOT) };
-                                            let g = ui.painter().layout_no_wrap(lbl.to_string(), font.clone(), Color32::WHITE);
-                                            let w = g.size().x + 42.0;
-                                            let (r, resp) =
-                                                ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
-                                            if resp.hovered() {
-                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                            }
+                                        mode_slots.push((is_c, r, resp, act));
+                                    }
+                                    if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
+                                        ui,
+                                        egui::Id::new("valor_search_density_glide"),
+                                        Some(compact),
+                                        mode_active_rect,
+                                        state.settings_reduce_motion,
+                                    ) {
+                                        ui.painter().rect(
+                                            glide_r,
+                                            CornerRadius::same(8),
+                                            RED,
+                                            Stroke::new(1.0, RED),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                    for (is_c, lbl) in [(true, "Compact"), (false, "Comfortable")] {
+                                        let (r, resp, act) = mode_slots.iter()
+                                            .find(|(c, _, _, _)| *c == is_c)
+                                            .map(|(_, r, resp, act)| (*r, resp.clone(), *act))
+                                            .unwrap();
+                                        let font = if act { semi_bold(F_FOOT) } else { medium(F_FOOT) };
+                                        if !act {
                                             ui.painter().rect(
                                                 r,
                                                 CornerRadius::same(8),
-                                                if act {
-                                                    RED
-                                                } else if resp.hovered() {
-                                                    HOVER_BG
-                                                } else {
-                                                    CHIP_BG
-                                                },
-                                                Stroke::new(1.0, if act { RED } else { CHIP_STROKE }),
+                                                if resp.hovered() { HOVER_BG } else { CHIP_BG },
+                                                Stroke::new(1.0, CHIP_STROKE),
                                                 StrokeKind::Inside,
                                             );
-                                            let fg = if act {
-                                                Color32::WHITE
-                                            } else {
-                                                Color32::from_white_alpha(210)
-                                            };
-                                            paint_lines(ui.painter(), pos2(r.min.x + 18.0, r.center().y), fg);
-                                            ui.painter().text(
-                                                pos2(r.min.x + 30.0, r.center().y),
-                                                Align2::LEFT_CENTER,
-                                                lbl,
-                                                font,
-                                                fg,
-                                            );
-                                            if resp.clicked() {
-                                                compact = is_c;
-                                            }
                                         }
-                                        ui.label(
-                                            RichText::new(format!("{} rows shown", flat_rows.len()))
-                                                .font(regular(F_FOOT))
-                                                .color(Color32::from_white_alpha(170)),
+                                        let fg = if act {
+                                            Color32::WHITE
+                                        } else {
+                                            Color32::from_white_alpha(210)
+                                        };
+                                        paint_lines(ui.painter(), pos2(r.min.x + 18.0, r.center().y), fg);
+                                        ui.painter().text(
+                                            pos2(r.min.x + 30.0, r.center().y),
+                                            Align2::LEFT_CENTER,
+                                            lbl,
+                                            font,
+                                            fg,
                                         );
-                                    });
+                                        if resp.clicked() {
+                                            compact = is_c;
+                                        }
+                                    }
                                 });
                             });
-                    }
+                        });
                 });
         });
 

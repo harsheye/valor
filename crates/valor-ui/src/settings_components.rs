@@ -11,8 +11,8 @@ pub const CARD_RADIUS: u8 = 18;
 pub const CONTROL_RADIUS: u8 = 11;
 pub const TRACK_RADIUS: u8 = 12;
 pub const MIN_HIT_TARGET: f32 = 40.0;
-pub const ROW_PAD_Y: f32 = 18.0;
-pub const ROW_PAD_X: f32 = 22.0;
+pub const ROW_PAD_Y: f32 = 12.0;
+pub const ROW_PAD_X: f32 = 18.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ButtonVariant {
@@ -1000,7 +1000,7 @@ pub fn theme_card_grid(
     let cols = if avail_w >= 540.0 { 4 } else { 2 };
     let gap = 10.0_f32;
     let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-    let card_h = 72.0_f32;
+    let card_h = 60.0_f32;
 
     for (row_idx, row_chunk) in themes.chunks(cols).enumerate() {
         if row_idx > 0 {
@@ -1047,17 +1047,13 @@ pub fn theme_card_grid(
                     ui.ctx(),
                     theme.name,
                     FontId::new(13.0, FontFamily::Proportional),
-                    if active {
-                        Color32::WHITE
-                    } else {
-                        tokens.text_primary
-                    },
+                    crate::ui_kit::contrast_on_accent(theme.bg),
                     card_w - 24.0,
                 );
                 ui.painter().galley(
                     pos2(rect.left() + 12.0, rect.top() + 14.0),
                     name_g,
-                    tokens.text_primary,
+                    crate::ui_kit::contrast_on_accent(theme.bg),
                 );
 
                 let bar_rect = Rect::from_min_max(

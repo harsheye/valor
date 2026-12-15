@@ -250,20 +250,16 @@ impl<'a> PlayerController<'a> {
         });
     }
 
-    /// Netflix-style skip to an absolute position: short black fade,
-    /// jump, wait for the target to cache, resume. Prefer this over
-    /// `seek` for skip buttons / skip-intro prompts (scrubbing keeps
-    /// `seek`).
+    /// Skip to an absolute destination while keeping the last frame visible.
     pub fn skip_to(&mut self, t: f64, exact: bool) {
-        let (duration, current, token) = (self.duration, self.current_time, self.snapshot.token);
+        let (duration, token) = (self.duration, self.snapshot.token);
         let clamped = if duration > 0.0 {
             t.clamp(0.0, duration)
         } else {
             t.max(0.0)
         };
-        let forward = clamped >= current;
         self.ui_state.skip_transition =
-            Some(crate::player_ui::SkipTransitionState::new(clamped, forward));
+            Some(crate::player_ui::SkipTransitionState::new(clamped));
         self.ui_state.seek_hold = Some((clamped, std::time::Instant::now()));
         (self.command_sender)(PlayerCommand::Skip {
             token,

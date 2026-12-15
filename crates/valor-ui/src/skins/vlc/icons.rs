@@ -36,6 +36,33 @@ pub fn draw_vlc_icon(
     color: Color32,
     icon: VlcIcon,
 ) {
+    let asset = match icon {
+        VlcIcon::Play => "play",
+        VlcIcon::Pause => "pause",
+        VlcIcon::Prev => "skip-back",
+        VlcIcon::Next => "skip-forward",
+        VlcIcon::VolumeHigh => "speaker-simple-high",
+        VlcIcon::VolumeLow => "speaker-simple-low",
+        VlcIcon::VolumeMuted => "speaker-simple-slash",
+        VlcIcon::Playlist => "queue",
+        VlcIcon::Fullscreen => "corners-out",
+        VlcIcon::FullscreenExit => "corners-in",
+        VlcIcon::Subtitles => "subtitles",
+        VlcIcon::Settings => "gear-six",
+        VlcIcon::Close => "x",
+        VlcIcon::Menu => "list",
+        VlcIcon::Stop => "stop",
+        VlcIcon::Back10 => "transport.rewind_10",
+        VlcIcon::Fwd10 => "transport.forward_10",
+        VlcIcon::Loop => "repeat",
+        VlcIcon::Shuffle => "shuffle",
+        VlcIcon::Speed => "speedometer",
+
+    };
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    if crate::icons::paint_asset(painter, rect, asset, color) {
+        return;
+    }
     let r = size * 0.5;
     let stroke = Stroke::new(stroke_w, color);
 

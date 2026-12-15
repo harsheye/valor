@@ -385,10 +385,7 @@ pub struct PlayerUiState {
     pub seek_was_playing: bool,
     pub seek_hold: Option<(f64, Instant)>,
     pub resume_after_seek_at: Option<Instant>,
-    /// Netflix-style skip transition (black fade in → jump → cache →
-    /// fade out). `None` when idle. Started by `issue_skip*`, completed
-    /// by `poll_skip_transition` once the player core reports the target
-    /// cached and playback resumed.
+    /// Pending destination used to accumulate rapid relative skips.
     pub skip_transition: Option<SkipTransitionState>,
     pub bookmarks: Vec<Bookmark>,
     pub bookmark_fingerprint: Option<String>,
@@ -613,117 +610,30 @@ pub struct PlayerUiAction {
     pub report_issue: bool,
 }
 
-/// UI half of the Netflix-style skip: the black fade that wraps the jump.
-/// The player core does the pause → seek → cache → resume work; this only
-/// tracks the fade so every skin draws the same transition.
+/// Keep the destination stable during rapid skips without obscuring the video.
 #[derive(Debug, Clone)]
 pub struct SkipTransitionState {
-    pub started: Instant,
-    /// Jump committed (the core accepted the target).
-    pub target_secs: f64,
-    /// The core finished caching the target and resumed playback.
-    pub settled_at: Option<Instant>,
-    /// Forward skips fade through black; backwards ones use the same
-    /// fade (kept as a field so a skin can vary it later).
-    pub forward: bool,
+    started: Instant,
+    target_secs: f64,
 }
-
-/// Fade-in before the jump is visible (seconds).
-pub const SKIP_FADE_IN: f32 = 0.14;
-/// Hold at full black while the target caches (seconds, soft cap; the
-/// core's cache wait normally ends the hold earlier).
-pub const SKIP_HOLD: f32 = 0.24;
-/// Fade-out after resume (seconds): the new frame appears from black.
-pub const SKIP_FADE_OUT: f32 = 0.22;
-/// Safety cap: a stuck transition never covers the player forever.
-pub const SKIP_TOTAL_CAP: f32 = 7.0;
 
 impl SkipTransitionState {
-    pub fn new(target_secs: f64, forward: bool) -> Self {
-        Self {
-            started: Instant::now(),
-            target_secs,
-            settled_at: None,
-            forward,
-        }
+    pub fn new(target_secs: f64) -> Self {
+        Self { started: Instant::now(), target_secs }
     }
 
-    /// 0.0 = clear, 1.0 = fully black. Rises over `SKIP_FADE_IN`, stays
-    /// black until the core reports the target cached, then falls over
-    /// `SKIP_FADE_OUT`. Eased so it reads as a transition, not a flash.
-    pub fn black_amount(&self, now: Instant) -> f32 {
-        let t = now.saturating_duration_since(self.started).as_secs_f32();
-        if t >= SKIP_TOTAL_CAP {
-            return 0.0;
-        }
-        let fade_in = (t / SKIP_FADE_IN).clamp(0.0, 1.0);
-        let settled = match self.settled_at {
-            Some(at) => at.saturating_duration_since(self.started).as_secs_f32(),
-            None => f32::INFINITY,
-        };
-        // Hold until settled (or the hold cap), then fade out.
-        let hold_end = settled.min(t.max(SKIP_FADE_IN + SKIP_HOLD));
-        let black = if t <= hold_end {
-            fade_in
-        } else {
-            let out_t = ((t - hold_end) / SKIP_FADE_OUT).clamp(0.0, 1.0);
-            fade_in * (1.0 - out_t)
-        };
-        // Smoothstep, no harsh edges.
-        black * black * (3.0 - 2.0 * black)
-    }
-
-    pub fn finished(&self, now: Instant) -> bool {
-        match self.settled_at {
-            Some(at) => now.saturating_duration_since(at).as_secs_f32() >= SKIP_FADE_OUT
-                || now.saturating_duration_since(self.started).as_secs_f32() >= SKIP_TOTAL_CAP,
-            None => now.saturating_duration_since(self.started).as_secs_f32() >= SKIP_TOTAL_CAP,
-        }
+    fn finished(&self, now: Instant, seeking: bool) -> bool {
+        let elapsed = now.saturating_duration_since(self.started);
+        elapsed >= std::time::Duration::from_millis(if seeking { 1000 } else { 80 })
     }
 }
 
-/// Per-frame bookkeeping for the skip fade, shared by every player surface.
-/// Marks the transition settled once the core says the skip is cached and
-/// playback resumed (or the player left the transition state), and drops it
-/// after the fade-out. Returns the current black amount for painting.
-pub fn poll_skip_transition(
-    state: &mut PlayerUiState,
-    snapshot: &valor_player::PlayerSnapshot,
-    ctx: &egui::Context,
-) -> f32 {
-    let now = Instant::now();
-    if let Some(tr) = state.skip_transition.as_mut() {
-        if tr.settled_at.is_none() && !snapshot.seek_in_progress {
-            tr.settled_at = Some(now);
-        }
-        let black = tr.black_amount(now);
-        if tr.finished(now) {
-            state.skip_transition = None;
-            return 0.0;
-        }
-        if black > 0.001 {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
-        }
-        black
-    } else {
-        0.0
+pub fn poll_skip_transition(state: &mut PlayerUiState, seeking: bool) {
+    if state.skip_transition.as_ref().is_some_and(|tr| tr.finished(Instant::now(), seeking)) {
+        state.skip_transition = None;
     }
 }
 
-/// Paint the skip fade over the video surface. Black at full strength hides
-/// the seek entirely, which is the point: the jump happens under the fade.
-pub fn paint_skip_fade(ui: &egui::Ui, rect: egui::Rect, black: f32) {
-    if black <= 0.001 {
-        return;
-    }
-    ui.painter().rect_filled(
-        rect,
-        egui::CornerRadius::ZERO,
-        Color32::from_black_alpha((black.clamp(0.0, 1.0) * 255.0) as u8),
-    );
-}
-
-/// Start the fade for a skip that was just sent, and send it.
 pub fn issue_skip(
     state: &mut PlayerUiState,
     snapshot: &valor_player::PlayerSnapshot,
@@ -737,8 +647,7 @@ pub fn issue_skip(
         f64::MAX
     };
     let target = seconds.clamp(0.0, max_pos);
-    let forward = target >= snapshot.position_secs;
-    state.skip_transition = Some(SkipTransitionState::new(target, forward));
+    state.skip_transition = Some(SkipTransitionState::new(target));
     state.seek_hold = Some((target, Instant::now()));
     command_sender(PlayerCommand::Skip {
         token: snapshot.token,
@@ -767,14 +676,13 @@ pub fn issue_skip_rel(
         })
         .unwrap_or(snapshot.position_secs);
     let target = base + delta;
-    let forward = target >= base;
     let max_pos = if snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0 {
         snapshot.duration_secs
     } else {
         f64::MAX
     };
     state.skip_transition =
-        Some(SkipTransitionState::new(target.clamp(0.0, max_pos), forward));
+        Some(SkipTransitionState::new(target.clamp(0.0, max_pos)));
     state.seek_hold = Some((target.clamp(0.0, max_pos), Instant::now()));
     command_sender(PlayerCommand::SkipRel {
         token: snapshot.token,
@@ -992,10 +900,7 @@ pub fn show(
     if let Some(shape) = video_shape {
         ui.painter().add(shape);
     }
-    // Netflix-style skip fade for the legacy surface too: every player
-    // theme shares one transition implementation.
-    let skip_black = poll_skip_transition(state, snapshot, ui.ctx());
-    paint_skip_fade(ui, rect, skip_black);
+    poll_skip_transition(state, snapshot.seek_in_progress);
 
     let activity = ui.input(|input| {
         input.pointer.delta() != Vec2::ZERO
@@ -1003,8 +908,6 @@ pub fn show(
             || input.key_pressed(egui::Key::Escape)
             || input.key_pressed(egui::Key::F)
             || input.key_pressed(egui::Key::F11)
-            || input.key_pressed(egui::Key::ArrowLeft)
-            || input.key_pressed(egui::Key::ArrowRight)
             || input.key_pressed(egui::Key::ArrowUp)
             || input.key_pressed(egui::Key::ArrowDown)
             || input.key_pressed(egui::Key::M)
@@ -1485,7 +1388,7 @@ pub fn show(
                 Sense::hover()
             },
         );
-        if seek_response.hovered() {
+        if seek_response.hovered() || seek_response.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
@@ -4253,5 +4156,20 @@ mod tests {
 
         assert_eq!(vol_x, 36.0);
         assert_eq!(subs_x, 84.0);
+    }
+}
+
+#[cfg(test)]
+mod skip_feedback_tests {
+    use super::*;
+
+    #[test]
+    fn skip_target_expires_after_settle_or_timeout() {
+        let transition = SkipTransitionState::new(10.0);
+        let at = |ms| transition.started + std::time::Duration::from_millis(ms);
+        assert!(!transition.finished(at(40), false));
+        assert!(transition.finished(at(100), false));
+        assert!(!transition.finished(at(250), true));
+        assert!(transition.finished(at(1000), true));
     }
 }

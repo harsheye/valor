@@ -419,9 +419,7 @@ pub fn show_cnx_player(
         state.skip_toast = None;
     }
 
-    // Netflix-style skip fade: tracks the pause → seek → cache → resume
-    // transition the player core runs, for every skip surface below.
-    let skip_black = crate::player_ui::poll_skip_transition(state, snapshot, ui.ctx());
+    crate::player_ui::poll_skip_transition(state, snapshot.seek_in_progress);
 
     if let Some((held, ts)) = state.seek_hold {
         if state.skip_transition.is_some() {
@@ -448,10 +446,6 @@ pub fn show_cnx_player(
     if let Some(shape) = video_shape {
         ui.painter().add(shape);
     }
-    // Skip transition: the jump happens under this black fade, so the
-    // pre-seek frame is never visible mid-jump and the new frame fades in
-    // already decoded.
-    crate::player_ui::paint_skip_fade(ui, layout.video, skip_black);
     if !state.is_fullscreen {
         ui.painter().rect_stroke(
             round_rect_px(ui, win_rect),
@@ -595,12 +589,8 @@ pub fn show_cnx_player(
 
     let overlay_alpha = ui.ctx().animate_bool_with_time(
         Id::new("cnx_overlay_alpha"),
-        // Never fade chrome out before media is actually playing:
-        // Loading/Buffering/Seeking/Error all pin the overlay (and the
-        // loading spinner below) until the first frame renders.
-        state.overlays_visible
-            || any_panel_open
-            || snapshot.state != PlaybackState::Playing,
+        state.overlays_visible || any_panel_open
+            || (snapshot.state == PlaybackState::Paused && state.skip_transition.is_none()),
         0.20,
     );
 
@@ -611,8 +601,8 @@ pub fn show_cnx_player(
         PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking
     ) {
         let center = layout.video.center();
-        let t = if state.prefers_reduced_motion { 0.0 } else {
-            ui.ctx().request_repaint_after(Duration::from_millis(16));
+        let t = if state.prefers_reduced_motion { ui.input(|i| i.time) * 0.25 } else {
+            ui.ctx().request_repaint();
             ui.input(|i| i.time)
         };
         crate::spinner::render_red_arc_spinner(ui, center, 26.0, t);
@@ -858,7 +848,7 @@ pub fn show_cnx_player(
 
         let seek_hit = Rect::from_min_max(pos2(seek_left, seek_y - 12.0), pos2(seek_right, seek_y + 12.0));
         let seek_resp = ui.allocate_rect(seek_hit, Sense::click_and_drag());
-        if seek_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+        if seek_resp.hovered() || seek_resp.dragged() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
         let last_scrub_id = Id::new("cnx_last_scrub_ts");
         let last_scrub_pos_id = Id::new("cnx_last_scrub_pos");
         if seek_resp.dragged() {
@@ -1287,100 +1277,13 @@ pub fn show_cnx_player(
     show_window_actions(ui, win_rect, state, &mut action);
 
     if let Some(raw_err) = error {
-        let formatted_err = if raw_err.contains("Raw(-13)") || raw_err.contains("LOADING_FAILED") {
-            "VAL-103: Stream failed to load. The server may be offline, unreachable, or the stream timed out.".to_string()
-        } else if raw_err.contains("unreachable") || raw_err.contains("Connection refused") {
-            "VAL-101: Server unreachable. Make sure the remote server is online.".to_string()
-        } else if raw_err.contains("401") || raw_err.contains("403") || raw_err.contains("handshake") {
-            "VAL-102: Authentication or handshake failed. Check your server token.".to_string()
-        } else if raw_err.contains("404") {
-            "VAL-104: Media or stream not found on server (404).".to_string()
-        } else if raw_err.contains("Raw(-10)") {
-            "VAL-105: Unsupported media format or codec.".to_string()
-        } else if raw_err.starts_with("VAL-") {
-            raw_err.to_string()
-        } else {
-            format!("VAL-100: {raw_err}")
-        };
-        let err = formatted_err.as_str();
-        // Friendly card (was a single line of red text): wrapped message
-        // + a working Retry that asks the player core to reload the
-        // current stream with a fresh retry budget.
-        let center = layout.video.center();
-        let card_w = 460.0_f32.min(layout.video.width() - 32.0).max(280.0);
-        let (code_badge, body_msg) = if let Some((code, rest)) = err.split_once(": ") {
-            (code, rest)
-        } else {
-            ("VAL-100", err)
-        };
-        let mut job = LayoutJob::default();
-        job.wrap.max_width = card_w - 48.0;
-        job.append(
-            body_msg,
-            0.0,
-            TextFormat {
-                font_id: font_outfit_medium(13.5),
-                color: Color32::from_rgb(212, 212, 220),
-                ..Default::default()
-            },
-        );
-        let galley = ui.painter().layout_job(job);
-        let card_h = galley.rect.height() + 112.0;
-        let card = Rect::from_center_size(center, vec2(card_w, card_h));
-        ui.painter().rect_filled(card, CornerRadius::same(14), Color32::from_rgba_unmultiplied(16, 16, 22, 246));
-        ui.painter().rect_stroke(card, CornerRadius::same(14), Stroke::new(1.0, Color32::from_rgba_unmultiplied(248, 113, 113, 90)), StrokeKind::Inside);
-        let badge_rect = Rect::from_min_size(pos2(card.left() + 24.0, card.top() + 20.0), vec2(68.0, 22.0));
-        ui.painter().rect_filled(badge_rect, CornerRadius::same(6), Color32::from_rgba_unmultiplied(248, 113, 113, 36));
-        ui.painter().text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            code_badge,
-            font_outfit_semibold(11.5),
-            Color32::from_rgb(248, 113, 113),
-        );
-        ui.painter().text(
-            pos2(badge_rect.right() + 10.0, badge_rect.center().y),
-            Align2::LEFT_CENTER,
-            "Playback Error",
-            font_outfit_semibold(16.0),
-            TEXT_PRIMARY,
-        );
-        ui.painter().galley(
-            pos2(card.left() + 24.0, card.top() + 52.0),
-            galley,
-            Color32::from_rgb(212, 212, 220),
-        );
-        let retry_rect = Rect::from_min_size(
-            pos2(center.x - 98.0, card.bottom() - 44.0),
-            vec2(90.0, 30.0),
-        );
-        let back_rect = Rect::from_min_size(
-            pos2(center.x + 8.0, card.bottom() - 44.0),
-            vec2(90.0, 30.0),
-        );
-        for (rect, label) in [(retry_rect, "Retry"), (back_rect, "Back")] {
-            let resp = ui.allocate_rect(rect, Sense::click());
-            let bg = if resp.hovered() {
-                Color32::from_rgb(248, 113, 113)
-            } else {
-                Color32::from_rgba_unmultiplied(248, 113, 113, 46)
-            };
-            ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                label,
-                font_outfit_medium(13.0),
-                if resp.hovered() { Color32::WHITE } else { Color32::from_rgb(248, 113, 113) },
-            );
-            if resp.clicked() {
-                if label == "Retry" {
-                    action.retry_playback = true;
-                    command_sender(PlayerCommand::Retry { token: snapshot.token });
-                } else {
-                    action.leave = true;
-                }
+        match crate::playback_dialog::show(ui.ctx(), raw_err, false) {
+            Some(crate::playback_dialog::Choice::Retry) => {
+                action.retry_playback = true;
+                command_sender(PlayerCommand::Retry { token: snapshot.token });
             }
+            Some(crate::playback_dialog::Choice::Back) => action.leave = true,
+            None => {}
         }
     }
 
@@ -2833,7 +2736,7 @@ fn handle_cnx_segment_skip(
     command_sender: &mut dyn FnMut(PlayerCommand),
     theme_accent: Color32,
 ) {
-    let _ = (layout, theme_accent);
+    use crate::skins::cinema::{segment_button, tokens::CinemaTokens};
 
     let mut prompt_rendered = false;
     let mut matched_seg: Option<(String, String, f64, bool, bool)> = None;
@@ -2869,6 +2772,19 @@ fn handle_cnx_segment_skip(
         }
     }
 
+    // The same end-of-episode window used by the cinema player when
+    // there is no explicit credits marker.
+    if matched_seg.is_none() && snapshot.state == PlaybackState::Playing && !state.is_seeking
+        && snapshot.queue_index + 1 < snapshot.queue.len()
+        && !state.bookmarks.iter().any(|b| matches!(b.category.to_ascii_lowercase().as_str(), "outro" | "credits"))
+        && !state.dismissed_segment_ids.contains("episode-credits")
+        && !state.skipped_segment_ids.contains("episode-credits")
+        && state.series_data.as_ref().is_some_and(|series| series.next_episode.is_some()
+            && series.effective_credits_start(snapshot.duration_secs).is_some_and(|t| snapshot.position_secs >= t))
+    {
+        matched_seg = Some(("episode-credits".into(), "Credits".into(), snapshot.duration_secs, true, state.auto_skip_outro));
+    }
+
     if let Some((seg_id, label, end_secs, is_credits, should_auto)) = matched_seg {
         let target = end_secs.min((snapshot.duration_secs - 0.5).max(0.0));
         let started_at = match &state.active_skip_prompt_started {
@@ -2897,109 +2813,49 @@ fn handle_cnx_segment_skip(
             }
         } else if !state.locked_mode {
             prompt_rendered = true;
-            let rem = (total_secs - elapsed).ceil().clamp(1.0, 5.0) as u32;
-            let prog = (1.0 - (elapsed / total_secs)).clamp(0.0, 1.0);
-            let island_y = (win_rect.top() + 56.0).min(win_rect.bottom() - 48.0);
-            egui::Area::new(Id::new("cnx_dynamic_island_prompt"))
+            let tk = CinemaTokens::for_viewport(win_rect, theme_accent);
+            let scale = tk.scale.clamp(0.7, 1.35).min(win_rect.width() / 460.);
+            let size = vec2(202., 56.) * scale;
+            let bottom = (layout.seek_row.top() - 22. * scale)
+                .min(win_rect.bottom() - 32. * scale).max(win_rect.top() + size.y);
+            let right = win_rect.right() - 36. * scale;
+            let primary = Rect::from_min_size(pos2(right - size.x, bottom - size.y), size);
+            let next = is_credits && snapshot.queue_index + 1 < snapshot.queue.len();
+            let caption = if next { "Next Episode".to_owned() } else { format!("Skip {label}") };
+            let mut watch = false;
+            let mut skip = false;
+            egui::Area::new(Id::new("cnx_segment_actions"))
                 .order(Order::Foreground)
-                .anchor(Align2::CENTER_TOP, vec2(0.0, island_y - win_rect.top()))
+                .fixed_pos(if is_credits { primary.min - vec2(214. * scale, 0.) } else { primary.min })
+                .movable(false)
+                .constrain(false)
                 .show(ui.ctx(), |ui| {
-                    let frame = egui::Frame::new()
-                        .fill(PILL_BG_SOLID)
-                        .stroke(Stroke::new(1.2, theme_accent))
-                        .corner_radius(CornerRadius::same(22))
-                        .inner_margin(egui::Margin::symmetric(14, 7));
-                    let inner_resp = frame.show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            if is_credits {
-                                let wc_btn = egui::Button::new(
-                                    RichText::new("Watch Credits")
-                                        .font(font_outfit_semibold(12.5))
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(ACCENT_CONTAINER)
-                                .stroke(Stroke::new(1.0, theme_accent))
-                                .corner_radius(CornerRadius::same(14));
-                                let resp = ui.add(wc_btn);
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if resp.clicked() {
-                                    state.dismissed_segment_ids.insert(seg_id.clone());
-                                    state.active_skip_prompt_started = None;
-                                    push_osd_island(state, "info", "Watching credits");
-                                }
-                                let skip_lbl = if snapshot.queue_index + 1 < snapshot.queue.len() {
-                                    "Next Episode"
-                                } else {
-                                    "Skip Credits"
-                                };
-                                let sk_btn = egui::Button::new(
-                                    RichText::new(skip_lbl)
-                                        .font(font_outfit_semibold(12.5))
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE);
-                                let sk_resp = ui.add(sk_btn);
-                                if sk_resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if sk_resp.clicked() {
-                                    state.skipped_segment_ids.insert(seg_id.clone());
-                                    state.active_skip_prompt_started = None;
-                                    action.skips_delta = action.skips_delta.saturating_add(1);
-                                    if snapshot.queue_index + 1 < snapshot.queue.len() {
-                                        command_sender(PlayerCommand::Next { token: snapshot.token });
-                                        push_osd_island(state, "next", "Playing next…");
-                                    } else {
-                                        crate::player_ui::issue_skip(state, snapshot, target, true, command_sender);
-                                        push_osd_island(state, "skip", "Skipped Credits");
-                                    }
-                                }
-                                let sub_txt = if should_auto {
-                                    if snapshot.queue_index + 1 < snapshot.queue.len() {
-                                        format!("Next in {rem}s")
-                                    } else {
-                                        format!("Ending in {rem}s")
-                                    }
-                                } else {
-                                    "Credits".to_string()
-                                };
-                                ui.label(RichText::new(sub_txt).font(font_mono(11.5)).color(TEXT_SECONDARY));
-                            } else {
-                                let (ico_r, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-                                draw_cnx_icon(ui.painter(), ico_r, CnxIcon::Forward10, theme_accent, 1.7);
-                                let skip_btn = egui::Button::new(
-                                    RichText::new(format!("Skip {label}  ·  {rem}s"))
-                                        .font(font_outfit_semibold(12.5))
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(theme_accent)
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(14));
-                                let resp = ui.add(skip_btn);
-                                if resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                }
-                                if resp.clicked() {
-                                    state.skipped_segment_ids.insert(seg_id.clone());
-                                    state.active_skip_prompt_started = None;
-                                    action.skips_delta = action.skips_delta.saturating_add(1);
-                                    crate::player_ui::issue_skip(state, snapshot, target, true, command_sender);
-                                    push_osd_island(state, "skip", &format!("Skipped {label}"));
-                                }
-                            }
-                        });
-                    });
-                    let r = inner_resp.response.rect;
-                    let bar_w = (r.width() - 28.0).max(0.0) * prog;
-                    if bar_w > 1.0 {
-                        let bar_r = Rect::from_min_size(pos2(r.left() + 14.0, r.bottom() - 3.0), vec2(bar_w, 2.0));
-                        ui.painter().rect_filled(bar_r, CornerRadius::same(1), theme_accent);
+                    ui.set_min_size(vec2(if is_credits { 416. } else { 202. }, 56.) * scale);
+                    if is_credits {
+                        let secondary = primary.translate(vec2(-214. * scale, 0.));
+                        watch = segment_button(ui, secondary, Id::new("cnx_watch_credits"),
+                            "Watch Credits", 22. * scale, &tk).clicked();
                     }
+                    skip = segment_button(ui, primary, Id::new("cnx_skip_segment"),
+                        &caption, 22. * scale, &tk).clicked();
+                    let remaining = (1. - elapsed / total_secs).clamp(0., 1.);
+                    let bar = Rect::from_min_size(primary.left_bottom() - vec2(0., 3.),
+                        vec2(primary.width() * remaining, 3.));
+                    ui.painter().rect_filled(bar, 0, theme_accent);
                 });
+            if watch {
+                state.dismissed_segment_ids.insert(seg_id.clone());
+                state.active_skip_prompt_started = None;
+            } else if skip {
+                state.skipped_segment_ids.insert(seg_id.clone());
+                state.active_skip_prompt_started = None;
+                action.skips_delta = action.skips_delta.saturating_add(1);
+                if next {
+                    command_sender(PlayerCommand::Next { token: snapshot.token });
+                } else {
+                    crate::player_ui::issue_skip(state, snapshot, target, true, command_sender);
+                }
+            }
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
     } else {

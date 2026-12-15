@@ -196,13 +196,6 @@ fn teal_color(tokens: &ShellTokens) -> Color32 {
     }
 }
 
-fn animate_dots(ui: &Ui, base: &str) -> String {
-    let t = ui.input(|i| i.time);
-    let n = ((t * 2.0) as usize) % 4;
-    ui.ctx().request_repaint();
-    format!("{}{}", base, ".".repeat(n))
-}
-
 fn request_lan_scan(state: &mut ShellState) {
     state.network_lan_scan_done = false;
     state.network_lan_scan_started_at = Some(std::time::Instant::now());
@@ -440,134 +433,84 @@ pub fn render_servers_page(
         state.network_active_section = if section == 5 { 4 } else { section.min(4) };
     }
 
-    // Section model: (id, label, one-line description). Ids are the
-    // persisted `network_active_section` values (5 = legacy Sharing,
-    // folded into 4 above).
-    let sections: [(usize, &str, &str); 5] = [
-        (0, "Connect", "Find your next connection"),
-        (4, "Servers & Sharing", "Your media destinations"),
-        (1, "This PC", "Your personal media server"),
-        (2, "Transcoding", "Made for every screen"),
-        (3, "Sync Play", "Movie night, wherever you are"),
+    // Keep the persisted section IDs independent of display order.
+    let sections = [
+        (0, "Connect"),
+        (4, "Servers & Sharing"),
+        (1, "This PC"),
+        (2, "Transcoding"),
+        (3, "Sync Play"),
     ];
-    let active_idx = sections
-        .iter()
-        .position(|(id, _, _)| *id == state.network_active_section)
-        .unwrap_or(0);
-    let active = sections[active_idx].0;
-
-    let bounds = ui.available_rect_before_wrap();
-    let width = (bounds.width() - 40.).clamp(260., 1180.);
-    let margin = ((bounds.width() - width) * 0.5).max(12.);
-    let narrow = width < 620.0;
-
-    let mut scroll = egui::ScrollArea::vertical()
-        .id_salt("network_dashboard")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.add_space(24.);
-            ui.horizontal(|ui| {
-                ui.add_space(margin);
+    let mut active = state.network_active_section.min(4);
+    let scroll = crate::ui_helpers::slim_vscroll(ui, "network_dashboard", |ui| {
+            let available = ui.available_width();
+            let gutter = (available * 0.045).clamp(16.0, 48.0);
+            let width = (available - 2.0 * gutter).clamp(1.0, 1180.0);
+            ui.add_space(24.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space((available - width) * 0.5);
                 ui.vertical(|ui| {
                     ui.set_width(width);
-                    ui.set_max_width(width);
-
-                    // Header: plain page title + one-line summary and
-                    // the three primary actions on the same baseline.
-                    // (No marketing hero: this is a settings surface,
-                    // and the 38px display type + eyebrow label were
-                    // what made it read as trash next to the rest of
-                    // the app.)
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("Network")
-                                    .size(26.)
-                                    .strong()
-                                    .color(tokens.text_primary),
-                            );
-                            ui.add_space(2.);
-                            ui.label(
-                                RichText::new("Your media, across every screen.")
-                                    .size(14.)
-                                    .color(tokens.text_secondary),
-                            );
+                    let title = RichText::new("Network").size(26.0).strong().color(tokens.text_primary);
+                    let actions = |ui: &mut Ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        let scan_label = if state.network_scanning_lan { "Scanning" } else { "Scan nearby" };
+                        if busy_action_button(ui, "Sync all", ButtonVariant::Default, state.network_syncing_all, tokens).clicked()
+                            && !state.network_syncing_all {
+                            state.network_syncing_all = true;
+                            *action = ShellAction::SyncAllServers;
+                        }
+                        if busy_action_button(ui, scan_label, ButtonVariant::Default, state.network_scanning_lan, tokens).clicked()
+                            && !state.network_scanning_lan {
+                            request_lan_scan(state);
+                            *action = ShellAction::DiscoverValorPeers;
+                        }
+                        if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
+                            state.open_share_modal("all", "");
+                        }
+    };
+                    if width >= 560.0 {
+                        ui.horizontal(|ui| {
+                            ui.label(title);
+                            ui.with_layout(Layout::right_to_left(Align::Center), actions);
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            if busy_action_button(ui, "Sync all", ButtonVariant::Default, state.network_syncing_all, tokens).clicked()
-                                && !state.network_syncing_all {
-                                state.network_syncing_all = true;
-                                *action = ShellAction::SyncAllServers;
-                            }
-                            if busy_action_button(ui, "Scan nearby", ButtonVariant::Default, state.network_scanning_lan, tokens).clicked()
-                                && !state.network_scanning_lan {
-                                request_lan_scan(state);
-                                *action = ShellAction::DiscoverValorPeers;
-                            }
-                            if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
-                                state.open_share_modal("all", "");
-                            }
-                        });
-                    });
-                    ui.add_space(18.);
-
+                    } else {
+                        ui.label(title);
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(actions);
+                    }
+                    ui.add_space(20.0);
                     render_status_strip(ui, state, tokens);
-                    ui.add_space(20.);
+                    ui.add_space(8.0);
 
-                    // Section switcher: the shared segmented component
-                    // (same component Settings uses) instead of five
-                    // hand-rolled oversized pills. Wraps under the
-                    // title on narrow widths via horizontal_wrapped.
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                        let labels: Vec<&str> = sections.iter().map(|s| s.1).collect();
-                        let mut sel = active_idx;
-                        if segmented_control(
-                            ui,
-                            egui::Id::new("network_sections"),
-                            &labels,
-                            &mut sel,
-                            tokens,
-                        ) {
-                            state.network_active_section = sections[sel].0;
-                        }
-                        if narrow {
-                            ui.label(
-                                RichText::new(sections[active_idx].2)
-                                    .size(13.)
-                                    .color(tokens.text_secondary),
-                            );
+                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        for (id, label) in sections {
+                            let selected = active == id;
+                            let color = if selected { tokens.text_primary } else { tokens.text_secondary };
+                            let tab = egui::Button::new(RichText::new(label).size(14.0).color(color))
+                                .min_size(vec2(0.0, 38.0))
+                                .fill(if selected { tokens.accent.gamma_multiply(0.14) } else { Color32::TRANSPARENT })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(8);
+                            let response = ui.add(tab);
+                            if selected || response.hovered() {
+                                ui.painter().hline(response.rect.shrink(6.0).x_range(),
+                                    response.rect.bottom() - 1.0, Stroke::new(2.0, tokens.accent));
+                            }
+                            if response.clicked() {
+                                active = id;
+                                state.network_active_section = id;
+                            }
                         }
                     });
-                    ui.add_space(22.);
+                    ui.add_space(18.0);
 
                     let (opacity, dy) = crate::ui_helpers::arke_cue_transition(ui,
                         egui::Id::new("network_section_transition"), active, state.settings_reduce_motion);
                     ui.scope(|ui| {
                         ui.set_opacity(opacity);
                         ui.add_space(dy);
-                        // Section heading inside the content card row:
-                        // title only (the switcher already says which
-                        // section you're in); summary on wide screens.
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(10.0, 4.0);
-                            ui.label(
-                                RichText::new(sections[active_idx].1)
-                                    .size(18.)
-                                    .strong()
-                                    .color(tokens.text_primary),
-                            );
-                            if !narrow {
-                                ui.label(
-                                    RichText::new(sections[active_idx].2)
-                                        .size(13.)
-                                        .color(tokens.text_secondary),
-                                );
-                            }
-                        });
-                        ui.add_space(14.);
                         match active {
                             1 => render_this_pc_server_section(ui, state, tokens, action),
                             2 => render_transcoding_section(ui, state, tokens, action),
@@ -584,7 +527,7 @@ pub fn render_servers_page(
                 });
             });
         });
-    crate::ui_helpers::paint_arke_vscrollbar(ui, &mut scroll);
+    let _ = scroll;
 }
 
 fn render_this_pc_server_section(
@@ -600,14 +543,6 @@ fn render_this_pc_server_section(
     ) && state.cast_snapshot.device.is_some();
     let total_streams = state.share_active_streams + usize::from(cast_active);
 
-    section_header(
-        ui,
-        "This PC server",
-        "",
-        tokens,
-        None,
-    );
-
     section_card(ui, tokens, |ui| {
         // -- Status strip: live dot + state, stats, LAN addresses --
         Frame::new()
@@ -617,7 +552,7 @@ fn render_this_pc_server_section(
                 let stat_primary = if is_on {
                     tokens.text_primary
                 } else {
-                    tokens.text_primary.gamma_multiply(0.45)
+                    tokens.text_secondary
                 };
 
                 let lan_urls: Vec<String> = if is_on {
@@ -682,45 +617,23 @@ fn render_this_pc_server_section(
 
                 ui.add_space(14.0);
 
-                // Stats as one divided strip (same language as the
-                // Network status strip), values dimmed when stopped.
                 let stats = [
-                    ("Clients connected", state.share_clients_connected.to_string()),
-                    ("Active streams", total_streams.to_string()),
-                    (
-                        "Outgoing Mbps",
-                        format!("{:.1}", state.share_outgoing_mbps),
-                    ),
+                    ("Clients", state.share_clients_connected.to_string(), "desktop"),
+                    ("Streams", total_streams.to_string(), "film-strip"),
+                    ("Mbps out", format!("{:.1}", state.share_outgoing_mbps), "cloud"),
                 ];
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
-                    for (i, (lbl, val)) in stats.iter().enumerate() {
-                        if i > 0 {
-                            let (vr, _) = ui.allocate_exact_size(vec2(1.0, 36.0), Sense::hover());
-                            ui.painter().vline(
-                                vr.center().x,
-                                vr.y_range(),
-                                Stroke::new(1.0, tokens.row_divider),
-                            );
-                            ui.add_space(16.0);
-                        }
-                        ui.vertical(|ui| {
-                            ui.set_width(130.0);
-                            ui.label(
-                                RichText::new(*lbl)
-                                    .size(11.0)
-                                    .color(tokens.text_secondary),
-                            );
-                            ui.add_space(3.0);
-                            ui.label(
-                                RichText::new(val.as_str())
-                                    .size(20.0)
-                                    .strong()
-                                    .color(stat_primary),
-                            );
-                        });
-                        if i + 1 < stats.len() {
-                            ui.add_space(16.0);
+                ui.columns(3, |cols| {
+                    for (col, (label, value, icon)) in cols.iter_mut().zip(stats) {
+                        let w = col.available_width();
+                        let (rect, _) = col.allocate_exact_size(vec2(w, 56.), Sense::hover());
+                        col.painter().rect_filled(rect, 9, tokens.field_fill);
+                        col.painter().text(rect.min + vec2(10., 15.), Align2::LEFT_CENTER,
+                            label, FontId::proportional(11.5), tokens.text_secondary);
+                        col.painter().text(rect.min + vec2(10., 37.), Align2::LEFT_CENTER,
+                            value, FontId::proportional(18.), stat_primary);
+                        if w >= 115. {
+                            crate::icons::paint_asset(col.painter(), Rect::from_center_size(
+                                rect.right_center() - vec2(22., 0.), vec2(21., 21.)), icon, tokens.accent);
                         }
                     }
                 });
@@ -824,184 +737,79 @@ fn render_this_pc_server_section(
                 }
             });
 
-        row_divider(ui, tokens);
-
-        // -- Identity: server name + port (proper setting rows) --
-        setting_row(
-            ui,
-            tokens,
-            "Server name",
-            "",
-            "Name shown to other devices on the LAN.",
-            true,
-            |ui| {
-                ui.set_width(280.0);
-                let r = styled_input(
-                    ui,
-                    &mut state.settings.valor_share.server_name,
-                    "My PC",
-                    280.0,
-                    false,
-                    tokens,
-                    false,
-                );
-                let enter_pressed =
-                    r.has_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
-                if r.lost_focus() || enter_pressed {
-                    r.surrender_focus();
+    });
+    ui.add_space(12.);
+    let columns = if ui.available_width() >= 690. { 2 } else { 1 };
+    ui.columns(columns, |cols| {
+        section_card(&mut cols[0], tokens, |ui| {
+            Frame::new().inner_margin(16).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Server identity").strong().size(16.).color(tokens.text_primary));
+                ui.add_space(12.);
+                ui.label(RichText::new("Server name").size(12.).color(tokens.text_secondary));
+                ui.add_space(5.);
+                let name = styled_input(ui, &mut state.settings.valor_share.server_name,
+                    "My PC", ui.available_width() - 2., false, tokens, false);
+                if name.lost_focus() || (name.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
+                    name.surrender_focus();
                     *action = ShellAction::SaveValorShareSettings;
                 }
-            },
-        );
-
-        row_divider(ui, tokens);
-
-        setting_row(
-            ui,
-            tokens,
-            "Port",
-            "",
-            "Port other devices connect to (1024–65535).",
-            true,
-            |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let has_err = state.network_port_error.is_some();
-                    let port_resp = styled_input(
-                        ui,
-                        &mut state.network_port_input,
-                        "9472",
-                        120.0,
-                        false,
-                        tokens,
-                        has_err,
-                    );
-                    let enter_pressed =
-                        port_resp.has_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
-                    if enter_pressed {
-                        port_resp.surrender_focus();
-                    }
-                    if action_button(ui, "Save", ButtonVariant::Default, tokens).clicked()
-                        || enter_pressed
-                    {
+                ui.add_space(12.);
+                ui.label(RichText::new("Port").size(12.).color(tokens.text_secondary));
+                ui.add_space(5.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8., 5.);
+                    let port = styled_input(ui, &mut state.network_port_input, "9472",
+                        (ui.available_width() - 100.).clamp(78., 172.), false, tokens, state.network_port_error.is_some());
+                    let enter = (port.has_focus() || port.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
+                    if action_button(ui, "Save", ButtonVariant::Default, tokens).clicked() || enter {
+                        port.surrender_focus();
                         match validate_port(&state.network_port_input) {
                             Ok(port) => {
                                 state.network_port_error = None;
                                 state.settings.valor_share.port = port;
                                 *action = ShellAction::SaveValorShareSettings;
-                                state.status_toast = Some((
-                                    format!("Server settings saved (port {port})"),
-                                    std::time::Instant::now(),
-                                ));
+                                state.status_toast = Some((format!("Server settings saved (port {port})"), std::time::Instant::now()));
                             }
-                            Err(err) => {
-                                state.network_port_error = Some(err);
-                            }
+                            Err(err) => state.network_port_error = Some(err),
                         }
                     }
                 });
-                if let Some(ref err) = state.network_port_error {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(err).size(12.0).color(tokens.danger_text));
+                if let Some(err) = &state.network_port_error {
+                    ui.label(RichText::new(err).size(12.).color(tokens.danger_text));
                 }
-            },
-        );
-
-        row_divider(ui, tokens);
-
-        // -- Sharing behaviour: one toggle per setting row --
-        setting_row(
-            ui,
-            tokens,
-            "Private sharing",
-            "",
-            "Require sign-in for access to your shared library.",
-            false,
-            |ui| {
-                let mut priv_share = state.settings.valor_share.private_sharing;
-                if toggle(
-                    ui,
-                    egui::Id::new("net_private_sharing"),
-                    &mut priv_share,
-                    "Private sharing",
-                    tokens,
-                )
-                .changed()
-                {
-                    state.settings.valor_share.private_sharing = priv_share;
-                    *action = ShellAction::SaveValorShareSettings;
+            });
+        });
+        if columns == 1 { cols[0].add_space(12.); }
+        section_card(&mut cols[columns - 1], tokens, |ui| {
+            Frame::new().inner_margin(16).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Access & startup").strong().size(16.).color(tokens.text_primary));
+                ui.add_space(7.);
+                let prefs = &mut state.settings.valor_share;
+                for (id, label, value) in [
+                    ("net_private_sharing", "Private sharing", &mut prefs.private_sharing),
+                    ("net_run_in_background", "Run in background", &mut prefs.run_in_background),
+                    ("net_start_at_sign_in", "Start at sign-in", &mut prefs.start_at_sign_in),
+                ] {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 46.), Layout::left_to_right(Align::Center), |ui| {
+                        ui.label(RichText::new(label).size(13.).color(tokens.text_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if toggle(ui, egui::Id::new(id), value, label, tokens).changed() {
+                                *action = ShellAction::SaveValorShareSettings;
+                            }
+                        });
+                    });
                 }
-            },
-        );
-
-        row_divider(ui, tokens);
-
-        setting_row(
-            ui,
-            tokens,
-            "Run in background",
-            "",
-            "Keep the server running in the tray after closing Valor.",
-            false,
-            |ui| {
-                let mut bg = state.settings.valor_share.run_in_background;
-                if toggle(
-                    ui,
-                    egui::Id::new("net_run_in_background"),
-                    &mut bg,
-                    "Run in background",
-                    tokens,
-                )
-                .changed()
-                {
-                    state.settings.valor_share.run_in_background = bg;
-                    *action = ShellAction::SaveValorShareSettings;
-                }
-            },
-        );
-
-        row_divider(ui, tokens);
-
-        setting_row(
-            ui,
-            tokens,
-            "Start at sign-in",
-            "",
-            "Launch Valor (and the server) when you sign in to Windows.",
-            false,
-            |ui| {
-                let mut autostart = state.settings.valor_share.start_at_sign_in;
-                if toggle(
-                    ui,
-                    egui::Id::new("net_start_at_sign_in"),
-                    &mut autostart,
-                    "Start at sign-in",
-                    tokens,
-                )
-                .changed()
-                {
-                    state.settings.valor_share.start_at_sign_in = autostart;
-                    *action = ShellAction::SaveValorShareSettings;
-                }
-            },
-        );
-
-        row_divider(ui, tokens);
-
-        // -- Quit: separate danger row, not a fake "setting" --
-        setting_row(
-            ui,
-            tokens,
-            "Quit Valor",
-            "",
-            "Stop the server and exit the application.",
-            false,
-            |ui| {
-                if action_button(ui, "Quit Valor", ButtonVariant::Danger, tokens).clicked() {
-                    *action = ShellAction::QuitApplication;
-                }
-            },
-        );
+            });
+        });
+    });
+    ui.add_space(10.);
+    ui.horizontal_wrapped(|ui| {
+        if action_button(ui, "Quit Valor", ButtonVariant::Danger, tokens).clicked() {
+            *action = ShellAction::QuitApplication;
+        }
+        ui.label(RichText::new("Stops the server and exits Valor.").size(12.).color(tokens.text_secondary));
     });
 }
 
@@ -1011,14 +819,6 @@ fn render_transcoding_section(
     tokens: &ShellTokens,
     action: &mut ShellAction,
 ) {
-    section_header(
-        ui,
-        "Transcoding",
-        "",
-        tokens,
-        None,
-    );
-
     section_card(ui, tokens, |ui| {
         Frame::new()
             .inner_margin(egui::Margin::symmetric(18, 14))
@@ -1099,12 +899,12 @@ fn render_transcoding_section(
                             opts.push(("mf", "Win MF"));
                         }
                         if state.available_encoders.x264 || opts.len() == 1 {
-                            opts.push(("software", "Software x264"));
+                            opts.push(("software", "CPU (x264)"));
                         }
                         let cur = opts
                             .iter()
                             .find(|(code, _)| {
-                                code.eq_ignore_ascii_case(&state.settings.cast.preferred_encoder)
+                                code.eq_ignore_ascii_case(&state.settings.valor_share.stream_encoder)
                             })
                             .map(|(_, lbl)| *lbl)
                             .unwrap_or("Auto");
@@ -1396,14 +1196,6 @@ fn render_sync_play_section(
     action: &mut ShellAction,
 ) {
     let teal = teal_color(tokens);
-    section_header(
-        ui,
-        "Sync Play · Watch together",
-        "",
-        tokens,
-        None,
-    );
-
     section_card(ui, tokens, |ui| {
         Frame::new()
             .inner_margin(egui::Margin::symmetric(22, 18))
@@ -2055,10 +1847,8 @@ fn render_share_rules_section(
 fn render_status_strip(ui: &mut Ui, state: &ShellState, tokens: &ShellTokens) {
     let cached = state.all_remote_items.len();
     let server_on = state.settings.valor_share.enabled;
-    let scan_value = if state.network_scanning_lan {
-        "Scanning".to_string()
-    } else if state.network_lan_scan_done {
-        let mut v = format!("{} peer(s)", state.network_last_scan_peers);
+    let scan_value = if state.network_last_scan_at.is_some() || state.network_lan_scan_done {
+        let mut v = state.network_last_scan_peers.to_string();
         if let Some(at) = state.network_last_scan_at {
             let secs = at.elapsed().as_secs_f64();
             let when = if secs < 90.0 {
@@ -2073,7 +1863,7 @@ fn render_status_strip(ui: &mut Ui, state: &ShellState, tokens: &ShellTokens) {
         }
         v
     } else {
-        "Not scanned yet".to_string()
+        "—".to_string()
     };
     let cells: [(&str, String, Color32); 4] = [
         (
@@ -2091,13 +1881,9 @@ fn render_status_strip(ui: &mut Ui, state: &ShellState, tokens: &ShellTokens) {
             },
         ),
         (
-            "Last LAN scan",
+            "Devices last found",
             scan_value,
-            if state.network_scanning_lan {
-                tokens.accent
-            } else {
-                tokens.text_primary
-            },
+            tokens.text_primary,
         ),
         ("Cached items", cached.to_string(), tokens.text_primary),
     ];
@@ -2109,7 +1895,7 @@ fn render_status_strip(ui: &mut Ui, state: &ShellState, tokens: &ShellTokens) {
     let avail = ui.available_width().max(120.0);
     let cols = if avail >= 620. { 4 } else if avail >= 340. { 2 } else { 1 };
     let gap = 10.;
-    let cell_w = (avail - gap * (cols - 1) as f32) / cols as f32;
+    let cell_w = (avail - 30.0 - 29.0 * (cols - 1) as f32) / cols as f32;
     for row in cells.chunks(cols) {
         Frame::new()
             .fill(tokens.card_fill)
@@ -2117,7 +1903,7 @@ fn render_status_strip(ui: &mut Ui, state: &ShellState, tokens: &ShellTokens) {
             .corner_radius(CornerRadius::same(12))
             .inner_margin(egui::Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                ui.set_width(avail - 28.0);
+                ui.set_width(avail - 30.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.0;
                     for (i, (label, value, color)) in row.iter().enumerate() {
@@ -2132,13 +1918,13 @@ fn render_status_strip(ui: &mut Ui, state: &ShellState, tokens: &ShellTokens) {
                             ui.add_space(14.0);
                         }
                         ui.vertical(|ui| {
-                            ui.set_width((cell_w - 34.0).max(70.0));
+                            ui.set_width(cell_w);
                             ui.label(RichText::new(*label).size(11.).color(tokens.text_secondary));
                             ui.add_space(3.);
                             let shown_value = crate::ui_helpers::truncate_text_exact(
                                 ui.painter(), value,
                                 FontId::new(15.0, FontFamily::Proportional),
-                                (cell_w - 38.0).max(60.0),
+                                cell_w,
                             );
                             ui.label(RichText::new(shown_value).size(15.).strong().color(*color));
                         });
@@ -2158,20 +1944,9 @@ fn render_connect_server_section(
     tokens: &ShellTokens,
     action: &mut ShellAction,
 ) {
-    section_header(
-        ui,
-        "Connect new media server",
-        "",
-        tokens,
-        None,
-    );
-
-    // Compact two-column connect row: form (56%) + discovered (44%)
-    // with a 20px gutter (was 16px; the tight gutter made the pair
-    // read as one cramped form).
     let total_w = ui.available_width().max(260.0);
     let two_col = total_w >= 740.0;
-    let col_gap = 16.0;
+    let col_gap = 20.0;
     let col_w = if two_col {
         ((total_w - col_gap) * 0.5).max(260.0)
     } else {
@@ -2194,7 +1969,7 @@ fn render_connect_server_section(
                     if ui.available_width() >= 420.0 {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("Connect to host")
+                                RichText::new("Server details")
                                     .size(14.5)
                                     .strong()
                                     .color(tokens.text_primary),
@@ -2214,7 +1989,7 @@ fn render_connect_server_section(
                         });
                     } else {
                         ui.label(
-                            RichText::new("Connect to host")
+                            RichText::new("Server details")
                                 .size(14.5)
                                 .strong()
                                 .color(tokens.text_primary),
@@ -2497,73 +2272,24 @@ fn render_connect_server_section(
 
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Discovered devices")
+                            RichText::new("Nearby devices")
                                 .size(14.5)
                                 .strong()
                                 .color(tokens.text_primary),
                         );
-                        if !unconnected_peers.is_empty() || state.network_scanning_lan {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let scan_lbl = if state.network_scanning_lan {
-                                    "Scanning\u{2026}"
-                                } else {
-                                    "Scan LAN"
-                                };
-                                if busy_action_button(ui, scan_lbl, ButtonVariant::Default, state.network_scanning_lan, tokens)
-                                    .clicked()
-                                    && !state.network_scanning_lan
-                                {
-                                    request_lan_scan(state);
-                                *action = ShellAction::DiscoverValorPeers;
-                                }
-                            });
-                        }
                     });
-
                     ui.add_space(12.0);
-
-                    if state.network_scanning_lan {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(20.0).color(tokens.accent));
-                            ui.ctx().request_repaint();
-                            ui.vertical(|ui| {
-                                ui.label(
-                                    RichText::new("Scanning local network for Valor peers\u{2026}")
-                                        .size(12.5)
-                                        .color(tokens.text_muted),
-                                );
-                                ui.add_space(2.0);
-                                ui.label(
-                                    RichText::new(animate_dots(ui, "This usually takes a second"))
-                                        .size(12.0)
-                                        .color(tokens.text_tertiary),
-                                );
-                            });
-                        });
-                    } else if unconnected_peers.is_empty() {
-                        ui.add_space(6.0);
-                        let empty_msg = if state.discovered_valor_peers.is_empty() {
-                            "No Valor peers discovered on LAN"
+                    if unconnected_peers.is_empty() {
+                        let message = if state.network_scanning_lan {
+                            "Devices will appear here as they respond."
+                        } else if !state.discovered_valor_peers.is_empty() {
+                            "All nearby devices are connected."
+                        } else if state.network_lan_scan_done {
+                            "No devices found. Check that sharing is enabled on the other PC."
                         } else {
-                            "All discovered peers are already connected"
+                            "Use Scan nearby to find PCs running Valor on this network."
                         };
-                        ui.label(
-                            RichText::new(empty_msg)
-                                .size(12.5)
-                                .color(tokens.text_muted),
-                        );
-                        ui.add_space(12.0);
-                        let scan_lbl = if state.network_scanning_lan {
-                            "Scanning\u{2026}"
-                        } else {
-                            "Scan LAN"
-                        };
-                        let scan_resp = busy_action_button(ui, scan_lbl, ButtonVariant::Default, state.network_scanning_lan, tokens);
-                        if scan_resp.clicked() && !state.network_scanning_lan {
-                            request_lan_scan(state);
-                            *action = ShellAction::DiscoverValorPeers;
-                        }
+                        ui.label(RichText::new(message).size(13.0).color(tokens.text_secondary));
                     } else {
                         let peers = unconnected_peers;
                         ui.vertical(|ui| {
@@ -2768,6 +2494,33 @@ mod tests {
     }
 
     #[test]
+    fn local_server_options_stack_only_when_narrow() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        for width in [370., 920.] {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.))),
+                ..Default::default()
+            }, |ui| {
+                render_this_pc_server_section(ui, &mut state, &tokens, &mut ShellAction::None);
+            });
+            out.textures_delta.clear();
+            let pos = |label: &str| out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+                _ => None,
+            }).unwrap();
+            let identity = pos("Server identity");
+            let access = pos("Access & startup");
+            if width < 690. {
+                assert!(access.y > identity.y + 100.);
+            } else {
+                assert!(access.x > identity.x + 300. && (access.y - identity.y).abs() < 1.);
+            }
+        }
+    }
+
+    #[test]
     fn network_page_renders_in_dark_and_light_at_720p_1080p_and_narrow() {
         for (light, (w, h)) in [
             (false, (1280.0, 720.0)),
@@ -2810,10 +2563,17 @@ mod tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))),
                 ..Default::default()
             };
-            let mut out = ctx.run_ui(raw, |ui| {
-                render_servers_page(ui, &mut state, &tokens, &[], &mut textures, &mut action);
-            });
-            out.textures_delta.clear();
+            for section in 0..=4 {
+                state.network_active_section = section;
+                for scanning in [false, true] {
+                    state.network_scanning_lan = scanning;
+                    let mut out = ctx.run_ui(raw.clone(), |ui| {
+                        render_servers_page(ui, &mut state, &tokens, &[], &mut textures, &mut action);
+                    });
+                    out.textures_delta.clear();
+                    assert!(!out.shapes.is_empty());
+                }
+            }
         }
     }
 }

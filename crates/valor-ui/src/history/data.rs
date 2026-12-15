@@ -411,7 +411,7 @@ pub fn build_history_snapshot(
     items: &[MediaItem],
     tmdb_cache: &HashMap<String, TmdbSeriesInfo>,
     trakt_watched_keys: &HashSet<String>,
-    optimistically_done: &HashSet<String>,
+    confirmed_marks: &HashSet<String>,
     removed_session_ids: &HashSet<String>,
     selected_year: i32,
     trakt_connected: bool,
@@ -625,9 +625,6 @@ pub fn build_history_snapshot(
             .as_deref()
             .and_then(|k| find_tmdb(k))
             .or(info);
-        let overview = info_for_series
-            .map(|i| i.overview.clone())
-            .unwrap_or_default();
         let backdrop_path = info_for_series.and_then(|i| i.backdrop_path.clone());
         let poster_path = info_for_series.and_then(|i| i.poster_path.clone());
         let imdb_id = info_for_series.and_then(|i| i.imdb_id.clone());
@@ -640,6 +637,11 @@ pub fn build_history_snapshot(
         let (derived_season, derived_episode) = parse_episode_nums(episode.as_deref());
         let season_number = season_number.or(derived_season);
         let episode_number = episode_number.or(derived_episode);
+        let episode_detail = season_number.zip(episode_number)
+            .and_then(|key| info_for_series?.episode_details.get(&key));
+        let overview = episode_detail.map(|detail| &detail.overview)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| info_for_series.map(|info| &info.overview)).cloned().unwrap_or_default();
         let episode_title = match (season_number, episode_number) {
             (Some(s_num), Some(e_num)) => info_for_series.and_then(|i| {
                 i.episode_titles
@@ -705,9 +707,15 @@ pub fn build_history_snapshot(
         };
         let kind = classify_kind(&scratch, has_series, false, false);
         let thumbnail_path = crate::media_pages::thumbnail_path(&s.fingerprint);
-        let marked_done = optimistically_done.contains(&s.fingerprint) || progress >= 0.90;
-        let trakt_watched_flag = trakt_watched_keys.contains(&s.fingerprint)
-            || trakt_watched_keys.contains(&title.to_lowercase());
+        let marked_done = confirmed_marks.contains(&s.fingerprint) || progress >= 0.90;
+        let matches_trakt = |id: &str| match season_number.zip(episode_number) {
+            Some((season, episode)) => trakt_watched_keys.contains(&format!("episode:{id}:{season}:{episode}")),
+            None => trakt_watched_keys.contains(id),
+        };
+        let trakt_watched_flag = confirmed_marks.contains(&s.fingerprint)
+            || trakt_watched_keys.contains(&s.fingerprint)
+            || matches_trakt(&title.to_lowercase())
+            || tmdb_id.is_some_and(|id| matches_trakt(&format!("tmdb:{id}")));
         let item = HistoryItem {
             kind,
             thumbnail_path,

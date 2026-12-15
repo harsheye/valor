@@ -687,6 +687,22 @@ struct ArkeGlideState<K> {
     anim: Option<(Rect, Rect, std::time::Instant)>,
 }
 
+/// Arrow-key stepping for a focused tab strip: Right/Down moves to the
+/// next slot, Left/Up wraps to the previous one. Returns the new index
+/// when a step key was pressed this frame.
+pub fn arke_tab_step_index(ui: &egui::Ui, focused: bool, idx: usize, len: usize) -> Option<usize> {
+    if !focused || len == 0 {
+        return None;
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowDown)) {
+        Some((idx + 1) % len)
+    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp)) {
+        Some((idx + len - 1) % len)
+    } else {
+        None
+    }
+}
+
 pub fn arke_glide_rect<K: PartialEq + Clone + Send + Sync + 'static>(
     ui: &egui::Ui,
     id: egui::Id,

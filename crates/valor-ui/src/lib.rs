@@ -10,6 +10,9 @@ pub mod history;
 pub mod icons;
 pub mod layout;
 pub mod media_pages;
+pub mod playback_dialog;
+mod page_style;
+pub mod video_grid;
 
 pub mod player_controller;
 pub mod player_ui;
@@ -41,3 +44,5 @@ pub use playlists_tab::{render as render_playlists_tab, LibraryCtx};
 pub use poster_card::{letter_avatar_color, ListRow, ListRowProps, PosterCard, PosterCardProps};
 pub use texture_cache::LruTextureCache;
 pub use theme::{Theme, ValorTheme};
+
+

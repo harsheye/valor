@@ -160,6 +160,22 @@ impl<'a> ActionButton<'a> {
 }
 
 pub fn paint_button_icon(painter: &egui::Painter, icon: ButtonIcon, c: Pos2, col: Color32) {
+    let asset = match icon {
+        ButtonIcon::Play => Some("play"),
+        ButtonIcon::Plus => Some("plus"),
+        ButtonIcon::Queue => Some("queue"),
+        ButtonIcon::Shuffle => Some("shuffle"),
+        ButtonIcon::Check => Some("check"),
+        ButtonIcon::Edit => Some("pencil-simple"),
+        ButtonIcon::More => Some("dots-three"),
+        ButtonIcon::Bell | ButtonIcon::FolderSearch => None,
+    };
+    if let Some(name) = asset {
+        let rect = Rect::from_center_size(c, egui::Vec2::splat(16.0));
+        if crate::icons::paint_asset(painter, rect, name, col) {
+            return;
+        }
+    }
     match icon {
         ButtonIcon::Play => {
             let r = 5.5;
@@ -250,7 +266,7 @@ impl Chip {
             .corner_radius(radii::CHIP)
             .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
-                ui.label(RichText::new(label).size(12.5).color(fg));
+                ui.add(egui::Label::new(RichText::new(label).size(12.5).color(fg)).extend());
             });
     }
 }
@@ -427,7 +443,7 @@ impl EpisodeRow {
         let meta_font = FontId::proportional(12.5);
 
         let mut prefix_parts = Vec::new();
-        if let Some(ad) = ep.air_date.filter(|s| !s.trim().is_empty()) {
+        if let Some(ad) = ep.air_date.filter(|s| !ep.is_unaired && !s.trim().is_empty()) {
             prefix_parts.push(ad.trim().to_string());
         }
         if let Some(rt) = ep.runtime_mins.filter(|&m| m > 0) {

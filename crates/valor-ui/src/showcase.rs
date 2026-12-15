@@ -4,7 +4,7 @@ use crate::{
 use egui::*;
 use valor_core::models::MediaItem;
 
-fn art(
+pub(crate) fn art(
     ui: &Ui,
     state: &ShellState,
     cache: &mut LruTextureCache,
@@ -31,12 +31,11 @@ fn art(
 }
 
 pub fn ambient(ui: &Ui, tex: Option<&TextureHandle>, home: bool) {
-    let rgb = tex
+    let palette = tex
         .and_then(|t| {
             ui.ctx()
-                .data(|d| d.get_temp::<[u8; 3]>(Id::new(("ambient", t.id()))))
-        })
-        .unwrap_or([93, 84, 115]);
+                .data(|d| d.get_temp::<crate::texture_cache::AmbientPalette>(Id::new(("ambient", t.id()))))
+        });
     let Some((slot, r)) = ui
         .ctx()
         .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(Id::new("showcase_bg")))
@@ -49,18 +48,26 @@ pub fn ambient(ui: &Ui, tex: Option<&TextureHandle>, home: bool) {
             let u = x as f32 / 24.;
             let v = y as f32 / 16.;
             let glow = if home {
-                0.56 * (1. - v).powi(3)
+                0.28 * (1. - v).powi(3)
             } else {
-                0.78 * (-3.8 * u * u - 1.7 * v * v).exp()
+                (0.51 - 0.20 * (u * std::f32::consts::PI).sin()) * (1. - v * v)
             };
-            let channel = |base: f32, c: u8| (base + (c as f32 - base) * glow) as u8;
+            let channel = |i: usize| {
+                let c = match &palette {
+                    Some(p) if home => p.mean[i] as f32,
+                    Some(p) => {
+                        let [tl, tr, bl, br] = p.corners;
+                        let top = tl[i] + (tr[i] - tl[i]) * u;
+                        let bottom = bl[i] + (br[i] - bl[i]) * u;
+                        top + (bottom - top) * (v * 1.6).min(1.)
+                    }
+                    None => [118., 30., 69.][i],
+                };
+                (8. + (c - 8.) * glow) as u8
+            };
             mesh.colored_vertex(
                 r.min + vec2(u * r.width(), v * r.height()),
-                Color32::from_rgb(
-                    channel(21., rgb[0]),
-                    channel(20., rgb[1]),
-                    channel(26., rgb[2]),
-                ),
+                Color32::from_rgb(channel(0), channel(1), channel(2)),
             );
             if x > 0 && y > 0 {
                 let n = y * 25 + x;
@@ -73,20 +80,16 @@ pub fn ambient(ui: &Ui, tex: Option<&TextureHandle>, home: bool) {
         .layer_painter(ui.layer_id())
         .set(slot, Shape::mesh(mesh));
 }
-pub fn series(ui: &Ui, state: &ShellState, cache: &mut LruTextureCache, fp: &str, key: &str) {
-    let tex = art(ui, state, cache, fp, Some(key), true);
-    ambient(ui, tex.as_ref(), false);
-}
-
 pub fn feature(
     ui: &mut Ui,
-    state: &ShellState,
+    state: &mut ShellState,
     cache: &mut LruTextureCache,
     item: &MediaItem,
     key: Option<&str>,
     title: &str,
     start: f64,
     home: bool,
+    preview: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
 ) -> bool {
     let tex = art(ui, state, cache, &item.fingerprint, key, !home);
     ambient(ui, tex.as_ref(), home);
@@ -112,9 +115,18 @@ pub fn feature(
         .interact(cover, ui.id().with("feature-play"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     ui.painter()
-        .rect_filled(cover, 22, Color32::from_rgb(29, 27, 36));
+        .rect_filled(cover, 22, Color32::from_rgb(24, 24, 24));
     if let Some(t) = tex {
         paint_cover_image(ui, &t, cover, CornerRadius::same(22));
+    }
+    let preview_path = std::path::Path::new(&item.file_path);
+    let mut preview_control_clicked = false;
+    let mut preview_visible = false;
+    if let Some(source) = preview.filter(|_| home) {
+        if let Some(shape) = source.preview(ui, cover, preview_path, start) {
+            preview_visible = state.hero_preview_playing && source.ready_for(preview_path);
+            ui.painter().add(shape);
+        }
     }
     if home {
         let mut mesh = Mesh::default();
@@ -139,6 +151,7 @@ pub fn feature(
             }
         }
         ui.painter().add(mesh);
+        crate::hero_preview::mask_corners(ui,r,22.,Color32::BLACK);
     }
     let x = if home {
         r.left() + 28.
@@ -174,19 +187,31 @@ pub fn feature(
     }
     let mut y = r.bottom() - 44.;
     let play = Rect::from_center_size(pos2(x + 57., y), vec2(114., 40.));
-    ui.painter().rect_filled(play, 20, Color32::WHITE);
-    ui.painter().text(
-        play.center(),
-        Align2::CENTER_CENTER,
-        if start > 0. {
-            "▶  Resume"
-        } else {
-            "▶  Play"
-        },
-        FontId::proportional(16.),
-        Color32::BLACK,
-    );
-    y -= 38.;
+    let transition = ui.ctx().animate_bool_with_time(response.id.with(("preview", &item.fingerprint)),
+        preview_visible, if state.settings_reduce_motion { 0. } else { 0.32 });
+    let play_clicked = if transition < 0.99 {
+        let play_button = ui.interact(play, ui.scope_id().with("play-pill"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let hover = ui.ctx().animate_bool_with_time(play_button.id.with("hover"), play_button.hovered(),
+            if state.settings_reduce_motion { 0. } else { 0.09 });
+        let mut button_painter = ui.painter().clone();
+        button_painter.set_opacity(1. - transition);
+        let inset = if play_button.is_pointer_button_down_on() { -1.5 } else { hover * 2. };
+        button_painter.rect_filled(play.expand(inset), 20, Color32::from_gray((255. - 24. * hover) as u8));
+        button_painter.text(
+            play.center(),
+            Align2::CENTER_CENTER,
+            if start > 0. {
+                "▶  Resume"
+            } else {
+                "▶  Play"
+            },
+            FontId::proportional(16.),
+            Color32::BLACK,
+        );
+        play_button.clicked()
+    } else { false };
+    y -= 38. - transition * 58.;
     let mut line = |s: String, size: f32, rows: usize| {
         if s.is_empty() {
             return;
@@ -194,9 +219,11 @@ pub fn feature(
         let mut j = text::LayoutJob::simple(s, FontId::proportional(size), Color32::WHITE, width);
         j.wrap.max_rows = rows;
         let g = ui.painter().layout_job(j);
-        y -= g.size().y;
-        ui.painter().galley(pos2(x, y), g, Color32::WHITE);
-        y -= 12.;
+        let opacity = if rows > 1 { 1. - transition } else { 1. };
+        y -= (g.size().y + 12.) * opacity;
+        let mut text = ui.painter().clone();
+        text.set_opacity(opacity);
+        text.galley(pos2(x, y + 12.), g, Color32::WHITE);
     };
     if let Some(i) = info {
         line(i.overview.clone(), 16., if home { 3 } else { 5 });
@@ -227,37 +254,26 @@ pub fn feature(
     } else {
         line(title.to_owned(), (width / 11.).clamp(24., 52.), 1);
     }
-    let clicked = response.clicked()
-        || ui
-            .interact(play, ui.id().with("play-pill"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked();
-    if !home {
-        if let Some(i) = info.filter(|i| !i.cast.is_empty()) {
-            ui.add_space(22.);
-            ui.heading("Actors");
-            ScrollArea::horizontal().show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    for person in &i.cast {
-                        ui.vertical(|ui| {
-                            ui.set_width(128.);
-                            let (r, _) = ui.allocate_exact_size(vec2(128., 180.), Sense::hover());
-                            if let Some(t) = person.photo_path.as_ref().and_then(|p| {
-                                cache.get_or_request(ui.ctx(), &p.to_string_lossy(), Some(p))
-                            }) {
-                                paint_cover_image(ui, t, r, CornerRadius::same(14));
-                            } else {
-                                ui.painter().rect_filled(r, 14, Color32::from_gray(30));
-                            }
-                            ui.label(&person.name);
-                            ui.weak(&person.role);
-                        });
-                    }
-                });
-            });
+    if home && !item.is_missing {
+        for (offset, icon, label) in [
+            (94., if state.hero_preview_playing { "pause" } else { "play" },
+                if state.hero_preview_playing { "Pause preview" } else { "Resume preview" }),
+            (44., if state.hero_preview_muted { "speaker-simple-slash" } else { "speaker-simple-high" },
+                if state.hero_preview_muted { "Unmute preview" } else { "Mute preview" }),
+        ] {
+            let center = pos2(r.right() - offset, r.top() + 38.);
+            let hit = Rect::from_center_size(center, vec2(40., 40.));
+            let button = ui.interact(hit, response.id.with(offset as i32), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+            crate::icons::paint_asset(ui.painter(), hit.shrink(if button.hovered() { 6. } else { 8. }), icon, Color32::WHITE);
+            if button.clicked() {
+                preview_control_clicked = true;
+                if offset == 94. { state.hero_preview_playing = !state.hero_preview_playing; }
+                else { state.hero_preview_muted = !state.hero_preview_muted; }
+            }
         }
     }
-    clicked
+    !preview_control_clicked && (response.clicked() || play_clicked)
 }
 
 pub fn lane_range(
@@ -290,15 +306,10 @@ pub fn lane_range(
                 .on_hover_cursor(CursorIcon::PointingHand);
             let painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, id));
             painter.rect_filled(rect, 15, Color32::from_black_alpha(215));
-            let sign = if right { 1. } else { -1. };
-            painter.add(Shape::line(
-                vec![
-                    center + vec2(-4. * sign, -8.),
-                    center + vec2(4. * sign, 0.),
-                    center + vec2(-4. * sign, 8.),
-                ],
-                Stroke::new(2., Color32::WHITE),
-            ));
+            crate::icons::paint_asset(
+                &painter, Rect::from_center_size(center, vec2(26., 26.)),
+                if right { "caret-right" } else { "caret-left" }, Color32::WHITE,
+            );
             if ui.rect_contains_pointer(rect) {
                 ui.ctx()
                     .data_mut(|d| d.insert_temp(Id::new("nf_arrow"), true));
@@ -340,6 +351,7 @@ pub fn lane(
     let (_, row) = ui.allocate_space(vec2(ui.available_width(), h + 18.));
     for (col, index) in range.enumerate() {
         let Entry(m, key, title, start, dur) = entries[index];
+        let start = if start > 0. && crate::video_grid::local_clip(m, state) { 0. } else { start };
         let r = Rect::from_min_size(row.min + vec2(col as f32 * (w + 16.), 0.), vec2(w, h));
         let resp = ui
             .interact(r, id.with(index), Sense::click())
@@ -399,17 +411,19 @@ pub fn resume(
         ui.painter()
             .text(p, Align2::LEFT_BOTTOM, name, f, Color32::WHITE);
     };
-    draw(ui, r, tex.as_ref());
+    let hover = ui.ctx().animate_bool_with_time(response.id.with("lift"), response.hovered(),
+        if state.settings_reduce_motion { 0. } else { 0.09 });
+    draw(ui, r.expand(3. * hover), tex.as_ref());
     let track = |ui: &Ui, p: Pos2, w: f32| {
         ui.painter()
             .hline(p.x..=p.x + w, p.y, Stroke::new(3., Color32::LIGHT_GRAY));
         ui.painter().hline(
             p.x..=p.x + w * (start / duration.max(1.)).clamp(0., 1.) as f32,
             p.y,
-            Stroke::new(3., Color32::from_rgb(235, 18, 42)),
+            Stroke::new(3., Color32::from_rgb(232, 20, 32)),
         );
     };
-    if start > 0. {
+    if start > 0. && !crate::video_grid::local_clip(item, state) {
         track(
             ui,
             r.left_bottom() + vec2(r.width() * 0.2, 6.),
@@ -433,6 +447,39 @@ struct Tile {
     r: Rect,
     bounds: Rect,
     start: f64,
+    clip_rows: Option<Vec<String>>,
+}
+
+impl Tile {
+    fn footer_height(&self) -> f32 {
+        self.clip_rows.as_ref().map_or(if self.start > 0. { 139. } else { 115. }, |rows| 86. + 18. * rows.len() as f32)
+    }
+}
+
+fn clip_rows(item: &MediaItem, state: &ShellState) -> Vec<String> {
+    let path = std::path::Path::new(&item.file_path);
+    let metadata = state.video_metadata.read();
+    let info = metadata.get(&item.file_path);
+    let mut rows = Vec::with_capacity(3);
+    if let Some(date) = info.and_then(|m| m.recorded) {
+        rows.push(format!("Recorded  {}", date.format("%d %b %Y · %H:%M")));
+    } else {
+        // Forwarded videos often have a dated filename but no recording tags.
+        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let digits = stem.split(|c: char| !c.is_ascii_digit()).find(|s| s.len() == 8);
+        if let Some(date) = digits.and_then(|s| chrono::NaiveDate::parse_from_str(s, "%Y%m%d").ok()) {
+            rows.push(format!("{} · From filename", date.format("%d %b %Y")));
+        }
+        if let Some(date) = info.and_then(|m| m.modified) {
+            rows.push(format!("Modified  {}", date.format("%d %b %Y · %H:%M")));
+        }
+    }
+    if let Some(location) = info.and_then(|m| m.location.as_deref()) {
+        rows.push(format!("Near  {location}"));
+    } else if let Some(folder) = path.parent().and_then(|p| p.file_name()) {
+        rows.push(format!("Folder  {}", folder.to_string_lossy()));
+    }
+    rows
 }
 
 pub fn candidate(ui: &Ui, response: &Response) -> bool {
@@ -459,6 +506,7 @@ pub fn tile(
     let id = response.id;
     let bounds = ui.clip_rect().intersect(ui.ctx().content_rect());
     let hovered = response.hovered() || ui.rect_contains_pointer(r);
+    let clip = key.is_none() && crate::video_grid::local_clip(item, state);
     ui.ctx().data_mut(|d| {
         let active = Id::new("nf_active");
         if hovered || d.get_temp::<Tile>(active).is_some_and(|v| v.id == id) {
@@ -469,7 +517,8 @@ pub fn tile(
                 title: title.into(),
                 r,
                 bounds,
-                start,
+                start: if clip { 0. } else { start },
+                clip_rows: clip.then(|| clip_rows(item, state)),
             };
             if hovered {
                 d.insert_temp(Id::new("nf_target"), tile.clone());
@@ -490,7 +539,7 @@ fn expanded(tile: &Tile, screen: Rect) -> Rect {
         .min(bounds.width());
     let size = vec2(
         w,
-        (w * 0.5625 + 155.)
+        (w * 0.5625 + tile.footer_height())
             .max(r.height())
             .min(bounds.height().max(1.)),
     );
@@ -517,6 +566,14 @@ fn expanded(tile: &Tile, screen: Rect) -> Rect {
     )
 }
 
+pub fn dismiss_preview(ctx: &Context) {
+    ctx.data_mut(|d| {
+        d.remove::<Tile>(Id::new("nf_active"));
+        d.remove::<Tile>(Id::new("nf_target"));
+        d.remove::<(Id, f64)>(Id::new("nf_hover_dwell"));
+    });
+}
+
 pub fn previews(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -541,7 +598,7 @@ pub fn previews(
         || state.settings_modal_open
         || state.active_popup.is_some()
     {
-        ui.ctx().data_mut(|d| d.remove::<Tile>(active));
+        dismiss_preview(ui.ctx());
         return;
     }
     let dwell_id = Id::new("nf_hover_dwell");
@@ -553,16 +610,21 @@ pub fn previews(
             d.insert_temp(dwell_id, (next.id, since));
             since
         });
-        if now - since < 0.7 { ui.ctx().request_repaint_after(std::time::Duration::from_millis(16)); }
-        now - since >= 0.7
+        let delay = if state.settings_reduce_motion { 0. } else { 0.24 };
+        if now - since < delay { ui.ctx().request_repaint(); }
+        now - since >= delay && !ui.input(|i| i.pointer.any_down())
     } else {
         ui.ctx().data_mut(|d| d.remove::<(Id, f64)>(dwell_id));
         false
     };
-    let Some(tile) = previous.clone().or_else(|| target.clone().filter(|_| ready)) else {
+    let screen = ui.ctx().content_rect();
+    let switching = ready && previous.as_ref().zip(target.as_ref()).is_some_and(|(old, next)|
+        old.id != next.id && !ui.input(|i| i.pointer.hover_pos().is_some_and(|p| expanded(old, screen).contains(p))));
+    let previous = previous.filter(|_| !switching);
+    let Some(tile) = previous.as_ref().or_else(|| target.as_ref().filter(|_| ready)) else {
         return;
     };
-    let end = expanded(&tile, ui.ctx().content_rect().shrink(6.));
+    let end = expanded(tile, ui.ctx().content_rect().shrink(6.));
     let over = ui.input(|i| i.pointer.hover_pos().is_some_and(|p| end.contains(p)));
     // Once the tile has expanded, the expanded panel IS the tile:
     // staying anywhere inside it (or back over the original tile)
@@ -579,10 +641,11 @@ pub fn previews(
         .data(|d| d.get_temp::<(f64, f32, bool)>(timer))
         .filter(|_| previous.is_some())
         .unwrap_or((now, 0., true));
-    let phase = ((now - since) / 0.25).clamp(0., 1.) as f32;
+    let duration = if opening { 0.26 } else { 0.18 };
+    let phase = ((now - since) / duration).clamp(0., 1.) as f32;
     let mut t = egui::lerp(
         from..=if opening { 1. } else { 0. },
-        phase * phase * (3. - 2. * phase),
+        1. - (1. - phase).powi(3),
     );
     if state.settings_reduce_motion {
         t = if want { 1. } else { 0. };
@@ -609,11 +672,11 @@ pub fn previews(
         r,
         start,
         ..
-    } = &tile;
+    } = tile;
     let (r, id, start, key, title) = (*r, *id, *start, key.as_deref(), title.as_str());
     let duration = item.duration.max(start);
     let (pos, size, w) = (end.min, end.size(), end.width());
-    let tex = art(ui, state, cache, &item.fingerprint, key, false);
+    let episode_card = key.is_some() && state.selected_series.as_deref() == key;
     let info = key
         .and_then(|k| state.tmdb_info_for(k))
         .or_else(|| state.tmdb_library_details.get(&item.fingerprint));
@@ -621,33 +684,39 @@ pub fn previews(
         i.episode_details
             .get(&(item.season_number?, item.episode_number?))
     });
-    let still = crate::media_pages::still(ui, episode.and_then(|d| d.still_path.as_deref()))
-        .or_else(|| episode.and_then(|_| crate::media_pages::thumbnail_path(&item.fingerprint)))
+    let still = if episode_card { crate::media_pages::still(ui, episode.and_then(|d| d.still_path.as_deref()))
+        .or_else(|| crate::media_pages::thumbnail_path(&item.fingerprint))
         .and_then(|p| {
             cache
                 .get_or_request(ui.ctx(), &p.to_string_lossy(), Some(&p))
                 .cloned()
         })
-        .or(tex);
+    } else {
+        art(ui, state, cache, &item.fingerprint, key, false)
+    };
     let panel = Rect::from_min_size(r.min + (pos - r.min) * t, r.size() + (size - r.size()) * t)
         .intersect(tile.bounds);
     if !panel.is_positive() {
         return;
     }
     let mut popup = ui.new_child(UiBuilder::new().max_rect(panel).id_salt(id));
+    if !want { popup.disable(); }
     popup.set_clip_rect(panel);
     let image = Rect::from_min_size(
         panel.min,
-        vec2(panel.width(), (panel.height() - 155. * t).max(1.)),
+        vec2(panel.width(), (panel.height() - tile.footer_height() * t).max(1.)),
     );
     let hit = popup
-        .interact(panel, id.with("panel"), Sense::click())
+        .interact(image, id.with("panel"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
-    let painter = ui
-        .ctx()
-        .layer_painter(LayerId::new(Order::Tooltip, id))
-        .with_clip_rect(panel);
-    painter.rect_filled(panel, 12, Color32::from_gray(24));
+    let layer = ui.ctx().layer_painter(LayerId::new(Order::Tooltip, id));
+    let shadow = egui::Shadow {
+        offset: [0, 8], blur: 28, spread: 3,
+        color: Color32::from_black_alpha((185. * t) as u8),
+    };
+    layer.add(shadow.as_shape(panel, CornerRadius::same(10)));
+    let mut painter = layer.with_clip_rect(panel);
+    painter.rect_filled(panel, 10, Color32::from_gray(24));
     if let Some(tex) = still {
         let shape = epaint::RectShape::filled(
             image,
@@ -664,48 +733,50 @@ pub fn previews(
         let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(ratio.min(1.), ratio.recip().min(1.)));
         painter.add(shape.with_texture(tex.id(), uv));
     }
-    let p = image.left_bottom() + vec2(16., 14.);
+    // Keep the artwork in place as the controls fade in under it.
+    let reveal = ((t - 0.48) / 0.52).clamp(0., 1.);
+    if reveal <= 0. { return; }
+    painter.set_opacity(reveal);
+    if reveal < 0.65 { popup.disable(); }
+    let p = image.left_bottom() + vec2(16., 14. + 7. * (1. - reveal));
     let f = FontId::proportional(16.);
     let label = match (item.season_number, item.episode_number) {
         (Some(s), Some(e)) => format!(
             "S{s}:E{e}   {}",
-            episode.map_or(item.title.as_str(), |d| &d.title)
+            episode.map(|d| d.title.as_str()).filter(|t| !t.is_empty()).unwrap_or(&item.title)
         ),
         _ => title.to_owned(),
     };
     let mut play = false;
-    for (n, label) in ["▶", "+", "♥"].iter().enumerate() {
+    for n in 0..3 {
         let center = p + vec2(17. + 43. * n as f32, 15.);
         let b = popup.interact(
             Rect::from_center_size(center, vec2(36., 36.)),
             id.with(n),
             Sense::click(),
         );
+        let highlight = ui.ctx().animate_bool_with_time(b.id.with("highlight"), b.hovered(),
+            if state.settings_reduce_motion { 0. } else { 0.085 });
+        let radius = if b.is_pointer_button_down_on() { 14.5 } else { 16. + 1.5 * highlight };
         painter.circle_filled(
             center,
-            16.,
+            radius,
             if n == 0 {
                 Color32::WHITE
-            } else if b.hovered() {
-                Color32::DARK_GRAY
             } else {
-                Color32::from_gray(40)
+                Color32::from_gray((40. + 45. * highlight) as u8)
             },
         );
-        painter.circle_stroke(center, 16., Stroke::new(1., Color32::GRAY));
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            *label,
-            f.clone(),
-            if n == 0 {
-                Color32::BLACK
-            } else if n == 2 && state.favourites.contains(&item.fingerprint) {
-                Color32::LIGHT_RED
-            } else {
-                Color32::WHITE
-            },
-        );
+        painter.circle_stroke(center, radius, Stroke::new(1., Color32::GRAY));
+        let saved = state.favourites.contains(&item.fingerprint);
+        let icon = match n {
+            0 => "play",
+            1 => "plus",
+            _ => crate::icons::love_icon(saved, b.hovered(), b.is_pointer_button_down_on()),
+        };
+        let tint = if n == 0 { Color32::BLACK } else if n == 2 && saved { Color32::LIGHT_RED } else { Color32::WHITE };
+        crate::icons::paint_asset(&painter, Rect::from_center_size(center, vec2(19., 19.)), icon, tint);
+        let b = b.on_hover_cursor(egui::CursorIcon::PointingHand);
         if b.clicked() {
             match n {
                 0 => play = true,
@@ -723,7 +794,7 @@ pub fn previews(
             .movies
             .iter()
             .any(|m| m.primary_fingerprint == item.fingerprint);
-    if key.is_some() || movie {
+    if (key.is_some() && !episode_card) || movie {
         // Icon-only affordance: a round button carrying a downward chevron
         // (⌄) instead of a "More details" pill — it reads as "expand this
         // tile" without spending horizontal space on a text label.
@@ -740,16 +811,10 @@ pub fn previews(
             17.,
             Color32::from_gray(if button.hovered() { 85 } else { 47 }),
         );
-        let c = details.center();
-        let r = 4.6_f32;
-        painter.add(Shape::line(
-            vec![
-                c + vec2(-r, -r * 0.55),
-                c + vec2(0., r * 0.65),
-                c + vec2(r, -r * 0.55),
-            ],
-            Stroke::new(1.8, Color32::WHITE),
-        ));
+        crate::icons::paint_asset(
+            &painter, Rect::from_center_size(details.center(), vec2(21., 21.)),
+            "caret-down", Color32::WHITE,
+        );
         if button.clicked() {
             state.selected_folder = None;
             state.selected_nav = crate::shell_state::NavItem::Library;
@@ -765,53 +830,72 @@ pub fn previews(
                 d.insert_temp(Id::new("valor_this_pc_main_view"), false);
                 d.remove::<Tile>(active);
                 if movie {
-                    d.insert_temp(Id::new("netflix_movie"), item.fingerprint.clone());
+                    d.insert_temp(Id::new("library_movie"), item.fingerprint.clone());
                 }
             });
             *action = crate::shell::ShellAction::None;
             return;
         }
     }
-    painter.text(
-        p + vec2(0., 40.),
-        Align2::LEFT_TOP,
-        crate::ui_helpers::truncate_text_exact(&painter, &label, f.clone(), w - 32.),
-        f,
-        Color32::WHITE,
-    );
-    let description = episode
-        .map(|d| d.overview.as_str())
-        .filter(|s| !s.is_empty())
-        .or_else(|| info.map(|i| i.overview.as_str()))
-        .unwrap_or("");
-    let mut job = text::LayoutJob::simple(
-        description.into(),
-        FontId::proportional(13.),
-        Color32::LIGHT_GRAY,
-        w - 32.,
-    );
-    job.wrap.max_rows = 2;
-    painter.galley(
-        p + vec2(0., 65.),
-        painter.layout_job(job),
-        Color32::LIGHT_GRAY,
-    );
-    let bar = p + vec2(0., 116.);
-    let len = (w - 146.).max(10.);
-    painter.hline(bar.x..=bar.x + len, bar.y, Stroke::new(3., Color32::GRAY));
-    painter.hline(
-        bar.x..=bar.x + len * (start / duration.max(1.)).clamp(0., 1.) as f32,
-        bar.y,
-        Stroke::new(3., Color32::RED),
-    );
-    painter.text(
-        pos2(panel.right() - 14., bar.y),
-        Align2::RIGHT_CENTER,
-        format!("{:.0} of {:.0}m", start / 60., duration / 60.),
-        FontId::proportional(14.),
-        Color32::WHITE,
-    );
-    if want && (play || hit.clicked()) {
+    if let Some(rows) = &tile.clip_rows {
+        painter.text(p + vec2(0., 40.), Align2::LEFT_TOP,
+            crate::ui_helpers::truncate_text_exact(&painter, &label, f.clone(), w - 32.),
+            f, Color32::WHITE);
+        let path = std::path::Path::new(&item.file_path);
+        let ext = path.extension().and_then(|v| v.to_str()).unwrap_or("").to_uppercase();
+        let bytes = crate::shell::format_file_size(item.size_bytes);
+        let specs = [ext, bytes].into_iter().filter(|v| !v.is_empty()).collect::<Vec<_>>().join(" · ");
+        let font = FontId::proportional(13.);
+        painter.text(
+            pos2(panel.right() - 16., p.y + 15.),
+            Align2::RIGHT_CENTER,
+            crate::ui_helpers::truncate_text_exact(&painter, &specs, font.clone(), w - 166.),
+            font.clone(),
+            Color32::LIGHT_GRAY,
+        );
+        for (index, line) in rows.iter().enumerate() {
+            painter.text(
+                p + vec2(0., 62. + index as f32 * 18.),
+                Align2::LEFT_TOP,
+                crate::ui_helpers::truncate_text_exact(&painter, line, font.clone(), w - 32.),
+                font.clone(),
+                Color32::LIGHT_GRAY,
+            );
+        }
+    } else {
+        let mut metadata = Vec::new();
+        if let Some(info) = info.filter(|_| !episode_card) {
+            if !info.release_year.is_empty() { metadata.push(info.release_year.clone()); }
+            if !info.certification.is_empty() { metadata.push(info.certification.clone()); }
+            if key.is_some() && info.total_seasons > 0 {
+                metadata.push(format!("{} season{}", info.total_seasons, if info.total_seasons == 1 { "" } else { "s" }));
+            }
+        }
+        let duration = if episode_card && item.duration <= 0. { episode.and_then(|d| d.runtime_mins).map_or(duration, |m| m as f64 * 60.) } else { duration };
+        if duration > 0. { metadata.push(crate::shell::format_gallery_duration(duration)); }
+        if let Some(h) = item.height {
+            metadata.push(match h { 2160.. => "4K", 720.. => "HD", _ => "SD" }.into());
+        }
+        let genres = info.map(|i| i.genres.iter().take(3).cloned().collect::<Vec<_>>().join("  •  ")).unwrap_or_default();
+        let specs = metadata.join("   ·   ");
+        let (first, second) = if episode_card || start > 0. || genres.is_empty() || specs.is_empty() {
+            (label, if specs.is_empty() { genres } else { specs })
+        } else { (specs, genres) };
+        for (text, y, size, color) in [(first, 44., 14., Color32::WHITE), (second, 68., 13., Color32::from_gray(208))] {
+            let font = FontId::proportional(size);
+            painter.text(p + vec2(0., y), Align2::LEFT_TOP,
+                crate::ui_helpers::truncate_text_exact(&painter, &text, font.clone(), w - 32.),
+                font, color);
+        }
+        if start > 0. && duration > 0. {
+            let bar = p + vec2(0., 103.);
+            let len = (panel.width() - 32.).max(1.);
+            painter.hline(bar.x..=bar.x + len, bar.y, Stroke::new(3., Color32::from_gray(85)));
+            painter.hline(bar.x..=bar.x + len * (start / duration).clamp(0., 1.) as f32,
+                bar.y, Stroke::new(3., Color32::from_rgb(232, 20, 32)));
+        }
+    }
+    if want && (play || hit.clicked()) && *action == crate::shell::ShellAction::None {
         *action = crate::shell::ShellAction::PlayMediaFromMiniBar {
             path: item.file_path.clone().into(),
             start_secs: start,
@@ -856,28 +940,28 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction) {
     }
     Area::new(id.with("controls"))
         .order(Order::Foreground)
-        .fixed_pos(corner + vec2(-158., 9.))
+        .anchor(egui::Align2::RIGHT_TOP, Vec2::ZERO)
         .movable(false)
         .show(ctx, |ui| {
             ui.set_opacity(opacity);
             Frame::new()
-                .corner_radius(22)
+                .corner_radius(0)
                 .fill(Color32::from_black_alpha(228))
-                .inner_margin(4)
+                .inner_margin(0)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.;
+                        ui.spacing_mut().item_spacing.x = 0.;
                         for n in 0..3 {
                             let (rect, resp) =
-                                ui.allocate_exact_size(vec2(42., 34.), Sense::click());
+                                ui.allocate_exact_size(vec2(46., 42.), Sense::click());
                             let c = rect.center();
                             let stroke = Stroke::new(1.6, Color32::WHITE);
                             if resp.hovered() {
                                 ui.painter().rect_filled(
                                     rect,
-                                    16,
+                                    0,
                                     if n == 2 {
-                                        Color32::from_rgb(204, 26, 43)
+                                        Color32::from_rgb(232, 20, 32)
                                     } else {
                                         Color32::from_gray(55)
                                     },

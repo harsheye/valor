@@ -2,6 +2,7 @@ use egui::{Color32, Pos2, Ui};
 use std::f32::consts::PI;
 
 pub fn render_ember_spinner(ui: &mut Ui, center: Pos2, base_radius: f32, time_secs: f64) {
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     let painter = ui.painter();
     let num_particles = 52;
 
@@ -41,6 +42,7 @@ pub fn render_ember_spinner(ui: &mut Ui, center: Pos2, base_radius: f32, time_se
 }
 
 pub fn render_red_arc_spinner(ui: &mut Ui, center: Pos2, radius: f32, time_secs: f64) {
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(16));
     let painter = ui.painter();
     let start_angle = (time_secs as f32 * 4.2) % (2.0 * PI);
     let arc_len = PI * 1.15;

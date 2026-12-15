@@ -76,7 +76,10 @@ pub fn extract_thumbnail_to_file(
         bmi.bmiHeader.biBitCount = 24;
         bmi.bmiHeader.biCompression = BI_RGB.0;
 
-        let mut buffer = vec![0u8; (width * height * 3) as usize];
+        // GDI aligns every 24-bit row to four bytes, including portrait widths.
+        let row = width as usize * 3;
+        let stride = row.next_multiple_of(4);
+        let mut buffer = vec![0u8; stride * height as usize];
         let hdc = GetDC(None);
         let lines = GetDIBits(
             hdc,
@@ -94,6 +97,12 @@ pub fn extract_thumbnail_to_file(
             return Err("GetDIBits failed".into());
         }
 
+        if row != stride {
+            for y in 1..height as usize {
+                buffer.copy_within(y * stride..y * stride + row, y * row);
+            }
+            buffer.truncate(row * height as usize);
+        }
         for chunk in buffer.chunks_exact_mut(3) {
             chunk.swap(0, 2);
         }

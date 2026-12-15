@@ -10,6 +10,8 @@ pub enum CinemaIcon {
     SkipBack10,
     SkipFwd10,
     VolumeHigh,
+    VolumeLow,
+    VolumeZero,
     VolumeMuted,
     Cast,
     NextEpisode,
@@ -40,6 +42,32 @@ pub fn draw_icon(
     color: Color32,
     icon: CinemaIcon,
 ) {
+    let asset = match icon {
+        CinemaIcon::Play => "play",
+        CinemaIcon::Pause => "pause",
+        CinemaIcon::Cast => "screencast",
+        CinemaIcon::VolumeLow => "speaker-simple-low",
+        CinemaIcon::VolumeZero => "speaker-simple-none",
+        CinemaIcon::VolumeHigh => "speaker-simple-high",
+        CinemaIcon::VolumeMuted => "speaker-simple-slash",
+        CinemaIcon::NextEpisode => "skip-forward",
+        CinemaIcon::Episodes => "queue",
+        CinemaIcon::AudioSubs => "subtitles",
+        CinemaIcon::FullscreenEnter => "corners-out",
+        CinemaIcon::FullscreenExit => "corners-in",
+        CinemaIcon::Close => "x",
+        CinemaIcon::Back => "arrow-left",
+        CinemaIcon::Flag => "flag",
+        CinemaIcon::SkipBack10 => "transport.rewind_10",
+        CinemaIcon::SkipFwd10 => "transport.forward_10",
+        CinemaIcon::Speed => "speedometer",
+        CinemaIcon::Check => "check",
+
+    };
+    let rect = Rect::from_center_size(center, Vec2::splat(size));
+    if crate::icons::paint_asset(painter, rect, asset, color) {
+        return;
+    }
     let r = size * 0.5;
     let stroke = Stroke::new(stroke_w, color);
 
@@ -119,7 +147,7 @@ pub fn draw_icon(
                 color,
             );
         }
-        CinemaIcon::VolumeHigh => {
+        CinemaIcon::VolumeHigh | CinemaIcon::VolumeLow | CinemaIcon::VolumeZero => {
             let cone = vec![
                 center + Vec2::new(-r * 0.65, -r * 0.24),
                 center + Vec2::new(-r * 0.30, -r * 0.24),

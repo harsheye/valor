@@ -20,6 +20,19 @@ use valor_player::PlaybackState;
 
 pub struct CinemaSkin;
 
+pub(crate) fn segment_button(
+    ui: &mut Ui, rect: Rect, id: Id, label: &str, font_size: f32, tk: &CinemaTokens,
+) -> egui::Response {
+    let response = accessible_button(ui, rect, id, label, tk);
+    let active = response.hovered() || response.has_focus();
+    let fill = if active { Color32::WHITE } else { Color32::from_black_alpha(208) };
+    ui.painter().rect_filled(rect, tk.panel_radius, fill);
+    ui.painter().rect_stroke(rect, tk.panel_radius, Stroke::new(1.5, tk.outline_white), StrokeKind::Inside);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, label, FontId::proportional(font_size),
+        if active { Color32::BLACK } else { tk.text_primary });
+    response
+}
+
 impl PlayerSkin for CinemaSkin {
     fn id(&self) -> &'static str {
         "cinema"
@@ -86,11 +99,17 @@ fn draw_slot_button(
     prefers_reduced: bool,
 ) -> egui::Response {
     let resp = accessible_button(ui, slot_rect, id, label, tk);
-    let target_scale = if resp.hovered() || panel_active { 1.3 } else { 1.0 };
+    let target_scale = if resp.is_pointer_button_down_on() {
+        0.94
+    } else if resp.hovered() || panel_active {
+        1.15
+    } else {
+        1.0
+    };
     let anim_t = if prefers_reduced {
         target_scale
     } else {
-        ui.ctx().animate_value_with_time(id.with("hover_scale"), target_scale, 0.10)
+        ui.ctx().animate_value_with_time(id.with("hover_scale"), target_scale, 0.075)
     };
     let size = tk.icon_size * anim_t;
     let stroke_w = if is_solid { 0.0 } else { tk.icon_stroke * anim_t.sqrt() };
@@ -161,11 +180,7 @@ fn draw_cinema_volume_osd(
         tk.pill_radius,
         Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, a_bg),
     );
-    let icon = if muted || vol <= 0.1 {
-        CinemaIcon::VolumeMuted
-    } else {
-        CinemaIcon::VolumeHigh
-    };
+    let icon = volume_icon(muted, vol);
     draw_icon(
         ui.painter(),
         Pos2::new(pill_r.left() + tk.px(28.0), pill_r.center().y),
@@ -211,7 +226,17 @@ fn draw_cinema_volume_osd(
 fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let ctx = ui.ctx().clone();
     let win_rect = ui.max_rect();
-    let tk = CinemaTokens::for_viewport(win_rect, controller.tokens().accent);
+    let colors = controller.tokens();
+    let mut tk = CinemaTokens::for_viewport(win_rect, colors.accent);
+    if colors.skin.id == "netflix" {
+        tk.panel_bg = colors.card_fill;
+        tk.body_bg = colors.window_bg;
+        tk.hover_bg = colors.hover_fill;
+        tk.text_primary = colors.text_primary;
+        tk.text_secondary = colors.text_secondary;
+        tk.track_bg = colors.scrubber_track;
+        tk.divider = colors.divider;
+    }
     let prefers_reduced = controller.ui_state().prefers_reduced_motion;
 
     let mut state = ctx
@@ -281,109 +306,21 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     if let Some(shape) = controller.take_video_shape() {
         ui.painter().add(shape);
     }
-    // Netflix-style skip fade: drawn over the video so the jump happens
-    // under black and the cached target frame fades in already decoded.
-    let skip_black = {
-        let snap = controller.snapshot().clone();
-        let frame_ctx = ui.ctx().clone();
-        crate::player_ui::poll_skip_transition(controller.ui_state_mut(), &snap, &frame_ctx)
-    };
-    crate::player_ui::paint_skip_fade(ui, win_rect, skip_black);
+    let seeking = controller.snapshot().seek_in_progress;
+    crate::player_ui::poll_skip_transition(controller.ui_state_mut(), seeking);
 
     // Playback error overlay: the Cinema skin previously rendered no
     // error state at all — a failed stream just showed black. Show the
     // friendly message with Retry (fresh retry budget) and Back.
     if let Some(raw_err) = controller.error().map(|s| s.to_string()) {
-        let err = if raw_err.contains("Raw(-13)") || raw_err.contains("LOADING_FAILED") {
-            "VAL-103: Stream failed to load. The server may be offline, unreachable, or the stream timed out.".to_string()
-        } else if raw_err.contains("unreachable") || raw_err.contains("Connection refused") {
-            "VAL-101: Server unreachable. Make sure the remote server is online.".to_string()
-        } else if raw_err.contains("401") || raw_err.contains("403") || raw_err.contains("handshake") {
-            "VAL-102: Authentication or handshake failed. Check your server token.".to_string()
-        } else if raw_err.contains("404") {
-            "VAL-104: Media or stream not found on server (404).".to_string()
-        } else if raw_err.contains("Raw(-10)") {
-            "VAL-105: Unsupported media format or codec.".to_string()
-        } else if raw_err.starts_with("VAL-") {
-            raw_err
-        } else {
-            format!("VAL-100: {raw_err}")
-        };
-        let center = win_rect.center();
-        let card_w = 420.0_f32.min(win_rect.width() - 32.0).max(260.0);
-        let mut job = egui::text::LayoutJob::default();
-        job.wrap.max_width = card_w - 32.0;
-        job.append(
-            err.as_str(),
-            0.0,
-            egui::text::TextFormat {
-                font_id: FontId::proportional(14.0),
-                color: Color32::from_rgb(248, 113, 113),
-                ..Default::default()
-            },
-        );
-        let galley = ui.painter().layout_job(job);
-        let card_h = galley.rect.height() + 76.0;
-        let card = Rect::from_center_size(center, Vec2::new(card_w, card_h));
-        ui.painter().rect_filled(
-            card,
-            CornerRadius::same(12),
-            Color32::from_rgba_unmultiplied(18, 18, 24, 238),
-        );
-        ui.painter().rect_stroke(
-            card,
-            CornerRadius::same(12),
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(248, 113, 113, 120)),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            Pos2::new(center.x, card.top() + 18.0),
-            Align2::CENTER_CENTER,
-            "Playback error",
-            FontId::proportional(15.0),
-            Color32::WHITE,
-        );
-        ui.painter().galley(
-            Pos2::new(card.left() + 16.0, card.top() + 30.0),
-            galley,
-            Color32::from_rgb(248, 113, 113),
-        );
-        let retry_rect = Rect::from_min_size(
-            Pos2::new(center.x - 92.0, card.bottom() - 38.0),
-            Vec2::new(84.0, 26.0),
-        );
-        let back_rect = Rect::from_min_size(
-            Pos2::new(center.x + 8.0, card.bottom() - 38.0),
-            Vec2::new(84.0, 26.0),
-        );
-        for (rect, label) in [(retry_rect, "Retry"), (back_rect, "Back")] {
-            let resp = ui.allocate_rect(rect, Sense::click());
-            let bg = if resp.hovered() {
-                Color32::from_rgb(248, 113, 113)
-            } else {
-                Color32::from_rgba_unmultiplied(248, 113, 113, 46)
-            };
-            ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
-            ui.painter().text(
-                rect.center(),
-                Align2::CENTER_CENTER,
-                label,
-                FontId::proportional(13.0),
-                if resp.hovered() {
-                    Color32::WHITE
-                } else {
-                    Color32::from_rgb(248, 113, 113)
-                },
-            );
-            if resp.clicked() {
-                if label == "Retry" {
-                    controller.action_mut().retry_playback = true;
-                    let token = controller.snapshot().token;
-                    controller.raw_command(valor_player::PlayerCommand::Retry { token });
-                } else {
-                    controller.exit();
-                }
+        match crate::playback_dialog::show(ui.ctx(), &raw_err, false) {
+            Some(crate::playback_dialog::Choice::Retry) => {
+                controller.action_mut().retry_playback = true;
+                let token = controller.snapshot().token;
+                controller.raw_command(valor_player::PlayerCommand::Retry {token});
             }
+            Some(crate::playback_dialog::Choice::Back) => controller.exit(),
+            None => {}
         }
     }
 
@@ -536,20 +473,14 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     }
 
     let panel_open = state.active_panel.is_some() || show_next_ep_auto || state.volume_popup_open;
-    // Chrome must NEVER auto-hide before media is actually playing:
-    // while buffering/loading the bar, cursor and loading arc stay
-    // pinned. The 3s mouse-idle fade only applies to steady playback.
-    let chrome_visible = !controller.playing
-        || controller.buffering
-        || controller.snapshot().state != PlaybackState::Playing
+    let skipping = controller.snapshot().seek_in_progress || controller.ui_state().skip_transition.is_some();
+    let chrome_visible = (!skipping && controller.snapshot().state == PlaybackState::Paused)
         || panel_open
         || state.panel_hover.is_some()
         || state.is_dragging_seek
         || state.last_mouse_move.elapsed() < Duration::from_secs(3);
 
-    if chrome_visible {
-        ctx.set_cursor_icon(CursorIcon::Default);
-    } else {
+    if !chrome_visible {
         ctx.set_cursor_icon(CursorIcon::None);
     }
 
@@ -559,22 +490,12 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
     draw_cinema_volume_osd(ui, win_rect, &tk, &mut state, prefers_reduced);
 
-    let hideout_t = ui.ctx().animate_bool_with_time(
-        Id::new("cinema_skip_hideout"),
-        controller.buffering && controller.error().is_none(),
-        if prefers_reduced { 0.0 } else { 0.16 },
-    );
-    if hideout_t > 0.01 {
-        ui.painter().rect_filled(
-            win_rect,
-            CornerRadius::ZERO,
-            Color32::from_black_alpha((hideout_t * 235.0) as u8),
-        );
-    }
+    // The shared skip fade already covers slow seeks.
     if controller.buffering && controller.error().is_none() {
         let center = win_rect.center();
         let r = tk.px(36.0);
-        let t = if prefers_reduced { 0.0 } else { ctx.input(|i| i.time) as f32 };
+        let t = ctx.input(|i| i.time) as f32 * if prefers_reduced { 0.25 } else { 1.0 };
+        ctx.request_repaint_after(std::time::Duration::from_millis(if prefers_reduced { 80 } else { 16 }));
         let start = t * 5.0;
         let pts: Vec<Pos2> = (0..=20)
             .map(|i| {
@@ -584,7 +505,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             .collect();
         ui.painter().add(Shape::line(pts, Stroke::new(tk.px(5.0), tk.accent)));
         if !prefers_reduced {
-            ctx.request_repaint_after(Duration::from_millis(16));
+            ctx.request_repaint();
         }
     }
 
@@ -669,16 +590,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 ),
                 Vec2::new(tk.px(180.0), tk.px(56.0)),
             );
-            ui.painter().rect_filled(btn_rect, tk.panel_radius, Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 230));
-            ui.painter().rect_stroke(btn_rect, tk.panel_radius, Stroke::new(1.5, tk.outline_white), egui::StrokeKind::Inside);
-            ui.painter().text(
-                btn_rect.center(),
-                Align2::CENTER_CENTER,
-                "Skip Intro",
-                FontId::proportional(tk.px(24.0)),
-                tk.text_primary,
-            );
-            if accessible_button(ui, btn_rect, Id::new("cinema_skip_intro_btn"), "Skip Intro", &tk).clicked() {
+            if segment_button(ui, btn_rect, Id::new("cinema_skip_intro_btn"), "Skip Intro", tk.px(24.), &tk).clicked() {
                 controller.skip_to(end, true);
                 state.dismissed_intro_for_item = Some(item_id_str.clone());
             }
@@ -704,16 +616,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             ),
             Vec2::new(tk.px(200.0), tk.px(56.0)),
         );
-        ui.painter().rect_filled(btn_rect, tk.panel_radius, Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 230));
-        ui.painter().rect_stroke(btn_rect, tk.panel_radius, Stroke::new(1.5, tk.outline_white), egui::StrokeKind::Inside);
-        ui.painter().text(
-            btn_rect.center(),
-            Align2::CENTER_CENTER,
-            lbl,
-            FontId::proportional(tk.px(22.0)),
-            tk.text_primary,
-        );
-        if accessible_button(ui, btn_rect, Id::new("cinema_skip_outro_btn"), lbl, &tk).clicked() {
+        if segment_button(ui, btn_rect, Id::new("cinema_skip_outro_btn"), lbl, tk.px(22.), &tk).clicked() {
             if can_next {
                 controller.next();
             } else if let Some(end) = bm_end {
@@ -733,7 +636,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             .filter(|(candidate, _)| *candidate == panel)
             .map_or_else(Instant::now, |(_, started)| started);
         current_hover = Some((panel, started));
-        let delay = Duration::from_millis(300);
+        let delay = Duration::from_millis(90);
         let elapsed = started.elapsed();
         if elapsed < delay {
             ctx.request_repaint_after(delay - elapsed);
@@ -853,11 +756,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         lx += tk.slot_w;
 
         let vol_rect = Rect::from_min_size(Pos2::new(lx, row_y), Vec2::new(tk.slot_w, tk.control_row_h));
-        let vol_icon = if controller.muted || controller.volume <= 0.1 {
-            CinemaIcon::VolumeMuted
-        } else {
-            CinemaIcon::VolumeHigh
-        };
+        let vol_icon = volume_icon(controller.muted, controller.volume);
         let vol_resp = draw_slot_button(
             ui,
             vol_rect,
@@ -873,7 +772,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         if vol_resp.hovered() && state.active_panel.is_none() {
             let now = Instant::now();
             let since = ctx.data_mut(|d| *d.get_temp_mut_or(vol_hover_id, now));
-            if now.duration_since(since) >= Duration::from_millis(200) {
+            if now.duration_since(since) >= Duration::from_millis(90) {
                 state.volume_popup_open = true;
             }
             state.volume_hover_leave_at = None;
@@ -936,20 +835,12 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         if spd_open {
             hover_trigger_rect = Some(spd_rect);
         }
-        if ui.rect_contains_pointer(spd_rect) && dwell_elapsed(CinemaPanel::PlaybackSpeed) {
+        if spd_resp.clicked() || ui.rect_contains_pointer(spd_rect) && dwell_elapsed(CinemaPanel::PlaybackSpeed) {
             if !spd_open {
                 state.active_panel = Some(CinemaPanel::PlaybackSpeed);
-                state.panel_pinned = false;
+                state.next_preview_clicked = false;
                 state.panel_hover_leave_at = None;
                 hover_trigger_rect = Some(spd_rect);
-            }
-        }
-        if spd_resp.clicked() {
-            if spd_open && state.panel_pinned {
-                begin_panel_close(&mut state);
-            } else {
-                state.active_panel = Some(CinemaPanel::PlaybackSpeed);
-                state.panel_pinned = true;
             }
         }
 
@@ -971,24 +862,16 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         if as_open {
             hover_trigger_rect = Some(as_rect);
         }
-        if ui.rect_contains_pointer(as_rect) && dwell_elapsed(CinemaPanel::AudioSubtitles) {
+        if as_resp.clicked() || ui.rect_contains_pointer(as_rect) && dwell_elapsed(CinemaPanel::AudioSubtitles) {
             if !as_open {
                 state.active_panel = Some(CinemaPanel::AudioSubtitles);
-                state.panel_pinned = false;
+                state.next_preview_clicked = false;
                 state.panel_hover_leave_at = None;
                 hover_trigger_rect = Some(as_rect);
             }
         }
-        if as_resp.clicked() {
-            if as_open && state.panel_pinned {
-                begin_panel_close(&mut state);
-            } else {
-                state.active_panel = Some(CinemaPanel::AudioSubtitles);
-                state.panel_pinned = true;
-            }
-        }
 
-        // Series-only controls (hover activates Episodes / Next Episode preview; click pins/acts)
+        // Series-only controls (hover activates Episodes / Next Episode preview; click opens the preview immediately)
         if has_series {
             rx -= tk.right_group_gap;
 
@@ -1009,24 +892,14 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             if eps_open {
                 hover_trigger_rect = Some(eps_rect);
             }
-            if ui.rect_contains_pointer(eps_rect) && dwell_elapsed(CinemaPanel::Episodes) {
+            if eps_resp.clicked() || ui.rect_contains_pointer(eps_rect) && dwell_elapsed(CinemaPanel::Episodes) {
                 if !eps_open {
                     state.active_panel = Some(CinemaPanel::Episodes);
-                    state.panel_pinned = false;
+                    state.next_preview_clicked = false;
                     state.panel_hover_leave_at = None;
                     state.season_picker_open = false;
                     state.scroll_current_ep_into_view = true;
                     hover_trigger_rect = Some(eps_rect);
-                }
-            }
-            if eps_resp.clicked() {
-                if eps_open && state.panel_pinned {
-                    begin_panel_close(&mut state);
-                } else {
-                    state.active_panel = Some(CinemaPanel::Episodes);
-                    state.panel_pinned = true;
-                    state.season_picker_open = false;
-                    state.scroll_current_ep_into_view = true;
                 }
             }
 
@@ -1050,17 +923,32 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 if next_open {
                     hover_trigger_rect = Some(next_rect);
                 }
-                if ui.rect_contains_pointer(next_rect) && dwell_elapsed(CinemaPanel::NextEpisode) {
+                if !ui.rect_contains_pointer(next_rect) {
+                    state.suppress_next_hover = false;
+                }
+                if !state.suppress_next_hover && ui.rect_contains_pointer(next_rect) && dwell_elapsed(CinemaPanel::NextEpisode) {
                     if !next_open {
                         state.active_panel = Some(CinemaPanel::NextEpisode);
-                        state.panel_pinned = false;
+                        state.next_preview_clicked = false;
                         state.panel_hover_leave_at = None;
                         hover_trigger_rect = Some(next_rect);
                     }
                 }
-                if next_resp.clicked() {
+                if next_resp.clicked() && next_open && state.next_preview_clicked {
+                    begin_panel_close(&mut state);
+                    state.suppress_next_hover = true;
+                    state.dismissed_next_ep_for_item = Some(item_id_str.clone());
+                    state.next_ep_countdown_started = None;
+                    ctx.request_repaint();
+                    if let Some(next) = &next_ep_opt {
+                        controller.play_item(&next.id);
+                    } else {
+                        controller.next();
+                    }
+                } else if next_resp.clicked() {
                     state.active_panel = Some(CinemaPanel::NextEpisode);
-                    state.panel_pinned = true;
+                    state.next_preview_clicked = true;
+                    hover_trigger_rect = Some(next_rect);
                     state.panel_hover_leave_at = None;
                 }
             }
@@ -1134,7 +1022,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let mut active_panel_rect: Option<Rect> = None;
     // Smooth open/close: panels fade + slide up on show and fade out on hide.
     let closing_panel = if state.active_panel.is_none() {
-        state.panel_anim_last_shown.filter(|_| !panel_is_finished_closing(&state))
+        state.panel_anim_last_shown.filter(|_| !prefers_reduced).filter(|_| !panel_is_finished_closing(&state))
     } else {
         None
     };
@@ -1228,30 +1116,35 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             ));
         }
     }
-    if panel_is_finished_closing(&state) {
+    if panel_is_finished_closing(&state) || (prefers_reduced && state.active_panel.is_none()) {
         state.panel_anim_closing_at = None;
         state.panel_anim_last_shown = None;
         state.panel_anim_changed_at = None;
     }
 
     if state.active_panel.is_some() {
-        if !state.panel_pinned {
-            let pointer_inside = ctx.input(|i| {
-                i.pointer.hover_pos().is_some_and(|p| {
-                    active_panel_rect.is_some_and(|r| r.expand(tk.px(12.0)).contains(p))
-                        || hover_trigger_rect.is_some_and(|r| r.expand(tk.px(6.0)).contains(p))
-                })
-            });
-            if pointer_inside {
-                state.panel_hover_leave_at = None;
+        let pointer_inside = ctx.input(|i| {
+            i.pointer.hover_pos().is_some_and(|p| {
+                active_panel_rect.is_some_and(|r| r.expand(tk.px(12.0)).contains(p))
+                    || hover_trigger_rect.is_some_and(|mut trigger| {
+                        // Keep the path from the button to the popup open.
+                        if let Some(panel) = active_panel_rect {
+                            trigger.min.y = trigger.min.y.min(panel.bottom());
+                        }
+                        trigger.expand(tk.px(6.0)).contains(p)
+                    })
+            })
+        });
+        if pointer_inside {
+            state.panel_hover_leave_at = None;
+        } else {
+            let leave = *state.panel_hover_leave_at.get_or_insert_with(Instant::now);
+            let remaining = Duration::from_millis(65).saturating_sub(leave.elapsed());
+            if remaining.is_zero() {
+                begin_panel_close(&mut state);
+                ctx.request_repaint();
             } else {
-                let leave = *state.panel_hover_leave_at.get_or_insert_with(Instant::now);
-                if leave.elapsed() > Duration::from_millis(260) {
-                    begin_panel_close(&mut state);
-                    state.panel_hover_leave_at = None;
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(40));
-                }
+                ctx.request_repaint_after(remaining);
             }
         }
         let clicked_outside = ctx.input(|i| {
@@ -1325,10 +1218,14 @@ fn render_seek_bar(
         Pos2::new(left, bar_y - tk.px(16.0)),
         Pos2::new(right, bar_y + tk.px(16.0)),
     );
-    let resp = ui.interact(hit_rect, Id::new("cinema_seek_bar"), Sense::click_and_drag());
+    let resp = ui.interact(hit_rect, Id::new("cinema_seek_bar"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Seek timeline"));
 
-    let hovering = resp.hovered() || resp.dragged();
+    let hovering = resp.hovered() || resp.dragged() || ui.rect_contains_pointer(hit_rect);
+    if hovering {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        state.last_mouse_move = Instant::now();
+    }
     let bar_h = if hovering { tk.seekbar_hover_h } else { tk.seekbar_h };
     let track_rect = Rect::from_min_max(
         Pos2::new(left, bar_y - bar_h * 0.5),
@@ -1482,7 +1379,7 @@ fn render_volume_popup(
                 tk.text_primary,
             );
 
-            let interact = ui.interact(popup_rect, Id::new("cinema_vol_slider"), Sense::click_and_drag());
+            let interact = ui.interact(popup_rect, Id::new("cinema_vol_slider"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
             if interact.dragged() || interact.clicked() {
                 if let Some(pos) = interact.interact_pointer_pos() {
                     let v = ((track_rect.bottom() - pos.y) / track_rect.height().max(1.0)).clamp(0.0, 1.0) as f64 * valor_player::MAX_VOLUME;
@@ -1510,7 +1407,7 @@ fn render_volume_popup(
                 state.volume_hover_leave_at = None;
             } else {
                 let leave = *state.volume_hover_leave_at.get_or_insert_with(Instant::now);
-                if leave.elapsed() > Duration::from_millis(260) {
+                if leave.elapsed() > Duration::from_millis(65) {
                     state.volume_popup_open = false;
                     state.volume_hover_leave_at = None;
                 }
@@ -1645,6 +1542,86 @@ mod tests {
     }
 
     #[test]
+    fn cinema_controls_show_hand_on_hover() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let snap = sample_snapshot("C:/Media/movie.mp4");
+        let mut player = PlayerUiState::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1080.));
+        let tk = CinemaTokens::for_viewport(screen, tokens.accent);
+        for pos in [
+            Pos2::new(66., 66.),
+            Pos2::new(960., screen.bottom() - tk.seekbar_bottom),
+            Pos2::new(28. + tk.slot_w / 2., screen.bottom() - tk.control_row_bottom - tk.control_row_h / 2.),
+        ] {
+            for frame in 0..2 {
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events: vec![egui::Event::PointerMoved(pos)], ..Default::default()
+                }, |ui| {
+                    let mut send = |_| {};
+                    let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                    render_cinema(ui, &mut ctrl);
+                });
+                output.textures_delta.clear();
+                if frame == 1 { assert_eq!(output.platform_output.cursor_icon, CursorIcon::PointingHand, "{pos:?}"); }
+            }
+        }
+    }
+
+    #[test]
+    fn collapsed_episodes_hide_details_and_preview_shows_next_synopsis() {
+        use crate::series_provider::{EpisodeInfo, SeasonInfo, SeriesData};
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let snap = sample_snapshot("C:/TV/Show/S01E01.mkv");
+        let mut player = PlayerUiState::default();
+        let mut state = CinemaState::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1080.));
+        let tk = CinemaTokens::for_viewport(screen, tokens.accent);
+        let series = SeriesData {
+            current_season: 1,
+            seasons: vec![SeasonInfo {
+                season_number: 1, title: "Season 1".into(),
+                episodes: (1..=3).map(|n| EpisodeInfo {
+                    id: n.to_string(), number: n, title: format!("Title {n}"),
+                    description: format!("Synopsis {n}"), is_current: n == 1, is_available: n < 3,
+                    ..Default::default()
+                }).collect(),
+            }], ..Default::default()
+        };
+        for mode in 1..=3 {
+            state.selected_episode = (mode == 2).then(|| "2".to_owned());
+            for frame in 0..2 {
+                let mut requested = Vec::new();
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), ..Default::default()
+                }, |_| {
+                    let mut send = |_| {};
+                    let mut art = |ep: &EpisodeInfo| { requested.push(ep.number); None };
+                    let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                    ctrl.artwork = Some(&mut art);
+                    if mode == 3 {
+                        render_next_episode_panel(&ctx, screen, &tk, &series.seasons[0].episodes[1],
+                            false, 0., &mut ctrl, &mut state, 1.);
+                    } else {
+                        render_episodes_panel(&ctx, screen, &tk, &series, &mut ctrl, &mut state, 1.);
+                    }
+                });
+                output.textures_delta.clear();
+                if frame == 1 {
+                    let active = mode.min(2);
+                    assert!(!requested.is_empty() && requested.iter().all(|n| *n == active));
+                    let labels: Vec<_> = output.shapes.iter().filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text().starts_with("Synopsis") => Some(text.galley.text()),
+                        _ => None,
+                    }).collect();
+                    assert_eq!(labels, [format!("Synopsis {active}")]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn switching_skins_mid_playback_does_not_interrupt_engine() {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::from_skin_id("amber-dark");
@@ -1767,20 +1744,28 @@ mod tests {
                 updated_at: Utc::now(),
             },
         ];
+        let mut info = crate::shell_state::TmdbSeriesInfo::default();
+        info.episode_details.insert((1, 2), crate::shell_state::TmdbEpisodeDetail {
+            title: "The second episode".into(), overview: "The story continues.".into(),
+            ..Default::default()
+        });
         let local_res = build_series_data(
             Some(std::path::Path::new("C:/TV/Show/S01E01.mkv")),
             &local,
             &[],
             &positions,
             &[],
-            &HashMap::new(),
+            &HashMap::from([("show".to_owned(), info)]),
         )
         .expect("local series");
         assert_eq!(local_res.source, SeriesSource::Local);
         assert_eq!(local_res.seasons.len(), 1);
         assert_eq!(local_res.seasons[0].episodes[0].resume_position, 300.0);
         assert!((local_res.seasons[0].episodes[0].watched_fraction - 0.25).abs() < 0.01);
-        assert_eq!(local_res.next_episode.as_ref().unwrap().number, 2);
+        let next = local_res.next_episode.as_ref().unwrap();
+        assert_eq!(next.number, 2);
+        assert_eq!(next.description, "The story continues.");
+        assert_eq!(next.title, "The second episode");
         assert_eq!(local_res.effective_credits_start(1200.0), Some(1176.0));
 
         for (kind, expected_src) in [
@@ -1917,5 +1902,17 @@ mod tests {
             Color32::from_rgb(0xff, 0x7a, 0x00),
         );
         assert!((tk_uw.scale - 1.0).abs() < 1e-4);
+    }
+}
+
+fn volume_icon(muted: bool, volume: f64) -> CinemaIcon {
+    if muted {
+        CinemaIcon::VolumeMuted
+    } else if volume <= 0.1 {
+        CinemaIcon::VolumeZero
+    } else if volume < 50.0 {
+        CinemaIcon::VolumeLow
+    } else {
+        CinemaIcon::VolumeHigh
     }
 }

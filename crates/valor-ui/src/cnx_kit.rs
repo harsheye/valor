@@ -10,6 +10,7 @@ use crate::cnx_theme::*;
 pub enum CnxIcon {
     Back,
     Cast,
+    AirPlay,
     Pip,
     Lock,
     Queue,
@@ -54,6 +55,49 @@ pub fn draw_cnx_icon(
     color: Color32,
     stroke_w: f32,
 ) {
+    let asset = match icon {
+        CnxIcon::AirPlay => Some("airplay"),
+        CnxIcon::Cast => Some("screencast"),
+        CnxIcon::Pip => Some("picture-in-picture"),
+        CnxIcon::Queue => Some("queue"),
+        CnxIcon::Volume => Some("speaker-simple-high"),
+        CnxIcon::Mute => Some("speaker-simple-slash"),
+        CnxIcon::Prev => Some("skip-back"),
+        CnxIcon::Next => Some("skip-forward"),
+        CnxIcon::PlayFilled => Some("play"),
+        CnxIcon::PauseFilled => Some("pause"),
+        CnxIcon::Captions => Some("subtitles"),
+        CnxIcon::Sliders => Some("sliders"),
+        CnxIcon::Fullscreen => Some("corners-out"),
+        CnxIcon::ExitFullscreen => Some("corners-in"),
+        CnxIcon::CloseX => Some("x"),
+        CnxIcon::Minus => Some("minus"),
+        CnxIcon::Trash => Some("trash"),
+        CnxIcon::Back => Some("arrow-left"),
+        CnxIcon::Lock => Some("lock-simple"),
+        CnxIcon::LockSmall => Some("lock-simple"),
+        CnxIcon::SpeedGauge => Some("speedometer"),
+        CnxIcon::Replay10 => Some("transport.rewind_10"),
+        CnxIcon::Forward10 => Some("transport.forward_10"),
+        CnxIcon::StopSquare => Some("stop"),
+        CnxIcon::Bookmark => Some("bookmark-simple"),
+        CnxIcon::Shuffle => Some("shuffle"),
+        CnxIcon::Pin => Some("push-pin"),
+        CnxIcon::Check => Some("check"),
+        CnxIcon::Plus => Some("plus"),
+        CnxIcon::Camera => Some("camera"),
+        CnxIcon::ChevronDown => Some("caret-down"),
+        CnxIcon::ChevronRight => Some("caret-right"),
+        CnxIcon::Folder => Some("folder"),
+        CnxIcon::VideoTab => Some("film-strip"),
+        CnxIcon::PlaybackTab => Some("play"),
+        CnxIcon::ChaptersTab => Some("queue"),
+        CnxIcon::InfoTab => Some("info"),
+        CnxIcon::Doc => None,
+    };
+    if asset.is_some_and(|name| crate::icons::paint_asset(painter, rect, name, color)) {
+        return;
+    }
     let c = rect.center();
     let r = rect.width().min(rect.height()) * 0.5;
     let st = Stroke::new(stroke_w, color);
@@ -65,7 +109,7 @@ pub fn draw_cnx_icon(
             painter.line_segment([pos2(c.x - w * 0.25, c.y - w * 0.68), pos2(c.x - w, c.y)], st);
             painter.line_segment([pos2(c.x - w * 0.25, c.y + w * 0.68), pos2(c.x - w, c.y)], st);
         }
-        CnxIcon::Cast => {
+        CnxIcon::Cast | CnxIcon::AirPlay => {
             let box_r = Rect::from_center_size(c, vec2(r * 1.5, r * 1.15));
             painter.rect_stroke(box_r, CornerRadius::same(2), st, StrokeKind::Middle);
             let ox = box_r.left() + 2.0;
@@ -776,6 +820,8 @@ pub fn cnx_select(
     options: &[&str],
     disabled: bool,
 ) -> Option<usize> {
+    let palette = crate::ui_kit::palette(ui.ctx());
+    let width = width.min(ui.available_width().max(48.));
     let open_id = id.with("open");
     let mut is_open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
     let (rect, resp) = ui.allocate_exact_size(
@@ -790,23 +836,23 @@ pub fn cnx_select(
         ui.data_mut(|d| d.insert_temp(open_id, is_open));
     }
     let bg = if !disabled && resp.hovered() {
-        SURFACE_HOVER
+        palette.card_hover
     } else {
-        SURFACE_RAISED
+        palette.subtle_btn_bg
     };
     ui.painter()
         .rect_filled(rect, CornerRadius::same(R_INPUT), bg);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(R_INPUT),
-        Stroke::new(1.0, BORDER_HAIRLINE),
+        Stroke::new(1.0, palette.line),
         StrokeKind::Inside,
     );
     let mut cur_job = egui::text::LayoutJob::single_section(
         current_label.to_owned(),
         egui::text::TextFormat {
             font_id: font_outfit_medium(13.0),
-            color: if disabled { TEXT_DISABLED } else { TEXT_PRIMARY },
+            color: if disabled { palette.text_3 } else { palette.text },
             ..Default::default()
         },
     );
@@ -820,21 +866,26 @@ pub fn cnx_select(
     ui.painter().galley(
         pos2(rect.left() + 12.0, rect.center().y - cur_galley.size().y * 0.5),
         cur_galley,
-        if disabled { TEXT_DISABLED } else { TEXT_PRIMARY },
+        if disabled { palette.text_3 } else { palette.text },
     );
     let chev_r = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(14.0, 14.0));
     draw_cnx_icon(
         ui.painter(),
         chev_r,
         CnxIcon::ChevronDown,
-        if disabled { TEXT_DISABLED } else { TEXT_SECONDARY },
+        if disabled { palette.text_3 } else { palette.text_2 },
         1.5,
     );
 
     let mut picked = None;
+    if is_open && (ui.input(|i| i.key_pressed(egui::Key::Escape)) || !ui.is_rect_visible(rect)) {
+        ui.data_mut(|d| d.insert_temp(open_id, false));
+        is_open = false;
+    }
     if is_open && !disabled {
-        let pop_h = (options.len() as f32 * 34.0 + 8.0).min(240.0);
         let screen = ui.ctx().content_rect();
+        let rows = options.len().min(7).min(((screen.height() - 24.) / 34.).floor().max(1.) as usize);
+        let pop_h = rows as f32 * 34.0 + 8.0;
         let fits_below = rect.bottom() + 4.0 + pop_h <= screen.bottom() - 8.0;
         let fits_above = rect.top() - 4.0 - pop_h >= screen.top() + 8.0;
         let pop_y = if fits_below || !fits_above {
@@ -842,7 +893,7 @@ pub fn cnx_select(
         } else {
             (rect.top() - pop_h - 4.0).max(8.0)
         };
-        let pop_pos = pos2(rect.left(), pop_y);
+        let pop_pos = pos2(rect.left().clamp(screen.left() + 6., (screen.right() - width - 6.).max(screen.left() + 6.)), pop_y);
         let pop_rect = Rect::from_min_size(pop_pos, vec2(width, pop_h));
         if ui.input(|i| i.pointer.any_click()) {
             if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
@@ -856,13 +907,14 @@ pub fn cnx_select(
             .fixed_pos(pop_pos)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(SURFACE_PANEL)
-                    .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                    .fill(palette.card)
+                    .stroke(Stroke::new(1.0, palette.line))
                     .corner_radius(CornerRadius::same(R_INPUT))
                     .shadow(panel_shadow())
                     .inner_margin(4.0)
                     .show(ui, |ui| {
-                        ui.set_width(width - 8.0);
+                        ui.set_width(width - 10.0);
+                        ui.spacing_mut().item_spacing.y = 2.;
                         egui::ScrollArea::vertical()
                             .id_salt(id.with("scroll"))
                             .max_height((pop_h - 8.0).max(32.0))
@@ -872,13 +924,15 @@ pub fn cnx_select(
                                     let (r, r_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
                                     if r_resp.hovered() {
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                        ui.painter().rect_filled(r, CornerRadius::same(6), SURFACE_HOVER);
+                                        ui.painter().rect_filled(r, CornerRadius::same(6), palette.card_hover);
                                     }
                                     let is_cur = *opt == current_label;
                                     if is_cur {
-                                        ui.painter().rect_filled(r, CornerRadius::same(6), ACCENT_TINT);
+                                        ui.painter().rect_filled(r, CornerRadius::same(6), palette.accent_tint);
+                                        crate::icons::paint_asset(ui.painter(), Rect::from_center_size(r.right_center() - vec2(15., 0.), vec2(16., 16.)),
+                                            "check", palette.accent);
                                     }
-                                    let fg = if is_cur { ACCENT } else { TEXT_PRIMARY };
+                                    let fg = palette.text;
                                     let mut opt_job = egui::text::LayoutJob::single_section(
                                         (*opt).to_owned(),
                                         egui::text::TextFormat {
@@ -888,7 +942,7 @@ pub fn cnx_select(
                                         },
                                     );
                                     opt_job.wrap = egui::text::TextWrapping {
-                                        max_width: (r.width() - 18.0).max(20.0),
+                                        max_width: (r.width() - 36.0).max(20.0),
                                         max_rows: 1,
                                         break_anywhere: true,
                                         overflow_character: Some('…'),

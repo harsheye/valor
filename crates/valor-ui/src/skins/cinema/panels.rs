@@ -20,7 +20,8 @@ pub enum CinemaPanel {
 #[derive(Debug, Clone)]
 pub struct CinemaState {
     pub active_panel: Option<CinemaPanel>,
-    pub panel_pinned: bool,
+    pub next_preview_clicked: bool,
+    pub suppress_next_hover: bool,
     pub panel_hover_leave_at: Option<Instant>,
     pub season_picker_open: bool,
     pub selected_episode: Option<String>,
@@ -56,7 +57,8 @@ impl Default for CinemaState {
     fn default() -> Self {
         Self {
             active_panel: None,
-            panel_pinned: false,
+            next_preview_clicked: false,
+            suppress_next_hover: false,
             panel_hover_leave_at: None,
             season_picker_open: false,
             selected_episode: None,
@@ -86,6 +88,8 @@ impl Default for CinemaState {
     }
 }
 
+const CLOSE_DURATION: Duration = Duration::from_millis(100);
+
 pub fn panel_open_amount(
     ctx: &egui::Context,
     state: &mut CinemaState,
@@ -101,17 +105,17 @@ pub fn panel_open_amount(
         return 1.0;
     }
     if let Some(close_at) = state.panel_anim_closing_at {
-        let t = close_at.elapsed().as_secs_f32() / 0.18;
+        let t = close_at.elapsed().as_secs_f32() / CLOSE_DURATION.as_secs_f32();
         if t < 1.0 {
-            ctx.request_repaint_after(Duration::from_millis(16));
-            return (1.0 - ease_out_cubic(t)).clamp(0.0, 1.0);
+            ctx.request_repaint();
+            return 1.0 - t * t * (3.0 - 2.0 * t);
         }
         return 0.0;
     }
     let open_at = state.panel_anim_changed_at.unwrap_or_else(Instant::now);
-    let t = open_at.elapsed().as_secs_f32() / 0.12;
+    let t = open_at.elapsed().as_secs_f32() / 0.09;
     if t < 1.0 {
-        ctx.request_repaint_after(Duration::from_millis(16));
+        ctx.request_repaint();
     }
     0.65 + 0.35 * ease_out_cubic(t.clamp(0.0, 1.0))
 }
@@ -121,13 +125,14 @@ pub fn begin_panel_close(state: &mut CinemaState) {
         state.panel_anim_closing_at = Some(Instant::now());
     }
     state.active_panel = None;
-    state.panel_pinned = false;
+    state.panel_hover_leave_at = None;
+    state.next_preview_clicked = false;
 }
 
 pub fn panel_is_finished_closing(state: &CinemaState) -> bool {
     state
         .panel_anim_closing_at
-        .map(|t| t.elapsed() >= Duration::from_millis(180))
+        .map(|t| t.elapsed() >= CLOSE_DURATION)
         .unwrap_or(false)
 }
 
@@ -160,7 +165,7 @@ pub fn accessible_button(
     label: &str,
     tk: &CinemaTokens,
 ) -> egui::Response {
-    let resp = ui.interact(rect, id, Sense::click());
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     if resp.has_focus() {
         ui.painter().rect_stroke(
@@ -345,25 +350,22 @@ pub fn render_next_episode_panel(
             let text_left = thumb_rect.right() + tk.px(24.0);
             let text_w = (body_rect.right() - pad - text_left).max(tk.px(80.0));
             let title_str = format!("{}  {}", next_ep.number, next_ep.title);
-            let title_galley = p.layout(
-                title_str,
-                FontId::proportional(tk.px(26.0)),
-                fg,
-                text_w,
-            );
-            let title_pos = Pos2::new(text_left, thumb_rect.top() + tk.px(8.0));
-            p.galley(title_pos, title_galley.clone(), fg);
-
-            if !next_ep.description.trim().is_empty() {
-                let desc_pos = Pos2::new(text_left, title_pos.y + title_galley.size().y + tk.px(14.0));
-                let desc_galley = p.layout(
-                    next_ep.description.clone(),
-                    FontId::proportional(tk.px(22.0)),
-                    fg2,
-                    text_w,
-                );
-                p.galley(desc_pos, desc_galley, fg2);
-            }
+            let mut job = egui::text::LayoutJob::simple(title_str, FontId::proportional(tk.px(26.)), fg, text_w);
+            job.wrap.max_rows = 1;
+            let title = p.layout_job(job);
+            let title_pos = Pos2::new(text_left, thumb_rect.top() + tk.px(8.));
+            let desc_pos = title_pos + Vec2::new(0., title.size().y + tk.px(12.));
+            p.galley(title_pos, title, fg);
+            let description = if !next_ep.description.trim().is_empty() {
+                next_ep.description.clone()
+            } else if next_ep.duration > 0. {
+                format!("{:.0} min · Synopsis unavailable", next_ep.duration / 60.)
+            } else {
+                "Synopsis unavailable".to_owned()
+            };
+            let mut job = egui::text::LayoutJob::simple(description, FontId::proportional(tk.px(21.)), fg2, text_w);
+            job.wrap.max_rows = ((thumb_rect.bottom() - desc_pos.y) / tk.px(26.)).max(1.) as usize;
+            p.galley(desc_pos, p.layout_job(job), fg2);
 
             let resp = accessible_button(
                 ui,
@@ -372,9 +374,12 @@ pub fn render_next_episode_panel(
                 &format!("Play next episode: {}", next_ep.title),
                 tk,
             );
-            if resp.clicked() {
+            if resp.clicked() && state.panel_anim_closing_at.is_none() {
                 let ep_id = next_ep.id.clone();
-                state.active_panel = None;
+                state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default());
+                state.suppress_next_hover = true;
+                begin_panel_close(state);
+                ctx.request_repaint();
                 state.next_ep_countdown_started = None;
                 if queue_fallback {
                     controller.next();
@@ -501,7 +506,8 @@ pub fn render_episodes_panel(
                 if back_resp.clicked() {
                     state.season_picker_open = false;
                     state.active_panel = None;
-                    state.panel_pinned = false;
+    state.panel_hover_leave_at = None;
+                    state.next_preview_clicked = false;
                 } else if header_resp.clicked() {
                     state.season_picker_open = !state.season_picker_open;
                 }
@@ -595,7 +601,8 @@ pub fn render_episodes_panel(
                             });
                             let is_sel = season.season_number == active_season_num;
                             if resp.hovered() {
-                                ui.painter().rect_filled(row_rect, tk.panel_radius, tk.hover_bg);
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                ui.painter().rect_filled(row_rect, tk.panel_radius, hover_bg);
                             }
                             if is_sel {
                                 ui.painter().rect_stroke(
@@ -662,12 +669,13 @@ pub fn render_episodes_panel(
                             if !ui.is_rect_visible(row_rect) {
                                 continue;
                             }
-                            if let Some(u) = ep.thumbnail_url.as_deref() {
-                                if u.starts_with('/') {
-                                    crate::media_pages::request_still_fetch(ui, u);
-                                }
+                            if !unavailable && resp.hovered() && !selected {
+                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
                             if selected {
+                                if let Some(url) = ep.thumbnail_url.as_deref().filter(|u| u.starts_with('/')) {
+                                    crate::media_pages::request_still_fetch(ui, url);
+                                }
                                 // Netflix: current episode gets a solid panel, a
                                 // left white rail, and a dimmed thumbnail with
                                 // live equalizer + "Now Playing".
@@ -763,12 +771,10 @@ pub fn render_episodes_panel(
                                 let desc_left = thumb_rect.right() + tk.px(24.0);
                                 let desc_w = (row_rect.right() - tk.px(28.0) - desc_left).max(tk.px(80.0));
                                 if !ep.description.trim().is_empty() {
-                                    let galley = ui.painter().layout(
-                                        ep.description.clone(),
-                                        FontId::proportional(tk.px(22.0)),
-                                        fg2,
-                                        desc_w,
-                                    );
+                                    let mut job = egui::text::LayoutJob::simple(
+                                        ep.description.clone(), FontId::proportional(tk.px(22.)), fg2, desc_w);
+                                    job.wrap.max_rows = (thumb_rect.height() / tk.px(27.)).max(1.) as usize;
+                                    let galley = ui.painter().layout_job(job);
                                     ui.painter().galley(
                                         Pos2::new(desc_left, thumb_rect.top()),
                                         galley,
@@ -776,120 +782,22 @@ pub fn render_episodes_panel(
                                     );
                                 }
                             } else {
-                                if unavailable {
-                                    // Listed but not playable: muted text, no
-                                    // hover fill, no progress bar.
-                                    let thumb_w = tk.episodes_thumb_w * 0.42;
-                                    let thumb_h = tk.episodes_thumb_h * 0.42;
-                                    let thumb_rect = Rect::from_min_size(
-                                        Pos2::new(row_rect.left() + tk.px(28.0), row_rect.center().y - thumb_h * 0.5),
-                                        Vec2::new(thumb_w, thumb_h),
-                                    );
-                                    ui.painter().rect_filled(
-                                        thumb_rect,
-                                        CornerRadius::ZERO,
-                                        fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim),
-                                    );
-                                    if let Some(tex_id) =
-                                        controller.visible_artwork(ui, thumb_rect, ep)
-                                    {
-                                        ui.painter().image(
-                                            tex_id,
-                                            thumb_rect,
-                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                            fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
-                                        );
-                                    }
-                                    ui.painter().text(
-                                        Pos2::new(thumb_rect.right() + tk.px(20.0), row_rect.center().y - tk.px(12.0)),
-                                        Align2::LEFT_CENTER,
-                                        format!("{}   {}", ep.number, ep.title),
-                                        FontId::proportional(tk.px(26.0)),
-                                        fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
-                                    );
-                                    if !ep.description.trim().is_empty() {
-                                        let max_desc_w = (row_rect.right() - tk.px(220.0) - thumb_rect.right() - tk.px(20.0)).max(tk.px(100.0));
-                                        let mut job = egui::text::LayoutJob::single_section(
-                                            ep.description.clone(),
-                                            egui::TextFormat {
-                                                font_id: FontId::proportional(tk.px(18.0)),
-                                                color: fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
-                                                ..Default::default()
-                                            },
-                                        );
-                                        job.wrap.max_width = max_desc_w;
-                                        job.wrap.max_rows = 1;
-                                        let galley = ui.painter().layout_job(job);
-                                        ui.painter().galley(
-                                            Pos2::new(thumb_rect.right() + tk.px(20.0), row_rect.center().y + tk.px(6.0)),
-                                            galley,
-                                            fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
-                                        );
-                                    }
-                                    ui.painter().text(
-                                        Pos2::new(row_rect.right() - tk.px(28.0), row_rect.center().y),
-                                        Align2::RIGHT_CENTER,
-                                        "Not downloaded",
-                                        FontId::proportional(tk.px(18.0)),
-                                        fade_color(tk.text_secondary.gamma_multiply(0.55), anim),
-                                    );
-                                    continue;
-                                }
-                                if resp.hovered() {
+                                if resp.hovered() && !unavailable {
                                     ui.painter().rect_filled(row_rect, tk.panel_radius, hover_bg);
                                 }
-                                let thumb_w = tk.episodes_thumb_w * 0.42;
-                                let thumb_h = tk.episodes_thumb_h * 0.42;
-                                let thumb_rect = Rect::from_min_size(
-                                    Pos2::new(row_rect.left() + tk.px(28.0), row_rect.center().y - thumb_h * 0.5),
-                                    Vec2::new(thumb_w, thumb_h),
-                                );
-                                ui.painter().rect_filled(
-                                    thumb_rect,
-                                    CornerRadius::ZERO,
-                                    fade_color(Color32::from_rgb(0x22, 0x22, 0x22), anim),
-                                );
-                                if let Some(tex_id) =
-                                    controller.visible_artwork(ui, thumb_rect, ep)
-                                {
-                                    ui.painter().image(
-                                        tex_id,
-                                        thumb_rect,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        fade_color(Color32::WHITE, anim),
-                                    );
-                                }
-                                let has_desc = !ep.description.trim().is_empty();
-                                let title_y = if has_desc {
-                                    row_rect.center().y - tk.px(14.0)
-                                } else {
-                                    row_rect.center().y
-                                };
-                                ui.painter().text(
-                                    Pos2::new(thumb_rect.right() + tk.px(20.0), title_y),
-                                    Align2::LEFT_CENTER,
-                                    format!("{}   {}", ep.number, ep.title),
-                                    FontId::proportional(tk.px(26.0)),
-                                    fg,
-                                );
-                                if has_desc {
-                                    let max_desc_w = (row_rect.right() - tk.px(230.0) - thumb_rect.right() - tk.px(20.0)).max(tk.px(100.0));
-                                    let mut job = egui::text::LayoutJob::single_section(
-                                        ep.description.clone(),
-                                        egui::TextFormat {
-                                            font_id: FontId::proportional(tk.px(18.0)),
-                                            color: fg2,
-                                            ..Default::default()
-                                        },
-                                    );
-                                    job.wrap.max_width = max_desc_w;
-                                    job.wrap.max_rows = 1;
-                                    let galley = ui.painter().layout_job(job);
-                                    ui.painter().galley(
-                                        Pos2::new(thumb_rect.right() + tk.px(20.0), row_rect.center().y + tk.px(8.0)),
-                                        galley,
-                                        fg2,
-                                    );
+                                let center = row_rect.center().y;
+                                let left = row_rect.left() + tk.px(28.0);
+                                let color = if unavailable { fg2.gamma_multiply(0.55) } else { fg };
+                                let width = (row_rect.width() - tk.px(88.) - tk.episodes_progress_w.max(tk.px(190.))).max(1.);
+                                let mut job = egui::text::LayoutJob::simple(
+                                    format!("{}   {}", ep.number, ep.title), FontId::proportional(tk.px(26.)), color, width);
+                                job.wrap.max_rows = 1;
+                                let title = ui.painter().layout_job(job);
+                                ui.painter().galley(Pos2::new(left, center - title.size().y * 0.5), title, color);
+                                if unavailable {
+                                    ui.painter().text(Pos2::new(row_rect.right() - tk.px(28.), center),
+                                        Align2::RIGHT_CENTER, "Not downloaded", FontId::proportional(tk.px(18.)), color);
+                                    continue;
                                 }
 
                                 let prog_rect = Rect::from_min_size(
@@ -1139,6 +1047,7 @@ pub fn render_audio_subtitles_panel(
                         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                         let selected = Some(tr.id) == active_audio;
                         if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter().rect_filled(row_r, tk.panel_radius, hov);
                         }
                         if selected {
@@ -1191,6 +1100,7 @@ pub fn render_audio_subtitles_panel(
                     off_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Subtitles Off"));
                     let off_sel = active_sub.is_none();
                     if off_resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         ui.painter().rect_filled(off_r, tk.panel_radius, hov);
                     }
                     if off_sel {
@@ -1245,6 +1155,7 @@ pub fn render_audio_subtitles_panel(
                         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                         let selected = Some(tr.id) == active_sub;
                         if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             ui.painter().rect_filled(row_r, tk.panel_radius, hov);
                         }
                         if selected {

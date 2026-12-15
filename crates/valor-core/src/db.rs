@@ -1864,6 +1864,21 @@ impl Database {
         Ok(())
     }
 
+    pub fn history_bookmarks(&self) -> Result<std::collections::HashSet<String>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT DISTINCT fingerprint FROM bookmarks WHERE category = 'History' COLLATE NOCASE")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn delete_history_bookmarks(&self, fingerprint: &str) -> Result<(), DbError> {
+        self.conn.lock().execute(
+            "DELETE FROM bookmarks WHERE fingerprint = ?1 AND category = 'History' COLLATE NOCASE",
+            params![fingerprint],
+        )?;
+        Ok(())
+    }
+
     pub fn get_bookmarks(&self, fingerprint: &str) -> Result<Vec<Bookmark>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
@@ -2183,6 +2198,14 @@ impl Database {
 
     pub fn upsert_item(&self, item: &MediaItem) -> Result<(), DbError> {
         let conn = self.conn.lock();
+        // Single-file opens and parser repairs need the same parent row as batch scans.
+        if let Some(series) = item.series_id.as_deref() {
+            conn.execute(
+                "INSERT INTO series (id, title, created_at) VALUES (?1, ?1, ?2)
+                 ON CONFLICT(id) DO NOTHING",
+                params![series, item.created_at.to_rfc3339()],
+            )?;
+        }
         conn.execute(
             "INSERT INTO items (id, fingerprint, title, duration, width, height, is_hdr, video_codec, audio_codec, series_id, season_number, episode_number, is_missing, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
@@ -2997,6 +3020,16 @@ mod tests {
         };
         db.save_bookmark(&bm1).expect("save bookmark failed");
         db.save_bookmark(&bm2).expect("save bookmark failed");
+
+        let history = Bookmark {
+            id: "history-test".into(),
+            category: "History".into(),
+            ..bm1.clone()
+        };
+        db.save_bookmark(&history).unwrap();
+        assert!(db.history_bookmarks().unwrap().contains("fp_2"));
+        db.delete_history_bookmarks("fp_2").unwrap();
+        assert!(db.history_bookmarks().unwrap().is_empty());
 
         let bms = db.get_bookmarks("fp_2").expect("get bookmarks failed");
         assert_eq!(bms.len(), 2);

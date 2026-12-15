@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Valor · Settings concept</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:radial-gradient(ellipse at top left,#2a1e2c,transparent 55%),#09090e;color:#fafafa;font:15px/1.5 "Segoe UI",sans-serif;--accent:#ff963d}
+main{max-width:1080px;margin:6vh auto;background:#101016;border:1px solid #313039;border-radius:22px;overflow:hidden}
+header,article,footer{display:flex;align-items:center;justify-content:space-between;gap:18px;padding:20px 26px}
+header,article{border-bottom:1px solid #292931}strong{color:var(--accent);letter-spacing:3px}
+button,input,select{color:inherit;background:#202027;font:inherit;border:1px solid #393942;border-radius:10px;padding:9px 14px;cursor:pointer}
+input[type=search]{width:min(45vw,380px);cursor:text}input[type=checkbox]{accent-color:var(--accent);width:22px;height:22px}
+div.layout{display:grid;grid-template-columns:225px 1fr}nav{border-right:1px solid #292931;padding:22px 14px}nav button{background:none;border:none;text-align:left;width:100%;margin:2px 0}
+button:hover{background:#30303a}button.active{color:var(--accent);background:color-mix(in srgb,var(--accent) 13%,transparent)}
+section{padding:30px;min-height:500px}h1{font-size:28px;margin:0 0 22px}small,footer{display:block;color:#aaaab6;font-size:13px}small{margin-top:4px}
+article{background:#18181f;padding:20px}article:first-child{border-radius:14px 14px 0 0}article:last-child{border-radius:0 0 14px 14px;border:none}
+footer{padding-left:0}footer button{margin-top:18px}select{max-width:42%}
+@media(max-width:740px){main{margin:0}div.layout{display:block}nav{display:flex;overflow:auto;padding:8px}nav button{white-space:nowrap}section,header,article{padding:14px}}
+</style>
+<main>
+<header><strong>VALOR</strong><input type="search" placeholder="Search settings" aria-label="Search settings"><button id="theme">Netflix</button></header>
+<div class="layout"><nav></nav><section><h1></h1><div id="rows"></div>
+<footer>Interactive concept · Sample values only. Changes stay in this preview.<br><button id="reset">Reset this section</button></footer></section></div></main>
+<script>
+const data={
+"Playback":[["Resume playback","When opening an unfinished video","Ask first|Always|Never"],["Play next episode","Start the next episode automatically",true]],
+"Picture":[["Hardware decoding","Use the graphics processor when available","Auto|CPU only"],["HDR tone mapping","Adapt HDR for standard displays","Auto|Off"]],
+"Audio":[["Output device","Follow your system or pick an output","System default|Speakers|Headphones"],["Preferred language","Choose the first matching track","Original|English|Hindi"]],
+"Subtitles":[["Text size","Adjust caption size","Medium|Small|Large"],["Background","Increase contrast over bright scenes",true]],
+"Casting & streaming":[["Stream quality","Adapt to the connection and receiver","Auto|Original|1080p|720p"],["Encoder","Use the GPU when available and fall back to CPU","Auto|CPU only|GPU preferred"],["HDR conversion","Convert HDR when the receiver needs SDR","Auto|Off"],["Subtitle delivery","Burn in only when required","Auto|Always burn in|Off"],["Nearby devices","Discover receivers on this network",true]],
+"Library":[["Watch folders","Update the library when files change",true],["Scan at startup","Check for changes when Valor opens",false]],
+"Integrations":[["Trakt","Sync watch history",false],["TMDB","Fetch posters and episode information",true]],
+"Appearance":[["Interface size","Scale text and controls","Default|Compact|Large"],["Reduce motion","Limit transitions and animated previews",false]],
+"Privacy":[["Watch history","Save playback activity on this device",true]]};
+let page="Casting & streaming",values={};
+const $=s=>document.querySelector(s),search=$("input"),rows=$("#rows");
+function render(){
+ const q=search.value.trim().toLowerCase();
+ $("nav").replaceChildren();rows.replaceChildren();$("h1").textContent=q?"Search results":page;
+ for(const [group,list] of Object.entries(data)){
+ const button=document.createElement("button");button.textContent=group;button.classList.toggle("active",!q&&group===page);
+ button.onclick=()=>{page=group;search.value="";render()};$("nav").append(button);
+ for(const [name,desc,options] of list){
+ if(q?![group,name,desc].join(" ").toLowerCase().includes(q):group!==page)continue;
+ const row=document.createElement("article"),label=document.createElement("label"),hint=document.createElement("small");
+ label.textContent=name;hint.textContent=(q?group+" · ":"")+desc;label.append(hint);
+ const toggle=typeof options==="boolean",control=document.createElement(toggle?"input":"select");
+ control.id=label.htmlFor=name.replaceAll(" ","-");
+ if(toggle){control.type="checkbox";control.checked=values[name]??options}
+ else{for(const v of options.split("|"))control.add(new Option(v,v));control.value=values[name]??options.split("|")[0]}
+ control.onchange=()=>values[name]=toggle?control.checked:control.value;row.append(label,control);rows.append(row);
+ }}
+ if(!rows.childElementCount)rows.textContent="No matching settings";
+ $("#reset").hidden=!!q;
+}
+search.oninput=render;$("#reset").onclick=()=>{for(const [name] of data[page])delete values[name];render()};
+$("#theme").onclick=e=>{let n=e.target.textContent==="Netflix";document.body.style.setProperty("--accent",n?"#ff4052":"#ff963d");e.target.textContent=n?"Default":"Netflix"};render()
+</script>

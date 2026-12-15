@@ -138,7 +138,7 @@ pub enum TileSize {
     Large,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProgressFilter {
     All,
     InProgress,
@@ -286,8 +286,19 @@ impl Default for SortChoice {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+pub struct LibraryFacets {
+    pub genre: String,
+    pub availability: String,
+    pub decade: String,
+    pub runtime: String,
+    pub certification: String,
+    pub watchlisted: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct FilterChoice {
+    pub facets: LibraryFacets,
     pub progress: ProgressFilter,
     pub resolution: crate::view_models::ResolutionFilter,
     pub hdr_only: bool,
@@ -296,6 +307,7 @@ pub struct FilterChoice {
 impl Default for FilterChoice {
     fn default() -> Self {
         Self {
+            facets: Default::default(),
             progress: ProgressFilter::All,
             resolution: crate::view_models::ResolutionFilter::All,
             hdr_only: false,
@@ -305,7 +317,7 @@ impl Default for FilterChoice {
 
 impl FilterChoice {
     pub fn is_active(&self) -> bool {
-        self.progress != ProgressFilter::All
+        self.facets != LibraryFacets::default() || self.progress != ProgressFilter::All
             || self.resolution != crate::view_models::ResolutionFilter::All
             || self.hdr_only
     }
@@ -451,6 +463,8 @@ pub struct TmdbRecommendation {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct TmdbSeriesInfo {
+    pub regions: Vec<String>,
+    pub certification: String,
     pub tmdb_id: u64,
     pub name: String,
     pub media_type: String,
@@ -541,8 +555,8 @@ pub struct ShellState {
     pub status_toast: Option<(String, std::time::Instant)>,
     pub library_filter: crate::view_models::FilterPill,
     pub library_sort: crate::view_models::SortOption,
+    pub series_tiles: bool,
     pub library_view: crate::view_models::ViewMode,
-    pub timeline_year: Option<i32>,
     pub selected_series: Option<String>,
     pub selected_series_season: Option<u32>,
     pub series_reminders: HashSet<String>,
@@ -567,6 +581,7 @@ pub struct ShellState {
     pub this_pc_sort: ThisPcSortField,
     pub this_pc_sort_asc: bool,
     pub this_pc_col_widths: [f32; 7],
+    pub video_metadata: crate::video_grid::MetadataCache,
     pub this_pc_column_selected: Option<PathBuf>,
     pub this_pc_tabs: Vec<ThisPcTab>,
     pub active_this_pc_tab: usize,
@@ -582,6 +597,7 @@ pub struct ShellState {
     pub tile_size: TileSize,
     pub group_by_date: bool,
     pub filter_choice: FilterChoice,
+    pub saved_filter: Option<FilterChoice>,
     pub view_choice: ViewChoice,
     pub history_count: usize,
     pub fake_hover_settings: bool,
@@ -637,7 +653,7 @@ pub struct ShellState {
     pub share_server_urls: Vec<String>,
     pub share_status_msg: Option<String>,
     pub now_playing: Option<NowPlayingMiniState>,
-    /// Home hero: whether the muted preview trailer is playing.
+    /// Explicit preview controls, independent of scroll visibility.
     pub hero_preview_muted: bool,
     pub hero_preview_playing: bool,
     pub available_encoders: valor_cast::AvailableEncoders,
@@ -694,6 +710,7 @@ pub struct LibraryViewCache {
     pub series: Arc<Vec<crate::view_models::SeriesCardViewModel>>,
     pub other_videos: Arc<Vec<crate::view_models::MovieCardViewModel>>,
     pub series_index: HashMap<String, usize>,
+    pub path_index: HashMap<String, usize>,
 }
 
 #[derive(Clone)]
@@ -722,6 +739,7 @@ pub struct GalleryCacheKey {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ThisPcCacheKey {
+    pub metadata_count: usize,
     pub gallery_key: GalleryCacheKey,
     pub root_count: usize,
     pub server_count: usize,
@@ -854,8 +872,8 @@ impl ShellState {
             status_toast: None,
             library_filter: crate::view_models::FilterPill::All,
             library_sort: crate::view_models::SortOption::DateAddedDesc,
+            series_tiles: false,
             library_view: initial_lib_view,
-            timeline_year: None,
             selected_series: None,
             selected_series_season: None,
             series_reminders: HashSet::new(),
@@ -869,7 +887,8 @@ impl ShellState {
             this_pc_view: initial_pc_view,
             this_pc_sort: ThisPcSortField::Name,
             this_pc_sort_asc: true,
-            this_pc_col_widths: [320.0, 118.0, 88.0, 72.0, 92.0, 86.0, 78.0],
+            this_pc_col_widths: [380.0, 152.0, 112.0, 88.0, 92.0, 86.0, 78.0],
+            video_metadata: Default::default(),
             this_pc_column_selected: None,
             this_pc_tabs: vec![ThisPcTab::new(1, None)],
             active_this_pc_tab: 0,
@@ -886,6 +905,7 @@ impl ShellState {
             tile_size: TileSize::Medium,
             group_by_date: true,
             filter_choice: FilterChoice::default(),
+            saved_filter: None,
             view_choice: ViewChoice::default(),
             history_count: 0,
             fake_hover_settings: false,
@@ -930,7 +950,7 @@ impl ShellState {
             share_server_urls: Vec::new(),
             share_status_msg: None,
             now_playing: None,
-            hero_preview_muted: true,
+            hero_preview_muted: false,
             hero_preview_playing: true,
             available_encoders: valor_cast::AvailableEncoders::default(),
             share_clients_connected: 0,
@@ -1344,6 +1364,7 @@ impl ShellState {
         }
         self.library_cache = LibraryViewCache {
             sig: Some(sig),
+            path_index: active.iter().enumerate().map(|(idx, item)| (item.file_path.clone(), idx)).collect(),
             active_items: Arc::new(active),
             movies: Arc::new(movies),
             series: Arc::new(series),

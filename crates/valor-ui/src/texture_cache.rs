@@ -13,6 +13,44 @@ const WORKER_THREADS: usize = 3;
 const REJECT_COOLDOWN: Duration = Duration::from_secs(4);
 const UPLOAD_BUDGET: Duration = Duration::from_millis(3);
 
+#[derive(Clone, Copy)]
+pub(crate) struct AmbientPalette {
+    pub mean: [u8; 3],
+    pub corners: [[f32; 3]; 4],
+}
+
+impl AmbientPalette {
+    fn sample(img: &ColorImage) -> Self {
+        // A fixed grid keeps sampling independent of artwork size and row stride.
+        let mut mean = [0u32; 3];
+        let mut sums = [[0.; 3]; 4];
+        let mut weights = [0.; 4];
+        for y in 0..16 {
+            for x in 0..16 {
+                let pixel = img[((2*x+1)*img.width()/32, (2*y+1)*img.height()/32)];
+                let [r, g, b, _] = pixel.to_array();
+                let chroma = (r.max(g).max(b) - r.min(g).min(b)) as f32;
+                let weight = 1. + chroma / 24.;
+                let region = (y / 8) * 2 + x / 8;
+                weights[region] += weight;
+                for (i, value) in [r,g,b].into_iter().enumerate() {
+                    mean[i] += value as u32;
+                    sums[region][i] += value as f32 * weight;
+                }
+            }
+        }
+        let corners = std::array::from_fn(|i| {
+            let rgb = sums[i].map(|sum| sum / weights[i]);
+            let peak = rgb.into_iter().fold(0_f32, f32::max);
+            let gray = (rgb[0] + rgb[1] + rgb[2]) / 3.;
+            // Lift dark artwork while keeping pale posters behind white text.
+            let gain = (150. / peak.max(1.)).clamp(0.5, 4.);
+            rgb.map(|c| ((c + (c - gray) * 0.65) * gain).clamp(0., 185.))
+        });
+        Self { mean: mean.map(|v| (v / 256) as u8), corners }
+    }
+}
+
 struct DecodedImage {
     fingerprint: String,
     image: Option<ColorImage>,
@@ -134,15 +172,7 @@ impl LruTextureCache {
             match decoded.image {
                 Some(img) => {
                     self.rejected_at.remove(&decoded.fingerprint);
-                    let mut sum = [0u32; 3];
-                    let mut count = 0;
-                    for pixel in img.pixels.iter().step_by((img.pixels.len() / 256).max(1)) {
-                        for (s, v) in sum.iter_mut().zip(pixel.to_array()) {
-                            *s += v as u32;
-                        }
-                        count += 1;
-                    }
-                    let rgb = sum.map(|s| (s / count.max(1)) as u8);
+                    let rgb = AmbientPalette::sample(&img);
                     let handle = ctx.load_texture(
                         format!("thumb_{}", decoded.fingerprint),
                         img,
@@ -189,7 +219,7 @@ impl LruTextureCache {
         if let Some(old) = self.gpu_textures.remove(&fingerprint) {
             self.gpu_bytes -= old.byte_size();
             self.access_order.retain(|key| key != &fingerprint);
-            ctx.data_mut(|d| d.remove::<[u8; 3]>(egui::Id::new(("ambient", old.id()))));
+            ctx.data_mut(|d| d.remove::<AmbientPalette>(egui::Id::new(("ambient", old.id()))));
         }
         let bytes = handle.byte_size();
         // Keep one oversized artwork drawable without repeatedly decoding it.
@@ -201,7 +231,7 @@ impl LruTextureCache {
             };
             if let Some(old) = self.gpu_textures.remove(&key) {
                 self.gpu_bytes -= old.byte_size();
-                ctx.data_mut(|d| d.remove::<[u8; 3]>(egui::Id::new(("ambient", old.id()))));
+                ctx.data_mut(|d| d.remove::<AmbientPalette>(egui::Id::new(("ambient", old.id()))));
             }
         }
         self.gpu_bytes += bytes;
@@ -338,6 +368,19 @@ impl Default for LruTextureCache {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn poster_ambience_preserves_dark_regional_colors() {
+        let mut poster = egui::ColorImage::filled([2, 2], egui::Color32::BLACK);
+        poster[(0, 0)] = egui::Color32::from_rgb(45, 12, 12);
+        poster[(1, 0)] = egui::Color32::from_rgb(10, 20, 52);
+        poster[(0, 1)] = egui::Color32::WHITE;
+        let [left, right, pale, black] = super::AmbientPalette::sample(&poster).corners;
+        assert!(left[0] > 120. && left[2] < 30.);
+        assert!(right[2] > 120. && right[0] < 30.);
+        assert_eq!(pale, [150.; 3]);
+        assert_eq!(black, [0.; 3]);
+    }
+
     use super::*;
 
     #[test]

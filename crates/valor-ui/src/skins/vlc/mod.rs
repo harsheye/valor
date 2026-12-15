@@ -129,53 +129,25 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    // Netflix-style skip fade (shared with the other player surfaces).
-    let skip_black = {
-        let snap = controller.snapshot().clone();
-        let frame_ctx = ui.ctx().clone();
-        crate::player_ui::poll_skip_transition(controller.ui_state_mut(), &snap, &frame_ctx)
-    };
+    let seeking = controller.snapshot().seek_in_progress;
+    crate::player_ui::poll_skip_transition(controller.ui_state_mut(), seeking);
 
     // Background + video.
     ui.painter().rect_filled(win_rect, tk.bar_radius, Color32::BLACK);
     if let Some(shape) = controller.take_video_shape() {
         ui.painter().add(shape);
     }
-    crate::player_ui::paint_skip_fade(ui, win_rect, skip_black);
 
     // Error card (VLC style: plain dark box with a message and Retry/Back).
     if let Some(err) = controller.error().map(str::to_string) {
-        let card_w = tk.px(420.0).min(win_rect.width() - tk.px(32.0)).max(260.0);
-        let card = Rect::from_center_size(win_rect.center(), Vec2::new(card_w, tk.px(120.0)));
-        ui.painter().rect_filled(card, tk.pill_radius, Color32::from_rgba_unmultiplied(0x25, 0x25, 0x26, 240));
-        ui.painter().rect_stroke(card, tk.pill_radius, Stroke::new(1.0, tk.bar_border), StrokeKind::Inside);
-        ui.painter().text(
-            Pos2::new(card.center().x, card.top() + tk.px(24.0)),
-            Align2::CENTER_CENTER,
-            "Playback error",
-            FontId::proportional(tk.px(15.0)),
-            tk.text_primary,
-        );
-        ui.painter().text(
-            Pos2::new(card.center().x, card.top() + tk.px(48.0)),
-            Align2::CENTER_CENTER,
-            truncate(&err, 64),
-            FontId::proportional(tk.px(12.0)),
-            tk.text_secondary,
-        );
-        let retry = Rect::from_min_size(Pos2::new(card.center().x - tk.px(96.0), card.bottom() - tk.px(40.0)), Vec2::new(tk.px(88.0), tk.px(26.0)));
-        let back = Rect::from_min_size(Pos2::new(card.center().x + tk.px(8.0), card.bottom() - tk.px(40.0)), Vec2::new(tk.px(88.0), tk.px(26.0)));
-        for (r, label) in [(retry, "Retry"), (back, "Back")] {
-            let resp = ui.allocate_rect(r, Sense::click());
-            ui.painter().rect_filled(r, tk.pill_radius, if resp.hovered() { tk.accent } else { tk.button_hover });
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::proportional(tk.px(13.0)), tk.text_primary);
-            if resp.clicked() {
-                if label == "Retry" {
-                    controller.raw_command(valor_player::PlayerCommand::Retry { token: controller.snapshot().token });
-                } else {
-                    controller.exit();
-                }
+        match crate::playback_dialog::show(ui.ctx(), &err, false) {
+            Some(crate::playback_dialog::Choice::Retry) => {
+                controller.action_mut().retry_playback = true;
+                let token = controller.snapshot().token;
+                controller.raw_command(valor_player::PlayerCommand::Retry {token});
             }
+            Some(crate::playback_dialog::Choice::Back) => controller.exit(),
+            None => {}
         }
     }
 
@@ -193,8 +165,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         .unwrap_or(false);
     let chrome_visible = !controller.fullscreen
         || !idle
-        || !controller.playing
-        || controller.buffering
+        || (controller.snapshot().state == valor_player::PlaybackState::Paused && controller.ui_state().skip_transition.is_none())
         || state.playlist_open
         || state.is_dragging_seek
         || state.seek_preview.is_some()

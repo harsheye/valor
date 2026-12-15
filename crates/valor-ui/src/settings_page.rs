@@ -3,7 +3,7 @@
 
 use egui::{
     pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Id,
-    Key, Layout, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    Key, Layout, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::time::{Duration, Instant};
 
@@ -120,55 +120,96 @@ pub const SETTINGS_CATEGORIES: &[SettingsCategory] = &[
 ];
 
 pub const SETTINGS_THEMES: &[ThemeOption] = &[
-    ThemeOption {
-        id: "cnx",
-        name: "CnX",
-        bg: Color32::from_rgb(0x18, 0x16, 0x14),
-        accent: Color32::from_rgb(0xF0, 0x8A, 0x3C),
-    },
-    ThemeOption {
-        id: "cloudflare-docs",
-        name: "Cloudflare Docs",
-        bg: Color32::from_rgb(0x16, 0x1B, 0x22),
-        accent: Color32::from_rgb(0x2F, 0x81, 0xF7),
-    },
-    ThemeOption {
-        id: "oled-black",
-        name: "OLED Black",
-        bg: Color32::from_rgb(0x0A, 0x0A, 0x0C),
-        accent: Color32::from_rgb(0xF6, 0x82, 0x1F),
-    },
-    ThemeOption {
-        id: "vlc",
-        name: "VLC Classic",
-        bg: Color32::from_rgb(0x25, 0x25, 0x26),
-        accent: Color32::from_rgb(0xFF, 0x88, 0x00),
-    },
-    ThemeOption {
-        id: "netflix",
-        name: "Netflix",
-        bg: Color32::from_rgb(0x14, 0x14, 0x14),
-        accent: Color32::from_rgb(0xFF, 0x4D, 0x4D),
-    },
-    ThemeOption {
-        id: "youtube",
-        name: "YouTube",
-        bg: Color32::from_rgb(0x16, 0x16, 0x16),
-        accent: Color32::from_rgb(0xFF, 0x00, 0x33),
-    },
-    ThemeOption {
-        id: "valor-purple",
-        name: "Obsidian Violet",
-        bg: Color32::from_rgb(0x1A, 0x1A, 0x1E),
-        accent: Color32::from_rgb(0xA8, 0x55, 0xF7),
-    },
-    ThemeOption {
-        id: "github-midnight",
-        name: "GitHub Midnight",
-        bg: Color32::from_rgb(0x16, 0x1B, 0x22),
-        accent: Color32::from_rgb(0x1F, 0x6F, 0xEB),
-    },
+    ThemeOption { id: "netflix", name: "Netflix", bg: Color32::BLACK, accent: Color32::from_rgb(232, 20, 32) },
+    ThemeOption { id: "oled-black", name: "OLED Black", bg: Color32::BLACK, accent: Color32::from_rgb(246, 130, 31) },
+    ThemeOption { id: "vlc", name: "VLC Classic", bg: Color32::from_rgb(37, 37, 38), accent: Color32::from_rgb(255, 136, 0) },
+    ThemeOption { id: "amber-dark", name: "Custom", bg: Color32::from_rgb(24, 26, 32), accent: Color32::from_rgb(116, 147, 255) },
 ];
+
+fn hex(color: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+}
+
+pub(crate) fn appearance(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens) -> Option<ShellAction> {
+    let mut action = None;
+    let settings = &mut state.settings;
+    ui.label(RichText::new("Theme").size(16.).strong().color(tokens.text_primary));
+    ui.add_space(10.);
+    let mut options = SETTINGS_THEMES.to_vec();
+    let selected = if options.iter().any(|t| t.id == settings.skin_id) { settings.skin_id.as_str() } else { "amber-dark" };
+    if let Some(current) = options.iter_mut().find(|t| t.id == selected) {
+        current.bg = tokens.window_bg;
+        current.accent = tokens.accent;
+    }
+    if let Some(id) = theme_card_grid(ui, &options, selected, tokens) {
+        if id != settings.skin_id || !settings.custom_skin_path.is_empty() {
+            settings.skin_id = id;
+            settings.custom_skin_path.clear();
+            settings.accent_color.clear();
+            state.skin_load_error = None;
+        }
+    }
+
+    ui.add_space(14.);
+    ui.label(RichText::new("Accent colour").size(14.).strong().color(tokens.text_primary));
+    ui.add_space(6.);
+    let presets = [
+        ("Rose", Color32::from_rgb(255, 99, 128)), ("Amber", Color32::from_rgb(255, 151, 56)),
+        ("Gold", Color32::from_rgb(247, 200, 70)), ("Mint", Color32::from_rgb(51, 205, 161)),
+        ("Sky", Color32::from_rgb(66, 175, 245)), ("Blue", Color32::from_rgb(85, 119, 241)),
+        ("Violet", Color32::from_rgb(176, 118, 255)),
+    ];
+    let mut index = presets.iter().position(|(_, col)| *col == tokens.accent).unwrap_or(usize::MAX);
+    if color_swatch_group(ui, ui.id().with("accent_swatches"), &presets, &mut index, tokens) {
+        settings.accent_color = hex(presets[index].1);
+    }
+    ui.add_space(6.);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(10., 6.);
+        let mut accent = [tokens.accent.r(), tokens.accent.g(), tokens.accent.b()];
+        if ui.color_edit_button_srgb(&mut accent).on_hover_text("Pick an accent colour").changed() {
+            settings.accent_color = hex(Color32::from_rgb(accent[0], accent[1], accent[2]));
+        }
+        ui.label(RichText::new(hex(tokens.accent)).monospace().color(tokens.text_secondary));
+        if ui.add_sized(vec2(126., 38.), egui::Button::new(
+            RichText::new("Reset accent").size(14.).strong().color(tokens.text_primary))
+            .fill(tokens.card_fill).stroke(egui::Stroke::new(1., tokens.text_secondary.gamma_multiply(0.55)))
+            .corner_radius(9.)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { settings.accent_color.clear(); }
+    });
+    ui.add_space(12.);
+    if settings.skin_id == "amber-dark" && settings.custom_skin_path.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(9., 6.);
+            ui.label(RichText::new("Background").strong().color(tokens.text_primary));
+            let mut bg = [tokens.window_bg.r(), tokens.window_bg.g(), tokens.window_bg.b()];
+            if ui.color_edit_button_srgb(&mut bg).changed() {
+                settings.theme_background = hex(Color32::from_rgb(bg[0], bg[1], bg[2]));
+            }
+            for (id, label) in [("dark", "Dark"), ("light", "Light"), ("system", "System")] {
+                if ui.selectable_label(settings.theme_background.is_empty() && settings.theme_mode == id, label).clicked() {
+                    settings.theme_mode = id.to_owned();
+                    settings.theme_background.clear();
+                }
+            }
+        });
+        ui.add_space(10.);
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui.add_sized(vec2(196., 38.), egui::Button::new(
+            RichText::new("Import custom theme…").size(14.).strong().color(tokens.text_primary))
+            .fill(tokens.card_fill).stroke(egui::Stroke::new(1., tokens.text_secondary.gamma_multiply(0.55)))
+            .corner_radius(9.)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { action = Some(ShellAction::LoadSkinPicker); }
+        if !settings.custom_skin_path.is_empty() {
+            if let Some(file) = std::path::Path::new(&settings.custom_skin_path).file_name() {
+                ui.label(RichText::new(file.to_string_lossy()).color(tokens.text_secondary));
+            }
+        }
+    });
+    if let Some(err) = &state.skin_load_error {
+        ui.label(RichText::new(err).color(tokens.danger_text));
+    }
+    action
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConfirmDialogKind {
@@ -1357,7 +1398,7 @@ fn render_casting_tab(
                     ("qsv", "QSV"),
                     ("amf", "AMF"),
                     ("mf", "Win MF"),
-                    ("software", "x264"),
+                    ("software", "CPU (x264)"),
                 ];
                 let cur = opts
                     .iter()
@@ -1570,7 +1611,7 @@ fn render_casting_tab(
                     ("nvenc", "NVENC"),
                     ("qsv", "QSV"),
                     ("amf", "AMF"),
-                    ("software", "x264"),
+                    ("software", "CPU (x264)"),
                 ];
                 let cur = opts
                     .iter()
@@ -1829,10 +1870,7 @@ fn render_integrations_tab(
             },
         );
         row_divider(ui, tokens);
-        // One account row: username field + status/action on the same line.
-        // The old split had a duplicate "Trakt username" row on top and a
-        // separate chip row below it. No description while connected
-        // (active services show green text only).
+        // Show an editable username only during setup.
         setting_row_colored(
             ui,
             tokens,
@@ -1843,33 +1881,25 @@ fn render_integrations_tab(
                 "Connect with a device code at trakt.tv/activate"
             },
             "",
-            true,
+            state.settings.trakt_access_token.trim().is_empty(),
             if state.api_connection_status.get("trakt") == Some(&crate::shell::ApiConnectionStatus::Active) || (!state.settings.trakt_access_token.trim().is_empty() && !state.api_connection_status.contains_key("trakt")) { Color32::from_rgb(0x34, 0xD3, 0x99) } else if state.api_connection_status.contains_key("trakt") { Color32::from_rgb(0xF8, 0x71, 0x71) } else { tokens.text_primary },
             |ui| {
                 let connected = !state.settings.trakt_access_token.trim().is_empty();
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    styled_text_input(
-                        ui,
-                        Id::new("set_trakt_username"),
-                        &mut state.settings.trakt_username,
-                        "Username (optional)",
-                        false,
-                        170.0,
-                        tokens,
-                    );
+                    let edit_id = Id::new("edit_trakt_username");
+                    let editing = ui.data(|d| d.get_temp::<bool>(edit_id)).unwrap_or_default();
+                    if !connected || editing {
+                        styled_text_input(ui, Id::new("set_trakt_username"),
+                            &mut state.settings.trakt_username, "Username (optional)", false, 170., tokens);
+                    }
                     if connected {
-                        // Green "Active" text (no description when active),
-                        // mirroring the other verified integrations.
-                        let green = Color32::from_rgb(0x34, 0xD3, 0x99);
                         let username = state.settings.trakt_username.trim();
-                        if !username.is_empty() {
-                            ui.label(
-                                RichText::new(format!("@{username}"))
-                                    .size(13.0)
-                                    .strong()
-                                    .color(green),
-                            );
+                        let status = if username.is_empty() { "Connected".to_owned() } else { format!("@{username}") };
+                        let label = if editing { "Done".to_owned() } else { status };
+                        if ui.add(egui::Button::new(RichText::new(label).color(tokens.success)).frame(false))
+                            .on_hover_text("Edit Trakt username").clicked() {
+                            ui.data_mut(|d| d.insert_temp(edit_id, !editing));
                         }
                         if action_button(ui, "Disconnect", ButtonVariant::Danger, tokens).clicked() {
                             *out_action = ShellAction::DisconnectTrakt;
@@ -2136,26 +2166,7 @@ fn render_general_tab(
         Frame::new()
             .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
             .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Theme")
-                        .size(15.0)
-                        .strong()
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new("Choose a colour theme for the player")
-                        .size(13.0)
-                        .color(tokens.text_secondary),
-                );
-                ui.add_space(14.0);
-                if let Some(picked_id) =
-                    theme_card_grid(ui, SETTINGS_THEMES, &state.settings.skin_id, tokens)
-                {
-                    state.settings.skin_id = picked_id;
-                    state.settings.custom_skin_path.clear();
-                    state.settings.accent_color.clear();
-                }
+                out_action = appearance(ui, state, tokens);
             });
         row_divider(ui, tokens);
         setting_row(
@@ -2337,17 +2348,18 @@ fn styled_text_input(
         ui.spacing_mut().item_spacing.x = gap;
         let reveal_id = id.with("revealed");
         let revealed = ui.data(|d| d.get_temp::<bool>(reveal_id)).unwrap_or(false);
+        let border = if ui.memory(|m| m.has_focus(id)) { tokens.accent } else { tokens.field_border };
+        let frame = Frame::new().fill(tokens.field_fill).corner_radius(8)
+            .stroke(Stroke::new(1., border)).inner_margin(egui::Margin::symmetric(10, 0));
         ui.add_sized(vec2(field_w, MIN_HIT_TARGET), egui::TextEdit::singleline(value)
-            .id(id).password(masked && !revealed).hint_text(hint));
+            .id(id).password(masked && !revealed).frame(frame)
+            .text_color(tokens.text_primary).vertical_align(Align::Center)
+            .hint_text(RichText::new(hint).color(tokens.text_secondary)));
         if masked {
             let (rect, response) = ui.allocate_exact_size(vec2(paste_w, MIN_HIT_TARGET), Sense::click());
-            let center = rect.center();
-            let stroke = Stroke::new(1.5, tokens.text_secondary);
-            ui.painter().add(egui::epaint::EllipseShape::stroke(center, vec2(9.0, 5.5), stroke));
-            ui.painter().circle_filled(center, 2.5, tokens.text_secondary);
-            if revealed {
-                ui.painter().line_segment([center - vec2(8.0, 7.0), center + vec2(8.0, 7.0)], stroke);
-            }
+            crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.center(), vec2(21., 21.)),
+                if revealed { "eye-slash" } else { "eye" }, tokens.text_secondary);
+            let response = response.on_hover_cursor(CursorIcon::PointingHand);
             if response.on_hover_text(if revealed { "Hide key" } else { "Show key to select and copy" }).clicked() {
                 ui.data_mut(|d| d.insert_temp(reveal_id, !revealed));
             }
@@ -2369,45 +2381,7 @@ fn styled_text_input(
         } else {
             tokens.text_secondary
         };
-        let pc = paste_rect.center();
-        let board = Rect::from_center_size(
-            Pos2::new(pc.x - 1.5, pc.y + 1.0),
-            vec2(13.0, 16.0),
-        );
-        ui.painter().rect_stroke(
-            board,
-            CornerRadius::same(2),
-            Stroke::new(1.6, pcol),
-            StrokeKind::Inside,
-        );
-        let clip = Rect::from_center_size(
-            Pos2::new(pc.x - 1.5, board.top() + 1.0),
-            vec2(7.0, 5.0),
-        );
-        ui.painter().rect_stroke(
-            clip,
-            CornerRadius::same(2),
-            Stroke::new(1.6, pcol),
-            StrokeKind::Inside,
-        );
-        ui.painter().rect_filled(
-            Rect::from_center_size(
-                Pos2::new(pc.x - 1.5, board.top() + 1.0),
-                vec2(5.0, 3.0),
-            ),
-            CornerRadius::same(1),
-            pcol,
-        );
-        for i in 0..2 {
-            let y = board.top() + 8.0 + i as f32 * 4.0;
-            ui.painter().line_segment(
-                [
-                    Pos2::new(board.left() + 3.0, y),
-                    Pos2::new(board.right() - 3.0, y),
-                ],
-                Stroke::new(1.4, pcol),
-            );
-        }
+        crate::icons::paint_asset(ui.painter(), Rect::from_center_size(paste_rect.center(), vec2(21., 21.)), "clipboard", pcol);
         paste_clicked = paste_resp.clicked();
     });
     if paste_clicked {
@@ -2685,7 +2659,28 @@ mod tests {
     use crate::shell_state::NavItem;
 
     #[test]
-    fn cnx_tokens_and_all_eight_themes_meet_contrast() {
+    fn credential_text_is_centered_in_its_field() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        for (masked, sample) in [(true, ""), (true, "example"), (false, "username")] {
+            let mut value = sample.to_owned();
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                styled_text_input(ui, Id::new(("field_test", sample)), &mut value, "API key", masked, 240., &tokens);
+            });
+            output.textures_delta.clear();
+            let field = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Rect(r) if r.rect.width() > 200. => Some(r.rect), _ => None,
+            }).unwrap();
+            let text_y = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if !t.galley.text().is_empty() => Some(t.pos.y + t.galley.size().y / 2.),
+                _ => None,
+            }).unwrap();
+            assert!((field.center().y - text_y).abs() < 2., "text at {text_y}, field {field:?}");
+        }
+    }
+
+    #[test]
+    fn cnx_tokens_and_theme_presets_meet_contrast() {
         let cnx = ShellTokens::from_skin_id("cnx");
         assert_eq!(cnx.content_surface, Color32::from_rgb(0x0F, 0x0E, 0x0D));
         assert_eq!(cnx.card_fill, Color32::from_rgb(0x18, 0x16, 0x14));
@@ -2751,6 +2746,8 @@ mod tests {
             (1280.0, 800.0, 1.0, 4),
             (1280.0, 800.0, 1.0, 5),
             (1280.0, 800.0, 1.0, 6),
+            (1280.0, 800.0, 1.0, 7),
+            (560.0, 660.0, 1.0, 7),
         ] {
             ctx.set_zoom_factor(zoom);
             let mut state = ShellState::new();

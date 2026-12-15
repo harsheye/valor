@@ -109,6 +109,20 @@ fn lookup_tmdb<'a>(
         })
 }
 
+fn episode_text(info: Option<&TmdbSeriesInfo>, season: u32, episode: u32, fallback: &str) -> (String, String) {
+    let detail = info.and_then(|i| i.episode_details.get(&(season, episode)));
+    let title = detail.map(|d| d.title.trim()).filter(|s| !s.is_empty())
+        .or_else(|| info?.episode_titles.get(&(season, episode)).map(|t| t.trim()).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| fallback.trim());
+    let title = if title.is_empty() { format!("Episode {episode}") } else { title.to_owned() };
+    let description = detail.map(|d| d.overview.trim()).filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| info.map(|i| i.overview.trim()).filter(|s| !s.is_empty())
+            .map(|overview| format!("Series overview · {overview}")))
+        .unwrap_or_default();
+    (title, description)
+}
+
 fn compute_progress(
     fingerprint: &str,
     duration: f64,
@@ -268,14 +282,7 @@ pub fn build_series_data(
             let (resume_position, watched_fraction) =
                 compute_progress(&r.fingerprint, r.duration_secs, positions);
             let tmdb_ep = tmdb.and_then(|t| t.episode_details.get(&(s_num, e_num)));
-            let title = if !r.title.trim().is_empty() {
-                r.title.clone()
-            } else if let Some(d) = tmdb_ep.filter(|d| !d.title.trim().is_empty()) {
-                d.title.clone()
-            } else {
-                format!("Episode {e_num}")
-            };
-            let description = tmdb_ep.map(|d| d.overview.clone()).unwrap_or_default();
+            let (title, description) = episode_text(tmdb, s_num, e_num, &r.title);
             let thumb_url = tmdb_ep
                 .and_then(|d| d.still_path.as_deref())
                 .and_then(crate::media_pages::still_path_for)
@@ -384,14 +391,7 @@ pub fn build_series_data(
         let (resume_position, watched_fraction) =
             compute_progress(&item.fingerprint, item.duration, positions);
         let tmdb_ep = tmdb.and_then(|t| t.episode_details.get(&(s_num, e_num)));
-        let title = if !item.title.trim().is_empty() {
-            item.title.clone()
-        } else if let Some(d) = tmdb_ep.filter(|d| !d.title.trim().is_empty()) {
-            d.title.clone()
-        } else {
-            format!("Episode {e_num}")
-        };
-        let description = tmdb_ep.map(|d| d.overview.clone()).unwrap_or_default();
+        let (title, description) = episode_text(tmdb, s_num, e_num, &item.title);
         let thumb_url = tmdb_ep
             .and_then(|d| d.still_path.as_deref())
             .and_then(crate::media_pages::still_path_for)

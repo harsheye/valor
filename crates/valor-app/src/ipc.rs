@@ -139,8 +139,56 @@ pub fn validate_ipc_payload_size(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
+/// Sentinel first element of every IPC payload. Distinguishes the three
+/// payload shapes the running instance can receive: "activate" (bare
+/// re-launch — just show/focus the window), a JSON array of paths (open
+/// these files), and the legacy bare array written by older builds
+/// (treated as paths, for compatibility).
+pub const IPC_ACTIVATE: &str = "__valor_activate__";
+
+/// Build the exact line written to the pipe/socket for a launch: the
+/// activate sentinel when there is nothing to open, else the JSON array
+/// of canonical paths (newline-terminated, as the server expects).
+pub fn encode_ipc_payload(valid_paths: &[String]) -> String {
+    if valid_paths.is_empty() {
+        format!("{}\n", serde_json::to_string(IPC_ACTIVATE).unwrap_or_default())
+    } else {
+        let json = serde_json::to_string(valid_paths).unwrap_or_else(|_| "[]".to_string());
+        format!("{json}\n")
+    }
+}
+
+/// Parse one IPC line from a secondary instance. Returns the sentinel for
+/// a bare activation, the path list for a file-open payload (possibly
+/// empty if every path failed validation upstream), or `None` for
+/// garbage input.
+pub fn decode_ipc_payload(text: &str) -> Option<Vec<String>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(s) = serde_json::from_str::<String>(trimmed) {
+        return if s == IPC_ACTIVATE {
+            Some(Vec::new())
+        } else if s.is_empty() {
+            None
+        } else {
+            Some(vec![s])
+        };
+    }
+    serde_json::from_str::<Vec<String>>(trimmed).ok()
+}
+
+/// Whether a second launch should hand off to the running instance.
+/// `--bench` always starts its own process; every other launch forwards
+/// (with its paths, or a bare activation when it has none) so a re-click
+/// on the exe/shortcut never spawns a second window.
+pub fn should_forward_to_existing(args: &[String]) -> bool {
+    !args.iter().any(|a| a == "--bench")
+}
+
 pub fn try_forward_to_existing_instance(args: &[String]) -> Result<bool, String> {
-    if args.is_empty() || args[0] == "--bench" {
+    if !should_forward_to_existing(args) {
         return Ok(false);
     }
 
@@ -149,16 +197,10 @@ pub fn try_forward_to_existing_instance(args: &[String]) -> Result<bool, String>
         .map(|p| p.to_string_lossy().to_string())
         .collect();
 
-    if valid_paths.is_empty() {
-        return Ok(false);
-    }
-
-    let json_payload = match serde_json::to_string(&valid_paths) {
-        Ok(j) => j,
-        Err(e) => return Err(format!("JSON serialization error: {}", e)),
-    };
-
-    let payload_bytes = format!("{}\n", json_payload);
+    // A bare re-launch (no file args) still forwards, as an activation,
+    // so the running window is shown/focused instead of a new process
+    // being created.
+    let payload_bytes = encode_ipc_payload(&valid_paths);
     validate_ipc_payload_size(payload_bytes.as_bytes())?;
 
     #[cfg(windows)]
@@ -247,7 +289,45 @@ pub fn try_forward_to_existing_instance(args: &[String]) -> Result<bool, String>
     }
 }
 
-pub fn start_single_instance_ipc_server() -> Receiver<PathBuf> {
+/// One invocation handed from a secondary process to the primary one:
+/// either "show yourself" (bare re-launch / tray re-click) or "open
+/// these files". The primary polls this channel every frame and wakes
+/// the UI thread immediately when a message lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IpcMessage {
+    Activate,
+    Open(Vec<PathBuf>),
+}
+
+pub fn dispatch_ipc_payload(text: &str, tx: &Sender<IpcMessage>) {
+    let Some(raw_paths) = decode_ipc_payload(text) else {
+        warn!("IPC received undecodable payload: {:?}", &text[..text.len().min(120)]);
+        return;
+    };
+    if raw_paths.is_empty() {
+        let _ = tx.send(IpcMessage::Activate);
+        return;
+    }
+    let mut opened = Vec::new();
+    for raw in raw_paths {
+        match validate_and_canonicalize_path(&raw) {
+            Ok(canon) => {
+                info!("IPC received valid path: {:?}", canon);
+                opened.push(canon);
+            }
+            Err(e) => warn!("IPC rejected invalid path {:?}: {}", raw, e),
+        }
+    }
+    // Even if every path was rejected, the user double-clicked something:
+    // surface the window rather than silently swallowing the launch.
+    if opened.is_empty() {
+        let _ = tx.send(IpcMessage::Activate);
+    } else {
+        let _ = tx.send(IpcMessage::Open(opened));
+    }
+}
+
+pub fn start_single_instance_ipc_server() -> Receiver<IpcMessage> {
     let (tx, rx) = channel();
 
     #[cfg(windows)]
@@ -269,8 +349,76 @@ pub fn start_single_instance_ipc_server() -> Receiver<PathBuf> {
     rx
 }
 
+/// Process-lifetime single-instance guard backed by a named kernel
+/// mutex — the authoritative "is Valor already running?" test.
+///
+/// The named pipe alone was not enough: forwarding only happened when
+/// the new launch carried file paths, so a bare re-click (no args)
+/// skipped forwarding entirely and booted a whole second process —
+/// the "new child every click" bug. With the mutex claimed first,
+/// every subsequent launch (bare or with files) knows a primary
+/// exists before doing any heavy startup, forwards an activation,
+/// and exits. The handle must live for the whole process lifetime;
+/// dropping it releases the mutex.
+pub struct SingleInstanceGuard {
+    #[cfg(windows)]
+    handle: windows::Win32::Foundation::HANDLE,
+    #[cfg(not(windows))]
+    _private: (),
+}
+
+impl SingleInstanceGuard {
+    /// Claim the single-instance mutex. `Ok(Some(guard))` = this
+    /// process is the primary. `Ok(None)` = another instance already
+    /// holds it (caller should forward and exit). `Err` = the mutex
+    /// could not be created at all (caller should proceed anyway
+    /// rather than refuse to start).
+    pub fn try_acquire() -> std::result::Result<Option<Self>, String> {
+        #[cfg(windows)]
+        {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows::Win32::Foundation::CloseHandle;
+            use windows::Win32::System::Threading::CreateMutexW;
+
+            let name = format!(r"Local\ValorSingleInstance-{}", get_user_identifier());
+            let wide: Vec<u16> = OsStr::new(&name)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: wide is NUL-terminated and stays alive throughout the call.
+            match unsafe { CreateMutexW(None, false, windows::core::PCWSTR(wide.as_ptr())) } {
+                Ok(handle) => {
+                    let already = unsafe {
+                        windows::Win32::Foundation::GetLastError()
+                            == windows::Win32::Foundation::ERROR_ALREADY_EXISTS
+                    };
+                    if already {
+                        let _ = unsafe { CloseHandle(handle) };
+                        Ok(None)
+                    } else {
+                        Ok(Some(Self { handle }))
+                    }
+                }
+                Err(e) => Err(format!("CreateMutexW failed: {e}")),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Some(Self { _private: () }))
+        }
+    }
+}
+
 #[cfg(windows)]
-fn run_windows_named_pipe_server(pipe_name: &str, tx: Sender<PathBuf>) {
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(self.handle) };
+    }
+}
+
+#[cfg(windows)]
+fn run_windows_named_pipe_server(pipe_name: &str, tx: Sender<IpcMessage>) {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
@@ -351,19 +499,7 @@ fn run_windows_named_pipe_server(pipe_name: &str, tx: Sender<PathBuf>) {
                     && (bytes_read as usize) <= 65536
                 {
                     if let Ok(text) = std::str::from_utf8(&buffer[..bytes_read as usize]) {
-                        if let Ok(paths) = serde_json::from_str::<Vec<String>>(text.trim()) {
-                            for raw in paths {
-                                match validate_and_canonicalize_path(&raw) {
-                                    Ok(canon) => {
-                                        info!("IPC received valid path: {:?}", canon);
-                                        let _ = tx.send(canon);
-                                    }
-                                    Err(e) => {
-                                        warn!("IPC rejected invalid path {:?}: {}", raw, e);
-                                    }
-                                }
-                            }
-                        }
+                        dispatch_ipc_payload(text, &tx);
                     }
                 }
                 let _ = DisconnectNamedPipe(h);
@@ -374,7 +510,7 @@ fn run_windows_named_pipe_server(pipe_name: &str, tx: Sender<PathBuf>) {
 }
 
 #[cfg(not(windows))]
-fn run_unix_socket_server(sock_path: &str, tx: Sender<PathBuf>) {
+fn run_unix_socket_server(sock_path: &str, tx: Sender<IpcMessage>) {
     use std::io::{BufRead, BufReader};
     use std::os::unix::net::UnixListener;
 
@@ -401,13 +537,7 @@ fn run_unix_socket_server(sock_path: &str, tx: Sender<PathBuf>) {
         let mut reader = BufReader::new(stream).take(65536);
         let mut line = String::new();
         if reader.read_line(&mut line).is_ok() {
-            if let Ok(paths) = serde_json::from_str::<Vec<String>>(line.trim()) {
-                for raw in paths {
-                    if let Ok(canon) = validate_and_canonicalize_path(&raw) {
-                        let _ = tx.send(canon);
-                    }
-                }
-            }
+            dispatch_ipc_payload(&line, &tx);
         }
     }
 }
@@ -779,5 +909,40 @@ mod tests {
         let extracted = extract_launch_paths(&args);
         assert_eq!(extracted.len(), 1);
         assert!(!extracted[0].to_string_lossy().starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn test_bare_relaunch_encodes_activation() {
+        let payload = encode_ipc_payload(&[]);
+        assert_eq!(decode_ipc_payload(&payload), Some(Vec::new()));
+    }
+
+    #[test]
+    fn test_file_payload_roundtrips() {
+        let paths = vec![r"C:\Movies\clip.mkv".to_string()];
+        let payload = encode_ipc_payload(&paths);
+        assert_eq!(decode_ipc_payload(&payload), Some(paths));
+    }
+
+    #[test]
+    fn test_should_forward_unless_bench() {
+        assert!(should_forward_to_existing(&[]));
+        assert!(should_forward_to_existing(&[r"C:\a.mkv".to_string()]));
+        assert!(!should_forward_to_existing(&["--bench".to_string()]));
+        assert!(!should_forward_to_existing(&[
+            "--width".to_string(),
+            "--bench".to_string()
+        ]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_second_mutex_acquire_is_rejected() {
+        let first = SingleInstanceGuard::try_acquire()
+            .expect("mutex acquire")
+            .expect("first acquire must win");
+        let second = SingleInstanceGuard::try_acquire().expect("second acquire call");
+        assert!(second.is_none(), "second instance must not win the mutex");
+        drop(first);
     }
 }

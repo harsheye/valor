@@ -1,5 +1,6 @@
 //! Runs the library shell while the playback implementation is being replaced.
 
+mod clipboard;
 mod lan;
 mod episodes;
 
@@ -50,7 +51,6 @@ enum RemoteResolveMsg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileDialogKind {
     Disc,
-    NetworkStream,
     CaptureDevice,
     ConvertSave,
     Stream,
@@ -105,11 +105,13 @@ pub struct ValorShellApp {
     opening_poster: Option<(std::time::Instant, std::path::PathBuf, Option<String>)>,
     opening_token: u64,
     /// Unified remote-source plumbing: magnet/torrent streamer plus the
-    /// background resolve channel (magnet â†’ local stream URL happens
+    /// background resolve channel (magnet → local stream URL happens
     /// off the UI thread; result lands here and opens instantly).
     torrent: Arc<valor_cast::TorrentStreamer>,
     remote_resolve_tx: Sender<RemoteResolveMsg>,
     remote_resolve_rx: Receiver<RemoteResolveMsg>,
+    clipboard_check: Option<Receiver<clipboard::Result>>,
+    clipboard_error: Option<&'static str>,
     /// Media name while a magnet is resolving (metadata + first pieces).
     resolving_magnet: Option<String>,
     progress_poll: Option<std::thread::JoinHandle<()>>,
@@ -121,6 +123,7 @@ pub struct ValorShellApp {
     hero_autoplay: valor_ui::hero_preview::HeroAutoplay,
     pre_pip_inner_size: Option<egui::Vec2>,
     file_dialog: Option<(FileDialogKind, String)>,
+    stream_bar: Option<clipboard::StreamBar>,
     tmdb_tx: Sender<(String, bool, Option<valor_ui::shell_state::TmdbSeriesInfo>)>,
     tmdb_rx: Receiver<(String, bool, Option<valor_ui::shell_state::TmdbSeriesInfo>)>,
     tmdb_token: String,
@@ -371,7 +374,7 @@ enum ServerWorkerMsg {
         first_lib_id: Option<String>,
         items: Vec<valor_ui::shell_state::ServerMediaItem>,
         // True when this came from Sync-all: don't clobber the flags or
-        // jump the active server on every reply â€” only the last one
+        // jump the active server on every reply — only the last one
         // settles the UI. Keeps reload O(servers) instead of O(n^2).
         sync_all: bool,
     },
@@ -569,6 +572,8 @@ impl ValorShellApp {
             torrent: Arc::new(valor_cast::TorrentStreamer::new()),
             remote_resolve_tx,
             remote_resolve_rx,
+            clipboard_check: None,
+            clipboard_error: None,
             resolving_magnet: None,
             progress_poll: None,
             last_progress_poll: None,
@@ -579,6 +584,7 @@ impl ValorShellApp {
             hero_autoplay: Default::default(),
             pre_pip_inner_size: None,
             file_dialog: None,
+            stream_bar: None,
             tmdb_tx,
             tmdb_rx,
             tmdb_token,
@@ -679,7 +685,7 @@ impl ValorShellApp {
 
     /// Ask the app to actually quit: stop share/player off the UI thread
     /// (player shutdown takes the same core lock the render callback
-    /// holds â€” calling it inline on the UI thread can deadlock the whole
+    /// holds — calling it inline on the UI thread can deadlock the whole
     /// process), then close the window with `force_quit` already set so
     /// the run-in-background intercept cannot swallow the close.
     fn request_quit(&mut self, ctx: &egui::Context) {
@@ -780,16 +786,7 @@ impl ValorShellApp {
                     .ok();
             }
             PlaySourceKind::DirectStream | PlaySourceKind::HlsPlaylist => {
-                // Warm the connection + first bytes in the background so
-                // mpv's own open is instant; errors here are fine (mpv
-                // will surface real failures through the retry engine).
-                let warm_url = trimmed.to_string();
-                std::thread::Builder::new()
-                    .name("valor-stream-preflight".into())
-                    .spawn(move || {
-                        let _ = http_get_head(&warm_url);
-                    })
-                    .ok();
+                self.player_error = None;
                 self.start_playback(PathBuf::from(trimmed));
             }
             PlaySourceKind::LocalFile => {
@@ -856,19 +853,44 @@ impl ValorShellApp {
     }
 
     fn open_from_clipboard(&mut self) {
-        if let Some(text) = read_clipboard_text() {
-            let trimmed = text.trim();
-            if !trimmed.is_empty() {
-                // Any playable thing on the clipboard: file path, direct
-                // URL (Jellyfin/Plex/Valor/custom), HLS link, or magnet.
-                // play_any_source classifies it â€” this used to bypass
-                // resume/preload/loading entirely.
-                let looks_playable = trimmed.contains("://")
-                    || trimmed.to_ascii_lowercase().starts_with("magnet:")
-                    || PathBuf::from(trimmed).exists();
-                if looks_playable {
-                    self.play_any_source(trimmed);
+        if self.clipboard_check.is_some() { return; }
+        self.clipboard_error = None;
+        let (tx,rx) = mpsc::channel();
+        self.clipboard_check = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(clipboard::read()); });
+    }
+
+    fn poll_clipboard(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.clipboard_check {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                    egui::Area::new(egui::Id::unique("media_check")).anchor(egui::Align2::CENTER_BOTTOM,[0.,-36.])
+                        .order(egui::Order::Foreground).show(ctx, |ui| {
+                            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label("Checking media…");
+                                    if ui.button("Cancel").clicked() { self.clipboard_check = None; }
+                                });
+                            });
+                        });
                 }
+                result => {
+                    self.clipboard_check = None;
+                    match result.unwrap_or(Err("VAL-110")) {
+                        Ok(source) => self.play_any_source(&source),
+                        Err(code) => self.clipboard_error = Some(code),
+                    }
+                }
+            }
+        }
+        if let Some(error) = self.clipboard_error {
+            use valor_ui::playback_dialog::{show, Choice};
+            match show(ctx,error,true) {
+                Some(Choice::Retry) => self.open_from_clipboard(),
+                Some(Choice::Back) => self.clipboard_error = None,
+                None => {}
             }
         }
     }
@@ -977,7 +999,7 @@ impl ValorShellApp {
 
     /// Fingerprint for any playable path/URL: local items by file_path,
     /// remote items by stream_url or embedded fingerprint. This is the
-    /// single resume/poster key â€” remote resume previously missed because
+    /// single resume/poster key — remote resume previously missed because
     /// lookups only searched local items by path.
     fn fingerprint_for_path(&self, path: &std::path::Path) -> Option<String> {
         let path_str = path.to_string_lossy();
@@ -1085,6 +1107,9 @@ impl ValorShellApp {
     }
 
     fn begin_opening(&mut self, name: String) {
+        self.stream_bar = None;
+        self.clipboard_check = None;
+        self.clipboard_error = None;
         self.opening_media = Some(name);
         self.opening_since = std::time::Instant::now();
         self.opening_token = self.opening_token.wrapping_add(1);
@@ -1395,7 +1420,7 @@ impl ValorShellApp {
         }
         self.state
             .scan_status
-            .insert(path.clone(), "Scanningâ€¦".to_owned());
+            .insert(path.clone(), "Scanning…".to_owned());
         let db = self.db.clone();
         let tx = self.scan_tx.clone();
         let worker_path = path.clone();
@@ -1520,6 +1545,22 @@ impl eframe::App for ValorShellApp {
             s.interaction.tooltip_grace_time = 0.;
         });
         let ctx = ui.ctx().clone();
+        // Clear the entire client area, including strips outside a panel's
+        // previous clip rectangle during a resize or layout change.
+        let viewport = ctx.input(|i| i.viewport_rect());
+        ctx.layer_painter(egui::LayerId::background())
+            .with_clip_rect(viewport)
+            .rect_filled(viewport, 0., egui::Color32::BLACK);
+        let previous = ctx.data_mut(|d| {
+            let id = egui::Id::unique("valor_client_bounds");
+            let old = d.get_temp::<egui::Rect>(id);
+            d.insert_temp(id, viewport);
+            old
+        });
+        if previous != Some(viewport) {
+            ctx.request_repaint();
+        }
+        self.poll_clipboard(&ctx);
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if self.is_fullscreen && !self.was_focused && is_focused {
             let viewport_is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -1543,7 +1584,7 @@ impl eframe::App for ValorShellApp {
             if let Some(rgba) = rgba.and_then(|rgba| tray_icon::Icon::from_rgba(rgba, 32, 32).ok()) {
                 if let Ok(tray) = tray_icon::TrayIconBuilder::new()
                     .with_menu(Box::new(menu))
-                    .with_tooltip("Valor â€” left-click to open; right-click for Open or Quit")
+                    .with_tooltip("Valor — left-click to open; right-click for Open or Quit")
                     .with_icon(rgba)
                     .build()
                 {
@@ -1595,7 +1636,7 @@ impl eframe::App for ValorShellApp {
                     self.state.scan_status.insert(
                         path,
                         format!(
-                            "Scanning: {} media files found Â· {} added/updated Â· {} errors",
+                            "Scanning: {} media files found · {} added/updated · {} errors",
                             progress.files_seen, progress.files_new, progress.errors_count
                         ),
                     );
@@ -1613,7 +1654,7 @@ impl eframe::App for ValorShellApp {
                             self.state.scan_status.insert(
                                 path,
                                 format!(
-                                    "Scan complete Â· {} media files Â· {} added/updated Â· {} errors",
+                                    "Scan complete · {} media files · {} added/updated · {} errors",
                                     progress.files_seen, progress.files_new, progress.errors_count
                                 ),
                             );
@@ -1817,7 +1858,7 @@ impl eframe::App for ValorShellApp {
                         if !sync_all { self.lan.invalidate(&saved.id); }
                     }
                     // Sync-all replies must not jump the active server or
-                    // rewrite settings N times â€” cache once per reply,
+                    // rewrite settings N times — cache once per reply,
                     // settle flags only when the batch finishes.
                     let _ = self.state.settings.save();
                     self.state.bump_data_revision();
@@ -1894,7 +1935,7 @@ impl eframe::App for ValorShellApp {
                 }
                 ServerWorkerMsg::DetailFailed { title, error } => {
                     self.opening_media = None;
-                    self.player_error = Some(format!("VAL-101: Cannot play {title} â€” {error}"));
+                    self.player_error = Some(format!("VAL-101: Cannot play {title} — {error}"));
                     tracing::warn!("Server handshake/detail failed for {title}: {error}");
                 }
                 ServerWorkerMsg::LibraryItems {
@@ -1949,7 +1990,7 @@ impl eframe::App for ValorShellApp {
             // Scan is the source of truth for a peer's address: match saved
             // servers by device_id and rewrite base_url (IP may have moved
             // via DHCP). Servers added by typing a URL have no device_id
-            // until their first connect â€” backfill it here too, so the
+            // until their first connect — backfill it here too, so the
             // *next* scan can match them even if the name/IP both change.
             // Cached remote items embed the old base_url in
             // stream_url/thumb_url, so rebase those as well, otherwise
@@ -2188,7 +2229,7 @@ impl eframe::App for ValorShellApp {
         }
 
         {
-            // A present key is enough to sync â€” users paste a key and expect
+            // A present key is enough to sync — users paste a key and expect
             // metadata without also flipping "Enable TMDB metadata"
             // (which defaults off). The toggle only gates keyless proxy use.
             self.prioritize_open_movie(&ctx);
@@ -2343,7 +2384,7 @@ impl eframe::App for ValorShellApp {
                 } => {
                     self.player_error = None;
                     // First real frame is on screen: the loading overlay
-                    // may finally retire (it must never drop earlier â€”
+                    // may finally retire (it must never drop earlier —
                     // see the opening gate in update()).
                     self.opening_media = None;
                     self.resolving_magnet = None;
@@ -2671,8 +2712,8 @@ impl eframe::App for ValorShellApp {
             });
             self.player_ui.remote_title = matched_remote.map(|r| {
                 let ep = match (r.season_number, r.episode_number) {
-                    (Some(s), Some(e)) => format!(" Â· S{s:02}E{e:02}"),
-                    (None, Some(e)) => format!(" Â· E{e:02}"),
+                    (Some(s), Some(e)) => format!(" · S{s:02}E{e:02}"),
+                    (None, Some(e)) => format!(" · E{e:02}"),
                     _ => String::new(),
                 };
                 let yr = r.year.map(|y| format!(" ({y})")).unwrap_or_default();
@@ -2802,7 +2843,7 @@ impl eframe::App for ValorShellApp {
                         .max(0.0);
                     let quality_owned = qlabel.to_ascii_lowercase();
                     // Explicit popover choice always wins over the Auto
-                    // default in `valor_open_url` â€” including Original.
+                    // default in `valor_open_url` — including Original.
                     let quality = Some(quality_owned.as_str());
                     let (open_url, server_started) =
                         self.valor_open_url(&PathBuf::from(next_url), pos, quality);
@@ -2810,7 +2851,7 @@ impl eframe::App for ValorShellApp {
                         snapshot
                             .title
                             .clone()
-                            .unwrap_or_else(|| "Switching qualityâ€¦".to_string()),
+                            .unwrap_or_else(|| "Switching quality…".to_string()),
                     );
                     let _ = self.player.send(PlayerCommand::Open {
                         paths: std::iter::once(open_url).chain(snapshot.queue.iter().skip(snapshot.queue_index + 1).map(|e| e.path.clone())).collect(),
@@ -3039,7 +3080,7 @@ impl eframe::App for ValorShellApp {
         // Ensure PiP / always-on-top is exited whenever playback returns to Idle
         self.exit_pip(&ctx);
 
-        // Magnet resolve results (worker thread â†’ UI thread). The
+        // Magnet resolve results (worker thread → UI thread). The
         // loading overlay stays up across the resolve; it only retires
         // when the player core reports Playing below.
         while let Ok(msg) = self.remote_resolve_rx.try_recv() {
@@ -3080,7 +3121,7 @@ impl eframe::App for ValorShellApp {
         }
 
         // Loading gate: the opening overlay (poster + spinner + title)
-        // stays up until the player core reports Playing â€” i.e. the
+        // stays up until the player core reports Playing — i.e. the
         // first real frame is rendering. It must NEVER retire early:
         // not on Loading, not on Buffering, not after a timeout. The
         // only exits are Playing (cleared in the event drain above) or
@@ -3099,18 +3140,18 @@ impl eframe::App for ValorShellApp {
                     Some(p) if p.ready && p.total_bytes > 0 => {
                         let pct = p.progress_pct as u32;
                         let mbps = if p.download_speed_bps > 0 {
-                            format!(" Â· {:.1} MB/s", p.download_speed_bps as f64 / 1_048_576.0)
+                            format!(" · {:.1} MB/s", p.download_speed_bps as f64 / 1_048_576.0)
                         } else {
                             String::new()
                         };
-                        format!("Connecting to peersâ€¦ {pct}%{mbps}")
+                        format!("Connecting to peers… {pct}%{mbps}")
                     }
-                    _ => "Connecting to peersâ€¦".to_string(),
+                    _ => "Connecting to peers…".to_string(),
                 }
             } else if snapshot.state == PlaybackState::Buffering
                 || snapshot.state == PlaybackState::Loading
             {
-                "Starting playbackâ€¦".to_string()
+                "Starting playback…".to_string()
             } else {
                 "Opening media...".to_string()
             };
@@ -3191,7 +3232,7 @@ impl eframe::App for ValorShellApp {
                 } else if ctx.input(|i| i.key_pressed(egui::Key::D)) {
                     self.file_dialog = Some((FileDialogKind::Disc, String::from("D:\\")));
                 } else if ctx.input(|i| i.key_pressed(egui::Key::N)) {
-                    self.file_dialog = Some((FileDialogKind::NetworkStream, String::new()));
+                    self.stream_bar = Some(Default::default());
                 } else if ctx.input(|i| i.key_pressed(egui::Key::V)) {
                     self.open_from_clipboard();
                 } else if ctx.input(|i| i.key_pressed(egui::Key::Y)) {
@@ -3397,8 +3438,10 @@ impl eframe::App for ValorShellApp {
                 && !i.viewport().minimized.unwrap_or(false) && !i.viewport().close_requested())
             && !matches!(action, ShellAction::PlayMediaFromMiniBar { .. } | ShellAction::PlayMedia(_)
                 | ShellAction::ShufflePlay(_) | ShellAction::HideToTray | ShellAction::MinimizeWindow);
-        if !on_home || !hero_source.seen {
+        if !on_home {
             *hero_source.gate = Default::default();
+        } else if !hero_source.seen {
+            hero_source.gate.hidden();
         }
         if let Some((path, start)) = hero_source.request.filter(|_| on_home) {
             self.hero_preview.set_muted(self.state.hero_preview_muted);
@@ -3461,7 +3504,7 @@ impl eframe::App for ValorShellApp {
                 ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
                 if let Some(id) = picker.show(ui, &self.tmdb_token, &mut close) {
                     if let Err(err) = self.db.set_tmdb_matches(&picker.files, id) {
-                        picker.status = format!("Could not save match â€” {err}");
+                        picker.status = format!("Could not save match — {err}");
                         return;
                     }
                     for fp in &picker.files {
@@ -3578,7 +3621,7 @@ impl eframe::App for ValorShellApp {
                             self.state.trakt_device_code = None;
                             self.state.trakt_status_msg = Some("Connected to Trakt.tv!".to_string());
                             let _ = self.state.settings.save();
-                            // Pull the user's Trakt ratings in the background â€”
+                            // Pull the user's Trakt ratings in the background —
                             // they're the fallback when TMDB has no vote.
                             if self.state.settings.trakt_sync_ratings {
                                 let tx = self.trakt_tx.clone();
@@ -3632,7 +3675,7 @@ impl eframe::App for ValorShellApp {
                         .filter(|pos| !pos.completed && pos.position_secs > 0.5)
                         .map(|pos| pos.position_secs)
                         .unwrap_or(0.0);
-                    self.opening_media = Some(if title.is_empty() { "Connecting to serverâ€¦".to_string() } else { title.clone() });
+                    self.opening_media = Some(if title.is_empty() { "Connecting to server…".to_string() } else { title.clone() });
                     self.opening_since = std::time::Instant::now();
                     self.open_remote_media(p_str, resume_secs, matched);
                 } else {
@@ -3942,7 +3985,7 @@ impl eframe::App for ValorShellApp {
                 self.file_dialog = Some((FileDialogKind::Disc, String::from("D:\\")));
             }
             ShellAction::OpenNetworkStreamDialog => {
-                self.file_dialog = Some((FileDialogKind::NetworkStream, String::new()));
+                self.stream_bar = Some(Default::default());
             }
             ShellAction::OpenCaptureDeviceDialog => {
                 self.file_dialog = Some((FileDialogKind::CaptureDevice, String::from("desktop://")));
@@ -4274,11 +4317,11 @@ impl eframe::App for ValorShellApp {
             }
             ShellAction::PlayServerStream { title, url } => {
                 // Two steps, in order:
-                // 1) File info first â€” find the cached remote item and
+                // 1) File info first — find the cached remote item and
                 //    log its nerdy details (TMDB, filename, codecs,
                 //    series/episode) so the play is never blind.
-                // 2) Stream second â€” resolve/open the URL (for Valor
-                //    peers the server redirects /stream/â€¦ to the HLS
+                // 2) Stream second — resolve/open the URL (for Valor
+                //    peers the server redirects /stream/… to the HLS
                 //    master.m3u8 when transcoding is on).
                 if let Some(it) = self.state.all_remote_items.iter().find(|r| {
                     r.stream_url == url
@@ -4300,7 +4343,7 @@ impl eframe::App for ValorShellApp {
                     let _ = &it;
                 }
                 self.player_ui.audio_only = false;
-                self.opening_media = Some(if title.is_empty() { "Connecting to serverâ€¦".to_string() } else { title.clone() });
+                self.opening_media = Some(if title.is_empty() { "Connecting to server…".to_string() } else { title.clone() });
                 self.opening_since = std::time::Instant::now();
                 self.playback_started_at = chrono::Utc::now();
                 // Resume position from this client's saved progress for
@@ -4651,6 +4694,16 @@ impl eframe::App for ValorShellApp {
             use valor_ui::cast_ui::CastUiAction;
             match ca {
                 CastUiAction::Rescan => self.cast.rescan(),
+                CastUiAction::ChooseVideo { device_id } => {
+                    if let Some(path) = rfd::FileDialog::new().set_title("Choose a video to cast")
+                        .add_filter("Video", &["mp4","mkv","mov","avi","webm","m4v","ts","wmv","mpeg","mpg"])
+                        .pick_file() {
+                        self.state.cast_target_path = Some(path.clone());
+                        self.state.cast_target_start_secs = 0.;
+                        self.cast.start_cast(device_id, path, 0., self.state.settings.cast.clone(),
+                            self.state.settings.default_audio_lang.clone(), self.state.settings.default_sub_lang.clone());
+                    }
+                }
                 CastUiAction::AddManual { ip, name, protocol } => {
                     self.cast.add_manual_device(&ip, (!name.is_empty()).then_some(name), protocol);
                 }
@@ -4702,10 +4755,13 @@ impl eframe::App for ValorShellApp {
             || self.state.cast_snapshot.device.is_some();
         // When a cast is active, polling every frame cloned the whole
         // device list + snapshot (tracks vectors included) on every egui
-        // repaint â€” that alone could peg a core during playback at 60fps.
+        // repaint — that alone could peg a core during playback at 60fps.
         // Throttle to ~4 Hz even when active; position updates don't need
         // to be frame-accurate in the picker UI.
         let cast_ts_id = egui::Id::new("valor_cast_poll_ts");
+        if self.state.cast_modal_open {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
         let refresh_cast = ctx.data_mut(|d| {
             let now = std::time::Instant::now();
             let interval = if cast_active {
@@ -4729,10 +4785,24 @@ impl eframe::App for ValorShellApp {
             }
         }
 
+        if let Some(mut bar) = self.stream_bar.take() {
+            match bar.show(&ctx) {
+                clipboard::StreamAction::Keep => self.stream_bar = Some(bar),
+                clipboard::StreamAction::Close => {}
+                clipboard::StreamAction::Play(url) => {
+                    self.player_error = None;
+                    self.playback_started_at = chrono::Utc::now();
+                    self.begin_opening("Network stream".into());
+                    let _ = self.player.send(PlayerCommand::Open {
+                        paths: vec![PathBuf::from(url)], start_index: 0, start_position_secs: 0.,
+                        origin: valor_player::OpenOrigin::default(), server_started: false,
+                    });
+                }
+            }
+        }
         if let Some((kind, mut input_val)) = self.file_dialog.take() {
             let (title, hint, action_lbl) = match kind {
                 FileDialogKind::Disc => ("Open Disc", "Drive path or ISO file (e.g. D:\\ or C:\\movie.iso)", "Play"),
-                FileDialogKind::NetworkStream => ("Open Network Stream", "Enter network URL (https://, rtsp://, rtmp://)", "Play"),
                 FileDialogKind::CaptureDevice => ("Open Capture Device", "Capture source (e.g. desktop:// or dshow://)", "Open"),
                 FileDialogKind::ConvertSave => ("Convert / Save", "Source media file path", "Select Output..."),
                 FileDialogKind::Stream => ("Stream Media", "Stream source URL or file path", "Stream"),
@@ -5073,7 +5143,7 @@ fn check_api_connection(
                         .to_string(),
                 ),
                 CurlJson::Unreachable => {
-                    S::Unreachable("Could not reach TMDB â€” check your connection".to_string())
+                    S::Unreachable("Could not reach TMDB — check your connection".to_string())
                 }
             }
         }
@@ -5098,7 +5168,7 @@ fn check_api_connection(
                         .to_string(),
                 ),
                 CurlJson::Unreachable => {
-                    S::Unreachable("Could not reach OMDb â€” check your connection".to_string())
+                    S::Unreachable("Could not reach OMDb — check your connection".to_string())
                 }
             }
         }
@@ -5117,7 +5187,7 @@ fn check_api_connection(
                         .to_string(),
                 ),
                 CurlJson::Unreachable => S::Unreachable(
-                    "Could not reach TheIntroDB â€” check your connection".to_string(),
+                    "Could not reach TheIntroDB — check your connection".to_string(),
                 ),
             }
         }
@@ -5166,9 +5236,9 @@ fn check_api_connection(
             }
             match http_probe("https://api.trakt.tv/users/me", token) {
                 CurlJson::Ok(_) => S::Active,
-                CurlJson::HttpError(_) => S::Invalid("Trakt session rejected â€” reconnect".to_string()),
+                CurlJson::HttpError(_) => S::Invalid("Trakt session rejected — reconnect".to_string()),
                 CurlJson::Unreachable => {
-                    S::Unreachable("Could not reach Trakt â€” check your connection".to_string())
+                    S::Unreachable("Could not reach Trakt — check your connection".to_string())
                 }
             }
         }
@@ -5692,7 +5762,7 @@ fn poll_trakt_device_token(device_code: &str) -> Result<(String, String, String)
     .ok_or_else(|| "Unable to reach Trakt backend.".to_string())?;
 
     let Some(access_token) = res.get("access_token").and_then(|v| v.as_str()) else {
-        return Err("Authorization still pending â€” finish entering the code on trakt.tv/activate and try again.".to_string());
+        return Err("Authorization still pending — finish entering the code on trakt.tv/activate and try again.".to_string());
     };
     let refresh_token = res
         .get("refresh_token")
@@ -5719,7 +5789,7 @@ fn poll_trakt_device_token(device_code: &str) -> Result<(String, String, String)
 
 /// Fetch the connected user's own Trakt ratings, for use as a *fallback*
 /// rating source when TMDB has no `vote_average` for a title.
-/// `GET /users/{username}/ratings/{movies|shows|episodes}` â€” the `me` slug
+/// `GET /users/{username}/ratings/{movies|shows|episodes}` — the `me` slug
 /// works too, but we have the username stored from device auth.
 fn duration_hms(secs: f64) -> String {
     let s = secs.max(0.0).round() as u64;
@@ -5919,7 +5989,7 @@ impl ValorShellApp {
     // picker-accept and the periodic backfill each spawn a full pass;
     // without a cap a slow network turned into N overlapping single-
     // threaded curl chains hammering TMDB (429s) and starving artwork
-    // downloads â€” the "nothing updates for 15 minutes" freeze. Passes
+    // downloads — the "nothing updates for 15 minutes" freeze. Passes
     // beyond the cap are dropped: the backfill re-runs within a minute
     // and every result is disk-cached, so nothing is lost.
     const TMDB_MAX_CONCURRENT_PASSES: usize = 2;
@@ -5986,7 +6056,7 @@ impl ValorShellApp {
             resolve_library_tmdb_and_recommendations(&items, &tele, &token, &tx, &recs);
             counter.fetch_sub(1, Ordering::SeqCst);
             // Decrement-then-recheck closes the race where a pass queued
-            // behind the cap was dropped while slots were freeing â€” the
+            // behind the cap was dropped while slots were freeing — the
             // backfill picks the remainder up on its next tick.
         });
     }
@@ -6058,7 +6128,7 @@ impl TmdbPicker {
             }
         });
         if self.pending.is_some() {
-            ui.horizontal(|ui| { ui.spinner(); ui.label("Searching TMDBâ€¦"); });
+            ui.horizontal(|ui| { ui.spinner(); ui.label("Searching TMDB…"); });
         }
         if !self.status.is_empty() { ui.label(&self.status); }
         let height = (ui.ctx().content_rect().height() - 300.).clamp(80., 320.);
@@ -6104,7 +6174,7 @@ fn tmdb_candidates(token: &str, kind: &str, query: &str) -> Option<TmdbHits> {
         if !seen.insert(id) { return None; }
         let title = hit["name"].as_str().or_else(|| hit["title"].as_str())?;
         let date = hit["first_air_date"].as_str().or_else(|| hit["release_date"].as_str()).unwrap_or_default();
-        Some((id, format!("{title}  {date}  Â·  #{id}"), hit["overview"].as_str().unwrap_or_default().to_owned()))
+        Some((id, format!("{title}  {date}  ·  #{id}"), hit["overview"].as_str().unwrap_or_default().to_owned()))
     }).collect())
 }
 
@@ -6247,31 +6317,14 @@ fn percent_decode_simple(s: &str) -> String {
     out
 }
 
-fn read_clipboard_text() -> Option<String> {
-    #[cfg(windows)]
-    {
-        if let Ok(output) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Get-Clipboard"])
-            .output()
-        {
-            if output.status.success() {
-                let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Some(s);
-                }
-            }
-        }
-    }
-    None
-}
 
 
 /// Download remote thumbnails (thumb_url) into the shared thumbnail
-/// cache dir as {fingerprint}.jpg â€” the same place local thumbnails
-/// live â€” so polled server media renders with artwork everywhere
+/// cache dir as {fingerprint}.jpg — the same place local thumbnails
+/// live — so polled server media renders with artwork everywhere
 /// local media does, offline included. Runs on a background thread;
 /// already-cached fingerprints are skipped. Fingerprints must be a
-/// plain cache stem (no path separators) â€” anything else is skipped.
+/// plain cache stem (no path separators) — anything else is skipped.
 fn spawn_remote_thumbnail_cache(items: &[valor_ui::shell_state::ServerMediaItem]) {
     let Some(dir) = valor_ui::media_pages::cached_thumbnail_dir().cloned() else {
         return;

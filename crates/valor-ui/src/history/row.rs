@@ -101,20 +101,30 @@ fn r(v: f32) -> CornerRadius {
 /// Attach a hover tooltip to an already-painted text rect (egui 0.37
 /// `Painter::text` returns a `Rect`, which has no `on_hover_text`).
 fn hover_text(ui: &Ui, rect: Rect, text: impl Into<String>) {
-    let resp = ui.interact(rect, ui.id().with(("hist_tip", rect.min.x.to_bits(), rect.min.y.to_bits())), Sense::hover());
+    let resp = ui.interact(
+        rect,
+        ui.id().with(("hist_tip", rect.min.x.to_bits(), rect.min.y.to_bits())),
+        Sense::hover(),
+    );
     let _ = resp.on_hover_text(text.into());
 }
 
-fn pct(item: &HistoryItem) -> u32 {
-    (item.progress.clamp(0.0, 1.0) * 100.0).round() as u32
-}
-
 fn play_label(item: &HistoryItem) -> &'static str {
-    if item.progress >= 0.90 { "Replay" } else if item.paused_at_secs == 0 { "Play" } else { "Resume" }
+    if is_completed(item) {
+        "Replay"
+    } else if item.paused_at_secs == 0 {
+        "Play"
+    } else {
+        "Resume"
+    }
 }
 
 fn resume_start(item: &HistoryItem) -> f64 {
-    if item.progress >= 0.90 { 0.0 } else { item.paused_at_secs as f64 }
+    if is_completed(item) {
+        0.0
+    } else {
+        item.paused_at_secs as f64
+    }
 }
 
 fn font_semi(size: f32) -> FontId {
@@ -130,7 +140,8 @@ fn font_med(size: f32) -> FontId {
 }
 
 fn text_w(ui: &Ui, text: &str, font: FontId) -> f32 {
-    ui.ctx().fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, TEXT).size().x)
+    ui.ctx()
+        .fonts_mut(|f| f.layout_no_wrap(text.to_string(), font, TEXT).size().x)
 }
 
 fn ellipsize(ui: &Ui, text: &str, font: FontId, max_w: f32) -> String {
@@ -180,11 +191,15 @@ fn paint_thumb(ui: &mut Ui, textures: &mut LruTextureCache, rect: Rect, item: &H
     };
     let mut tex: Option<egui::TextureHandle> = None;
     if let Some(p) = item.backdrop_path.as_ref().or(item.poster_path.as_ref()) {
-        tex = textures.get_or_request(ui.ctx(), &format!("{key}:art"), Some(p)).cloned();
+        tex = textures
+            .get_or_request(ui.ctx(), &format!("{key}:art"), Some(p))
+            .cloned();
     }
     if tex.is_none() {
         if let Some(p) = &item.thumbnail_path {
-            tex = textures.get_or_request(ui.ctx(), &format!("history-thumb:{key}"), Some(p)).cloned();
+            tex = textures
+                .get_or_request(ui.ctx(), &format!("history-thumb:{key}"), Some(p))
+                .cloned();
         }
     }
     let painter = ui.painter();
@@ -209,6 +224,7 @@ fn paint_thumb(ui: &mut Ui, textures: &mut LruTextureCache, rect: Rect, item: &H
             .paint_at(ui, rect);
     } else {
         painter.rect_filled(rect, rad, THUMB_PLACEHOLDER);
+        crate::icons::paint_asset(painter, Rect::from_center_size(rect.center(), vec2(26., 26.)), "image", MUTED);
     }
 }
 
@@ -217,10 +233,6 @@ fn paint_thumb(ui: &mut Ui, textures: &mut LruTextureCache, rect: Rect, item: &H
 // ---------------------------------------------------------------------------
 
 /// Consistent Lucide-style stroke weight (egui 0.37 Stroke is width+color).
-fn icon_stroke(color: Color32, w: f32) -> Stroke {
-    Stroke::new(w, color)
-}
-
 fn draw_play(painter: &egui::Painter, rect: Rect, color: Color32) {
     let s = rect.height().min(14.0);
     let cx = rect.center().x - s * 0.18;
@@ -243,100 +255,31 @@ fn draw_star(painter: &egui::Painter, center: egui::Pos2, radius: f32, color: Co
     painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
-fn draw_chevron(painter: &egui::Painter, rect: Rect, color: Color32, up: bool) {
-    // Lucide chevron (14-16px glyph): one polyline so the apex joins cleanly.
-    let c = rect.center();
-    let w = 7.0f32;
-    let h = 4.5f32;
-    let tip_y = if up { c.y - h } else { c.y + h };
-    let end_y = if up { c.y + h } else { c.y - h };
-    painter.add(egui::Shape::line(
-        vec![pos2(c.x - w, end_y), pos2(c.x, tip_y), pos2(c.x + w, end_y)],
-        icon_stroke(color, 1.8),
-    ));
-}
-
-/// Vertical three-dot overflow glyph.
-fn draw_dots_vertical(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
-    for i in -1i32..=1 {
-        painter.circle_filled(pos2(center.x, center.y + i as f32 * 6.0), 1.9, color);
-    }
-}
-
-/// Vertical three-dot overflow glyph (reference: vertical ellipsis).
-#[allow(dead_code)]
-fn draw_dots(painter: &egui::Painter, rect: Rect, color: Color32) {
-    draw_dots_vertical(painter, rect.center(), color);
-}
-
-fn draw_bookmark(painter: &egui::Painter, rect: Rect, color: Color32, filled: bool) {
-    // Lucide `bookmark`: rounded outline with a V notch.
-    let w = 12.0f32;
-    let h = 17.0f32;
-    let x0 = rect.center().x - w * 0.5;
-    let y0 = rect.center().y - h * 0.5;
-    let rr = 2.0;
-    let notch_y = y0 + h * 0.68;
-    let pts = vec![
-        pos2(x0 + rr, y0),
-        pos2(x0 + w - rr, y0),
-        pos2(x0 + w, y0 + rr),
-        pos2(x0 + w, y0 + h - rr),
-        pos2(x0 + w - rr, y0 + h),
-        pos2(x0 + w * 0.5, notch_y),
-        pos2(x0, y0 + h),
-        pos2(x0, y0 + rr),
-    ];
-    if filled {
-        painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-    } else {
-        painter.add(egui::Shape::closed_line(pts, icon_stroke(color, 1.8)));
-    }
-}
-
-/// Lucide `heart`: parametric heart curve sampled as a smooth closed path
-/// (recognisable rounded heart, not a hexagon).
-fn heart_points(c: egui::Pos2, s: f32) -> Vec<egui::Pos2> {
-    let mut pts = Vec::with_capacity(28);
-    for i in 0..28 {
-        let t = (i as f32 / 28.0) * std::f32::consts::TAU;
-        let (sin, cos) = t.sin_cos();
-        let x = 16.0 * sin.powi(3);
-        let y = 13.0 * cos - 5.0 * cos.powi(2) - 2.0 * cos.powi(3) - cos.powi(4);
-        pts.push(pos2(c.x + x * s / 16.0, c.y - y * s / 16.0 + s * 0.15));
-    }
-    pts
-}
-
-fn draw_heart(painter: &egui::Painter, rect: Rect, color: Color32, filled: bool) {
-    let c = rect.center();
-    let s = (rect.width().min(18.0) * 0.5).max(5.0);
-    let pts = heart_points(c, s);
-    if filled {
-        painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
-    } else {
-        painter.add(egui::Shape::closed_line(pts, icon_stroke(color, 1.8)));
-    }
-}
-
-fn draw_external(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let c = rect.center();
-    let st = Stroke::new(1.6, color);
-    painter.line_segment([pos2(c.x - 7.0, c.y - 1.0), pos2(c.x - 7.0, c.y + 7.0)], st);
-    painter.line_segment([pos2(c.x - 7.0, c.y + 7.0), pos2(c.x + 2.0, c.y + 7.0)], st);
-    painter.line_segment([pos2(c.x + 7.0, c.y + 3.0), pos2(c.x + 7.0, c.y + 7.0)], st);
-    painter.line_segment([pos2(c.x - 1.0, c.y + 2.0), pos2(c.x + 7.0, c.y - 7.0)], st);
-    painter.line_segment([pos2(c.x + 2.0, c.y - 7.0), pos2(c.x + 7.0, c.y - 7.0)], st);
-    painter.line_segment([pos2(c.x + 7.0, c.y - 7.0), pos2(c.x + 7.0, c.y - 2.0)], st);
-}
-
 fn draw_calendar(painter: &egui::Painter, rect: Rect, color: Color32) {
     let st = Stroke::new(1.4, color);
     let icon_r = Rect::from_center_size(rect.center(), vec2(13.0, 12.0));
     painter.rect_stroke(icon_r, r(2.0), st, StrokeKind::Inside);
-    painter.line_segment([pos2(icon_r.min.x, icon_r.min.y + 4.0), pos2(icon_r.max.x, icon_r.min.y + 4.0)], st);
-    painter.line_segment([pos2(icon_r.min.x + 3.5, icon_r.min.y - 1.5), pos2(icon_r.min.x + 3.5, icon_r.min.y + 2.5)], st);
-    painter.line_segment([pos2(icon_r.max.x - 3.5, icon_r.min.y - 1.5), pos2(icon_r.max.x - 3.5, icon_r.min.y + 2.5)], st);
+    painter.line_segment(
+        [
+            pos2(icon_r.min.x, icon_r.min.y + 4.0),
+            pos2(icon_r.max.x, icon_r.min.y + 4.0),
+        ],
+        st,
+    );
+    painter.line_segment(
+        [
+            pos2(icon_r.min.x + 3.5, icon_r.min.y - 1.5),
+            pos2(icon_r.min.x + 3.5, icon_r.min.y + 2.5),
+        ],
+        st,
+    );
+    painter.line_segment(
+        [
+            pos2(icon_r.max.x - 3.5, icon_r.min.y - 1.5),
+            pos2(icon_r.max.x - 3.5, icon_r.min.y + 2.5),
+        ],
+        st,
+    );
 }
 
 fn draw_clock(painter: &egui::Painter, rect: Rect, color: Color32) {
@@ -347,62 +290,21 @@ fn draw_clock(painter: &egui::Painter, rect: Rect, color: Color32) {
     painter.line_segment([c, pos2(c.x + 3.0, c.y + 1.0)], st);
 }
 
-fn draw_monitor(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let st = Stroke::new(1.4, color);
-    let icon_r = Rect::from_center_size(rect.center() + vec2(0.0, -1.0), vec2(15.0, 10.0));
-    painter.rect_stroke(icon_r, r(2.0), st, StrokeKind::Inside);
-    painter.line_segment([pos2(icon_r.center().x, icon_r.max.y), pos2(icon_r.center().x, icon_r.max.y + 3.0)], st);
-    painter.line_segment([pos2(icon_r.min.x + 3.0, icon_r.max.y + 3.0), pos2(icon_r.max.x - 3.0, icon_r.max.y + 3.0)], st);
-}
-
-fn draw_display(painter: &egui::Painter, rect: Rect, color: Color32) {
-    // Reference uses a small monitor/display glyph for resolution.
-    draw_monitor(painter, rect, color);
-}
-
-fn draw_video(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let st = Stroke::new(1.4, color);
-    let c = rect.center();
-    let icon_r = Rect::from_center_size(c + vec2(-1.5, 0.0), vec2(11.0, 9.0));
-    painter.rect_stroke(icon_r, r(2.0), st, StrokeKind::Inside);
-    let tip = pos2(icon_r.max.x + 5.5, c.y);
-    painter.line_segment([pos2(icon_r.max.x, icon_r.min.y + 1.0), tip], st);
-    painter.line_segment([tip, pos2(icon_r.max.x, icon_r.max.y - 1.0)], st);
-}
-
-fn draw_speaker(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let st = Stroke::new(1.4, color);
-    let c = rect.center();
-    let pts = vec![
-        pos2(c.x - 6.0, c.y - 2.0),
-        pos2(c.x - 3.0, c.y - 2.0),
-        pos2(c.x + 2.0, c.y - 6.5),
-        pos2(c.x + 2.0, c.y + 6.5),
-        pos2(c.x - 3.0, c.y + 2.0),
-        pos2(c.x - 6.0, c.y + 2.0),
-    ];
-    painter.add(egui::Shape::closed_line(pts, st));
-    painter.line_segment([pos2(c.x + 4.5, c.y - 3.5), pos2(c.x + 7.0, c.y - 6.0)], st);
-    painter.line_segment([pos2(c.x + 4.5, c.y + 3.5), pos2(c.x + 7.0, c.y + 6.0)], st);
-}
-
-fn draw_file(painter: &egui::Painter, rect: Rect, color: Color32) {
-    let st = Stroke::new(1.4, color);
-    let icon_r = Rect::from_center_size(rect.center(), vec2(10.0, 13.0));
-    painter.rect_stroke(icon_r, r(1.5), st, StrokeKind::Inside);
-}
-
-/// Small 14-15px outlined icon used in the expanded metadata lines.
 fn detail_icon(painter: &egui::Painter, center: egui::Pos2, kind: &str, color: Color32) {
     let rect = Rect::from_center_size(center, vec2(15.0, 15.0));
     match kind {
         "calendar" => draw_calendar(painter, rect, color),
         "clock" => draw_clock(painter, rect, color),
-        "monitor" => draw_monitor(painter, rect, color),
-        "display" => draw_display(painter, rect, color),
-        "video" => draw_video(painter, rect, color),
-        "speaker" => draw_speaker(painter, rect, color),
-        "file" => draw_file(painter, rect, color),
+        "monitor" | "display" | "video" | "speaker" | "file" => {
+            let icon = match kind {
+                "monitor" => "desktop",
+                "display" => "frame-corners",
+                "video" => "film-strip",
+                "speaker" => "speaker-simple-high",
+                _ => "folder",
+            };
+            crate::icons::paint_asset(painter, rect.expand(1.), icon, color);
+        }
         _ => {}
     }
 }
@@ -433,7 +335,19 @@ fn icon_btn(
         PILL_BG
     };
     p.rect_filled(rect, r(8.0), bg);
-    p.rect_stroke(rect, r(8.0), Stroke::new(1.0, if active { Color32::from_rgb(0xA5, 0x1C, 0x30) } else { PILL_BORDER }), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        r(8.0),
+        Stroke::new(
+            1.0,
+            if active {
+                Color32::from_rgb(0xA5, 0x1C, 0x30)
+            } else {
+                PILL_BORDER
+            },
+        ),
+        StrokeKind::Inside,
+    );
     draw(p, rect);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -446,12 +360,7 @@ fn icon_btn(
 
 /// Borderless icon-only control (collapsed-row overflow / chevron, spec §11).
 /// Transparent at rest; subtle dark fill with radius on hover/press only.
-fn ghost_btn(
-    ui: &mut Ui,
-    rect: Rect,
-    tooltip: &str,
-    draw: impl FnOnce(&egui::Painter, Rect),
-) -> egui::Response {
+fn ghost_btn(ui: &mut Ui, rect: Rect, tooltip: &str, draw: impl FnOnce(&egui::Painter, Rect)) -> egui::Response {
     let resp = ui.allocate_rect(rect, Sense::click());
     let p = ui.painter();
     if resp.hovered() || resp.is_pointer_button_down_on() {
@@ -472,7 +381,6 @@ fn ghost_btn(
     resp
 }
 
-
 // ---------------------------------------------------------------------------
 // Phase 4 rounded-gradient painters (P0 fix).
 //
@@ -489,9 +397,13 @@ fn ghost_btn(
 // ---------------------------------------------------------------------------
 
 fn corner_inset(p: f32, lo: f32, hi: f32, rad: f32) -> f32 {
-    if rad <= 0.0 { return 0.0; }
+    if rad <= 0.0 {
+        return 0.0;
+    }
     let d = (p - lo).min(hi - p);
-    if d >= rad { 0.0 } else {
+    if d >= rad {
+        0.0
+    } else {
         let t = (d / rad).clamp(0.0, 1.0);
         rad * (1.0 - (1.0 - (1.0 - t) * (1.0 - t)).sqrt())
     }
@@ -500,13 +412,26 @@ fn corner_inset(p: f32, lo: f32, hi: f32, rad: f32) -> f32 {
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()), mix(a.a(), b.a()))
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
 }
 
 /// Vertical gradient strictly inside a rounded rectangle.
-pub fn paint_rounded_v_gradient(painter: &egui::Painter, rect: Rect, radius: CornerRadius, top: Color32, bottom: Color32) {
+pub fn paint_rounded_v_gradient(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: CornerRadius,
+    top: Color32,
+    bottom: Color32,
+) {
     painter.rect_filled(rect, radius, bottom);
-    if top == bottom || rect.height() <= 1.0 { return; }
+    if top == bottom || rect.height() <= 1.0 {
+        return;
+    }
     let rad = radius.nw as f32;
     let clip = painter.clip_rect().intersect(rect);
     let strips = 10usize;
@@ -524,7 +449,11 @@ pub fn paint_rounded_v_gradient(painter: &egui::Painter, rect: Rect, radius: Cor
             (pos2(rect.max.x - in1, y1), lerp_color(top, bottom, t1)),
             (pos2(rect.min.x + in1, y1), lerp_color(top, bottom, t1)),
         ] {
-            mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos,
+                uv: egui::epaint::WHITE_UV,
+                color,
+            });
         }
         mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
         painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
@@ -532,41 +461,41 @@ pub fn paint_rounded_v_gradient(painter: &egui::Painter, rect: Rect, radius: Cor
 }
 
 /// Left-to-right gradient strictly inside a rounded rectangle.
-pub fn paint_rounded_h_gradient(painter: &egui::Painter, rect: Rect, radius: CornerRadius, left: Color32, right: Color32) {
+pub fn paint_rounded_h_gradient(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: CornerRadius,
+    left: Color32,
+    right: Color32,
+) {
     painter.rect_filled(rect, radius, right);
-    if left == right || rect.width() <= 1.0 { return; }
-    let rad = radius.nw as f32;
-    let clip = painter.clip_rect().intersect(rect);
-    let strips = 12usize;
-    for i in 0..strips {
-        let t0 = i as f32 / strips as f32;
-        let t1 = (i + 1) as f32 / strips as f32;
-        let x0 = rect.min.x + rect.width() * t0;
-        let x1 = rect.min.x + rect.width() * t1;
-        let in0 = corner_inset(x0, rect.min.x, rect.max.x, rad);
-        let in1 = corner_inset(x1, rect.min.x, rect.max.x, rad);
-        let mut mesh = egui::epaint::Mesh::default();
-        for (pos, color) in [
-            (pos2(x0, rect.min.y + in0), lerp_color(left, right, t0)),
-            (pos2(x0, rect.max.y - in0), lerp_color(left, right, t0)),
-            (pos2(x1, rect.max.y - in1), lerp_color(left, right, t1)),
-            (pos2(x1, rect.min.y + in1), lerp_color(left, right, t1)),
-        ] {
-            mesh.vertices.push(egui::epaint::Vertex { pos, uv: egui::epaint::WHITE_UV, color });
-        }
-        mesh.indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
-        painter.with_clip_rect(clip).add(egui::Shape::mesh(mesh));
+    if left == right || rect.width() <= 1.0 {
+        return;
     }
+    let mut mesh = egui::epaint::Mesh::default();
+    // Sample the curved ends, then interpolate across the flat middle.
+    let rad = (radius.nw.max(radius.sw) as f32).min(rect.width() * 0.5).min(rect.height() * 0.5);
+    for i in 0..=11 {
+        let x = if i <= 5 { rect.left() + rad * i as f32 / 5. }
+            else { rect.right() - rad * (11 - i) as f32 / 5. };
+        let color = lerp_color(left, right, (x - rect.left()) / rect.width());
+        let inset = corner_inset(x, rect.left(), rect.right(), rad);
+        let top = if radius.nw == 0 { 0. } else { inset };
+        let bottom = if radius.sw == 0 { 0. } else { inset };
+        let base = mesh.vertices.len() as u32;
+        mesh.colored_vertex(pos2(x, rect.top() + top), color);
+        mesh.colored_vertex(pos2(x, rect.bottom() - bottom), color);
+        if base >= 2 {
+            mesh.add_triangle(base - 2, base - 1, base);
+            mesh.add_triangle(base, base - 1, base + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 /// Compact deep-red playback button. The vertical gradient is painted
 /// INSIDE the rounded path (Phase 4 P0 fix — no square mesh corners).
-fn resume_button(
-    ui: &mut Ui,
-    rect: Rect,
-    label: &str,
-    s: f32,
-) -> egui::Response {
+fn resume_button(ui: &mut Ui, rect: Rect, label: &str, s: f32) -> egui::Response {
     let resp = ui.allocate_rect(rect, Sense::click());
     let rad = r(8.0 * s);
     let pressed = resp.is_pointer_button_down_on();
@@ -579,18 +508,25 @@ fn resume_button(
     };
     let painter = ui.painter();
     paint_rounded_v_gradient(painter, rect, rad, top, bot);
-    painter.rect_stroke(rect, rad, Stroke::new(1.0, Color32::from_rgb(0x8E, 0x17, 0x26)), StrokeKind::Inside);
-
-    let icon_rect = Rect::from_min_size(
-        pos2(rect.min.x + 13.0 * s, rect.center().y - 8.0 * s),
-        vec2(16.0 * s, 16.0 * s),
+    painter.rect_stroke(
+        rect,
+        rad,
+        Stroke::new(1.0, Color32::from_rgb(0x8E, 0x17, 0x26)),
+        StrokeKind::Inside,
     );
-    draw_play(painter, icon_rect, Color32::WHITE);
+
+    let font = font_med(12.5 * s);
+    let start = rect.center().x - (text_w(ui, label, font.clone()) + 21.0 * s) * 0.5;
+    draw_play(
+        painter,
+        Rect::from_center_size(pos2(start + 6.0 * s, rect.center().y), vec2(12.0, 12.0) * s),
+        Color32::WHITE,
+    );
     painter.text(
-        pos2(rect.min.x + 34.0 * s, rect.center().y),
+        pos2(start + 21.0 * s, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        font_med(12.5 * s),
+        font,
         Color32::WHITE,
     );
     if resp.hovered() {
@@ -599,24 +535,18 @@ fn resume_button(
     resp
 }
 
-/// Red progress track + percentage label as one compact group (spec §9).
-/// Kept in sync with the inline progress painting in `render_history_row`;
-/// retained as the single source for track geometry if rows are refactored.
-#[allow(dead_code)]
-fn paint_progress(
-    _ui: &mut Ui,
-    painter: &egui::Painter,
-    bar_rect: Rect,
-    progress: f32,
-    s: f32,
-) {
+fn paint_progress(_ui: &mut Ui, painter: &egui::Painter, bar_rect: Rect, progress: f32, s: f32) {
     let rad = r(PROGRESS_H * s * 0.5);
     painter.rect_filled(bar_rect, rad, TRACK);
     let p = progress.clamp(0.0, 1.0);
     if p > 0.0 {
         // No artificial minimum segment: 0% shows no red at all.
         let fw = bar_rect.width() * p;
-        painter.rect_filled(Rect::from_min_size(bar_rect.min, vec2(fw, bar_rect.height())), rad, PROGRESS);
+        painter.rect_filled(
+            Rect::from_min_size(bar_rect.min, vec2(fw, bar_rect.height())),
+            rad,
+            PROGRESS,
+        );
     }
     let pct_font = font_reg(12.0 * s);
     let txt = format!("{}%", (p * 100.0).round() as u32);
@@ -666,10 +596,43 @@ pub const EXPANDED_TOTAL_H: f32 = EXPANDED_HEADER_H + EXPANDED_H;
 /// Row height grows at compact widths where the progress/playback controls
 /// move to a secondary line (caller passes the measured row width).
 pub fn measure_row_height_for_width(width: f32, scale: f32) -> f32 {
-    if width < 620.0 * scale {
-        ROW_H * scale + 34.0 * scale
+    if stacked_row(width, scale) {
+        154.0 * scale
     } else {
         ROW_H * scale
+    }
+}
+
+fn stacked_row(width: f32, scale: f32) -> bool {
+    width < 600.0 * scale
+}
+
+fn overview_layout(painter: &egui::Painter, text: &str, width: f32, scale: f32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(text.trim().into(), font_reg(12.5 * scale), MUTED_DETAIL, width.max(1.));
+    job.wrap.max_rows = 3;
+    painter.layout_job(job)
+}
+
+pub fn detail_height(painter: &egui::Painter, width: f32, item: &HistoryItem) -> f32 {
+    let stacked = width < 650.;
+    let text_width = width - 32. - if stacked { 0. } else { 180. };
+    let description = if item.overview.trim().is_empty() { 0. } else {
+        6. + overview_layout(painter, &item.overview, text_width, 1.).size().y
+    };
+    let codecs = resolution_label(item.width, item.height).is_some()
+        || item.video_codec.as_deref().is_some_and(|s| !s.trim().is_empty())
+        || audio_label(item).is_some();
+    let path = !item.file_path.as_os_str().is_empty();
+    let rows = (codecs as u8 + path as u8) as f32;
+    let content = 70. + description + rows * 23.;
+    if stacked { content + 46. } else { content.max(110.) }
+}
+
+pub fn measure_expanded_height_for_width(width: f32, scale: f32) -> f32 {
+    if width < 650.0 * scale {
+        222.0 * scale
+    } else {
+        EXPANDED_H * scale
     }
 }
 
@@ -709,8 +672,13 @@ pub fn render_history_row(
     // keep top corners rounded, use square bottom corners (panel owns them),
     // and skip the bottom border (panel draws its own) — one unified card.
     if expanded {
-        let rad = CornerRadius { nw: (ROW_RADIUS * s) as u8, ne: (ROW_RADIUS * s) as u8, sw: 0, se: 0 };
-        painter.rect_filled(row_rect, rad, ROW_BG_EXPANDED);
+        let rad = CornerRadius {
+            nw: (ROW_RADIUS * s) as u8,
+            ne: (ROW_RADIUS * s) as u8,
+            sw: 0,
+            se: 0,
+        };
+        paint_rounded_h_gradient(&painter, row_rect, rad, Color32::from_rgb(55, 29, 39), ROW_BG_EXPANDED);
         painter.rect_stroke(
             Rect::from_min_max(row_rect.min, pos2(row_rect.max.x, row_rect.max.y - 1.0)),
             rad,
@@ -718,64 +686,73 @@ pub fn render_history_row(
             StrokeKind::Inside,
         );
     } else {
-        painter.rect_filled(row_rect, r(ROW_RADIUS * s), if hovered { ROW_BG_EXPANDED } else { ROW_BG });
-        painter.rect_stroke(row_rect, r(ROW_RADIUS * s), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        let tint = if hovered { Color32::from_rgb(52, 32, 43) } else { Color32::from_rgb(36, 27, 35) };
+        paint_rounded_h_gradient(&painter, row_rect, r(ROW_RADIUS * s), tint, ROW_BG);
+        painter.rect_stroke(
+            row_rect,
+            r(ROW_RADIUS * s),
+            Stroke::new(1.0, BORDER),
+            StrokeKind::Inside,
+        );
     }
 
-    // --- fixed geometry (right-aligned regions, spec §4) ---
-    let pad_x = 10.0 * s;
+    let stacked = stacked_row(row_rect.width(), s);
+    let pad_x = 12.0 * s;
+    let cy = row_rect.top() + ROW_H * s * 0.5;
+    let actions_y = if stacked { row_rect.bottom() - 29.0 * s } else { cy };
     let resume_wpx = RESUME_W * s;
     let resume_hpx = RESUME_H * s;
     let gap_btn = 4.0 * s;
     let chev_hit = CHEVRON_HIT * s;
     let dots_hit = OVERFLOW_HIT * s;
     let chev_rect = Rect::from_min_size(
-        pos2(row_rect.max.x - pad_x - chev_hit, row_rect.center().y - chev_hit * 0.5),
+        pos2(row_rect.right() - pad_x - chev_hit, actions_y - chev_hit * 0.5),
         vec2(chev_hit, chev_hit),
     );
     let dots_rect = Rect::from_min_size(
-        pos2(chev_rect.min.x - gap_btn - dots_hit, row_rect.center().y - dots_hit * 0.5),
+        pos2(chev_rect.left() - gap_btn - dots_hit, actions_y - dots_hit * 0.5),
         vec2(dots_hit, dots_hit),
     );
     let play_rect = Rect::from_min_size(
-        pos2(dots_rect.min.x - 6.0 * s - resume_wpx, row_rect.center().y - resume_hpx * 0.5),
+        pos2(
+            if stacked {
+                row_rect.left() + pad_x
+            } else {
+                dots_rect.left() - 10.0 * s - resume_wpx
+            },
+            actions_y - resume_hpx * 0.5,
+        ),
         vec2(resume_wpx, resume_hpx),
     );
-    let pct_font = font_reg(12.0 * s);
-    let pct_text = format!("{}%", pct(item));
-    // progress group: [bar 140][12][pct right-aligned in 40px slot]
-    let pct_slot_w = 40.0 * s;
-    let prog_wpx = PROGRESS_W * s;
-    let prog_right = play_rect.min.x - 16.0 * s;
-    let pct_x = prog_right - pct_slot_w;
-    let bar_w = prog_wpx.min((prog_right - pct_slot_w - 12.0 * s - row_rect.min.x - 60.0 * s).max(40.0 * s));
-    let bar_right = pct_x - 12.0 * s;
-    let bar_x = (bar_right - bar_w).max(row_rect.min.x + 60.0 * s);
-
-    // --- thumbnail (spec §5) ---
-    let (tw, th) = if expanded {
-        (THUMB_W_EXPANDED * s, THUMB_H_EXPANDED * s)
+    let tw = if row_rect.width() < 360.0 * s {
+        0.0
+    } else if row_rect.width() < 700.0 * s {
+        112.0 * s
     } else {
-        (THUMB_W * s, THUMB_H * s)
+        152.0 * s
     };
-    let thumb_rect = Rect::from_min_size(
-        pos2(row_rect.min.x + pad_x, row_rect.center().y - th * 0.5),
-        vec2(tw, th),
-    );
-    paint_thumb(ui, textures, thumb_rect, item, r(THUMB_RADIUS * s));
-
-    // --- text column (title / episode+rating / status pill) ---
-    let text_x = thumb_rect.max.x + 12.0 * s;
-    let text_right = (bar_x - 16.0 * s).max(text_x + 50.0 * s);
-
-    // Title click toggles expansion (whole text block is the target).
-    let text_block_h = if expanded { 78.0 * s } else { 55.0 * s };
-    let hit_rect = Rect::from_min_max(
-        pos2(text_x, row_rect.center().y - text_block_h * 0.5),
-        pos2(text_right, row_rect.center().y + text_block_h * 0.5),
-    );
-    let title_hit = ui.interact(hit_rect, ui.id().with("history_expand_title"), Sense::click())
-        .on_hover_text(if expanded { "Collapse details" } else { "Show playback details" });
+    let left = row_rect.left() + pad_x;
+    let text_x = if tw > 0.0 {
+        let thumb = Rect::from_center_size(pos2(left + tw * 0.5, cy), vec2(tw, tw * 9.0 / 16.0));
+        paint_thumb(ui, textures, thumb, item, r(THUMB_RADIUS * s));
+        thumb.right() + 14.0 * s
+    } else {
+        left
+    };
+    let text_right = if stacked {
+        row_rect.right() - pad_x
+    } else {
+        play_rect.left() - 18.0 * s
+    };
+    let width = text_right - text_x;
+    let hit_rect = Rect::from_min_max(pos2(left, cy - 44.0 * s), pos2(text_right, cy + 44.0 * s));
+    let title_hit = ui
+        .interact(hit_rect, ui.id().with("history_expand_title"), Sense::click())
+        .on_hover_text(if expanded {
+            "Collapse details"
+        } else {
+            "Show playback details"
+        });
     if title_hit.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
@@ -783,47 +760,50 @@ pub fn render_history_row(
         outcome = RowOutcome::ToggleExpand;
     }
 
-    let cy = row_rect.center().y;
-    let title_font = font_semi(if expanded { 16.0 * s } else { 14.5 * s });
+    let title_font = font_semi(16.0 * s);
     let meta_font = font_reg(12.0 * s);
     let rating_str = item.rating.filter(|v| *v > 0.0).map(|v| format!("{v:.1}"));
 
-    // Line 1 — title (vertically positioned per expanded/collapsed).
-    // Taller (112px) rows re-centre the 3-line hierarchy.
-    let base_off = if row_rect.height() > ROW_H * s + 20.0 * s { 6.0 * s } else { 0.0 * s };
-    let title_y = (if expanded { cy - 24.0 * s } else { cy - 16.0 * s }) + base_off;
+    let title_y = cy - 31.0 * s;
     let title_disp_full = item.title.clone();
-    let title_disp = ellipsize(ui, &title_disp_full, title_font.clone(), (text_right - text_x).max(40.0));
-    let title_resp = painter.text(pos2(text_x, title_y), Align2::LEFT_CENTER, title_disp.clone(), title_font.clone(), TEXT);
+    let title_disp = ellipsize(
+        ui,
+        &title_disp_full,
+        title_font.clone(),
+        (text_right - text_x).max(40.0),
+    );
+    let title_resp = painter.text(
+        pos2(text_x, title_y),
+        Align2::LEFT_CENTER,
+        title_disp.clone(),
+        title_font.clone(),
+        TEXT,
+    );
     if title_disp != title_disp_full {
         hover_text(ui, title_resp, title_disp_full.clone());
     }
 
     // Line 2 — episode/movie metadata + inline rating (spec §6/§8)
-    let meta_y = (if expanded { cy - 2.0 * s } else { cy + 3.0 * s }) + base_off;
-    let meta_num = match (item.season_number, item.episode_number) {
-        (Some(sn), Some(en)) => Some(format!("S{sn:02}E{en:02}")),
-        _ => None,
+    let meta_y = cy - 9.0 * s;
+    let mut meta_text = match (item.season_number, item.episode_number) {
+        (Some(sn), Some(en)) => format!("S{sn:02}E{en:02}"),
+        _ => kind_label(item).to_owned(),
     };
-    let meta_text = match item.episode.as_deref() {
-        Some(ep) if !ep.is_empty() => {
-            let ep_name = match (item.season_number, item.episode_number) {
-                (Some(_), Some(en)) => format!("Episode {en}"),
-                _ => ep.to_string(),
-            };
-            format!("{ep} \u{00B7} {ep_name}")
-        }
-        _ => {
-            let base = match meta_num {
-                Some(n) => n,
-                None => format!("{} \u{00B7} {}", kind_label(item), format_duration_short(item.duration_secs)),
-            };
-            base
-        }
-    };
-    let _ = meta_num;
-    let rating_w = rating_str.as_ref().map(|rs| text_w(ui, rs, font_med(12.0 * s)) + 8.0 * s + 12.0 * s + 6.0 * s).unwrap_or(0.0);
-    let meta_disp = ellipsize(ui, &meta_text, meta_font.clone(), (text_right - text_x - rating_w).max(40.0));
+    if item.duration_secs > 0 {
+        meta_text.push_str(&format!("  ·  {}", format_duration_short(item.duration_secs)));
+    }
+    meta_text.push_str(&format!("  ·  {}", item.last_watched.format("%I:%M %p")));
+    let rating_str = rating_str.filter(|_| width > 255.0 * s);
+    let rating_w = rating_str
+        .as_ref()
+        .map(|rs| text_w(ui, rs, font_med(12.0 * s)) + 8.0 * s + 12.0 * s + 6.0 * s)
+        .unwrap_or(0.0);
+    let meta_disp = ellipsize(
+        ui,
+        &meta_text,
+        meta_font.clone(),
+        (text_right - text_x - rating_w).max(40.0),
+    );
     let meta_rect = painter.text(pos2(text_x, meta_y), Align2::LEFT_CENTER, meta_disp, meta_font, MUTED);
     if let Some(rs) = &rating_str {
         let star_c = pos2(meta_rect.max.x + 12.0 * s, meta_y);
@@ -837,121 +817,86 @@ pub fn render_history_row(
         );
     }
 
-    // Line 3 — watch status / resume position / remaining / sessions (§7).
-    // Compact secondary-line layout (row_h taller): pills sit lower.
-    let compact_line = row_rect.height() > ROW_H * s + 20.0 * s;
-    let pill_y = if compact_line {
-        cy + 34.0 * s
-    } else if expanded {
-        cy + 22.0 * s
+    let mut status = if is_completed(item) {
+        "Completed".to_owned()
+    } else if item.paused_at_secs > 0 && item.duration_secs > item.paused_at_secs {
+        format!(
+            "{} left  ·  Paused at {}",
+            format_duration_short(item.duration_secs - item.paused_at_secs),
+            format_duration_short(item.paused_at_secs)
+        )
     } else {
-        cy + 20.0 * s
+        format!("{} watched", format_duration_short(item.watched_secs))
     };
-    let pill_font = font_reg(11.5 * s);
-    let mut pills: Vec<String> = Vec::new();
-    if is_completed(item) {
-        pills.push("Completed".to_string());
-    } else if item.duration_secs > 0 {
-        if item.watched_secs > 0 {
-            pills.push(format!("Watched {} of {}", format_duration_short(item.watched_secs), format_duration_short(item.duration_secs)));
-        }
-    }
-    // Watch-status line: resume position + remaining time are part of the
-    // hierarchy (line 3) for every row — previously only when expanded.
-    if !is_completed(item) && item.duration_secs > 0 && item.paused_at_secs > 0 {
-        pills.push(format!("Paused at {}", format_duration_short(item.paused_at_secs)));
-    }
-    if !is_completed(item) && item.duration_secs > 0 {
-        let rem = item.duration_secs.saturating_sub(item.paused_at_secs);
-        if rem > 0 && item.paused_at_secs > 0 {
-            pills.push(format!("{} remaining", format_duration_short(rem)));
-        }
-    }
-    // sessions tag after the watch-status pills
     if item.plays > 1 {
-        pills.push(format!("{} sessions", item.plays));
+        status.push_str(&format!("  ·  {} sessions", item.plays));
     }
-    // De-duplicate identical pills (e.g. paused == remaining edge cases)
-    pills.dedup();
-    let pill_h = PILL_H * s;
-    let mut px = text_x;
-    for pill in &pills {
-        let w = text_w(ui, pill, pill_font.clone()) + 16.0 * s;
-        if px + w > text_right {
-            break;
-        }
-        let pill_rect = Rect::from_min_size(pos2(px, pill_y - pill_h * 0.5), vec2(w, pill_h));
-        painter.rect_filled(pill_rect, r(pill_h * 0.5), PILL_BG);
-        painter.rect_stroke(pill_rect, r(pill_h * 0.5), Stroke::new(1.0, PILL_BORDER), StrokeKind::Inside);
-        painter.text(pill_rect.center(), Align2::CENTER_CENTER, pill.clone(), pill_font.clone(), MUTED);
-        px += w + 6.0 * s;
+    let font = font_reg(12.0 * s);
+    let display = ellipsize(ui, &status, font.clone(), width);
+    let area = painter.text(
+        pos2(text_x, cy + 12.0 * s),
+        Align2::LEFT_CENTER,
+        &display,
+        font,
+        if is_completed(item) { SUCCESS } else { MUTED_DETAIL },
+    );
+    if display != status {
+        hover_text(ui, area, status);
     }
-
-    // --- progress (spec §9) ---
-    // Comfortable widths: centred with the playback controls. Compact
-    // widths (secondary line): full-width track under the text block.
-    let bar_h = PROGRESS_H * s;
-    let (bar_rect, pct_pos) = if compact_line {
-        let bx = text_x;
-        let bw = (row_rect.max.x - pad_x - 170.0 * s).max(120.0 * s).min(row_rect.width() - 24.0 * s);
-        let by = row_rect.max.y - 34.0 * s;
-        (
-            Rect::from_min_size(pos2(bx, by), vec2(bw, bar_h)),
-            pos2(bx + bw + 10.0 * s, by + bar_h * 0.5),
-        )
-    } else {
-        (
-            Rect::from_min_size(pos2(bar_x, cy - bar_h * 0.5), vec2(bar_w, bar_h)),
-            pos2(pct_x + pct_slot_w, cy),
-        )
-    };
-    painter.rect_filled(bar_rect, r(bar_h * 0.5), TRACK);
-    let prog = item.progress.clamp(0.0, 1.0);
-    if prog > 0.0 {
-        let fw = bar_rect.width() * prog;
-        painter.rect_filled(Rect::from_min_size(bar_rect.min, vec2(fw, bar_h)), r(bar_h * 0.5), PROGRESS);
-    }
-    // percentage label (right-aligned in its slot on wide rows; after the
-    // track on the compact secondary line)
-    if compact_line {
-        painter.text(pct_pos, Align2::LEFT_CENTER, pct_text, pct_font, MUTED);
-    } else {
-        painter.text(pct_pos, Align2::RIGHT_CENTER, pct_text, pct_font, MUTED);
-    }
+    let track = Rect::from_min_size(
+        pos2(text_x, cy + 30.0 * s),
+        vec2((width - 49.0 * s).max(1.), PROGRESS_H * s),
+    );
+    paint_progress(ui, &painter, track, item.progress, s);
 
     // --- resume / replay (spec §10) ---
     let play_resp = resume_button(ui, play_rect, play_label(item), s);
     if play_resp.clicked() && !item.file_path.as_os_str().is_empty() {
-        outcome = RowOutcome::Resume { path: item.file_path.clone(), start_secs: resume_start(item) };
+        outcome = RowOutcome::Resume {
+            path: item.file_path.clone(),
+            start_secs: resume_start(item),
+        };
     }
 
     // --- overflow (spec §11): borderless, must not trigger expansion ---
     let dots_resp = ghost_btn(ui, dots_rect, "More actions", |p, rect| {
-        draw_dots_vertical(p, rect.center(), TEXT);
+        crate::icons::paint_asset(p, Rect::from_center_size(rect.center(), vec2(20., 20.)), "dots-three-vertical", TEXT);
     });
-    egui::Popup::menu(&dots_resp).show(|menu| {
+    super::netflix::history_menu(&dots_resp).show(|menu| {
+        use super::netflix::menu_item;
         menu.set_min_width(195.0);
-        if !item.file_path.as_os_str().is_empty() && menu.button("Resume playback").clicked() {
-            outcome = RowOutcome::Resume { path: item.file_path.clone(), start_secs: resume_start(item) };
+        if !item.file_path.as_os_str().is_empty() && menu_item(menu, "play", "Resume playback", false) {
+            outcome = RowOutcome::Resume {
+                path: item.file_path.clone(),
+                start_secs: resume_start(item),
+            };
             menu.close();
         }
-        if !item.fingerprint.is_empty() && menu.button("Open details").clicked() {
+        if !item.fingerprint.is_empty() && menu_item(menu, "info", "Open details", false) {
             outcome = RowOutcome::OpenDetails(item.fingerprint.clone());
             menu.close();
         }
-        if !item.fingerprint.is_empty() && menu.button(if is_favourite { "Remove from favourites" } else { "Add to favourites" }).clicked() {
+        if !item.fingerprint.is_empty()
+            && menu_item(menu, if is_favourite { "heart-break" } else { "heart" },
+                if is_favourite { "Remove from favourites" } else { "Add to favourites" }, false)
+        {
             outcome = RowOutcome::ToggleFavourite(item.fingerprint.clone());
             menu.close();
         }
-        if !item.fingerprint.is_empty() && menu.button(if has_bookmark { "Remove bookmark" } else { "Bookmark" }).clicked() {
+        if !item.fingerprint.is_empty()
+            && menu_item(menu, "bookmark-simple", if has_bookmark { "Remove bookmark" } else { "Bookmark" }, false)
+        {
             outcome = RowOutcome::ToggleBookmark(item.fingerprint.clone());
             menu.close();
         }
-        if !item.file_path.as_os_str().is_empty() && menu.button("Open file location").clicked() {
-            outcome = RowOutcome::OpenFolder { file_path: item.file_path.clone(), folder_str: item.parent_folder_str.clone() };
+        if !item.file_path.as_os_str().is_empty() && menu_item(menu, "folder-open", "Open file location", false) {
+            outcome = RowOutcome::OpenFolder {
+                file_path: item.file_path.clone(),
+                folder_str: item.parent_folder_str.clone(),
+            };
             menu.close();
         }
-        if trakt_connected && menu.button("Mark watched on Trakt").clicked() {
+        if trakt_connected && menu_item(menu, "check", "Mark watched on Trakt", false) {
             outcome = RowOutcome::MarkTrakt(crate::history::trakt::TraktMarkPayload {
                 fingerprint: item.fingerprint.clone(),
                 title: item.title.clone(),
@@ -963,16 +908,26 @@ pub fn render_history_row(
             menu.close();
         }
         menu.separator();
-        if menu.button(if item.plays > 1 { "Remove latest session" } else { "Remove from history" }).clicked() {
-            outcome = RowOutcome::RemoveSession { session_id: item.session_id.clone(), title: item.title.clone() };
+        if menu_item(menu, "trash", if item.plays > 1 { "Remove latest session" } else { "Remove from history" }, false)
+        {
+            outcome = RowOutcome::RemoveSession {
+                session_id: item.session_id.clone(),
+                title: item.title.clone(),
+            };
             menu.close();
         }
     });
 
     // --- expand / collapse chevron (spec §11) ---
-    let chev_resp = ghost_btn(ui, chev_rect, if expanded { "Collapse details" } else { "Expand details" }, |p, rect| {
-        draw_chevron(p, rect, TEXT, expanded);
-    });
+    let chev_resp = ghost_btn(
+        ui,
+        chev_rect,
+        if expanded { "Collapse details" } else { "Expand details" },
+        |p, rect| {
+            crate::icons::paint_asset(p, Rect::from_center_size(rect.center(), vec2(20., 20.)),
+                if expanded { "caret-up" } else { "caret-down" }, TEXT);
+        },
+    );
     if chev_resp.clicked() {
         outcome = RowOutcome::ToggleExpand;
     }
@@ -987,7 +942,7 @@ pub fn render_history_row(
 #[allow(clippy::too_many_arguments)]
 pub fn render_expanded_panel(
     ui: &mut Ui,
-    textures: &mut LruTextureCache,
+    _textures: &mut LruTextureCache,
     rect: Rect,
     item: &HistoryItem,
     is_favourite: bool,
@@ -1002,7 +957,12 @@ pub fn render_expanded_panel(
     // Unified outer container (Phase 4): square top corners (header above
     // owns the rounding), rounded bottom corners, subtle internal separator
     // at the top edge instead of a second floating card.
-    let rad = CornerRadius { nw: 0, ne: 0, sw: (ROW_RADIUS * s) as u8, se: (ROW_RADIUS * s) as u8 };
+    let rad = CornerRadius {
+        nw: 0,
+        ne: 0,
+        sw: (ROW_RADIUS * s) as u8,
+        se: (ROW_RADIUS * s) as u8,
+    };
     painter.rect_filled(rect, rad, PANEL_BG);
     painter.rect_stroke(
         Rect::from_min_max(pos2(rect.min.x, rect.min.y + 1.0), rect.max),
@@ -1011,110 +971,66 @@ pub fn render_expanded_panel(
         StrokeKind::Inside,
     );
     painter.line_segment(
-        [pos2(rect.min.x + 12.0 * s, rect.min.y + 0.5), pos2(rect.max.x - 12.0 * s, rect.min.y + 0.5)],
+        [
+            pos2(rect.min.x + 12.0 * s, rect.min.y + 0.5),
+            pos2(rect.max.x - 12.0 * s, rect.min.y + 0.5),
+        ],
         Stroke::new(1.0, PANEL_BORDER),
     );
 
-    // --- three-column layout (spec §12) ---
     let pad = 16.0 * s;
-    let thumb_w = DETAIL_THUMB_W * s;
-    let thumb_h = DETAIL_THUMB_H * s;
-    let action_w = 180.0 * s;
-    let action_x = rect.max.x - pad - action_w;
-    let thumb_rect = Rect::from_min_size(
-        pos2(rect.min.x + pad, rect.center().y - thumb_h * 0.5),
-        vec2(thumb_w, thumb_h),
-    );
-    let info_x = thumb_rect.max.x + 16.0 * s;
-    let info_right = action_x - 14.0 * s;
-    let info_w = (info_right - info_x).max(60.0);
-
-    // subtle vertical divider before the action region
-    painter.vline(action_x - 8.0 * s, (rect.min.y + pad)..=(rect.max.y - pad), Stroke::new(1.0, PANEL_BORDER));
-
-    // --- thumbnail + centred play overlay (spec §13) ---
-    // Missing-artwork fallback: dark surface + media icon (no bright rect).
-    if item.backdrop_path.is_none() && item.poster_path.is_none() && item.thumbnail_path.is_none() {
-        painter.rect_filled(thumb_rect, r(THUMB_RADIUS * s), THUMB_PLACEHOLDER);
-        painter.rect_stroke(thumb_rect, r(THUMB_RADIUS * s), Stroke::new(1.0, PANEL_BORDER), StrokeKind::Inside);
-        draw_video(&painter, thumb_rect, MUTED_DETAIL);
-    } else {
-        paint_thumb(ui, textures, thumb_rect, item, r(THUMB_RADIUS * s));
+    let stacked = rect.width() < 650.0 * s;
+    let info_x = rect.left() + pad;
+    let info_right = rect.right() - pad - if stacked { 0.0 } else { 180.0 * s };
+    let info_w = info_right - info_x;
+    if !stacked {
+        painter.vline(
+            info_right + 14.0 * s,
+            rect.top() + pad..=rect.bottom() - pad,
+            Stroke::new(1.0, PANEL_BORDER),
+        );
     }
-    let overlay_r = 20.0 * s;
-    let oc = thumb_rect.center();
-    let overlay = Rect::from_center_size(oc, vec2(overlay_r * 2.0, overlay_r * 2.0));
-    let oresp = ui.allocate_rect(overlay, Sense::click());
-    let o_hover = oresp.hovered();
-    painter.circle_filled(oc, overlay_r, if o_hover { Color32::from_black_alpha(190) } else { Color32::from_black_alpha(120) });
-    painter.circle_stroke(oc, overlay_r, Stroke::new(1.8 * s, Color32::from_rgb(0xD5, 0xD5, 0xD5)));
-    draw_play(&painter, overlay, Color32::WHITE);
-    if o_hover {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let _ = oresp.clone().on_hover_text("Resume playback");
-    if oresp.clicked() && !item.file_path.as_os_str().is_empty() {
-        outcome = RowOutcome::Resume { path: item.file_path.clone(), start_secs: resume_start(item) };
-    }
-
     // --- media information (spec §14) ---
     let title_font = font_semi(16.5 * s);
-    let desc_font = font_reg(12.5 * s);
     let meta_font = font_reg(11.5 * s);
     let icon_col = MUTED_DETAIL;
 
-    let head = match (item.season_number, item.episode_number) {
-        (Some(sn), Some(en)) => format!("{} \u{2014} S{sn:02}E{en:02}", item.title),
-        _ => item.title.clone(),
-    };
+    let head = item
+        .episode_title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or("Playback details")
+        .to_owned();
     let head_disp = ellipsize(ui, &head, title_font.clone(), info_w);
     let head_y = rect.min.y + pad + 8.0 * s;
-    let head_resp = painter.text(pos2(info_x, head_y), Align2::LEFT_CENTER, head_disp.clone(), title_font, TEXT);
+    let head_resp = painter.text(
+        pos2(info_x, head_y),
+        Align2::LEFT_CENTER,
+        head_disp.clone(),
+        title_font,
+        TEXT,
+    );
     if head_disp != head {
         hover_text(ui, head_resp, head.clone());
     }
 
     // description: overview first, then episode overview, up to three
     // readable lines (panel height now accommodates them; full text on hover)
-    let desc_raw = if !item.overview.trim().is_empty() {
-        item.overview.trim().to_string()
-    } else if let Some(et) = item.episode_title.as_deref().filter(|t| !t.trim().is_empty()) {
-        et.trim().to_string()
-    } else {
-        String::new()
-    };
-    let desc_y0 = head_y + 22.0 * s;
-    if !desc_raw.is_empty() {
-        // Up to three lines; consume characters line-by-line so wrapping is
-        // honest (never fabricates, truncates with full text on hover).
-        let mut rest_owned = desc_raw.clone();
-        let mut line_y = desc_y0;
-        for line_idx in 0..3 {
-            if rest_owned.trim().is_empty() {
-                break;
-            }
-            let l = ellipsize(ui, &rest_owned, desc_font.clone(), info_w);
-            let consumed = l.trim_end_matches('\u{2026}').chars().count();
-            let lr = painter.text(pos2(info_x, line_y), Align2::LEFT_CENTER, l.clone(), desc_font.clone(), MUTED_DETAIL);
-            if l.ends_with('\u{2026}') {
-                if line_idx == 2 {
-                    hover_text(ui, lr, desc_raw.clone());
-                }
-                rest_owned = rest_owned.chars().skip(consumed).collect::<String>().trim_start().to_string();
-            } else {
-                break;
-            }
-            line_y += 17.0 * s;
+    let mut line1_y = head_y + 24. * s;
+    if !item.overview.trim().is_empty() {
+        let galley = overview_layout(&painter, &item.overview, info_w, s);
+        let area = Rect::from_min_size(pos2(info_x, head_y + 14. * s), galley.size());
+        if galley.elided {
+            hover_text(ui, area, item.overview.clone());
         }
+        painter.galley(area.min, galley, MUTED_DETAIL);
+        line1_y = area.bottom() + 16. * s;
     }
 
     // metadata line 1: date · watched · device
     let date_str = item.last_watched.format("%d %b %Y, %I:%M %p").to_string();
     let watched_str = format!("{} watched", format_duration_short(item.watched_secs));
-    let mut segments1: Vec<(&str, String)> = vec![
-        ("calendar", date_str),
-        ("clock", watched_str),
-    ];
+    let mut segments1: Vec<(&str, String)> = vec![("calendar", date_str), ("clock", watched_str)];
     segments1.push(("monitor", "This PC".to_string()));
 
     // metadata line 2: resolution · video codec · audio · path
@@ -1132,8 +1048,7 @@ pub fn render_expanded_panel(
     }
     let path_str = item.file_path.to_string_lossy().to_string();
 
-    let line1_y = rect.min.y + 122.0 * s;
-    let line2_y = rect.min.y + 146.0 * s;
+    let line2_y = line1_y + 23. * s;
     paint_meta_line(ui, &painter, info_x, info_right, line1_y, &segments1, s);
     // line 1 extras (sessions) are not in the reference; keep duration honest.
     let _ = line1_y;
@@ -1151,19 +1066,30 @@ pub fn render_expanded_panel(
             break;
         }
         detail_icon(&painter, pos2(lx + 7.5 * s, line2_y), icon, icon_col);
-        painter.text(pos2(lx + 15.0 * s + 6.0 * s, line2_y), Align2::LEFT_CENTER, text.clone(), meta_font.clone(), MUTED_DETAIL);
+        painter.text(
+            pos2(lx + 15.0 * s + 6.0 * s, line2_y),
+            Align2::LEFT_CENTER,
+            text.clone(),
+            meta_font.clone(),
+            MUTED_DETAIL,
+        );
         lx += 15.0 * s + 6.0 * s + tw;
     }
     if !path_str.is_empty() {
-        if !first_seg {
-            lx += 18.0 * s;
-        }
+        let lx = info_x;
+        let line2_y = if segments2.is_empty() { line2_y } else { line2_y + 23.0 * s };
         let icon_w = 15.0 * s + 6.0 * s;
         let avail = info_right - lx - icon_w;
         if avail > 40.0 * s {
             let disp = ellipsize(ui, &path_str, meta_font.clone(), avail);
             detail_icon(&painter, pos2(lx + 7.5 * s, line2_y), "file", icon_col);
-            let presp = painter.text(pos2(lx + icon_w, line2_y), Align2::LEFT_CENTER, disp.clone(), meta_font, MUTED_DETAIL);
+            let presp = painter.text(
+                pos2(lx + icon_w, line2_y),
+                Align2::LEFT_CENTER,
+                disp.clone(),
+                meta_font,
+                MUTED_DETAIL,
+            );
             if disp != path_str {
                 hover_text(ui, presp, path_str.clone());
             }
@@ -1171,40 +1097,68 @@ pub fn render_expanded_panel(
     }
 
     // --- action controls (spec §15) ---
-    let btn_w = ACTION_BTN_W * s;
+    let btn_w = if stacked { 34.0 * s } else { ACTION_BTN_W * s };
     let btn_h = ACTION_BTN_H * s;
     let gap = 8.0 * s;
-    let row1_y = rect.min.y + pad;
-    let row2_y = row1_y + btn_h + gap;
+    let row1_y = if stacked {
+        rect.bottom() - btn_h - 12.0 * s
+    } else {
+        rect.top() + pad
+    };
     let group_w = btn_w * 3.0 + gap * 2.0;
-    let gx = rect.max.x - pad - group_w;
+    let gx = if stacked { info_x } else { rect.right() - pad - group_w };
 
     let bm_rect = Rect::from_min_size(pos2(gx, row1_y), vec2(btn_w, btn_h));
-    let br = icon_btn(ui, bm_rect, if has_bookmark { "Remove bookmark" } else { "Bookmark at paused position" }, has_bookmark, |p, rect| {
-        draw_bookmark(p, rect, if has_bookmark { Color32::WHITE } else { TEXT }, has_bookmark);
-    });
+    let br = icon_btn(
+        ui,
+        bm_rect,
+        if has_bookmark {
+            "Remove bookmark"
+        } else {
+            "Bookmark at paused position"
+        },
+        has_bookmark,
+        |p, rect| {
+            crate::icons::paint_asset(p, Rect::from_center_size(rect.center(), vec2(22., 22.) * s), if has_bookmark { "bookmark-fill" } else { "bookmark-simple" }, TEXT);
+        },
+    );
     if br.clicked() && !item.fingerprint.is_empty() {
         outcome = RowOutcome::ToggleBookmark(item.fingerprint.clone());
     }
 
     let heart_rect = Rect::from_min_size(pos2(gx + btn_w + gap, row1_y), vec2(btn_w, btn_h));
-    let hr = icon_btn(ui, heart_rect, if is_favourite { "Remove from favourites" } else { "Add to favourites" }, is_favourite, |p, rect| {
-        draw_heart(p, rect, if is_favourite { Color32::WHITE } else { TEXT }, is_favourite);
-    });
+    let love = crate::icons::love_icon(is_favourite, ui.rect_contains_pointer(heart_rect),
+        ui.input(|i| i.pointer.primary_down()));
+    let hr = icon_btn(
+        ui,
+        heart_rect,
+        if is_favourite {
+            "Remove from favourites"
+        } else {
+            "Add to favourites"
+        },
+        is_favourite,
+        |p, rect| {
+            crate::icons::paint_asset(p, Rect::from_center_size(rect.center(), vec2(22., 22.) * s), love, TEXT);
+        },
+    );
     if hr.clicked() && !item.fingerprint.is_empty() {
         outcome = RowOutcome::ToggleFavourite(item.fingerprint.clone());
     }
 
     let ext_rect = Rect::from_min_size(pos2(gx + (btn_w + gap) * 2.0, row1_y), vec2(btn_w, btn_h));
-    let er = icon_btn(ui, ext_rect, "Open media details", false, |p, rect| draw_external(p, rect, TEXT));
+    let er = icon_btn(ui, ext_rect, "Open media details", false, |p, rect| {
+        crate::icons::paint_asset(p, Rect::from_center_size(rect.center(), vec2(22., 22.) * s), "info", TEXT);
+    });
     if er.clicked() && !item.fingerprint.is_empty() {
         outcome = RowOutcome::OpenDetails(item.fingerprint.clone());
     }
 
     // Trakt button is rendered only when connected (never fabricated).
     if trakt_connected {
-        let tw2 = TRAKT_BTN_W * s;
-        let trect = Rect::from_min_size(pos2(rect.max.x - pad - tw2, row2_y), vec2(tw2, btn_h));
+        let tw2 = if stacked { (rect.width() - 2. * pad - group_w - gap).clamp(32. * s, 142. * s) } else { group_w };
+        let row2_y = if stacked { row1_y } else { row1_y + btn_h + gap };
+        let trect = Rect::from_min_size(pos2(rect.right() - pad - tw2, row2_y), vec2(tw2, btn_h));
         let tresp = ui.allocate_rect(trect, Sense::click());
         let p = ui.painter();
         let bg = if tresp.is_pointer_button_down_on() {
@@ -1216,16 +1170,21 @@ pub fn render_expanded_panel(
         };
         p.rect_filled(trect, r(8.0 * s), bg);
         p.rect_stroke(trect, r(8.0 * s), Stroke::new(1.0, PILL_BORDER), StrokeKind::Inside);
-        // Text-based Trakt action (no generic sync glyph): connected state
-        // is shown by a small green dot; label says exactly what will happen.
-        p.circle_filled(pos2(trect.min.x + 14.0 * s, trect.center().y), 3.0 * s, SUCCESS);
-        let trakt_label = if item.trakt_watched { "On Trakt" } else { "Mark on Trakt" };
-        p.text(pos2(trect.min.x + 24.0 * s, trect.center().y), Align2::LEFT_CENTER, trakt_label, font_med(12.5 * s), TEXT);
+        let label = if item.trakt_watched { "On Trakt" } else { "Mark watched" };
+        let font = font_med(12. * s);
+        let text_width = text_w(ui, label, font.clone());
+        let show_label = tw2 >= text_width + 40. * s;
+        let center = trect.center() - vec2(if show_label { (text_width + 7. * s) / 2. } else { 0. }, 0.);
+        crate::icons::paint_asset(p, Rect::from_center_size(center, vec2(23., 23.) * s),
+            if item.trakt_watched { "trakt-watched" } else { "trakt" }, Color32::WHITE);
+        if show_label {
+            p.text(center + vec2(18.5 * s, 0.), Align2::LEFT_CENTER, label, font, TEXT);
+        }
         if tresp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         let _ = tresp.clone().on_hover_text(if item.trakt_watched {
-            "Watch history is on Trakt"
+            "Mark watched again on Trakt"
         } else {
             "Mark watched on Trakt"
         });
@@ -1245,15 +1204,7 @@ pub fn render_expanded_panel(
 }
 
 /// Paint one metadata segment line: [icon] text [icon] text …
-fn paint_meta_line(
-    ui: &Ui,
-    painter: &egui::Painter,
-    x0: f32,
-    right: f32,
-    y: f32,
-    segments: &[(&str, String)],
-    s: f32,
-) {
+fn paint_meta_line(ui: &Ui, painter: &egui::Painter, x0: f32, right: f32, y: f32, segments: &[(&str, String)], s: f32) {
     let font = font_reg(11.5 * s);
     let mut lx = x0;
     let mut first = true;
@@ -1267,7 +1218,13 @@ fn paint_meta_line(
             break;
         }
         detail_icon(painter, pos2(lx + 7.5 * s, y), icon, MUTED_DETAIL);
-        painter.text(pos2(lx + 15.0 * s + 6.0 * s, y), Align2::LEFT_CENTER, text.clone(), font.clone(), MUTED_DETAIL);
+        painter.text(
+            pos2(lx + 15.0 * s + 6.0 * s, y),
+            Align2::LEFT_CENTER,
+            text.clone(),
+            font.clone(),
+            MUTED_DETAIL,
+        );
         lx += 15.0 * s + 6.0 * s + tw;
     }
 }

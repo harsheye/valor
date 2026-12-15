@@ -41,7 +41,7 @@ pub enum CodecFilter {
     Vp9,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolutionFilter {
     All,
     Res4K,
@@ -272,6 +272,8 @@ pub fn classify_media_item(item: &MediaItem) -> MediaCategory {
     let is_in_movie_folder = lower_path.contains("movie") || lower_path.contains("film");
 
     let is_generic_recording = file_name.starts_with("vid_")
+        || file_name.starts_with("vid-")
+        || file_name.starts_with("img-")
         || file_name.starts_with("rec_")
         || file_name.starts_with("dsc_")
         || file_name.starts_with("img_")
@@ -640,38 +642,13 @@ pub fn build_series_card_view_models(
         let is_completed = watched_count == eps.len() && !eps.is_empty();
         let progress = (watched_units / eps.len().max(1) as f64).clamp(0.0, 1.0) as f32;
 
-        let mut next_ep_item = None;
-        let mut next_ep_text = None;
-
-        if !is_completed {
-            for ep in &eps {
-                let s_num = ep.season_number.unwrap_or(1);
-                let e_num = ep.episode_number.unwrap_or(1);
-                if let Some(pos) = positions.get(&ep.fingerprint) {
-                    if !pos.completed
-                        && (pos.position_secs / ep.duration.max(1.0)) < 0.90
-                        && pos.position_secs > 5.0
-                    {
-                        next_ep_text = Some(format!("Resume S{:02}E{:02}", s_num, e_num));
-                        next_ep_item = Some(ep.clone());
-                        break;
-                    }
-                } else {
-                    next_ep_text = Some(format!("Next: S{:02}E{:02}", s_num, e_num));
-                    next_ep_item = Some(ep.clone());
-                    break;
-                }
-            }
-            if next_ep_text.is_none() && !eps.is_empty() {
-                let first_ep = &eps[0];
-                next_ep_text = Some(format!(
-                    "Next: S{:02}E{:02}",
-                    first_ep.season_number.unwrap_or(1),
-                    first_ep.episode_number.unwrap_or(1)
-                ));
-                next_ep_item = Some(first_ep.clone());
-            }
-        }
+        let next_ep_item = series_play_target(&eps, positions).cloned();
+        let next_ep_text = next_ep_item.as_ref().filter(|_| !is_completed).map(|ep| {
+            let resume = positions.get(&ep.fingerprint)
+                .is_some_and(|p| !p.completed && p.position_secs > 0.0);
+            format!("{} S{:02}E{:02}", if resume { "Resume" } else { "Next:" },
+                ep.season_number.unwrap_or(1), ep.episode_number.unwrap_or(1))
+        });
 
         let is_new = watched_count == 0 && (now - first.created_at).num_days() <= 7;
 
@@ -1380,16 +1357,31 @@ pub fn resolve_next_episode_to_play(
     series: &SeriesSummary,
     positions: &HashMap<String, PlaybackPosition>,
 ) -> Option<MediaItem> {
-    for ep in &series.episodes {
-        if let Some(pos) = positions.get(&ep.fingerprint) {
-            if !pos.completed && (pos.position_secs / ep.duration.max(1.0)) < 0.90 {
-                return Some(ep.clone());
-            }
-        } else {
-            return Some(ep.clone());
+    series_play_target(&series.episodes, positions).cloned()
+}
+
+pub(crate) fn series_play_target<'a>(
+    episodes: &'a [MediaItem],
+    positions: &HashMap<String, PlaybackPosition>,
+) -> Option<&'a MediaItem> {
+    let available = episodes.iter().filter(|ep| !ep.is_missing);
+    let latest = available.clone().filter_map(|ep| {
+        let pos = positions.get(&ep.fingerprint)?;
+        (pos.completed || pos.position_secs > 0.0).then_some((ep, pos))
+    }).max_by_key(|(_, pos)| pos.updated_at);
+    let order = |ep: &MediaItem| (ep.season_number, ep.episode_number);
+    let unfinished = available.clone().filter(|ep| {
+        !positions.get(&ep.fingerprint).is_some_and(|p| p.completed)
+    });
+    if let Some((ep, pos)) = latest {
+        if !pos.completed {
+            return Some(ep);
+        }
+        if let Some(next) = unfinished.clone().filter(|e| order(e) > order(ep)).min_by_key(|e| order(e)) {
+            return Some(next);
         }
     }
-    series.episodes.first().cloned()
+    unfinished.min_by_key(|ep| order(ep)).or_else(|| available.min_by_key(|ep| order(ep)))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1920,6 +1912,18 @@ mod tests {
 
         let next_ep = resolve_next_episode_to_play(s, &positions).expect("next ep");
         assert_eq!(next_ep.id, "ep2");
+
+        let mut later = ep1.clone();
+        later.season_number = Some(2);
+        later.fingerprint = "s2e1".into();
+        later.file_path = "/path/Show.S02E01.mkv".into();
+        positions.insert(later.fingerprint.clone(), PlaybackPosition {
+            fingerprint: later.fingerprint.clone(), position_secs: 1320.0,
+            duration_secs: 3000.0, completed: false, updated_at: now + chrono::Duration::minutes(1),
+        });
+        let cards = build_series_card_view_models(&[ep1, ep2, later], &positions, &HashMap::new());
+        assert_eq!(cards[0].next_episode_text.as_deref(), Some("Resume S02E01"));
+        assert_eq!(cards[0].next_episode_item.as_ref().unwrap().fingerprint, "s2e1");
     }
 
     #[test]

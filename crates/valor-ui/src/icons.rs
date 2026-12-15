@@ -46,13 +46,17 @@ impl IconRegistry {
             }
         }
 
-        let svg_str = {
+        let image = {
             let overrides = self.svg_overrides.read().unwrap();
             if let Some(custom) = overrides.get(semantic_id) {
-                custom.clone()
+                render_svg_to_image(custom, width, height).ok()?
+            } else if let Some(svg) = supplied(semantic_id) {
+                render_svg_to_image(&svg.replace("#000000", "white"), width, height).ok()?
+            } else if let Some(bytes) = seek_png(semantic_id) {
+                png_mask(bytes, width, height)?
             } else {
                 match get_builtin_svg(semantic_id) {
-                    Some(s) => s.to_string(),
+                    Some(s) => render_svg_to_image(s, width, height).ok()?,
                     None => {
                         warn!("Icon semantic ID '{}' not found in registry", semantic_id);
                         return None;
@@ -61,23 +65,18 @@ impl IconRegistry {
             }
         };
 
-        if let Ok(color_image) = render_svg_to_image(&svg_str, width, height) {
-            let handle = ctx.load_texture(
-                format!("icon_{}_{}x{}", semantic_id, width, height),
-                color_image,
-                TextureOptions::LINEAR,
-            );
-            let mut cache = self.texture_cache.write().unwrap();
-            cache.insert(key, handle.clone());
-            Some(handle)
-        } else {
-            None
-        }
+        let handle = ctx.load_texture(
+            format!("icon_{}_{}x{}", semantic_id, width, height),
+            image,
+            TextureOptions::LINEAR,
+        );
+        self.texture_cache.write().unwrap().insert(key, handle.clone());
+        Some(handle)
     }
 
     pub fn paint_icon(&self, ui: &mut Ui, semantic_id: &str, rect: Rect, tint: Color32) {
-        let ppp = ui.ctx().pixels_per_point().max(1.0);
-        let size = ((rect.width().max(rect.height()) * ppp * 3.0).round() as u32).clamp(64, 256);
+        let rect = caret_bounds(rect, semantic_id);
+        let (rect, size) = icon_pixels(ui.ctx(), rect);
         if let Some(tex) = self.get_icon(ui.ctx(), semantic_id, size, size) {
             ui.painter().image(
                 tex.id(),
@@ -194,19 +193,41 @@ fn render_svg_to_image(svg: &str, width: u32, height: u32) -> Result<ColorImage,
     let opt = usvg::Options::default();
     let tree = usvg::Tree::from_str(&normalized_svg, &opt).map_err(|e| e.to_string())?;
 
-    let mut pixmap = tiny_skia::Pixmap::new(width, height)
+    // Average full pixel coverage before uploading. GPU bilinear filtering
+    // samples only four texels, missing thin strokes during minification.
+    const SS: u32 = 4;
+    let w = width.checked_mul(SS).ok_or("icon too wide")?;
+    let h = height.checked_mul(SS).ok_or("icon too tall")?;
+    let mut pixmap = tiny_skia::Pixmap::new(w, h)
         .ok_or_else(|| "Failed to allocate pixmap".to_string())?;
 
     let tree_size = tree.size();
-    let sx = width as f32 / tree_size.width();
-    let sy = height as f32 / tree_size.height();
+    let sx = w as f32 / tree_size.width();
+    let sy = h as f32 / tree_size.height();
     let transform = tiny_skia::Transform::from_scale(sx, sy);
 
     resvg::render(&tree, transform, &mut pixmap.as_mut());
 
-    let pixels = pixmap.data();
-    let color_image = ColorImage::from_rgba_unmultiplied([width as usize, height as usize], pixels);
-    Ok(color_image)
+    // tiny-skia already premultiplies RGB by alpha. Filter in that space.
+    let mut pixels = Vec::with_capacity(width as usize * height as usize);
+    let stride = w as usize * 4;
+    let samples = (SS * SS) as u16;
+    for rows in pixmap.data().chunks_exact(stride * SS as usize) {
+        for x in 0..width as usize {
+            let mut sum = [0u16; 4];
+            let start = x * SS as usize * 4;
+            for row in rows.chunks_exact(stride) {
+                for rgba in row[start..start + SS as usize * 4].chunks_exact(4) {
+                    for (total, channel) in sum.iter_mut().zip(rgba) {
+                        *total += u16::from(*channel);
+                    }
+                }
+            }
+            let [r, g, b, a] = sum.map(|v| ((v + samples / 2) / samples) as u8);
+            pixels.push(Color32::from_rgba_premultiplied(r, g, b, a));
+        }
+    }
+    Ok(ColorImage::new([width as usize, height as usize], pixels))
 }
 
 #[allow(dead_code)]
@@ -461,6 +482,284 @@ mod tests {
         let registry = IconRegistry::new();
         if let Err(missing) = registry.verify_icons_integrity() {
             panic!("Missing icons in registry: {:?}", missing);
+        }
+    }
+}
+
+// Embed the supplied monochrome icons so installations need no asset directory.
+macro_rules! icon_assets {
+    ($($name:literal),* $(,)?) => {
+        fn asset(name: &str) -> Option<&'static str> {
+            match name {
+                $($name => Some(include_str!(concat!("../../../assets/icons/", $name, ".svg"))),)*
+                _ => None,
+            }
+        }
+        #[cfg(test)]
+        #[test]
+        fn supplied_icons_render_as_tintable_masks() {
+            for name in [$($name),*] {
+                let svg = asset(name).unwrap().replace("#000000", "white");
+                let image = render_svg_to_image(&svg, 64, 64).unwrap();
+                assert!(image.pixels.iter().any(|p| *p == Color32::WHITE), "{name}");
+                assert!(image.pixels.iter().any(|p| *p == Color32::TRANSPARENT), "{name}");
+            }
+        }
+    };
+}
+icon_assets! {
+    "heart",
+    "heart-fill",
+    "heart-break",
+    "heart-break-fill",
+    "plugs",
+    "clipboard",
+    "eye",
+    "eye-slash",
+    "image",
+    "airplay",
+    "arrow-left",
+    "arrows-clockwise",
+    "arrows-clockwise-fill",
+    "arrows-in-simple",
+    "bookmark-simple",
+    "bookmark-fill",
+    "books",
+    "camera",
+    "caret-down",
+    "caret-left",
+    "caret-right",
+    "caret-up",
+    "caret-up-down",
+    "check",
+    "clock-counter-clockwise",
+    "cloud",
+    "cloud-check",
+    "cloud-slash",
+    "cloud-warning",
+    "corners-in",
+    "corners-out",
+    "desktop",
+    "dots-three",
+    "dots-three-outline",
+    "dots-three-outline-vertical",
+    "dots-three-vertical",
+    "film-strip",
+    "flag",
+    "folder",
+    "folder-open",
+    "folder-plus",
+    "four-k",
+    "frame-corners",
+    "gear-six",
+    "house-line",
+    "info",
+    "list",
+    "lock-simple",
+    "magnifying-glass",
+    "minus",
+    "music-note-simple",
+    "pause",
+    "pencil-simple",
+    "picture-in-picture",
+    "play",
+    "plus",
+    "push-pin",
+    "queue",
+    "repeat",
+    "screencast",
+    "shuffle",
+    "skip-back",
+    "skip-forward",
+    "sliders",
+    "speaker-simple-high",
+    "speaker-simple-low",
+    "speaker-simple-none",
+    "speaker-simple-slash",
+    "speaker-simple-x",
+    "speaker-slash",
+    "speedometer",
+    "squares-four",
+    "stop",
+    "subtitles",
+    "subtitles-slash",
+    "television-simple",
+    "trash",
+    "x",
+}
+
+fn supplied(id: &str) -> Option<&'static str> {
+    asset(match id {
+        "settings.integrations" => "plugs",
+        "nav.select_media" | "home" => "house-line",
+        "nav.this_pc" | "computer" => "desktop",
+        "nav.library" => "books",
+        "nav.stream" | "globe" | "network" => "cloud",
+        "hamburger" | "menu" | "action.list" | "view-list" => "list",
+        "nav.settings" | "settings" => "gear-six",
+        "filter" => "sliders",
+        "action.back" | "back" => "arrow-left",
+        "nav.history" | "history" => "clock-counter-clockwise",
+        "action.folder" => "folder",
+        "action.folder_plus" => "folder-plus",
+        "action.grid" | "view-grid" => "squares-four",
+        "action.chevron_left" | "chevron-left" => "caret-left",
+        "action.chevron_right" | "chevron-right" => "caret-right",
+        "action.chevron_up" | "chevron-up" => "caret-up",
+        "action.chevron_down" | "chevron-down" => "caret-down",
+        "sort" | "arrow-up-down" => "caret-up-down",
+        "action.pin" => "push-pin",
+        "action.plus" => "plus",
+        "action.bookmark" => "bookmark-simple",
+        "action.edit" => "pencil-simple",
+        "transport.audio" => "music-note-simple",
+        "transport.speed" | "dock.speed" => "speedometer",
+        "dock.lock" => "lock-simple",
+        "video" => "film-strip",
+        "tv" => "television-simple",
+        "4k" => "four-k",
+        "action.search" | "search" => "magnifying-glass",
+        "action.dots_horizontal" | "more-horizontal" => "dots-three",
+        "action.dots_vertical" | "more-vertical" => "dots-three-vertical",
+        "action.close" | "close" => "x",
+        "action.trash" => "trash",
+        "minimize" => "minus",
+        "maximize" => "frame-corners",
+        "restore" => "arrows-in-simple",
+        "transport.play" => "play",
+        "transport.pause" => "pause",
+        "transport.volume" => "speaker-simple-high",
+        "transport.volume_mute" => "speaker-simple-slash",
+        "transport.fullscreen" => "corners-out",
+        "transport.exit_fullscreen" => "corners-in",
+        "transport.pip" => "picture-in-picture",
+        "transport.subtitles" | "dock.subtitles" => "subtitles",
+        "transport.playlist" => "queue",
+        "cast" => "screencast",
+        "refresh" => "arrows-clockwise",
+        other => other,
+    })
+}
+
+// Carets have generous whitespace in their square SVG view boxes.
+fn caret_bounds(rect: Rect, name: &str) -> Rect {
+    if name.contains("chevron") || name.starts_with("caret-") || name == "sort" {
+        let side = rect.width().max(rect.height()).clamp(18., 32.);
+        Rect::from_center_size(rect.center(), egui::Vec2::splat(side))
+    } else {
+        rect
+    }
+}
+
+// Align the texture to device pixels so fractional placement doesn't
+// filter the antialiased edges a second time.
+fn icon_pixels(ctx: &Context, rect: Rect) -> (Rect, u32) {
+    let scale = ctx.pixels_per_point();
+    let min = (rect.min * scale).round();
+    let extent = (rect.size() * scale).round().max(egui::Vec2::splat(1.0));
+    let size = extent.x.max(extent.y).min(512.0) as u32;
+    (Rect::from_min_size(min / scale, extent / scale), size)
+}
+
+pub(crate) fn paint_asset(painter: &egui::Painter, rect: Rect, name: &'static str, tint: Color32) -> bool {
+    let rect = caret_bounds(rect, name);
+    let ctx = painter.ctx();
+    let (rect, size) = icon_pixels(ctx, rect);
+    let key = egui::Id::new(("valor_svg", name, size));
+    let texture = ctx.data(|d| d.get_temp::<TextureHandle>(key)).or_else(|| {
+        let image = if let Some(bytes) = seek_png(name) {
+            png_mask(bytes, size, size)?
+        } else if matches!(name, "trakt" | "trakt-watched") {
+            // resvg does not parse the supplied OKLCH fill.
+            let svg = include_str!("../../../assets/icons/trakt.svg").replace(
+                "oklch(49% .217 289)", if name == "trakt" { "#6035d5" } else { "#000000" });
+            render_svg_to_image(&svg, size, size).ok()?
+        } else {
+            let svg = asset(name)?.replace("#000000", "white");
+            render_svg_to_image(&svg, size, size).ok()?
+        };
+        let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);
+        ctx.data_mut(|d| d.insert_temp(key, texture.clone()));
+        Some(texture)
+    });
+    let Some(texture) = texture else { return false };
+    painter.image(texture.id(), rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1., 1.)), tint);
+    true
+}
+
+fn seek_png(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "transport.rewind_10" => Some(include_bytes!("../../../assets/icons/backward_9364327.png")),
+        "transport.forward_10" => Some(include_bytes!("../../../assets/icons/forward_9446582.png")),
+        _ => None,
+    }
+}
+
+fn png_mask(bytes: &[u8], width: u32, height: u32) -> Option<ColorImage> {
+    let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png).ok()?.into_rgba8();
+    let scaled = image::imageops::resize(&rgba, width, height, image::imageops::FilterType::Lanczos3);
+    Some(ColorImage::new(
+        [width as usize, height as usize],
+        scaled.pixels().map(|p| Color32::from_white_alpha(p[3])).collect(),
+    ))
+}
+
+#[test]
+fn seek_icons_are_distinct_tintable_masks() {
+    let masks = ["transport.rewind_10", "transport.forward_10"].map(|name| {
+        let mask = png_mask(seek_png(name).unwrap(), 64, 64).unwrap();
+        assert!(mask.pixels.contains(&Color32::WHITE));
+        assert!(mask.pixels.contains(&Color32::TRANSPARENT));
+        mask.pixels
+    });
+    assert_ne!(masks[0], masks[1]);
+}
+
+pub(crate) fn love_icon(saved: bool, hovered: bool, pressed: bool) -> &'static str {
+    match (saved, hovered, pressed) {
+        (true, true, true) => "heart-break-fill",
+        (true, true, _) => "heart-break",
+        (true, _, _) | (false, true, _) => "heart-fill",
+        _ => "heart",
+    }
+}
+
+pub(crate) fn love_button(ui: &mut Ui, saved: bool, tint: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(42.), egui::Sense::click());
+    let hover = response.hovered();
+    let color = if saved || hover { Color32::from_rgb(255, 74, 99) } else { tint };
+    ui.painter().circle_filled(rect.center(), 20., Color32::from_black_alpha(85));
+    ui.painter().circle_stroke(rect.center(), 20., egui::Stroke::new(1., color.gamma_multiply(0.5)));
+    paint_asset(ui.painter(), rect.shrink(10.), love_icon(saved, hover, response.is_pointer_button_down_on()), color);
+    let label = if saved { "Remove from favourites" } else { "Add to favourites" };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(label)
+}
+
+#[test]
+fn svg_edges_keep_partial_coverage_and_premultiplied_color() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4">
+        <rect x="3" width="2" height="4" fill="white"/>
+    </svg>"#;
+    let image = render_svg_to_image(svg, 2, 1).unwrap();
+    assert_eq!(image.pixels, vec![Color32::from_white_alpha(64); 2]);
+}
+
+#[test]
+fn every_supplied_svg_has_smooth_edges_at_control_sizes() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/icons");
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) != Some("svg") {
+            continue;
+        }
+        let svg = std::fs::read_to_string(&path).unwrap()
+            .replace("#000000", "white")
+            .replace("oklch(49% .217 289)", "#6035d5");
+        for size in [16, 20, 24, 32] {
+            let image = render_svg_to_image(&svg, size, size).unwrap();
+            assert!(image.pixels.iter().any(|p| matches!(p.a(), 1..=254)),
+                "missing edge coverage at {size}px for {}", path.display());
         }
     }
 }

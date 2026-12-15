@@ -74,9 +74,31 @@ fn simple_http_post_with_type(
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("Write failed: {e}"))?;
-    let mut buf = [0u8; 512];
-    let _ = stream.read(&mut buf);
-    Ok(())
+    receiver_status(stream)
+}
+
+fn receiver_status(stream: impl Read) -> Result<(), String> {
+    use std::io::{BufRead, BufReader};
+    let mut line = String::new();
+    BufReader::new(stream.take(1024)).read_line(&mut line)
+        .map_err(|e| format!("No response from receiver: {e}"))?;
+    let mut parts = line.split_whitespace();
+    if !parts.next().is_some_and(|s| s.starts_with("HTTP/")) {
+        return Err("Receiver did not return an HTTP status.".into());
+    }
+    match parts.next().and_then(|s| s.parse::<u16>().ok()) {
+        Some(200..=299) => Ok(()),
+        Some(401 | 403 | 470) => Err("Receiver requires permission or pairing. Check its access settings or choose another receiver.".into()),
+        Some(code) => Err(format!("Receiver rejected playback (HTTP {code}). Try another receiver.")),
+        None => Err("Invalid receiver status.".into()),
+    }
+}
+
+#[test]
+fn rejected_playback_is_not_reported_as_playing() {
+    assert!(receiver_status(&b"HTTP/1.1 200 OK\r\n"[..]).is_ok());
+    assert!(receiver_status(&b"HTTP/1.1 403 Forbidden\r\n"[..]).is_err());
+    assert!(receiver_status(&b""[..]).is_err());
 }
 
 pub(crate) fn url_encode(s: &str) -> String {

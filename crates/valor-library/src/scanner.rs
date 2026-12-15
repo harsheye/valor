@@ -240,21 +240,9 @@ where
         let path_hash = blake3::hash(path_str.as_bytes()).to_hex();
 
         let is_series = parsed.season.is_some() || parsed.episode.is_some();
-        // Series key must be the bare show title. Anything the parser
-        // leaves behind (trailing episode names/tags) splits one show
-        // into per-episode pseudo-series ("Made in Korea" x8); strip by
-        // cutting at the first " - S##"/" S##" marker.
-        let series_id = if is_series {
-            let t = parsed.title.trim();
-            let cut = [" - S", " S", ".S", "-S"].iter()
-                .filter_map(|m| t.find(m).map(|i| (i, m.len())))
-                .min_by_key(|(i, _)| *i)
-                .map(|(i, _)| i)
-                .unwrap_or(t.len());
-            Some(t[..cut].trim().trim_matches(['.', '-', ' ']).to_string())
-        } else {
-            None
-        };
+        // The parser already separates SxxExx. Splitting on " S" also
+        // truncates real titles such as "The Substitute".
+        let series_id = is_series.then(|| parsed.title.trim().to_owned());
 
         let duration = probe_media_duration_secs(p);
 
@@ -529,17 +517,7 @@ pub fn repair_misparsed_items(db: &Database) {
         }
         let parsed = parse_media_filename(&item.file_path);
         let is_series = parsed.season.is_some() || parsed.episode.is_some();
-        let want_series = if is_series {
-            let t = parsed.title.trim();
-            let cut = [" - S", " S", ".S", "-S"].iter()
-                .filter_map(|m| t.find(m).map(|i| (i, m.len())))
-                .min_by_key(|(i, _)| *i)
-                .map(|(i, _)| i)
-                .unwrap_or(t.len());
-            Some(t[..cut].trim().trim_matches(['.', '-', ' ']).to_string())
-        } else {
-            None
-        };
+        let want_series = is_series.then(|| parsed.title.trim().to_owned());
         let dirty = want_series != item.series_id
             || parsed.season != item.season_number
             || parsed.episode != item.episode_number

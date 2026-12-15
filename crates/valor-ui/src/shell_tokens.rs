@@ -81,6 +81,10 @@ pub struct ShellTokens {
     pub text_on_accent: Color32,
     pub active_nav_tint: Color32,
     pub selected_fill: Color32,
+    /// When true, the results dropdown only paints in modal
+    /// (SmallSearch) mode — the Default theme's inline titlebar
+    /// field opens the centered modal instead of an anchored drop.
+    pub search_dropdown_modal_gated: bool,
     pub hover_fill: Color32,
     pub close_hover: Color32,
     pub close_pressed: Color32,
@@ -192,6 +196,7 @@ impl Default for ShellTokens {
             text_on_accent: Color32::WHITE,
             active_nav_tint: Color32::from_rgb(30, 21, 38),
             selected_fill: Color32::from_rgba_unmultiplied(168, 85, 247, 36),
+            search_dropdown_modal_gated: false,
             hover_fill: Color32::from_rgba_unmultiplied(255, 255, 255, 15),
             close_hover: Color32::from_rgb(0xC4, 0x2B, 0x1C),
             close_pressed: Color32::from_rgb(0xA5, 0x23, 0x13),
@@ -397,33 +402,6 @@ impl ShellTokens {
                 t.danger_text = Color32::from_rgb(0xFF, 0x8F, 0x82);
                 t.theme.accent_blue = Color32::from_rgb(0xF0, 0x8A, 0x3C);
             }
-            "netflix" => {
-                t.window_bg = Color32::from_rgb(0x14, 0x14, 0x14);
-                t.chrome_bg = Color32::from_rgb(0x0E, 0x0E, 0x0E);
-                t.nav_surface = Color32::from_rgb(0x14, 0x14, 0x14);
-                t.content_surface = Color32::from_rgb(0x14, 0x14, 0x14);
-                t.card_fill = Color32::from_rgb(0x1E, 0x1E, 0x1E);
-                t.card_border = Color32::from_rgb(0x2E, 0x2E, 0x2E);
-                t.row_divider = Color32::from_rgb(0x28, 0x28, 0x28);
-                t.field_fill = Color32::from_rgb(0x22, 0x22, 0x22);
-                t.control_track = Color32::from_rgb(0x24, 0x24, 0x24);
-                t.field_border = Color32::from_rgb(0x38, 0x38, 0x38);
-                t.divider = Color32::from_rgb(0x2A, 0x2A, 0x2A);
-                t.divider_strong = Color32::from_rgb(0x3E, 0x3E, 0x3E);
-                t.hover_fill = Color32::from_rgb(0x2C, 0x2C, 0x2C);
-                t.pressed_fill = Color32::from_rgb(0x36, 0x36, 0x36);
-                t.accent = Color32::from_rgb(0xFF, 0x4D, 0x4D);
-                t.accent_hover = Color32::from_rgb(0xFF, 0x6B, 0x6B);
-                t.text_on_accent = Color32::WHITE;
-                t.active_nav_tint = Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x4D, 34);
-                t.selected_fill = Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x4D, 38);
-                t.soft_accent = Color32::from_rgba_unmultiplied(0xFF, 0x4D, 0x4D, 24);
-                t.text_primary = Color32::WHITE;
-                t.text_secondary = Color32::from_rgb(0xC8, 0xC8, 0xC8);
-                t.text_tertiary = Color32::from_rgb(0x88, 0x88, 0x88);
-                t.text_muted = Color32::from_rgb(0x9E, 0x9E, 0x9E);
-                t.theme.accent_blue = Color32::from_rgb(0xFF, 0x4D, 0x4D);
-            }
             "cloudflare-docs" => {
                 t.window_bg = Color32::from_rgb(13, 17, 23);
                 t.chrome_bg = Color32::from_rgb(17, 22, 30);
@@ -552,8 +530,25 @@ impl ShellTokens {
             }
             _ => {}
         }
+        // Default (amber/default) family: the inline titlebar search opens the
+        // centered modal search (same as Netflix), so the anchored dropdown
+        // must not paint underneath it. Legacy skins keep the anchored drop.
+        t.search_dropdown_modal_gated = matches!(
+            skin_id,
+            "cnx" | "amber-dark" | "default" | "netflix" | "youtube"
+        );
         let skin = crate::skin::ValorSkin::resolve(skin_id, custom_skin_path);
         t.apply_skin(&skin);
+        if skin_id == "netflix" {
+            t.control_track = t.field_fill;
+            t.hover_fill = Self::blend_rgb(t.card_fill, t.text_primary, 0.10);
+            t.pressed_fill = Self::blend_rgb(t.card_fill, t.text_primary, 0.17);
+            t.text_on_accent = t.window_bg;
+            t.active_nav_tint = t.accent.gamma_multiply(0.16);
+            t.selected_fill = t.accent.gamma_multiply(0.20);
+            t.soft_accent = t.accent.gamma_multiply(0.12);
+            t.theme.accent_blue = t.accent;
+        }
         t.skin = skin;
         t
     }
@@ -574,9 +569,45 @@ impl ShellTokens {
         Color32::from_rgb(mix(bg.r(), fg.r()), mix(bg.g(), fg.g()), mix(bg.b(), fg.b()))
     }
 
+    /// Generate surfaces and high-contrast type from a user-selected base.
+    pub fn apply_background(&mut self, bg: Color32) {
+        let ink = if Self::contrast_ratio(bg, Color32::BLACK) > Self::contrast_ratio(bg, Color32::WHITE) {
+            Color32::BLACK
+        } else { Color32::WHITE };
+        self.is_light_mode = ink == Color32::BLACK;
+        let lift = if self.is_light_mode { Color32::WHITE } else { Color32::BLACK };
+        let layer = |amount| Self::blend_rgb(bg, lift, amount);
+        self.window_bg = bg;
+        self.content_surface = bg;
+        self.chrome_bg = layer(0.12);
+        self.nav_surface = self.chrome_bg;
+        self.card_fill = if self.is_light_mode { layer(0.38) } else { layer(0.23) };
+        let tone = |amount| Self::blend_rgb(self.card_fill, ink, amount);
+        self.field_fill = tone(0.06);
+        self.control_track = self.field_fill;
+        self.hover_fill = tone(0.10);
+        self.pressed_fill = tone(0.17);
+        self.divider = tone(0.16);
+        self.row_divider = tone(0.12);
+        self.divider_strong = tone(0.30);
+        self.field_border = tone(0.25);
+        self.card_border = tone(0.18);
+        self.text_primary = ink;
+        let readable = |amount| {
+            let col = tone(amount);
+            if Self::contrast_ratio(bg, col) >= 4.5 { col } else { ink }
+        };
+        self.text_secondary = readable(0.78);
+        self.text_tertiary = readable(0.65);
+        self.text_muted = self.text_tertiary;
+        self.scrubber_track = tone(0.25);
+        let accent = self.accent;
+        self.apply_accent_hex(&format!("#{:02X}{:02X}{:02X}", accent.r(), accent.g(), accent.b()));
+    }
+
     pub fn apply_accent_hex(&mut self, hex: &str) {
         let trimmed = hex.trim().trim_start_matches('#');
-        if trimmed.len() != 6 {
+        if trimmed.len() != 6 || !trimmed.is_ascii() {
             return;
         }
         let Ok(r) = u8::from_str_radix(&trimmed[0..2], 16) else { return; };
@@ -593,6 +624,9 @@ impl ShellTokens {
         self.text_on_accent = Self::best_on_accent(base);
         self.active_nav_tint = Self::blend_rgb(self.content_surface, base, 0.14);
         self.selected_fill = Color32::from_rgba_unmultiplied(r, g, b, 38);
+        self.soft_accent = Self::blend_rgb(self.card_fill, base, 0.15);
+        self.heatmap = [self.field_fill, Self::blend_rgb(self.card_fill, base, 0.25),
+            Self::blend_rgb(self.card_fill, base, 0.50), Self::blend_rgb(self.card_fill, base, 0.75), base];
         self.scrubber_fill = base;
         self.scrubber_knob = hover;
         self.theme.accent_amber = base;
@@ -695,6 +729,22 @@ impl ShellTokens {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_surfaces_have_readable_text_and_use_the_selected_accent() {
+        for bg in [Color32::WHITE, Color32::BLACK, Color32::from_gray(116), Color32::from_rgb(56, 23, 83)] {
+            let mut tokens = ShellTokens::default();
+            tokens.apply_background(bg);
+            tokens.apply_accent_hex("#2397DD");
+            assert_eq!(tokens.window_bg, bg);
+            assert_eq!(tokens.scrubber_fill, Color32::from_rgb(35, 151, 221));
+            assert_eq!(tokens.heatmap[4], tokens.accent);
+            for surface in [tokens.content_surface, tokens.card_fill] {
+                assert!(ShellTokens::contrast_ratio(surface, tokens.text_primary) >= 4.5);
+                assert!(ShellTokens::contrast_ratio(surface, tokens.text_secondary) >= 4.5);
+            }
+        }
+    }
 
     #[test]
     fn theme_accents_and_dark_light_neutrals_match_spec() {

@@ -128,6 +128,21 @@ pub fn palette(ctx: &Context) -> UiKitPalette {
         .unwrap_or_default()
 }
 
+/// Consistent action sizing with colours supplied by the containing page.
+pub(crate) fn menu_action(
+    ui: &mut Ui, icon: &'static str, label: &str, color: Color32, hover: Color32, selected: Option<Color32>,
+) -> bool {
+    let width = ui.available_width().max(ui.min_rect().width()).clamp(166., 220.);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 31.), Sense::click());
+    if let Some(fill) = selected.or_else(|| (resp.hovered() || resp.has_focus()).then_some(hover)) {
+        ui.painter().rect_filled(rect, 7, fill);
+    }
+    crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(17., 0.), vec2(17., 17.)), icon, color);
+    ui.painter().text(rect.left_center() + vec2(34., 0.), Align2::LEFT_CENTER, label, FontId::proportional(12.5), color);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 pub fn layout_single_line_ellipsis(
     ctx: &Context,
     text: &str,

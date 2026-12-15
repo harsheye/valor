@@ -203,15 +203,12 @@ fn range_dropdown(ui: &mut Ui, rect: Rect, current: RangeKind) -> Option<RangeKi
         label_color,
     );
     let c = pos2(rect.max.x - 8.0, rect.center().y);
-    let st = Stroke::new(1.6, label_color);
-    p.line_segment([pos2(c.x - 3.5, c.y - 2.0), c], st);
-    p.line_segment([c, pos2(c.x + 3.5, c.y - 2.0)], st);
+    crate::icons::paint_asset(&p, Rect::from_center_size(c, vec2(18., 18.)), "caret-down", label_color);
     let mut chosen = None;
-    egui::Popup::menu(&resp).show(|menu| {
+    super::netflix::history_menu(&resp).show(|menu| {
         menu.set_min_width(150.0);
         for opt in RangeKind::all() {
-            let mark = if opt == current { "✓ " } else { "  " };
-            if menu.button(format!("{mark}{}", opt.label())).clicked() {
+            if super::netflix::menu_item(menu, "clock-counter-clockwise", opt.label(), opt == current) {
                 chosen = Some(opt);
                 menu.close();
             }
@@ -223,36 +220,21 @@ fn range_dropdown(ui: &mut Ui, rect: Rect, current: RangeKind) -> Option<RangeKi
 
 /// Number of days to render in the heatmap for `range`, bounded by the
 /// actual data span so All Time never invents empty years of cells.
-fn plan_days(range: RangeKind, day_stats: &HashMap<NaiveDate, HistoryDayStat>) -> i64 {
-    match range {
-        RangeKind::AllTime => {
-            let today = Local::now().date_naive();
-            match day_stats.keys().min() {
-                Some(first) => (today - *first).num_days() + 1,
-                None => 7,
-            }
-        }
-        _ => range.days(),
-    }
-}
-
-fn aggregated_start(range: RangeKind, day_stats: &HashMap<NaiveDate, HistoryDayStat>, today: NaiveDate) -> NaiveDate {
+pub(super) fn activity_days(range: RangeKind, stats: &HashMap<NaiveDate, HistoryDayStat>, today: NaiveDate) -> i64 {
     if range == RangeKind::AllTime {
-        day_stats.keys().min().copied().unwrap_or(today - Duration::days(364))
+        stats.keys().min().map_or(1, |first| (today - *first).num_days() + 1).max(1)
     } else {
-        today - Duration::days(range.days() - 1)
+        range.days()
     }
 }
 
-fn draw_week_cell(p: &egui::Painter, rect: Rect, d: NaiveDate) {
-    // Subtle inner definition on the Last-7-days strip cells.
-    let _ = d;
-    p.rect_stroke(rect, r(3.0), Stroke::new(1.0, Color32::from_white_alpha(18)), StrokeKind::Inside);
+pub(super) fn activity_height(days: i64) -> f32 {
+    heatmap_height(if days <= 7 { RangeKind::Days7 } else { RangeKind::Days30 })
 }
 
 fn card_frame(ui: &mut Ui, rect: Rect) -> egui::Painter {
     let p = ui.painter().clone();
-    p.rect_filled(rect, r(11.0), AN_CARD);
+    super::row::paint_rounded_h_gradient(&p, rect, r(11.), Color32::from_rgb(35, 25, 34), AN_CARD);
     p.rect_stroke(rect, r(11.0), Stroke::new(1.0, AN_BORDER), StrokeKind::Inside);
     p
 }
@@ -267,7 +249,7 @@ pub fn rail_card_height(range: RangeKind, most_count: usize, has_trakt: bool) ->
 }
 
 /// Content-driven Activity height. Standard calendar ranges share one
-/// compact height (heading + month labels + 7 rows + date labels);
+/// compact height (heading + 7 rows + date labels);
 /// Last 7 days uses a dedicated horizontal strip and is shorter.
 pub fn heatmap_height(range: RangeKind) -> f32 {
     match range {
@@ -295,79 +277,29 @@ pub fn tools_height(_has_trakt: bool) -> f32 {
     34.0 + 3.0 * 52.0 + 12.0
 }
 
-/// Immutable geometry computed from the available card width. Recomputed
-/// only when width/range/data-window changes (cheap pure math, no DB work).
+/// Columns cover whole Monday-aligned weeks. Short ranges use a single row.
 #[derive(Debug, Clone, Copy)]
 pub struct HeatPlan {
-    pub cell: f32,
-    pub gap: f32,
-    pub pitch: f32,
     pub cols: usize,
-    pub grid_w: f32,
-    pub grid_h: f32,
-    pub aggregated: bool,
-    /// Days per column when aggregated (7 = one week per column; larger
-    /// values bucket multiple weeks so long histories always fit).
+    pub pitch: f32,
     pub bucket_days: i64,
 }
 
-/// Plan calendar cells for `days` ending `today` inside `avail_w`
-/// (already excluding padding and the weekday gutter).
-/// - target cell 12-14px, gap 3.5px, minimum readable cell 9px
-/// - if the full daily calendar cannot fit at >=9px, aggregate into
-///   weekly buckets (labelled as such; never silently truncated daily data)
-pub fn plan_heatmap(days: i64, avail_w: f32, today: NaiveDate) -> HeatPlan {
-    if days <= 7 {
-        // Dedicated compact strip: cells stretch across the width.
-        let gap = 3.5;
-        let offset = (today - Duration::days(days - 1)).weekday().num_days_from_monday() as i64;
-        let cols = ((days + offset + 6) / 7).max(1) as usize;
-        let cell = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).clamp(9.0, 22.0);
-        let pitch = cell + gap;
-        return HeatPlan { cell, gap, pitch, cols, grid_w: pitch * cols as f32 - gap, grid_h: cell, aggregated: false, bucket_days: 1 };
-    }
-    let gap = 3.5;
-    let offset = (today - Duration::days(days - 1)).weekday().num_days_from_monday() as i64;
-    let cols = ((days + offset + 6) / 7) as usize;
-    let fit = (avail_w - gap * (cols as f32 - 1.0).max(0.0)) / cols.max(1) as f32;
-    if fit >= 9.0 {
-        let cell = fit.min(14.0);
-        let pitch = cell + gap;
-        HeatPlan { cell, gap, pitch, cols, grid_w: pitch * cols as f32 - gap, grid_h: pitch * 7.0 - gap, aggregated: false, bucket_days: 1 }
+pub fn plan_heatmap(days: i64, width: f32, today: NaiveDate) -> HeatPlan {
+    let days = days.max(1);
+    let (cols, bucket_days) = if days <= 7 {
+        (days, 1)
     } else {
-        // True time-bucketing: bucket_days grows until the column count
-        // fits at a readable >=9px cell. Data is never dropped — each
-        // column sums its whole bucket (tooltip shows the bucket range).
-        let weeks = ((days + offset + 6) / 7) as i64;
-        let max_cols = (((avail_w + gap) / (9.0 + gap)).floor() as i64).max(1);
-        let bucket_weeks = ((weeks + max_cols - 1) / max_cols).max(1);
-        let bucket_days = bucket_weeks * 7;
-        let cells = ((weeks + bucket_weeks - 1) / bucket_weeks).max(1) as usize;
-        let cell = (((avail_w - gap * (cells as f32 - 1.0)) / cells as f32).clamp(9.0, 14.0)).min(14.0);
-        let pitch = cell + gap;
-        HeatPlan { cell, gap, pitch, cols: cells, grid_w: pitch * cells as f32 - gap, grid_h: pitch * 7.0 - gap, aggregated: true, bucket_days }
-    }
+        let start = today - Duration::days(days - 1);
+        let offset = start.weekday().num_days_from_monday() as i64;
+        let weeks = (offset + days + 6) / 7;
+        let capacity = ((width + 3.) / 12.).floor().max(1.) as i64;
+        let group = (weeks + capacity - 1) / capacity;
+        ((weeks + group - 1) / group, group * 7)
+    };
+    HeatPlan { cols: cols as usize, pitch: (width + 3.) / cols as f32, bucket_days }
 }
 
-/// Collision-free label placement: measure each candidate, keep it only if
-/// it does not overlap the previous kept label (with a small gap).
-fn labels_fit(ui: &Ui, candidates: &[(f32, String)], font: &egui::FontId, right_edge: f32) -> Vec<(f32, String)> {
-    let mut kept: Vec<(f32, String)> = Vec::new();
-    let mut last_end = f32::NEG_INFINITY;
-    for (x, lab) in candidates {
-        let w = text_w(ui, lab, font);
-        if *x + w > right_edge + 1.0 { continue; }
-        if *x >= last_end + 6.0 {
-            kept.push((*x, lab.clone()));
-            last_end = *x + w;
-        }
-    }
-    kept
-}
-
-/// Monotone (Fritsch–Carlson) cubic interpolation through `values`.
-/// Shape-preserving: no overshoot beyond neighbouring data points, no negative
-/// values, flat segments stay flat. Returns sampled (x, value) pairs.
 fn monotone_samples(values: &[f32], x_of: impl Fn(usize) -> f32) -> Vec<egui::Pos2> {
     let n = values.len();
     if n == 0 {
@@ -430,18 +362,14 @@ pub fn render_analytics_panel(
     let inner_x = rect.min.x + pad;
     let inner_r = rect.max.x - pad;
     let today = Local::now().date_naive();
-    let days = range.days();
+    let days = activity_days(range, day_stats, today);
     let end = today;
-    // Heatmap renders at most one year of cells; longer ranges (All time)
-    // still cover every day in the chart/totals via day_stats.
-    let heat_days = days.min(365);
     let start = today - Duration::days(days - 1);
-    let heat_start = today - Duration::days(heat_days - 1);
 
     // =====================================================================
     // Shared top surface: Activity + separator + Watch Time
     // =====================================================================
-    let hm_h = heatmap_height(range);
+    let hm_h = activity_height(days);
     let wt_h = chart_height();
     let top_h = hm_h + wt_h;
     let top_rect = Rect::from_min_size(pos2(rect.min.x, rect.min.y), vec2(rect.width(), top_h));
@@ -461,238 +389,96 @@ pub fn render_analytics_panel(
         outcome = RailOutcome::SelectRange(sel);
     }
 
-    let grid_top = top_rect.min.y + 42.0;
-    let gutter = 27.0;
-    let grid_x0 = inner_x + gutter;
-    let is_week = range == RangeKind::Days7;
-    let render_days = plan_days(range, day_stats).max(1);
-    let plan = plan_heatmap(render_days, inner_r - grid_x0, today);
-    let cell = plan.cell;
-    let _gap = plan.gap;
-    let pitch_w = plan.pitch;
-    let pitch_y = plan.pitch;
-    let cols = plan.cols;
-    let grid_w = plan.grid_w;
-    let grid_h = plan.grid_h;
-    let avail_w = grid_w;
-    let heat_start_eff = if plan.aggregated { aggregated_start(range, day_stats, today) } else { heat_start };
-    let max_secs = day_stats
-        .values()
-        .filter(|st| st.date >= heat_start_eff && st.date <= end)
-        .map(|st| if plan.aggregated { st.watch_secs } else { st.watch_secs })
-        .max()
-        .unwrap_or(0);
-    let wf = font(10.0, false);
-    if is_week {
-        // Dedicated Last-7-days strip: one wide column per day, weekday on
-        // top, date below. No empty calendar grid.
-        let mut hover_tip_local: Option<HoverTip> = None;
-        let strip_top = grid_top + 2.0;
-        for i in 0..days.max(0) {
-            let d = today - Duration::days(days - 1 - i);
-            let cx = grid_x0 + i as f32 * pitch_w;
-            let cell_rect = Rect::from_min_size(pos2(cx, strip_top), vec2(cell, cell));
-            let secs = day_stats.get(&d).map(|st| st.watch_secs).unwrap_or(0);
-            let fill = heat_color(secs, max_secs.max(1));
-            let resp = ui.allocate_rect(cell_rect, Sense::click());
-            p.rect_filled(cell_rect, r(3.0), fill);
-            draw_week_cell(&p, cell_rect, d);
-            let is_sel = selected_day == Some(d);
-            let is_drag = resp.hovered();
-            if is_sel {
-                p.rect_stroke(cell_rect.expand(1.5), r(4.0), Stroke::new(2.0, TEXT), StrokeKind::Outside);
-            } else if is_drag {
-                p.rect_stroke(cell_rect.expand(1.0), r(4.0), Stroke::new(1.5, MUTED), StrokeKind::Outside);
-            }
-            if is_drag {
-                let sess = day_stats.get(&d).map(|st| st.session_count).unwrap_or(0);
-                hover_tip_local = Some(HoverTip {
-                    rect: cell_rect,
-                    title: d.format("%a %d %b %Y").to_string(),
-                    lines: vec![
-                        format!("Watch time  {}", format_duration_short(secs)),
-                        format!("Sessions  {sess}"),
-                    ],
-                    anchor_top: true,
-                });
-            }
-            if resp.clicked() {
-                outcome = RailOutcome::ToggleDay(d);
-            }
-            // weekday + date labels under each cell
-            let ccx = cx + cell * 0.5;
-            p.text(pos2(ccx, strip_top + cell + 10.0), Align2::CENTER_CENTER, d.format("%a").to_string(), wf.clone(), MUTED);
-            p.text(pos2(ccx, strip_top + cell + 24.0), Align2::CENTER_CENTER, d.format("%d %b").to_string(), wf.clone(), MUTED);
-        }
-        if let Some(tip) = &hover_tip_local {
-            paint_tooltip(ui, &tip, top_rect);
-        }
-    } else {
-        for (row, label) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].iter().enumerate() {
-            let cy = grid_top + row as f32 * pitch_y + cell * 0.5;
-            p.text(pos2(inner_x, cy), Align2::LEFT_CENTER, label, wf.clone(), MUTED);
-        }
-        let mut month_candidates: Vec<(f32, String)> = Vec::new();
-        let offset = heat_start_eff.weekday().num_days_from_monday() as i64;
-        let first_monday = heat_start_eff - Duration::days(offset);
-        let mut last_month: Option<u32> = None;
-        for col in 0..cols {
-            let col_mon = first_monday + Duration::days(col as i64 * 7);
-            for wd in 0..7i64 {
-                let d = col_mon + Duration::days(wd);
-                if d < heat_start_eff || d > end { continue; }
-                if last_month != Some(d.month()) {
-                    last_month = Some(d.month());
-                    month_candidates.push((grid_x0 + col as f32 * pitch_w, d.format("%b").to_string()));
-                }
-                break;
-            }
-        }
-        for (lx, lab) in labels_fit(ui, &month_candidates, &wf, inner_r) {
-            p.text(pos2(lx, grid_top - 9.0), Align2::LEFT_CENTER, &lab, wf.clone(), MUTED);
-        }
-        if plan.aggregated {
-            p.text(pos2(inner_r, grid_top - 9.0), Align2::RIGHT_CENTER, if plan.bucket_days > 7 { "aggregated" } else { "weekly" }, wf.clone(), MUTED);
-        }
-        let mut hover_tip: Option<HoverTip> = None;
-        let grid_rect = Rect::from_min_max(
-            pos2(grid_x0, grid_top),
-            pos2(grid_x0 + pitch_w * cols as f32, grid_top + grid_h),
-        );
-        let _grid_resp = ui.allocate_rect(grid_rect, Sense::hover());
-        let pointer = ui.input(|i| i.pointer.hover_pos());
-        let mut drag_day: Option<NaiveDate> = None;
-        if let Some(pos) = pointer {
-            if grid_rect.contains(pos) {
-                let col = (((pos.x - grid_x0) / pitch_w).floor() as i64).clamp(0, cols as i64 - 1) as usize;
-                let row = (((pos.y - grid_top) / pitch_y).floor() as i64).clamp(0, 6) as usize;
-                let d = if plan.aggregated {
-                    heat_start_eff + Duration::days((col as i64) * plan.bucket_days + row as i64)
-                } else {
-                    first_monday + Duration::days((col as i64) * 7 + row as i64)
-                };
-                if d >= heat_start_eff && d <= end {
-                    drag_day = Some(d);
-                }
-            }
-        }
-        let dragging = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
-        // Aggregated columns run vertically by weekday WITHIN each bucket:
-        // column c covers bucket_days starting at bucket_start(c), row wd
-        // is bucket_start + wd*7 .. +6d summed per weekday strip. Simpler and
-        // honest: each cell sums its 7-day weekday strip inside the bucket.
-        let bucket_start = |col: usize| -> NaiveDate {
-            heat_start_eff + Duration::days((col as i64) * plan.bucket_days)
-        };
-        let cell_secs = |col: usize, wd: usize| -> (u32, u32) {
-            if plan.aggregated {
-                let mut secs = 0u32;
-                let mut sess = 0u32;
-                let mut d = bucket_start(col) + Duration::days(wd as i64);
-                while d < bucket_start(col) + Duration::days(plan.bucket_days) {
-                    if d <= end {
-                        if let Some(st) = day_stats.get(&d) {
-                            secs = secs.saturating_add(st.watch_secs);
-                            sess = sess.saturating_add(st.session_count);
-                        }
+    let strip = days <= 7;
+    let grid_x = inner_x + if strip { 0. } else { 29. };
+    let grid_y = top_rect.top() + if strip { 38. } else { 40. };
+    let plan = plan_heatmap(days, inner_r - grid_x, today);
+    let origin = if strip { start } else { start - Duration::days(start.weekday().num_days_from_monday() as i64) };
+    let rows = if strip { 1 } else { 7 };
+    let mut cells = Vec::with_capacity(plan.cols * rows);
+    let mut peak = 1;
+    for col in 0..plan.cols {
+        for row in 0..rows {
+            let first = origin + Duration::days(col as i64 * plan.bucket_days + row as i64);
+            let mut date = first;
+            let mut secs = 0u32;
+            let mut sessions = 0u32;
+            let mut dates = Vec::new();
+            while date <= end && (date - first).num_days() < plan.bucket_days {
+                if date >= start {
+                    dates.push(date);
+                    if let Some(stat) = day_stats.get(&date) {
+                        secs = secs.saturating_add(stat.watch_secs);
+                        sessions = sessions.saturating_add(stat.session_count);
                     }
-                    d = d + Duration::days(7);
                 }
-                (secs, sess)
-            } else {
-                let d = first_monday + Duration::days((col as i64) * 7 + wd as i64);
-                (
-                    day_stats.get(&d).map(|st| st.watch_secs).unwrap_or(0),
-                    day_stats.get(&d).map(|st| st.session_count).unwrap_or(0),
-                )
+                date += Duration::days(7);
             }
-        };
-        let agg_max = if plan.aggregated {
-            let mut m = 1u32;
-            for col in 0..cols {
-                for wd in 0..7usize { m = m.max(cell_secs(col, wd).0); }
-            }
-            m
-        } else { max_secs.max(1) };
-        for col in 0..cols {
-            for wd in 0..7usize {
-                let d = if plan.aggregated {
-                    bucket_start(col) + Duration::days(wd as i64)
-                } else {
-                    first_monday + Duration::days((col as i64) * 7 + wd as i64)
-                };
-                if !plan.aggregated && (d < heat_start_eff || d > end) { continue; }
-                if plan.aggregated && d > end { continue; }
-                let cx = grid_x0 + col as f32 * pitch_w;
-                let cy = grid_top + wd as f32 * pitch_y;
-                let cell_rect = Rect::from_min_size(pos2(cx, cy), vec2(cell, cell));
-                let (secs, sess) = cell_secs(col, wd);
-                p.rect_filled(cell_rect, r(2.5), heat_color(secs, agg_max));
-                let is_drag = drag_day == Some(d);
-                let is_sel = selected_day == Some(d);
-                if is_sel {
-                    p.rect_stroke(cell_rect.expand(1.0), r(3.0), Stroke::new(2.0, TEXT), StrokeKind::Outside);
-                } else if is_drag {
-                    p.rect_stroke(cell_rect.expand(1.0), r(3.0), Stroke::new(1.5, MUTED), StrokeKind::Outside);
-                }
-                if is_drag && !dragging {
-                    hover_tip = Some(HoverTip {
-                        rect: cell_rect,
-                        title: if plan.aggregated {
-                            let a = bucket_start(col);
-                            let b = (a + Duration::days(plan.bucket_days - 1)).min(end);
-                            if plan.bucket_days <= 7 {
-                                format!("{} – {}", a.format("%d %b %Y"), b.format("%d %b %Y"))
-                            } else {
-                                format!("{} – {} (weekly)", a.format("%d %b %Y"), b.format("%d %b %Y"))
-                            }
-                        } else {
-                            d.format("%a %d %b %Y").to_string()
-                        },
-                        lines: vec![
-                            format!("Watch time  {}", format_duration_short(secs)),
-                            format!("Sessions  {sess}"),
-                        ],
-                        anchor_top: true,
-                    });
-                }
+            if !dates.is_empty() {
+                peak = peak.max(secs);
+                cells.push((col, row, dates, secs, sessions));
             }
         }
-        if dragging {
-            if let Some(d) = drag_day {
-                outcome = RailOutcome::ToggleDay(d);
-            }
+    }
+
+    let small = font(10., false);
+    if !strip {
+        for (row, day) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].iter().enumerate() {
+            p.text(pos2(inner_x, grid_y + 7. + row as f32 * 17.), Align2::LEFT_CENTER, day, small.clone(), MUTED);
         }
-        // Date anchors: collision-checked (month transitions + endpoints
-        // preferred). Never draw every week and rely on clipping.
-        let marker_y = grid_top + grid_h + 10.0;
-        let mf = font(10.0, false);
-        let mut date_candidates: Vec<(f32, String)> = Vec::new();
-        let mut prev_month: Option<u32> = None;
-        for col in 0..cols {
-            let mon = first_monday + Duration::days(col as i64 * 7);
-            let anchor = if mon < heat_start_eff { heat_start_eff } else { mon };
-            if anchor > end { continue; }
-            let is_month_start = prev_month != Some(anchor.month()) && anchor.day() <= 7;
-            let is_endpoint = col == 0 || col + 1 == cols;
-            if is_month_start || is_endpoint {
-                date_candidates.push((grid_x0 + col as f32 * pitch_w, anchor.format("%d %b").to_string()));
-            }
-            prev_month = Some(anchor.month());
+        let y = grid_y + 132.;
+        let left = p.text(pos2(grid_x, y), Align2::LEFT_CENTER, start.format("%d %b %y").to_string(), small.clone(), MUTED);
+        let right = p.text(pos2(inner_r, y), Align2::RIGHT_CENTER, end.format("%d %b %y").to_string(), small.clone(), MUTED);
+        let weeks = plan.bucket_days / 7;
+        let label = if weeks > 1 { format!("{weeks} wk / col") } else { "Weekly".to_owned() };
+        if text_w(ui, &label, &small) + 12. <= right.left() - left.right() {
+            p.text(pos2((left.right() + right.left()) * 0.5, y), Align2::CENTER_CENTER, label, small.clone(), MUTED);
         }
-        if date_candidates.is_empty() {
-            date_candidates.push((grid_x0, heat_start_eff.format("%d %b").to_string()));
-            date_candidates.push((grid_x0 + (avail_w - 1.0).max(0.0), end.format("%d %b").to_string()));
+    }
+    let mut tip = None;
+    for (col, row, dates, secs, sessions) in cells {
+        let day = dates[0];
+        let x = grid_x + col as f32 * plan.pitch;
+        let y = grid_y + row as f32 * 17.;
+        let tile = Rect::from_min_size(pos2(x, y), vec2(plan.pitch - 3., if strip { 64. } else { 14. }));
+        let single = dates.len() == 1;
+        let resp = ui.interact(tile, ui.id().with(("history_activity", day)), if single { Sense::click() } else { Sense::hover() });
+        let fill = heat_color(secs, peak);
+        if strip {
+            let shade = super::row::lerp_color(AN_CARD, fill, 0.48);
+            super::row::paint_rounded_h_gradient(&p, tile, r(7.), shade, fill);
+        } else {
+            p.rect_filled(tile, r(3.), fill);
         }
-        let kept = labels_fit(ui, &date_candidates, &mf, inner_r);
-        for (i, (mx, lab)) in kept.iter().enumerate() {
-            let align = if i == 0 { Align2::LEFT_CENTER } else if i + 1 == kept.len() { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
-            let px = if matches!(align, Align2::RIGHT_CENTER) { *mx + text_w(ui, lab, &mf) } else { *mx };
-            p.text(pos2(px, marker_y), align, lab, mf.clone(), MUTED);
+        if days == 1 {
+            let left = x + 13.;
+            p.text(pos2(left, y + 21.), Align2::LEFT_CENTER, day.format("%a, %d %b %Y").to_string(),
+                font(13., true), TEXT);
+            let label = if sessions == 1 { "1 session".to_owned() } else { format!("{sessions} sessions") };
+            p.text(pos2(left, y + 43.), Align2::LEFT_CENTER, label, font(11., false), TEXT);
+            p.text(pos2(tile.right() - 13., tile.center().y), Align2::RIGHT_CENTER,
+                format_duration_short(secs), font(18., true), TEXT);
+        } else if strip {
+            let cx = tile.center().x;
+            let color = if secs > 0 { Color32::WHITE } else { MUTED };
+            p.text(pos2(cx, y + 13.), Align2::CENTER_CENTER, day.format("%a").to_string(), small.clone(), color);
+            p.text(pos2(cx, y + 32.), Align2::CENTER_CENTER, day.format("%d").to_string(), font(16., true), TEXT);
+            p.text(pos2(cx, y + 51.), Align2::CENTER_CENTER, day.format("%b").to_string(), small.clone(), color);
         }
-        if let Some(tip) = &hover_tip {
-            paint_tooltip(ui, &tip, top_rect);
+        let selected = selected_day.is_some_and(|d| dates.contains(&d));
+        if selected || resp.hovered() {
+            p.rect_stroke(tile, r(if strip { 7. } else { 3. }), Stroke::new(if selected { 2. } else { 1. }, TEXT), StrokeKind::Inside);
         }
+        if resp.hovered() {
+            if single { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+            let title = if single { day.format("%a %d %b %Y").to_string() } else {
+                format!("{}s · {} – {}", day.format("%a"), day.format("%d %b %y"), dates.last().unwrap().format("%d %b %y"))
+            };
+            tip = Some(HoverTip { rect: tile, title, lines: vec![
+                format!("Watch time  {}", format_duration_short(secs)), format!("Sessions  {sessions}")
+            ], anchor_top: row > 3 });
+        }
+        if single && resp.clicked() { outcome = RailOutcome::ToggleDay(day); }
     }
 
     // ----- Separator between Activity and Watch Time -----
@@ -736,7 +522,13 @@ pub fn render_analytics_panel(
         font(25.0, true),
         TEXT,
     );
-    let (dtxt, dcol) = if show_delta { delta_label(cur_secs, prev_secs) } else { (format!("since {}", aggregated_start(range, day_stats, today).format("%b %Y")), MUTED) };
+    let (dtxt, dcol) = if show_delta {
+        delta_label(cur_secs, prev_secs)
+    } else if day_stats.is_empty() {
+        ("No activity yet".to_owned(), MUTED)
+    } else {
+        (format!("Since {}", start.format("%d %b %Y")), MUTED)
+    };
     if !dtxt.is_empty() {
         p.text(
             pos2(inner_x, wt_top + 66.0),
@@ -751,9 +543,8 @@ pub fn render_analytics_panel(
     // time" stays renderable. Values are accumulated watch seconds (already
     // seek/replay-safe in the snapshot builder) — never playback position.
     let chart_w = (inner_r - inner_x).max(1.0);
-    let span_days = if range == RangeKind::AllTime { plan_days(range, day_stats).max(1) } else { days };
     let target_points = (chart_w / 5.0).ceil().max(7.0) as i64;
-    let bucket: i64 = if span_days <= target_points { 1 } else { ((span_days + target_points - 1) / target_points).max(1) };
+    let bucket: i64 = if days <= target_points { 1 } else { ((days + target_points - 1) / target_points).max(1) };
     let mut points: Vec<(NaiveDate, u32)> = Vec::new();
     {
         let mut d = start;
@@ -777,7 +568,7 @@ pub fn render_analytics_panel(
     let n = points.len();
     let x_of = |i: usize| -> f32 {
         if n <= 1 {
-            inner_x
+            (inner_x + inner_r) * 0.5
         } else {
             inner_x + (i as f32 / (n - 1) as f32) * (inner_r - inner_x)
         }
@@ -816,6 +607,13 @@ pub fn render_analytics_panel(
         p.with_clip_rect(wt_rect.intersect(clip).intersect(chart_clip)).add(egui::Shape::mesh(mesh));
         p.add(egui::Shape::line(line_pts.clone(), Stroke::new(2.2, ACCENT)));
     }
+
+    if n == 1 && points[0].1 > 0 {
+        let center = x_of(0);
+        let bar = Rect::from_min_max(pos2(center - 17., y_of(values[0])), pos2(center + 17., chart_bot));
+        super::row::paint_rounded_v_gradient(&p, bar, r(5.), ACCENT, HEAT_MEDIUM);
+    }
+    if let Some(tip) = tip { paint_tooltip(ui, &tip, top_rect); }
 
     // Hover: nearest data point, subtle guide + dot + compact tooltip.
     let chart_rect = Rect::from_min_max(pos2(inner_x, chart_top), pos2(inner_r, chart_bot));
@@ -988,9 +786,7 @@ enum ToolKind {
 }
 
 fn draw_chev_right(p: &egui::Painter, c: egui::Pos2) {
-    let st = Stroke::new(1.7, MUTED);
-    p.line_segment([pos2(c.x - 3.0, c.y - 5.0), pos2(c.x + 3.0, c.y)], st);
-    p.line_segment([pos2(c.x + 3.0, c.y), pos2(c.x - 3.0, c.y + 5.0)], st);
+    crate::icons::paint_asset(p, Rect::from_center_size(c, vec2(18., 18.)), "caret-right", MUTED);
 }
 
 fn draw_tool_icon(p: &egui::Painter, c: egui::Pos2, kind: ToolKind) {
@@ -1002,21 +798,8 @@ fn draw_tool_icon(p: &egui::Painter, c: egui::Pos2, kind: ToolKind) {
             p.line_segment([pos2(c.x + 3.5, c.y + 0.5), pos2(c.x, c.y + 5.0)], s);
             p.line_segment([pos2(c.x - 6.0, c.y + 7.0), pos2(c.x + 6.0, c.y + 7.0)], s);
         }
-        ToolKind::Clear => {
-            p.line_segment([pos2(c.x - 5.0, c.y - 4.0), pos2(c.x + 5.0, c.y - 4.0)], s);
-            p.line_segment([pos2(c.x - 3.5, c.y - 4.0), pos2(c.x - 2.5, c.y + 7.0)], s);
-            p.line_segment([pos2(c.x + 3.5, c.y - 4.0), pos2(c.x + 2.5, c.y + 7.0)], s);
-            p.line_segment([pos2(c.x - 2.5, c.y + 7.0), pos2(c.x + 2.5, c.y + 7.0)], s);
-            p.line_segment([pos2(c.x, c.y - 7.0), pos2(c.x, c.y - 4.0)], s);
-        }
-        ToolKind::Sync => {
-            p.line_segment([pos2(c.x - 6.0, c.y - 2.0), pos2(c.x + 2.0, c.y - 2.0)], s);
-            p.line_segment([pos2(c.x - 2.0, c.y - 5.5), pos2(c.x + 2.0, c.y - 2.0)], s);
-            p.line_segment([pos2(c.x - 2.0, c.y + 1.5), pos2(c.x + 2.0, c.y - 2.0)], s);
-            p.line_segment([pos2(c.x + 6.0, c.y + 2.0), pos2(c.x - 2.0, c.y + 2.0)], s);
-            p.line_segment([pos2(c.x + 2.0, c.y + 5.5), pos2(c.x - 2.0, c.y + 2.0)], s);
-            p.line_segment([pos2(c.x + 2.0, c.y - 1.5), pos2(c.x - 2.0, c.y + 2.0)], s);
-        }
+        ToolKind::Clear => { crate::icons::paint_asset(p, Rect::from_center_size(c, vec2(19., 19.)), "trash", MUTED); }
+        ToolKind::Sync => { crate::icons::paint_asset(p, Rect::from_center_size(c, vec2(19., 19.)), "arrows-clockwise", MUTED); }
     }
 }
 
@@ -1054,8 +837,7 @@ fn paint_small_thumb(ui: &mut Ui, textures: &mut LruTextureCache, rect: Rect, m:
         // Dark neutral fallback — never a bright placeholder.
         p.rect_filled(rect, r(5.0), Color32::from_rgb(0x1E, 0x1E, 0x22));
         p.rect_stroke(rect, r(5.0), Stroke::new(1.0, AN_BORDER), StrokeKind::Inside);
-        let initial = m.title.chars().find(|c| c.is_alphanumeric()).unwrap_or('?').to_string();
-        p.text(rect.center(), Align2::CENTER_CENTER, initial, font(13.0, true), Color32::from_white_alpha(110));
+        crate::icons::paint_asset(&p, Rect::from_center_size(rect.center(), vec2(21., 21.)), "image", MUTED);
     }
 }
 
@@ -1086,6 +868,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn activity_fits_and_covers_each_date_window() {
+        for offset in 0..7 {
+            let today = NaiveDate::from_ymd_opt(2026, 12, 14 + offset).unwrap();
+            for days in [1, 7, 8, 30, 90, 365, 4000] {
+                let plan = plan_heatmap(days, 249., today);
+                let start = today - Duration::days(days - 1);
+                let lead = if days <= 7 { 0 } else { start.weekday().num_days_from_monday() as i64 };
+                assert!(plan.cols as i64 * plan.bucket_days >= days + lead);
+                assert!((plan.pitch * plan.cols as f32 - 252.).abs() < 0.001);
+                assert!(plan.pitch >= 12.);
+                if days <= 7 { assert_eq!(plan.cols, days as usize); }
+            }
+        }
+    }
+
+    #[test]
+    fn activity_labels_stay_inside_their_section() {
+        let ctx = egui::Context::default();
+        let mut textures = LruTextureCache::new();
+        let today = Local::now().date_naive();
+        for range in RangeKind::all() {
+            for span in [1, 7, 30, 365, 1460] {
+                let date = today - Duration::days(span - 1);
+                let stats = HashMap::from([(date, HistoryDayStat { date, watch_secs: 800, session_count: 1 })]);
+                let height = activity_height(activity_days(range, &stats, today));
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(300., 950.))),
+                    ..Default::default()
+                }, |ui| {
+                    render_analytics_panel(ui, &mut textures, ui.max_rect(), &stats, &[], range, None, false, 1.);
+                });
+                output.textures_delta.clear();
+                let mut labels = Vec::new();
+                for shape in output.shapes {
+                    if let egui::Shape::Text(text) = shape.shape {
+                        if text.pos.y >= height { continue; }
+                        let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                        assert!(bounds.bottom() < height && bounds.left() >= 0. && bounds.right() <= 300.);
+                        assert!(labels.iter().all(|prev: &Rect| !prev.intersects(bounds)),
+                            "{range:?}, {span} days: {}", text.galley.text());
+                        labels.push(bounds);
+                    }
+                }
+                assert!(labels.len() >= 5);
+            }
+        }
+    }
+
+    #[test]
     fn delta_label_handles_zero_previous() {
         assert_eq!(delta_label(0, 0).0, "");
         assert_eq!(delta_label(600, 0).0, "↑ New vs previous period");
@@ -1112,8 +943,8 @@ mod tests {
 
     #[test]
     fn most_height_caps_at_three_rows() {
-        assert_eq!(most_height(0), 68.0);
-        assert_eq!(most_height(1), 36.0 + 38.0 + 12.0);
+        assert_eq!(most_height(0), 72.0);
+        assert_eq!(most_height(1), 36.0 + 44.0 + 12.0);
         assert_eq!(most_height(5), most_height(3));
     }
 }

@@ -1,12 +1,5 @@
-//! Lightweight muted preview player used for the Home hero "trailer".
-//!
-//! This is a second, much smaller libmpv instance than the main
-//! [`crate::service::PlayerService`]: no audio device is opened
-//! (`--audio=no` + muted), subtitles are off, hardware decoding is
-//! best-effort, and playback loops between an A-B window starting at the
-//! caller's resume position (Netflix-billboard style). The main player
-//! is never touched, so clicking Watch can hand off to it at the exact
-//! saved position while this preview is simply stopped.
+//! Independent Home playback from the saved position. The preview never
+//! advances the main player's watch history or changes system volume.
 
 use libmpv2::{events::Event, Mpv};
 #[allow(unused_imports)]
@@ -96,19 +89,12 @@ struct PreviewCore {
     render_context: Option<NonNull<mpv_sys::mpv_render_context>>,
     /// (path, start_secs) currently loaded, if any.
     active: Option<(PathBuf, f64)>,
-    /// A-B loop window (absolute seconds). `loop_b == f64::INFINITY` is
-    /// normalized by `play()` to `min(start + 30s, duration - 2s)`.
-    loop_a: f64,
-    loop_b: f64,
-    duration_secs: f64,
     pending_seek: Option<f64>,
+    ready: bool,
     /// User pause pressed on the hero: keep the file loaded (poster
     /// stays, first frame frozen once rendered) but hold mpv paused
     /// instead of treating "playing=false" as "unload everything".
     paused: bool,
-    /// Mute toggle mirroring the hero speaker button. The preview
-    /// normally runs with `--audio=no`, so this is a UI-state mirror;
-    /// kept here so a future audio-enabled preview honours it.
     muted: bool,
 }
 
@@ -125,7 +111,7 @@ impl HeroPreviewService {
             init.set_option("vo", "libmpv")?;
             init.set_option("terminal", false)?;
             init.set_option("keep-open", "yes")?;
-            init.set_option("audio", "no")?;
+            init.set_option("aid", "auto")?;
             init.set_option("mute", "yes")?;
             init.set_option("sub-auto", "no")?;
             init.set_option("sid", "no")?;
@@ -147,9 +133,7 @@ impl HeroPreviewService {
             mpv,
             render_context: None,
             active: None,
-            loop_a: 0.0,
-            loop_b: 0.0,
-            duration_secs: 0.0,
+            ready: false,
             pending_seek: None,
             paused: false,
             muted: true,
@@ -164,17 +148,13 @@ impl HeroPreviewService {
         self.bridge.clone()
     }
 
-    /// Start (or keep) the muted loop for `path` beginning at
-    /// `start_secs`. No-op if the same path is already loaded within
-    /// ~2s of the requested start. Looping window is
-    /// `[start, start + 30s]` clamped to the media duration once known.
+    /// Repeated requests for the same saved position continue playback.
     pub fn play(&self, path: &Path, start_secs: f64) {
         let mut core = self.core.lock();
         let start = start_secs.max(0.0);
         if let Some((active_path, active_start)) = &core.active {
             if active_path == path && (active_start - start).abs() < 2.0 {
-                // Already looping this title from (about) this point.
-                let _ = core.pump();
+                core.pump();
                 return;
             }
         }
@@ -187,18 +167,18 @@ impl HeroPreviewService {
         // End the `mpv` borrow before mutating `core`: set up the render
         // context and bookkeeping first, then re-borrow for the commands.
         core.ensure_render_context();
+        if core.render_context.is_none() { return; }
         core.active = Some((path.to_path_buf(), start));
-        core.loop_a = start;
-        core.loop_b = start + 30.0;
-        core.duration_secs = 0.0;
+        core.ready = false;
         core.pending_seek = Some(start);
+        let muted = core.muted;
         let Some(mpv) = core.mpv.as_mut() else {
             return;
         };
         let _ = mpv.set_property("vo", "libmpv");
         let _ = mpv.set_property("vid", "auto");
-        let _ = mpv.set_property("aid", "no");
-        let _ = mpv.set_property("mute", true);
+        let _ = mpv.set_property("aid", "auto");
+        let _ = mpv.set_property("mute", muted);
         let _ = mpv.set_property("pause", true);
         let _ = mpv.command("loadfile", &[&path.to_string_lossy(), "replace"]);
         core.pump();
@@ -215,7 +195,8 @@ impl HeroPreviewService {
         }
         core.active = None;
         core.paused = false;
-        core.duration_secs = 0.0;
+        core.pending_seek = None;
+        core.ready = false;
     }
 
     /// Hold the loaded preview paused (hero pause button) without
@@ -223,17 +204,17 @@ impl HeroPreviewService {
     /// frame stays on screen underneath.
     pub fn set_paused(&self, paused: bool) {
         let mut core = self.core.lock();
+        if core.paused == paused { return; }
         core.paused = paused;
+        if core.pending_seek.is_some() { return; }
         if let Some(mpv) = core.mpv.as_mut() {
             let _ = mpv.set_property("pause", paused);
         }
     }
 
-    /// Mirror the hero mute toggle. The preview runs with `--audio=no`,
-    /// so this is recorded state today; applied to the `mute` property
-    /// so enabling audio later keeps the user's choice.
     pub fn set_muted(&self, muted: bool) {
         let mut core = self.core.lock();
+        if core.muted == muted { return; }
         core.muted = muted;
         if let Some(mpv) = core.mpv.as_mut() {
             let _ = mpv.set_property("mute", muted);
@@ -248,7 +229,7 @@ impl HeroPreviewService {
             .is_some_and(|(p, _)| p == path)
     }
 
-    /// Drain mpv events (FileLoaded -> seek + unpause, loop enforcement).
+    /// Drain load and restart events.
     /// Call once per UI frame while the hero is on screen.
     pub fn pump(&self) {
         let mut core = self.core.lock();
@@ -258,55 +239,18 @@ impl HeroPreviewService {
 
 impl PreviewCore {
     fn pump(&mut self) {
-        // `loop {}` bodies borrow `mpv` and `self` fields at the same time;
-        // work on a raw handle split so the compiler can see they don't alias.
         let Some(mpv) = self.mpv.as_mut() else { return };
-        let mpv_ptr: *mut Mpv = mpv;
-        let mut pending_duration = false;
-        loop {
-            match unsafe { &mut *mpv_ptr }.wait_event(0.0) {
-                Some(Ok(Event::FileLoaded)) => {
-                    let start = self.pending_seek.take().unwrap_or(self.loop_a);
-                    if start > 0.0 {
-                        let _ = mpv.command(
-                            "seek",
-                            &[&start.to_string(), "absolute+exact"],
-                        );
+        while let Some(Ok(event)) = mpv.wait_event(0.0) {
+            match event {
+                Event::FileLoaded => {
+                    let Some(start) = self.pending_seek.take() else { continue };
+                    if start > 0. {
+                        let _ = mpv.command("seek", &[&start.to_string(), "absolute+exact"]);
                     }
-                    pending_duration = true;
-                    // Respect a hero pause pressed while loading.
                     let _ = mpv.set_property("pause", self.paused);
                 }
-                Some(Ok(Event::EndFile(_))) => {
-                    // ab-loop should prevent this, but if the window was
-                    // clamped wrong, restart from A instead of stalling
-                    // on the last frame.
-                    let a = self.loop_a;
-                    let _ = mpv.command(
-                        "seek",
-                        &[&a.to_string(), "absolute+exact"],
-                    );
-                    let _ = mpv.set_property("pause", self.paused);
-                }
-                Some(Ok(_)) => {}
-                Some(Err(_)) | None => break,
-            }
-        }
-        // Keep the duration estimate fresh so a late-loaded file still
-        // gets its loop clamped. Query after the event loop drains so the
-        // `mpv` reference is free and `self` fields can be written.
-        let _ = pending_duration;
-        if self.duration_secs <= 0.0 || pending_duration {
-            if let Ok(dur) = mpv.get_property::<f64>("duration") {
-                if dur > 0.0 {
-                    self.duration_secs = dur;
-                    let b = (self.loop_a + 30.0).min((dur - 2.0).max(self.loop_a + 1.0));
-                    if (b - self.loop_b).abs() > 0.01 || pending_duration {
-                        self.loop_b = b;
-                        let _ = mpv.set_property("ab-loop-a", self.loop_a);
-                        let _ = mpv.set_property("ab-loop-b", self.loop_b);
-                    }
-                }
+                Event::PlaybackRestart if self.pending_seek.is_none() => self.ready = true,
+                _ => {}
             }
         }
     }
@@ -409,8 +353,19 @@ impl PreviewCore {
 }
 
 impl PreviewBridge {
-    pub fn render_frame(&self, fbo: i32, width: i32, height: i32) -> Result<(), String> {
-        self.core.lock().render_frame(fbo, width, height)
+    pub fn ready_for(&self, path: &Path) -> bool {
+        let core = self.core.lock();
+        core.ready && core.active.as_ref().is_some_and(|(p, _)| p == path)
+    }
+
+    pub fn render_frame(&self, fbo: i32, width: i32, height: i32) -> Result<bool, String> {
+        let mut core = self.core.lock();
+        if core.active.is_none() || core.render_context.is_none() {
+            return Ok(false);
+        }
+        // Drive mpv while loading too. Only present frames after the resume seek.
+        core.render_frame(fbo, width, height)?;
+        Ok(core.ready)
     }
 }
 
@@ -421,6 +376,23 @@ impl Drop for PreviewCore {
         }
         if let Some(mpv) = self.mpv.take() {
             let _ = mpv.command("quit", &[]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_audio_uses_the_mpv_mute_control() {
+        let preview = HeroPreviewService::spawn();
+        for muted in [false, true] {
+            preview.set_muted(muted);
+            let core = preview.core.lock();
+            let mpv = core.mpv.as_ref().expect("preview mpv initialized");
+            assert_eq!(mpv.get_property::<bool>("mute").unwrap(), muted);
+            assert_eq!(mpv.get_property::<String>("aid").unwrap(), "auto");
         }
     }
 }
