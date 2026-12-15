@@ -2345,6 +2345,7 @@ mod tests {
     fn headless_playlist_detail_renders_empty_and_populated_states() {
         let now = Utc::now();
         let items = vec![MediaItem {
+            peer_metadata: None,
             id: "vid1".into(),
             file_path: "F:/Movies/Test.mkv".into(),
             title: "Test Movie".into(),
@@ -2411,6 +2412,7 @@ mod tests {
     fn headless_add_to_playlist_modal_renders_across_themes() {
         let now = Utc::now();
         let items = vec![MediaItem {
+            peer_metadata: None,
             id: "vid1".into(),
             file_path: "F:/Shows/Trinity.S01E07.2160p.mkv".into(),
             title: "Trinity".into(),

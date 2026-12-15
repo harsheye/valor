@@ -8,7 +8,10 @@ pub enum Choice {
 pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
     let s = raw.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|key| s.contains(key));
-    if has(&["401", "403", "val-102", "handshake", "unauthorized"]) {
+    if has(&["render context", "render callback", "val-112"]) {
+        ("VAL-112", "Video output couldn’t start",
+         "Valor couldn’t initialize the graphics renderer. Return to the library and restart Valor. Changing stream quality won’t fix this error.")
+    } else if has(&["401", "403", "val-102", "handshake", "unauthorized"]) {
         (
             "VAL-102",
             "Access denied",
@@ -61,6 +64,8 @@ pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
         )
     } else if has(&[
         "val-101",
+        "server is reachable",
+        "network error",
         "unreachable",
         "connection refused",
         "offline",
@@ -93,6 +98,14 @@ pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
 }
 
 pub fn show(ctx: &Context, raw: &str, clipboard: bool) -> Option<Choice> {
+    dialog(ctx, raw, clipboard, true)
+}
+
+pub fn terminal(ctx: &Context, raw: &str) -> Option<Choice> {
+    dialog(ctx, raw, false, false)
+}
+
+fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool) -> Option<Choice> {
     let (code, title, help) = explain(raw);
     let mut choice = None;
     let accent = Color32::from_rgb(250, 154, 82);
@@ -123,7 +136,7 @@ pub fn show(ctx: &Context, raw: &str, clipboard: bool) -> Option<Choice> {
             ui.label(RichText::new(help).size(14.).color(Color32::from_gray(205)));
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
-                if ui
+                if retry && ui
                     .add(
                         Button::new(
                             RichText::new(if clipboard { "Paste again" } else { "Retry" })
@@ -158,6 +171,7 @@ pub fn show(ctx: &Context, raw: &str, clipboard: bool) -> Option<Choice> {
 
 #[test]
 fn mpv_codes_have_actionable_messages() {
+    assert_eq!(explain("Could not initialize video render context (mpv error -18)").0, "VAL-112");
     assert_eq!(explain("Raw(-17)").0, "VAL-105");
     assert_eq!(explain("HTTP 403").0, "VAL-102");
     assert_eq!(explain("Raw(-15)").0, "VAL-109");

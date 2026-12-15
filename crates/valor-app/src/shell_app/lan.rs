@@ -4,6 +4,116 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use valor_core::settings::MediaServerConfig;
 use valor_ui::shell_state::ServerMediaItem;
+use valor_ui::shell_state::{DiscoveredValorPeer, ShellState, NavItem};
+
+#[derive(Default)]
+pub(super) struct PeerPrompts {
+    auth: std::collections::VecDeque<String>,
+    seen: HashSet<String>,
+    pending: std::collections::VecDeque<DiscoveredValorPeer>,
+}
+
+fn saved_peer(p: &DiscoveredValorPeer, saved: &[MediaServerConfig]) -> bool {
+    saved.iter().any(|s| s.kind == "valor" && ((!p.device_id.is_empty() && s.device_id == p.device_id)
+        || s.base_url.trim_end_matches('/') == p.base_url.trim_end_matches('/')))
+}
+
+impl PeerPrompts {
+    pub fn update(&mut self, peers: &[DiscoveredValorPeer], saved: &[MediaServerConfig], automatic: bool) {
+        let key = |p: &DiscoveredValorPeer| if p.device_id.is_empty() {
+            p.base_url.clone()
+        } else { format!("id:{}",p.device_id) };
+        self.pending.retain_mut(|p| {
+            if let Some(current) = peers.iter().find(|other| key(other)==key(p)) {
+                p.clone_from(current);
+                return !saved_peer(p,saved);
+            }
+            // An unshown peer may reappear after a missed packet.
+            self.seen.remove(&key(p));
+            false
+        });
+        for p in peers {
+            if self.seen.insert(key(p)) && automatic && !saved_peer(p,saved) {
+                self.pending.push_back(p.clone());
+            }
+        }
+    }
+
+    pub fn show(&mut self, ctx:&egui::Context, state:&mut ShellState, tokens:&valor_ui::shell_tokens::ShellTokens) -> bool {
+        use egui::{Button, Frame, Id, Modal, RichText, Stroke, vec2};
+        self.auth.retain(|id|state.settings.media_servers.iter().any(|s| &s.id==id));
+        if let Some(server) = self.auth.front().and_then(|id|
+            state.settings.media_servers.iter().find(|s| &s.id==id)).cloned() {
+            let mut update = false;
+            let mut later = false;
+            let modal = Modal::new(Id::unique(("peer_access_changed",&server.id)))
+                .frame(Frame::new().fill(tokens.card_fill).inner_margin(22).corner_radius(18)
+                    .stroke(Stroke::new(1.,tokens.divider_strong)))
+                .show(ctx, |ui| {
+                    ui.set_width((ctx.content_rect().width()-80.).clamp(200.,410.));
+                    ui.spacing_mut().item_spacing=vec2(10.,12.);
+                    ui.heading("Peer access changed");
+                    ui.strong(&server.name);
+                    ui.label(&server.base_url);
+                    ui.label("Your previous access was rejected. Sync is paused until you reconnect. Use the credentials for the folder you want to unlock.");
+                    ui.horizontal_wrapped(|ui|{
+                        update=ui.button("Update access").clicked();
+                        later=ui.button("Later").clicked();
+                    });
+                });
+            if update {
+                state.selected_nav=NavItem::Servers;
+                state.selected_folder=None;
+                state.selected_series=None;
+                ctx.data_mut(|d|d.insert_temp(Id::unique("valor_this_pc_main_view"),false));
+                state.edit_peer_access(&server);
+            }
+            if update || later || modal.should_close() {self.auth.pop_front();ctx.request_repaint();}
+            return false;
+        }
+        self.pending.retain(|p| !saved_peer(p,&state.settings.media_servers));
+        let Some(peer) = self.pending.front() else {return false};
+        let mut connect = false;
+        let mut dismiss = false;
+        let modal = Modal::new(Id::unique(("nearby_valor",&peer.base_url)))
+            .frame(Frame::new().fill(tokens.card_fill).inner_margin(22).corner_radius(18)
+                .stroke(Stroke::new(1.,tokens.divider_strong)))
+            .show(ctx, |ui| {
+                ui.set_width((ctx.content_rect().width()-80.).clamp(200.,410.));
+                ui.spacing_mut().item_spacing=vec2(10.,12.);
+                ui.label(RichText::new("NEARBY VALOR SERVER").size(12.).strong().color(tokens.accent));
+                let name: String = peer.name.chars().filter(|c| !c.is_control()).take(80).collect();
+                ui.add(egui::Label::new(RichText::new(name).size(22.).strong().color(tokens.text_primary)).truncate());
+                ui.label(RichText::new(&peer.base_url).monospace().color(tokens.text_secondary));
+                ui.label(format!("{} shared · {} password protected",peer.open_count,peer.protected_count));
+                ui.label("Connect and save this server? Only connect to a device you recognize.");
+                ui.horizontal_wrapped(|ui|{
+                    connect = ui.add(Button::new(RichText::new("Connect").strong().color(
+                        valor_ui::ui_kit::contrast_on_accent(tokens.accent))).fill(tokens.accent)
+                        .corner_radius(9).min_size(vec2(112.,36.))).clicked();
+                    dismiss = ui.add(Button::new("Not now").corner_radius(9).min_size(vec2(100.,36.))).clicked();
+                });
+            });
+        if connect {
+            state.selected_nav=NavItem::Servers;
+            state.selected_folder=None;
+            state.selected_series=None;
+            state.network_active_section=0;
+            state.network_browsing_server_id=None;
+            ctx.data_mut(|d| d.insert_temp(Id::unique("valor_this_pc_main_view"),false));
+            state.server_form_kind="valor".into();
+            state.server_form_name=peer.name.clone();
+            state.server_form_url=peer.base_url.clone();
+            state.server_form_user.clear();
+            state.server_form_pass.clear();
+            state.server_form_token.clear();
+            state.network_connect_error=None;
+            state.network_connecting_server=true;
+        }
+        if connect || dismiss || modal.should_close() {self.pending.pop_front();ctx.request_repaint();}
+        connect
+    }
+}
 
 #[cfg(windows)]
 mod addresses {
@@ -67,6 +177,7 @@ pub(super) struct Session {
 
 #[derive(Default)]
 struct Peer {
+    auth_blocked: bool,
     next: Option<Instant>,
     failures: usize,
     idle: u8,
@@ -104,6 +215,8 @@ impl Peer {
 }
 
 pub(super) struct Scheduler {
+    pub automatic_scan: bool,
+    pub prompts: PeerPrompts,
     peers: HashMap<String, Peer>,
     running: HashSet<String>,
     manual: HashSet<String>,
@@ -180,6 +293,8 @@ impl Scheduler {
             }
         });
         Self {
+            automatic_scan: false,
+            prompts: PeerPrompts::default(),
             peers: HashMap::new(),
             running: HashSet::new(),
             manual: HashSet::new(),
@@ -209,6 +324,7 @@ impl Scheduler {
 
     pub fn invalidate(&mut self, id: &str) {
         self.peers.remove(id);
+        self.prompts.auth.retain(|pending|pending!=id);
         self.next_poll = Instant::now();
     }
 
@@ -234,17 +350,19 @@ impl Scheduler {
 }
 
 impl ValorShellApp {
-    pub(super) fn scan_lan(&mut self, ctx: &egui::Context) {
+    pub(super) fn scan_lan(&mut self, ctx: &egui::Context, automatic: bool) {
         let now = Instant::now();
         if self.state.network_scanning_lan {
+            if !automatic { self.lan.automatic_scan = false; }
             self.lan.next_scan = now + Duration::from_secs(2);
             return;
         }
+        self.lan.automatic_scan = automatic;
         self.lan.scan = self.lan.scan.wrapping_add(1);
         let generation = self.lan.scan;
         self.lan.scan_floor = now + Duration::from_secs(10);
         self.lan.next_scan =
-            now + Duration::from_secs(if self.lan.notices.is_some() { 300 } else { 120 });
+            now + Duration::from_secs(if self.state.discovered_valor_peers.is_empty() { 15 } else { 45 });
         self.state.network_scanning_lan = true;
         self.state.network_lan_scan_done = false;
         self.state.network_lan_scan_started_at = Some(now);
@@ -268,6 +386,7 @@ impl ValorShellApp {
     pub(super) fn poll_lan_servers(&mut self, ctx: &egui::Context) {
         let now = Instant::now();
         if now < self.lan.next_poll {
+            ctx.request_repaint_after(self.lan.next_poll.saturating_duration_since(now));
             return;
         }
         self.lan.next_poll = now + Duration::from_millis(500);
@@ -297,12 +416,12 @@ impl ValorShellApp {
         if self.lan.network_changed(now) {
             self.lan.peers.clear();
             self.player.network_changed(None);
-            self.scan_lan(ctx);
+            self.scan_lan(ctx, true);
             if self.state.cast_modal_open || self.state.cast_snapshot.device.is_some() {
                 self.cast.rescan();
             }
         } else if now >= self.lan.next_scan && !self.state.network_scanning_lan {
-            self.scan_lan(ctx);
+            self.scan_lan(ctx, true);
         }
         if now >= self.lan.next_purge {
             self.purge_stale_remote_cache();
@@ -359,6 +478,7 @@ impl ValorShellApp {
                 continue;
             }
             let peer = self.lan.peers.entry(server.id.clone()).or_default();
+            if peer.auth_blocked { continue; }
             if !forced && peer.next.is_some_and(|t| t > now) {
                 continue;
             }
@@ -425,6 +545,24 @@ impl ValorShellApp {
             );
         }
         if let Err(err) = &result {
+            if server.kind == "valor" && matches!(err.as_str(), super::PEER_PASSWORD_REQUIRED | super::PEER_PASSWORD_INVALID) {
+                peer.auth_blocked = true;
+                peer.session = None;
+                server.token.clear();
+                server.password.clear();
+                if !self.lan.prompts.auth.contains(&id) {self.lan.prompts.auth.push_back(id.clone());}
+                self.state.all_remote_items.retain(|item|item.server_id!=id);
+                self.lan.cache(&self.state.all_remote_items);
+                if self.state.active_server_id.as_ref()==Some(&id) {
+                    self.state.server_items.clear();
+                    self.state.server_libraries.clear();
+                    self.state.active_server_lib_id=None;
+                }
+                self.state.server_status = Some(format!("{}: {err}",server.name));
+                self.state.bump_data_revision();
+                let _ = self.state.settings.save();
+                return None;
+            }
             if server.kind == "valor" && peer.failures == 1 {
                 self.lan.next_scan = self.lan.scan_floor.max(now);
             }
@@ -453,6 +591,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nearby_connect_requires_a_click_and_clears_previous_credentials() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.settings.media_servers.clear();
+        state.server_form_pass = "old".into();
+        state.server_form_token = "old".into();
+        let mut prompts = PeerPrompts::default();
+        let peer = DiscoveredValorPeer {device_id:"mac".into(),name:"Mac".into(),
+            base_url:"http://192.168.1.38:9472".into(),open_count:0,protected_count:0};
+        prompts.update(&[peer], &[], true);
+        let mut pos = egui::Pos2::ZERO;
+        for frame in 0..6 {
+            let mut input = egui::RawInput {
+                screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(960.,600.))),
+                time:Some(frame as f64*0.3), ..Default::default()
+            };
+            if frame>=3 {
+                input.events.push(egui::Event::PointerMoved(pos));
+                if frame>=4 {
+                    input.events.push(egui::Event::PointerButton {pos,button:egui::PointerButton::Primary,
+                        pressed:frame==4, modifiers:Default::default()});
+                }
+            }
+            let mut connect=false;
+            let mut out=ctx.run_ui(input,|ui|{
+                connect |= prompts.show(ui.ctx(),&mut state,&Default::default());
+            });
+            out.textures_delta.clear();
+            for shape in out.shapes {
+                if let egui::Shape::Text(t)=shape.shape {
+                    if t.galley.text()=="Connect" {pos=t.pos+t.galley.size()*0.5;}
+                }
+            }
+            assert_eq!(connect,frame==5);
+        }
+        assert_eq!(state.server_form_url,"http://192.168.1.38:9472");
+        assert!(state.server_form_pass.is_empty() && state.server_form_token.is_empty());
+        assert!(prompts.pending.is_empty());
+    }
+
+    #[test]
+    fn peer_prompts_track_identity_and_skip_saved_or_manual_results() {
+        let mut prompts = PeerPrompts::default();
+        let mut peer = DiscoveredValorPeer {device_id:"mac".into(),name:"Mac".into(),
+            base_url:"http://192.168.1.38:9472".into(),open_count:0,protected_count:0};
+        prompts.update(&[peer.clone()], &[], true);
+        peer.base_url = "http://192.168.1.39:9472".into();
+        prompts.update(&[peer.clone()], &[], true);
+        assert_eq!(prompts.pending.len(),1);
+        assert_eq!(prompts.pending.pop_front(),Some(peer.clone()));
+        prompts.update(&[], &[],true);
+        prompts.update(&[peer.clone()], &[],true);
+        assert!(prompts.pending.is_empty());
+        peer.device_id="manual".into();
+        prompts.update(&[peer.clone()], &[],false);
+        prompts.update(&[peer.clone()], &[],true);
+        assert!(prompts.pending.is_empty());
+        peer.device_id="saved".into();
+        let saved=MediaServerConfig {kind:"valor".into(),device_id:"saved".into(),..Default::default()};
+        prompts.update(&[peer], &[saved],true);
+        assert!(prompts.pending.is_empty());
+    }
+
+    #[test]
     fn failure_backoff_is_independent_and_resets() {
         let (mut slow, mut healthy) = (Peer::default(), Peer::default());
         let now = Instant::now();
@@ -474,6 +676,64 @@ mod tests {
         assert_eq!(slow.next, Some(now + Duration::from_secs(15)));
         slow.after_catalog(now, true, true);
         assert_eq!(slow.next, Some(now + Duration::from_secs(240)));
+    }
+
+    #[test]
+    fn peer_catalog_preserves_host_categories_and_tmdb_changes() {
+        use super::super::{library_match, poll_valor_peer};
+        use crate::valor_share::{tests::{mk_item, test_settings}, ValorShareManager};
+        use valor_core::models::{MediaCategory, MediaTelemetry, MetadataOverride};
+        use valor_ui::shell_state::ShellState;
+
+        let settings = test_settings();
+        let mut share = ValorShareManager::new();
+        let mut host = ShellState::new();
+        let mut clip = mk_item("clip", "VID_1234.mp4");
+        clip.duration = 5400.;
+        clip.title = "Holiday footage".into();
+        let movie = mk_item("film", "VID_2345.mp4");
+        let episode = mk_item("ep", "VID_3456.mp4");
+        let items = [clip, movie, episode];
+        for (fp, title, tv, id) in [("film", "Short film", false, 123), ("ep", "Series A", true, 456)] {
+            host.tmdb_overrides.insert(fp.into(), MetadataOverride {
+                fingerprint: fp.into(), title: Some(title.into()), year: Some(2024),
+                series_title: tv.then(|| title.into()), season_number: tv.then_some(2),
+                episode_number: tv.then_some(3), updated_at: chrono::Utc::now(),
+            });
+            host.media_telemetry.insert(fp.into(), MediaTelemetry {
+                fingerprint: fp.into(), tmdb_id: Some(id), ..Default::default()
+            });
+        }
+        let sync = |share: &mut ValorShareManager, host: &ShellState| {
+            let matches = items.iter().filter_map(|it| library_match(it, host)
+                .map(|m| (it.fingerprint.clone(), m))).collect();
+            share.update_catalog(&settings, &items, &HashMap::new(), &host.media_telemetry, matches);
+        };
+        sync(&mut share, &host);
+        let mut config = MediaServerConfig {
+            id: "test".into(), kind: "valor".into(),
+            base_url: format!("http://127.0.0.1:{}", settings.port), ..Default::default()
+        };
+        let mut session = None;
+        let mut client = ShellState::new();
+        let ServerWorkerMsg::Connected { items, .. } = poll_valor_peer(&mut config, "", &mut session).unwrap()
+            else { panic!("missing full catalog") };
+        client.all_remote_items = items;
+        client.ensure_library_models(&[], &HashMap::new());
+        let cache = &client.library_cache;
+        assert_eq!((cache.movies.len(), cache.series.len(), cache.other_videos.len()), (1, 1, 1));
+        let movie = cache.active_items.iter().find(|it| it.fingerprint == "film").unwrap();
+        let meta = movie.peer_metadata.unwrap();
+        assert_eq!((meta.category, meta.tmdb_id, meta.year), (MediaCategory::Movie, Some(123), Some(2024)));
+        let ep = cache.active_items.iter().find(|it| it.fingerprint == "ep").unwrap();
+        assert_eq!(ep.peer_metadata.unwrap().tmdb_id, Some(456));
+        assert_eq!((ep.season_number, ep.episode_number), (Some(2), Some(3)));
+        host.tmdb_overrides.get_mut("film").unwrap().year = Some(2025);
+        sync(&mut share, &host);
+        let ServerWorkerMsg::Delta { items, .. } = poll_valor_peer(&mut config, "", &mut session).unwrap()
+            else { panic!("missing metadata delta") };
+        assert_eq!(items.len(), 1);
+        assert_eq!((items[0].year, items[0].tmdb_id), (Some(2025), Some(123)));
     }
 
     #[test]
@@ -590,6 +850,30 @@ mod tests {
         assert_eq!(delta.items[0].title, "Changed");
         eprintln!("Share bench catalog initial={initial:?} raw={} packed={} idle_p95={:?} changed={elapsed:?}",
             raw.len(), compressed.len(), timings[47]);
+    }
+
+    #[test]
+    fn open_session_can_reauthenticate_after_policy_change() {
+        use super::super::{poll_valor_peer, PEER_PASSWORD_REQUIRED, PEER_PASSWORD_INVALID};
+        use crate::valor_share::{tests::{mk_item,test_settings},ValorShareManager};
+        let mut settings = test_settings();
+        let mut manager = ValorShareManager::new();
+        let items = [mk_item("film", "film.mp4")];
+        manager.update_data(&settings,&items,&HashMap::new());
+        let mut server = MediaServerConfig {
+            id:"same".into(),kind:"valor".into(),base_url:format!("http://127.0.0.1:{}",settings.port),
+            ..Default::default()
+        };
+        let mut session = None;
+        assert!(poll_valor_peer(&mut server,"",&mut session).is_ok());
+        settings.rules[0].access_mode="password".into();
+        settings.rules[0].password=valor_core::settings::ValorShareRule::hash_password("test-pass");
+        manager.update_data(&settings,&items,&HashMap::new());
+        assert_eq!(poll_valor_peer(&mut server,"",&mut session).err().as_deref(),Some(PEER_PASSWORD_REQUIRED));
+        assert_eq!(poll_valor_peer(&mut server,"incorrect",&mut session).err().as_deref(),Some(PEER_PASSWORD_INVALID));
+        assert!(matches!(poll_valor_peer(&mut server,"test-pass",&mut session),
+            Ok(ServerWorkerMsg::Connected {items,..}) if items.len()==1));
+        manager.stop();
     }
 
     #[test]

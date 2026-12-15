@@ -8,6 +8,7 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use libmpv2::{events::Event, Format, Mpv};
 use libmpv2_sys as mpv_sys;
 use parking_lot::{Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::{
     ffi::{c_void, CString},
     path::PathBuf,
@@ -57,6 +58,7 @@ struct SeekCoalesceSlot {
 }
 
 pub struct PlayerService {
+    open_generation: Arc<AtomicU64>,
     core: Arc<Mutex<PlayerCore>>,
     events: Receiver<PlayerEvent>,
     snapshot: SharedSnapshot,
@@ -355,6 +357,7 @@ impl PlayerService {
                 }
             });
         Self {
+            open_generation: Arc::new(AtomicU64::new(0)),
             core,
             events,
             snapshot,
@@ -372,13 +375,17 @@ impl PlayerService {
                 origin,
                 server_started,
             } => {
+                let generation = self.open_generation.clone();
+                let ticket = generation.fetch_add(1, AtomicOrdering::AcqRel).wrapping_add(1);
                 if let Some(path) = paths.get(start_index).cloned() {
-                    let title = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default();
+                    let title = if is_remote_stream_path(&path) {
+                        display_name_from_url(&path.to_string_lossy())
+                    } else {
+                        path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+                    };
                     let mut snap = self.snapshot.write();
                     snap.state = PlaybackState::Loading;
+                    snap.error_message = None;
                     snap.path = Some(path);
                     snap.title = Some(title);
                     snap.position_secs = start_position_secs.max(0.0);
@@ -396,13 +403,23 @@ impl PlayerService {
                 std::thread::Builder::new()
                     .name("valor-player-open".into())
                     .spawn(move || {
-                        let _ = core.lock().handle_command(PlayerCommand::Open {
+                        let mut core = core.lock();
+                        if generation.load(AtomicOrdering::Acquire) != ticket { return; }
+                        let result = core.handle_command(PlayerCommand::Open {
                             paths,
                             start_index,
                             start_position_secs,
                             origin,
                             server_started,
                         });
+                        if let Err(error) = result {
+                            if generation.load(AtomicOrdering::Acquire) == ticket {
+                                let mut snap = core.snapshot.write();
+                                snap.token = core.token;
+                                snap.state = PlaybackState::Error;
+                                snap.error_message = Some(error);
+                            }
+                        }
                     })
                     .map_err(|e| e.to_string())?;
                 Ok(())
@@ -507,6 +524,10 @@ impl PlayerService {
                 Ok(())
             }
             PlayerCommand::Stop { .. } | PlayerCommand::Shutdown => {
+                if let PlayerCommand::Stop { token } = &command {
+                    if *token != self.snapshot.read().token {return Ok(());}
+                }
+                let ticket = self.open_generation.fetch_add(1, AtomicOrdering::AcqRel).wrapping_add(1);
                 *self.seek_guard.lock() = None;
                 self.snapshot.write().seek_in_progress = false;
                 let (lock, cv) = &*self.seek_slot;
@@ -516,6 +537,21 @@ impl PlayerService {
                         guard.shutdown = true;
                         cv.notify_all();
                     }
+                }
+                if matches!(command, PlayerCommand::Stop { .. }) {
+                    // Don't block the UI behind a network open. Its token may
+                    // have advanced by the time the decoder lock is released.
+                    *self.snapshot.write() = PlayerSnapshot::default();
+                    let core = self.core.clone();
+                    let generation = self.open_generation.clone();
+                    std::thread::Builder::new().name("valor-stop".into()).spawn(move || {
+                        let mut core = core.lock();
+                        if generation.load(AtomicOrdering::Acquire) == ticket {
+                            let token = core.token;
+                            let _ = core.handle_command(PlayerCommand::Stop {token});
+                        }
+                    }).map_err(|e|e.to_string())?;
+                    return Ok(());
                 }
                 self.core.lock().handle_command(command)
             }
@@ -693,7 +729,8 @@ impl PlayerCore {
                 self.token = self.token.saturating_add(1);
                 // A new item cancels any in-flight skip transition.
                 self.skip = None;
-                let _ = self.ensure_render_context();
+                // Only create GL resources on the thread with the current context.
+                self.pending_restart_secs = None;
                 let queue_items = paths
                     .into_iter()
                     .enumerate()
@@ -846,10 +883,12 @@ impl PlayerCore {
                     state: new_state,
                 });
             }
-            PlayerCommand::Stop { token } if token == active_token => {
-                self.mpv()?
-                    .command("stop", &[])
-                    .map_err(|e| e.to_string())?;
+            // The UI clears its snapshot before the stop worker gets the lock.
+            // Only the decoder still owns the token of the playing item.
+            PlayerCommand::Stop { token } if token == self.token => {
+                let _ = self.mpv().and_then(|m| m.command("stop", &[]).map_err(|e|e.to_string()));
+                self.pending_restart_secs = None;
+                self.skip = None;
                 self.queue = PlaybackQueue::default();
                 self.user_audio_track_id = None;
                 self.user_sub_track_id = None;
@@ -1889,6 +1928,8 @@ impl PlayerCore {
                 }
                 None => break,
             };
+            // Drain late decoder events without reopening a stopped player.
+            if self.active_path.is_none() { continue; }
             match event {
                 Event::FileLoaded => {
                     self.last_meter_miss = None;
@@ -2283,7 +2324,9 @@ impl PlayerCore {
             get_proc_address: Some(mpv_get_gl_proc),
             get_proc_address_ctx: std::ptr::null_mut(),
         };
-        let mut advanced_control: std::os::raw::c_int = 1;
+        // The render thread also reads synchronous mpv properties. Advanced
+        // control can deadlock those reads while mpv waits for a frame update.
+        let mut advanced_control: std::os::raw::c_int = 0;
         let mut params = [
             mpv_sys::mpv_render_param {
                 type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,
@@ -2590,7 +2633,7 @@ unsafe extern "C" fn on_mpv_update(context: *mut c_void) {
     }
 }
 
-unsafe extern "C" fn mpv_get_gl_proc(
+pub(crate) unsafe extern "C" fn mpv_get_gl_proc(
     _context: *mut c_void,
     name: *const std::os::raw::c_char,
 ) -> *mut c_void {
@@ -3045,6 +3088,9 @@ fn display_name_from_url(url: &str) -> String {
         .next()
         .unwrap_or(path_and_query)
         .trim_end_matches('/');
+    if path.starts_with("/api/valor/stream/") {
+        return "Shared video".to_owned();
+    }
     let last_segment = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
     let decoded = percent_decode_uri_component(last_segment);
     let name = decoded.trim().replace('/', " ");
@@ -3218,15 +3264,19 @@ fn native_gl_proc(_: &(), name: &str) -> *mut c_void {
         }
         unsafe { libc::dlsym(module as *mut c_void, name.as_ptr()) }
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        // macOS: return null — libmpv's macOS GL loader resolves framework
-        // entry points itself (NSOpenGL/CGL). This was the previous
-        // behaviour too; keeping it null-safe avoids unsafe dlsym hacks
-        // that can crash under SIP-hardened runtimes.
-        let _ = name.as_bytes();
-        std::ptr::null_mut()
+        // libmpv calls the supplied loader even for core OpenGL symbols.
+        // Keep the framework loaded for the lifetime of both render contexts.
+        static OPENGL: OnceLock<usize> = OnceLock::new();
+        let handle = *OPENGL.get_or_init(|| unsafe {
+            libc::dlopen(c"/System/Library/Frameworks/OpenGL.framework/OpenGL".as_ptr(), libc::RTLD_LAZY) as usize
+        });
+        if handle == 0 {return std::ptr::null_mut();}
+        unsafe {libc::dlsym(handle as *mut c_void, name.as_ptr())}
     }
+    #[cfg(not(any(target_os = "linux",target_os = "macos")))]
+    {std::ptr::null_mut()}
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -3242,6 +3292,14 @@ mod tests {
         is_retryable_load_error, mpv_error_from_end_file, percent_decode_uri_component,
     };
     use std::path::Path;
+
+    #[test]
+    #[cfg(target_os="macos")]
+    fn mac_gl_loader_resolves_core_functions() {
+        for symbol in ["glGetString","glBindTexture","glClear","glBindFramebuffer"] {
+            assert!(!super::native_gl_proc(&(),symbol).is_null(),"{symbol}");
+        }
+    }
 
     #[test]
     fn server_seek_uses_absolute_playhead() {
@@ -3261,7 +3319,7 @@ mod tests {
         // Last path segment, query stripped, percent-decoded, '/' -> ' '.
         assert_eq!(
             display_name_from_url("http://192.168.31.10:9472/api/valor/stream/abc123?st=42&quality=auto"),
-            "abc123"
+            "Shared video"
         );
         assert_eq!(
             display_name_from_url("http://h:9472/files/My%20Movie%20(2020).mkv"),
@@ -3393,6 +3451,20 @@ mod tests {
         assert!(!is_network_source(Path::new(r"F:\Movies\Heat.mkv")));
         assert!(!is_network_source(Path::new("C:/Movies/Heat.mkv")));
         assert!(!is_network_source(Path::new("")));
+    }
+
+    #[test]
+    fn back_stops_decoder_after_ui_snapshot_is_cleared() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        let mut core = player.core.lock();
+        core.token = 7;
+        core.active_path = Some("peer.mp4".into());
+        core.handle_command(PlayerCommand::Stop { token: 6 }).unwrap();
+        assert!(core.active_path.is_some());
+        core.handle_command(PlayerCommand::Stop { token: 7 }).unwrap();
+        assert!(core.active_path.is_none());
+        assert_eq!(display_name_from_url("http://peer/api/valor/stream/abc?st=x"), "Shared video");
     }
 
     #[test]

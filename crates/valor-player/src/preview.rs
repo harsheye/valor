@@ -61,11 +61,7 @@ mod gl {
         }
         #[cfg(unix)]
         {
-            // Delegate to the same dynamic lookup the main player uses is
-            // not reachable from here; fall back to null (libmpv will use
-            // its own loader where available).
-            let _ = name;
-            std::ptr::null_mut()
+            unsafe { crate::service::mpv_get_gl_proc(_context, name) }
         }
         #[cfg(not(any(windows, unix)))]
         {
@@ -265,7 +261,8 @@ impl PreviewCore {
             get_proc_address: Some(gl::get_proc),
             get_proc_address_ctx: std::ptr::null_mut(),
         };
-        let mut advanced_control: std::os::raw::c_int = 1;
+        // Preview pumping and rendering share a thread with synchronous mpv calls.
+        let mut advanced_control: std::os::raw::c_int = 0;
         let mut params = [
             mpv_sys::mpv_render_param {
                 type_: mpv_sys::mpv_render_param_type_MPV_RENDER_PARAM_API_TYPE,

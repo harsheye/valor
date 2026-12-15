@@ -490,7 +490,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
     draw_cinema_volume_osd(ui, win_rect, &tk, &mut state, prefers_reduced);
 
-    // The shared skip fade already covers slow seeks.
     if controller.buffering && controller.error().is_none() {
         let center = win_rect.center();
         let r = tk.px(36.0);
@@ -1322,12 +1321,17 @@ fn render_seek_bar(
             if controller.duration > 0.0 {
                 let target = controller.duration * s_frac;
                 state.seek_hold = Some((target, Instant::now()));
-                controller.seek(target);
+                if resp.clicked() {
+                    controller.seek(target);
+                }
             }
         }
     }
-    if resp.drag_stopped() {
+    if state.is_dragging_seek && !resp.dragged() {
         state.is_dragging_seek = false;
+        if let Some((target, _)) = state.seek_hold {
+            controller.seek(target);
+        }
     }
 }
 
@@ -1661,6 +1665,7 @@ mod tests {
     #[test]
     fn movie_has_no_series_data_and_hides_episodes_and_next() {
         let movie = MediaItem {
+            peer_metadata: None,
             id: "m1".into(),
             fingerprint: "fp_m1".into(),
             file_path: "C:/Movies/Inception.mkv".into(),
@@ -1706,6 +1711,7 @@ mod tests {
 
         let local = vec![
             MediaItem {
+                peer_metadata: None,
                 id: "1".into(),
                 fingerprint: "fp_ep1".into(),
                 file_path: "C:/TV/Show/S01E01.mkv".into(),
@@ -1725,6 +1731,7 @@ mod tests {
                 updated_at: Utc::now(),
             },
             MediaItem {
+                peer_metadata: None,
                 id: "2".into(),
                 fingerprint: "fp_ep2".into(),
                 file_path: "C:/TV/Show/S01E02.mkv".into(),

@@ -250,6 +250,7 @@ where
             .or_else(|| parsed.tmdb_id.map(u64::from));
 
         let item = MediaItem {
+            peer_metadata: None,
             id: format!("item_{}", path_hash),
             fingerprint: fingerprint.clone(),
             file_path: path_str.clone(),

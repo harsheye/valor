@@ -904,7 +904,7 @@ pub fn previews(
     }
 }
 
-pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction) {
+pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, background: bool) {
     let ctx = ui.ctx();
     let id = Id::new("netflix_window");
     let corner = ui.max_rect().right_top();
@@ -1001,7 +1001,7 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction) {
                                 ui.painter().text(
                                     c + vec2(0.0, 22.0),
                                     Align2::CENTER_TOP,
-                                    "Hide to tray",
+                                    if background { "Hide to tray" } else { "Quit Valor" },
                                     FontId::proportional(10.0),
                                     Color32::WHITE,
                                 );
@@ -1012,7 +1012,7 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction) {
                                     1 => ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full)),
                                     _ => {
                                         ctx.data_mut(|d| d.remove::<f64>(id));
-                                        *action = crate::shell::ShellAction::HideToTray;
+                                        *action = crate::shell::ShellAction::CloseWindow;
                                     }
                                 }
                                 ctx.data_mut(|d| d.remove::<f64>(id));

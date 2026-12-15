@@ -17,6 +17,7 @@ fn test_v5_fts5_triggers_sync_and_20k_row_timing() {
 
     println!("--- Testing FTS5 Automatic Triggers Sync ---");
     let test_item = MediaItem {
+        peer_metadata: None,
         id: "item_trg_1".into(),
         fingerprint: "fp_trg_1".into(),
         file_path: "/media/Blade.Runner.2049.mkv".into(),
@@ -92,6 +93,7 @@ fn test_v5_fts5_triggers_sync_and_20k_row_timing() {
                     _ => format!("Episode {:05} of Mystery Series", id_num),
                 };
                 let item = MediaItem {
+                    peer_metadata: None,
                     id: format!("item_{:05}", id_num),
                     fingerprint: format!("fp_{:05}", id_num),
                     file_path: format!("/media/videos/item_{:05}.mkv", id_num),
@@ -165,6 +167,7 @@ fn test_v6_sqlite_wal_busy_timeout_concurrent_readers_during_scan() {
         let mut idx = 0;
         while is_running_writer.load(Ordering::Relaxed) {
             let item = MediaItem {
+                peer_metadata: None,
                 id: format!("writer_item_{}", idx),
                 fingerprint: format!("writer_fp_{}", idx),
                 file_path: format!("/media/scan/clip_{}.mkv", idx),

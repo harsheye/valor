@@ -511,14 +511,14 @@ fn run_windows_named_pipe_server(pipe_name: &str, tx: Sender<IpcMessage>) {
 
 #[cfg(not(windows))]
 fn run_unix_socket_server(sock_path: &str, tx: Sender<IpcMessage>) {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     use std::os::unix::net::UnixListener;
 
     let _ = std::fs::remove_file(sock_path);
     let listener = match UnixListener::bind(sock_path) {
         Ok(l) => l,
         Err(e) => {
-            error!("Failed to bind Unix domain socket at {}: {}", sock_path, e);
+            tracing::error!("Failed to bind Unix domain socket at {}: {}", sock_path, e);
             return;
         }
     };

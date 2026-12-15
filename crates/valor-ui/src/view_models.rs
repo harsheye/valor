@@ -204,12 +204,7 @@ pub fn format_meta_line(year: Option<u32>, duration_secs: f64) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MediaCategory {
-    Movie,
-    Series,
-    OtherMedia,
-}
+pub use valor_core::models::MediaCategory;
 
 pub fn contains_tv_pattern(text: &str) -> bool {
     let lower = text.to_lowercase();
@@ -236,6 +231,7 @@ pub fn contains_tv_pattern(text: &str) -> bool {
 }
 
 pub fn classify_media_item(item: &MediaItem) -> MediaCategory {
+    if let Some(info) = item.peer_metadata { return info.category; }
     if item.series_id.is_some() || item.season_number.is_some() || item.episode_number.is_some() {
         return MediaCategory::Series;
     }
@@ -379,6 +375,8 @@ pub fn build_movie_card_view_models_from_items(
                     .unwrap_or_else(|| it.title.clone());
                 let y = ov.year.or_else(|| parse_year_from_title(&it.title));
                 (t, false, y)
+            } else if let Some(peer) = it.peer_metadata {
+                (it.title.clone(), false, peer.year)
             } else if is_unidentified_title(&it.title) {
                 let stem = extract_stem_from_path(&it.file_path);
                 (stem, true, parse_year_from_title(&it.title))
@@ -426,6 +424,8 @@ pub fn build_movie_card_view_models_from_items(
                     .unwrap_or_else(|| primary.title.clone());
                 let y = ov.year.or_else(|| parse_year_from_title(&primary.title));
                 (t, false, y)
+            } else if let Some(peer) = primary.peer_metadata {
+                (primary.title.clone(), false, peer.year)
             } else if is_unidentified_title(&primary.title) {
                 let stem = extract_stem_from_path(&primary.file_path);
                 (stem, true, parse_year_from_title(&primary.title))
@@ -1765,6 +1765,7 @@ mod tests {
     fn test_filter_and_sort_movies() {
         let now = Utc::now();
         let m1 = MediaItem {
+            peer_metadata: None,
             id: "1".into(),
             fingerprint: "fp1".into(),
             file_path: "/test/Alpha.2024.1080p.mkv".into(),
@@ -1784,6 +1785,7 @@ mod tests {
             updated_at: now,
         };
         let m2 = MediaItem {
+            peer_metadata: None,
             id: "2".into(),
             fingerprint: "fp2".into(),
             file_path: "/test/Beta.2022.2160p.mkv".into(),
@@ -1845,6 +1847,7 @@ mod tests {
     fn test_series_grouping_and_next_episode_resolution() {
         let now = Utc::now();
         let ep1 = MediaItem {
+            peer_metadata: None,
             id: "ep1".into(),
             fingerprint: "fp_ep1".into(),
             file_path: "/path/Show.S01E01.mkv".into(),
@@ -1864,6 +1867,7 @@ mod tests {
             updated_at: now,
         };
         let ep2 = MediaItem {
+            peer_metadata: None,
             id: "ep2".into(),
             fingerprint: "fp_ep2".into(),
             file_path: "/path/Show.S01E02.mkv".into(),
@@ -2358,6 +2362,7 @@ mod tests {
         let now = Utc::now();
         let items = vec![
             MediaItem {
+                peer_metadata: None,
                 id: "ep1".into(),
                 file_path: "F:/Shows/Trinity/Trinity.S01E01.mkv".into(),
                 title: "Trinity S01E01".into(),
@@ -2377,6 +2382,7 @@ mod tests {
                 updated_at: now,
             },
             MediaItem {
+                peer_metadata: None,
                 id: "ep2".into(),
                 file_path: r"D:\Downloads\random_located_file_s01e02.mkv".into(),
                 title: "random_located_file_s01e02".into(),

@@ -1,8 +1,26 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MediaCategory {
+    Movie,
+    Series,
+    #[serde(rename = "Video")]
+    OtherMedia,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerMetadata {
+    pub category: MediaCategory,
+    pub tmdb_id: Option<u64>,
+    pub year: Option<u32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaItem {
+    /// The host has already classified this item. Local files have no peer metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_metadata: Option<PeerMetadata>,
     pub id: String,
     pub fingerprint: String,
     pub file_path: String,

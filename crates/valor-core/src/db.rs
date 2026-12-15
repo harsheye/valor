@@ -1416,6 +1416,16 @@ impl Database {
     }
 
     pub fn add_folder_path(&self, path: &Path) -> Result<FolderRecord, DbError> {
+        self.register_folder(path, false)
+    }
+
+    /// The sharing editor explicitly selects a tree. Keep existing exclusions
+    /// but do not create new ones for each child of a newly registered root.
+    pub fn add_shared_folder_tree(&self, path: &Path) -> Result<FolderRecord, DbError> {
+        self.register_folder(path, true)
+    }
+
+    fn register_folder(&self, path: &Path, recursive: bool) -> Result<FolderRecord, DbError> {
         if let Some(folder) = self.get_folder_by_path(path)? {
             return Ok(folder);
         }
@@ -1445,7 +1455,7 @@ impl Database {
         // Note: `exclude_subfolder` also purges any already-indexed
         // media under it, so a re-added folder can't resurrect items
         // from its subfolders via `restore_removed_media_under`.
-        if path.is_dir() {
+        if !recursive && path.is_dir() {
             if let Ok(entries) = std::fs::read_dir(path) {
                 for entry in entries.flatten() {
                     // Symlinked dirs count too: is_dir follows links.
@@ -2176,6 +2186,7 @@ impl Database {
         let is_missing: i32 = row.get(14)?;
 
         Ok(MediaItem {
+            peer_metadata: None,
             id: row.get(0)?,
             fingerprint: row.get(1)?,
             file_path: row.get(2)?,
@@ -2432,6 +2443,7 @@ impl Database {
                 .unwrap_or_else(|_| Utc::now());
 
             Ok(MediaItem {
+                peer_metadata: None,
                 id: row.get(0)?,
                 fingerprint: row.get(1)?,
                 file_path: row.get(2)?,
@@ -2495,6 +2507,7 @@ impl Database {
                 .unwrap_or_else(|_| Utc::now());
 
             Ok(MediaItem {
+                peer_metadata: None,
                 id: row.get(0)?,
                 fingerprint: row.get(1)?,
                 file_path: row.get(2)?,
@@ -2946,6 +2959,7 @@ mod tests {
 
         for i in 1..=3 {
             let item = MediaItem {
+                peer_metadata: None,
                 id: format!("ep_{}", i),
                 fingerprint: format!("fp_{}", i),
                 file_path: format!("/path/to/Devs.S01E0{}.mkv", i),
@@ -3053,6 +3067,7 @@ mod tests {
 
         for i in 1..=6 {
             let item = MediaItem {
+                peer_metadata: None,
                 id: format!("item_anthology_s1e{}", i),
                 fingerprint: format!("fp_anthology_s1e{}", i),
                 file_path: format!("/path/to/Anthology.S01E0{}.1080p.mkv", i),
@@ -3137,6 +3152,22 @@ mod tests {
     }
 
     #[test]
+    fn share_tree_registration_preserves_existing_folder_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open(dir.path().join("tree.db")).unwrap();
+        let regular = dir.path().join("regular");
+        let shared = dir.path().join("shared");
+        for path in [&regular, &shared] {
+            std::fs::create_dir_all(path.join("child")).unwrap();
+        }
+        db.add_folder_path(&regular).unwrap();
+        db.add_shared_folder_tree(&regular).unwrap();
+        db.add_shared_folder_tree(&shared).unwrap();
+        assert!(db.is_path_excluded(&regular.join("child")).unwrap());
+        assert!(!db.is_path_excluded(&shared.join("child")).unwrap());
+    }
+
+    #[test]
     fn test_series_metadata_cache_and_kv_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open(dir.path().join("meta_test.db")).unwrap();
@@ -3174,6 +3205,7 @@ mod tests {
             fingerprint: "fp_old".into(),
             legacy_fingerprint: None,
             item: crate::models::MediaItem {
+                peer_metadata: None,
                 id: "item_1".into(),
                 fingerprint: "fp_old".into(),
                 file_path: "F:\\Movies\\Test.mkv".into(),

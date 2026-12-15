@@ -68,8 +68,11 @@ pub fn render_cast_picker_modal(
     if !state.cast_modal_open {
         return;
     }
+    let pending = !matches!(state.cast_snapshot.stage,
+        CastPrepStage::Idle | CastPrepStage::Playing | CastPrepStage::Paused | CastPrepStage::Error);
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         state.cast_modal_open = false;
+        if pending {state.cast_actions.push(CastUiAction::Disconnect);}
         return;
     }
 
@@ -101,10 +104,9 @@ pub fn render_cast_picker_modal(
         })
         .collect();
 
-    let is_casting = !matches!(
-        state.cast_snapshot.stage,
-        CastPrepStage::Idle | CastPrepStage::Error
-    ) && state.cast_snapshot.device.is_some();
+    let is_casting = matches!(state.cast_snapshot.stage, CastPrepStage::Playing | CastPrepStage::Paused)
+        && state.cast_snapshot.device.is_some();
+    let preparing = pending;
     let modal_w = (window_rect.width() - 48.).clamp(300., 680.);
     let list_h = if filtered_devices.is_empty() {
         152.
@@ -131,7 +133,7 @@ pub fn render_cast_picker_modal(
             + 12.
             + 44.
             + 3. * spacing
-            + if is_casting { 38. + spacing } else { 0. }
+        + if is_casting || preparing { 38. + spacing } else { 0. }
     };
     let desired_h = base_h + error_h + list_h + options_h;
     let modal_h = desired_h.min((window_rect.height() - 40.0).max(360.0));
@@ -178,6 +180,30 @@ pub fn render_cast_picker_modal(
                 let clipped = cui.new_child(egui::UiBuilder::new().max_rect(cui.max_rect()));
                 let ui = &clipped;
                 netflix_cast::header(&mut cui, state, tokens, is_casting);
+                if preparing {
+                cui.allocate_ui_with_layout(vec2(cui.available_width(), 38.), Layout::left_to_right(Align::Center), |ui| {
+                        let stage = match state.cast_snapshot.stage {
+                            CastPrepStage::Transcoding => "Preparing video",
+                            CastPrepStage::Probing => "Reading media",
+                            CastPrepStage::Buffering => "Waiting for playback confirmation",
+                            _ => "Checking device access",
+                        };
+                    let device = state.cast_snapshot.device.as_ref()
+                        .map(|d| d.name.as_str()).unwrap_or("Device");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.add(egui::Button::new(RichText::new("Cancel").strong().color(tokens.text_primary))
+                            .fill(tokens.control_track).stroke(Stroke::new(1., tokens.divider_strong))
+                            .corner_radius(8).min_size(vec2(84., 32.))).clicked() {
+                            state.cast_actions.push(CastUiAction::Disconnect);
+                        }
+                        ui.allocate_ui_with_layout(ui.available_size(), Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Spinner::new().size(16.).color(tokens.accent));
+                            ui.add(egui::Label::new(RichText::new(format!("{stage} · {device}"))
+                                .font(font_outfit_semibold(13.)).color(tokens.text_primary)).truncate());
+                        });
+                    });
+                    });
+                }
 
             // "NOW CASTING" source strip — what is being sent, where, and how.
             if is_casting {
@@ -438,12 +464,14 @@ pub fn render_cast_picker_modal(
 
                             });
                             let switch = is_casting && state.cast_target_path.is_none();
-                            let label = if is_connected { "Disconnect" } else if switch { "Switch" }
+                let label = if is_connected { "Disconnect" } else if switch { "Switch" }
                                 else if target_path.is_some() { "Cast here" } else { "Choose video" };
                             let btn = Rect::from_center_size(pos2(inner_r.right()-55.,inner_r.center().y),vec2(110.,32.));
-                            ui.painter().rect_filled(btn,16,tokens.accent);
-                            ui.painter().text(btn.center(),Align2::CENTER_CENTER,label,font_outfit_semibold(13.),tokens.window_bg);
-                            if row_resp.clicked() {
+                if !preparing {
+                    ui.painter().rect_filled(btn,8,tokens.accent);
+                    ui.painter().text(btn.center(),Align2::CENTER_CENTER,label,font_outfit_semibold(13.),tokens.window_bg);
+                }
+                            if row_resp.clicked() && !preparing {
                                 let device_id = dev.id.clone();
                                 state.cast_actions.push(if is_connected {CastUiAction::Disconnect}
                                     else if switch {CastUiAction::SwitchDevice{device_id}}
@@ -756,6 +784,10 @@ pub fn render_cast_picker_modal(
                 .auto_shrink([false,false]).show(&mut body,content);
 
         });
+    if pending && !state.cast_modal_open {
+        state.cast_actions.push(CastUiAction::Disconnect);
+    }
+    if !state.cast_actions.is_empty() { ui.ctx().request_repaint(); }
 }
 
 #[path = "netflix_cast.rs"]
@@ -768,177 +800,295 @@ pub fn render_active_cast_bar(
     tokens: &ShellTokens,
 ) {
     let snap = &state.cast_snapshot;
-    if snap.stage == CastPrepStage::Idle {
+    if snap.stage == CastPrepStage::Idle || state.cast_modal_open {
         return;
     }
 
-    let bar_h = 74.0;
-    let bar_rect = Rect::from_min_max(
-        pos2(
-            container_rect.left() + 12.0,
-            container_rect.bottom() - bar_h - 10.0,
-        ),
-        pos2(
-            container_rect.right() - 12.0,
-            container_rect.bottom() - 10.0,
-        ),
+    let active = matches!(snap.stage, CastPrepStage::Playing | CastPrepStage::Paused);
+    let failed = snap.stage == CastPrepStage::Error;
+    let airplay = snap
+        .device
+        .as_ref()
+        .is_some_and(|d| d.protocol == CastProtocol::AirPlay);
+    // Pending and denied requests belong in the picker, never the playback bar.
+    if airplay && !active { return; }
+    let web = snap
+        .device
+        .as_ref()
+        .is_some_and(|d| d.protocol == CastProtocol::WebReceiver);
+    let width = (container_rect.width() - 32.).min(960.);
+    let r = Rect::from_center_size(
+        pos2(container_rect.center().x, container_rect.bottom() - 48.),
+        vec2(width, 72.),
     );
-
-    egui::Area::new(Id::new("valor_active_cast_bar"))
+    egui::Area::new(Id::unique("valor_active_cast_bar"))
         .order(Order::Foreground)
-        .fixed_pos(bar_rect.min)
+        .movable(false)
+        .fixed_pos(r.min)
         .show(ui.ctx(), |ui| {
-            ui.set_min_size(bar_rect.size());
-            ui.set_max_size(bar_rect.size());
-            ui.painter().rect(
-                bar_rect,
-                CornerRadius::same(14),
-                tokens.window_bg.gamma_multiply(0.96),
-                Stroke::new(1.0, tokens.accent.gamma_multiply(0.7)),
+            ui.set_min_size(r.size());
+            let p = ui.painter().clone();
+            p.rect(
+                r,
+                16,
+                tokens.card_fill,
+                Stroke::new(1., tokens.divider_strong),
                 StrokeKind::Inside,
             );
-            let inner = bar_rect.shrink2(vec2(14.0, 8.0));
-            let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-            bui.set_clip_rect(inner);
-
-            bui.horizontal(|ui| {
-                let (ico_r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                draw_cnx_icon(ui.painter(), ico_r, CnxIcon::Cast, tokens.accent, 1.8);
-                let dev_name = snap
-                    .device
-                    .as_ref()
-                    .map(|d| format!("{} ({})", d.name, d.protocol.label()))
-                    .unwrap_or_else(|| "Casting".into());
-                ui.label(
-                    RichText::new(format!("{} · {}", dev_name, snap.media_title))
-                        .font(font_outfit_semibold(13.0))
-                        .color(tokens.text_primary),
-                );
-                if !snap.encoder_label.is_empty() {
-                    let route_txt = if snap.stage == CastPrepStage::Transcoding {
-                        format!("{} {:.0}%", snap.encoder_label, snap.transcode_percent)
+            let cy = r.center().y;
+            let accent = if failed {
+                tokens.danger_text
+            } else {
+                tokens.accent
+            };
+            let left = pos2(r.left() + 36., cy);
+            let hit = Rect::from_center_size(left, vec2(42., 42.));
+            if active {
+                let resp = ui
+                    .interact(hit, ui.id().with("cast_transport"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                p.circle_filled(
+                    left,
+                    20.,
+                    if resp.hovered() {
+                        tokens.accent_hover
                     } else {
-                        snap.encoder_label.clone()
-                    };
-                    badge_chip(ui, &route_txt, tokens);
-                }
-                if snap.burned_subtitles {
-                    badge_chip(ui, "Burned subs", tokens);
-                }
-                if let Some(ref n) = snap.notice {
-                    ui.label(RichText::new(n).size(11.0).color(tokens.text_secondary));
-                }
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_pill_button(ui, "Disconnect", false, tokens).clicked() {
-                        state.cast_actions.push(CastUiAction::Disconnect);
-                    }
-                    if small_pill_button(ui, "Continue here", true, tokens).clicked() {
-                        state.cast_actions.push(CastUiAction::ContinueHere);
-                    }
-                    if small_pill_button(ui, "Switch / Options", false, tokens).clicked() {
-                        state.cast_target_path = None;
-                        state.cast_modal_open = true;
-                    }
-                });
-            });
-
-            bui.add_space(4.0);
-            bui.horizontal(|ui| {
-                let pp_lbl = if snap.stage == CastPrepStage::Paused {
-                    "Play"
-                } else {
-                    "Pause"
-                };
-                if small_pill_button(ui, pp_lbl, true, tokens).clicked() {
+                        accent
+                    },
+                );
+                draw_cnx_icon(
+                    &p,
+                    hit.shrink(11.),
+                    if snap.stage == CastPrepStage::Paused {
+                        CnxIcon::PlayFilled
+                    } else {
+                        CnxIcon::PauseFilled
+                    },
+                    contrast_on_accent(accent),
+                    1.8,
+                );
+                if resp.clicked() {
                     state.cast_actions.push(CastUiAction::TogglePlayPause);
                 }
-                if small_pill_button(
-                    ui,
-                    if snap.loop_enabled {
-                        "Loop: On"
-                    } else {
-                        "Loop"
-                    },
-                    snap.loop_enabled,
-                    tokens,
-                )
-                .clicked()
-                {
-                    state.cast_actions.push(CastUiAction::ToggleLoop);
-                }
-
-                let max_d = snap.duration_secs.max(1.0);
-                let mut pos = snap.position_secs.clamp(0.0, max_d);
-                ui.label(
-                    RichText::new(fmt_hms(pos))
-                        .font(font_mono(11.0))
-                        .color(tokens.text_primary),
+            } else if failed {
+                draw_cnx_icon(&p, hit.shrink(9.), CnxIcon::Cast, accent, 2.);
+            } else {
+                ui.put(hit.shrink(10.), egui::Spinner::new().color(accent));
+            }
+            let right = Rect::from_min_max(
+                pos2(r.right() - 222., cy - 18.),
+                pos2(r.right() - 14., cy + 18.),
+            );
+            let timed = active
+                && snap.duration_secs.is_finite()
+                && snap.duration_secs > 0.
+                && width >= 680.;
+            let timeline = if timed { (width * 0.33).min(330.) } else { 0. };
+            let x = r.left() + 70.;
+            let text_w = (right.left() - x - timeline - 14.).max(1.);
+            let device = snap
+                .device
+                .as_ref()
+                .map(|d| d.name.as_str())
+                .unwrap_or("Receiver");
+            let status = match snap.stage {
+                CastPrepStage::Error => "Cast failed",
+                CastPrepStage::Probing => "Reading media",
+                CastPrepStage::Transcoding => "Preparing video",
+                CastPrepStage::Paused => "Paused",
+                CastPrepStage::Playing if airplay => "AirPlay",
+                CastPrepStage::Playing => "Casting",
+                _ if airplay => "Waiting for AirPlay",
+                _ => "Connecting",
+            };
+            let title = if failed {
+                snap.error
+                    .as_deref()
+                    .unwrap_or("Playback failed")
+                    .to_string()
+            } else if web {
+                snap.receiver_url.clone().unwrap_or_default()
+            } else {
+                snap.media_title.replace(['.', '_'], " ")
+            };
+            let subtitle = if web && !failed {
+                format!("Open in browser · {}", snap.media_title)
+            } else {
+                format!("{status}  ·  {device}")
+            };
+            for (s, y, font, color) in [
+                (
+                    &title,
+                    cy - 21.,
+                    font_outfit_semibold(15.),
+                    tokens.text_primary,
+                ),
+                (&subtitle, cy + 3., font_outfit_regular(12.), accent),
+            ] {
+                let line = layout_single_line_ellipsis(ui.ctx(), s, font, color, text_w);
+                p.galley(pos2(x, y), line, color);
+            }
+            if timed {
+                let start = right.left() - timeline;
+                let mut pos = snap.position_secs.clamp(0., snap.duration_secs);
+                p.text(
+                    pos2(start, cy - 11.),
+                    Align2::LEFT_CENTER,
+                    fmt_hms(pos),
+                    font_mono(11.),
+                    tokens.text_secondary,
                 );
-                let slider_w = (ui.available_width() - 320.0).max(110.0);
-                let sr = ui.add_sized(
-                    vec2(slider_w, 16.0),
-                    egui::Slider::new(&mut pos, 0.0..=max_d).show_value(false),
+                p.text(
+                    pos2(right.left() - 16., cy - 11.),
+                    Align2::RIGHT_CENTER,
+                    fmt_hms(snap.duration_secs),
+                    font_mono(11.),
+                    tokens.text_secondary,
                 );
-                if sr.drag_stopped() || (sr.changed() && !sr.dragged()) {
-                    state.cast_actions.push(CastUiAction::Seek(pos));
-                }
-                ui.label(
-                    RichText::new(fmt_hms(snap.duration_secs))
-                        .font(font_mono(11.0))
-                        .color(tokens.text_secondary),
-                );
-
-                if snap.audio_tracks.len() > 1 {
-                    let cur_a = snap
-                        .audio_tracks
-                        .get(snap.selected_audio)
-                        .map(|t| format!("A: {}", t.language))
-                        .unwrap_or_else(|| "Audio".into());
-                    if small_pill_button(ui, &cur_a, false, tokens).clicked() {
-                        let next = (snap.selected_audio + 1) % snap.audio_tracks.len();
-                        state.cast_actions.push(CastUiAction::SelectAudio(next));
+                let track = Rect::from_min_size(pos2(start, cy + 9.), vec2(timeline - 16., 4.));
+                let resp = ui
+                    .interact(
+                        track.expand2(vec2(0., 8.)),
+                        ui.id().with("cast_seek"),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if resp.clicked() || resp.dragged() || resp.drag_stopped() {
+                    if let Some(pt) = resp.interact_pointer_pos() {
+                        pos = ((pt.x - track.left()) / track.width()).clamp(0., 1.) as f64
+                            * snap.duration_secs;
+                        if !resp.dragged() {
+                            state.cast_actions.push(CastUiAction::Seek(pos));
+                        }
                     }
                 }
-                if !snap.subtitle_tracks.is_empty() {
-                    let cur_s = snap
-                        .selected_subtitle
-                        .and_then(|i| snap.subtitle_tracks.get(i))
-                        .map(|t| format!("S: {}", t.language))
-                        .unwrap_or_else(|| "Sub: Off".into());
-                    if small_pill_button(ui, &cur_s, snap.selected_subtitle.is_some(), tokens)
+                p.rect_filled(track, 2, tokens.divider_strong);
+                let fill = track.width() * (pos / snap.duration_secs) as f32;
+                p.rect_filled(Rect::from_min_size(track.min, vec2(fill, 4.)), 2, accent);
+                if resp.hovered() || resp.dragged() {
+                    p.circle_filled(pos2(track.left() + fill, track.center().y), 5., accent);
+                }
+            }
+            let mut buttons = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(right)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            buttons.spacing_mut().item_spacing.x = 6.;
+            if buttons
+                .add(
+                    egui::Button::new(if active || failed {
+                        "Disconnect"
+                    } else {
+                        "Cancel"
+                    })
+                    .corner_radius(9)
+                    .min_size(vec2(82., 32.)),
+                )
+                .clicked()
+            {
+                state.cast_actions.push(CastUiAction::Disconnect);
+                ui.ctx().request_repaint();
+            }
+            buttons.menu_button("•••", |ui| {
+                ui.set_width(220.);
+                if ui.button("Switch device / Options").clicked() {
+                    state.cast_target_path = None;
+                    state.cast_modal_open = true;
+                    ui.close();
+                }
+                if active {
+                    if ui.button("Continue here").clicked() {
+                        state.cast_actions.push(CastUiAction::ContinueHere);
+                        ui.close();
+                    }
+                    if ui
+                        .button(if snap.loop_enabled {
+                            "Disable loop"
+                        } else {
+                            "Enable loop"
+                        })
                         .clicked()
                     {
-                        let next = match snap.selected_subtitle {
-                            None => Some(0),
-                            Some(i) if i + 1 < snap.subtitle_tracks.len() => Some(i + 1),
-                            Some(_) => None,
-                        };
-                        state.cast_actions.push(CastUiAction::SelectSubtitle(next));
+                        state.cast_actions.push(CastUiAction::ToggleLoop);
+                    }
+                    ui.separator();
+                    if snap.audio_tracks.len() > 1 {
+                        let cur_a = snap
+                            .audio_tracks
+                            .get(snap.selected_audio)
+                            .map(|t| format!("A: {}", t.language))
+                            .unwrap_or_else(|| "Audio".into());
+                        if small_pill_button(ui, &cur_a, false, tokens).clicked() {
+                            let next = (snap.selected_audio + 1) % snap.audio_tracks.len();
+                            state.cast_actions.push(CastUiAction::SelectAudio(next));
+                        }
+                    }
+                    if !snap.subtitle_tracks.is_empty() {
+                        let cur_s = snap
+                            .selected_subtitle
+                            .and_then(|i| snap.subtitle_tracks.get(i))
+                            .map(|t| format!("S: {}", t.language))
+                            .unwrap_or_else(|| "Sub: Off".into());
+                        if small_pill_button(ui, &cur_s, snap.selected_subtitle.is_some(), tokens)
+                            .clicked()
+                        {
+                            let next = match snap.selected_subtitle {
+                                None => Some(0),
+                                Some(i) if i + 1 < snap.subtitle_tracks.len() => Some(i + 1),
+                                Some(_) => None,
+                            };
+                            state.cast_actions.push(CastUiAction::SelectSubtitle(next));
+                        }
+                    }
+
+                    if small_pill_button(
+                        ui,
+                        if snap.muted { "Unmute" } else { "Mute" },
+                        snap.muted,
+                        tokens,
+                    )
+                    .clicked()
+                    {
+                        state.cast_actions.push(CastUiAction::ToggleMute);
+                    }
+                    let mut vol = snap.volume.clamp(0.0, 100.0);
+                    if ui
+                        .add_sized(
+                            vec2(72.0, 16.0),
+                            egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false),
+                        )
+                        .changed()
+                    {
+                        state.cast_actions.push(CastUiAction::SetVolume(vol));
                     }
                 }
-
-                if small_pill_button(
-                    ui,
-                    if snap.muted { "Unmute" } else { "Mute" },
-                    snap.muted,
-                    tokens,
-                )
-                .clicked()
-                {
-                    state.cast_actions.push(CastUiAction::ToggleMute);
+                if let Some(n) = &snap.notice {
+                    ui.label(n);
                 }
-                let mut vol = snap.volume.clamp(0.0, 100.0);
-                if ui
-                    .add_sized(
-                        vec2(72.0, 16.0),
-                        egui::Slider::new(&mut vol, 0.0..=100.0).show_value(false),
-                    )
-                    .changed()
-                {
-                    state.cast_actions.push(CastUiAction::SetVolume(vol));
+                if let Some(e) = &snap.error {
+                    ui.label(e);
                 }
             });
+            if web {
+                if let Some(url) = &snap.receiver_url {
+                    if buttons.button("Copy link").clicked() {
+                        ui.ctx().copy_text(url.clone());
+                    }
+                }
+            } else {
+                let icon = if airplay {
+                    CnxIcon::AirPlay
+                } else {
+                    CnxIcon::Cast
+                };
+                let (ir, resp) = buttons.allocate_exact_size(vec2(32., 32.), Sense::click());
+                draw_cnx_icon(&p, ir.shrink(6.), icon, tokens.text_secondary, 1.7);
+                if resp.clicked() {
+                    state.cast_target_path = None;
+                    state.cast_modal_open = true;
+                }
+            }
         });
 }
 
@@ -1108,26 +1258,39 @@ mod tests {
     #[test]
     fn airplay_click_chooses_media_in_both_skins() {
         for skin in ["netflix", "amber-dark"] {
+          for preparing in [false,true] {
             let ctx = egui::Context::default();
             crate::cnx_theme::install_cnx_fonts(&ctx);
             let mut state = ShellState::new();
             state.settings.skin_id = skin.into();
             state.cast_modal_open = true;
             state.cast_filter_proto = 4;
-            state.cast_devices = vec![valor_cast::manual_device("192.0.2.1", Some("Test Mac"), CastProtocol::AirPlay)];
+            state.cast_devices = vec![valor_cast::manual_device(
+                "192.0.2.1",
+                Some("Test Mac"),
+                CastProtocol::AirPlay,
+            )];
             let tokens = ShellTokens::from_skin_id(skin);
+            if preparing {
+                state.cast_snapshot.device = Some(state.cast_devices[0].clone());
+                state.cast_snapshot.stage = CastPrepStage::Transcoding;
+            }
             let mut pos = egui::Pos2::ZERO;
             for frame in 0..6 {
                 let mut input = egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1024.,768.))),
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1024., 768.))),
                     time: Some(frame as f64 * 0.3),
                     ..Default::default()
                 };
                 if frame >= 3 {
                     input.events.push(egui::Event::PointerMoved(pos));
                     if frame >= 4 {
-                        input.events.push(egui::Event::PointerButton {pos, button: egui::PointerButton::Primary,
-                            pressed:frame==4, modifiers:Default::default()});
+                        input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed: frame == 4,
+                            modifiers: Default::default(),
+                        });
                     }
                 }
                 let mut out = ctx.run_ui(input, |ui| {
@@ -1136,11 +1299,21 @@ mod tests {
                 out.textures_delta.clear();
                 for shape in out.shapes {
                     if let egui::Shape::Text(t) = shape.shape {
-                        if t.galley.text()=="Choose video" {pos = t.pos + t.galley.size()*0.5;}
+                        if t.galley.text() == if preparing {"Cancel"} else {"Choose video"} {
+                            pos = t.pos + t.galley.size() * 0.5;
+                        }
                     }
                 }
             }
-            assert!(matches!(state.cast_actions.last(), Some(CastUiAction::ChooseVideo{device_id}) if device_id == &state.cast_devices[0].id), "{skin} {pos:?}");
+            if preparing {
+                assert_eq!(state.cast_actions.last(),Some(&CastUiAction::Disconnect));
+                continue;
+            }
+            assert!(
+                matches!(state.cast_actions.last(), Some(CastUiAction::ChooseVideo{device_id}) if device_id == &state.cast_devices[0].id),
+                "{skin} {pos:?}"
+            );
+          }
         }
     }
 

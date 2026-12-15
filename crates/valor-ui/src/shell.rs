@@ -17,7 +17,6 @@ pub enum ShellAction {
     SaveLibraryFilter,
     None,
     CloseWindow,
-    HideToTray,
     QuitApplication,
     PlayMedia(PathBuf),
     CastMedia(PathBuf),
@@ -116,6 +115,7 @@ pub enum ShellAction {
     SyncAllServers,
     DiscoverValorPeers,
     SaveValorShareSettings,
+    BrowseShareFolder,
     AddValorShareRule {
         scope_kind: String,
         target_path: String,
@@ -474,7 +474,7 @@ impl<'a> ShellRenderer<'a> {
                     .filter(|item| {
                         state.all_remote_items.iter().any(|r| {
                             r.server_id == srv_id
-                                && maybe_lib_id.as_ref().is_none_or(|lid| &r.lib_id == lid)
+                                && maybe_lib_id.as_ref().is_none_or(|lid| r.folder_remainder(lid).is_some())
                                 && (r.fingerprint == item.fingerprint
                                     || r.stream_url == item.file_path)
                         })
@@ -754,7 +754,7 @@ impl<'a> ShellRenderer<'a> {
             self.tokens,
             &mut action,
         );
-        self.render_share_modal(ui, available_rect, state, &mut action);
+        share_rule::show(ui.ctx(), state, items, self.tokens, &mut action);
         if let Some(inv) = state.pending_sync_invite.clone() {
             let bw = (available_rect.width() - 40.0).clamp(320.0, 520.0);
             let br = Rect::from_min_size(
@@ -837,7 +837,7 @@ impl<'a> ShellRenderer<'a> {
         if is_netflix_theme && state.active_popup.is_none()
             && state.selected_media_info.is_none() && state.history_ui.repeat_watch.is_none()
         {
-            crate::showcase::window_controls(ui, &mut action);
+            crate::showcase::window_controls(ui, &mut action, state.settings.valor_share.run_in_background);
         }
 
         action
@@ -1399,7 +1399,7 @@ impl<'a> ShellRenderer<'a> {
             .on_hover_cursor(CursorIcon::PointingHand);
         let close_resp = ui
             .interact(close_rect, ui.id().with("win_close"), Sense::click())
-            .on_hover_text("Hide Valor to the system tray")
+            .on_hover_text(if state.settings.valor_share.run_in_background { "Hide to tray" } else { "Quit Valor" })
             .on_hover_cursor(CursorIcon::PointingHand);
 
         for (response, area) in [(&min_resp, min_rect), (&max_resp, max_rect)] {
@@ -1434,7 +1434,7 @@ impl<'a> ShellRenderer<'a> {
             );
         }
         if close_resp.clicked() {
-            action = ShellAction::HideToTray;
+            action = ShellAction::CloseWindow;
         }
         let win_col = |hov: bool| {
             if hov {
@@ -4388,7 +4388,7 @@ impl<'a> ShellRenderer<'a> {
                                     r.server_id == srv_id
                                         && maybe_lib_id
                                             .as_ref()
-                                            .is_none_or(|lid| &r.lib_id == lid)
+                                            .is_none_or(|lid| r.folder_remainder(lid).is_some())
                                         && (r.fingerprint == item.fingerprint
                                             || r.stream_url == item.file_path)
                                 });
@@ -6004,7 +6004,7 @@ impl<'a> ShellRenderer<'a> {
                                         }
                                     } else {
                                         ShellAction::QuickSharePath {
-                                            scope_kind: "all".to_string(),
+                                            scope_kind: "folder".to_string(),
                                             target_path: String::new(),
                                         }
                                     }),
@@ -6798,7 +6798,7 @@ impl<'a> ShellRenderer<'a> {
                                 };
                             } else {
                                 *action = ShellAction::QuickSharePath {
-                                    scope_kind: "all".to_string(),
+                                    scope_kind: "folder".to_string(),
                                     target_path: String::new(),
                                 };
                             }
@@ -6899,367 +6899,6 @@ impl<'a> ShellRenderer<'a> {
                 state.context_menu = None;
             }
         }
-    }
-
-    fn render_share_modal(
-        &self,
-        ui: &mut Ui,
-        window_rect: Rect,
-        state: &mut ShellState,
-        action: &mut ShellAction,
-    ) {
-        let Some(mut modal) = state.share_modal.clone() else {
-            return;
-        };
-        if ui.input(|i| i.key_pressed(Key::Escape)) {
-            state.share_modal = None;
-            return;
-        }
-        let backdrop_r = window_rect;
-        let bg_resp = ui.allocate_rect(backdrop_r, Sense::click());
-        ui.painter()
-            .rect_filled(backdrop_r, CornerRadius::ZERO, Color32::from_black_alpha(165));
-
-        let mw = (window_rect.width() - 32.0).clamp(320.0, 460.0);
-        let mh = if modal.access == "password" { 456.0 } else { 360.0 };
-        let modal_rect = Rect::from_center_size(window_rect.center(), vec2(mw, mh));
-        let mut keep_open = true;
-
-        egui::Area::new(ui.scope_id().with("valor_direct_share_modal"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(modal_rect.min)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(self.tokens.window_bg)
-                    .stroke(Stroke::new(1.0, self.tokens.divider))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(20.0)
-                    .show(ui, |ui| {
-                        ui.set_width(mw - 40.0);
-                        let (hdr_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
-                        ui.painter().text(
-                            Pos2::new(hdr_rect.left(), hdr_rect.center().y),
-                            Align2::LEFT_CENTER,
-                            "Share to Local Network",
-                            FontId::proportional(17.0),
-                            self.tokens.text_primary,
-                        );
-                        let close_rect = Rect::from_min_size(
-                            Pos2::new(hdr_rect.right() - 32.0, hdr_rect.center().y - 16.0),
-                            vec2(32.0, 32.0),
-                        );
-                        let close_resp = ui
-                            .allocate_rect(close_rect, Sense::click())
-                            .on_hover_text("Close (Esc)");
-                        if close_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        ui.painter().rect(
-                            close_rect,
-                            CornerRadius::same(8),
-                            if close_resp.hovered() {
-                                self.tokens.hover_fill
-                            } else {
-                                self.tokens.field_fill
-                            },
-                            Stroke::new(1.0, self.tokens.divider),
-                            StrokeKind::Inside,
-                        );
-                        self.icons.paint_icon(
-                            ui,
-                            "close",
-                            Rect::from_center_size(close_rect.center(), vec2(14.0, 14.0)),
-                            if close_resp.hovered() {
-                                self.tokens.text_primary
-                            } else {
-                                self.tokens.text_secondary
-                            },
-                        );
-                        if close_resp.clicked() {
-                            keep_open = false;
-                        }
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(
-                                "Share directly over LAN using X25519 + ChaCha20-Poly1305 & PBKDF2-HMAC-SHA256.",
-                            )
-                            .size(11.5)
-                            .color(self.tokens.text_secondary),
-                        );
-                        ui.add_space(12.0);
-
-                        let target_name = if modal.scope_kind == "all" {
-                            "Entire Library".to_string()
-                        } else if modal.target_path.trim().is_empty() {
-                            "Selected path".to_string()
-                        } else {
-                            std::path::Path::new(&modal.target_path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| modal.target_path.clone())
-                        };
-                        let scope_badge = match modal.scope_kind.as_str() {
-                            "item" => "Single File",
-                            "folder" => "Folder Tree",
-                            _ => "All Media",
-                        };
-                        egui::Frame::new()
-                            .fill(self.tokens.chrome_bg)
-                            .stroke(Stroke::new(1.0, self.tokens.divider))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(scope_badge.to_uppercase())
-                                            .size(10.5)
-                                            .strong()
-                                            .color(self.tokens.accent),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(&target_name)
-                                            .size(13.0)
-                                            .strong()
-                                            .color(self.tokens.text_primary),
-                                    );
-                                });
-                                if !modal.target_path.is_empty() {
-                                    let clip = crate::ui_helpers::truncate_text_exact(
-                                        ui.painter(),
-                                        &modal.target_path,
-                                        FontId::proportional(11.0),
-                                        mw - 76.0,
-                                    );
-                                    ui.label(
-                                        egui::RichText::new(clip)
-                                            .size(11.0)
-                                            .color(self.tokens.text_muted),
-                                    );
-                                }
-                            });
-
-                        ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new("Access Control")
-                                .size(12.0)
-                                .strong()
-                                .color(self.tokens.text_secondary),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
-                            for (val, lbl) in [
-                                ("open", "Open (Anyone on LAN)"),
-                                ("password", "Password Protected (Encrypted)"),
-                                ("private", "Private (Direct Requests Only)"),
-                            ] {
-                                let sel = modal.access == val;
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(lbl).size(12.0).color(if sel {
-                                                Color32::WHITE
-                                            } else {
-                                                self.tokens.text_secondary
-                                            }),
-                                        )
-                                        .fill(if sel {
-                                            self.tokens.accent
-                                        } else {
-                                            self.tokens.field_fill
-                                        })
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(120.0, 30.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    modal.access = val.to_string();
-                                    modal.error_msg = None;
-                                }
-                            }
-                        });
-
-                        if modal.access == "password" {
-                            ui.add_space(10.0);
-                            ui.horizontal(|ui| {
-                                let half = ((ui.available_width() - 10.0) * 0.5).max(110.0);
-                                ui.vertical(|ui| {
-                                    ui.set_width(half);
-                                    ui.label(
-                                        egui::RichText::new("Username (optional)")
-                                            .size(11.0)
-                                            .color(self.tokens.text_muted),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut modal.username)
-                                            .hint_text("guest")
-                                            .desired_width(half),
-                                    );
-                                });
-                                ui.add_space(10.0);
-                                ui.vertical(|ui| {
-                                    ui.set_width(half);
-                                    ui.label(
-                                        egui::RichText::new("Password *")
-                                            .size(11.0)
-                                            .color(self.tokens.text_muted),
-                                    );
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut modal.password)
-                                            .password(true)
-                                            .hint_text("Required")
-                                            .desired_width(half),
-                                    );
-                                });
-                            });
-                        }
-
-                        ui.add_space(12.0);
-                        ui.label(
-                            egui::RichText::new("Active Window")
-                                .size(12.0)
-                                .strong()
-                                .color(self.tokens.text_secondary),
-                        );
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            let one_sel = modal.one_play_only;
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        egui::RichText::new("Till 1 Play (30m + len)").size(11.5).color(if one_sel {
-                                            Color32::WHITE
-                                        } else {
-                                            self.tokens.text_secondary
-                                        }),
-                                    )
-                                    .fill(if one_sel {
-                                        Color32::from_rgb(0x0D, 0x94, 0x88)
-                                    } else {
-                                        self.tokens.field_fill
-                                    })
-                                    .corner_radius(CornerRadius::same(7))
-                                    .min_size(vec2(126.0, 26.0)),
-                                )
-                                .clicked()
-                            {
-                                modal.one_play_only = true;
-                                modal.duration_mins = 0;
-                            }
-                            for (mins, lbl) in [
-                                (0u64, "Always"),
-                                (60, "1 hour"),
-                                (360, "6 hours"),
-                                (1440, "24 hours"),
-                                (10080, "7 days"),
-                            ] {
-                                let sel = !modal.one_play_only && modal.duration_mins == mins;
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new(lbl).size(11.5).color(if sel {
-                                                Color32::WHITE
-                                            } else {
-                                                self.tokens.text_secondary
-                                            }),
-                                        )
-                                        .fill(if sel {
-                                            self.tokens.accent
-                                        } else {
-                                            self.tokens.field_fill
-                                        })
-                                        .corner_radius(CornerRadius::same(7))
-                                        .min_size(vec2(58.0, 26.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    modal.one_play_only = false;
-                                    modal.duration_mins = mins;
-                                }
-                            }
-                        });
-
-                        if let Some(ref err) = modal.error_msg {
-                            ui.add_space(10.0);
-                            egui::Frame::new()
-                                .fill(self.tokens.danger_bg)
-                                .stroke(Stroke::new(1.0, self.tokens.danger_border))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(12, 8))
-                                .show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.label(
-                                        egui::RichText::new(err)
-                                            .size(12.0)
-                                            .color(self.tokens.danger_text),
-                                    );
-                                });
-                        }
-
-                        ui.add_space(18.0);
-                        ui.horizontal(|ui| {
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Done")
-                                                .size(13.0)
-                                                .strong()
-                                                .color(Color32::WHITE),
-                                        )
-                                        .fill(self.tokens.accent)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(104.0, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    if modal.access == "password" && modal.password.trim().is_empty()
-                                    {
-                                        modal.error_msg =
-                                            Some("Enter a password for protected sharing.".into());
-                                    } else {
-                                        modal.error_msg = None;
-                                        *action = ShellAction::AddValorShareRule {
-                                            scope_kind: modal.scope_kind.clone(),
-                                            target_path: modal.target_path.clone(),
-                                            label: target_name.clone(),
-                                            access_mode: modal.access.clone(),
-                                            username: modal.username.clone(),
-                                            password: modal.password.clone(),
-                                            duration_mins: modal.duration_mins,
-                                            one_play_only: modal.one_play_only,
-                                        };
-                                        keep_open = false;
-                                    }
-                                }
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            egui::RichText::new("Cancel")
-                                                .size(13.0)
-                                                .color(self.tokens.text_secondary),
-                                        )
-                                        .fill(self.tokens.field_fill)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(84.0, 34.0)),
-                                    )
-                                    .clicked()
-                                {
-                                    keep_open = false;
-                                }
-                            });
-                        });
-                    });
-            });
-
-        if bg_resp.clicked() && !modal_rect.contains(bg_resp.interact_pointer_pos().unwrap_or_default()) {
-            keep_open = false;
-        }
-        state.share_modal = if keep_open { Some(modal) } else { None };
     }
 
     fn render_theme_modal(&self, ui: &mut Ui, window_rect: Rect, state: &mut ShellState) {
@@ -7696,6 +7335,7 @@ impl<'a> ShellRenderer<'a> {
                     crate::shell_state::parse_server_folder_path(&folder)
                 {
                     let to_media_item = |r: &crate::shell_state::ServerMediaItem| MediaItem {
+                        peer_metadata: r.peer_metadata(),
                         id: format!("remote:{}:{}", r.server_id, r.id),
                         fingerprint: if r.fingerprint.is_empty() {
                             r.stream_url.clone()
@@ -7724,53 +7364,37 @@ impl<'a> ShellRenderer<'a> {
                             .iter()
                             .filter(|r| {
                                 r.server_id == srv_id
-                                    && maybe_lib_id.as_ref().is_none_or(|lid| &r.lib_id == lid)
+                                    && maybe_lib_id.as_ref().is_none_or(|lid| r.folder_remainder(lid).is_some())
                             })
                             .map(|r| (r, to_media_item(r)))
                             .collect();
 
-                    if maybe_lib_id.is_none() {
-                        let mut lib_map: std::collections::BTreeMap<
-                            String,
-                            (String, Vec<MediaItem>, u64),
-                        > = std::collections::BTreeMap::new();
-                        for (r, item) in &remote_matches {
-                            total_bytes = total_bytes.saturating_add(item.size_bytes);
-                            let lid = if r.lib_id.is_empty() {
-                                "default".to_string()
-                            } else {
-                                r.lib_id.clone()
-                            };
-                            let lname = if r.lib_name.is_empty() {
-                                lid.clone()
-                            } else {
-                                r.lib_name.clone()
-                            };
-                            let entry = lib_map
-                                .entry(lid)
-                                .or_insert_with(|| (lname, Vec::new(), 0));
-                            entry.1.push(item.clone());
-                            entry.2 = entry.2.saturating_add(item.size_bytes);
-                        }
-                        if lib_map.len() > 1 {
-                            for (lid, (lname, kids, b)) in lib_map {
-                                folder_cards.push(crate::shell_state::CachedFolderCard {
-                                    name: lname,
-                                    path: PathBuf::from(format!("valor-server://{srv_id}/{lid}")),
-                                    is_root: false,
-                                    kids,
-                                    bytes: b,
-                                });
-                            }
-                        } else {
-                            visible_videos = remote_matches.into_iter().map(|(_, it)| it).collect();
-                        }
-                    } else {
-                        for (_, item) in remote_matches {
-                            total_bytes = total_bytes.saturating_add(item.size_bytes);
+                    let current = maybe_lib_id.as_deref().unwrap_or_default();
+                    let mut folders = std::collections::BTreeMap::new();
+                    let single_external_library = remote_matches.first().is_some_and(|(first, _)|
+                        first.server_kind != "valor" && remote_matches.iter().all(|(r, _)| r.lib_id == first.lib_id));
+                    for (remote, item) in remote_matches {
+                        total_bytes = total_bytes.saturating_add(item.size_bytes);
+                        let remaining = remote.folder_remainder(current).unwrap_or_default();
+                        if remaining.is_empty() || single_external_library {
                             visible_videos.push(item);
+                            continue;
                         }
+                        let child = remaining.split('/').next().unwrap_or_default();
+                        let card = folders.entry(child).or_insert_with(|| {
+                            let path = if current.is_empty() { child.to_owned() } else { format!("{current}/{child}") };
+                            crate::shell_state::CachedFolderCard {
+                                name: if remote.server_kind != "valor" && !remote.lib_name.is_empty() {
+                                    remote.lib_name.clone()
+                                } else { child.to_owned() },
+                                path: PathBuf::from(format!("valor-server://{srv_id}/{path}")),
+                                is_root: false, kids: Vec::new(), bytes: 0,
+                            }
+                        });
+                        card.bytes = card.bytes.saturating_add(item.size_bytes);
+                        card.kids.push(item);
                     }
+                    folder_cards.extend(folders.into_values());
                 } else {
                     let mut sub_map: std::collections::BTreeMap<String, (PathBuf, Vec<MediaItem>, u64)> =
                         std::collections::BTreeMap::new();
@@ -7831,6 +7455,7 @@ impl<'a> ShellRenderer<'a> {
                         if r.server_id == srv.id {
                             bytes = bytes.saturating_add(r.size_bytes);
                             kids.push(MediaItem {
+                                peer_metadata: r.peer_metadata(),
                                 id: format!("remote:{}:{}", r.server_id, r.id),
                                 fingerprint: if r.fingerprint.is_empty() {
                                     r.stream_url.clone()
@@ -7960,9 +7585,13 @@ impl<'a> ShellRenderer<'a> {
                 let srv_name = state.server_folder_title(Some(srv_path.as_path()));
                 segs.push((srv_name, Some(srv_path)));
                 if let Some(lib_id) = maybe_lib_id {
-                    let lib_path = PathBuf::from(format!("valor-server://{srv_id}/{lib_id}"));
-                    let lib_name = state.server_folder_title(Some(lib_path.as_path()));
-                    segs.push((lib_name, Some(lib_path)));
+                    let mut path = format!("valor-server://{srv_id}");
+                    for part in lib_id.split('/') {
+                        path.push('/');
+                        path.push_str(part);
+                        let folder = PathBuf::from(&path);
+                        segs.push((state.server_folder_title(Some(&folder)), Some(folder)));
+                    }
                 }
             } else if let Some(root) = state
                 .root_folders
@@ -8276,7 +7905,7 @@ impl<'a> ShellRenderer<'a> {
                                             if let Some(first) = parts.first() {
                                                 if let Some(srv) = state.settings.media_servers.iter().find(|s| s.name.eq_ignore_ascii_case(first)) {
                                                     let p = if parts.len() > 1 {
-                                                        PathBuf::from(format!("valor-server://{}/{}", srv.id, parts[1]))
+                                                        PathBuf::from(format!("valor-server://{}/{}", srv.id, parts[1..].join("/")))
                                                     } else {
                                                         PathBuf::from(format!("valor-server://{}", srv.id))
                                                     };
@@ -8477,7 +8106,7 @@ impl<'a> ShellRenderer<'a> {
                                     }
                                 } else {
                                     ShellAction::QuickSharePath {
-                                        scope_kind: "all".to_string(),
+                                        scope_kind: "folder".to_string(),
                                         target_path: String::new(),
                                     }
                                 };
@@ -10699,6 +10328,7 @@ mod redesign_tests {
     fn sample_item(id: &str, title: &str, fp: &str, path: &str) -> MediaItem {
         let now = Utc::now();
         MediaItem {
+            peer_metadata: None,
             id: id.into(),
             file_path: path.into(),
             title: title.into(),
@@ -11255,7 +10885,7 @@ mod redesign_tests {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),
                 events: vec![egui::Event::PointerMoved(Pos2::new(890.,12.))],
                 ..Default::default()
-            }, |ui| crate::showcase::window_controls(ui,&mut ShellAction::None));
+            }, |ui| crate::showcase::window_controls(ui,&mut ShellAction::None, false));
             let visible = out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{..}));
             if time >= 0.8 {
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
@@ -11781,6 +11411,100 @@ mod redesign_tests {
     }
 
     #[test]
+    fn share_rule_dropdowns_start_collapsed_and_search_accepts_keyboard_selection() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.open_share_modal("folder", "");
+        let files = [
+            sample_item("1", "A", "a", "Movies/Drama/One.mkv"),
+            sample_item("2", "B", "b", "Movies/Drama Two/Two.mkv"),
+        ];
+        let tokens = ShellTokens::default();
+        for frame in 0..6 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 720.))),
+                ..Default::default()
+            };
+            if frame == 2 { input.events.push(egui::Event::Text("drama mov".into())); }
+            if frame == 3 || frame == 4 {
+                input.events.push(egui::Event::Key {
+                    key: if frame == 3 { Key::ArrowDown } else { Key::Enter },
+                    physical_key: None, pressed: true, repeat: false, modifiers: Default::default(),
+                });
+            }
+            let mut result = ctx.run_ui(input, |ui| {
+                share_rule::show(ui.ctx(), &mut state, &files, &tokens, &mut ShellAction::None);
+            });
+            result.textures_delta.clear();
+            if frame == 5 {
+                let labels: Vec<_> = result.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                }).collect();
+                for selected in ["Folder and subfolders", "Anyone on this network", "Always"] {
+                    assert!(labels.contains(&selected), "{labels:?}");
+                }
+                for hidden in ["Entire library", "Require password", "24 hours"] {
+                    assert!(!labels.contains(&hidden));
+                }
+            }
+        }
+        let draft = state.share_modal.as_ref().unwrap();
+        assert_eq!(draft.target_path, "Movies/Drama Two");
+        assert!(!draft.choosing);
+    }
+
+    #[test]
+    fn share_rule_search_selects_only_local_folders_and_preserves_access() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.root_folders = vec![FolderTreeNode::new("Movies".into())];
+        state.open_share_modal("folder", "");
+        let draft = state.share_modal.as_mut().unwrap();
+        draft.query = "drAMA".into();
+        draft.access = "password".into();
+        draft.duration_mins = 60;
+        let files = [
+            sample_item("1", "A", "a", "Movies/Drama/One.mkv"),
+            sample_item("2", "B", "b", "Movies/Drama/Two.mkv"),
+            sample_item("3", "C", "c", "https://peer/Drama/remote.mp4"),
+        ];
+        let tokens = ShellTokens::default();
+        let mut hit = None;
+        for frame in 0..6 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 720.))),
+                ..Default::default()
+            };
+            if frame >= 3 {
+                let pos = hit.expect("matching folder should be selectable");
+                input.events.push(egui::Event::PointerMoved(pos));
+                if frame >= 4 {
+                    input.events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                        pressed: frame == 4, modifiers: Default::default() });
+                }
+            }
+            let mut result = ctx.run_ui(input, |ui| {
+                share_rule::show(ui.ctx(), &mut state, &files, &tokens, &mut ShellAction::None);
+            });
+            result.textures_delta.clear();
+            for shape in result.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    if t.galley.text() == "Movies/Drama" {
+                        hit = Some(t.pos + t.galley.size() * 0.5);
+                    }
+                }
+            }
+        }
+        let draft = state.share_modal.as_ref().unwrap();
+        assert!(!draft.choosing);
+        assert_eq!(draft.target_path, "Movies/Drama");
+        assert_eq!(draft.candidates.as_ref().unwrap().len(), 2);
+        assert_eq!(draft.access, "password");
+        assert_eq!(draft.duration_mins, 60);
+    }
+
+    #[test]
     fn arke_this_pc_tabs_navigation_and_direct_share_modal_render_cleanly() {
         let mut state = ShellState::new();
         state.selected_nav = NavItem::Library;
@@ -11901,6 +11625,17 @@ mod redesign_tests {
             quality_ladder: Vec::new(),
             detail_path: None,
         });
+        let mut peer = state.all_remote_items[0].clone();
+        peer.folder = Some("Shows/Between Steps/Season 1".into());
+        assert_eq!(peer.folder_remainder("Shows"), Some("Between Steps/Season 1"));
+        assert_eq!(peer.folder_remainder("Show"), None);
+        assert_eq!(peer.folder_remainder("Shows/Between Steps/Season 1"), Some(""));
+        assert!(peer.matches_stream(&format!("{}?st=new&quality=auto", peer.stream_url)));
+        assert!(!peer.matches_stream(&format!("{}2", peer.stream_url)));
+        peer.title = peer.fingerprint.clone();
+        assert_eq!(peer.playback_title(), "Between Steps · S01E03");
+        state.navigate_this_pc(Some("valor-server://srv1/Shows/Between Steps/Season 1".into()));
+        assert_eq!(state.go_up_this_pc(), Some(Some("valor-server://srv1/Shows/Between Steps".into())));
         let mut remote_mi = sample_item(
             "srv:srv1:e1",
             "Between Steps",
@@ -11981,8 +11716,29 @@ mod redesign_tests {
         out2.textures_delta.clear();
         assert_eq!(state.folder_cache.visible_videos.len(), 1);
         assert_eq!(state.folder_cache.visible_videos[0].title, "Between Steps");
+
+        state.all_remote_items[0] = peer;
+        state.bump_data_revision();
+        for (path, child) in [
+            ("srv1", Some("Shows")),
+            ("srv1/Shows", Some("Between Steps")),
+            ("srv1/Shows/Between Steps", Some("Season 1")),
+            ("srv1/Shows/Between Steps/Season 1", None),
+        ] {
+            state.navigate_this_pc(Some(format!("valor-server://{path}").into()));
+            let mut frame = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                let _ = renderer.show_with_data(ui, &mut state, 1, 0, &[remote_mi.clone()],
+                    &[], &[], &std::collections::HashMap::new(), &mut textures);
+            });
+            frame.textures_delta.clear();
+            assert_eq!(state.folder_cache.folder_cards.first().map(|c| c.name.as_str()), child);
+            assert_eq!(state.folder_cache.visible_videos.len(), usize::from(child.is_none()));
+        }
     }
 }
+
+#[path = "share_rule.rs"]
+mod share_rule;
 
 #[path = "edge_scroll.rs"]
 mod edge_scroll;

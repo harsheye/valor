@@ -78,6 +78,7 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         let duration = 3600.0 + ((i * 123) % 7200) as f64;
 
         items.push(MediaItem {
+            peer_metadata: None,
             id: format!("movie_{:05}", i),
             fingerprint: format!("fp_movie_{:05}", i),
             file_path: format!(
@@ -116,6 +117,7 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
                 let duration = 2400.0 + ((ep_global_idx * 73) % 1800) as f64;
 
                 items.push(MediaItem {
+                    peer_metadata: None,
                     id: format!("ep_{:05}", ep_global_idx),
                     fingerprint: format!("fp_ep_{:05}", ep_global_idx),
                     file_path: format!(

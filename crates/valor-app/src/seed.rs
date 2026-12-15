@@ -48,6 +48,7 @@ pub fn seed_demo_history(db: &Database) {
     let _ = db.save_collection(&col3);
 
     let item_tpl = MediaItem {
+        peer_metadata: None,
         id: "item_tpl_s1e8".into(),
         fingerprint: "fp_tpl_s1e8".into(),
         file_path: "The.Perfect.Lie.S01E08.1080p.mkv".into(),
@@ -67,6 +68,7 @@ pub fn seed_demo_history(db: &Database) {
         updated_at: ref_now.with_timezone(&Utc),
     };
     let item_video = MediaItem {
+        peer_metadata: None,
         id: "item_video_1".into(),
         fingerprint: "fp_video_1".into(),
         file_path: "Video.mp4".into(),
@@ -86,6 +88,7 @@ pub fn seed_demo_history(db: &Database) {
         updated_at: ref_now.with_timezone(&Utc),
     };
     let item_fc = MediaItem {
+        peer_metadata: None,
         id: "item_fc_1".into(),
         fingerprint: "fp_fc_1".into(),
         file_path: "Fight.Club.1999.1080p.mkv".into(),

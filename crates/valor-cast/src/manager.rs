@@ -10,6 +10,7 @@ use crate::{
     CastDevice, CastPrepStage, CastProtocol, CastRouteMode, CastSnapshot, CastTrackInfo,
 };
 use parking_lot::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     fs,
     path::PathBuf,
@@ -30,6 +31,7 @@ enum WorkerCmd {
         protocol: CastProtocol,
     },
     StartCast {
+        cancelled: Arc<AtomicBool>,
         device_id: String,
         path: PathBuf,
         start_secs: f64,
@@ -38,6 +40,7 @@ enum WorkerCmd {
         preferred_sub_lang: String,
     },
     SwitchDevice {
+        cancelled: Arc<AtomicBool>,
         device_id: String,
         prefs: CastPreferences,
     },
@@ -59,6 +62,7 @@ enum WorkerCmd {
 
 #[derive(Clone)]
 pub struct CastManager {
+    current: Arc<parking_lot::Mutex<Arc<AtomicBool>>>,
     tx: Sender<WorkerCmd>,
     snapshot: Arc<RwLock<CastSnapshot>>,
     devices: Arc<RwLock<Vec<CastDevice>>>,
@@ -93,6 +97,8 @@ impl CastManager {
             .name("valor-cast-worker".into())
             .spawn(move || {
                 let mut rt = CastRuntime {
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    airplay_sent: false,
                     _server: server,
                     server_state,
                     server_port,
@@ -109,6 +115,7 @@ impl CastManager {
                     active_offset_secs: 0.0,
                     generation: 0,
                     last_poll: Instant::now(),
+                    airplay_last_status: Instant::now(),
                 };
 
                 let mut next_tick = Instant::now() + Duration::from_secs(1);
@@ -139,6 +146,7 @@ impl CastManager {
             .ok();
 
         Self {
+            current: Arc::new(parking_lot::Mutex::new(Arc::new(AtomicBool::new(false)))),
             tx,
             snapshot,
             devices,
@@ -159,6 +167,13 @@ impl CastManager {
         });
     }
 
+    fn new_attempt(&self) -> Arc<AtomicBool> {
+        let mut current = self.current.lock();
+        current.store(true, Ordering::Release);
+        *current = Arc::new(AtomicBool::new(false));
+        current.clone()
+    }
+
     pub fn start_cast(
         &self,
         device_id: String,
@@ -169,6 +184,7 @@ impl CastManager {
         preferred_sub_lang: String,
     ) {
         let _ = self.tx.send(WorkerCmd::StartCast {
+            cancelled: self.new_attempt(),
             device_id,
             path,
             start_secs,
@@ -179,7 +195,7 @@ impl CastManager {
     }
 
     pub fn switch_device(&self, device_id: String, prefs: CastPreferences) {
-        let _ = self.tx.send(WorkerCmd::SwitchDevice { device_id, prefs });
+        let _ = self.tx.send(WorkerCmd::SwitchDevice { device_id, prefs, cancelled: self.new_attempt() });
     }
 
     pub fn toggle_play_pause(&self) {
@@ -211,20 +227,30 @@ impl CastManager {
     }
 
     pub fn disconnect(&self) -> Option<(PathBuf, f64)> {
-        let snap = self.snapshot.read().clone();
-        let ret = snap
-            .media_path
-            .map(|p| (p, snap.position_secs.max(0.0)));
+        self.current.lock().store(true, Ordering::Release);
+        let resume = self.snapshot.try_read().and_then(|snap|
+            snap.media_path.clone().map(|p| (p, snap.position_secs.max(0.0))));
         let _ = self.tx.send(WorkerCmd::Disconnect);
-        ret
+        resume
     }
 
     pub fn snapshot(&self) -> CastSnapshot {
-        self.snapshot.read().clone()
+        self.try_snapshot().unwrap_or_else(|| self.snapshot.read().clone())
+    }
+
+    pub fn try_snapshot(&self) -> Option<CastSnapshot> {
+        if self.current.lock().load(Ordering::Acquire) {
+            return Some(CastSnapshot { scanning: self.snapshot.try_read().is_some_and(|s| s.scanning), ..Default::default() });
+        }
+        self.snapshot.try_read().map(|snap| snap.clone())
     }
 
     pub fn devices(&self) -> Vec<CastDevice> {
         self.devices.read().clone()
+    }
+
+    pub fn try_devices(&self) -> Option<Vec<CastDevice>> {
+        self.devices.try_read().map(|list| list.clone())
     }
 
     pub fn detected_encoders(&self) -> Option<&AvailableEncoders> {
@@ -251,6 +277,8 @@ fn status_interval(stage: CastPrepStage) -> Option<Duration> {
 }
 
 struct CastRuntime {
+    cancelled: Arc<AtomicBool>,
+    airplay_sent: bool,
     _server: Option<LocalVideoServer>,
     server_state: Option<Arc<RwLock<crate::server::ServerSharedState>>>,
     server_port: u16,
@@ -271,6 +299,7 @@ struct CastRuntime {
     active_offset_secs: f64,
     generation: u64,
     last_poll: Instant,
+    airplay_last_status: Instant,
 }
 
 impl CastRuntime {
@@ -300,9 +329,10 @@ impl CastRuntime {
                 *guard = merged.clone();
                 drop(guard);
                 save_device_cache(&merged);
+                let receiver_url = build_receiver_url(self.server_port);
                 let mut snap = self.snapshot.write();
                 snap.scanning = false;
-                snap.receiver_url = build_receiver_url(self.server_port);
+                snap.receiver_url = receiver_url;
             }
             WorkerCmd::AddManual { ip, name, protocol } => {
                 if ip.trim().is_empty() {
@@ -318,6 +348,7 @@ impl CastRuntime {
                 save_device_cache(&cloned);
             }
             WorkerCmd::StartCast {
+                cancelled,
                 device_id,
                 path,
                 start_secs,
@@ -325,6 +356,8 @@ impl CastRuntime {
                 preferred_audio_lang,
                 preferred_sub_lang,
             } => {
+                if cancelled.load(Ordering::Acquire) { return; }
+                self.cancelled = cancelled;
                 let Some(device) = self.devices.read().iter().find(|d| d.id == device_id).cloned()
                 else {
                     self.set_error("Selected cast device not found.");
@@ -333,6 +366,7 @@ impl CastRuntime {
                 self.stop_active_transport();
                 self.hls = None;
                 self.hls_prev = None;
+                self.active_probe = None;
                 self.active_device = Some(device.clone());
                 self.active_prefs = prefs;
                 {
@@ -349,7 +383,10 @@ impl CastRuntime {
                     snap.notice = Some("Inspecting media streams…".into());
                 }
 
+                if !self.check_airplay() {return;}
+                self.snapshot.write().stage = CastPrepStage::Probing;
                 let probe = probe_media(&path, 0.0, &[]);
+                if self.cancelled.load(Ordering::Acquire) {return;}
                 self.active_audio_idx =
                     pick_track_index(&probe.audio_tracks, &preferred_audio_lang).unwrap_or(0);
                 self.active_sub_idx = if self.active_prefs.start_subtitle
@@ -362,7 +399,9 @@ impl CastRuntime {
                 self.active_probe = Some(probe);
                 self.launch_current_pipeline(start_secs.max(0.0));
             }
-            WorkerCmd::SwitchDevice { device_id, prefs } => {
+            WorkerCmd::SwitchDevice { device_id, prefs, cancelled } => {
+                if cancelled.load(Ordering::Acquire) {return;}
+                self.cancelled = cancelled;
                 let Some(device) = self.devices.read().iter().find(|d| d.id == device_id).cloned()
                 else {
                     return;
@@ -374,6 +413,7 @@ impl CastRuntime {
                 self.active_device = Some(device.clone());
                 self.active_prefs = prefs;
                 self.snapshot.write().device = Some(device);
+                if !self.check_airplay() {return;}
                 self.launch_current_pipeline(pos);
             }
             WorkerCmd::TogglePlayPause => {
@@ -519,21 +559,41 @@ impl CastRuntime {
                 self.hls_prev = None;
                 self.active_device = None;
                 self.active_probe = None;
+                let receiver_url = build_receiver_url(self.server_port);
                 let mut snap = self.snapshot.write();
                 *snap = CastSnapshot {
-                    receiver_url: build_receiver_url(self.server_port),
+                    receiver_url,
                     ..Default::default()
                 };
             }
         }
     }
 
+    fn check_airplay(&self) -> bool {
+        if let Some(dev) = self.active_device.as_ref().filter(|d| d.protocol == CastProtocol::AirPlay) {
+            self.snapshot.write().stage = CastPrepStage::Connecting;
+            if let Err(error) = roku::check_airplay_access(&dev.ip, dev.port) {
+                self.set_error(&error);
+                return false;
+            }
+        }
+        !self.cancelled.load(Ordering::Acquire)
+    }
+
     fn launch_current_pipeline(&mut self, start_secs: f64) {
+        if self.cancelled.load(Ordering::Acquire) {return;}
         let (Some(device), Some(probe)) = (self.active_device.clone(), self.active_probe.clone())
         else {
             return;
         };
-        let Some(lan_ip) = local_ipv4_for_lan() else {
+        let route = std::net::UdpSocket::bind("0.0.0.0:0").ok().and_then(|socket| {
+            socket.connect((device.ip.parse::<std::net::Ipv4Addr>().ok()?,device.port)).ok()?;
+            match socket.local_addr().ok()?.ip() {
+                std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+                _ => None,
+            }
+        });
+        let Some(lan_ip) = route.or_else(local_ipv4_for_lan) else {
             self.set_error("No active local network IPv4 address found.");
             return;
         };
@@ -659,6 +719,7 @@ impl CastRuntime {
                     return;
                 }
                 let start = |plan: &crate::CastPlan| {
+                    if self.cancelled.load(Ordering::Acquire) {return Err("Cancelled".to_owned());}
                     let hls = HlsTranscodeSession::start_with_cache(
                         &probe.path, &session_id, begin, probe.duration_secs, plan,
                         &crate::transcode::HlsCacheOptions::default(),
@@ -668,13 +729,15 @@ impl CastRuntime {
                     let timeout = if plan.ffmpeg_encoder == "libx264" { 20 } else { 6 };
                     let deadline = Instant::now() + Duration::from_secs(timeout);
                     while !master.is_file() && Instant::now() < deadline && hls.is_alive() {
-                        hls.wait_for_next_segment(Duration::from_millis(250));
+                        if self.cancelled.load(Ordering::Acquire) {return Err("Cancelled".to_owned());}
+                        hls.wait_for_next_segment(Duration::from_millis(50));
                     }
                     if master.is_file() { Ok(hls) } else {
                         Err(hls.error_text().unwrap_or_else(|| "Cast playlist did not become ready".into()))
                     }
                 };
                 let mut result = start(&plan);
+                if self.cancelled.load(Ordering::Acquire) {return;}
                 if result.is_err() && plan.mode == CastRouteMode::HlsTranscode
                     && plan.ffmpeg_encoder != "libx264" && caps.x264 {
                     plan.ffmpeg_encoder = "libx264";
@@ -769,6 +832,7 @@ impl CastRuntime {
             snap.output_bitrate_mbps = plan.max_bitrate_mbps;
         }
 
+        if self.cancelled.load(Ordering::Acquire) {return;}
         let res = match device.protocol {
             CastProtocol::Dlna => {
                 if let Some(ref ctrl) = device.av_transport_url {
@@ -827,7 +891,9 @@ impl CastRuntime {
                 } else {
                     0.0
                 };
-                roku::airplay_play(&device.ip, device.port, &stream_url, frac)
+                let result = roku::airplay_play(&device.ip, device.port, &stream_url, frac);
+                self.airplay_sent = result.is_ok();
+                result
             }
             CastProtocol::WebReceiver => Ok(()),
         };
@@ -835,7 +901,12 @@ impl CastRuntime {
         match res {
             Ok(()) => {
                 let mut snap = self.snapshot.write();
-                snap.stage = CastPrepStage::Playing;
+                if device.protocol == CastProtocol::AirPlay {
+                    self.airplay_last_status = Instant::now();
+                    snap.stage = CastPrepStage::Buffering;
+                } else {
+                    snap.stage = CastPrepStage::Playing;
+                }
             }
             Err(err) => {
                 self.set_error(&err);
@@ -844,6 +915,7 @@ impl CastRuntime {
     }
 
     fn tick(&mut self) {
+        if self.cancelled.load(Ordering::Acquire) {return;}
         // Feed the throttle: playhead (absolute) vs encoded frontier.
         // Suspends ffmpeg while >60s ahead; resumes below 30s ahead.
         if let Some(ref hls) = self.hls {
@@ -876,6 +948,21 @@ impl CastRuntime {
         if self.last_poll.elapsed() < interval { return; }
         self.last_poll = Instant::now();
         match dev.protocol {
+            CastProtocol::AirPlay => {
+                if let Some((position,duration)) = roku::airplay_position(&dev.ip,dev.port) {
+                    let mut snap = self.snapshot.write();
+                    let pos = self.active_offset_secs + position;
+                    if stage != CastPrepStage::Buffering || (pos-snap.position_secs).abs()>0.05 {
+                        self.airplay_last_status = Instant::now();
+                        snap.position_secs = pos;
+                        if snap.duration_secs <= 0. {snap.duration_secs = self.active_offset_secs + duration;}
+                        if stage != CastPrepStage::Paused {snap.stage = CastPrepStage::Playing;}
+                    }
+                }
+                if self.airplay_last_status.elapsed() > Duration::from_secs(18) {
+                    self.set_error("AirPlay did not confirm playback. Check the Mac’s AirPlay permissions.");
+                }
+            }
             CastProtocol::Dlna => {
                 if let Some(ref ctrl) = dev.av_transport_url {
                     if let Some((pos, dur)) = dlna::get_position_info(ctrl) {
@@ -948,7 +1035,8 @@ impl CastRuntime {
                         let _ = dlna::stop(ctrl);
                     }
                 }
-                CastProtocol::AirPlay => {
+                CastProtocol::AirPlay if self.airplay_sent => {
+                    self.airplay_sent = false;
                     let _ = roku::airplay_stop(&dev.ip, dev.port);
                 }
                 CastProtocol::Roku => {
@@ -1069,6 +1157,28 @@ fn save_device_cache(devices: &[CastDevice]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancel_hides_late_worker_updates_and_invalidates_preparation() {
+        let (tx,rx) = mpsc::channel();
+        let manager = CastManager {
+            tx, current: Arc::new(parking_lot::Mutex::new(Arc::new(AtomicBool::new(false)))),
+            snapshot: Arc::new(RwLock::new(CastSnapshot::default())),
+            devices: Default::default(), encoders: Default::default(), server_port:0,
+        };
+        let attempt = manager.new_attempt();
+        let mut busy = manager.snapshot.write();
+        busy.stage = CastPrepStage::Transcoding;
+        assert!(manager.try_snapshot().is_none());
+        manager.disconnect();
+        assert_eq!(manager.try_snapshot().unwrap().stage, CastPrepStage::Idle);
+        drop(busy);
+        assert!(attempt.load(Ordering::Acquire));
+        assert!(matches!(rx.try_recv(),Ok(WorkerCmd::Disconnect)));
+        manager.snapshot.write().stage = CastPrepStage::Playing;
+        assert_eq!(manager.snapshot().stage,CastPrepStage::Idle);
+        assert!(!manager.new_attempt().load(Ordering::Acquire));
+    }
 
     #[test]
     fn status_polling_tracks_playback_activity() {

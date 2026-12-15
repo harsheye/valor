@@ -19,17 +19,22 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
-use valor_core::models::{MediaItem, PlaybackPosition};
+use valor_core::models::{MediaCategory, MediaItem, PeerMetadata, PlaybackPosition};
 use valor_core::settings::{ValorShareRule, ValorShareSettings};
 
 pub const VALOR_DISCOVERY_PORT: u16 = 9473;
 const VALOR_DISCOVER_MAGIC: &[u8] = b"VALOR_DISCOVER_V1";
+const DISCOVERY_GROUP: std::net::Ipv4Addr = std::net::Ipv4Addr::new(239, 255, 94, 73);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValorRemoteItemDto {
     pub fingerprint: String,
     pub title: String,
     pub kind: String,
+    #[serde(default)]
+    pub media_kind: Option<String>,
+    #[serde(default)]
+    pub episode_title: Option<String>,
     pub folder: String,
     pub series_name: Option<String>,
     pub season_number: Option<u32>,
@@ -177,7 +182,33 @@ fn detach_viewer(map: &mut HashMap<String, ShareHlsSession>, viewer: u128) {
     }
 }
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct LibraryMatch {
+    pub metadata: PeerMetadata,
+    pub title: String,
+    pub series: Option<String>,
+    pub season: Option<u32>,
+    pub episode: Option<u32>,
+    pub episode_title: Option<String>,
+}
+
+impl LibraryMatch {
+    fn wire_kind(&self) -> &'static str {
+        match self.metadata.category {
+            MediaCategory::Series => "Episode",
+            MediaCategory::Movie => "Movie",
+            MediaCategory::OtherMedia => "Video",
+        }
+    }
+
+    fn media_kind(&self) -> &'static str {
+        if self.metadata.category == MediaCategory::Series { "Series" } else { self.wire_kind() }
+    }
+}
+
 pub struct ValorShareSnapshot {
+    library_roots: Vec<PathBuf>,
+    matches: HashMap<String, LibraryMatch>,
     pub settings: ValorShareSettings,
     pub items: Vec<MediaItem>,
     index: HashMap<String, usize>,
@@ -225,6 +256,8 @@ impl Default for ValorShareSnapshot {
             items: Vec::new(),
             index: HashMap::new(),
             revision: 0,
+            library_roots: Vec::new(),
+            matches: HashMap::new(),
             item_versions: HashMap::new(),
             counts: Default::default(),
             positions: HashMap::new(),
@@ -279,6 +312,18 @@ impl ValorShareManager {
         }
     }
 
+    pub fn set_library_roots(&self, roots: Vec<PathBuf>) {
+        let mut snap = self.snapshot.write();
+        if snap.library_roots != roots {
+            snap.library_roots = roots;
+            snap.revision = snap.revision.wrapping_add(1);
+            let revision = snap.revision;
+            for version in snap.item_versions.values_mut() {
+                *version = revision;
+            }
+        }
+    }
+
     pub fn update_data(
         &mut self,
         settings: &ValorShareSettings,
@@ -295,6 +340,17 @@ impl ValorShareManager {
         positions: &HashMap<String, PlaybackPosition>,
         telemetry: &HashMap<String, valor_core::models::MediaTelemetry>,
     ) {
+        self.update_catalog(settings, items, positions, telemetry, HashMap::new());
+    }
+
+    pub(crate) fn update_catalog(
+        &mut self,
+        settings: &ValorShareSettings,
+        items: &[MediaItem],
+        positions: &HashMap<String, PlaybackPosition>,
+        telemetry: &HashMap<String, valor_core::models::MediaTelemetry>,
+        matches: HashMap<String, LibraryMatch>,
+    ) {
         if !settings.enabled {
             self.stop();
             let mut snap = self.snapshot.write();
@@ -302,6 +358,7 @@ impl ValorShareManager {
                 snap.items.clear();
                 snap.index.clear();
                 snap.item_versions.clear();
+                snap.matches.clear();
                 snap.positions.clear();
                 snap.telemetry.clear();
                 snap.sessions.clear();
@@ -323,7 +380,7 @@ impl ValorShareManager {
                 let snap = self.snapshot.read();
                 snap.index.keys().filter(|fp|
                     snap.positions.get(*fp) != positions.get(*fp) ||
-                    snap.telemetry.get(*fp) != telemetry.get(*fp)
+                    snap.telemetry.get(*fp) != telemetry.get(*fp) || snap.matches.get(*fp) != matches.get(*fp)
                 ).cloned().collect::<Vec<_>>()
             };
             if !changed.is_empty() {
@@ -342,6 +399,7 @@ impl ValorShareManager {
                     }
                     snap.item_versions.insert(fp, revision);
                 }
+                snap.matches = matches;
                 snap.revision = revision;
             }
         } else {
@@ -357,13 +415,18 @@ impl ValorShareManager {
             let versions = items.iter().map(|it| {
                 let fp = &it.fingerprint;
                 let same = !config_changed && snap.index.get(fp).and_then(|&i| snap.items.get(i)) == Some(it)
-                    && snap.positions.get(fp) == positions.get(fp) && snap.telemetry.get(fp) == telemetry.get(fp);
+                    && snap.positions.get(fp) == positions.get(fp) && snap.telemetry.get(fp) == telemetry.get(fp) && snap.matches.get(fp) == matches.get(fp);
                 let version = if same { snap.item_versions.get(fp).copied().unwrap_or(revision) } else { revision };
                 (fp.clone(), version)
             }).collect();
             drop(snap);
             let mut snap = self.snapshot.write();
-            if snap.settings.rules != settings.rules { snap.sessions.clear(); }
+            if snap.settings.rules != settings.rules {
+                snap.sessions.clear();
+                // Revoke previously signed media URLs when the access policy changes.
+                ring::rand::SecureRandom::fill(&SystemRandom::new(), &mut snap.hmac_secret)
+                    .expect("system random source unavailable");
+            }
             snap.settings = settings.clone();
             snap.revision = revision;
             snap.index = index;
@@ -371,12 +434,13 @@ impl ValorShareManager {
             snap.items = items;
             snap.positions = positions;
             snap.telemetry = telemetry;
+            snap.matches = matches;
         }
 
         let now_unix = chrono::Utc::now().timestamp();
         let has_active_rule = settings.rules.iter().any(|r| r.is_active_at(now_unix));
         let has_sync_room = !self.snapshot.read().sync_rooms.is_empty();
-        if !has_active_rule && !has_sync_room {
+        if settings.private_sharing && !has_active_rule && !has_sync_room {
             self.stop();
             return;
         }
@@ -550,6 +614,28 @@ pub fn discover_valor_peers(
     discover_on_interfaces(timeout, self_instance_id, self_port, &ifaces)
 }
 
+// Binding a source address alone does not select the multicast adapter on Windows.
+fn multicast_probe(socket: &UdpSocket, ip: std::net::Ipv4Addr) {
+    let bytes = ip.octets();
+    #[cfg(windows)]
+    let result = {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, IPPROTO_IP, IP_MULTICAST_IF};
+        // SAFETY: the socket and the four network-order address bytes live through the call.
+        unsafe { setsockopt(socket.as_raw_socket() as _, IPPROTO_IP, IP_MULTICAST_IF, bytes.as_ptr(), 4) }
+    };
+    #[cfg(unix)]
+    let result = {
+        use std::os::fd::AsRawFd;
+        // SAFETY: IP_MULTICAST_IF accepts a four-byte in_addr in network order.
+        unsafe { libc::setsockopt(socket.as_raw_fd(), libc::IPPROTO_IP, libc::IP_MULTICAST_IF,
+            bytes.as_ptr().cast(), 4) }
+    };
+    if result == 0 && socket.set_multicast_ttl_v4(1).is_ok() {
+        let _ = socket.send_to(VALOR_DISCOVER_MAGIC, (DISCOVERY_GROUP, VALOR_DISCOVERY_PORT));
+    }
+}
+
 pub(crate) fn discover_on_interfaces(
     timeout: Duration, self_instance_id: &str, self_port: u16,
     ifaces: &[(std::net::Ipv4Addr, std::net::Ipv4Addr)],
@@ -568,6 +654,7 @@ pub(crate) fn discover_on_interfaces(
         if let Ok(sock) = UdpSocket::bind(SocketAddr::from((*ip, 0))) {
             let _ = sock.set_broadcast(true);
             let _ = sock.set_nonblocking(true);
+            multicast_probe(&sock, *ip);
             if sock.send_to(VALOR_DISCOVER_MAGIC, (bcast, VALOR_DISCOVERY_PORT)).is_ok() {
                 sent.insert((*ip,bcast));
             }
@@ -575,11 +662,15 @@ pub(crate) fn discover_on_interfaces(
         }
     }
 
-    if sent.is_empty() {
+    // Local send success does not mean a directed broadcast was forwarded.
+    {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
             let _ = sock.set_broadcast(true);
             let _ = sock.set_nonblocking(true);
             let _ = sock.send_to(VALOR_DISCOVER_MAGIC, SocketAddr::from(([255,255,255,255], VALOR_DISCOVERY_PORT)));
+            if sent.is_empty() {
+                multicast_probe(&sock, std::net::Ipv4Addr::UNSPECIFIED);
+            }
             sockets.push(sock);
         }
     }
@@ -707,21 +798,49 @@ fn start_share_server(
     });
 
     #[cfg(not(test))]
-    if let Ok(udp) = UdpSocket::bind(("0.0.0.0", VALOR_DISCOVERY_PORT)) {
-        let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
+    {
         let flag_udp = Arc::clone(&shutdown);
         let snap_udp = Arc::clone(&snapshot);
         std::thread::Builder::new()
             .name("valor-share-discovery".into())
             .spawn(move || {
+                // The previous listener may still be leaving recv_from after a restart.
+                let udp = loop {
+                    if flag_udp.load(Ordering::Relaxed) { return; }
+                    match UdpSocket::bind(("0.0.0.0", VALOR_DISCOVERY_PORT)) {
+                        Ok(socket) => break socket,
+                        Err(e) => {
+                            tracing::warn!("Valor discovery UDP {VALOR_DISCOVERY_PORT}: {e}");
+                            std::thread::sleep(Duration::from_secs(2));
+                        }
+                    }
+                };
+                let _ = udp.set_read_timeout(Some(Duration::from_millis(250)));
+                let mut joined = std::collections::HashSet::new();
+                let mut refresh = std::time::Instant::now();
                 let mut buf = [0u8; 256];
                 while !flag_udp.load(Ordering::Relaxed) {
+                    if std::time::Instant::now() >= refresh {
+                        let mut addresses: std::collections::HashSet<_> = valor_core::net::detect_all_local_lan_interfaces()
+                            .into_iter().map(|(ip,_)| ip).collect();
+                        if addresses.is_empty() { addresses.insert(std::net::Ipv4Addr::UNSPECIFIED); }
+                        joined.retain(|ip| {
+                            if addresses.contains(ip) {return true;}
+                            let _ = udp.leave_multicast_v4(&DISCOVERY_GROUP, ip);
+                            false
+                        });
+                        for ip in addresses {
+                            if !joined.contains(&ip) && udp.join_multicast_v4(&DISCOVERY_GROUP,&ip).is_ok() {
+                                joined.insert(ip);
+                            }
+                        }
+                        refresh = std::time::Instant::now() + Duration::from_secs(45);
+                    }
                     if let Ok((n, src)) = udp.recv_from(&mut buf) {
                         if &buf[..n] == VALOR_DISCOVER_MAGIC {
                             let snap = snap_udp.read();
                             let now = chrono::Utc::now().timestamp();
-                            let has_active_rule = snap.settings.rules.iter().any(|r| r.is_active_at(now));
-                            if snap.settings.enabled && !snap.settings.private_sharing && has_active_rule {
+                            if snap.settings.enabled && !snap.settings.private_sharing {
                                 let (open_count, protected_count) = share_counts(&snap, now);
                                 let reply = ValorDiscoveryReply {
                                     instance_id: snap.settings.instance_id.clone(),
@@ -859,6 +978,38 @@ pub fn verify_stream_url_token(hmac_secret: &[u8; 32], fp: &str, token: &str, no
     hmac::verify(&key, msg.as_bytes(), &sig).is_ok()
 }
 
+// Send a virtual path only. Never include a drive, home path or ancestors
+// above the explicitly shared folder or configured scan root.
+fn shared_folder(file: &str, rule: &ValorShareRule, roots: &[PathBuf]) -> String {
+    let Some(parent) = Path::new(file).parent() else { return String::new() };
+    let root = match rule.scope_kind.as_str() {
+        "folder" => Some(Path::new(&rule.target_path)),
+        "all" => roots.iter().map(PathBuf::as_path)
+            .filter(|p| parent.starts_with(p)).min_by_key(|p| p.components().count()),
+        _ => return String::new(),
+    };
+    let Some((root, relative)) = root.filter(|p| !p.as_os_str().is_empty())
+        .and_then(|p| parent.strip_prefix(p).ok().map(|rel| (p, rel))) else {
+        return parent.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    };
+    root.file_name().into_iter().chain(relative.components().filter_map(|c| match c {
+        std::path::Component::Normal(name) => Some(name),
+        _ => None,
+    })).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+#[test]
+fn shared_folders_keep_hierarchy_without_host_paths() {
+    let mut rule = ValorShareRule { scope_kind: "all".into(), ..Default::default() };
+    let file = "/private/Videos/Show/Season 1/e.mp4";
+    assert_eq!(shared_folder(file, &rule, &["/private/Videos".into()]), "Videos/Show/Season 1");
+    rule.scope_kind = "folder".into();
+    rule.target_path = "/private/Videos/Show".into();
+    assert_eq!(shared_folder(file, &rule, &[]), "Show/Season 1");
+    rule.scope_kind = "item".into();
+    assert_eq!(shared_folder(file, &rule, &[]), "");
+}
+
 pub fn rule_matches_item(rule: &ValorShareRule, item: &MediaItem) -> bool {
     match rule.scope_kind.as_str() {
         "all" => true,
@@ -909,6 +1060,34 @@ fn expire_peer_catalogs(snap: &mut ValorShareSnapshot, now_unix: i64) {
     });
 }
 
+fn shared_match(snap: &ValorShareSnapshot, item: &MediaItem) -> LibraryMatch {
+    let parsed = valor_library::parser::parse_media_filename(&item.file_path);
+    let mut result = snap.matches.get(&item.fingerprint).cloned().unwrap_or_else(|| {
+        let category = valor_ui::view_models::classify_media_item(item);
+        LibraryMatch {
+            metadata: PeerMetadata { category, tmdb_id: None, year: None },
+            title: item.title.clone(),
+            series: item.series_id.clone(),
+            season: item.season_number,
+            episode: item.episode_number,
+            episode_title: None,
+        }
+    });
+    result.metadata.year = result.metadata.year.or(parsed.year);
+    result.metadata.tmdb_id = result.metadata.tmdb_id
+        .or_else(|| snap.telemetry.get(&item.fingerprint).and_then(|t| t.tmdb_id))
+        .or_else(|| parsed.tmdb_id.map(u64::from)).filter(|id| *id > 0);
+    if result.metadata.category == MediaCategory::Series {
+        result.series.get_or_insert_with(|| result.title.clone());
+    } else {
+        result.series = None;
+        result.season = None;
+        result.episode = None;
+        result.episode_title = None;
+    }
+    result
+}
+
 fn catalog_revision(snap: &ValorShareSnapshot, now: i64) -> String {
     // Time-based rules can change visibility without a settings write.
     let active: String = snap.settings.rules.iter()
@@ -922,28 +1101,34 @@ fn share_counts(snap: &ValorShareSnapshot, now: i64) -> (usize, usize) {
     if let Some((cached, open, protected)) = &*counts {
         if *cached == key { return (*open, *protected); }
     }
-    let open = count_items_by_mode(snap, now, "open");
-    let protected = count_items_by_mode(snap, now, "password");
+    let active: Vec<_> = snap.settings.rules.iter().filter(|r| r.is_active_at(now)).collect();
+    let (mut open, mut protected) = (0, 0);
+    for item in &snap.items {
+        let rules = winning_rules(&active, item);
+        if rules.iter().any(|r| r.access_mode == "password") {
+            protected += 1;
+        } else if !rules.is_empty() {
+            open += 1;
+        }
+    }
     *counts = Some((key, open, protected));
     (open, protected)
 }
 
-fn count_items_by_mode(snap: &ValorShareSnapshot, now_unix: i64, access_mode: &str) -> usize {
-    let active_rules: Vec<&ValorShareRule> = snap
-        .settings
-        .rules
-        .iter()
-        .filter(|r| r.is_active_at(now_unix) && r.access_mode == access_mode)
-        .collect();
-    if active_rules.is_empty() {
-        return 0;
+fn winning_rules<'a>(active: &[&'a ValorShareRule], item: &MediaItem) -> Vec<&'a ValorShareRule> {
+    let mut best = (0, 0);
+    let mut winners = Vec::new();
+    for &rule in active {
+        if !rule_matches_item(rule, item) { continue; }
+        let rank = rule_specificity(rule);
+        if rank > best {
+            best = rank;
+            winners.clear();
+        }
+        if rank == best { winners.push(rule); }
     }
-    snap.items
-        .iter()
-        .filter(|it| active_rules.iter().any(|r| rule_matches_item(r, it)))
-        .count()
+    winners
 }
-
 pub fn rule_specificity(rule: &ValorShareRule) -> (u8, usize) {
     match rule.scope_kind.as_str() {
         "item" => (3, norm_cmp_path(&rule.target_path).len()),
@@ -996,29 +1181,7 @@ fn authorized_matches<'a>(
 
     let mut out = Vec::new();
     for it in items {
-        let mut best_spec: Option<(u8, usize)> = None;
-        let mut winning: Vec<&ValorShareRule> = Vec::new();
-        for &r in &active_rules {
-            if !rule_matches_item(r, it) {
-                continue;
-            }
-            let spec = rule_specificity(r);
-            match best_spec {
-                None => {
-                    best_spec = Some(spec);
-                    winning.push(r);
-                }
-                Some(cur) if spec > cur => {
-                    best_spec = Some(spec);
-                    winning.clear();
-                    winning.push(r);
-                }
-                Some(cur) if spec == cur => {
-                    winning.push(r);
-                }
-                _ => {}
-            }
-        }
+        let winning = winning_rules(&active_rules, it);
         if winning.is_empty() {
             continue;
         }
@@ -1450,6 +1613,7 @@ fn handle_http_client(
             k
         });
         expire_peer_catalogs(&mut snap, now_unix);
+        snap.recent_clients.lock().insert(peer_ip.clone(),now_unix);
         snap.sessions.insert(
             token.clone(),
             ValorSession {
@@ -1542,16 +1706,9 @@ fn handle_http_client(
         let list: Vec<ValorRemoteItemDto> = authorized
             .into_iter()
             .map(|(it, rule)| {
-                let is_ep = it.series_id.is_some()
-                    || it.season_number.is_some()
-                    || it.episode_number.is_some();
-                let parsed = valor_library::parser::parse_media_filename(&it.file_path);
+                let info = shared_match(&snap, it);
                 let pos = snap.positions.get(&it.fingerprint);
-                let folder = Path::new(&it.file_path)
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
+                let folder = shared_folder(&it.file_path, rule, &snap.library_roots);
                 let st_tok = if rule.access_mode == "password" {
                     format!(
                         "?st={}",
@@ -1561,19 +1718,21 @@ fn handle_http_client(
                     String::new()
                 };
                 let tele = snap.telemetry.get(&it.fingerprint);
-                let tmdb_id = tele.and_then(|t| t.tmdb_id).or_else(|| parsed.tmdb_id.map(|n| n as u64));
+                let tmdb_id = info.metadata.tmdb_id;
                 let ladder = share_quality_ladder(it.height, limit);
                 let stream_path = share_stream_path(&it.fingerprint, &st_tok, it.height, limit);
                 let hls_path = (limit > 0).then(|| format!("{stream_path}&quality=auto"));
                 ValorRemoteItemDto {
                     fingerprint: it.fingerprint.clone(),
-                    title: it.title.clone(),
-                    kind: if is_ep { "Episode".into() } else { "Movie".into() },
+                    kind: info.wire_kind().into(),
+                    media_kind: Some(info.media_kind().into()),
+                    title: info.title,
                     folder,
-                    series_name: it.series_id.clone(),
-                    season_number: it.season_number,
-                    episode_number: it.episode_number,
-                    year: parsed.year,
+                    series_name: info.series,
+                    season_number: info.season,
+                    episode_number: info.episode,
+                    episode_title: info.episode_title,
+                    year: info.metadata.year,
                     duration_secs: it.duration,
                     size_bytes: it.size_bytes,
                     width: it.width,
@@ -1660,13 +1819,14 @@ fn handle_http_client(
             let parsed_auth = extract_request_credentials(&headers, &query, &snap, now_unix);
             authorized_item(&snap, now_unix, &parsed_auth, &fp)
                 .map(|(it, rule)| (snap.hmac_secret, snap.settings.clone(), it.clone(), rule.clone(),
-                    snap.telemetry.get(&fp).cloned(), snap.positions.get(&fp).cloned()))
+                    snap.telemetry.get(&fp).cloned(), snap.positions.get(&fp).cloned(),
+                        shared_folder(&it.file_path, rule, &snap.library_roots), shared_match(&snap, it)))
         };
         match found {
-            Some((secret, settings, item, rule, tele, pos)) => {
+            Some((secret, settings, item, rule, tele, pos, folder, info)) => {
                 // ffprobe can wait for a sleeping disk. Release the catalog
                 // lock before any filesystem access or response writes.
-                let payload = build_detail_json(&secret, &settings, &item, &rule, now_unix, tele.as_ref(), pos.as_ref());
+                let payload = build_detail_json(&info, &folder, &secret, &settings, &item, &rule, now_unix, tele.as_ref(), pos.as_ref());
                 write_json_gz(&mut stream, "200 OK", &payload, client_accepts_gzip);
             }
             None => write_simple(&mut stream, "404 Not Found", "application/json", b"{\"error\":\"Not found or not authorized\"}"),
@@ -2118,6 +2278,8 @@ fn share_stream_path(fp: &str, suffix: &str, height: Option<u32>, limit: u32) ->
 }
 
 fn build_detail_json(
+    info: &LibraryMatch,
+    folder: &str,
     secret: &[u8; 32],
     settings: &ValorShareSettings,
     it: &MediaItem,
@@ -2126,10 +2288,9 @@ fn build_detail_json(
     tele: Option<&valor_core::models::MediaTelemetry>,
     pos: Option<&PlaybackPosition>,
 ) -> serde_json::Value {
-    let parsed = valor_library::parser::parse_media_filename(&it.file_path);
     let limit = transcode_limit(settings);
     let allow_transcoding = limit > 0;
-    let tmdb_id = tele.and_then(|t| t.tmdb_id).or_else(|| parsed.tmdb_id.map(|n| n as u64));
+    let tmdb_id = info.metadata.tmdb_id;
     let probe = valor_cast::probe_media(Path::new(&it.file_path), it.duration, &[]);
     let duration = if probe.duration_secs > 0.0 { probe.duration_secs } else { it.duration };
     let size = if probe.size_bytes > 0 { probe.size_bytes } else { it.size_bytes };
@@ -2159,14 +2320,16 @@ fn build_detail_json(
     })).collect();
     serde_json::json!({
         "fingerprint": it.fingerprint,
-        "title": it.title,
+        "title": info.title,
         "file_name": Path::new(&it.file_path).file_name().map(|n| n.to_string_lossy().to_string()),
-        "folder": Path::new(&it.file_path).parent().and_then(|pp| pp.file_name()).map(|n| n.to_string_lossy().to_string()),
-        "kind": if it.series_id.is_some() || it.season_number.is_some() || it.episode_number.is_some() { "Episode" } else { "Movie" },
-        "series_name": it.series_id,
-        "season_number": it.season_number,
-        "episode_number": it.episode_number,
-        "year": parsed.year,
+        "folder": folder,
+        "kind": info.wire_kind(),
+        "media_kind": info.media_kind(),
+        "series_name": info.series,
+        "season_number": info.season,
+        "episode_number": info.episode,
+        "episode_title": info.episode_title,
+        "year": info.metadata.year,
         "duration_secs": duration,
         "size_bytes": size,
         "width": it.width.or_else(|| probe.video.as_ref().map(|v| v.width)),
@@ -3099,9 +3262,46 @@ fn parse_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
 pub(crate) mod tests {
     use super::*;
 
+    #[test]
+    fn nested_access_counts_match_catalog_and_credentials() {
+        let mut snap=ValorShareSnapshot::default();
+        snap.settings=test_settings();
+        snap.items=vec![mk_item("public","/library/free/a.mp4"),mk_item("locked","/library/private/b.mp4"),
+            mk_item("nested","/library/private/free/c.mp4"),mk_item("second","/library/other/d.mp4")];
+        for (folder,pass) in [("private","first"),("private/free",""),("other","second")] {
+            snap.settings.rules.push(ValorShareRule{
+                id:folder.into(),scope_kind:"folder".into(),target_path:format!("/library/{folder}"),
+                enabled:true,access_mode:if pass.is_empty() {"open"} else {"password"}.into(),
+                password:if pass.is_empty(){String::new()}else{ValorShareRule::hash_password(pass)},
+                ..Default::default()
+            });
+        }
+        assert_eq!(share_counts(&snap,1000),(2,2));
+        let visible=|pass:&str| authorized_items_for(&snap,1000,Some(&(String::new(),pass.into())))
+            .into_iter().map(|(item,_)|item.fingerprint.clone()).collect::<Vec<_>>();
+        assert_eq!(visible(""),["public","nested"]);
+        assert_eq!(visible("first"),["public","locked","nested"]);
+        assert_eq!(visible("second"),["public","nested","second"]);
+    }
+
+    #[test]
+    fn public_empty_server_listens_without_granting_media_access() {
+        let mut settings = test_settings();
+        settings.rules.clear();
+        settings.private_sharing = false;
+        let mut manager = ValorShareManager::new();
+        manager.update_data_with_telemetry(&settings, &[mk_item("hidden", "private.mp4")],
+            &HashMap::new(), &HashMap::new());
+        assert_eq!(manager.running_port, Some(settings.port));
+        let _connection = TcpStream::connect(("127.0.0.1",settings.port)).unwrap();
+        assert_eq!(share_counts(&manager.snapshot.read(),chrono::Utc::now().timestamp()), (0,0));
+        manager.stop();
+    }
+
     pub(crate) fn mk_item(fp: &str, path: &str) -> MediaItem {
         let now = chrono::Utc::now();
         MediaItem {
+            peer_metadata: None,
             id: fp.to_string(),
             fingerprint: fp.to_string(),
             file_path: path.to_string(),
@@ -3826,6 +4026,8 @@ pub(crate) mod tests {
             thumb_dir: None,
             index: Default::default(),
             revision: 0,
+            library_roots: Vec::new(),
+            matches: HashMap::new(),
             item_versions: Default::default(),
             counts: Default::default(),
             sessions: HashMap::new(),

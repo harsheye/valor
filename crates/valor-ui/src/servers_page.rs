@@ -466,7 +466,7 @@ pub fn render_servers_page(
                             *action = ShellAction::DiscoverValorPeers;
                         }
                         if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
-                            state.open_share_modal("all", "");
+                            state.open_share_modal("folder", "");
                         }
     };
                     if width >= 560.0 {
@@ -589,11 +589,15 @@ fn render_this_pc_server_section(
                 // for a lone button in the header.
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    let dot_col = if is_on { tokens.success } else { tokens.text_tertiary };
+                    let listening = is_on && state.share_server_url.is_some();
+                    let dot_col = if listening { tokens.success } else { tokens.text_tertiary };
                     let (dot_r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                     ui.painter().circle_filled(dot_r.center(), 4.0, dot_col);
                     ui.label(
-                        RichText::new(if is_on { "Running" } else { "Stopped" })
+                        RichText::new(if !is_on { "Stopped" } else if !listening { "Not listening" }
+                            else if state.settings.valor_share.private_sharing { "Running · Private" }
+                            else if state.settings.valor_share.rules.is_empty() { "Running · No media shared" }
+                            else { "Running" })
                             .size(14.0)
                             .strong()
                             .color(if is_on { tokens.text_primary } else { tokens.text_secondary }),
@@ -618,7 +622,7 @@ fn render_this_pc_server_section(
                 ui.add_space(14.0);
 
                 let stats = [
-                    ("Clients", state.share_clients_connected.to_string(), "desktop"),
+                    ("Recent clients", state.share_clients_connected.to_string(), "desktop"),
                     ("Streams", total_streams.to_string(), "film-strip"),
                     ("Mbps out", format!("{:.1}", state.share_outgoing_mbps), "cloud"),
                 ];
@@ -1044,14 +1048,18 @@ fn render_transcoding_section(
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.label(
-                                    RichText::new("No active outgoing stream")
+                                    RichText::new(if state.share_clients_connected > 0 {
+                                        "Client activity detected · No video streaming"
+                                    } else {
+                                        "No active outgoing stream"
+                                    })
                                         .size(13.5)
                                         .strong()
                                         .color(tokens.text_secondary),
                                 );
                                 ui.add_space(3.0);
                                 ui.label(
-                                    RichText::new("Start casting or streaming to a device to inspect live codec, resolution, and encoder metrics.")
+                                    RichText::new("Signing in and browsing count as client activity. Stream details appear when a device requests video.")
                                         .size(12.5)
                                         .color(tokens.text_muted),
                                 );
@@ -1384,7 +1392,12 @@ fn render_connected_servers_section(
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                         if action_button(ui, "← Back", ButtonVariant::Default, tokens).clicked() {
-                            state.network_browsing_server_id = None;
+                            if state.network_folder.is_empty() {
+                                state.network_browsing_server_id = None;
+                            } else {
+                                state.network_folder = state.network_folder.rsplit_once('/')
+                                    .map(|(p, _)| p.to_owned()).unwrap_or_default();
+                            }
                             state.network_selected_remote_ids.clear();
                         }
                         let sel_count = state.network_selected_remote_ids.len();
@@ -1426,17 +1439,36 @@ fn render_connected_servers_section(
             // Borrow, don't clone: this runs every frame while browsing.
             // Cloning the whole remote cache per frame was a big part of
             // the Network page feeling slow with large libraries.
-            let items: Vec<&crate::shell_state::ServerMediaItem> = state
-                .all_remote_items
-                .iter()
-                .filter(|r| r.server_id == browsing_id)
-                .collect();
+            let mut folders = std::collections::BTreeMap::new();
+            let mut items = Vec::new();
+            for item in state.all_remote_items.iter().filter(|r| r.server_id == browsing_id) {
+                if item.server_kind == "valor" {
+                    let Some(rest) = item.folder_remainder(&state.network_folder) else { continue };
+                    if !rest.is_empty() {
+                        *folders.entry(rest.split('/').next().unwrap_or_default()).or_insert(0usize) += 1;
+                        continue;
+                    }
+                }
+                items.push(item);
+            }
+            if !state.network_folder.is_empty() {
+                ui.label(RichText::new(state.network_folder.replace('/', "  /  ")).color(tokens.text_secondary));
+            }
+            let has_folders = !folders.is_empty();
+            for (name, count) in folders {
+                let label = format!("{name}    ·    {count} {}    ›", if count == 1 { "video" } else { "videos" });
+                if ui.add_sized(vec2(ui.available_width(), 40.), egui::Button::new(label)
+                    .fill(tokens.control_track).corner_radius(8)).clicked() {
+                    if !state.network_folder.is_empty() { state.network_folder.push('/'); }
+                    state.network_folder.push_str(name);
+                }
+            }
 
             Frame::new()
                 .inner_margin(egui::Margin::symmetric(20, 18))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if items.is_empty() {
+                    if items.is_empty() && !has_folders {
                         ui.label(
                             RichText::new("No cached items yet. Click Sync on this server to load its library.")
                                 .size(13.0)
@@ -1652,10 +1684,11 @@ fn render_connected_servers_section(
         let mut delete_id: Option<String> = None;
         // Pre-count once instead of scanning all_remote_items per server
         // row per frame (O(servers x items) every repaint).
-        let mut cached_by_server: std::collections::HashMap<&str, usize> =
+    let mut edit_access = None;
+    let mut cached_by_server: std::collections::HashMap<&str, usize> =
             std::collections::HashMap::new();
         for r in state.all_remote_items.iter() {
-            *cached_by_server.entry(r.server_id.as_str()).or_insert(0) += 1;
+        *cached_by_server.entry(r.server_id.as_str()).or_insert(0) += 1;
         }
         let servers = state.settings.media_servers.clone();
         for (idx, srv) in servers.iter().enumerate() {
@@ -1700,7 +1733,11 @@ fn render_connected_servers_section(
                             // Live rect this frame — NOT the stored click-time rect,
                             // which is what stranded the menu when the page scrolled.
                             let sync_lbl = if syncing_this { "Syncing\u{2026}" } else { "Sync" };
-                            match net_row_menu_popover(ui, tokens, menu_id, &srv.id, dots_rect, &["Open", sync_lbl, "Delete"], if syncing_this { Some(sync_lbl) } else { None }) {
+                    let mut options = vec!["Open", sync_lbl];
+                    if srv.kind=="valor" {options.push("Update access");}
+                    options.push("Delete");
+                    match net_row_menu_popover(ui, tokens, menu_id, &srv.id, dots_rect, &options, if syncing_this { Some(sync_lbl) } else { None }) {
+                        Some(label) if label == "Update access" => edit_access = Some(srv),
                                 Some(label) if label == "Open" => open_id = Some(srv.id.clone()),
                                 Some(label) if label == "Delete" => delete_id = Some(srv.id.clone()),
                                 Some(_) if !syncing_this => sync_id = Some(srv.id.clone()),
@@ -1711,7 +1748,10 @@ fn render_connected_servers_section(
                 });
         }
 
-        if let Some(id) = open_id {
+    if let Some(srv) = edit_access {
+        state.edit_peer_access(srv);
+    } else if let Some(id) = open_id {
+            state.network_folder.clear();
             state.network_browsing_server_id = Some(id);
             state.network_selected_remote_ids.clear();
         } else if let Some(id) = sync_id {
@@ -1742,7 +1782,7 @@ fn render_share_rules_section(
         Some(("+ Add rule", &mut open_add)),
     );
     if open_add {
-        state.open_share_modal("all", "");
+        state.open_share_modal("folder", "");
     }
 
     let now_unix = chrono::Utc::now().timestamp();
@@ -1867,7 +1907,7 @@ fn render_status_strip(ui: &mut Ui, state: &ShellState, tokens: &ShellTokens) {
     };
     let cells: [(&str, String, Color32); 4] = [
         (
-            "Connected servers",
+            "Saved servers",
             state.settings.media_servers.len().to_string(),
             tokens.text_primary,
         ),
@@ -2073,6 +2113,11 @@ fn render_connect_server_section(
 
                     ui.add_space(12.0);
 
+                    if state.server_form_kind == "valor" {
+                        ui.label(RichText::new("Leave both fields blank for open folders. Sign in to also see folders matching these credentials.")
+                            .size(12.).color(tokens.text_secondary));
+                        ui.add_space(6.);
+                    }
                     if state.server_form_kind == "plex" {
                         ui.label(
                             RichText::new("X-Plex-Token *")
@@ -2406,6 +2451,9 @@ fn render_connect_server_section(
                                     state.server_form_kind = "valor".to_string();
                                     state.server_form_name = peer.name.clone();
                                     state.server_form_url = peer.base_url.clone();
+                                    state.server_form_user.clear();
+                                    state.server_form_pass.clear();
+                                    state.server_form_token.clear();
                                     state.network_connect_error = None;
                                     match validate_server_url(&state.server_form_url) {
                                         Ok(url) => {

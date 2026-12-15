@@ -1046,8 +1046,6 @@ fn suspend_child(child: &Child, suspend: bool) -> bool {
 
 #[cfg(unix)]
 fn suspend_child(child: &Child, suspend: bool) -> bool {
-    use std::os::unix::process::ExitStatusExt;
-    let _ = ExitStatusExt::from_raw(0);
     let pid = child.id() as libc::pid_t;
     if pid <= 0 {
         return false;

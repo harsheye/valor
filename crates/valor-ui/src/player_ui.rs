@@ -382,9 +382,7 @@ pub struct PlayerUiState {
     pub panel: Option<PlayerPanel>,
     pub position_preview: Option<f64>,
     pub is_seeking: bool,
-    pub seek_was_playing: bool,
     pub seek_hold: Option<(f64, Instant)>,
-    pub resume_after_seek_at: Option<Instant>,
     /// Pending destination used to accumulate rapid relative skips.
     pub skip_transition: Option<SkipTransitionState>,
     pub bookmarks: Vec<Bookmark>,
@@ -487,9 +485,7 @@ impl Default for PlayerUiState {
             panel: None,
             position_preview: None,
             is_seeking: false,
-            seek_was_playing: false,
             seek_hold: None,
-            resume_after_seek_at: None,
             skip_transition: None,
             bookmarks: Vec::new(),
             bookmark_fingerprint: None,
@@ -1219,7 +1215,7 @@ pub fn show(
             .or_else(|| snapshot.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()))
             .unwrap_or_else(|| "Playing".to_string());
         let top_sub = {
-            let ext = snapshot.path.as_ref().and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
+            let ext = snapshot.path.as_ref().filter(|p| !valor_player::is_network_source(p)).and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
             let res = if snapshot.video_width > 0 { format!("{}x{}", snapshot.video_width, snapshot.video_height) } else { String::new() };
             let badge = if snapshot.is_dolby_vision { "Dolby Vision" } else if snapshot.is_hdr { "10-bit HDR" } else { "" };
             [ext.as_str(), res.as_str(), badge].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("  •  ")
@@ -1346,12 +1342,9 @@ pub fn show(
 
         let is_paused = snapshot.state != PlaybackState::Playing;
         if is_paused || state.media_banner_start.elapsed() < Duration::from_secs(6) {
-            let display_title = snapshot
-                .path
-                .as_deref()
-                .and_then(|path| path.file_name())
-                .and_then(|name| name.to_str())
+            let display_title = state.remote_title.as_deref()
                 .or(snapshot.title.as_deref())
+                .or_else(|| snapshot.path.as_deref()?.file_name()?.to_str())
                 .unwrap_or_default();
             if !display_title.is_empty() {
                 let title_color = Color32::from_white_alpha((240.0 * overlay_alpha) as u8);
@@ -1403,7 +1396,7 @@ pub fn show(
                 command_sender(PlayerCommand::Seek {
                     token: snapshot.token,
                     seconds: pos,
-                    exact: true,
+                    exact: false,
                 });
                 action.skips_delta += 1;
                 state.position_preview = None;
@@ -1420,8 +1413,8 @@ pub fn show(
             } else {
                 command_sender(PlayerCommand::Seek {
                     token: snapshot.token,
-                    seconds: pos,
-                    exact: true,
+                    seconds: state.position_preview.unwrap_or(pos),
+                    exact: false,
                 });
                 action.skips_delta += 1;
                 state.position_preview = None;

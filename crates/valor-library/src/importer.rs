@@ -254,6 +254,7 @@ mod tests {
         let now = Utc::now();
 
         let item = MediaItem {
+            peer_metadata: None,
             id: "native_item_1".into(),
             fingerprint: "blake3_fp_real".into(),
             file_path: "C:/Videos/Series.Alpha.S01E06.1080p.mkv".into(),
@@ -348,6 +349,7 @@ mod tests {
         let now = Utc::now();
 
         let item_a = MediaItem {
+            peer_metadata: None,
             id: "item_a".into(),
             fingerprint: "fp_folder_a".into(),
             file_path: "C:/Movies/Action/Inception.2010.mkv".into(),
@@ -379,6 +381,7 @@ mod tests {
         .unwrap();
 
         let item_b = MediaItem {
+            peer_metadata: None,
             id: "item_b".into(),
             fingerprint: "fp_folder_b".into(),
             file_path: "D:/Backups/SciFi/Inception.2010.mkv".into(),

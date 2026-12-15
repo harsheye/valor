@@ -12,6 +12,7 @@ fn test_series_dedupe_12_12_12_groups_into_one_card() {
     let now = Utc::now();
     let items = vec![
         MediaItem {
+            peer_metadata: None,
             id: "12_12_12_ep1".into(),
             fingerprint: "fp_12_12_12_1".into(),
             file_path: "C:/Media/TV Shows/12 12 12/Season 1/12 12 12 - S01E01.mkv".into(),
@@ -31,6 +32,7 @@ fn test_series_dedupe_12_12_12_groups_into_one_card() {
             updated_at: now,
         },
         MediaItem {
+            peer_metadata: None,
             id: "12_12_12_ep2".into(),
             fingerprint: "fp_12_12_12_2".into(),
             file_path: "C:/Media/TV Shows/12 12 12/Season 1/12 12 12 - S01E02.mkv".into(),
@@ -50,6 +52,7 @@ fn test_series_dedupe_12_12_12_groups_into_one_card() {
             updated_at: now,
         },
         MediaItem {
+            peer_metadata: None,
             id: "12_12_12_ep3".into(),
             fingerprint: "fp_12_12_12_3".into(),
             file_path: "C:/Media/TV Shows/12 12 12/Season 1/12 12 12 - S01E03.mkv".into(),
@@ -92,6 +95,7 @@ fn test_fight_club_multi_version_grouping() {
     let now = Utc::now();
     let items = vec![
         MediaItem {
+            peer_metadata: None,
             id: "fc_1080p".into(),
             fingerprint: "fp_fc_1080p".into(),
             file_path: "C:/Media/Movies/Fight Club (1999)/Fight Club (1999) 1080p.mp4".into(),
@@ -111,6 +115,7 @@ fn test_fight_club_multi_version_grouping() {
             updated_at: now,
         },
         MediaItem {
+            peer_metadata: None,
             id: "fc_4k".into(),
             fingerprint: "fp_fc_4k".into(),
             file_path: "C:/Media/Movies/Fight Club (1999)/Fight Club (1999) 2160p UHD.mkv".into(),
@@ -170,6 +175,7 @@ fn test_episode_gap_detection_e05_missing() {
             continue;
         }
         items.push(MediaItem {
+            peer_metadata: None,
             id: format!("ep_{}", ep),
             fingerprint: format!("fp_{}", ep),
             file_path: format!("C:/Shows/Alpha/Season 1/Alpha.S01E{:02}.mkv", ep),

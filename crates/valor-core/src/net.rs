@@ -163,7 +163,27 @@ pub fn parse_ipconfig_interfaces(output: &str) -> Vec<(Ipv4Addr, Ipv4Addr)> {
     out
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn mac_interfaces(output: &str) -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    let mut results = Vec::new();
+    for line in output.lines() {
+        let mut parts = line.split_whitespace();
+        if parts.next() != Some("inet") {continue;}
+        let Some(ip) = parts.next().and_then(|s| s.parse::<Ipv4Addr>().ok()) else {continue};
+        if !ip.is_private() || parts.next() != Some("netmask") {continue;}
+        let Some(mask) = parts.next().and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"),16).ok()) else {continue};
+        if parts.next() != Some("broadcast") || mask == 0 || mask == u32::MAX {continue;}
+        results.push((ip,Ipv4Addr::from(mask)));
+    }
+    results
+}
+
 pub fn detect_all_local_lan_interfaces() -> Vec<(Ipv4Addr, Ipv4Addr)> {
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = std::process::Command::new("/sbin/ifconfig").arg("-a").output() {
+        let interfaces = mac_interfaces(&String::from_utf8_lossy(&out.stdout));
+        if !interfaces.is_empty() {return interfaces;}
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -259,6 +279,12 @@ pub fn serve_tcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mac_lan_uses_real_netmask_without_tunnel_or_loopback() {
+        let ips = super::mac_interfaces("inet 127.0.0.1 netmask 0xff000000\ninet 10.1.1.1 --> 10.1.1.1 netmask 0xffffffff\ninet 192.168.3.22 netmask 0xfffffe00 broadcast 192.168.3.255");
+        assert_eq!(ips, vec![("192.168.3.22".parse().unwrap(),"255.255.254.0".parse().unwrap())]);
+    }
 
     #[test]
     fn prefers_physical_wifi_over_warp_tailscale_and_wsl() {

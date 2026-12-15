@@ -53,6 +53,15 @@ pub(super) fn start(snapshot: Arc<RwLock<ValorShareSnapshot>>, stop: Arc<AtomicB
                     .get(&p.token)
                     .is_some_and(|s| s.expires_at > unix)
             });
+        // A connected catalog subscriber may be idle between stream requests.
+        {
+            let mut clients = snap.recent_clients.lock();
+            for peer in &peers {
+                if let Ok(addr) = peer.socket.peer_addr() {
+                    clients.insert(addr.ip().to_string(), unix);
+                }
+            }
+        }
             let sessions = snap.hls_sessions.clone();
             drop(snap);
             let mut signals = Vec::new();
@@ -211,14 +220,7 @@ pub(crate) fn pending(socket: &UdpSocket) -> bool {
 }
 
 pub(super) fn announce(settings: &ValorShareSettings) {
-    if cfg!(test)
-        || settings.private_sharing
-        || !settings.enabled
-        || !settings
-            .rules
-            .iter()
-            .any(|r| r.is_active_at(chrono::Utc::now().timestamp()))
-    {
+    if cfg!(test) || settings.private_sharing || !settings.enabled {
         return;
     }
     std::thread::spawn(|| {

@@ -1666,6 +1666,7 @@ mod tests {
     fn mk_item(title: &str, season: Option<u32>, ep: Option<u32>, path: &str) -> MediaItem {
         let now = chrono::Utc::now();
         MediaItem {
+            peer_metadata: None,
             id: format!("id_{title}_{season:?}_{ep:?}"),
             file_path: path.to_string(),
             title: title.to_string(),

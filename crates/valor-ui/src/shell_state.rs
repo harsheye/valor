@@ -77,6 +77,60 @@ pub struct ServerMediaItem {
     pub detail_path: Option<String>,
 }
 
+impl ServerMediaItem {
+    pub fn peer_metadata(&self) -> Option<valor_core::models::PeerMetadata> {
+        use valor_core::models::{MediaCategory, PeerMetadata};
+        if self.server_kind != "valor" { return None; }
+        let category = match self.media_kind.as_deref()? {
+            "Movie" => MediaCategory::Movie,
+            "Series" | "Episode" => MediaCategory::Series,
+            "Video" => MediaCategory::OtherMedia,
+            _ => return None,
+        };
+        Some(PeerMetadata { category, tmdb_id: self.tmdb_id.filter(|id| *id != 0), year: self.year })
+    }
+
+    pub fn matches_stream(&self, url: &str) -> bool {
+        self.stream_url == url || (self.server_kind == "valor"
+            && url.contains("/api/valor/stream/")
+            && self.stream_url.split(['?', '#']).next() == url.split(['?', '#']).next())
+    }
+
+    pub fn playback_title(&self) -> String {
+        let name = [Some(self.title.as_str()), self.series_name.as_deref(), self.file_name.as_deref()]
+            .into_iter().flatten().map(str::trim)
+            .find(|s| !s.is_empty() && *s != self.fingerprint && *s != self.id)
+            .unwrap_or("Shared video");
+        let ep = match (self.season_number, self.episode_number) {
+            (Some(s), Some(e)) => format!(" · S{s:02}E{e:02}"),
+            (_, Some(e)) => format!(" · E{e:02}"),
+            _ => String::new(),
+        };
+        let year = self.year.map(|y| format!(" ({y})")).unwrap_or_default();
+        format!("{name}{ep}{year}")
+    }
+
+    pub fn browse_path(&self) -> &str {
+        if self.server_kind == "valor" {
+            if let Some(path) = self.folder.as_deref() {
+                if path.split('/').all(|s| !s.is_empty() && s != "." && s != ".."
+                    && !s.contains(['\\', ':'])) {
+                    return path;
+                }
+            }
+            return "";
+        }
+        &self.lib_id
+    }
+
+    pub fn folder_remainder(&self, current: &str) -> Option<&str> {
+        let path = self.browse_path();
+        if current.is_empty() { Some(path) }
+        else if path == current { Some("") }
+        else { path.strip_prefix(current)?.strip_prefix('/') }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredValorPeer {
     pub device_id: String,
@@ -235,7 +289,9 @@ pub struct ShareModalState {
     pub password: String,
     pub duration_mins: u64,
     pub one_play_only: bool,
-    pub created_url: Option<String>,
+    pub choosing: bool,
+    pub query: String,
+    pub candidates: Option<Vec<(String, String)>>,
     pub error_msg: Option<String>,
 }
 
@@ -674,6 +730,7 @@ pub struct ShellState {
     pub network_syncing_server_id: Option<String>,
     pub network_connecting_server: bool,
     pub network_connect_error: Option<String>,
+    pub network_folder: String,
     pub network_browsing_server_id: Option<String>,
     pub network_selected_remote_ids: std::collections::HashSet<String>,
     pub network_sync_room_error: Option<String>,
@@ -970,6 +1027,7 @@ impl ShellState {
             network_syncing_server_id: None,
             network_connecting_server: false,
             network_connect_error: None,
+            network_folder: String::new(),
             network_browsing_server_id: None,
             network_selected_remote_ids: std::collections::HashSet::new(),
             network_sync_room_error: None,
@@ -1105,6 +1163,9 @@ impl ShellState {
         if let Some(p) = folder {
             if let Some((srv_id, lib_id)) = parse_server_folder_path(p) {
                 if let Some(lid) = lib_id {
+                    if let Some((_, leaf)) = lid.rsplit_once('/') {
+                        return leaf.to_owned();
+                    }
                     if self.active_server_id.as_deref() == Some(srv_id.as_str()) {
                         if let Some(lib) = self.server_libraries.iter().find(|l| l.id == lid) {
                             return lib.name.clone();
@@ -1195,8 +1256,9 @@ impl ShellState {
     pub fn go_up_this_pc(&mut self) -> Option<Option<PathBuf>> {
         let cur = self.selected_folder.clone()?;
         let parent = if let Some((srv_id, lib_id)) = parse_server_folder_path(&cur) {
-            if lib_id.is_some() {
-                Some(PathBuf::from(format!("valor-server://{srv_id}")))
+            if let Some(path) = lib_id {
+                let parent = path.rsplit_once('/').map(|(p, _)| format!("/{p}")).unwrap_or_default();
+                Some(PathBuf::from(format!("valor-server://{srv_id}{parent}")))
             } else {
                 None
             }
@@ -1267,7 +1329,22 @@ impl ShellState {
         }
     }
 
+    pub fn edit_peer_access(&mut self, server: &valor_core::settings::MediaServerConfig) {
+        self.network_scroll_target = Some(0);
+        self.network_active_section = 0;
+        self.network_browsing_server_id = None;
+        self.server_form_kind = "valor".into();
+        self.server_form_name = server.name.clone();
+        self.server_form_url = server.base_url.clone();
+        self.server_form_user = server.username.clone();
+        self.server_form_pass.clear();
+        self.server_form_token.clear();
+        self.network_connect_error = None;
+    }
+
     pub fn open_share_modal(&mut self, scope_kind: &str, target_path: &str) {
+        let local = !target_path.contains("://");
+        let (scope_kind, target_path) = if local { (scope_kind, target_path) } else { ("folder", "") };
         self.share_modal = Some(ShareModalState {
             scope_kind: scope_kind.to_string(),
             target_path: target_path.to_string(),
@@ -1276,7 +1353,9 @@ impl ShellState {
             password: String::new(),
             duration_mins: 0,
             one_play_only: false,
-            created_url: None,
+            choosing: scope_kind != "all" && target_path.is_empty(),
+            query: String::new(),
+            candidates: None,
             error_msg: None,
         });
     }
@@ -1322,6 +1401,7 @@ impl ShellState {
                     continue;
                 }
                 active.push(valor_core::models::MediaItem {
+                    peer_metadata: r.peer_metadata(),
                     id: format!("remote:{}:{}", r.server_id, r.id),
                     fingerprint: fp,
                     file_path: r.stream_url.clone(),
@@ -1581,6 +1661,7 @@ mod tests {
     fn small_videos_remain_visible_with_and_without_series_metadata() {
         let state = ShellState::new();
         let mut small_unlinked = valor_core::models::MediaItem {
+            peer_metadata: None,
             id: "1".into(),
             file_path: r"F:\Temp\sample.mkv".into(),
             title: "Sample".into(),

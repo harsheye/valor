@@ -241,32 +241,25 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             let frac = ((p.x - seek_hit.left()) / seek_hit.width().max(1.0)).clamp(0.0, 1.0);
             state.seek_preview = Some(f64::from(frac) * max_pos);
             if seek_resp.dragged() {
-                if !state.is_dragging_seek {
-                    state.is_dragging_seek = true;
-                    controller.pause();
-                }
-                // Live scrub: plain seeks, no fade (that is the VLC feel).
-                let target = f64::from(frac) * max_pos;
-                controller.seek(target);
+                state.is_dragging_seek = true;
             }
         }
     } else if !state.is_dragging_seek {
         state.seek_preview = None;
     }
-    // Release after a drag: one final seek to the released point, resume.
+    // Commit one seek on release without changing the pause state.
     if was_dragging && !seek_resp.dragged() {
         state.is_dragging_seek = false;
         if let Some(target) = state.seek_preview.take() {
             state.seek_hold = Some((target, Instant::now()));
             controller.seek(target);
         }
-        controller.play();
     }
     if seek_resp.clicked() {
         if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
             let frac = ((p.x - seek_hit.left()) / seek_hit.width().max(1.0)).clamp(0.0, 1.0);
             let target = f64::from(frac) * max_pos;
-            controller.skip_to(target, true);
+            controller.seek(target);
         }
     }
 

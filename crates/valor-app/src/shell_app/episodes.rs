@@ -173,7 +173,7 @@ fn queue(
     let raw = path.to_string_lossy();
     let mut later = BTreeMap::new();
     if let Some(cur) = remote.iter().find(|r| {
-        norm_path_eq(&r.stream_url, &raw)
+        r.matches_stream(&raw) || norm_path_eq(&r.stream_url, &raw)
             || r.resolutions.iter().any(|(_, u)| norm_path_eq(u, &raw))
     }) {
         let show = key(cur.series_name.as_deref()?);
@@ -187,7 +187,10 @@ fn queue(
             if pos > start
                 && r.server_id == cur.server_id
                 && !r.stream_url.is_empty()
-                && r.series_name.as_deref().is_some_and(|s| key(s) == show)
+                && match (cur.tmdb_id, r.tmdb_id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => r.series_name.as_deref().is_some_and(|s| key(s) == show),
+                }
             {
                 later
                     .entry(pos)
@@ -255,6 +258,7 @@ mod tests {
     use super::*;
     fn ep(path: &str, s: u32, n: u32) -> MediaItem {
         MediaItem {
+            peer_metadata: None,
             id: path.into(),
             fingerprint: path.into(),
             file_path: path.into(),

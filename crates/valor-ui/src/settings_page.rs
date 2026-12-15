@@ -2242,7 +2242,7 @@ fn render_general_tab(
             ui,
             tokens,
             "Run in background",
-            "Keep Valor Share Server active when you close the window",
+            "Close to the tray and keep the server and peer discovery running. Use Quit Valor to exit.",
             "",
             false,
             |ui| {
@@ -2253,7 +2253,7 @@ fn render_general_tab(
                     &mut bg,
                     "Run in background",
                     tokens,
-                ).clicked() {
+                ).changed() {
                     state.settings.valor_share.run_in_background = bg;
                     out_action = Some(ShellAction::SaveValorShareSettings);
                 }

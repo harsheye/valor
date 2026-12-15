@@ -214,6 +214,7 @@ impl ActiveWatcher {
             let path_hash = blake3::hash(path_str.as_bytes()).to_hex();
 
             let item = MediaItem {
+                peer_metadata: None,
                 id: format!("item_{}", path_hash),
                 fingerprint: fingerprint.clone(),
                 file_path: path_str.clone(),

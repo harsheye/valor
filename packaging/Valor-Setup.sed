@@ -24,13 +24,15 @@ SourceFiles=SourceFiles
 
 [SourceFiles]
 SourceFiles0=Valor-Windows-x64\
+SourceFiles1=Valor-Windows-x64\tools\
 
 [SourceFiles0]
 valor-app.exe=
 libmpv-2.dll=
 Valor-Install.cmd=
 Valor-README.txt=
-tools\ffmpeg.exe=
-tools\ffprobe.exe=
-tools\FFmpeg-LICENSE.txt=
+[SourceFiles1]
+ffmpeg.exe=
+ffprobe.exe=
+FFmpeg-LICENSE.txt=
 

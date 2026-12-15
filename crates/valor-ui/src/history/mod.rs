@@ -208,10 +208,9 @@ pub fn render_history_page(
     };
     state.history_ui.debug.begin_frame(outer_ui.ctx(), reason);
 
+    // The shell paints one continuous gradient across the sidebar and History.
+    // Only the sticky header needs an opaque backing over scrolling rows.
     let pal = crate::ui_kit::palette(outer_ui.ctx());
-    outer_ui
-        .painter()
-        .rect_filled(available, CornerRadius::ZERO, pal.bg);
 
     let win_w = outer_ui.ctx().content_rect().width();
     let layout = compute_layout(win_w, scale);

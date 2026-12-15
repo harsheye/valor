@@ -5031,6 +5031,7 @@ mod series_detail_tests {
     fn series_actions_and_badges_fit_the_viewport() {
         let now = chrono::Utc::now();
         let items = vec![valor_core::models::MediaItem {
+            peer_metadata: None,
             id: "m1".into(),
             file_path: "F:/TV/Test.S01E07.mkv".into(),
             title: "Test S01E07".into(),
@@ -5119,6 +5120,7 @@ mod series_detail_tests {
         let now = chrono::Utc::now();
 
         let items = vec![valor_core::models::MediaItem {
+            peer_metadata: None,
             id: "m1".into(),
             file_path: "F:/Movies/RiseOfAnEmpire.mkv".into(),
             title: "300: Rise of An Empire".into(),
@@ -5162,6 +5164,7 @@ mod series_detail_tests {
         let now = chrono::Utc::now();
 
         let items = vec![valor_core::models::MediaItem {
+            peer_metadata: None,
             id: "m1".into(),
             file_path: "F:/Movies/RiseOfAnEmpire.mkv".into(),
             title: "300: Rise of An Empire".into(),

@@ -246,7 +246,7 @@ pub fn build_series_data(
     let (intro_marker, credits_start) = extract_markers(bookmarks);
 
     if let Some(cur_remote) = remote_items.iter().find(|r| {
-        norm_path_str(&r.stream_url) == cur_norm
+        r.matches_stream(&cur_str) || norm_path_str(&r.stream_url) == cur_norm
             || r.resolutions
                 .iter()
                 .any(|(_, u)| norm_path_str(u) == cur_norm)
@@ -273,7 +273,10 @@ pub fn build_series_data(
             let Some(r_series) = r.series_name.as_deref().map(str::trim) else {
                 continue;
             };
-            if !r_series.eq_ignore_ascii_case(series_name) {
+            if match (cur_remote.tmdb_id, r.tmdb_id) {
+                (Some(a), Some(b)) => a != b,
+                _ => !r_series.eq_ignore_ascii_case(series_name),
+            } {
                 continue;
             }
             let s_num = r.season_number.unwrap_or(1);
@@ -282,7 +285,10 @@ pub fn build_series_data(
             let (resume_position, watched_fraction) =
                 compute_progress(&r.fingerprint, r.duration_secs, positions);
             let tmdb_ep = tmdb.and_then(|t| t.episode_details.get(&(s_num, e_num)));
-            let (title, description) = episode_text(tmdb, s_num, e_num, &r.title);
+            let (mut title, description) = episode_text(tmdb, s_num, e_num, &r.title);
+            if let Some(name) = r.episode_title.as_ref().filter(|n| !n.is_empty()) {
+                title.clone_from(name);
+            }
             let thumb_url = tmdb_ep
                 .and_then(|d| d.still_path.as_deref())
                 .and_then(crate::media_pages::still_path_for)

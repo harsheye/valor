@@ -319,8 +319,6 @@ fn enter_lock_mode(ui: &Ui, state: &mut PlayerUiState) {
     state.is_seeking = false;
     state.position_preview = None;
     state.seek_hold = None;
-    state.seek_was_playing = false;
-    state.resume_after_seek_at = None;
     state.pending_canvas_click = None;
     state.picture_was_playing_before_drag = false;
     state.last_activity = Instant::now();
@@ -409,8 +407,6 @@ pub fn show_cnx_player(
         state.overlays_visible = true;
         state.position_preview = None;
         state.seek_hold = None;
-        state.seek_was_playing = false;
-        state.resume_after_seek_at = None;
         state.skip_transition = None;
         state.skipped_segment_ids.clear();
         state.dismissed_segment_ids.clear();
@@ -428,17 +424,6 @@ pub fn show_cnx_player(
             || ((snapshot.position_secs - held).abs() < 1.5 && ts.elapsed() > Duration::from_millis(160))
         {
             state.seek_hold = None;
-        }
-    }
-
-    if let Some(resume_at) = state.resume_after_seek_at {
-        if !state.is_seeking {
-            if Instant::now() >= resume_at {
-                state.resume_after_seek_at = None;
-                command_sender(PlayerCommand::Play { token: snapshot.token });
-            } else {
-                ui.ctx().request_repaint_after(Duration::from_millis(16));
-            }
         }
     }
 
@@ -849,36 +834,16 @@ pub fn show_cnx_player(
         let seek_hit = Rect::from_min_max(pos2(seek_left, seek_y - 12.0), pos2(seek_right, seek_y + 12.0));
         let seek_resp = ui.allocate_rect(seek_hit, Sense::click_and_drag());
         if seek_resp.hovered() || seek_resp.dragged() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
-        let last_scrub_id = Id::new("cnx_last_scrub_ts");
-        let last_scrub_pos_id = Id::new("cnx_last_scrub_pos");
         if seek_resp.dragged() {
             if !state.is_seeking {
-                state.seek_was_playing = matches!(
-                    snapshot.state,
-                    PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Loading
-                );
                 state.is_seeking = true;
                 state.seek_hold = None;
-                state.resume_after_seek_at = None;
-                if state.seek_was_playing {
-                    command_sender(PlayerCommand::Pause { token: snapshot.token });
-                }
             }
             if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
                 let frac = ((p.x - seek_left) / (seek_right - seek_left).max(1.0)).clamp(0.0, 1.0);
                 let target = f64::from(frac) * max_pos;
                 state.position_preview = Some(target);
                 push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(target, false), dur_str));
-                let now = ui.input(|i| i.time);
-                let prev_t: f64 = ui.data(|d| d.get_temp(last_scrub_id)).unwrap_or(0.0);
-                let prev_p: f64 = ui.data(|d| d.get_temp(last_scrub_pos_id)).unwrap_or(-100.0);
-                if now - prev_t >= 0.08 && (target - prev_p).abs() >= 0.5 {
-                    command_sender(PlayerCommand::Seek { token: snapshot.token, seconds: target, exact: false });
-                    ui.data_mut(|d| {
-                        d.insert_temp(last_scrub_id, now);
-                        d.insert_temp(last_scrub_pos_id, target);
-                    });
-                }
             }
         } else if seek_resp.clicked() {
             if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
@@ -894,10 +859,6 @@ pub fn show_cnx_player(
             let target = state.position_preview.take().unwrap_or(snapshot.position_secs);
             state.is_seeking = false;
             issue_smooth_seek(state, snapshot, target, command_sender);
-            if state.seek_was_playing {
-                state.resume_after_seek_at = Some(Instant::now() + Duration::from_millis(90));
-                state.seek_was_playing = false;
-            }
         }
 
         let frac = (cur_pos / max_pos).clamp(0.0, 1.0) as f32;
@@ -1795,7 +1756,9 @@ fn show_viewing_panel(
                         }
                     }
                     _ => {
-                        let fname = snapshot.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "—".into());
+                        let fname = snapshot.path.as_ref().filter(|p| !valor_player::is_network_source(p))
+                            .and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string())
+                            .or_else(|| snapshot.title.clone()).unwrap_or_else(|| "—".into());
                         let loc = snapshot.path.as_ref().and_then(|p| p.parent()).map(|d| d.to_string_lossy().to_string()).unwrap_or_else(|| "—".into());
                         let size_s = if snapshot.file_size_bytes > 0 { format!("{:.2} GB", snapshot.file_size_bytes as f64 / 1_073_741_824.0) } else { "—".into() };
                         let dur_s = fmt_time_hms(snapshot.duration_secs, false);
@@ -3184,6 +3147,39 @@ mod tests {
         let (_, sent2) = run_frame(&mut ui_state, w_key());
         assert!(!ui_state.locked_mode);
         assert!(sent2.is_empty());
+    }
+
+    #[test]
+    fn dragging_timeline_commits_once_without_toggling_playback() {
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.,720.));
+        let y = compute_layout(rect,1.,false,None,false).seek_row.center().y;
+        for playback in [PlaybackState::Playing, PlaybackState::Paused] {
+            let ctx = egui::Context::default();
+            let tokens = crate::shell_tokens::ShellTokens::default();
+            let snapshot = PlayerSnapshot { token:55, state:playback, duration_secs:600.,
+                position_secs:100., ..Default::default() };
+            let mut state = PlayerUiState { overlays_visible:true, ..Default::default() };
+            let mut sent = Vec::new();
+            for (frame,x) in [300.,300.,300.,500.,720.,920.,920.].into_iter().enumerate() {
+                let pos = pos2(x,y);
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if frame==2 || frame==6 {
+                    events.push(egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,
+                        pressed:frame==2,modifiers:Default::default()});
+                }
+                let mut out = ctx.run_ui(egui::RawInput{screen_rect:Some(rect),events,
+                    time:Some(frame as f64 * 0.1),..Default::default()}, |ui|{
+                    let _ = show_cnx_player(ui,&snapshot,&tokens,None,&mut state,None,&mut |cmd|sent.push(cmd));
+                });
+                out.textures_delta.clear();
+                assert!(!sent.iter().any(|c| matches!(c,PlayerCommand::Pause{..}|PlayerCommand::Play{..})));
+                let seeks: Vec<_> = sent.iter().filter_map(|c| match c {
+                    PlayerCommand::Seek{seconds,exact:false,..} => Some(*seconds), _=>None
+                }).collect();
+                assert_eq!(seeks.len(),usize::from(frame==6),"frame {frame}");
+                if frame==6 {assert!(seeks[0]>400.);}
+            }
+        }
     }
 
     #[test]
