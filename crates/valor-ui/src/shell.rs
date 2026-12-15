@@ -269,7 +269,7 @@ pub(crate) fn stream_button(ui: &mut Ui, rect: Rect, tokens: &ShellTokens) -> bo
         ui.painter().rect_filled(rect, 12, tokens.hover_fill);
     }
     crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.center(),vec2(20.,20.)),
-        "nav.stream", if resp.hovered() { tokens.accent } else { tokens.text_primary });
+        "cloud", if resp.hovered() { tokens.accent } else { tokens.text_primary });
     resp.clicked()
 }
 
@@ -902,6 +902,25 @@ impl<'a> ShellRenderer<'a> {
             crate::showcase::window_controls(ui, &mut action, state.settings.valor_share.run_in_background);
         }
 
+        if state.tour.active() && !state.settings_modal_open {
+            use valor_walkthrough::{Step, Outcome};
+            let mac=cfg!(target_os="macos");
+            let steps=[
+                Step{title:"Window controls",icon:"desktop",body:match (is_netflix_theme,mac) {
+                    (true,true)=>"Move the pointer to the very top-left edge and hold for half a second. The red, yellow and green buttons close, minimize or toggle full screen.",
+                    (true,false)=>"Hold the pointer in the top-right corner for half a second to reveal minimize, full screen and close.",
+                    (false,true)=>"Use the three colored buttons at the top left to close, minimize or toggle full screen.",
+                    _=>"Use the buttons at the top right to minimize, maximize or close Valor.",
+                }},
+                Step{title:"Find your way around",icon:"list",body:"Open the three-line menu at the top left to see the sidebar labels. Select Library for videos or Music for audio."},
+                Step{title:"Find and play media",icon:"play",body:"Press Ctrl+K to search for a movie, show or song. In Library, the cloud opens a network stream and the sliders change your filters."},
+                Step{title:"Add your library",icon:"folder-plus",body:"Choose a folder containing your media. Valor scans its subfolders too. Open Scans & exclusions in the sidebar to add more folders or rescan later."},
+            ];
+            let palette=crate::music_eq::palette(self.tokens,is_netflix_theme);
+            if let Some(Outcome::Finish)=state.tour.show(ui.ctx(),&steps,palette.accent,palette.text_on_accent,"Add folder",|p,r,name|{
+                crate::icons::paint_asset(p,r,name,palette.text_on_accent);
+            }) { action=ShellAction::AddFolderPicker; }
+        }
         action
     }
 
@@ -1307,6 +1326,11 @@ impl<'a> ShellRenderer<'a> {
         let cy = rect.center().y;
         let mut left_cursor = rect.min.x + 12.0;
 
+        if cfg!(target_os="macos") {
+            let mut lights=ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(left_cursor,cy-13.),vec2(69.,26.))).layout(Layout::left_to_right(Align::Center)));
+            crate::showcase::traffic_lights(&mut lights,&mut action,state.settings.valor_share.run_in_background);
+            left_cursor+=78.;
+        }
         let ham_r = Rect::from_min_size(Pos2::new(left_cursor, cy - 17.0), vec2(34.0, 34.0));
         // The titlebar hamburger expands/collapses the sidebar in place
         // (Trakt-style); it no longer opens the old modal popup.
@@ -1452,6 +1476,7 @@ impl<'a> ShellRenderer<'a> {
         // parent Ui's cursor far right and every control allocated AFTER
         // them (settings/cast/theme/search) landed off-screen to the right.
         // interact() hit-tests without consuming layout space.
+        if !cfg!(target_os="macos") {
         let min_resp = ui
             .interact(min_rect, ui.id().with("win_minimize"), Sense::click())
             .on_hover_text("Minimize")
@@ -1547,7 +1572,8 @@ impl<'a> ShellRenderer<'a> {
         ui.painter()
             .line_segment([cm + vec2(4.5, -4.5), cm + vec2(-4.5, 4.5)], Stroke::new(1.5, ccol));
 
-        let mut right_cursor = min_rect.min.x - 8.0;
+        }
+        let mut right_cursor = if cfg!(target_os="macos") {rect.right()-8.} else {min_rect.min.x - 8.0};
         ui.painter().vline(
             right_cursor,
             (cy - 10.0)..=(cy + 10.0),
@@ -10893,11 +10919,13 @@ mod redesign_tests {
             let mut out = ctx.run_ui(egui::RawInput {
                 time: Some(time),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),
-                events: vec![egui::Event::PointerMoved(Pos2::new(890.,12.))],
+                events: vec![egui::Event::PointerMoved(Pos2::new(if cfg!(target_os="macos") {10.} else {890.},12.))],
                 ..Default::default()
             }, |ui| crate::showcase::window_controls(ui,&mut ShellAction::None, false));
-            let visible = out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{..}));
-            if time >= 0.8 {
+            let visible = if cfg!(target_os="macos") {
+                out.shapes.iter().filter(|s| matches!(&s.shape,egui::Shape::Circle(c) if c.radius==7. && c.center.x < 90.)).count()==3
+            } else {out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{..}))};
+            if time >= 0.8 && !cfg!(target_os="macos") {
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                     if r.rect.right_top() == Pos2::new(900., 0.)
                         && r.rect.size() == vec2(138., 42.)

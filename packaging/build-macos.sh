@@ -5,10 +5,17 @@ cd "$(dirname "$0")/.."
 if command -v brew >/dev/null; then
     export LIBRARY_PATH="$(brew --prefix)/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 fi
-cargo build -p valor-app
-root=target/debug/Valor.app/Contents
+profile=debug
+case "${1:-}" in
+    --dmg) profile=release; cargo build --release -p valor-app ;;
+    "") cargo build -p valor-app ;;
+    *) echo "Usage: $0 [--dmg]" >&2; exit 2 ;;
+esac
+out="target/$profile"
+app="$out/Valor.app"
+root="$app/Contents"
 mkdir -p "$root/MacOS"
-cp target/debug/valor-app "$root/MacOS/Valor"
+cp "$out/valor-app" "$root/MacOS/Valor"
 cat >"$root/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>
@@ -21,4 +28,20 @@ cat >"$root/Info.plist" <<'PLIST'
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
-codesign -fs - target/debug/Valor.app
+if [ "$profile" = release ]; then
+    rm -rf "$root/Frameworks"
+    python3 packaging/bundle-macos.py "$root"
+    mkdir -p "$root/Resources"
+    sips -s format icns assets/valor.png --out "$root/Resources/Valor.icns"
+    plutil -insert CFBundleIconFile -string Valor.icns "$root/Info.plist"
+fi
+codesign -fs - "$app"
+codesign --verify --deep --strict "$app"
+if [ "$profile" = release ]; then
+    stage=$(mktemp -d)
+    trap 'rm -rf "$stage"' EXIT
+    ditto "$app" "$stage/Valor.app"
+    ln -s /Applications "$stage/Applications"
+    hdiutil create -ov -format UDZO -volname Valor -srcfolder "$stage" "$out/Valor.dmg"
+    hdiutil verify "$out/Valor.dmg"
+fi

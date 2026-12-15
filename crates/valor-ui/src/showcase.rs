@@ -278,7 +278,7 @@ pub fn lane_range(
             };
             let center = pos2(x, row.center().y);
             let rect = Rect::from_center_size(center, vec2(38., 38.));
-            ui.interact(rect, id.with(right), Sense::click())
+            ui.interact(rect, id.with(("lane_arrow",right)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, id));
             painter.circle_filled(center,19.,Color32::from_black_alpha(197));
@@ -331,7 +331,7 @@ pub fn lane(
         let start = if start > 0. && crate::video_grid::local_clip(m, state) { 0. } else { start };
         let r = Rect::from_min_size(row.min + vec2(col as f32 * (w + 16.), 0.), vec2(w, h));
         let resp = ui
-            .interact(r, id.with(index), Sense::click())
+            .interact(r, id.with(("lane_tile",index)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         crate::media_pages::attach_media_context_menu(
             &resp,
@@ -676,7 +676,7 @@ pub fn previews(
     if !panel.is_positive() {
         return;
     }
-    let mut popup = ui.new_child(UiBuilder::new().max_rect(panel).id_salt(id));
+    let mut popup = ui.new_child(UiBuilder::new().max_rect(panel).id_salt(("preview_panel",id)));
     if !want { popup.disable(); }
     popup.set_clip_rect(panel);
     let image = Rect::from_min_size(
@@ -729,7 +729,7 @@ pub fn previews(
         let center = p + vec2(17. + 43. * n as f32, 15.);
         let b = popup.interact(
             Rect::from_center_size(center, vec2(36., 36.)),
-            id.with(n),
+            id.with(("preview_button",n)),
             Sense::click(),
         );
         let highlight = ui.ctx().animate_bool_with_time(b.id.with("highlight"), b.hovered(),
@@ -881,6 +881,29 @@ pub fn previews(
     }
 }
 
+pub(crate) fn traffic_lights(ui:&mut Ui, action:&mut crate::shell::ShellAction, background:bool) {
+    ui.spacing_mut().item_spacing.x=0.;
+    let full=ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+    for (index,(color,label)) in [
+        (Color32::from_rgb(255,95,87),if background {"Hide to tray"} else {"Close"}),
+        (Color32::from_rgb(255,189,46),"Minimize"),
+        (Color32::from_rgb(40,201,64),if full {"Exit full screen"} else {"Full screen"}),
+    ].into_iter().enumerate() {
+        let (rect,response)=ui.allocate_exact_size(vec2(23.,26.),Sense::click());
+        ui.painter().circle_filled(rect.center(),7.,color);
+        if response.hovered() {
+            ui.painter().text(rect.center(),Align2::CENTER_CENTER,["×","−","+"][index],FontId::proportional(12.),Color32::BLACK);
+        }
+        if response.on_hover_text(label).clicked(){
+            match index {
+                0 => *action=crate::shell::ShellAction::CloseWindow,
+                1 => ui.ctx().send_viewport_cmd(ViewportCommand::Minimized(true)),
+                _ => ui.ctx().send_viewport_cmd(ViewportCommand::Fullscreen(!full)),
+            }
+        }
+    }
+}
+
 pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, background: bool) {
     let ctx = ui.ctx();
     let id = Id::new("netflix_window");
@@ -899,7 +922,10 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
     } else {
         vec2(104., 42.)
     };
-    let inside = pointer.is_some_and(|p| p.x >= corner.x - hot.x && p.y <= corner.y + hot.y);
+    let mac=cfg!(target_os="macos");
+    let inside = pointer.is_some_and(|p| if mac {
+        p.x <= 100. && p.y <= if shown {44.} else {14.}
+    } else {p.x >= corner.x - hot.x && p.y <= corner.y + hot.y});
     if inside {
         let start = *since.get_or_insert(now);
         ctx.data_mut(|d| d.insert_temp(id, start));
@@ -918,10 +944,16 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
     let radius = if full || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) { 0 } else { 12 };
     Area::new(id.with("controls"))
         .order(Order::Foreground)
-        .anchor(egui::Align2::RIGHT_TOP, Vec2::ZERO)
+        .anchor(if mac {Align2::LEFT_TOP} else {Align2::RIGHT_TOP}, Vec2::ZERO)
         .movable(false)
         .show(ctx, |ui| {
             ui.set_opacity(opacity);
+            if mac {
+                Frame::new().fill(Color32::from_black_alpha(220)).inner_margin(7).corner_radius(12).show(ui, |ui| {
+                    ui.horizontal(|ui| traffic_lights(ui,action,background));
+                });
+                return;
+            }
             Frame::new()
                 .corner_radius(CornerRadius { ne: radius, sw: 12, ..Default::default() })
                 .fill(Color32::from_black_alpha(228))

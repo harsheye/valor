@@ -499,7 +499,11 @@ fn probe_mp4_duration(path: &Path) -> Option<f64> {
 }
 
 fn probe_ffprobe_duration(path: &Path) -> Option<f64> {
-    let mut cmd = std::process::Command::new("ffprobe");
+    let probe = std::env::current_exe().ok()
+        .and_then(|p| p.parent().map(|dir| dir.join(format!("ffprobe{}", std::env::consts::EXE_SUFFIX))))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("ffprobe"));
+    let mut cmd = std::process::Command::new(probe);
     cmd.args(["-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1"])
         .arg(path);
     #[cfg(windows)]

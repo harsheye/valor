@@ -4,6 +4,7 @@ members = [
     "crates/valor-library",
     "crates/valor-skins",
     "crates/valor-ui",
+    "crates/valor-walkthrough",
     "crates/valor-app",
     "crates/valor-player",
     "crates/valor-cast",

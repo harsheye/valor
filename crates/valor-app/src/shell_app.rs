@@ -662,6 +662,10 @@ impl ValorShellApp {
 
     pub fn new_with_launch(mut launch_paths: Vec<PathBuf>, ctx: egui::Context) -> Self {
         let mut app = Self::with_player(PlayerService::with_frame_notifications(move || ctx.request_repaint()));
+        if launch_paths.is_empty() && app.state.root_folders.is_empty()
+            && matches!(app.db.get_kv("quick-tour-v1"), Ok(None)) {
+            app.state.tour.start();
+        }
         app.music.eq = app.state.settings.music_eq;
         app.music.separate(&mut launch_paths,false);
         if launch_paths.is_empty() && app.music.playing() {
@@ -3658,7 +3662,7 @@ impl eframe::App for ValorShellApp {
             tx
         });
         let netflix = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
-        if !ctx.egui_wants_keyboard_input() && !self.state.search_focused
+        if !self.state.tour.active() && !ctx.egui_wants_keyboard_input() && !self.state.search_focused
             && self.state.active_popup.is_none() && !self.state.settings_modal_open
             && !self.state.cast_modal_open && !self.state.theme_modal_open
             && self.state.selected_media_info.is_none() && self.matcher.is_none()
@@ -3685,6 +3689,7 @@ impl eframe::App for ValorShellApp {
             seen: false,
             request: None,
         };
+        let touring = self.state.tour.active();
         let action = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -3703,6 +3708,9 @@ impl eframe::App for ValorShellApp {
                 )
             })
             .inner;
+        if touring && !self.state.tour.active() {
+            let _ = self.db.set_kv("quick-tour-v1", "seen");
+        }
         self.music.dialogs(ui.ctx(), &mut self.state.settings, &self.icons, &self.tokens);
         let on_home = self.state.selected_nav == NavItem::Home
             && self.state.selected_folder.is_none()
@@ -5108,7 +5116,7 @@ impl eframe::App for ValorShellApp {
                         .set_file_name("converted.mp4")
                         .save_file()
                     {
-                        let _ = std::process::Command::new("ffmpeg")
+                        let _ = std::process::Command::new(valor_cast::find_binary("ffmpeg").unwrap_or_else(|| PathBuf::from("ffmpeg")))
                             .args(["-y", "-i", &target, "-c", "copy"])
                             .arg(&out)
                             .spawn();

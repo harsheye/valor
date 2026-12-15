@@ -4379,6 +4379,14 @@ dependencies = [
  "valor-cast",
  "valor-core",
  "valor-player",
+ "valor-walkthrough",
+]
+
+[[package]]
+name = "valor-walkthrough"
+version = "0.1.0"
+dependencies = [
+ "egui",
 ]
 
 [[package]]

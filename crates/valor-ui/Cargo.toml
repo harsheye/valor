@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+valor-walkthrough = { path = "../valor-walkthrough" }
 valor-core = { path = "../valor-core" }
 valor-player = { path = "../valor-player" }
 valor-cast = { path = "../valor-cast" }

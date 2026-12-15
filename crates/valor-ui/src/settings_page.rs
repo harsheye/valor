@@ -2191,6 +2191,10 @@ fn render_general_tab(
     confirm_dialog: &mut Option<ConfirmDialogKind>,
 ) -> Option<ShellAction> {
     let mut out_action = None;
+    if ui.add(egui::Button::new("Replay quick tour").corner_radius(12).min_size(vec2(150.,36.))).clicked() {
+        state.settings_modal_open = false;
+        state.tour.start();
+    }
     group_heading(ui, "Appearance", tokens);
     section_card(ui, tokens, |ui| {
         Frame::new()
