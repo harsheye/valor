@@ -112,19 +112,14 @@ pub fn terminal(ctx: &Context, raw: &str, netflix: bool) -> Option<Choice> {
 fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool) -> Option<Choice> {
     let (code, title, help) = explain(raw);
     let mut choice = None;
-    let accent = if netflix {
-        Color32::from_rgb(229, 9, 20)
-    } else {
-        Color32::from_rgb(250, 154, 82)
-    };
+    if netflix {
+        return cinema_error(ctx, code, title, help, retry);
+    }
+    let accent = Color32::from_rgb(250, 154, 82);
     let modal = Modal::new(Id::unique("valor_playback_issue"))
         .frame(
             Frame::new()
-                .fill(if netflix {
-                    Color32::from_rgb(25, 22, 25)
-                } else {
-                    Color32::from_rgb(24, 24, 30)
-                })
+                .fill(Color32::from_rgb(24, 24, 30))
                 .corner_radius(18)
                 .stroke(Stroke::new(1., Color32::from_gray(62)))
                 .inner_margin(22),
@@ -132,38 +127,17 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool)
         .show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 72.).clamp(160., 410.));
             ui.spacing_mut().item_spacing = vec2(10., 10.);
-            if netflix {
-                ui.horizontal(|ui| {
-                    Frame::new()
-                        .fill(Color32::from_rgb(77, 19, 27))
-                        .corner_radius(7)
-                        .inner_margin(7)
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(code)
-                                    .monospace()
-                                    .color(Color32::from_rgb(255, 158, 163)),
-                            );
-                        });
-                    ui.label(
-                        RichText::new("Playback error")
-                            .size(13.)
-                            .color(Color32::LIGHT_GRAY),
-                    );
-                });
-            } else {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(code).monospace().strong().color(accent));
-                    ui.label(
-                        RichText::new(if clipboard { "Clipboard" } else { "Playback" })
-                            .color(Color32::LIGHT_GRAY),
-                    );
-                });
-            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(code).monospace().strong().color(accent));
+                ui.label(
+                    RichText::new(if clipboard { "Clipboard" } else { "Playback" })
+                        .color(Color32::LIGHT_GRAY),
+                );
+            });
             ui.label(
                 RichText::new(title)
                     .strong()
-                    .size(if netflix { 25. } else { 21. })
+                    .size(21.)
                     .color(Color32::WHITE),
             );
             ui.label(RichText::new(help).size(14.).color(Color32::from_gray(205)));
@@ -175,11 +149,7 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool)
                             Button::new(
                                 RichText::new(if clipboard { "Paste again" } else { "Retry" })
                                     .strong()
-                                    .color(if netflix {
-                                        Color32::WHITE
-                                    } else {
-                                        Color32::BLACK
-                                    }),
+                                    .color(Color32::BLACK),
                             )
                             .fill(accent)
                             .corner_radius(8)
@@ -190,21 +160,11 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool)
                     choice = Some(Choice::Retry);
                 }
                 if ui
-                    .add(if netflix {
-                        Button::new(RichText::new("Back").strong().color(Color32::WHITE))
-                            .fill(if retry {
-                                Color32::from_gray(54)
-                            } else {
-                                accent
-                            })
-                            .stroke(Stroke::NONE)
-                            .min_size(vec2(106., 36.))
-                            .corner_radius(10)
-                    } else {
+                    .add(
                         Button::new(if clipboard { "Dismiss" } else { "Back" })
                             .min_size(vec2(84., 34.))
-                            .corner_radius(8)
-                    })
+                            .corner_radius(8),
+                    )
                     .clicked()
                 {
                     choice = Some(Choice::Back);
@@ -215,6 +175,103 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool)
         choice = Some(Choice::Back);
     }
     choice
+}
+
+fn cinema_error(ctx: &Context, code: &str, title: &str, help: &str, retry: bool) -> Option<Choice> {
+    let mut choice = None;
+    let modal = Modal::new(Id::unique("cinema_playback_error"))
+        .backdrop_color(Color32::from_black_alpha(238))
+        .frame(Frame::NONE)
+        .show(ctx, |ui| {
+            let width = (ctx.content_rect().width() - 48.).clamp(180., 460.);
+            ui.set_width(width);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10., 10.);
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(46.), Sense::hover());
+                let c = r.center();
+                let red = Color32::from_rgb(255, 48, 60);
+                ui.painter().circle_stroke(c, 20., Stroke::new(2.5, red));
+                ui.painter()
+                    .line_segment([c - vec2(0., 9.), c + vec2(0., 2.)], Stroke::new(3., red));
+                ui.painter().circle_filled(c + vec2(0., 9.), 2., red);
+                ui.label(
+                    RichText::new(title)
+                        .size(26.)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                let help = if code == "VAL-107" {
+                    "The server didn’t respond in time. Check your connection and try again."
+                } else {
+                    help
+                };
+                ui.label(RichText::new(help).size(15.).color(Color32::from_gray(202)));
+                ui.add_space(8.);
+                let primary = Button::new(
+                    RichText::new(if retry { "Try again" } else { "Go back" })
+                        .strong()
+                        .color(Color32::BLACK),
+                )
+                .stroke(Stroke::NONE)
+                .fill(Color32::WHITE)
+                .corner_radius(20)
+                .min_size(vec2(148., 40.));
+                if ui
+                    .add(primary)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    choice = Some(if retry { Choice::Retry } else { Choice::Back });
+                }
+                if retry
+                    && ui
+                        .add(
+                            Button::new(RichText::new("Go back").color(Color32::WHITE))
+                                .frame(false)
+                                .min_size(vec2(110., 30.)),
+                        )
+                        .clicked()
+                {
+                    choice = Some(Choice::Back);
+                }
+                ui.add_space(4.);
+                ui.label(
+                    RichText::new(format!("Error code {code}"))
+                        .size(12.)
+                        .color(Color32::from_gray(156)),
+                );
+            });
+        });
+    if modal.should_close() && choice.is_none() {
+        choice = Some(Choice::Back);
+    }
+    choice
+}
+
+#[test]
+fn cinema_timeout_only_offers_retry_when_supported() {
+    for retry in [true, false] {
+        let ctx = Context::default();
+        for frame in 0..3 {
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                dialog(ui.ctx(), "VAL-107", false, retry, true);
+            });
+            out.textures_delta.clear();
+            let shown = |label: &str| {
+                out.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text()==label))
+            };
+            if shown("Connection timed out") {
+                assert!(shown("Go back") && shown("Error code VAL-107"));
+                assert_eq!(shown("Try again"), retry);
+                break;
+            }
+            if frame == 2 {
+                panic!("missing timeout message");
+            }
+        }
+    }
 }
 
 #[test]

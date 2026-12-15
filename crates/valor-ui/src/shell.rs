@@ -904,13 +904,11 @@ impl<'a> ShellRenderer<'a> {
 
         if state.tour.active() && !state.settings_modal_open {
             use valor_walkthrough::{Step, Outcome};
-            let mac=cfg!(target_os="macos");
             let steps=[
-                Step{title:"Window controls",icon:"desktop",body:match (is_netflix_theme,mac) {
-                    (true,true)=>"Hover briefly in either top corner. The red, yellow and green buttons close, minimize or toggle full screen.",
-                    (true,false)=>"Hold the pointer in the top-right corner for half a second to reveal minimize, full screen and close.",
-                    (false,true)=>"Use the three colored buttons at the top left to close, minimize or toggle full screen.",
-                    _=>"Use the buttons at the top right to minimize, maximize or close Valor.",
+                Step{title:"Window controls",icon:"desktop",body:if is_netflix_theme {
+                    "Hold the pointer in the top-right corner for half a second to reveal minimize, full screen and close."
+                } else {
+                    "Use the buttons at the top right to minimize, maximize or close Valor."
                 }},
                 Step{title:"Find your way around",icon:"list",body:"Open the three-line menu at the top left to see the sidebar labels. Select Library for videos or Music for audio."},
                 Step{title:"Find and play media",icon:"play",body:"Press Ctrl+K to search for a movie, show or song. In Library, the cloud opens a network stream and the sliders change your filters."},
@@ -1326,11 +1324,6 @@ impl<'a> ShellRenderer<'a> {
         let cy = rect.center().y;
         let mut left_cursor = rect.min.x + 12.0;
 
-        if cfg!(target_os="macos") {
-            let mut lights=ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(left_cursor,cy-13.),vec2(69.,26.))).layout(Layout::left_to_right(Align::Center)));
-            crate::showcase::traffic_lights(&mut lights,&mut action,state.settings.valor_share.run_in_background);
-            left_cursor+=78.;
-        }
         let ham_r = Rect::from_min_size(Pos2::new(left_cursor, cy - 17.0), vec2(34.0, 34.0));
         // The titlebar hamburger expands/collapses the sidebar in place
         // (Trakt-style); it no longer opens the old modal popup.
@@ -1476,7 +1469,6 @@ impl<'a> ShellRenderer<'a> {
         // parent Ui's cursor far right and every control allocated AFTER
         // them (settings/cast/theme/search) landed off-screen to the right.
         // interact() hit-tests without consuming layout space.
-        if !cfg!(target_os="macos") {
         let min_resp = ui
             .interact(min_rect, ui.id().with("win_minimize"), Sense::click())
             .on_hover_text("Minimize")
@@ -1572,8 +1564,7 @@ impl<'a> ShellRenderer<'a> {
         ui.painter()
             .line_segment([cm + vec2(4.5, -4.5), cm + vec2(-4.5, 4.5)], Stroke::new(1.5, ccol));
 
-        }
-        let mut right_cursor = if cfg!(target_os="macos") {rect.right()-8.} else {min_rect.min.x - 8.0};
+        let mut right_cursor = min_rect.min.x - 8.0;
         ui.painter().vline(
             right_cursor,
             (cy - 10.0)..=(cy + 10.0),
@@ -10913,63 +10904,24 @@ mod redesign_tests {
     }
 
     #[test]
-    fn netflix_corner_reveals_window_controls() {
-        let mac=cfg!(target_os="macos");
-        for &x in if mac {&[34.,870.][..]} else {&[870.][..]} {
+    fn netflix_corner_requires_half_second() {
         let ctx = egui::Context::default();
-        for time in [0.,0.15,0.21,0.35,0.49,0.51,0.7,0.8] {
+        for time in [0.,0.49,0.51,0.7,0.8] {
             let mut out = ctx.run_ui(egui::RawInput {
                 time: Some(time),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),
-                events: vec![egui::Event::PointerMoved(Pos2::new(x,32.))],
+                events: vec![egui::Event::PointerMoved(Pos2::new(890.,12.))],
                 ..Default::default()
             }, |ui| crate::showcase::window_controls(ui,&mut ShellAction::None, false));
-            let visible = if cfg!(target_os="macos") {
-                out.shapes.iter().filter(|s| matches!(&s.shape,egui::Shape::Circle(c) if c.radius==7. && (c.center.x-x).abs()<110.)).count()==3
-            } else {out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{..}))};
-            if time >= 0.8 && !cfg!(target_os="macos") {
+            let visible = out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{..}));
+            if time >= 0.8 {
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                     if r.rect.right_top() == Pos2::new(900., 0.)
                         && r.rect.size() == vec2(138., 42.)
                         && r.corner_radius.ne == 12 && r.corner_radius.sw == 12)));
             }
             out.textures_delta.clear();
-            if mac {
-                if time<0.18 || time>=0.35 {assert_eq!(visible,time>=0.18);}
-            } else if time < 0.5 || time >= 0.8 { assert_eq!(visible,time>=0.5); }
-        }
-        }
-    }
-
-    #[cfg(target_os="macos")]
-    #[test]
-    fn mac_corner_controls_stay_clickable() {
-        for x in [12., 876.] {
-            let ctx = egui::Context::default();
-            let mut action = ShellAction::None;
-            let mut point = Pos2::new(x, 29.);
-            for frame in 0..7 {
-                let mut events = vec![egui::Event::PointerMoved(point)];
-                if frame >= 5 {
-                    events.push(egui::Event::PointerButton {
-                        pos: point, button: egui::PointerButton::Primary,
-                        pressed: frame == 5, modifiers: egui::Modifiers::NONE,
-                    });
-                }
-                let mut out = ctx.run_ui(egui::RawInput {
-                    time: Some(frame as f64 * 0.2),
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900.,700.))),
-                    events, ..Default::default()
-                }, |ui| crate::showcase::window_controls(ui, &mut action, false));
-                out.textures_delta.clear();
-                if frame == 3 {
-                    point = out.shapes.iter().find_map(|s| match &s.shape {
-                        egui::Shape::Circle(c) if c.fill == Color32::from_rgb(255,95,87) => Some(c.center),
-                        _ => None,
-                    }).expect("red close button");
-                }
-            }
-            assert_eq!(action, ShellAction::CloseWindow);
+            if time < 0.5 || time >= 0.8 { assert_eq!(visible,time>=0.5); }
         }
     }
 

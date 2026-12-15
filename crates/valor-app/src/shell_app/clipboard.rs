@@ -180,10 +180,19 @@ impl StreamBar {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Network stream").size(16.).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        close = ui
-                            .add(Button::new("×").frame(false))
-                            .on_hover_text("Close (Esc)")
-                            .clicked();
+                        let (rect, response) = ui.allocate_exact_size(vec2(36., 36.), egui::Sense::click());
+                        let center = rect.center();
+                        ui.painter().circle_filled(center, 17., Color32::from_white_alpha(
+                            if response.hovered() { 46 } else { 22 }
+                        ));
+                        for y in [-6., 6.] {
+                            ui.painter().line_segment(
+                                [center + vec2(-6., -y), center + vec2(6., y)],
+                                Stroke::new(1.9, Color32::WHITE),
+                            );
+                        }
+                        close = response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Close (Esc)").clicked();
                     });
                 });
                 ui.horizontal_wrapped(|ui| {
