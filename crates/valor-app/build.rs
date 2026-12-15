@@ -74,6 +74,16 @@ END\n"
         return;
     }
 
+    if std::env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-gnu") && !cfg!(windows) {
+        let object = out_dir.join("valor_app.o");
+        let status = std::process::Command::new("x86_64-w64-mingw32-windres")
+            .arg(&rc_path).args(["-O", "coff", "-o"]).arg(&object)
+            .status().expect("MinGW windres is required for the Windows icon");
+        assert!(status.success(), "failed to compile Windows resources");
+        println!("cargo:rustc-link-arg-bins={}", object.display());
+        return;
+    }
+
     if let Some(rc_exe) = find_windows_rc() {
         let status = std::process::Command::new(&rc_exe)
             .arg("/nologo")

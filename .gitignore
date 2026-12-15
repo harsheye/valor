@@ -51,3 +51,15 @@ tests/fixtures/media/*.mkv
 tests/fixtures/media/*.mp4
 tests/fixtures/media/*.wav
 valor/
+
+# Only the packaged desktop releases are tracked under dist.
+!/dist/
+/dist/*
+!/dist/macos/
+!/dist/windows/
+!/dist/windows/valor-app.exe
+!/dist/windows/Valor-Setup.exe
+!/dist/windows/libmpv-2.dll
+!/dist/windows/tools/ffmpeg.exe
+!/dist/windows/tools/ffprobe.exe
+!/dist/SHA256SUMS
