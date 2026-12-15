@@ -1,5 +1,6 @@
 """Relocate the release app's non-system Mach-O dependencies before signing."""
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,11 @@ seen = {}
 
 def run(*args):
     subprocess.run(args, check=True)
+
+def sign(path):
+    identity = os.environ.get("VALOR_MAC_SIGN_IDENTITY") or "-"
+    options = ["--timestamp", "--options", "runtime"] if identity != "-" else []
+    run("codesign", "--force", *options, "--sign", identity, path)
 
 def bundle(source, dest):
     links = subprocess.check_output(['otool', '-L', source], text=True).splitlines()[1:]
@@ -37,7 +43,7 @@ def bundle(source, dest):
     if edits:
         run('install_name_tool', *edits, dest)
     if dest.parent == frameworks:
-        run('codesign', '--force', '--sign', '-', dest)
+        sign(dest)
 
 main = contents / 'MacOS/Valor'
 bundle(main, main)
@@ -51,5 +57,5 @@ for tool in ('ffmpeg', 'ffprobe'):
     shutil.copyfile(binary, dest)
     dest.chmod(0o755)
     bundle(Path(binary).resolve(), dest)
-    run('codesign', '--force', '--sign', '-', dest)
+    sign(dest)
     run(dest, '-version')

@@ -10,6 +10,7 @@ fn main() {
     if target_os == "macos" {
         println!("cargo:rerun-if-changed=src/mac_documents.m");
         cc::Build::new().file("src/mac_documents.m").flag("-fobjc-arc").compile("valor_documents");
+        println!("cargo:rustc-link-lib=framework=ServiceManagement");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=OpenGL");

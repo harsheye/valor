@@ -39,3 +39,25 @@ void valor_install_documents(OpenDocuments callback) {
             name:NSApplicationWillFinishLaunchingNotification object:nil];
     }
 }
+
+#import <ServiceManagement/ServiceManagement.h>
+
+// Query on launch, change registration only on an explicit preference change.
+int valor_login_item(int requested) {
+    @autoreleasepool {
+        if (@available(macOS 13.0, *)) {
+            SMAppService *service = SMAppService.mainAppService;
+            if (requested >= 0) {
+                NSError *error = nil;
+                BOOL ok = requested ? [service registerAndReturnError:&error]
+                                    : [service unregisterAndReturnError:&error];
+                if (!ok && service.status != SMAppServiceStatusRequiresApproval) {
+                    NSLog(@"Valor login item: %@", error.localizedDescription);
+                    return -1;
+                }
+            }
+            return (int)service.status;
+        }
+        return -2;
+    }
+}

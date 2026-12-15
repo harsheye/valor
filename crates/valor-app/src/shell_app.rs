@@ -1,12 +1,13 @@
 //! Runs the library shell while the playback implementation is being replaced.
 
+mod permissions;
 mod clipboard;
 mod music;
 mod lan;
 mod episodes;
 
 type ScanResult = (u64, Vec<crate::valor_share::ValorDiscoveryReplyWithAddr>,
-    Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)>);
+    Vec<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,Option<String>);
 
 use eframe::egui;
 use std::{
@@ -62,6 +63,7 @@ const MIN_APP_HEIGHT: f32 = 600.0;
 
 pub struct ValorShellApp {
     db: Database,
+    permissions: permissions::Runtime,
     state: ShellState,
     tokens: ShellTokens,
     icons: IconRegistry,
@@ -540,6 +542,7 @@ impl ValorShellApp {
             }
         }
         let mut app = Self {
+            permissions: Default::default(),
             music: music::Music::new(db.clone()),
             lan: lan::Scheduler::new(db.clone()),
             db,
@@ -666,6 +669,7 @@ impl ValorShellApp {
             && matches!(app.db.get_kv("quick-tour-v1"), Ok(None)) {
             app.state.tour.start();
         }
+        app.permissions.hide_at_login=launch_paths.is_empty() && std::env::args_os().any(|arg|arg=="--login");
         app.music.eq = app.state.settings.music_eq;
         app.music.separate(&mut launch_paths,false);
         if launch_paths.is_empty() && app.music.playing() {
@@ -1010,7 +1014,9 @@ impl ValorShellApp {
 
     fn choose_folder(&mut self) {
         if let Some(path) = rfd::FileDialog::new().pick_folder() {
-            if !self.folders.contains(&path) && self.db.add_folder_path(&path).is_ok() {
+            if self.folders.contains(&path) {
+                self.start_scan(path);
+            } else if self.db.add_folder_path(&path).is_ok() {
                 self.folders.push(path.clone());
                 self.state.add_folder(path);
                 if let Some(root) = self.folders.last().cloned() {
@@ -1707,6 +1713,9 @@ impl ValorShellApp {
                 }
                 ScanUiEvent::Finished(path, result) => {
                     self.scanning.remove(&path);
+                    if let Some(root)=self.state.root_folders.iter_mut().find(|r| r.path==path) {
+                        root.is_missing = result.is_err();
+                    }
                     match result {
                         Ok(progress) => {
                             self.state.scan_status.insert(
@@ -1718,6 +1727,7 @@ impl ValorShellApp {
                             );
                         }
                         Err(error) => {
+                            self.state.status_toast=Some((format!("{error} · Settings → Permissions"),std::time::Instant::now()));
                             self.state
                                 .scan_status
                                 .insert(path, format!("Scan failed: {error}"));
@@ -1936,8 +1946,12 @@ impl ValorShellApp {
                 self.lan.scan = self.lan.scan.wrapping_add(1);
             }
         }
-        while let Ok((generation, peers, interfaces)) = self.lan_scan_rx.try_recv() {
+        while let Ok((generation, peers, interfaces,error)) = self.lan_scan_rx.try_recv() {
             if generation != self.lan.scan { continue; }
+            if error.is_some() && !self.lan.automatic_scan {
+                self.state.status_toast=Some(("Discovery failed · Check Settings → Permissions".into(),std::time::Instant::now()));
+            }
+            self.state.lan_access_error=error;
             self.valor_share.refresh_lan_urls(&interfaces);
             self.state.share_server_url = self.valor_share.listen_url.clone();
             self.state.share_server_urls = filter_lan_only_urls(&self.valor_share.listen_urls);
@@ -2068,6 +2082,7 @@ impl eframe::App for ValorShellApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.quit_requested { return; }
         self.handle_window_events(ctx);
+        self.update_permissions(ctx);
         if self.quit_requested { return; }
         self.process_library_scans(ctx);
         self.process_peer_updates();
@@ -2174,7 +2189,7 @@ impl eframe::App for ValorShellApp {
                 }
             }
         }
-        let cast_active = self.state.cast_modal_open
+        let cast_active = self.state.cast_modal_open || self.state.tour.active() || (self.state.settings_modal_open && valor_ui::settings_page::SETTINGS_CATEGORIES.get(self.state.settings_section).is_some_and(|tab|tab.id=="permissions"))
             || self.state.cast_snapshot.scanning
             || self.state.cast_snapshot.device.is_some();
         // When a cast is active, polling every frame cloned the whole
@@ -4030,6 +4045,7 @@ impl eframe::App for ValorShellApp {
                     });
                 }
             }
+            ShellAction::Permission(id) => self.permission_action(id,&ctx),
             ShellAction::AddFolderPicker => self.choose_folder(),
             ShellAction::LoadSkinPicker => {
                 if let Some(path) = rfd::FileDialog::new()

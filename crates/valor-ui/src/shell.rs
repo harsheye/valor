@@ -14,6 +14,7 @@ use valor_core::models::{HistoryEntry, MediaItem};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ShellAction {
+    Permission(&'static str),
     SaveLibraryFilter,
     None,
     CloseWindow,
@@ -912,10 +913,31 @@ impl<'a> ShellRenderer<'a> {
                 }},
                 Step{title:"Find your way around",icon:"list",body:"Open the three-line menu at the top left to see the sidebar labels. Select Library for videos or Music for audio."},
                 Step{title:"Find and play media",icon:"play",body:"Press Ctrl+K to search for a movie, show or song. In Library, the cloud opens a network stream and the sliders change your filters."},
+                Step{title:"Local network access",icon:"cloud",body:"Open Network or Cast to discover nearby devices. Allow local network access when prompted. For hosting, use Settings → Permissions to review firewall access on trusted networks."},
+                Step{title:"Background and sign-in",icon:"gear-six",body:"In Settings → Permissions, choose whether Valor starts at sign-in or keeps running after you close the window. Use Quit Valor in the tray or menu bar to stop sharing."},
+                Step{title:"Folder access",icon:"folder",body:"Choose only the folders you want scanned. Allow access when prompted. If a drive is disconnected, reconnect it and retry in Settings → Permissions."},
                 Step{title:"Add your library",icon:"folder-plus",body:"Choose a folder containing your media. Valor scans its subfolders too. Open Scans & exclusions in the sidebar to add more folders or rescan later."},
             ];
             let palette=crate::music_eq::palette(self.tokens,is_netflix_theme);
-            if let Some(Outcome::Finish)=state.tour.show(ui.ctx(),&steps,palette.accent,palette.text_on_accent,"Add folder",|p,r,name|{
+            let prefs=&mut state.settings.valor_share;
+            if let Some(Outcome::Finish)=state.tour.show(ui.ctx(),&steps,palette.accent,palette.text_on_accent,"Add folder",|ui,index|{
+                match index {
+                    3 => {
+                        if ui.button("Scan nearby devices").clicked(){action=ShellAction::Permission("scan");}
+                        if state.network_scanning_lan {ui.label("Scanning…");}
+                        else if let Some(error)=&state.lan_access_error {ui.label(error);}
+                        else if state.network_lan_scan_done {ui.label(format!("{} Valor peers found",state.discovered_valor_peers.len()));}
+                    }
+                    4 => {
+                        let bg=ui.checkbox(&mut prefs.run_in_background,"Run in background").changed();
+                        let login=ui.checkbox(&mut prefs.start_at_sign_in,"Start at sign-in").changed();
+                        if bg || login {action=ShellAction::SaveValorShareSettings;}
+                        ui.label(&state.login_status);
+                    }
+                    5 => {if ui.button("Open file privacy settings").clicked(){action=ShellAction::Permission("files");}}
+                    _=>{}
+                }
+            },|p,r,name|{
                 crate::icons::paint_asset(p,r,name,palette.text_on_accent);
             }) { action=ShellAction::AddFolderPicker; }
         }

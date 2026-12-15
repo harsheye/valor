@@ -83,8 +83,12 @@ where
 {
     info!("Starting incremental scan on directory: {:?}", root_dir);
 
-    if !root_dir.exists() || !root_dir.is_dir() {
-        return Err(format!("Directory does not exist: {:?}", root_dir));
+    if let Err(error) = std::fs::read_dir(root_dir) {
+        return Err(match error.kind() {
+            std::io::ErrorKind::PermissionDenied => "Folder access denied. Allow access or select the folder again.".into(),
+            std::io::ErrorKind::NotFound => "Folder unavailable. Reconnect the drive or check its path, then retry.".into(),
+            _ => format!("Cannot read folder: {error}"),
+        });
     }
 
     let mut progress = ScanProgress::default();
@@ -565,4 +569,16 @@ pub fn repair_misparsed_items(db: &Database) {
     for item in &fixed {
         let _ = db.upsert_item(item);
     }
+}
+
+#[test]
+fn reconnecting_a_missing_library_root_allows_rescan() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("external");
+    let db = Database::in_memory().unwrap();
+    let scan = || scan_directory(&root, &db, Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)), |_| {});
+    assert!(scan().unwrap_err().starts_with("Folder unavailable."));
+    std::fs::create_dir(&root).unwrap();
+    assert_eq!(scan().unwrap().files_seen, 0);
 }

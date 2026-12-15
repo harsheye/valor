@@ -67,17 +67,16 @@ pub struct CastManager {
     snapshot: Arc<RwLock<CastSnapshot>>,
     devices: Arc<RwLock<Vec<CastDevice>>>,
     encoders: Arc<std::sync::OnceLock<AvailableEncoders>>,
-    server_port: u16,
+    server_port: Arc<std::sync::atomic::AtomicU16>,
 }
 
 impl CastManager {
     pub fn spawn() -> Self {
-        let server = LocalVideoServer::start().ok();
-        let server_port = server.as_ref().map(|s| s.port).unwrap_or(0);
-        let server_state = server.as_ref().map(|s| Arc::clone(&s.state));
+        let server_port = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let published_port = server_port.clone();
         let encoders = Arc::new(std::sync::OnceLock::new());
         let snapshot = Arc::new(RwLock::new(CastSnapshot {
-            receiver_url: build_receiver_url(server_port),
+            receiver_url: None,
             ..Default::default()
         }));
 
@@ -99,9 +98,9 @@ impl CastManager {
                 let mut rt = CastRuntime {
                     cancelled: Arc::new(AtomicBool::new(false)),
                     airplay_sent: false,
-                    _server: server,
-                    server_state,
-                    server_port,
+                    _server: None,
+                    server_state: None,
+                    server_port: 0,
                     snapshot: snap_w,
                     devices: devs_w,
                     hls: None,
@@ -125,6 +124,19 @@ impl CastManager {
                     } else {
                         rx.recv_timeout(next_tick.saturating_duration_since(Instant::now()))
                     };
+                    // Delay the inbound listener until casting is explicitly used.
+                    if rt._server.is_none() && matches!(&message, Ok(WorkerCmd::Rescan(_) | WorkerCmd::StartCast { .. })) {
+                        match LocalVideoServer::start() {
+                            Ok(server) => {
+                                rt.server_port=server.port;
+                                published_port.store(server.port, Ordering::Release);
+                                rt.snapshot.write().receiver_url=build_receiver_url(server.port);
+                                rt.server_state=Some(Arc::clone(&server.state));
+                                rt._server=Some(server);
+                            }
+                            Err(error) => rt.snapshot.write().error=Some(format!("Cast listener unavailable: {error}. Check Settings → Permissions.")),
+                        }
+                    }
                     match message {
                         Ok(WorkerCmd::Rescan(tx)) if !rt.snapshot.read().scanning => {
                             rt.snapshot.write().scanning = true;
@@ -262,7 +274,7 @@ impl CastManager {
     }
 
     pub fn server_port(&self) -> u16 {
-        self.server_port
+        self.server_port.load(Ordering::Acquire)
     }
 }
 
@@ -1164,7 +1176,7 @@ mod tests {
         let manager = CastManager {
             tx, current: Arc::new(parking_lot::Mutex::new(Arc::new(AtomicBool::new(false)))),
             snapshot: Arc::new(RwLock::new(CastSnapshot::default())),
-            devices: Default::default(), encoders: Default::default(), server_port:0,
+            devices: Default::default(), encoders: Default::default(), server_port:Default::default(),
         };
         let attempt = manager.new_attempt();
         let mut busy = manager.snapshot.write();

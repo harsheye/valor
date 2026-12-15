@@ -117,6 +117,12 @@ pub const SETTINGS_CATEGORIES: &[SettingsCategory] = &[
         icon: "settings",
         description: "Theme, interface text size, privacy and application info.",
     },
+    SettingsCategory {
+        id: "permissions",
+        title: "Permissions",
+        icon: "settings",
+        description: "Network, startup, background and folder access.",
+    },
 ];
 
 pub const SETTINGS_THEMES: &[ThemeOption] = &[
@@ -391,6 +397,7 @@ pub fn render_modal(
                                 temp_changed = true;
                             }
                         }
+                        "permissions" => render_permissions(ui,state,tokens,&mut action),
                         "general" => {
                             if let Some(act) = render_general_tab(
                                 ui,
@@ -2183,6 +2190,141 @@ fn render_integrations_tab(
     ) != (&prev.0, &prev.1, prev.2, prev.3, prev.4, prev.5, prev.6)
 }
 
+fn render_permissions(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    tokens: &ShellTokens,
+    action: &mut ShellAction,
+) {
+    let button = |ui: &mut Ui, label: &str| {
+        action_button(ui, label, ButtonVariant::Default, tokens).clicked()
+    };
+    group_heading(ui, "Local network", tokens);
+    section_card(ui, tokens, |ui| {
+        Frame::new().inner_margin(16).show(ui,|ui|{
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("Discovery, casting and hosting").strong().size(16.));
+            let receivers=state.cast_devices.iter().filter(|d|d.protocol!=valor_cast::CastProtocol::WebReceiver).count();
+            let status=if state.network_scanning_lan || state.cast_snapshot.scanning {"Searching…".into()}
+                else if !state.discovered_valor_peers.is_empty() || receivers>0 {
+                    format!("{} Valor peers · {} known cast devices",state.discovered_valor_peers.len(),receivers)
+                } else if state.network_lan_scan_done {"No replies. Check network access and make sure both devices are on the same network.".into()}
+                else {"Scan to check for nearby devices. Your system may request local network access.".into()};
+            ui.label(RichText::new(status).color(tokens.text_secondary));
+            if let Some(error)=&state.lan_access_error {ui.colored_label(tokens.danger_text,error);}
+            #[cfg(target_os="macos")]
+            ui.label("If access was denied, enable Valor in Privacy & Security → Local Network, then scan again.");
+            ui.label(if state.share_server_url.is_some() {"Hosting · Listening"} else if state.settings.valor_share.enabled {"Hosting · Not listening"} else {"Hosting · Off"});
+            ui.add_space(6.);
+            ui.horizontal_wrapped(|ui|{
+                for (name,id) in [("Scan devices","scan"),("Network settings","network"),("Firewall","firewall")] {
+                    if button(ui,name){*action=ShellAction::Permission(id);}
+                }
+            });
+            #[cfg(windows)] {
+                ui.add_space(8.);
+                ui.label("Allow this copy of Valor to receive TCP streams and UDP discovery (9473–9474) from the local subnet on private networks only. Windows will ask for administrator approval.");
+                ui.horizontal_wrapped(|ui|{
+                    if button(ui,"Allow private LAN"){*action=ShellAction::Permission("allow");}
+                    if button(ui,"Remove Valor rules"){*action=ShellAction::Permission("remove");}
+                });
+            }
+            if !state.permission_message.is_empty(){ui.label(&state.permission_message);}
+        });
+    });
+    ui.add_space(14.);
+    group_heading(ui, "Background and startup", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(
+            ui,
+            tokens,
+            "Run in background",
+            "Close to the tray and keep the server and peer discovery running. Use Quit Valor to exit.",
+            "",
+            false,
+            |ui| {
+                let mut bg = state.settings.valor_share.run_in_background;
+                if toggle(
+                    ui,
+                    Id::new("set_run_in_background"),
+                    &mut bg,
+                    "Run in background",
+                    tokens,
+                ).changed() {
+                    state.settings.valor_share.run_in_background = bg;
+                    *action = ShellAction::SaveValorShareSettings;
+                }
+            },
+        );
+        row_divider(ui, tokens);
+        setting_row(
+            ui,
+            tokens,
+            "Start at sign-in",
+            "Launch Valor automatically when you sign in.",
+            "",
+            false,
+            |ui| {
+                let mut autostart = state.settings.valor_share.start_at_sign_in;
+                if toggle(
+                    ui,
+                    Id::new("set_start_at_sign_in"),
+                    &mut autostart,
+                    "Start at sign-in",
+                    tokens,
+                )
+                .changed()
+                {
+                    state.settings.valor_share.start_at_sign_in = autostart;
+                    *action = ShellAction::SaveValorShareSettings;
+                }
+            },
+        );
+
+        Frame::new().inner_margin(12).show(ui, |ui| {
+            ui.label(if state.tray_ready {
+                "Background icon active"
+            } else if state.settings.valor_share.run_in_background {
+                "Background icon unavailable · Closing will quit Valor"
+            } else {
+                "Background operation off"
+            });
+            ui.label(format!("Startup · {}", state.login_status));
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, "Startup settings") {
+                    *action = ShellAction::Permission("startup");
+                }
+                if button(ui, "Refresh") {
+                    *action = ShellAction::Permission("refresh");
+                }
+                if state.tray_ready && button(ui, "Quit Valor") {
+                    *action = ShellAction::QuitApplication;
+                }
+            });
+        });
+    });
+    ui.add_space(14.);
+    group_heading(ui, "Files and removable drives", tokens);
+    section_card(ui, tokens, |ui| {
+        Frame::new().inner_margin(16).show(ui,|ui|{
+            ui.set_width(ui.available_width());
+            #[cfg(windows)]
+            ui.label("For restricted folders, check the Security tab in File Explorer properties.");
+            ui.label("Reconnect missing drives or select a folder again to restore access. Retry checks the folder and rescans it.");
+            for root in &state.root_folders {
+                ui.separator();
+                ui.label(RichText::new(root.path.display().to_string()).strong());
+                ui.label(state.scan_status.get(&root.path).map(String::as_str).unwrap_or("Not checked"));
+                if button(ui,"Retry"){*action=ShellAction::ScanFolder(root.path.clone());}
+            }
+            ui.horizontal_wrapped(|ui|{
+                if button(ui,"Choose folder"){*action=ShellAction::AddFolderPicker;}
+                if button(ui,"File privacy"){*action=ShellAction::Permission("files");}
+            });
+        });
+    });
+}
+
 fn render_general_tab(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -2270,52 +2412,8 @@ fn render_general_tab(
     });
 
     ui.add_space(20.0);
-    group_heading(ui, "Windows Integration", tokens);
+    #[cfg(windows)]
     section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Run in background",
-            "Close to the tray and keep the server and peer discovery running. Use Quit Valor to exit.",
-            "",
-            false,
-            |ui| {
-                let mut bg = state.settings.valor_share.run_in_background;
-                if toggle(
-                    ui,
-                    Id::new("set_run_in_background"),
-                    &mut bg,
-                    "Run in background",
-                    tokens,
-                ).changed() {
-                    state.settings.valor_share.run_in_background = bg;
-                    out_action = Some(ShellAction::SaveValorShareSettings);
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Start at sign-in",
-            "Launch Valor silently in background when you sign in to Windows",
-            "",
-            false,
-            |ui| {
-                let mut autostart = state.settings.valor_share.start_at_sign_in;
-                if toggle(
-                    ui,
-                    Id::new("set_start_at_sign_in"),
-                    &mut autostart,
-                    "Start at sign-in",
-                    tokens,
-                ).clicked() {
-                    state.settings.valor_share.start_at_sign_in = autostart;
-                    out_action = Some(ShellAction::SaveValorShareSettings);
-                }
-            },
-        );
-        row_divider(ui, tokens);
         setting_row(
             ui,
             tokens,
@@ -2749,7 +2847,7 @@ mod tests {
     }
 
     #[test]
-    fn modal_categories_preserve_all_eight_tabs() {
+    fn modal_categories_include_permissions() {
         let ids: Vec<&str> = SETTINGS_CATEGORIES.iter().map(|c| c.id).collect();
         assert_eq!(
             ids,
@@ -2761,7 +2859,7 @@ mod tests {
                 "casting",
                 "library",
                 "integrations",
-                "general"
+                "general", "permissions"
             ]
         );
     }
@@ -2782,6 +2880,8 @@ mod tests {
             (1280.0, 800.0, 1.0, 6),
             (1280.0, 800.0, 1.0, 7),
             (560.0, 660.0, 1.0, 7),
+            (560.0, 660.0, 1.0, 8),
+            (1280.0, 800.0, 1.0, 8),
         ] {
             ctx.set_zoom_factor(zoom);
             let mut state = ShellState::new();

@@ -29,6 +29,7 @@ impl Tour {
         accent: Color32,
         on_accent: Color32,
         finish: &str,
+        controls: impl FnOnce(&mut Ui, usize),
         icon: impl FnOnce(&Painter, Rect, &'static str),
     ) -> Option<Outcome> {
         let index = self.0?;
@@ -68,6 +69,7 @@ impl Tour {
                         .size(15.)
                         .color(Color32::from_gray(215)),
                 );
+                controls(ui,index);
                 ui.add_space(6.);
                 ui.horizontal(|ui| {
                     if index > 0
@@ -162,6 +164,7 @@ mod tests {
                             Color32::RED,
                             Color32::WHITE,
                             "Add folder",
+                            |_, _| {},
                             |_, _, _| {},
                         ) {
                             outcome = Some(value);

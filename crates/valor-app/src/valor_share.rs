@@ -611,7 +611,7 @@ pub fn discover_valor_peers(
     self_port: u16,
 ) -> Vec<ValorDiscoveryReplyWithAddr> {
     let ifaces = valor_core::net::detect_all_local_lan_interfaces();
-    discover_on_interfaces(timeout, self_instance_id, self_port, &ifaces)
+    discover_on_interfaces(timeout, self_instance_id, self_port, &ifaces).0
 }
 
 // Binding a source address alone does not select the multicast adapter on Windows.
@@ -639,7 +639,9 @@ fn multicast_probe(socket: &UdpSocket, ip: std::net::Ipv4Addr) {
 pub(crate) fn discover_on_interfaces(
     timeout: Duration, self_instance_id: &str, self_port: u16,
     ifaces: &[(std::net::Ipv4Addr, std::net::Ipv4Addr)],
-) -> Vec<ValorDiscoveryReplyWithAddr> {
+) -> (Vec<ValorDiscoveryReplyWithAddr>, Option<String>) {
+    let mut denied = false;
+    let mut broadcast_ok = false;
     let mut found = Vec::new();
     let local_ips: std::collections::HashSet<std::net::IpAddr> = ifaces
         .iter()
@@ -655,8 +657,9 @@ pub(crate) fn discover_on_interfaces(
             let _ = sock.set_broadcast(true);
             let _ = sock.set_nonblocking(true);
             multicast_probe(&sock, *ip);
-            if sock.send_to(VALOR_DISCOVER_MAGIC, (bcast, VALOR_DISCOVERY_PORT)).is_ok() {
-                sent.insert((*ip,bcast));
+            match sock.send_to(VALOR_DISCOVER_MAGIC, (bcast, VALOR_DISCOVERY_PORT)) {
+                Ok(_) => {sent.insert((*ip,bcast)); broadcast_ok=true;}
+                Err(e) => denied |= e.kind()==std::io::ErrorKind::PermissionDenied,
             }
             sockets.push(sock);
         }
@@ -667,7 +670,10 @@ pub(crate) fn discover_on_interfaces(
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
             let _ = sock.set_broadcast(true);
             let _ = sock.set_nonblocking(true);
-            let _ = sock.send_to(VALOR_DISCOVER_MAGIC, SocketAddr::from(([255,255,255,255], VALOR_DISCOVERY_PORT)));
+            match sock.send_to(VALOR_DISCOVER_MAGIC, SocketAddr::from(([255,255,255,255], VALOR_DISCOVERY_PORT))) {
+                Ok(_) => broadcast_ok=true,
+                Err(e) => denied |= e.kind()==std::io::ErrorKind::PermissionDenied,
+            }
             if sent.is_empty() {
                 multicast_probe(&sock, std::net::Ipv4Addr::UNSPECIFIED);
             }
@@ -676,7 +682,7 @@ pub(crate) fn discover_on_interfaces(
     }
 
     if sockets.is_empty() {
-        return found;
+        return (found,Some("Cannot open discovery sockets. Check network access.".into()));
     }
 
     let mut buf = [0u8; 2048];
@@ -718,7 +724,10 @@ pub(crate) fn discover_on_interfaces(
             std::thread::sleep(Duration::from_millis(15).min(deadline.saturating_duration_since(std::time::Instant::now())));
         }
     }
-    found
+    let error = if !found.is_empty() || broadcast_ok {None}
+        else if denied {Some("Local network discovery was denied. Review network permissions and scan again.".into())}
+        else {Some("Could not broadcast. Check your network connection and try again.".into())};
+    (found,error)
 }
 
 #[derive(Debug, Clone)]

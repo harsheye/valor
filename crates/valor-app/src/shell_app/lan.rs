@@ -301,7 +301,7 @@ impl Scheduler {
             next_poll: now,
             next_scan: now,
             scan_floor: now,
-            notices: crate::valor_share::changes::listener(),
+            notices: None,
             next_purge: now + Duration::from_secs(60),
             scan: 0,
             sync_play_pending: false,
@@ -372,18 +372,24 @@ impl ValorShellApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let interfaces = valor_core::net::detect_all_local_lan_interfaces();
-            let peers = crate::valor_share::discover_on_interfaces(
+            let (peers,error) = crate::valor_share::discover_on_interfaces(
                 Duration::from_millis(1200),
                 &id,
                 port,
                 &interfaces,
             );
-            let _ = tx.send((generation, peers, interfaces));
+            let _ = tx.send((generation, peers, interfaces,error));
             ctx.request_repaint();
         });
     }
 
     pub(super) fn poll_lan_servers(&mut self, ctx: &egui::Context) {
+        let needed=self.state.selected_nav==NavItem::Servers || self.state.settings.valor_share.enabled
+            || !self.state.settings.media_servers.is_empty() || self.state.active_sync_room.is_some();
+        if !needed {
+            self.lan.notices=None;
+            return;
+        }
         let now = Instant::now();
         if now < self.lan.next_poll {
             ctx.request_repaint_after(self.lan.next_poll.saturating_duration_since(now));
@@ -404,6 +410,9 @@ impl ValorShellApp {
                 Duration::from_secs(2)
             },
         );
+        if self.lan.notices.is_none() && now>=self.lan.next_scan {
+            self.lan.notices=crate::valor_share::changes::listener();
+        }
         // Announcements are only hints. Never accept an address from a notice.
         if self
             .lan
