@@ -68,6 +68,9 @@ pub fn render_cast_picker_modal(
     if !state.cast_modal_open {
         return;
     }
+    let cinema = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+    let themed = cinema.then(|| netflix_cast::palette(tokens));
+    let tokens = themed.as_ref().unwrap_or(tokens);
     let pending = !matches!(state.cast_snapshot.stage,
         CastPrepStage::Idle | CastPrepStage::Playing | CastPrepStage::Paused | CastPrepStage::Error);
     if ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -109,7 +112,7 @@ pub fn render_cast_picker_modal(
     let preparing = pending;
     let modal_w = (window_rect.width() - 48.).clamp(300., 680.);
     let list_h = if filtered_devices.is_empty() {
-        152.
+        if cinema && modal_w >= 513. {112.} else {152.}
     } else {
         (filtered_devices.len() as f32 * 73. - 8.).min(250.)
     };
@@ -167,10 +170,10 @@ pub fn render_cast_picker_modal(
             }
 
             ui.allocate_rect(modal_rect, Sense::click());
-            paint_modal_card(ui, modal_rect, 20, tokens);
+            if !cinema { paint_modal_card(ui, modal_rect, 20, tokens); }
 
             // Accent wash along the top edge of the card (dark mode only).
-            netflix_cast::surface(ui, modal_rect, tokens);
+            netflix_cast::surface(ui, modal_rect, tokens, cinema);
 
             let inner = modal_rect.shrink(24.0);
             let mut body = ui.new_child(egui::UiBuilder::new().max_rect(inner));
@@ -226,26 +229,25 @@ pub fn render_cast_picker_modal(
                     cui.allocate_exact_size(vec2(cui.available_width(), 28.0), Sense::hover());
                 ui.painter()
                     .rect_filled(strip_r, CornerRadius::same(8), tokens.soft_accent);
-                ui.painter().text(
-                    pos2(strip_r.left() + 12.0, strip_r.center().y),
-                    Align2::LEFT_CENTER,
-                    strip,
-                    font_outfit_semibold(11.0),
-                    tokens.accent,
-                );
+                let color = if cinema {tokens.text_primary} else {tokens.accent};
+                let line = layout_single_line_ellipsis(ui.ctx(), &strip, font_outfit_semibold(11.), color, strip_r.width()-24.);
+                ui.painter().galley(pos2(strip_r.left()+12.,strip_r.center().y-line.size().y*0.5),line,color);
             }
 
             cui.add_space(14.0);
 
             // Filter rail: sliding accent indicator + per-protocol device counts.
             let (track_r, _) = cui.allocate_exact_size(vec2(cui.available_width(), 38.0), Sense::hover());
-            ui.painter().rect(
+            if cinema {
+                ui.painter().hline(track_r.x_range(),track_r.bottom()-1.,Stroke::new(1.,tokens.divider));
+            } else {ui.painter().rect(
                 track_r,
                 CornerRadius::same(12),
                 tokens.field_fill,
                 Stroke::new(1.0, tokens.card_border),
                 StrokeKind::Inside,
             );
+            }
             let pad = 4.0_f32;
             let gap = 4.0_f32;
             let seg_h = track_r.height() - pad * 2.0;
@@ -264,7 +266,10 @@ pub fn render_cast_picker_modal(
                 )
             };
             let ind_r = Rect::from_min_size(pos2(anim_x, track_r.top() + pad), vec2(seg_w, seg_h));
-            ui.painter().rect_filled(ind_r, CornerRadius::same(9), tokens.accent);
+            if cinema {
+                let line=Rect::from_center_size(pos2(ind_r.center().x,track_r.bottom()-1.),vec2(seg_w*0.72,3.));
+                ui.painter().rect_filled(line,2,tokens.accent);
+            } else {ui.painter().rect_filled(ind_r, CornerRadius::same(9), tokens.accent);}
             for (idx, (lbl, _)) in filters.iter().enumerate() {
                 let seg_r = Rect::from_min_size(
                     pos2(track_r.left() + pad + idx as f32 * (seg_w + gap), track_r.top() + pad),
@@ -279,7 +284,7 @@ pub fn render_cast_picker_modal(
                     ui.painter()
                         .rect_filled(seg_r, CornerRadius::same(9), tokens.hover_fill);
                 }
-                let fg = if active {
+                let fg = if cinema && active {Color32::WHITE} else if active {
                     contrast_on_accent(tokens.accent)
                 } else if resp.hovered() {
                     tokens.text_primary
@@ -342,7 +347,8 @@ pub fn render_cast_picker_modal(
             let max_list_h = list_h;
             if filtered_devices.is_empty() {
 
-                netflix_cast::discovery(&mut cui, state, tokens, max_list_h);
+                if cinema {netflix_cast::empty(cui,state,tokens,max_list_h);}
+                else {netflix_cast::discovery(&mut cui, state, tokens, max_list_h);}
 
             } else {
                 egui::ScrollArea::vertical()
@@ -388,6 +394,22 @@ pub fn render_cast_picker_modal(
 
                             let inner_r = row_r.shrink2(vec2(14.0, 10.0));
                             let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner_r));
+                            if cinema {
+                                let center=pos2(inner_r.left()+20.,inner_r.center().y);
+                                ui.painter().circle_filled(center,20.,if is_connected {tokens.accent} else {tokens.control_track});
+                                draw_cnx_icon(ui.painter(),Rect::from_center_size(center,vec2(21.,21.)),
+                                    if dev.protocol==CastProtocol::AirPlay {CnxIcon::AirPlay} else {CnxIcon::Cast},Color32::WHITE,1.7);
+                                let x=center.x+33.;
+                                let width=(inner_r.right()-x-if preparing {0.} else {120.}).max(28.);
+                                let detail=if is_connected {format!("{}  ·  Connected",dev.protocol.label())} else {
+                                    format!("{}  ·  {}",dev.protocol.label(),dev.ip)
+                                };
+                                for (text,y,font,color) in [(&dev.name,center.y-19.,font_outfit_semibold(15.),Color32::WHITE),
+                                    (&detail,center.y+3.,font_outfit_regular(12.),tokens.text_secondary)] {
+                                    let line=layout_single_line_ellipsis(ui.ctx(),text,font,color,width);
+                                    ui.painter().galley(pos2(x,y),line,color);
+                                }
+                            } else {
                             rui.horizontal_centered(|ui| {
                                 // Presence dot + device glyph tile.
                                 let (dev_ico_r, _) =
@@ -463,13 +485,14 @@ pub fn render_cast_picker_modal(
                                 });
 
                             });
+                            }
                             let switch = is_casting && state.cast_target_path.is_none();
                 let label = if is_connected { "Disconnect" } else if switch { "Switch" }
                                 else if target_path.is_some() { "Cast here" } else { "Choose video" };
                             let btn = Rect::from_center_size(pos2(inner_r.right()-55.,inner_r.center().y),vec2(110.,32.));
                 if !preparing {
-                    ui.painter().rect_filled(btn,8,tokens.accent);
-                    ui.painter().text(btn.center(),Align2::CENTER_CENTER,label,font_outfit_semibold(13.),tokens.window_bg);
+                    ui.painter().rect_filled(btn,if cinema {16} else {8},if cinema && is_connected {tokens.control_track} else {tokens.accent});
+                    ui.painter().text(btn.center(),Align2::CENTER_CENTER,label,font_outfit_semibold(13.),if cinema {Color32::WHITE} else {tokens.window_bg});
                 }
                             if row_resp.clicked() && !preparing {
                                 let device_id = dev.id.clone();
@@ -804,6 +827,8 @@ pub fn render_active_cast_bar(
         return;
     }
 
+    let themed = state.settings.skin_id.eq_ignore_ascii_case("netflix").then(|| netflix_cast::palette(tokens));
+    let tokens = themed.as_ref().unwrap_or(tokens);
     let active = matches!(snap.stage, CastPrepStage::Playing | CastPrepStage::Paused);
     let failed = snap.stage == CastPrepStage::Error;
     let airplay = snap

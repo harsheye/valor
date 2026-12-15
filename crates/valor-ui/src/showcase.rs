@@ -907,7 +907,7 @@ pub(crate) fn traffic_lights(ui:&mut Ui, action:&mut crate::shell::ShellAction, 
 pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, background: bool) {
     let ctx = ui.ctx();
     let id = Id::new("netflix_window");
-    let corner = ui.max_rect().right_top();
+
     let (now, pointer, full) = ctx.input(|i| {
         (
             i.time,
@@ -915,27 +915,40 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
             i.viewport().fullscreen.unwrap_or(false),
         )
     });
-    let mut since = ctx.data(|d| d.get_temp::<f64>(id));
-    let shown = since.is_some_and(|s| now - s >= 0.5);
-    let hot = if shown {
-        vec2(190., 72.)
-    } else {
-        vec2(104., 42.)
-    };
-    let mac=cfg!(target_os="macos");
-    let inside = pointer.is_some_and(|p| if mac {
-        p.x <= 100. && p.y <= if shown {44.} else {14.}
-    } else {p.x >= corner.x - hot.x && p.y <= corner.y + hot.y});
+    let mac = cfg!(target_os = "macos");
+    let delay = if mac { 0.18 } else { 0.5 };
+    let previous = ctx.data(|d| d.get_temp::<(f64,bool)>(id));
+    let expanded = previous.is_some_and(|(time,_)| now-time >= delay);
+    let bounds = ctx.content_rect();
+    let left = mac && pointer.is_some_and(|p| p.x < bounds.left()+bounds.width()/2.);
+    let inside = pointer.is_some_and(|p| {
+        let distance = if left {p.x-bounds.left()} else {bounds.right()-p.x};
+        distance <= if expanded {190.} else {110.}
+            && p.y <= bounds.top()+if expanded {72.} else {44.}
+    });
+    let start = previous.filter(|(_,side)| *side==left).map_or(now,|(time,_)|time);
+    let shown = inside && now-start >= delay;
     if inside {
-        let start = *since.get_or_insert(now);
-        ctx.data_mut(|d| d.insert_temp(id, start));
+        ctx.data_mut(|d| d.insert_temp(id,(start,left)));
         if !shown {
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                (0.501 - (now - start)).max(0.),
-            ));
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64((delay+0.001-(now-start)).max(0.)));
         }
     } else {
-        ctx.data_mut(|d| d.remove::<f64>(id));
+        ctx.data_mut(|d| d.remove::<(f64,bool)>(id));
+    }
+    if mac {
+        if shown {
+            // Leave the menu under the pointer accessible on the left.
+            let origin = if left {bounds.left_top()+vec2(52.,4.)} else {bounds.right_top()+vec2(-89.,4.)};
+            Area::new(id.with("lights")).order(Order::Foreground).fixed_pos(origin)
+                .default_size(vec2(83.,40.)).movable(false).show(ctx, |ui| {
+                    Frame::new().fill(Color32::from_black_alpha(235)).inner_margin(7)
+                        .corner_radius(14).stroke(Stroke::new(1.,Color32::from_white_alpha(35))).show(ui,|ui|{
+                            ui.horizontal(|ui| traffic_lights(ui,action,background));
+                        });
+                });
+        }
+        return;
     }
     let opacity = ctx.animate_bool_with_time(id.with("fade"), shown && inside, 0.16);
     if opacity <= 0. {
@@ -944,16 +957,10 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
     let radius = if full || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) { 0 } else { 12 };
     Area::new(id.with("controls"))
         .order(Order::Foreground)
-        .anchor(if mac {Align2::LEFT_TOP} else {Align2::RIGHT_TOP}, Vec2::ZERO)
+        .anchor(Align2::RIGHT_TOP, Vec2::ZERO)
         .movable(false)
         .show(ctx, |ui| {
             ui.set_opacity(opacity);
-            if mac {
-                Frame::new().fill(Color32::from_black_alpha(220)).inner_margin(7).corner_radius(12).show(ui, |ui| {
-                    ui.horizontal(|ui| traffic_lights(ui,action,background));
-                });
-                return;
-            }
             Frame::new()
                 .corner_radius(CornerRadius { ne: radius, sw: 12, ..Default::default() })
                 .fill(Color32::from_black_alpha(228))
@@ -1021,11 +1028,11 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
                                     0 => ctx.send_viewport_cmd(ViewportCommand::Minimized(true)),
                                     1 => ctx.send_viewport_cmd(ViewportCommand::Fullscreen(!full)),
                                     _ => {
-                                        ctx.data_mut(|d| d.remove::<f64>(id));
+                                        ctx.data_mut(|d| d.remove::<(f64,bool)>(id));
                                         *action = crate::shell::ShellAction::CloseWindow;
                                     }
                                 }
-                                ctx.data_mut(|d| d.remove::<f64>(id));
+                                ctx.data_mut(|d| d.remove::<(f64,bool)>(id));
                             }
                         }
                     });

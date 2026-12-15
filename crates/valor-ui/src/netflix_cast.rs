@@ -1,10 +1,118 @@
 use super::*;
 
-pub(super) fn surface(ui: &Ui, r: Rect, t: &ShellTokens) {
+pub(super) fn palette(base: &ShellTokens) -> ShellTokens {
+    let mut t = crate::music_eq::palette(base, true);
+    t.window_bg = Color32::from_rgb(20, 18, 21);
+    t.card_fill = Color32::from_rgb(28, 25, 29);
+    t.field_fill = Color32::from_rgb(36, 32, 37);
+    t.card_border = Color32::from_white_alpha(20);
+    t.hover_fill = Color32::from_rgb(49, 43, 48);
+    t.selected_fill = Color32::from_rgb(65, 20, 28);
+    t.control_track = Color32::from_rgb(51, 46, 51);
+    t.accent_hover = Color32::from_rgb(255, 42, 53);
+    t
+}
+
+pub(super) fn empty(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, h: f32) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), h), Sense::hover());
     let p = ui.painter();
-    let wine = Color32::from_rgb(73, 22, 50);
+    let scanning = state.cast_snapshot.scanning;
+    let compact = r.width() < 465.;
+    let c = pos2(r.left() + 45., r.center().y);
+    p.rect(
+        r,
+        16,
+        t.card_fill,
+        Stroke::new(1., t.card_border),
+        StrokeKind::Inside,
+    );
+    if !compact {
+        p.circle_filled(c, 27., t.soft_accent);
+        crate::icons::paint_asset(
+            p,
+            Rect::from_center_size(c, vec2(26., 26.)),
+            "screencast",
+            Color32::WHITE,
+        );
+    }
+    let x = if compact {
+        r.left() + 16.
+    } else {
+        r.left() + 88.
+    };
+    let y = r.center().y - if compact { 61. } else { 24. };
+    let right = r.right() - if compact { 16. } else { 145. };
+    p.text(
+        pos2(x, y),
+        Align2::LEFT_TOP,
+        if scanning {
+            "Looking for screens..."
+        } else {
+            "No screens found"
+        },
+        font_outfit_semibold(18.),
+        t.text_primary,
+    );
+    let hint = if !state.cast_devices.is_empty() {
+        "Choose Nearby to see all available devices."
+    } else {
+        "Keep your TV on and connected to the same network as this computer."
+    };
+    let text = p.layout(
+        hint.into(),
+        font_outfit_regular(13.),
+        t.text_secondary,
+        right - x,
+    );
+    p.galley(pos2(x, y + 26.), text, t.text_secondary);
+    let center = if compact {
+        pos2(x + 55., r.bottom() - 24.)
+    } else {
+        pos2(r.right() - 75., c.y)
+    };
+    let button = Rect::from_center_size(center, vec2(110., 34.));
+    if scanning {
+        if !state.settings_reduce_motion {
+            ui.place(
+                button.shrink2(vec2(42., 4.)),
+                egui::Spinner::new().color(t.accent),
+            );
+        }
+    } else {
+        let resp = ui
+            .interact(button, ui.id().with("rescan"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        p.rect_filled(
+            button,
+            17,
+            if resp.hovered() {
+                t.accent_hover
+            } else {
+                t.accent
+            },
+        );
+        p.text(
+            center,
+            Align2::CENTER_CENTER,
+            "Scan again",
+            font_outfit_semibold(13.),
+            Color32::WHITE,
+        );
+        if resp.clicked() {
+            state.cast_actions.push(CastUiAction::Rescan);
+        }
+    }
+}
+
+pub(super) fn surface(ui: &Ui, r: Rect, t: &ShellTokens, cinema: bool) {
+    let p = ui.painter();
+    let wine = if cinema {
+        Color32::from_rgb(61, 18, 27)
+    } else {
+        Color32::from_rgb(73, 22, 50)
+    };
     p.rect_filled(r, 24, wine);
-    // Fade the mulberry header into the indigo body within the rounded silhouette.
+
     let mut mesh = egui::Mesh::default();
     for (y, color) in [(r.top() + 24., wine), (r.top() + 145., t.window_bg)] {
         mesh.colored_vertex(pos2(r.left(), y), color);
@@ -35,12 +143,17 @@ pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live:
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::hover());
     let p = ui.painter();
     let center = pos2(r.left() + 24., r.center().y);
-    p.circle_filled(center, 24., t.accent);
+    let cinema = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+    if cinema {
+        p.rect_filled(Rect::from_center_size(center, vec2(46., 46.)), 14, t.accent);
+    } else {
+        p.circle_filled(center, 24., t.accent);
+    }
     draw_cnx_icon(
         p,
         Rect::from_center_size(center, vec2(25., 25.)),
         CnxIcon::Cast,
-        t.window_bg,
+        if cinema { Color32::WHITE } else { t.window_bg },
         2.,
     );
     let x = r.left() + 62.;
@@ -50,7 +163,11 @@ pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live:
         if live {
             "Casting now"
         } else {
-            "Cast to a screen"
+            if cinema {
+                "Cast to device"
+            } else {
+                "Cast to a screen"
+            }
         },
         font_outfit_semibold(22.),
         t.text_primary,
@@ -245,15 +362,35 @@ fn netflix_cast_states() {
             out.textures_delta.clear();
             if frame == 2 {
                 if !state.cast_options_expanded {
-                    let bottom = out.shapes.iter().find_map(|s| match &s.shape {
-                        egui::Shape::Rect(r) if r.rect.width() == 680. && r.corner_radius.nw == 24 => Some(r.rect.bottom()),
-                        _ => None,
-                    }).unwrap();
-                    let options = out.shapes.iter().find_map(|s| match &s.shape {
-                        egui::Shape::Rect(r) if r.rect.width() > 580. && r.rect.height() == 44. => Some(r.rect.bottom()),
-                        _ => None,
-                    }).unwrap();
-                    assert!((19.0..=29.0).contains(&(bottom - options)), "bottom padding {}", bottom - options);
+                    let bottom = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if r.rect.width() == 680. && r.corner_radius.nw == 24 =>
+                            {
+                                Some(r.rect.bottom())
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    let options = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if r.rect.width() > 580. && r.rect.height() == 44. =>
+                            {
+                                Some(r.rect.bottom())
+                            }
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!(
+                        (19.0..=29.0).contains(&(bottom - options)),
+                        "bottom padding {}",
+                        bottom - options
+                    );
                 }
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == *expected)), "{expected}");
             }
