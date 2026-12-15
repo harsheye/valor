@@ -40,16 +40,36 @@ pub struct ScanProgress {
 
 pub fn is_media_file(path: &Path) -> bool {
     if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
-        MEDIA_EXTENSIONS.contains(&ext.to_lowercase().as_str())
+        valor_core::path_utils::audio_mime(path).is_some() || MEDIA_EXTENSIONS.contains(&ext.to_lowercase().as_str())
     } else {
         false
     }
 }
 
-/// Minimum size for a file to count as media (5 MiB). Anything smaller
+/// Minimum video size (5 MiB). Anything smaller
 /// is treated as a sample/clip/junk and never enters the library —
 /// enforced in the scanner, the watcher, and the DB upsert guard.
 pub const MIN_MEDIA_SIZE_BYTES: u64 = 5 * 1024 * 1024;
+
+pub fn passes_size_floor(path: &Path, bytes: u64) -> bool {
+    bytes >= MIN_MEDIA_SIZE_BYTES || (bytes > 0 && valor_core::path_utils::audio_mime(path).is_some())
+}
+
+pub(crate) fn apply_music_fields(item: &mut MediaItem) {
+    let path = Path::new(&item.file_path);
+    if valor_core::path_utils::audio_mime(path).is_none() {
+        return;
+    }
+    item.title = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    item.width = None;
+    item.height = None;
+    item.video_codec = None;
+    item.audio_codec = None;
+    item.is_hdr = false;
+    item.series_id = None;
+    item.season_number = None;
+    item.episode_number = None;
+}
 
 pub fn scan_directory<F>(
     root_dir: &Path,
@@ -167,8 +187,7 @@ where
 
         let size_bytes = meta.len();
 
-        // Scan rule 1: nothing under 5 MiB counts as media.
-        if size_bytes < MIN_MEDIA_SIZE_BYTES {
+        if !passes_size_floor(p, size_bytes) {
             progress.files_skipped += 1;
             continue;
         }
@@ -249,7 +268,7 @@ where
         let embedded_tmdb = crate::metadata_embed::read_embedded_tmdb_id(p)
             .or_else(|| parsed.tmdb_id.map(u64::from));
 
-        let item = MediaItem {
+        let mut item = MediaItem {
             peer_metadata: None,
             id: format!("item_{}", path_hash),
             fingerprint: fingerprint.clone(),
@@ -270,8 +289,9 @@ where
             updated_at: now,
         };
 
+        apply_music_fields(&mut item);
         let file_id = format!("file_{}", path_hash);
-        if let Some(tid) = embedded_tmdb {
+        if let Some(tid) = embedded_tmdb.filter(|_| valor_core::path_utils::audio_mime(p).is_none()) {
             tmdb_seeds.push((fingerprint.clone(), tid));
         }
         batch.push(ScannedFileRecord {

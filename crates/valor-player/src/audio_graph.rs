@@ -1,3 +1,12 @@
+/// Shared ten-band graphic EQ for video playback and the audio transport.
+pub fn equalizer_filters(bands_db: [f32; 10]) -> Vec<String> {
+    [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
+        .into_iter()
+        .zip(bands_db)
+        .filter(|(_, gain)| gain.abs() > 0.1)
+        .map(|(hz, gain)| format!("equalizer=f={hz}:t=q:w=1.4:g={:.1}", gain.clamp(-12., 12.)))
+        .collect()
+}
 
 pub fn boost_chain(tier: u8) -> Option<(f64, String)> {
     match tier {

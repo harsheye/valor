@@ -10,6 +10,20 @@ pub trait HeroPreviewSource {
     fn preview(&mut self, ui: &Ui, rect: Rect, path: &Path, start_secs: f64) -> Option<Shape>;
 }
 
+const DELAY: f64 = 3.0;
+
+pub(crate) fn billboard(ui: &mut Ui, available: f32) -> Rect {
+    let width = (ui.ctx().content_rect().width() * 0.70).min(available);
+    let height = (width / 2.18)
+        .max(242.)
+        .min(ui.ctx().content_rect().height() * 0.8);
+    let (row, _) = ui.allocate_exact_size(egui::vec2(available, height), egui::Sense::hover());
+    let mut center = row.center();
+    // Center on the window until an expanded sidebar needs the space.
+    center.x = ui.ctx().content_rect().center().x.max(row.left() + width * 0.5);
+    Rect::from_center_size(center, egui::vec2(width, height))
+}
+
 #[derive(Default)]
 pub struct HeroAutoplay {
     target: PathBuf,
@@ -32,7 +46,7 @@ impl HeroAutoplay {
         self.tick(path, fraction, now);
         if let Some(since) = self.since.filter(|_| !self.active) {
             ui.ctx()
-                .request_repaint_after(Duration::from_secs_f64((5. - (now - since)).max(0.)));
+                .request_repaint_after(Duration::from_secs_f64((DELAY - (now - since)).max(0.)));
         }
         self.active
     }
@@ -52,34 +66,53 @@ impl HeroAutoplay {
             return;
         }
         let since = *self.since.get_or_insert(now);
-        self.active = self.started || now - since >= 5.;
+        self.active = self.started || now - since >= DELAY;
         self.started |= self.active;
     }
 }
 
-// OpenGL preview callbacks use a rectangular scissor. Cover only the four
-// small wedges outside the rounded artwork after painting the scrim.
-pub(crate) fn mask_corners(ui: &Ui, r: Rect, radius: f32, bg: egui::Color32) {
-    for (corner, sx, sy) in [
-        (r.left_top(), 1., 1.),
-        (r.right_top(), -1., 1.),
-        (r.left_bottom(), 1., -1.),
-        (r.right_bottom(), -1., -1.),
-    ] {
-        let mut mesh = egui::Mesh::default();
-        mesh.colored_vertex(corner, bg);
-        for i in 0..=16 {
-            let angle = i as f32 * std::f32::consts::FRAC_PI_2 / 16.;
-            mesh.colored_vertex(
-                corner + egui::vec2(sx * (1. - angle.cos()), sy * (1. - angle.sin())) * radius,
-                bg,
-            );
-            if i > 0 {
-                mesh.add_triangle(0, i, i + 1);
-            }
-        }
-        ui.painter().add(mesh);
+/// Only draw inside the artwork. A solid corner patch would obscure the page gradient.
+pub(crate) fn scrim(ui: &Ui, rect: Rect, radius: f32, horizontal: bool, alpha: f32) {
+    use egui::{pos2, Color32, Mesh};
+    let span = if horizontal {
+        rect.width() * 0.76
+    } else {
+        rect.height() * 0.64
+    };
+    let radius = radius.min(span).min(rect.width().min(rect.height()) * 0.5);
+    if radius <= 0. {
+        return;
     }
+    let mut mesh = Mesh::default();
+    for i in 0..=40 {
+        let (d, inset) = if i <= 16 {
+            let angle = i as f32 * std::f32::consts::FRAC_PI_2 / 16.;
+            (radius * (1. - angle.cos()), radius * (1. - angle.sin()))
+        } else {
+            (radius + (span - radius) * (i - 16) as f32 / 24., 0.)
+        };
+        let color = Color32::from_black_alpha((alpha * (1. - d / span).powi(2)) as u8);
+        let points = if horizontal {
+            [
+                pos2(rect.left() + d, rect.top() + inset),
+                pos2(rect.left() + d, rect.bottom() - inset),
+            ]
+        } else {
+            [
+                pos2(rect.left() + inset, rect.bottom() - d),
+                pos2(rect.right() - inset, rect.bottom() - d),
+            ]
+        };
+        for p in points {
+            mesh.colored_vertex(p, color);
+        }
+        if i > 0 {
+            let k = i * 2;
+            mesh.add_triangle(k - 2, k - 1, k);
+            mesh.add_triangle(k, k - 1, k + 1);
+        }
+    }
+    ui.painter().add(mesh);
 }
 
 #[cfg(test)]
@@ -93,9 +126,9 @@ mod tests {
         gate.tick(path, 0.5, 0.);
         gate.tick(path, 0.49, 4.);
         gate.tick(path, 0.5, 6.);
-        gate.tick(path, 1., 10.99);
+        gate.tick(path, 1., 8.99);
         assert!(!gate.active);
-        gate.tick(path, 0.5, 11.);
+        gate.tick(path, 0.5, 9.);
         assert!(gate.active);
         gate.tick(path, 0.31, 12.);
         assert!(gate.active);

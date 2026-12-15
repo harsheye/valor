@@ -309,6 +309,7 @@ pub fn classify_media_item_with_overrides(
     item: &MediaItem,
     overrides: &std::collections::HashMap<String, MetadataOverride>,
 ) -> MediaCategory {
+    if let Some(peer) = item.peer_metadata { return peer.category; }
     if let Some(ov) = overrides.get(&item.fingerprint) {
         if ov.series_title.as_deref().is_some_and(|s| !s.trim().is_empty())
             || ov.season_number.is_some()

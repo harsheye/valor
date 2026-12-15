@@ -160,6 +160,13 @@ pub fn parent_folder(path: &Path) -> PathBuf {
         .and_then(|e| e.to_str())
         .is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|v| v.eq_ignore_ascii_case(ext)));
     if is_video_file {
+        // A remote server may report Windows paths to a Unix client.
+        #[cfg(unix)]
+        if let Some((parent, _)) = path.to_str().filter(|s| !s.contains('/'))
+            .and_then(|s| s.rsplit_once('\\'))
+        {
+            return PathBuf::from(parent);
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 return parent.to_path_buf();
@@ -705,7 +712,12 @@ pub fn build_history_snapshot(
             sessions: Vec::new(),
             episode_title: episode_title.clone(),
         };
-        let kind = classify_kind(&scratch, has_series, false, false);
+        let kind = match media.and_then(|m| m.peer_metadata).map(|m| m.category) {
+            Some(valor_core::models::MediaCategory::Series) => MediaKind::Show,
+            Some(valor_core::models::MediaCategory::Movie) => MediaKind::Movie,
+            Some(valor_core::models::MediaCategory::OtherMedia) => MediaKind::Video,
+            None => classify_kind(&scratch, has_series, false, false),
+        };
         let thumbnail_path = crate::media_pages::thumbnail_path(&s.fingerprint);
         let marked_done = confirmed_marks.contains(&s.fingerprint) || progress >= 0.90;
         let matches_trakt = |id: &str| match season_number.zip(episode_number) {

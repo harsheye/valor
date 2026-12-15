@@ -330,9 +330,20 @@ pub struct MediaServerConfig {
     pub last_seen_at: i64,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MusicEq {
+    pub bands: [i32; 10],
+    pub boost: i32,
+}
+
+impl MusicEq {
+    pub const HZ: [u32; 10] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub music_eq: MusicEq,
     pub version: u32,
 
     pub volume: f64,
@@ -395,6 +406,10 @@ pub struct Settings {
     pub opensubtitles_auto_download: bool,
     pub opensubtitles_hash_match: bool,
     pub discord_rpc_enabled: bool,
+    #[serde(default = "default_true")]
+    pub audio_lyrics: bool,
+    #[serde(default = "default_true")]
+    pub audio_credits: bool,
     #[serde(default)]
     pub trakt_access_token: String,
     #[serde(default)]
@@ -470,6 +485,9 @@ impl Default for Settings {
             opensubtitles_auto_download: true,
             opensubtitles_hash_match: true,
             discord_rpc_enabled: false,
+            music_eq: MusicEq::default(),
+            audio_lyrics: true,
+            audio_credits: true,
             trakt_access_token: String::new(),
             trakt_refresh_token: String::new(),
             trakt_username: String::new(),

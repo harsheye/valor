@@ -98,21 +98,33 @@ pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
 }
 
 pub fn show(ctx: &Context, raw: &str, clipboard: bool) -> Option<Choice> {
-    dialog(ctx, raw, clipboard, true)
+    dialog(ctx, raw, clipboard, true, false)
 }
 
-pub fn terminal(ctx: &Context, raw: &str) -> Option<Choice> {
-    dialog(ctx, raw, false, false)
+pub fn themed(ctx: &Context, raw: &str, netflix: bool) -> Option<Choice> {
+    dialog(ctx, raw, false, true, netflix)
 }
 
-fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool) -> Option<Choice> {
+pub fn terminal(ctx: &Context, raw: &str, netflix: bool) -> Option<Choice> {
+    dialog(ctx, raw, false, false, netflix)
+}
+
+fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool) -> Option<Choice> {
     let (code, title, help) = explain(raw);
     let mut choice = None;
-    let accent = Color32::from_rgb(250, 154, 82);
+    let accent = if netflix {
+        Color32::from_rgb(229, 9, 20)
+    } else {
+        Color32::from_rgb(250, 154, 82)
+    };
     let modal = Modal::new(Id::unique("valor_playback_issue"))
         .frame(
             Frame::new()
-                .fill(Color32::from_rgb(24, 24, 30))
+                .fill(if netflix {
+                    Color32::from_rgb(25, 22, 25)
+                } else {
+                    Color32::from_rgb(24, 24, 30)
+                })
                 .corner_radius(18)
                 .stroke(Stroke::new(1., Color32::from_gray(62)))
                 .inner_margin(22),
@@ -120,43 +132,79 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool) -> Option<Choi
         .show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 72.).clamp(160., 410.));
             ui.spacing_mut().item_spacing = vec2(10., 10.);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(code).monospace().strong().color(accent));
-                ui.label(
-                    RichText::new(if clipboard { "Clipboard" } else { "Playback" })
-                        .color(Color32::LIGHT_GRAY),
-                );
-            });
+            if netflix {
+                ui.horizontal(|ui| {
+                    Frame::new()
+                        .fill(Color32::from_rgb(77, 19, 27))
+                        .corner_radius(7)
+                        .inner_margin(7)
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(code)
+                                    .monospace()
+                                    .color(Color32::from_rgb(255, 158, 163)),
+                            );
+                        });
+                    ui.label(
+                        RichText::new("Playback error")
+                            .size(13.)
+                            .color(Color32::LIGHT_GRAY),
+                    );
+                });
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(code).monospace().strong().color(accent));
+                    ui.label(
+                        RichText::new(if clipboard { "Clipboard" } else { "Playback" })
+                            .color(Color32::LIGHT_GRAY),
+                    );
+                });
+            }
             ui.label(
                 RichText::new(title)
                     .strong()
-                    .size(21.)
+                    .size(if netflix { 25. } else { 21. })
                     .color(Color32::WHITE),
             );
             ui.label(RichText::new(help).size(14.).color(Color32::from_gray(205)));
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
-                if retry && ui
-                    .add(
-                        Button::new(
-                            RichText::new(if clipboard { "Paste again" } else { "Retry" })
-                                .strong()
-                                .color(Color32::BLACK),
+                if retry
+                    && ui
+                        .add(
+                            Button::new(
+                                RichText::new(if clipboard { "Paste again" } else { "Retry" })
+                                    .strong()
+                                    .color(if netflix {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::BLACK
+                                    }),
+                            )
+                            .fill(accent)
+                            .corner_radius(8)
+                            .min_size(vec2(108., 34.)),
                         )
-                        .fill(accent)
-                        .corner_radius(8)
-                        .min_size(vec2(108., 34.)),
-                    )
-                    .clicked()
+                        .clicked()
                 {
                     choice = Some(Choice::Retry);
                 }
                 if ui
-                    .add(
+                    .add(if netflix {
+                        Button::new(RichText::new("Back").strong().color(Color32::WHITE))
+                            .fill(if retry {
+                                Color32::from_gray(54)
+                            } else {
+                                accent
+                            })
+                            .stroke(Stroke::NONE)
+                            .min_size(vec2(106., 36.))
+                            .corner_radius(10)
+                    } else {
                         Button::new(if clipboard { "Dismiss" } else { "Back" })
                             .min_size(vec2(84., 34.))
-                            .corner_radius(8),
-                    )
+                            .corner_radius(8)
+                    })
                     .clicked()
                 {
                     choice = Some(Choice::Back);
@@ -171,7 +219,10 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool) -> Option<Choi
 
 #[test]
 fn mpv_codes_have_actionable_messages() {
-    assert_eq!(explain("Could not initialize video render context (mpv error -18)").0, "VAL-112");
+    assert_eq!(
+        explain("Could not initialize video render context (mpv error -18)").0,
+        "VAL-112"
+    );
     assert_eq!(explain("Raw(-17)").0, "VAL-105");
     assert_eq!(explain("HTTP 403").0, "VAL-102");
     assert_eq!(explain("Raw(-15)").0, "VAL-109");

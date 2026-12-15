@@ -327,8 +327,34 @@ pub fn dispatch_ipc_payload(text: &str, tx: &Sender<IpcMessage>) {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn install_finder_open(sender: Sender<IpcMessage>) {
+    use std::{ffi::{CStr, OsStr, c_char}, os::unix::ffi::OsStrExt, sync::OnceLock};
+    static SENDER: OnceLock<Sender<IpcMessage>> = OnceLock::new();
+    extern "C" {
+        fn valor_install_documents(callback: extern "C" fn(*const *const c_char, usize));
+    }
+    extern "C" fn receive(paths: *const *const c_char, count: usize) {
+        // mac_documents.m owns the array and NSURLs for the duration of this call.
+        let paths = unsafe { std::slice::from_raw_parts(paths, count) };
+        let files: Vec<_> = paths.iter().filter(|p| !p.is_null()).filter_map(|p| {
+            let path = OsStr::from_bytes(unsafe { CStr::from_ptr(*p) }.to_bytes());
+            validate_and_canonicalize_path(path).ok().filter(|p| p.is_file())
+        }).collect();
+        if let Some(tx) = SENDER.get().filter(|_| !files.is_empty()) {
+            let _ = tx.send(IpcMessage::Open(files));
+        }
+    }
+    if SENDER.set(sender).is_ok() {
+        // Called once on the main thread before the AppKit event loop starts.
+        unsafe { valor_install_documents(receive) };
+    }
+}
+
 pub fn start_single_instance_ipc_server() -> Receiver<IpcMessage> {
     let (tx, rx) = channel();
+    #[cfg(target_os = "macos")]
+    install_finder_open(tx.clone());
 
     #[cfg(windows)]
     {
@@ -545,6 +571,9 @@ fn run_unix_socket_server(sock_path: &str, tx: Sender<IpcMessage>) {
 const SUPPORTED_MEDIA_EXTENSIONS: &[&str] = &[
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".mts", ".m2ts",
     ".mpg", ".mpeg", ".3gp", ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus",
+    ".mp2", ".wave", ".oga", ".alac", ".m4b", ".aiff", ".aif", ".aifc", ".wma", ".mka",
+    ".caf", ".ape", ".wv", ".amr", ".ac3", ".eac3", ".dts", ".tta", ".mpc", ".au",
+    ".snd", ".dsf", ".dff", ".tak", ".m4r", ".weba", ".spx", ".aax", ".ra", ".w64",
 ];
 
 pub fn format_open_command(exe_path: &Path) -> String {

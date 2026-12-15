@@ -400,6 +400,24 @@ impl<'a> ShellRenderer<'a> {
         textures: &mut crate::texture_cache::LruTextureCache,
         hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
     ) -> ShellAction {
+        self.show_with_music(ui,state,total_videos,_total_photos,items,history,sessions,positions,textures,hero,|_,_|{})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show_with_music(
+        &self,
+        ui: &mut Ui,
+        state: &mut ShellState,
+        total_videos: usize,
+        _total_photos: usize,
+        items: &[MediaItem],
+        history: &[HistoryEntry],
+        sessions: &[valor_core::models::WatchSession],
+        positions: &std::collections::HashMap<String, valor_core::models::PlaybackPosition>,
+        textures: &mut crate::texture_cache::LruTextureCache,
+        hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
+        music: impl FnOnce(&mut Ui, &mut ShellState),
+    ) -> ShellAction {
         crate::cnx_theme::install_cnx_fonts(ui.ctx());
         crate::ui_kit::install_palette(ui.ctx(), &self.tokens);
         ui.ctx().all_styles_mut(|style| {
@@ -424,7 +442,9 @@ impl<'a> ShellRenderer<'a> {
             && state.exclude_modal_root.is_none()
             && ui.input(|i| {
                 (i.key_pressed(Key::Slash) && !state.search_focused)
-                    || ((i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(Key::K))
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Key {
+                        key: Key::K, pressed: true, modifiers, ..
+                    } if modifiers.command || modifiers.ctrl))
             })
         {
             state.active_popup = Some(ActivePopupMenu::SmallSearch);
@@ -534,6 +554,7 @@ impl<'a> ShellRenderer<'a> {
                         }
                     }
                 },
+                NavItem::Music => Some(state.music_summary.clone()),
                 NavItem::Playlists => {
                     let pc = state
                         .playlists
@@ -571,7 +592,7 @@ impl<'a> ShellRenderer<'a> {
             state.mini_bar_dismissed_fingerprint.as_deref() != Some(np.fingerprint.as_str())
         }).cloned();
 
-        let is_narrow_shell = !is_netflix_theme && available_rect.width() < 760.0;
+        let is_narrow_shell = !is_netflix_theme && available_rect.width() < 520.;
         let bottom_bar_h = if is_narrow_shell { 56.0 } else { 0.0 };
         let body_bottom = available_rect.max.y - bottom_bar_h;
 
@@ -583,10 +604,38 @@ impl<'a> ShellRenderer<'a> {
         );
 
         if is_netflix_theme {
+            // Register first so page controls and resize handles win overlapping hits.
+            if state.active_popup.is_none() && !state.settings_modal_open
+                && state.selected_media_info.is_none() && state.history_ui.repeat_watch.is_none()
+                && !ui.input(|i| i.viewport().fullscreen.unwrap_or(false))
+            {
+                let strip = Rect::from_min_max(
+                    body_rect.min + vec2(8., 8.),
+                    body_rect.right_top() + vec2(-8., 42.),
+                );
+                let drag = ui.interact(strip, ui.id().with("netflix_drag"), Sense::click_and_drag());
+                if drag.drag_started_by(egui::PointerButton::Primary) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            }
             let slot = ui.painter().rect_filled(body_rect,0,self.tokens.window_bg);
             ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("showcase_bg"),(slot,body_rect)));
         }
-        if !is_netflix_theme {
+        let music_page = state.selected_nav == NavItem::Music && state.selected_folder.is_none();
+        if music_page {
+            let bg = if is_netflix_theme {Color32::from_rgb(15,15,17)} else {self.tokens.content_surface};
+            ui.painter().rect_filled(body_rect,0,bg);
+            if is_netflix_theme {
+                let mut mesh = egui::Mesh::default();
+                for (point,color) in [(body_rect.left_top(),Color32::from_rgb(63,18,26)),
+                    (body_rect.right_top(),bg),(body_rect.right_bottom(),bg),(body_rect.left_bottom(),bg)] {
+                    mesh.colored_vertex(point,color);
+                }
+                mesh.add_triangle(0,1,2);
+                mesh.add_triangle(0,2,3);
+                ui.painter().add(mesh);
+            }
+        } else if !is_netflix_theme {
             crate::page_style::paint(ui, body_rect, state, self.tokens.is_light_mode);
         }
         let sidebar_expanded = !state.is_nav_collapsed;
@@ -610,8 +659,10 @@ impl<'a> ShellRenderer<'a> {
                 body_rect.min,
                 vec2(nav_w, body_rect.height()),
             );
-            if is_netflix_theme && state.selected_nav == NavItem::History && state.selected_folder.is_none() {
-                crate::history::netflix::paint_background(ui, nav_rect);
+            if is_netflix_theme && state.selected_folder.is_none()
+                && (matches!(state.selected_nav, NavItem::History | NavItem::Servers | NavItem::Scans)
+                    || (state.selected_nav == NavItem::Library && state.library_subview == crate::shell_state::LibrarySubView::Favourites)) {
+                crate::history::netflix::paint_background(ui, body_rect);
             }
             let nav_action = if is_netflix_theme {
                 self.netflix_sidebar(ui, nav_rect, state, expanded_w, expansion, spread)
@@ -626,23 +677,34 @@ impl<'a> ShellRenderer<'a> {
                 Pos2::new(available_rect.max.x, body_bottom),
             )
         };
+        let content_rect = if state.selected_folder.is_none()
+            && matches!(state.selected_nav, NavItem::History | NavItem::Servers | NavItem::Scans | NavItem::Music) {
+            let width = if state.selected_nav == NavItem::Music {1440.} else {1280.};
+            Rect::from_center_size(content_rect.center(),vec2(content_rect.width().min(width),content_rect.height()))
+        } else { content_rect };
         let movie = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new("library_movie")));
         let detail = is_netflix_theme.then(|| (movie, state.selected_series.clone(),
             state.selected_series_season, state.selected_folder.clone(), state.selected_playlist_id.clone()));
         let page = (state.selected_nav, state.library_subview, detail);
         let (page_opacity, offset) = crate::ui_helpers::arke_cue_transition(
             ui, egui::Id::new("shell_navigation_transition"), page, state.settings_reduce_motion);
+        let (page_opacity, offset) = if is_netflix_theme {
+            edge_scroll::transition(ui, state, (page_opacity,offset*2.))
+        } else { (page_opacity, 0.) };
         if is_netflix_theme && (page_opacity < 0.05 || state.settings_modal_open) {
             crate::showcase::dismiss_preview(ui.ctx());
         }
-        let bounds = if is_netflix_theme { content_rect.translate(vec2(0., offset * 2.)) } else { content_rect };
+        let bounds = content_rect.translate(vec2(0., offset));
         let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
         content_ui.set_clip_rect(content_rect);
         content_ui.set_opacity(page_opacity);
         let original_view=state.library_view;
         let pc=state.selected_folder.is_some() || (state.selected_nav==NavItem::Library && state.library_subview==crate::shell_state::LibrarySubView::Folders);
         if is_netflix_theme && !pc {state.library_view=crate::view_models::ViewMode::Grid;}
-        let content_action = {
+        let content_action = if state.selected_nav == NavItem::Music {
+            music(&mut content_ui, state);
+            ShellAction::None
+        } else {
             self.render_content(
                 &mut content_ui,
                 bounds,
@@ -826,7 +888,7 @@ impl<'a> ShellRenderer<'a> {
             ui,
             available_rect,
             state,
-            &active_items,
+            items,
             positions,
             history,
             textures,
@@ -1336,6 +1398,7 @@ impl<'a> ShellRenderer<'a> {
                     crate::shell_state::LibrarySubView::Folders => "Folders",
                     crate::shell_state::LibrarySubView::Favourites => "Favourites",
                 },
+                NavItem::Music => "Music",
                 NavItem::Playlists => "Playlists",
                 NavItem::Servers => "Network",
                 NavItem::History => "History",
@@ -1425,7 +1488,7 @@ impl<'a> ShellRenderer<'a> {
         if close_resp.hovered() || close_resp.is_pointer_button_down_on() {
             ui.painter().rect_filled(
                 close_rect,
-                CornerRadius::ZERO,
+                CornerRadius { ne: if is_maximized { 0 } else { 12 }, ..Default::default() },
                 if close_resp.is_pointer_button_down_on() {
                     self.tokens.close_pressed
                 } else {
@@ -1638,7 +1701,8 @@ impl<'a> ShellRenderer<'a> {
 
             let series = matches!(state.library_tab, crate::view_models::LibraryTab::Series | crate::view_models::LibraryTab::Movies);
             let gl_w = if series { 105.0 } else { 72.0 };
-            let gl_r = Rect::from_min_size(Pos2::new(right_cursor - gl_w, cy - 17.0), vec2(gl_w, 34.0));
+            let tools_right = right_cursor;
+            let gl_r = Rect::from_min_size(Pos2::new(right_cursor - gl_w - 80., cy - 17.0), vec2(gl_w, 34.0));
             ui.painter().rect(
                 gl_r,
                 CornerRadius::same(10),
@@ -1721,7 +1785,7 @@ impl<'a> ShellRenderer<'a> {
                     let _ = state.settings.save();
                 }
             }
-            right_cursor = gl_r.min.x - 8.0;
+            right_cursor = tools_right;
 
             let sf_w = 72.0;
             let sf_r = Rect::from_min_size(Pos2::new(right_cursor - sf_w, cy - 17.0), vec2(sf_w, 34.0));
@@ -1786,12 +1850,21 @@ impl<'a> ShellRenderer<'a> {
                 state.titlebar_popup_anchor = Pos2::new(filter_r.min.x, rect.max.y + 6.0);
                 state.toggle_popup(ActivePopupMenu::Filter);
             }
-            right_cursor = sf_r.min.x - 10.0;
+            right_cursor = gl_r.min.x - 10.0;
         } else {
             right_cursor -= 2.0;
         }
 
-        let compact_search = rect.width() < 740.0;
+        state.music_toolbar = state.selected_nav == NavItem::Music
+            && !state.settings_modal_open && right_cursor - left_cursor >= 284.;
+        if state.music_toolbar {
+            let space = right_cursor - left_cursor;
+            let width = (space - if space >= 565. { 184. } else { 48. }).min(420.);
+            let tools = Rect::from_min_size(Pos2::new(left_cursor, cy - 17.), vec2(width, 34.));
+            self.music_toolbar(ui, state, tools);
+            left_cursor = tools.right() + 8.;
+        }
+        let compact_search = rect.width() < 740.0 || (state.music_toolbar && right_cursor - left_cursor < 168.);
         let search_w = if compact_search {
             34.0
         } else if rect.width() < 960.0 {
@@ -2126,6 +2199,103 @@ impl<'a> ShellRenderer<'a> {
         action
     }
 
+    fn music_toolbar(&self, ui: &mut Ui, state: &mut ShellState, tools: Rect) {
+        let compact = tools.width() < 376.;
+        let view_width = if compact { 58. } else { 72. };
+        let t = self.tokens;
+        let play = Rect::from_min_size(
+            Pos2::new(tools.right() - view_width - 40., tools.top()),
+            vec2(34., 34.),
+        );
+        let tabs = Rect::from_min_max(tools.min, Pos2::new(play.left() - 5., tools.bottom()));
+        let views = Rect::from_min_max(
+            Pos2::new(tools.right() - view_width, tools.top()),
+            tools.max,
+        );
+        for (group, strip, count, selected) in [
+            (0, tabs, 4, state.music_tab),
+            (1, views, 2, usize::from(!state.music_grid)),
+        ] {
+            ui.painter().rect(
+                strip,
+                10,
+                t.field_fill,
+                Stroke::new(1., t.divider),
+                StrokeKind::Inside,
+            );
+            let w = (strip.width() - 6.) / count as f32;
+            let slot = |i: usize| {
+                Rect::from_min_size(strip.min + vec2(3. + i as f32 * w, 3.), vec2(w, 28.))
+            };
+            if let Some(active) = crate::ui_helpers::arke_glide_rect(
+                ui,
+                egui::Id::new(("music_tools", group)),
+                Some(selected),
+                Some(slot(selected)),
+                state.settings_reduce_motion,
+            ) {
+                ui.painter().rect_filled(active, 7, t.accent);
+            }
+            for i in 0..count {
+                let r = slot(i);
+                let color = if selected == i {
+                    t.text_on_accent
+                } else {
+                    t.text_secondary
+                };
+                let label = if group == 0 {
+                    ["Tracks", "Favourites", "Queue", "Playlists"][i]
+                } else {
+                    ["Grid", "List"][i]
+                };
+                if group == 0 && w >= 65. {
+                    ui.painter().text(
+                        r.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::proportional(12.5),
+                        color,
+                    );
+                } else {
+                    let glyph = if group == 1 {
+                        ["view-grid", "view-list"][i]
+                    } else {
+                        ["transport.audio", "heart", "queue", "folder-plus"][i]
+                    };
+                    self.icons.paint_icon(
+                        ui,
+                        glyph,
+                        Rect::from_center_size(r.center(), vec2(17., 17.)),
+                        color,
+                    );
+                }
+                let response = ui
+                    .interact(r, ui.id().with(("music_tools", group, i)), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::WidgetType::Button, true, i == selected, label)
+                });
+                if response.clicked() {
+                    if group == 0 {
+                        state.music_tab = i;
+                        state.music_inside_list = false;
+                    } else {
+                        state.music_grid = i == 0;
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+        if state.music_tab != 3 || state.music_inside_list {
+            self.icons
+                .paint_icon(ui, "transport.play", play.shrink(8.), t.text_primary);
+            state.music_play_all = ui
+                .interact(play, ui.id().with("music_play_all"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .clicked();
+        }
+    }
+
     fn netflix_sidebar(&self, ui: &mut Ui, rect: Rect, state: &mut ShellState,
         expanded_w: f32, expansion: f32, spread: f32) -> ShellAction {
         let x = rect.left() + dimensions::NAV_WIDTH_COLLAPSED * 0.5;
@@ -2167,17 +2337,18 @@ impl<'a> ShellRenderer<'a> {
             let ui = &mut rail;
             let mid = rect.center().y;
             let history = state.selected_nav == NavItem::History && state.selected_folder.is_none();
-            let pitch = (48.0 + spread * (rect.height() * 0.16 - 48.0).max(0.)).min(((rect.height() - 150.) / 4.).max(36.));
-            let pill = Rect::from_center_size(Pos2::new(x, mid), vec2(48.0, pitch * 4. + 60.));
-            ui.painter().rect_filled(pill, 24, if history { Color32::from_rgb(35, 24, 31) } else { self.tokens.chrome_bg });
+            let pitch = (48.0 + spread * (rect.height() * 0.14 - 48.0).max(0.)).min(((rect.height() - 150.) / 5.).max(36.));
+            let pill = Rect::from_center_size(Pos2::new(x, mid), vec2(48.0, pitch * 5. + 60.));
+            if state.selected_nav != NavItem::Music { ui.painter().rect_filled(pill, 24, if history { Color32::from_rgb(35, 24, 31) } else { self.tokens.chrome_bg }); }
             let pc = egui::Id::new("valor_this_pc_main_view");
             let folders = state.selected_folder.is_some() || ui.ctx().data(|d| d.get_temp::<bool>(pc)).unwrap_or(false);
-            let rail_items: [(&str, &str, bool, f32); 6] = [
-                ("search", "Search", state.search_focused, mid-2.*pitch),
-                ("home", "Home", !folders && state.selected_nav == NavItem::Home, mid-pitch),
-                ("computer", "This PC", folders && !history, mid),
-                ("nav.library", "Library", !folders && state.selected_nav == NavItem::Library, mid+pitch),
-                ("globe", "Network", state.selected_nav == NavItem::Servers, mid+2.*pitch),
+            let rail_items: [(&str, &str, bool, f32); 7] = [
+                ("search", "Search", state.search_focused, mid-2.5*pitch),
+                ("home", "Home", !folders && state.selected_nav == NavItem::Home, mid-1.5*pitch),
+                ("computer", "This PC", folders && !history, mid-0.5*pitch),
+                ("nav.library", "Library", !folders && state.selected_nav == NavItem::Library, mid+0.5*pitch),
+                ("transport.audio", "Music", state.selected_nav == NavItem::Music, mid+1.5*pitch),
+                ("globe", "Network", state.selected_nav == NavItem::Servers, mid+2.5*pitch),
                 ("settings", "Settings", state.settings_modal_open, rect.bottom()-36.0),
             ];
             // Glide the active red disc between slots (same arke pill
@@ -2216,6 +2387,7 @@ impl<'a> ShellRenderer<'a> {
                             state.request_search_focus = true;
                             state.toggle_popup(ActivePopupMenu::SmallSearch);
                         }
+                        "transport.audio" => return ShellAction::SelectNav(NavItem::Music),
                         "settings" => state.settings_modal_open = true,
                         _ => {
                             return edge_scroll::select(ui.ctx(), state, icon);
@@ -2227,11 +2399,33 @@ impl<'a> ShellRenderer<'a> {
         action
     }
 
-    fn render_sidebar(&self, ui: &mut Ui, rect: Rect, state: &mut ShellState) -> ShellAction {
+    fn scroll_nav(&self, ui: &mut Ui, rect: Rect, required: f32, paint: impl FnOnce(&mut Ui, Rect) -> ShellAction) -> ShellAction {
+        if required <= rect.height() { return paint(ui, rect); }
+        let mut viewport = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+        viewport.shrink_clip_rect(rect);
+        egui::ScrollArea::vertical().id_salt("sidebar_overflow")
+            .auto_shrink([false,false]).max_height(rect.height()).show(&mut viewport, |ui| {
+                let full = Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(),required));
+                ui.set_min_height(required);
+                paint(ui,full)
+            }).inner
+    }
+
+    fn render_sidebar(&self, ui:&mut Ui, rect:Rect, state:&mut ShellState)->ShellAction {
         if rect.width() >= dimensions::NAV_WIDTH_MIN {
             return self.render_expanded_sidebar(ui, rect, state, ShellAction::None, 1.);
         }
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, self.tokens.chrome_bg);
+        self.scroll_nav(ui,rect,320.+48.*state.settings.media_servers.len() as f32,
+            |ui,r| self.render_rail(ui,r,state))
+    }
+
+    fn render_rail(&self, ui: &mut Ui, rect: Rect, state: &mut ShellState) -> ShellAction {
+        if rect.width() >= dimensions::NAV_WIDTH_MIN {
+            return self.render_expanded_sidebar(ui, rect, state, ShellAction::None, 1.);
+        }
+        if state.selected_nav != NavItem::Music {
+            ui.painter().rect_filled(rect, CornerRadius::ZERO, self.tokens.chrome_bg);
+        }
         ui.painter().vline(
             rect.max.x - 0.5,
             rect.min.y..=rect.max.y,
@@ -2309,6 +2503,8 @@ impl<'a> ShellRenderer<'a> {
                 Some("library")
             } else if state.selected_nav == NavItem::History {
                 Some("history")
+            } else if state.selected_nav == NavItem::Music {
+                Some("music")
             } else if (state.selected_folder.is_some() || this_pc_active)
                 && state.selected_folder.as_deref()
                     .and_then(crate::shell_state::parse_server_folder_path).is_none()
@@ -2327,9 +2523,10 @@ impl<'a> ShellRenderer<'a> {
                     "home" => yy,
                     "library" => yy + pitch,
                     "history" => yy + pitch * 2.,
-                    "devices" => yy + pitch * 2. + 62.,
-                    "network" => yy + pitch * 3. + 62.,
-                    _ => yy + pitch * 4. + 62.,
+                    "music" => yy + pitch * 3.,
+                    "devices" => yy + pitch * 3. + 62.,
+                    "network" => yy + pitch * 4. + 62.,
+                    _ => yy + pitch * 5. + 62.,
                 }
             };
             let rail_target = rail_glide_key.map(|k| {
@@ -2379,6 +2576,10 @@ impl<'a> ShellRenderer<'a> {
             state.selected_series = None;
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
             action = ShellAction::SelectNav(NavItem::History);
+        }
+        y += pitch;
+        if paint_rail_btn(ui, y, "transport.audio", "Music", state.selected_nav == NavItem::Music) {
+            action = ShellAction::SelectNav(NavItem::Music);
         }
         y += 32.0;
 
@@ -2455,7 +2656,18 @@ impl<'a> ShellRenderer<'a> {
     /// accent gradient in the content area stops cleanly at its right
     /// edge), icon + label rows, group sub-items indented under their
     /// header. Replaces the old free-floating "VALOR" modal popup.
-    fn render_expanded_sidebar(
+    fn render_expanded_sidebar(&self, ui:&mut Ui, rect:Rect, state:&mut ShellState, action:ShellAction, spread:f32)->ShellAction {
+        let required = 650. + 36. * state.settings.media_servers.len() as f32;
+        let mut viewport = rect;
+        let pinned = if state.settings.skin_id.eq_ignore_ascii_case("netflix") { 58. } else { 0. };
+        viewport.min.y += pinned;
+        self.scroll_nav(ui, viewport, required - pinned, |ui, mut rows| {
+            rows.min.y -= pinned;
+            self.expanded_rows(ui, rows, state, action, spread)
+        })
+    }
+
+    fn expanded_rows(
         &self,
         ui: &mut Ui,
         rect: Rect,
@@ -2538,14 +2750,15 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        let mut y = rect.min.y + 58.;
+        let mut y = rect.min.y + 78.;
         // Reveal each group from the rail while keeping its final baseline.
         let slide = |y: f32| {
             let delay = 0.32 * ((y - rect.top()) / rect.height().max(1.)).clamp(0.,1.);
             let phase = ((spread - delay) / (1. - delay)).clamp(0., 1.);
             -24. * (1. - phase).powi(2)
         };
-        let row_h = 34.0;
+        // Leave room for all destinations and the pinned settings row above the audio bar.
+        let row_h = 36.0;
         let header_h = 30.0;
         let icon_box = 22.0;
         let text_x = rect.min.x + 56.0;
@@ -2660,22 +2873,20 @@ impl<'a> ShellRenderer<'a> {
             state.request_search_focus = true;
             state.toggle_popup(ActivePopupMenu::SmallSearch);
         }
-        y += 10.0;
+        y += 18.;
 
         // Single-active rule: exactly one row may carry the accent
         // selection treatment. Everything else is driven off the
-        // same `active_row` key so Home/Continue Watching/All media
+        // same `active_row` key so destinations
         // can never light up together (the old code passed
         // `home_active` to two rows and `lib_active` included
         // Playlists, giving double/triple bars).
         #[derive(PartialEq, Clone, Copy)]
         enum Row {
             Home,
-            ContinueWatching,
-            Calendar,
             Playlists,
             Favourites,
-            AllMedia,
+            Library,
             History,
             ThisPc,
             Network,
@@ -2698,7 +2909,7 @@ impl<'a> ShellRenderer<'a> {
                 NavItem::Library => match state.library_subview {
                     LibrarySubView::Favourites => Some(Row::Favourites),
                     LibrarySubView::Folders => Some(Row::ThisPc),
-                    LibrarySubView::Category => Some(Row::AllMedia),
+                    LibrarySubView::Category => Some(Row::Library),
                 },
                 _ => None,
             }
@@ -2710,14 +2921,10 @@ impl<'a> ShellRenderer<'a> {
         if row(ui, state, &mut y, Some("home"), "Home", "", is(Row::Home), is(Row::Home)) {
             go(state, ui, NavItem::Home, None, false, &mut action);
         }
-        if row(ui, state, &mut y, None, "Continue Watching", "", is(Row::ContinueWatching), is(Row::ContinueWatching)) {
-            go(state, ui, NavItem::Home, None, false, &mut action);
+        if row(ui, state, &mut y, Some("transport.audio"), "Music", "", state.selected_nav == NavItem::Music, state.selected_nav == NavItem::Music) {
+            go(state, ui, NavItem::Music, None, false, &mut action);
         }
-        if row(ui, state, &mut y, None, "Calendar", "", is(Row::Calendar), is(Row::Calendar)) {
-            go(state, ui, NavItem::History, None, false, &mut action);
-        }
-        y += 12.0;
-
+        y += 22.;
         // Lists group
         header(ui, &mut y, "action.list", "Lists");
         if row(ui, state, &mut y, None, "Playlists", "", is(Row::Playlists), is(Row::Playlists)) {
@@ -2726,11 +2933,10 @@ impl<'a> ShellRenderer<'a> {
         if row(ui, state, &mut y, None, "Favourites", "", is(Row::Favourites), is(Row::Favourites)) {
             go(state, ui, NavItem::Library, Some(LibrarySubView::Favourites), false, &mut action);
         }
-        y += 12.0;
+        y += 22.;
 
         // Library group
-        header(ui, &mut y, "nav.library", "Library");
-        if row(ui, state, &mut y, None, "All media", "", is(Row::AllMedia), is(Row::AllMedia)) {
+        if row(ui, state, &mut y, Some("nav.library"), "Library", "", is(Row::Library), is(Row::Library)) {
             go(state, ui, NavItem::Library, Some(LibrarySubView::Category), false, &mut action);
         }
         let hist_label = if state.history_count > 0 {
@@ -2741,7 +2947,7 @@ impl<'a> ShellRenderer<'a> {
         if row(ui, state, &mut y, None, &hist_label, "", is(Row::History), is(Row::History)) {
             go(state, ui, NavItem::History, None, false, &mut action);
         }
-        y += 12.0;
+        y += 22.;
 
         // Devices group
         header(ui, &mut y, "computer", "Devices");
@@ -2763,9 +2969,7 @@ impl<'a> ShellRenderer<'a> {
             .map(|s| (s.id.clone(), s.name.clone(), s.kind.clone()))
             .collect();
         for (srv_id, srv_name, srv_kind) in servers_snapshot {
-            if y + row_h > rect.max.y - 56.0 {
-                break;
-            }
+
             let srv_path = PathBuf::from(format!("valor-server://{srv_id}"));
             let is_srv_active = state.selected_nav != NavItem::Servers
                 && state
@@ -2784,7 +2988,7 @@ impl<'a> ShellRenderer<'a> {
         }
 
         // Settings pinned to the bottom, like the reference.
-        let settings_y = rect.max.y - 22.0 - row_h;
+        let settings_y = rect.max.y - 12.0 - row_h;
         if settings_y > y {
             ui.painter().hline(
                 (rect.min.x + 14.0)..=(rect.min.x + 14. + (rect.width() - 28.) * spread),
@@ -3337,6 +3541,8 @@ impl<'a> ShellRenderer<'a> {
         let mut action = ShellAction::None;
 
         if state.selected_folder.is_none() && state.selected_nav == NavItem::History {
+            let catalog = state.library_cache.active_items.clone();
+            let items = if state.all_remote_items.is_empty() { items } else { catalog.as_slice() };
             // Two History designs, one per theme family: the Netflix
             // skin gets the heatmap/analytics redesign; every other
             // theme keeps the classic day-grouped page.
@@ -3365,7 +3571,9 @@ impl<'a> ShellRenderer<'a> {
             state.settings_modal_open = true;
         }
 
-        let content_pad_x = if ui.ctx().content_rect().width() >= layout::PAGE_PAD_WIDE_THRESHOLD {
+        let content_pad_x = if state.selected_nav == NavItem::Home && state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+            18.
+        } else if ui.ctx().content_rect().width() >= layout::PAGE_PAD_WIDE_THRESHOLD {
             layout::PAGE_PAD_X_WIDE
         } else {
             layout::PAGE_PAD_X_NARROW
@@ -3384,6 +3592,7 @@ impl<'a> ShellRenderer<'a> {
             match state.selected_nav {
                 NavItem::Home => ("Home".to_string(), "home"),
                 NavItem::Library => ("Library".to_string(), "nav.library"),
+                NavItem::Music => ("Music".into(), "transport.audio"),
                 NavItem::Playlists => ("Playlists".to_string(), "folder-plus"),
                 NavItem::Servers => ("Servers".to_string(), "globe"),
                 NavItem::History => ("History".to_string(), "history"),
@@ -3829,6 +4038,56 @@ impl<'a> ShellRenderer<'a> {
                             }
                         };
 
+                        let cinema = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+                        if cinema {
+                            let red = Color32::from_rgb(229,9,20);
+                            let add = |ui: &mut Ui| ui.add(egui::Button::new(
+                                egui::RichText::new("+ Add folder").strong().color(Color32::WHITE))
+                                .fill(red).stroke(Stroke::NONE).corner_radius(18)
+                                .min_size(vec2(132.,38.))).on_hover_cursor(CursorIcon::PointingHand).clicked();
+                            if state.root_folders.is_empty() {
+                                ui.add_space(((body_rect.height()-236.)*0.5).max(8.));
+                                ui.vertical_centered(|ui| {
+                                    let (icon,_) = ui.allocate_exact_size(vec2(76.,76.),Sense::hover());
+                                    ui.painter().circle_filled(icon.center(),38.,Color32::from_rgb(63,18,29));
+                                    crate::icons::paint_asset(ui.painter(),icon.shrink(19.),"folder-plus",Color32::from_rgb(255,71,83));
+                                    ui.add_space(12.);
+                                    ui.label(egui::RichText::new("Folder Scans").size(27.).strong().color(Color32::WHITE));
+                                    ui.label(egui::RichText::new("Add a folder to scan for movies, shows and music.").size(14.).color(self.tokens.text_secondary));
+                                    ui.add_space(16.);
+                                    if add(ui) { action = ShellAction::AddFolderPicker; }
+                                });
+                            } else {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(egui::RichText::new("Folder Scans").size(26.).strong().color(Color32::WHITE));
+                                    if ui.available_width() < 265. { ui.end_row(); }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if add(ui) { action = ShellAction::AddFolderPicker; }
+                                        if ui.add(egui::Button::new("Rescan all").fill(Color32::from_gray(45))
+                                            .corner_radius(18).min_size(vec2(110.,38.))).clicked() {
+                                            action = ShellAction::ScanAllFolders;
+                                        }
+                                    });
+                                });
+                                ui.add_space(14.);
+                                egui::Frame::new().fill(Color32::from_rgb(30,25,30)).corner_radius(14).inner_margin(16).show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(20.,10.);
+                                        for (label,value) in [("Folders",state.root_folders.len().to_string()),("Media files",valid_scanned.len().to_string()),("Excluded",state.excluded_paths.len().to_string()),("Total size",if total_scanned_bytes==0 {"0 B".into()} else {format_file_size(total_scanned_bytes)})] {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(((avail_w-94.)/4.).max(92.));
+                                                ui.label(egui::RichText::new(label).size(12.).color(self.tokens.text_secondary));
+                                                ui.label(egui::RichText::new(value).size(19.).strong().color(Color32::WHITE));
+                                            });
+                                        }
+                                    });
+                                });
+                                ui.add_space(18.);
+                                ui.label(egui::RichText::new("Watched folders").size(17.).strong());
+                                ui.add_space(6.);
+                            }
+                        } else {
                         if avail_w >= 620.0 {
                             let right_btns_w = 248.0;
                             let left_hdr_w = (avail_w - right_btns_w - 16.0).max(220.0);
@@ -3911,7 +4170,7 @@ impl<'a> ShellRenderer<'a> {
                         ui.add_space(18.0);
                         let stats = [
                             ("Folders", state.root_folders.len().to_string(), "folder", self.tokens.accent),
-                            ("Videos", valid_scanned.len().to_string(), "film-strip", self.tokens.success),
+                            ("Media files", valid_scanned.len().to_string(), "film-strip", self.tokens.success),
                             ("Excluded", state.excluded_paths.len().to_string(), "eye-slash", self.tokens.warning),
                         ];
                         ui.columns(3, |cols| {
@@ -3944,7 +4203,8 @@ impl<'a> ShellRenderer<'a> {
                         );
                         ui.add_space(8.0);
 
-                        if state.root_folders.is_empty() {
+                        }
+                        if state.root_folders.is_empty() && !cinema {
                             egui::Frame::new()
                                 .fill(self.tokens.card_fill)
                                 .stroke(Stroke::new(1.0, self.tokens.divider))
@@ -3953,12 +4213,12 @@ impl<'a> ShellRenderer<'a> {
                                 .show(ui, |ui| {
                                     ui.set_width(ui.available_width());
                                     ui.label(
-                                        egui::RichText::new("No watched folders yet. Click \"+ Add folder\" above to add your video folders.")
+                                        egui::RichText::new("No watched folders yet. Click \"+ Add folder\" above to add your media folders.")
                                             .size(13.0)
                                             .color(self.tokens.text_secondary),
                                     );
                                 });
-                        } else {
+                        } else if !state.root_folders.is_empty() {
                             let columns = if avail_w >= 1000. && state.root_folders.len() > 1 { 2 } else { 1 };
                             for roots in state.root_folders.chunks(columns) {
                                 ui.columns(columns, |cols| {
@@ -4001,7 +4261,7 @@ impl<'a> ShellRenderer<'a> {
                                 };
 
                                 egui::Frame::new()
-                                    .fill(self.tokens.card_fill)
+                                    .fill(if cinema {Color32::from_rgb(29,26,31)} else {self.tokens.card_fill})
                                     .stroke(card_border)
                                     .corner_radius(CornerRadius::same(12))
                                     .inner_margin(12.0)
@@ -4096,7 +4356,7 @@ impl<'a> ShellRenderer<'a> {
 
                                                 paint_chip(
                                                     ui,
-                                                    &format!("{folder_count} videos · {}", format_file_size(folder_bytes)),
+                                                    &format!("{folder_count} indexed · {}", format_file_size(folder_bytes)),
                                                     self.tokens.text_primary,
                                                     self.tokens.field_fill,
                                                 );
@@ -4459,97 +4719,7 @@ impl<'a> ShellRenderer<'a> {
                 || state.selected_folder.is_some();
 
             if gallery_items.is_empty() && !use_this_pc_explorer {
-                let text = if state.selected_folder.is_some() {
-                    "No media found here yet"
-                } else if state.root_folders.is_empty() {
-                    "Add a folder to see your videos here"
-                } else {
-                    "Your library is empty"
-                };
-                ui.painter().text(
-                    Pos2::new(header_left, body_y),
-                    Align2::LEFT_TOP,
-                    text,
-                    FontId::proportional(typography::BODY),
-                    self.tokens.text_secondary,
-                );
-                if let Some(folder) = state.selected_folder.clone() {
-                    let status = state
-                        .scan_status
-                        .get(&folder)
-                        .map(String::as_str)
-                        .unwrap_or("This folder has not been scanned yet");
-                    ui.painter().text(
-                        Pos2::new(header_left, body_y + 24.0),
-                        Align2::LEFT_TOP,
-                        status,
-                        FontId::proportional(typography::SECONDARY),
-                        self.tokens.text_secondary,
-                    );
-                    let scan = Rect::from_min_size(
-                        Pos2::new(header_left, body_y + 52.0),
-                        vec2(148.0, 36.0),
-                    );
-                    let response = ui.allocate_rect(scan, Sense::click());
-                    ui.painter().rect_filled(
-                        scan,
-                        CornerRadius::same(radii::CONTROLS),
-                        self.tokens.accent,
-                    );
-                    ui.painter().text(
-                        scan.center(),
-                        Align2::CENTER_CENTER,
-                        "Scan this folder",
-                        FontId::proportional(typography::BODY),
-                        self.tokens.window_bg,
-                    );
-                    if response.clicked() {
-                        action = ShellAction::ScanFolder(folder);
-                    }
-                } else if state.root_folders.is_empty() {
-                    let add = Rect::from_min_size(
-                        Pos2::new(header_left, body_y + 32.0),
-                        vec2(132.0, 36.0),
-                    );
-                    let response = ui.allocate_rect(add, Sense::click());
-                    ui.painter().rect_filled(
-                        add,
-                        CornerRadius::same(radii::CONTROLS),
-                        self.tokens.accent,
-                    );
-                    ui.painter().text(
-                        add.center(),
-                        Align2::CENTER_CENTER,
-                        "Add a folder",
-                        FontId::proportional(typography::BODY),
-                        crate::ui_kit::contrast_on_accent(self.tokens.accent),
-                    );
-                    if response.clicked() {
-                        action = ShellAction::AddFolderPicker;
-                    }
-                    let manage = Rect::from_min_size(
-                        Pos2::new(add.max.x + 12.0, body_y + 32.0),
-                        vec2(146.0, 36.0),
-                    );
-                    let m_resp = ui.allocate_rect(manage, Sense::click());
-                    ui.painter().rect(
-                        manage,
-                        CornerRadius::same(radii::CONTROLS),
-                        self.tokens.field_fill,
-                        Stroke::new(1.0, if m_resp.hovered() { self.tokens.accent } else { self.tokens.divider }),
-                        StrokeKind::Inside,
-                    );
-                    ui.painter().text(
-                        manage.center(),
-                        Align2::CENTER_CENTER,
-                        "Manage Folders",
-                        FontId::proportional(typography::BODY),
-                        self.tokens.text_primary,
-                    );
-                    if m_resp.clicked() {
-                        action = ShellAction::SelectNav(NavItem::Scans);
-                    }
-                }
+                return self.empty_library(ui,rect.center(),state.root_folders.is_empty());
             } else {
                 if state.select_mode
                     && ui.input(|input| input.modifiers.command && input.key_pressed(Key::A))
@@ -5848,20 +6018,23 @@ impl<'a> ShellRenderer<'a> {
                 }
                 ActivePopupMenu::SmallSearch => {
                     let screen = ui.ctx().content_rect();
-                    let s_w = (screen.width() - 48.).clamp(240., 640.);
+                    let s_w = (screen.width() * 0.5).clamp(430., 534.).min(screen.width()-24.);
                     let pos = Pos2::new(screen.center().x - s_w * 0.5,
-                        screen.top() + (screen.height() * 0.12).min(92.));
+                        screen.top() + (screen.height() * 0.09).min(74.));
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_search_modal_bounds"),
                         Rect::from_min_size(pos,vec2(s_w,(screen.bottom()-pos.y-20.).min(640.)))));
                     egui::Area::new(egui::Id::new("search_modal_backdrop"))
                         .order(egui::Order::Foreground).fixed_pos(screen.min)
                         .show(ui.ctx(), |ui| {
                             let response = ui.allocate_rect(screen, Sense::click());
-                            // Dark wine-black scrim matching the reference:
-                            // the library behind is almost fully dimmed,
-                            // only the opaque search card stays readable.
-                            ui.painter().rect_filled(screen, 0, Color32::from_rgba_unmultiplied(10, 2, 4, 214));
-                            let dialog = Rect::from_min_size(pos, vec2(s_w, (screen.bottom()-pos.y-20.).min(640.)));
+                            ui.painter().rect_filled(screen, 0, Color32::from_rgba_unmultiplied(8, 7, 12, 151));
+                            let bottom = if state.search_query.trim().is_empty() {
+                                pos.y + 56.
+                            } else {
+                                ui.ctx().data(|d|d.get_temp::<f32>(egui::Id::new("search_result_bottom")))
+                                    .unwrap_or(screen.bottom())
+                            };
+                            let dialog = Rect::from_min_max(pos,Pos2::new(pos.x+s_w,bottom));
                             if response.clicked() && response.interact_pointer_pos().is_some_and(|p| !dialog.contains(p)) {
                                 state.close_popup();
                                 state.search_focused = false;
@@ -5874,24 +6047,24 @@ impl<'a> ShellRenderer<'a> {
                         .show(ui.ctx(), |ui| {
                             egui::Frame::new()
                                 .fill(crate::search_overlay::PANEL_BG)
-                                .stroke(Stroke::new(1.2, crate::search_overlay::PANEL_STROKE))
+                                .stroke(Stroke::new(1.0, crate::search_overlay::PANEL_STROKE))
                                 .shadow(egui::Shadow {
-                                    offset: [0, 24],
-                                    blur: 64,
+                                    offset: [0, 8],
+                                    blur: 22,
                                     spread: 0,
                                     color: Color32::from_black_alpha(180),
                                 })
-                                .corner_radius(CornerRadius {nw:16, ne:16, sw:if state.search_query.trim().is_empty(){16}else{0}, se:if state.search_query.trim().is_empty(){16}else{0}})
-                                .inner_margin(egui::Margin::symmetric(22, 18))
+                                .corner_radius(CornerRadius {nw:12, ne:12, sw:if state.search_query.trim().is_empty(){12}else{0}, se:if state.search_query.trim().is_empty(){12}else{0}})
+                                .inner_margin(egui::Margin::symmetric(9, 9))
                                 .show(ui, |ui| {
-                                    ui.set_width(s_w - 44.);
+                                    ui.set_width(s_w - 20.);
                                     let mut submit = false;
                                     let mut changed = false;
                                     crate::search_overlay::render_search_header_input(
                                         ui,
                                         state,
                                         &self.tokens,
-                                        "Movies, shows, episodes…",
+                                        "Search movies, shows, videos or music…",
                                         &mut || { submit = true; },
                                         &mut || { changed = true; },
                                     );
@@ -6335,13 +6508,16 @@ impl<'a> ShellRenderer<'a> {
                     let width = (screen.width()-40.).min(392.);
                     let edge = Color32::from_rgb(53,50,61);
                     let surface = Color32::from_rgb(26,25,31);
-                    fn pill(ui: &mut Ui, text: &str, selected: bool, width: f32) -> bool {
+                    let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+                    let selection = if netflix {Color32::from_rgb(84,16,29)} else {Color32::from_rgb(47,38,74)};
+                    let outline = if netflix {Color32::from_rgb(225,41,59)} else {Color32::from_rgb(143,112,245)};
+                    let pill = |ui: &mut Ui, text: &str, selected: bool, width: f32| -> bool {
                         let color = if selected {Color32::WHITE} else {Color32::from_gray(173)};
                         ui.add(egui::Button::new(egui::RichText::new(text).size(14.).strong().color(color))
                             .min_size(vec2(width,32.)).corner_radius(18)
-                            .fill(if selected {Color32::from_rgb(47,38,74)} else {Color32::TRANSPARENT})
-                            .stroke(if selected {Stroke::new(1.,Color32::from_rgb(143,112,245))} else {Stroke::NONE})).on_hover_cursor(CursorIcon::PointingHand).clicked()
-                    }
+                            .fill(if selected {selection} else {Color32::TRANSPARENT})
+                            .stroke(if selected {Stroke::new(1.,outline)} else {Stroke::NONE})).on_hover_cursor(CursorIcon::PointingHand).clicked()
+                    };
                     egui::Area::new(egui::Id::unique("library_filters")).fade_in(false)
                         .order(egui::Order::Foreground).movable(false)
                         .anchor(egui::Align2::RIGHT_TOP,vec2(-4.,4.))
@@ -6349,13 +6525,12 @@ impl<'a> ShellRenderer<'a> {
                         egui::Frame::new().fill(Color32::from_rgb(22,21,27)).inner_margin(15)
                             .corner_radius(18).stroke(Stroke::new(1.,edge)).show(ui,|ui| {
                             ui.set_width(width);
-                            ui.set_min_height((screen.height()-40.).max(80.));
                             ui.visuals_mut().override_text_color = Some(Color32::from_gray(239));
-                            ui.visuals_mut().selection.bg_fill = Color32::from_rgb(50,40,80);
+                            ui.visuals_mut().selection.bg_fill = selection;
                             ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_rgb(36,34,42);
                             ui.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(16);
                             ui.visuals_mut().window_fill = surface;
-                            ui.spacing_mut().item_spacing = vec2(5.,10.);
+                            ui.spacing_mut().item_spacing = vec2(5.,7.);
                             ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.,edge);
                             ui.horizontal(|ui| {
                                 ui.set_height(38.);
@@ -6365,7 +6540,7 @@ impl<'a> ShellRenderer<'a> {
                                 let icon_button = |ui: &mut Ui, icon: &str, label: &str, selected: bool| {
                                     let (r, response) = ui.allocate_exact_size(vec2(38.,38.), Sense::click());
                                     if selected || response.hovered() {
-                                        ui.painter().rect_filled(r, 10., if selected { Color32::from_rgb(60,46,99) } else {edge});
+                                        ui.painter().rect_filled(r, 10., if selected { selection } else {edge});
                                     }
                                     self.icons.paint_icon(ui, icon, r.shrink(8.), Color32::WHITE);
                                     response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked()
@@ -6395,7 +6570,7 @@ impl<'a> ShellRenderer<'a> {
                                     if pill(ui,"Advanced",advanced,w) {advanced=true;}
                                 });
                             });
-                            egui::ScrollArea::vertical().auto_shrink([false, false]).max_height((screen.height()-144.).max(90.)).show(ui, |ui| {
+                            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((screen.height()-158.).max(90.)).show(ui, |ui| {
                                 let card = egui::Frame::new().fill(surface).corner_radius(13).stroke(Stroke::new(1.,edge)).inner_margin(11);
                                 if advanced {
                                     use crate::view_models::ResolutionFilter::*;
@@ -6468,11 +6643,8 @@ impl<'a> ShellRenderer<'a> {
                                 }
                                 row(ui,"Genre",&mut f.genre,|| details.values().flat_map(|i|i.genres.iter().cloned()).collect());
                                 row(ui,"Availability",&mut f.availability,|| strings(&["On this PC","Remote"]));
-                                row(ui,"Decade",&mut f.decade,|| (188..=chrono::Datelike::year(&chrono::Utc::now())/10).map(|d|format!("{}s",d*10)).collect());
                                 row(ui,"Runtime",&mut f.runtime,|| strings(&["Under 1 hour","1-2 hours","2+ hours"]));
-                                row(ui,"Certification (US)",&mut f.certification,|| details.values().map(|i|i.certification.clone()).collect());
                                 });
-                                ui.add_space(6.);
                                 ui.weak("DISPLAY");
                                 let choice = &mut state.filter_choice;
                                 card.show(ui,|ui| {
@@ -8798,6 +8970,22 @@ impl<'a> ShellRenderer<'a> {
         );
     }
 
+    fn empty_library(&self, ui:&mut Ui, center:Pos2, no_roots:bool) -> ShellAction {
+        self.icons.paint_icon(ui,"folder-plus",Rect::from_center_size(center-vec2(0.,76.),vec2(42.,42.)),self.tokens.accent);
+        ui.painter().text(center-vec2(0.,26.),Align2::CENTER_CENTER,"Your library has no videos yet",FontId::proportional(20.),self.tokens.text_primary);
+        ui.painter().text(center+vec2(0.,4.),Align2::CENTER_CENTER,
+            if no_roots {"Add a folder to start building your library."} else {"Scan your folders to find new videos."},
+            FontId::proportional(14.),self.tokens.text_secondary);
+        let mut action=ShellAction::None;
+        for (offset,label,fill,ink,cmd) in [
+            (-70.,"Add folder",self.tokens.accent,self.tokens.text_on_accent,ShellAction::AddFolderPicker),
+            (70.,"Folder Scans",self.tokens.field_fill,self.tokens.text_primary,ShellAction::SelectNav(NavItem::Scans))] {
+            let rect=Rect::from_center_size(center+vec2(offset,54.),vec2(128.,38.));
+            if ui.place(rect,egui::Button::new(egui::RichText::new(label).color(ink)).min_size(rect.size()).fill(fill).corner_radius(9)).clicked(){action=cmd;}
+        }
+        action
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_home_page(
         &self,
@@ -9087,11 +9275,11 @@ impl<'a> ShellRenderer<'a> {
                 .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
         };
 
-        let open_favourites_search = |ui: &mut Ui, state: &mut ShellState| {
+        let open_favourites = |ui: &mut Ui, state: &mut ShellState| {
             state.selected_nav = NavItem::Library;
             state.library_subview = crate::shell_state::LibrarySubView::Favourites;
             state.selected_folder = None;
-            state.focus_favourites_search = true;
+            state.selected_series = None;
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
         };
@@ -9103,6 +9291,11 @@ impl<'a> ShellRenderer<'a> {
             ui.ctx()
                 .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
         };
+
+        if continue_items.is_empty() && recent_items.is_empty() && fav_items.is_empty() && active_items.is_empty() {
+            let center=ui.max_rect().center()-vec2(content_pad_x*0.5,0.);
+            return self.empty_library(ui,center,state.root_folders.is_empty());
+        }
 
         crate::ui_helpers::slim_vscroll(ui, "home_dashboard_scroll", |ui| {
             egui::Frame::new()
@@ -9127,11 +9320,8 @@ impl<'a> ShellRenderer<'a> {
                             }
                         }
                     } else {
-                        let hero_h = (avail_w * 9.0 / 21.0).clamp(240.0, 460.0);
-                        let (hero_rect, hero_resp) = ui.allocate_exact_size(
-                            vec2(avail_w, hero_h),
-                            Sense::click(),
-                        );
+                        let hero_rect = crate::hero_preview::billboard(ui, avail_w);
+                        let hero_resp = ui.interact(hero_rect, ui.id().with("home_billboard"), Sense::click());
                         if hero_resp.hovered() {
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
@@ -9194,29 +9384,14 @@ impl<'a> ShellRenderer<'a> {
                             }
                         }
 
-                        // Interpolate the scrim across the image without overlapping strips.
+                        // Match the gradient to the rounded preview surface.
                         for (horizontal, alpha) in [(true, 184.), (false, 196.)] {
-                            let mut mesh = egui::Mesh::default();
-                            for i in 0..=16 {
-                                let t = i as f32 / 16.;
-                                let color = Color32::from_black_alpha((alpha * (1. - t).powi(2)) as u8);
-                                for edge in [0., 1.] {
-                                    let uv = if horizontal { vec2(t * 0.76, edge) } else { vec2(edge, 1. - t * 0.64) };
-                                    mesh.colored_vertex(hero_rect.min + hero_rect.size() * uv, color);
-                                }
-                                if i > 0 {
-                                    let n = i * 2;
-                                    mesh.add_triangle(n - 2, n - 1, n);
-                                    mesh.add_triangle(n, n - 1, n + 1);
-                                }
-                            }
-                            ui.painter().add(mesh);
+                            crate::hero_preview::scrim(ui, hero_rect, 14., horizontal, alpha);
                         }
-                    crate::hero_preview::mask_corners(ui,hero_rect,14.,self.tokens.content_surface);
                         ui.painter().rect_stroke(
                             hero_rect,
                             hero_rad,
-                            Stroke::new(1.0, self.tokens.divider),
+                            Stroke::new(1.5, Color32::from_black_alpha(155)),
                             StrokeKind::Inside,
                         );
                         ui.set_clip_rect(prev_clip);
@@ -9402,30 +9577,10 @@ impl<'a> ShellRenderer<'a> {
                             (watch_resp.clicked(), shuffle_resp.clicked())
                         } else { (false, false) };
 
-                        let mut hero_ctrl_clicked = false;
                         let mut hero_mute_clicked = false;
                         if hero_target.is_some() {
-                            let btn_d = 40.0_f32;
-                            let gap = 12.0_f32;
-                            let ctrl_cx = hero_rect.right() - pad - 20.0 - btn_d - gap;
-                            let ctrl_cy = hero_rect.top() + pad + 20.;
-                            let ctrl_r =
-                                Rect::from_center_size(Pos2::new(ctrl_cx, ctrl_cy), vec2(btn_d, btn_d));
                             let mute_r = Rect::from_center_size(
-                                Pos2::new(ctrl_cx - btn_d - gap, ctrl_cy),
-                                vec2(btn_d, btn_d),
-                            );
-                            let ctrl_resp = ui
-                                .interact(
-                                    ctrl_r,
-                                    ui.scope_id().with("home_hero_trailer_toggle"),
-                                    Sense::click(),
-                                )
-                                .on_hover_text(if state.hero_preview_playing {
-                                    "Pause preview"
-                                } else {
-                                    "Play preview"
-                                });
+                                Pos2::new(hero_rect.right()-pad-72.,hero_rect.top()+pad+20.),vec2(40.,40.));
                             let mute_resp = ui
                                 .interact(
                                     mute_r,
@@ -9437,20 +9592,7 @@ impl<'a> ShellRenderer<'a> {
                                 } else {
                                     "Mute preview"
                                 });
-                            if ctrl_resp.hovered() || mute_resp.hovered() {
-                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            }
-                            crate::cnx_kit::draw_cnx_icon(
-                                ui.painter(),
-                                Rect::from_center_size(ctrl_r.center(), vec2(19.0, 19.0)),
-                                if state.hero_preview_playing {
-                                    crate::cnx_kit::CnxIcon::PauseFilled
-                                } else {
-                                    crate::cnx_kit::CnxIcon::PlayFilled
-                                },
-                                Color32::WHITE,
-                                1.6,
-                            );
+                            if mute_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                             crate::cnx_kit::draw_cnx_icon(
                                 ui.painter(),
                                 Rect::from_center_size(mute_r.center(), vec2(21.0, 21.0)),
@@ -9462,11 +9604,7 @@ impl<'a> ShellRenderer<'a> {
                                 Color32::WHITE,
                                 1.8,
                             );
-                            hero_ctrl_clicked = ctrl_resp.clicked();
                             hero_mute_clicked = mute_resp.clicked();
-                            if hero_ctrl_clicked {
-                                state.hero_preview_playing = !state.hero_preview_playing;
-                            }
                             if hero_mute_clicked {
                                 state.hero_preview_muted = !state.hero_preview_muted;
                             }
@@ -9526,7 +9664,6 @@ impl<'a> ShellRenderer<'a> {
                         if hero_resp.clicked()
                             && !watch_clicked
                             && !shuffle_clicked
-                            && !hero_ctrl_clicked
                             && !hero_mute_clicked
                         {
                             if let Some((path, start_secs, _)) = &hero_target {
@@ -9617,8 +9754,8 @@ impl<'a> ShellRenderer<'a> {
                             lane(ui,state,textures,&mut action,"recent",&entries);
                         }
                         if !fav_items.is_empty(){
-                        if render_section_header(ui, "Favourites", "Manage →") {
-                            open_favourites_search(ui, state);
+                        if render_section_header(ui, "Favourites", "View all →") {
+                            open_favourites(ui, state);
                         }
                             let entries=fav_items.iter().map(|m|{
                                 let series=series_cards.iter().find(|c|c.episodes.iter().any(|e|e.fingerprint==m.fingerprint));
@@ -10018,126 +10155,66 @@ impl<'a> ShellRenderer<'a> {
                     }
 
                     if !fav_items.is_empty() {
-                        if render_section_header(ui, "Favourites", "Manage →") {
-                            open_favourites_search(ui, state);
+                        if render_section_header(ui, "Favourites", "View all →") {
+                            open_favourites(ui, state);
                         }
                         let card_h = thumb_h + 74.0;
-                        let total_fav_slots = if cols > 1 {
-                            (fav_items.len() + 1).min(cols)
-                        } else {
-                            1
-                        };
-                        let fav_cards_shown = if total_fav_slots > 1 {
-                            total_fav_slots - 1
-                        } else {
-                            0
-                        };
                         let (_, row_r) = ui.allocate_space(vec2(avail_w, card_h));
-                        for slot_idx in 0..total_fav_slots {
+                        for (slot_idx, item) in fav_items.iter().take(cols).enumerate() {
                             let cx = row_r.min.x + slot_idx as f32 * (card_w + card_gap);
                             let card_r = Rect::from_min_size(Pos2::new(cx, row_r.min.y), vec2(card_w, card_h));
-                            if slot_idx < fav_cards_shown {
-                                    let item = &fav_items[slot_idx];
-                                    let res = format_resolution(item.width, item.height);
-                                    let size = format_file_size(item.size_bytes);
-                                    let ext = std::path::Path::new(&item.file_path)
-                                        .extension()
-                                        .and_then(|e| e.to_str())
-                                        .map(|e| e.to_uppercase())
-                                        .unwrap_or_default();
-                                    let meta_line = [res, ext.as_str(), size.as_str()]
-                                        .into_iter()
-                                        .filter(|s| !s.is_empty())
-                                        .collect::<Vec<_>>()
-                                        .join(" · ");
-                                    let ep_tag = match (item.season_number, item.episode_number) {
-                                        (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
-                                        _ => None,
-                                    };
-                                    let pos_entry = positions.get(&item.fingerprint).filter(|_| !crate::video_grid::local_clip(item, state));
-                                    let prog = pos_entry.and_then(|p| {
-                                        let d = item.duration.max(p.duration_secs).max(1.0);
-                                        (!p.completed && p.position_secs > 5.0)
-                                            .then_some((p.position_secs / d) as f32)
-                                    });
-                                    let resume_pos_secs = pos_entry.and_then(|p| {
-                                        (!p.completed && p.position_secs > 5.0).then_some(p.position_secs)
-                                    });
-                                    let is_watched = pos_entry.is_some_and(|p| p.completed);
-                                    let card = crate::media_pages::UnifiedMediaCard {
-                                        id: &item.id,
-                                        title: &item.title,
-                                        file_path: &item.file_path,
-                                        fingerprint: &item.fingerprint,
-                                        meta_line: &meta_line,
-                                        duration_secs: item.duration,
-                                        is_hdr: item.is_hdr,
-                                        episode_tag: ep_tag,
-                                        progress: prog,
-                                        resume_pos_secs,
-                                        is_watched,
-                                        tooltip: None,
-                                        is_remote: crate::media_pages::card_is_remote(&item.file_path),
-                                    };
-                                    crate::media_pages::render_unified_media_card(
-                                        ui,
-                                        card_r,
-                                        thumb_h,
-                                        &card,
-                                        state,
-                                        &self.tokens,
-                                        textures,
-                                        &mut action,
-                                        "home_fav",
-                                    );
-                                } else {
-                                    let tile_r = Rect::from_min_size(card_r.min, vec2(card_w, thumb_h));
-                                    let resp = ui.interact(
-                                        tile_r,
-                                        ui.scope_id().with("home_add_favourite_tile"),
-                                        Sense::click(),
-                                    );
-                                    if resp.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    ui.painter().rect(
-                                        tile_r,
-                                        CornerRadius::same(10),
-                                        if resp.hovered() { self.tokens.hover_fill } else { self.tokens.chrome_bg },
-                                        Stroke::new(1.5, if resp.hovered() { purple } else { self.tokens.divider }),
-                                        StrokeKind::Inside,
-                                    );
-                                    if resp.has_focus() {
-                                        ui.painter().rect_stroke(
-                                            tile_r.expand(1.5),
-                                            CornerRadius::same(11),
-                                            Stroke::new(2.0, purple),
-                                            StrokeKind::Outside,
-                                        );
-                                    }
-                                    ui.painter().circle_filled(
-                                        Pos2::new(tile_r.center().x, tile_r.center().y - 12.0),
-                                        16.0,
-                                        self.tokens.soft_accent,
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(tile_r.center().x, tile_r.center().y - 12.0),
-                                        Align2::CENTER_CENTER,
-                                        "+",
-                                        FontId::proportional(20.0),
-                                        purple,
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(tile_r.center().x, tile_r.center().y + 16.0),
-                                        Align2::CENTER_CENTER,
-                                        "+ Add favourite",
-                                        FontId::proportional(13.0),
-                                        self.tokens.text_primary,
-                                    );
-                                    if resp.clicked() || (resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter))) {
-                                        open_favourites_search(ui, state);
-                                    }
-                                }
+                            let res = format_resolution(item.width, item.height);
+                            let size = format_file_size(item.size_bytes);
+                            let ext = std::path::Path::new(&item.file_path)
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.to_uppercase())
+                                .unwrap_or_default();
+                            let meta_line = [res, ext.as_str(), size.as_str()]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join(" · ");
+                            let ep_tag = match (item.season_number, item.episode_number) {
+                                (Some(s), Some(e)) => Some(format!("S{s:02}E{e:02}")),
+                                _ => None,
+                            };
+                            let pos_entry = positions.get(&item.fingerprint).filter(|_| !crate::video_grid::local_clip(item, state));
+                            let prog = pos_entry.and_then(|p| {
+                                let d = item.duration.max(p.duration_secs).max(1.0);
+                                (!p.completed && p.position_secs > 5.0)
+                                    .then_some((p.position_secs / d) as f32)
+                            });
+                            let resume_pos_secs = pos_entry.and_then(|p| {
+                                (!p.completed && p.position_secs > 5.0).then_some(p.position_secs)
+                            });
+                            let is_watched = pos_entry.is_some_and(|p| p.completed);
+                            let card = crate::media_pages::UnifiedMediaCard {
+                                id: &item.id,
+                                title: &item.title,
+                                file_path: &item.file_path,
+                                fingerprint: &item.fingerprint,
+                                meta_line: &meta_line,
+                                duration_secs: item.duration,
+                                is_hdr: item.is_hdr,
+                                episode_tag: ep_tag,
+                                progress: prog,
+                                resume_pos_secs,
+                                is_watched,
+                                tooltip: None,
+                                is_remote: crate::media_pages::card_is_remote(&item.file_path),
+                            };
+                            crate::media_pages::render_unified_media_card(
+                                ui,
+                                card_r,
+                                thumb_h,
+                                &card,
+                                state,
+                                &self.tokens,
+                                textures,
+                                &mut action,
+                                "home_fav",
+                            );
                         }
                         ui.add_space(12.0);
                     }
@@ -10215,74 +10292,7 @@ impl<'a> ShellRenderer<'a> {
                         }
                     }
 
-                    if continue_items.is_empty() && recent_items.is_empty() && fav_items.is_empty() {
-                        ui.add_space(16.0);
-                        egui::Frame::new()
-                            .fill(self.tokens.chrome_bg)
-                            .stroke(Stroke::new(1.0, self.tokens.divider))
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(28.0)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Your library has no videos yet")
-                                            .size(18.0)
-                                            .strong()
-                                            .color(self.tokens.text_primary),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        egui::RichText::new(if state.root_folders.is_empty() {
-                                            "Add a local folder containing your movies or shows to populate Home."
-                                        } else {
-                                            "Try scanning your watched folders or clearing the search filter."
-                                        })
-                                        .size(13.5)
-                                        .color(self.tokens.text_secondary),
-                                    );
-                                    ui.add_space(16.0);
-                                    ui.horizontal(|ui| {
-                                        let on_accent = crate::ui_kit::contrast_on_accent(purple);
-                                        let add_btn = egui::Button::new(
-                                            egui::RichText::new("+ Add folder")
-                                                .size(13.0)
-                                                .strong()
-                                                .color(on_accent),
-                                        )
-                                        .fill(purple)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(120.0, 36.0));
-                                        let a_resp = ui.add(add_btn).on_hover_cursor(CursorIcon::PointingHand);
-                                        if a_resp.has_focus() {
-                                            ui.painter().rect_stroke(a_resp.rect.expand(1.5), CornerRadius::same(9), Stroke::new(2.0, purple), StrokeKind::Outside);
-                                        }
-                                        if a_resp.clicked() {
-                                            action = ShellAction::AddFolderPicker;
-                                        }
 
-                                        let scans_btn = egui::Button::new(
-                                            egui::RichText::new("Folder Scans")
-                                                .size(13.0)
-                                                .color(self.tokens.text_primary),
-                                        )
-                                        .fill(self.tokens.field_fill)
-                                        .stroke(Stroke::new(1.0, self.tokens.divider))
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(114.0, 36.0));
-                                        let s_resp = ui.add(scans_btn);
-                                        if s_resp.has_focus() {
-                                            ui.painter().rect_stroke(s_resp.rect.expand(1.5), CornerRadius::same(9), Stroke::new(2.0, purple), StrokeKind::Outside);
-                                        }
-                                        if s_resp.clicked() {
-                                            state.selected_nav = NavItem::Scans;
-                                            state.selected_folder = None;
-                                            action = ShellAction::SelectNav(NavItem::Scans);
-                                        }
-                                    });
-                                });
-                            });
-                    }
                 });
         });
 
@@ -10528,7 +10538,7 @@ mod redesign_tests {
         }
         let advanced = frame(vec![]);
         assert!(advanced.contains_key("Resolution"));
-        for label in ["Region", "Status", "Trakt rating"] {
+        for label in ["Region", "Status", "Trakt rating", "Decade", "Certification (US)"] {
             assert!(!advanced.contains_key(label));
         }
         for label in ["HDR only", "In progress"] {
@@ -10861,7 +10871,7 @@ mod redesign_tests {
             completed: false, updated_at: Utc::now(),
         })]);
         let mut source = Preview::default();
-        for time in [0., 4.99, 5.01] {
+        for time in [0., 2.99, 3.01] {
             let mut output = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
                 time: Some(time), ..Default::default()
@@ -10870,7 +10880,7 @@ mod redesign_tests {
                     &positions, &mut textures, Some(&mut source));
             });
             output.textures_delta.clear();
-            assert_eq!(source.request.is_some(), time >= 5.);
+            assert_eq!(source.request.is_some(), time >= 3.);
         }
         assert_eq!(source.request, Some((ep.file_path.into(), 1320.)));
         assert!(state.hero_preview_playing && !state.hero_preview_muted);
@@ -10891,7 +10901,7 @@ mod redesign_tests {
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
                     if r.rect.right_top() == Pos2::new(900., 0.)
                         && r.rect.size() == vec2(138., 42.)
-                        && r.corner_radius == egui::CornerRadius::ZERO)));
+                        && r.corner_radius.ne == 12 && r.corner_radius.sw == 12)));
             }
             out.textures_delta.clear();
             if time < 0.5 || time >= 0.8 { assert_eq!(visible,time>=0.5); }
@@ -11098,6 +11108,40 @@ mod redesign_tests {
     }
 
     #[test]
+    fn netflix_header_starts_window_drag() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        state.is_nav_collapsed = true;
+        state.settings_reduce_motion = false;
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        for frame in 0..3 {
+            let pos = Pos2::new(if frame == 2 { 670. } else { 640. }, 24.);
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if frame == 1 {
+                events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: true,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                events, ..Default::default()
+            }, |ui| {
+                renderer.show_with_data(ui, &mut state, 0, 0, &[], &[], &[],
+                    &Default::default(), &mut textures);
+            });
+            output.textures_delta.clear();
+            assert_eq!(output.viewport_output.values().any(|v| v.commands.iter()
+                .any(|cmd| matches!(cmd, egui::ViewportCommand::StartDrag))), frame == 2);
+        }
+    }
+
+    #[test]
     fn netflix_sidebar_toggles_at_one_fixed_position() {
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
@@ -11191,6 +11235,55 @@ mod redesign_tests {
     }
 
     #[test]
+    fn music_toolbar_switches_tab_and_view_without_opening_search() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        for width in [300., 420.] {
+            let mut state = ShellState::new();
+            state.selected_nav = NavItem::Music;
+            state.music_tab = 3;
+            state.music_inside_list = true;
+            let rect = Rect::from_min_size(Pos2::new(10., 10.), vec2(width, 34.));
+            let mut frame = |events| {
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        renderer.music_toolbar(ui, &mut state, rect);
+                    },
+                );
+                output.textures_delta.clear();
+            };
+            frame(vec![]);
+            let tab = if width < 376. { 125. } else { 190. };
+            for x in [tab, width - 6.] {
+                let pos = Pos2::new(x, 27.);
+                for pressed in [true, false] {
+                    frame(vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: Default::default(),
+                        },
+                    ]);
+                }
+            }
+            assert_eq!(state.music_tab, 2);
+            assert!(!state.music_inside_list);
+            assert!(!state.music_grid);
+            assert!(!state.music_play_all);
+            assert!(state.active_popup.is_none());
+        }
+    }
+
+    #[test]
     fn netflix_switch_restores_standard_chrome() {
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
@@ -11208,17 +11301,17 @@ mod redesign_tests {
             }, |ui| {
                 renderer.show_with_data(ui,&mut state,1,0,&items,&[],&[],&Default::default(),&mut textures);
             });
-            let rail = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.size()==vec2(48.,252.) && r.rect.center().y==400.));
+            let rail = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.size()==vec2(48.,300.) && r.rect.center().y==400.));
             out.textures_delta.clear();
             assert_eq!(rail, skin=="netflix");
-            let hero = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.width()>800. && r.rect.height()>460. && r.corner_radius.nw==22));
+            let hero = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if (r.rect.width()-896.).abs()<1. && (r.rect.height()-411.).abs()<1. && r.corner_radius.nw==22));
             assert_eq!(hero,skin=="netflix");
         }
     }
 
     #[test]
     fn switching_from_this_pc_to_library_nav_shows_library() {
-        for (skin, library_y) in [("amber-dark", 130.), ("netflix", 448.)] {
+        for (skin, library_y) in [("amber-dark", 130.), ("netflix", 424.)] {
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
         let tokens = ShellTokens::from_accent_and_mode("orchid", "dark", false);
@@ -11311,12 +11404,13 @@ mod redesign_tests {
             let icons = IconRegistry::new();
             let renderer = ShellRenderer { tokens: &tokens, icons: &icons };
             let mut textures = crate::texture_cache::LruTextureCache::new();
-            let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 600.));
+            state.music_search.push(("Severance theme".into(), "file.flac".into()));
             let ctrl = egui::Modifiers { ctrl: true, command: true, ..Default::default() };
             let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
             for (frame, events) in [
                 vec![],
-                vec![egui::Event::ModifiersChanged(ctrl), key(Key::K, ctrl)],
+                vec![key(Key::K, ctrl), egui::Event::ModifiersChanged(Default::default())],
                 vec![egui::Event::ModifiersChanged(egui::Modifiers::default()), egui::Event::Text("Severance".into())],
                 vec![egui::Event::ModifiersChanged(ctrl), key(Key::K, ctrl)],
                 vec![key(Key::Escape, egui::Modifiers::default())],
@@ -11336,6 +11430,12 @@ mod redesign_tests {
                 }
                 if frame == 2 {assert_eq!(state.search_query, "Severance", "{skin}");}
                 if frame == 3 {
+                    let slot: Rect = ctx.data(|d| d.get_temp(egui::Id::new("valor_search_bar_rect"))).unwrap();
+                    assert!(slot.width() <= 462. && slot.height() <= 36., "{skin} {slot:?}");
+                    let bottom: f32 = ctx.data(|d| d.get_temp(egui::Id::new("search_result_bottom"))).unwrap();
+                    assert!(bottom < 330., "{skin} search ends at {bottom}");
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t)
+                        if t.galley.text() == "Severance theme" && t.galley.size().y <= 20.)), "{skin}");
                     assert_eq!(state.active_popup, Some(ActivePopupMenu::SmallSearch), "{skin}");
                     assert_eq!(state.search_query, "Severance", "{skin}");
                 }

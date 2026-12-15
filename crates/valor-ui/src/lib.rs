@@ -10,6 +10,7 @@ pub mod history;
 pub mod icons;
 pub mod layout;
 pub mod media_pages;
+pub mod music_eq;
 pub mod playback_dialog;
 mod page_style;
 pub mod video_grid;

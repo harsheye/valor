@@ -1252,13 +1252,7 @@ impl PlayerCore {
             PlayerCommand::SetEqualizer { token, bands_db } if token == active_token => {
                 if let Ok(mpv) = self.mpv() {
                     let _ = mpv.command("af", &["remove", "@eq"]);
-                    const FREQS: [u32; 10] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
-                    let parts: Vec<String> = FREQS
-                        .iter()
-                        .zip(bands_db.iter())
-                        .filter(|(_, g)| g.abs() > 0.1)
-                        .map(|(f, g)| format!("equalizer=f={f}:t=q:w=1.4:g={:.1}", g.clamp(-12.0, 12.0)))
-                        .collect();
+                    let parts = crate::audio_graph::equalizer_filters(bands_db);
                     if !parts.is_empty() {
                         let chain = format!("@eq:lavfi=[{}]", parts.join(","));
                         let _ = mpv.command("af", &["add", &chain]);

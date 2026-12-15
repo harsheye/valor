@@ -693,7 +693,9 @@ mod tests {
         clip.title = "Holiday footage".into();
         let movie = mk_item("film", "VID_2345.mp4");
         let episode = mk_item("ep", "VID_3456.mp4");
-        let items = [clip, movie, episode];
+        let music = mk_item("audio", "Track.flac");
+        let unscanned = mk_item("legacy", "Other.Show.S03E09.mkv");
+        let items = [clip, movie, episode, music, unscanned];
         for (fp, title, tv, id) in [("film", "Short film", false, 123), ("ep", "Series A", true, 456)] {
             host.tmdb_overrides.insert(fp.into(), MetadataOverride {
                 fingerprint: fp.into(), title: Some(title.into()), year: Some(2024),
@@ -718,10 +720,24 @@ mod tests {
         let mut client = ShellState::new();
         let ServerWorkerMsg::Connected { items, .. } = poll_valor_peer(&mut config, "", &mut session).unwrap()
             else { panic!("missing full catalog") };
+        let mut old = items.iter().find(|it| it.fingerprint == "legacy").unwrap().clone();
+        assert_eq!((old.season_number, old.episode_number), (Some(3),Some(9)));
+        assert_eq!(old.media_kind.as_deref(),Some("Series"));
+        old.kind = "Movie".into();
+        old.media_kind = None;
+        old.season_number = None;
+        old.episode_number = None;
+        old.series_name = None;
+        old.file_name = Some("Other.Show.S03E09.mkv".into());
+        super::super::normalize_peer_kind(&mut old);
+        assert_eq!(old.kind,"Episode");
+        super::super::apply_detail_to_remote_item(&mut old,&serde_json::json!({"media_kind":"series"}));
+        assert_eq!((old.season_number,old.episode_number),(Some(3),Some(9)));
+        assert!(items.iter().any(|it| it.fingerprint=="audio" && it.kind=="music"));
         client.all_remote_items = items;
         client.ensure_library_models(&[], &HashMap::new());
         let cache = &client.library_cache;
-        assert_eq!((cache.movies.len(), cache.series.len(), cache.other_videos.len()), (1, 1, 1));
+        assert_eq!((cache.movies.len(), cache.series.len(), cache.other_videos.len()), (1, 2, 1));
         let movie = cache.active_items.iter().find(|it| it.fingerprint == "film").unwrap();
         let meta = movie.peer_metadata.unwrap();
         assert_eq!((meta.category, meta.tmdb_id, meta.year), (MediaCategory::Movie, Some(123), Some(2024)));

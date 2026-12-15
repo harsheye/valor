@@ -188,14 +188,6 @@ fn net_row_menu_popover(
     picked
 }
 
-fn teal_color(tokens: &ShellTokens) -> Color32 {
-    if tokens.is_light_mode {
-        Color32::from_rgb(0x0D, 0x94, 0x88)
-    } else {
-        Color32::from_rgb(0x2D, 0xD4, 0xBF)
-    }
-}
-
 fn request_lan_scan(state: &mut ShellState) {
     state.network_lan_scan_done = false;
     state.network_lan_scan_started_at = Some(std::time::Instant::now());
@@ -421,6 +413,27 @@ fn match_search_section(query: &str) -> Option<usize> {
         })
 }
 
+#[path = "network_cards.rs"]
+mod cards;
+
+#[path = "network_netflix.rs"]
+mod netflix;
+
+fn section(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens,
+    textures: &mut LruTextureCache, action: &mut ShellAction, active: usize) {
+    match active {
+        1 => render_this_pc_server_section(ui, state, tokens, action),
+        2 => render_transcoding_section(ui, state, tokens, action),
+        3 => render_sync_play_section(ui, state, tokens, action),
+        4 => {
+            render_connected_servers_section(ui, state, tokens, textures, action);
+            ui.add_space(24.0);
+            cards::rules(ui, state, tokens, action);
+        }
+        _ => render_connect_server_section(ui, state, tokens, action),
+    }
+}
+
 pub fn render_servers_page(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -431,6 +444,10 @@ pub fn render_servers_page(
 ) {
     if let Some(section) = state.network_scroll_target.take() {
         state.network_active_section = if section == 5 { 4 } else { section.min(4) };
+    }
+
+    if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+        return netflix::render(ui, state, tokens, textures, action);
     }
 
     // Keep the persisted section IDs independent of display order.
@@ -511,17 +528,7 @@ pub fn render_servers_page(
                     ui.scope(|ui| {
                         ui.set_opacity(opacity);
                         ui.add_space(dy);
-                        match active {
-                            1 => render_this_pc_server_section(ui, state, tokens, action),
-                            2 => render_transcoding_section(ui, state, tokens, action),
-                            3 => render_sync_play_section(ui, state, tokens, action),
-                            4 => {
-                                render_connected_servers_section(ui, state, tokens, textures, action);
-                                ui.add_space(24.0);
-                                render_share_rules_section(ui, state, tokens, action);
-                            }
-                            _ => render_connect_server_section(ui, state, tokens, action),
-                        }
+                        section(ui, state, tokens, textures, action, active);
                     });
                     ui.add_space(40.);
                 });
@@ -1203,65 +1210,55 @@ fn render_sync_play_section(
     tokens: &ShellTokens,
     action: &mut ShellAction,
 ) {
-    let teal = teal_color(tokens);
     section_card(ui, tokens, |ui| {
-        Frame::new()
-            .inner_margin(egui::Margin::symmetric(22, 18))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if let Some(room) = state.active_sync_room.clone() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(12.0, 8.0);
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                tag_chip(ui, "ROOM", teal);
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(&room.room_code)
-                                        .font(FontId::new(18.0, FontFamily::Monospace))
-                                        .strong()
-                                        .color(teal),
-                                );
-                                ui.add_space(6.0);
-                                if action_button(ui, "Copy", ButtonVariant::Default, tokens)
-                                    .clicked()
-                                {
-                                    ui.ctx().copy_text(room.room_code.clone());
-                                    state.status_toast = Some((
-                                        format!("Room code {} copied", room.room_code),
-                                        std::time::Instant::now(),
-                                    ));
-                                }
-                            });
-                            ui.add_space(6.0);
-                            if !room.title.is_empty() {
-                                ui.label(
-                                    RichText::new(&room.title)
-                                        .size(13.0)
-                                        .color(tokens.text_secondary),
-                                );
-                            }
+        Frame::new().inner_margin(20).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(10., 10.);
+            if let Some(room) = &state.active_sync_room {
+                ui.horizontal_wrapped(|ui| {
+                    Frame::new().fill(tokens.soft_accent).corner_radius(12)
+                        .inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
+                            ui.label(RichText::new(&room.room_code).monospace().size(20.).color(tokens.text_primary));
                         });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if action_button(ui, "Leave", ButtonVariant::Danger, tokens).clicked() {
-                                *action = ShellAction::LeaveSyncPlay;
-                            }
-                        });
+                    if action_button(ui, "Copy code", ButtonVariant::Default, tokens).clicked() {
+                        ui.ctx().copy_text(room.room_code.clone());
+                        state.status_toast = Some(("Room code copied".into(), std::time::Instant::now()));
+                    }
+                    if ui.available_width() < 120. { ui.end_row(); }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action_button(ui, "Leave room", ButtonVariant::Danger, tokens).clicked() {
+                            *action = ShellAction::LeaveSyncPlay;
+                        }
                     });
-
-                    ui.add_space(14.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-                        for (idx, participant) in room.participants.iter().enumerate() {
+                });
+                ui.add_space(4.);
+                ui.horizontal_wrapped(|ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(38.,38.), Sense::hover());
+                    ui.painter().circle_filled(r.center(),19.,tokens.accent);
+                    crate::icons::paint_asset(ui.painter(),r.shrink(10.),if room.is_playing {"play"} else {"pause"},tokens.text_on_accent);
+                    ui.vertical(|ui| {
+                        let title = if room.title.is_empty() {"Waiting for playback"} else {room.title.as_str()};
+                        ui.add(egui::Label::new(RichText::new(title).strong().size(16.)).truncate());
+                        let role = if room.is_host {"Hosting"} else {"Guest"};
+                        let status = if room.title.is_empty() {role.into()} else {
+                            format!("{}  ·  {}  ·  {}",role, if room.is_playing {"Playing"} else {"Paused"},format_clock(room.position_secs))
+                        };
+                        ui.label(RichText::new(status).size(12.).color(tokens.text_secondary));
+                    });
+                });
+                ui.separator();
+                ui.label(RichText::new(format!("Participants  ·  {}",room.participants.len())).size(13.).strong());
+                ui.horizontal_wrapped(|ui| {
+                        for participant in &room.participants {
                             let avatar_col =
-                                tokens.avatar_palette[idx % tokens.avatar_palette.len()];
+                                tokens.accent;
                             let initial = participant
                                 .chars()
                                 .next()
                                 .unwrap_or('?')
                                 .to_ascii_uppercase()
                                 .to_string();
-                            ui.horizontal(|ui| {
+                            Frame::new().fill(tokens.field_fill).corner_radius(20).inner_margin(6).show(ui, |ui| ui.horizontal(|ui| {
                                 let (av_r, _) =
                                     ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
                                 ui.painter()
@@ -1278,14 +1275,16 @@ fn render_sync_play_section(
                                         .size(13.0)
                                         .color(tokens.text_primary),
                                 );
-                            });
+                            }));
                         }
                     });
                 } else {
+                    ui.label(RichText::new("Watch together").size(20.).strong());
+                    ui.label(RichText::new("Enter the host’s room code to sync playback on your network.").color(tokens.text_secondary));
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                         let has_err = state.network_sync_room_error.is_some();
-                        styled_input(
+                        let input = styled_input(
                             ui,
                             &mut state.sync_room_join_code,
                             "Room code (4–8 chars)",
@@ -1301,7 +1300,7 @@ fn render_sync_play_section(
                                     .strong()
                                     .color(Color32::WHITE),
                             )
-                            .fill(teal)
+                            .fill(tokens.accent)
                             .corner_radius(CornerRadius::same(10))
                             .min_size(vec2(104.0, 38.0)),
                         );
@@ -1309,9 +1308,9 @@ fn render_sync_play_section(
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                         }
                         if join_resp.has_focus() {
-                            paint_focus_ring(ui, join_resp.rect, 10, teal);
+                            paint_focus_ring(ui, join_resp.rect, 10, tokens.accent);
                         }
-                        if join_resp.clicked() {
+                        if join_resp.clicked() || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
                             match validate_room_code(&state.sync_room_join_code) {
                                 Ok(code) => {
                                     let target_url = state
@@ -1346,12 +1345,16 @@ fn render_sync_play_section(
                             }
                         }
 
+                    });
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
                         if action_button(ui, "Create room", ButtonVariant::Default, tokens)
                             .clicked()
                         {
                             state.network_sync_room_error = None;
                             *action = ShellAction::CreateSyncPlayRoom;
                         }
+                        ui.label(RichText::new("Hosting enables sharing on this PC.").size(12.).color(tokens.text_secondary));
                     });
                     if let Some(ref err) = state.network_sync_room_error {
                         ui.add_space(6.0);
@@ -1646,242 +1649,7 @@ fn render_connected_servers_section(
         return;
     }
 
-    section_header(
-        ui,
-        "Connected media servers",
-        "",
-        tokens,
-        None,
-    );
-
-    section_card(ui, tokens, |ui| {
-        if let Some(ref status) = state.server_status {
-            Frame::new()
-                .inner_margin(egui::Margin::symmetric(22, 12))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(RichText::new(status).size(12.5).color(tokens.text_secondary));
-                });
-            row_divider(ui, tokens);
-        }
-
-        if state.settings.media_servers.is_empty() {
-            Frame::new()
-                .inner_margin(egui::Margin::symmetric(22, 22))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("No media servers connected yet. Connect a Valor Peer, Jellyfin, or Plex server below.")
-                            .size(13.0)
-                            .color(tokens.text_muted),
-                    );
-                });
-            return;
-        }
-
-        let mut open_id: Option<String> = None;
-        let mut sync_id: Option<String> = None;
-        let mut delete_id: Option<String> = None;
-        // Pre-count once instead of scanning all_remote_items per server
-        // row per frame (O(servers x items) every repaint).
-    let mut edit_access = None;
-    let mut cached_by_server: std::collections::HashMap<&str, usize> =
-            std::collections::HashMap::new();
-        for r in state.all_remote_items.iter() {
-        *cached_by_server.entry(r.server_id.as_str()).or_insert(0) += 1;
-        }
-        let servers = state.settings.media_servers.clone();
-        for (idx, srv) in servers.iter().enumerate() {
-            if idx > 0 {
-                row_divider(ui, tokens);
-            }
-            let cached_count = cached_by_server.get(srv.id.as_str()).copied().unwrap_or(0);
-            let syncing_this = state.network_syncing_server_id.as_deref() == Some(srv.id.as_str());
-
-            Frame::new()
-                .inner_margin(egui::Margin::symmetric(18, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                tag_chip(ui, &srv.kind.to_ascii_uppercase(), tokens.accent);
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(&srv.name)
-                                        .size(14.5)
-                                        .strong()
-                                        .color(tokens.text_primary),
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} \u{00b7} {cached_count} cached items",
-                                    srv.base_url
-                                ))
-                                .size(12.5)
-                                .color(tokens.text_secondary),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (dots_rect, dots_clicked) = dots_menu_button(ui, tokens);
-                            let menu_id = egui::Id::new("net_server_row_menu");
-                            if dots_clicked {
-                                net_row_menu_toggle(ui, menu_id, &srv.id, dots_rect);
-                            }
-                            // Live rect this frame — NOT the stored click-time rect,
-                            // which is what stranded the menu when the page scrolled.
-                            let sync_lbl = if syncing_this { "Syncing\u{2026}" } else { "Sync" };
-                    let mut options = vec!["Open", sync_lbl];
-                    if srv.kind=="valor" {options.push("Update access");}
-                    options.push("Delete");
-                    match net_row_menu_popover(ui, tokens, menu_id, &srv.id, dots_rect, &options, if syncing_this { Some(sync_lbl) } else { None }) {
-                        Some(label) if label == "Update access" => edit_access = Some(srv),
-                                Some(label) if label == "Open" => open_id = Some(srv.id.clone()),
-                                Some(label) if label == "Delete" => delete_id = Some(srv.id.clone()),
-                                Some(_) if !syncing_this => sync_id = Some(srv.id.clone()),
-                                _ => {}
-                            }
-                        });
-                        });
-                });
-        }
-
-    if let Some(srv) = edit_access {
-        state.edit_peer_access(srv);
-    } else if let Some(id) = open_id {
-            state.network_folder.clear();
-            state.network_browsing_server_id = Some(id);
-            state.network_selected_remote_ids.clear();
-        } else if let Some(id) = sync_id {
-            state.network_syncing_server_id = Some(id.clone());
-            *action = ShellAction::BrowseServer(id);
-        } else if let Some(id) = delete_id {
-            *action = ShellAction::DeleteServer(id);
-            state.status_toast = Some((
-                "Media server removed".to_string(),
-                std::time::Instant::now(),
-            ));
-        }
-    });
-}
-
-fn render_share_rules_section(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    tokens: &ShellTokens,
-    action: &mut ShellAction,
-) {
-    let mut open_add = false;
-    section_header(
-        ui,
-        "Share rules",
-        "",
-        tokens,
-        Some(("+ Add rule", &mut open_add)),
-    );
-    if open_add {
-        state.open_share_modal("folder", "");
-    }
-
-    let now_unix = chrono::Utc::now().timestamp();
-    section_card(ui, tokens, |ui| {
-        if state.settings.valor_share.rules.is_empty() {
-            Frame::new()
-                .inner_margin(egui::Margin::symmetric(22, 22))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new("No share rules configured yet. Click + Add rule to share a library, folder, or file.")
-                            .size(13.0)
-                            .color(tokens.text_muted),
-                    );
-                });
-            return;
-        }
-
-        let mut toggle_id: Option<String> = None;
-        let mut delete_id: Option<String> = None;
-        for (idx, rule) in state.settings.valor_share.rules.iter().enumerate() {
-            if idx > 0 {
-                row_divider(ui, tokens);
-            }
-            let active = rule.is_active_at(now_unix);
-            let scope_lbl = match rule.scope_kind.as_str() {
-                "item" => "FILE",
-                "folder" => "FOLDER",
-                _ => "LIBRARY",
-            };
-            let access_txt = if rule.access_mode == "password" {
-                "Password protected"
-            } else {
-                "Open LAN"
-            };
-            let exp_txt = if rule.one_play_only && rule.plays_completed >= 1 {
-                "1 play used".to_string()
-            } else if rule.one_play_only {
-                "1 play".to_string()
-            } else if let Some(exp) = rule.expires_at_unix {
-                if now_unix >= exp {
-                    "Expired".to_string()
-                } else {
-                    format!("{}m left", ((exp - now_unix) / 60).max(1))
-                }
-            } else {
-                "Always active".to_string()
-            };
-
-            Frame::new()
-                .inner_margin(egui::Margin::symmetric(18, 10))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                tag_chip(ui, scope_lbl, tokens.accent);
-                                ui.add_space(6.0);
-                                ui.label(
-                                    RichText::new(&rule.label)
-                                        .size(14.0)
-                                        .strong()
-                                        .color(if active {
-                                            tokens.text_primary
-                                        } else {
-                                            tokens.text_muted
-                                        }),
-                                );
-                            });
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(format!("{access_txt} \u{00b7} {exp_txt}"))
-                                    .size(12.5)
-                                    .color(tokens.text_secondary),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let (dots_rect, dots_clicked) = dots_menu_button(ui, tokens);
-                            let menu_id = egui::Id::new("net_share_row_menu");
-                            if dots_clicked {
-                                net_row_menu_toggle(ui, menu_id, &rule.id, dots_rect);
-                            }
-                            let pause_lbl = if rule.enabled { "Pause" } else { "Resume" };
-                            match net_row_menu_popover(ui, tokens, menu_id, &rule.id, dots_rect, &[pause_lbl, "Remove"], None) {
-                                Some(label) if label == "Remove" => delete_id = Some(rule.id.clone()),
-                                Some(_) => toggle_id = Some(rule.id.clone()),
-                                None => {}
-                            }
-                        });
-                        });
-                });
-        }
-
-        if let Some(id) = toggle_id {
-            *action = ShellAction::ToggleValorShareRule(id);
-        } else if let Some(id) = delete_id {
-            *action = ShellAction::DeleteValorShareRule(id);
-        }
-    });
+    cards::servers(ui, state, tokens, action);
 }
 
 fn render_status_strip(ui: &mut Ui, state: &ShellState, tokens: &ShellTokens) {
@@ -1985,6 +1753,7 @@ fn render_connect_server_section(
     action: &mut ShellAction,
 ) {
     let total_w = ui.available_width().max(260.0);
+    let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
     let two_col = total_w >= 740.0;
     let col_gap = 20.0;
     let col_w = if two_col {
@@ -1992,8 +1761,8 @@ fn render_connect_server_section(
     } else {
         total_w
     };
-    let left_w = col_w;
-    let right_w = col_w;
+    let left_w = if netflix && two_col { (total_w - col_gap) * 0.58 } else { col_w };
+    let right_w = if two_col { total_w - col_gap - left_w } else { col_w };
 
     let render_connect_form = |ui: &mut Ui, state: &mut ShellState, action: &mut ShellAction| {
         section_card(ui, tokens, |ui| {
@@ -2006,7 +1775,25 @@ fn render_connect_server_section(
                         .iter()
                         .position(|k| *k == state.server_form_kind)
                         .unwrap_or(0);
-                    if ui.available_width() >= 420.0 {
+                    if netflix {
+                        ui.label(RichText::new("Add a server").strong().size(19.).color(tokens.text_primary));
+                        ui.add_space(14.);
+                        let w = ui.available_width();
+                        let (strip, _) = ui.allocate_exact_size(vec2(w, 38.), Sense::hover());
+                        ui.painter().rect_filled(strip, 10, tokens.field_fill);
+                        for (i,label) in ["Valor Peer", "Jellyfin", "Plex"].iter().enumerate() {
+                            let width = (w - 6.) / 3.;
+                            let r = Rect::from_min_size(strip.min + vec2(3. + i as f32 * width, 3.), vec2(width, 32.));
+                            if kind_idx == i { ui.painter().rect_filled(r, 8, Color32::from_rgb(73,67,76)); }
+                            ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(13.),
+                                if kind_idx == i { tokens.text_primary } else { tokens.text_secondary });
+                            if ui.interact(r, ui.id().with(("server_type",i)), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                state.server_form_kind = kinds[i].into();
+                                state.network_connect_error = None;
+                            }
+                        }
+                    } else if ui.available_width() >= 420.0 {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Server details")
@@ -2050,11 +1837,11 @@ fn render_connect_server_section(
                     ui.add_space(14.0);
 
                     let fw = ui.available_width().max(180.0);
-                    let stacked = fw < 400.0;
+                    let stacked = fw < 358.0;
                     let half_w = if stacked {
                         fw
                     } else {
-                        ((fw - 12.0) * 0.5).max(120.0)
+                        ((fw - 18.0) * 0.5).max(120.0)
                     };
                     let url_hint = match state.server_form_kind.as_str() {
                         "jellyfin" => "http://192.168.1.50:8096",
@@ -2114,7 +1901,7 @@ fn render_connect_server_section(
                     ui.add_space(12.0);
 
                     if state.server_form_kind == "valor" {
-                        ui.label(RichText::new("Leave both fields blank for open folders. Sign in to also see folders matching these credentials.")
+                        ui.label(RichText::new("Sign in only for protected folders.")
                             .size(12.).color(tokens.text_secondary));
                         ui.add_space(6.);
                     }
@@ -2200,15 +1987,6 @@ fn render_connect_server_section(
                                 }
                             }
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Saved servers appear in Connected media servers below"
-                                ))
-                                .size(11.5)
-                                .color(tokens.text_tertiary),
-                            );
-                        });
                     });
                 });
         });
@@ -2318,7 +2096,7 @@ fn render_connect_server_section(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Nearby devices")
-                                .size(14.5)
+                                .size(if netflix {19.} else {14.5})
                                 .strong()
                                 .color(tokens.text_primary),
                         );
@@ -2334,7 +2112,11 @@ fn render_connect_server_section(
                         } else {
                             "Use Scan nearby to find PCs running Valor on this network."
                         };
-                        ui.label(RichText::new(message).size(13.0).color(tokens.text_secondary));
+                        if netflix {
+                            netflix::discovery(ui, state, tokens, action, message);
+                        } else {
+                            ui.label(RichText::new(message).size(13.0).color(tokens.text_secondary));
+                        }
                     } else {
                         let peers = unconnected_peers;
                         ui.vertical(|ui| {
@@ -2564,6 +2346,91 @@ mod tests {
                 assert!(access.y > identity.y + 100.);
             } else {
                 assert!(access.x > identity.x + 300. && (access.y - identity.y).abs() < 1.);
+            }
+        }
+    }
+
+    #[test]
+    fn sync_room_shows_playback_and_keeps_stream_private() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.active_sync_room = Some(crate::shell_state::SyncPlayRoomState {
+            host_base_url: "private-host".into(),
+            room_code: "ABC123".into(),
+            title: "Test video".into(),
+            stream_url: "private-stream".into(),
+            is_host: true,
+            position_secs: 42.,
+            is_playing: true,
+            participants: vec!["Guest device".into()],
+        });
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600., 440.))),
+            ..Default::default()
+        }, |ui| {
+            render_sync_play_section(ui, &mut state, &ShellTokens::from_skin_id("netflix"), &mut ShellAction::None);
+        });
+        out.textures_delta.clear();
+        let labels = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()),
+            _ => None,
+        }).collect::<Vec<_>>().join(" ");
+        for label in ["ABC123", "Copy code", "Leave room", "Test video", "Playing", "Guest device"] {
+            assert!(labels.contains(label), "{labels}");
+        }
+        assert!(!labels.contains("private-"));
+    }
+
+    #[test]
+    fn server_cards_keep_errors_and_rule_controls_visible() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        state.network_active_section = 4;
+        state.settings.media_servers = vec![valor_core::settings::MediaServerConfig {
+            id: "host".into(), name: "Test host".into(), kind: "valor".into(), ..Default::default()
+        }];
+        state.server_status = Some("Test host: Connection failed".into());
+        state.settings.valor_share.rules = vec![valor_core::settings::ValorShareRule {
+            id:"test".into(), label:"My folder".into(), enabled:true, ..Default::default()
+        }];
+        let mut textures = LruTextureCache::default();
+        for enabled in [true, false] {
+            state.settings.valor_share.rules[0].enabled = enabled;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(688.,720.))),
+                ..Default::default()
+            },|ui| render_servers_page(ui,&mut state,&ShellTokens::from_skin_id("netflix"),
+                &[], &mut textures, &mut ShellAction::None));
+            out.textures_delta.clear();
+            for name in ["Test host", "Unavailable", "Open", "Sync", "My folder", if enabled {"Pause"} else {"Resume"}] {
+                assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==name)), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn netflix_network_sections_fit_the_content_area() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let mut textures = LruTextureCache::default();
+        for width in [688., 940., 1280.] {
+            for section in 0..=4 {
+                state.network_active_section = section;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 524.))),
+                    ..Default::default()
+                }, |ui| {
+                    render_servers_page(ui, &mut state, &tokens, &[], &mut textures, &mut ShellAction::None);
+                });
+                out.textures_delta.clear();
+                for label in ["Network", "Servers", "Sync Play", "Share media", "Transcoding"] {
+                    assert!(out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t)
+                        if t.galley.text() == label && t.pos.x >= 0. && t.pos.x + t.galley.size().x <= width)),
+                        "{label} at {width}, section {section}");
+                }
             }
         }
     }

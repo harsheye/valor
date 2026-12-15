@@ -4256,6 +4256,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64",
+ "cc",
  "chrono",
  "directories",
  "eframe",
@@ -4265,6 +4266,7 @@ dependencies = [
  "hex",
  "image",
  "libc",
+ "libmpv2",
  "nom-exif",
  "parking_lot",
  "raw-window-handle",

@@ -166,15 +166,27 @@ pub(crate) fn appearance(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToke
     ui.add_space(6.);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(10., 6.);
-        let mut accent = [tokens.accent.r(), tokens.accent.g(), tokens.accent.b()];
-        if ui.color_edit_button_srgb(&mut accent).on_hover_text("Pick an accent colour").changed() {
-            settings.accent_color = hex(Color32::from_rgb(accent[0], accent[1], accent[2]));
-        }
+        let mut accent = tokens.accent;
+        let (swatch, response) = ui.allocate_exact_size(vec2(40.,40.), egui::Sense::click());
+        let response = response.on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Pick an accent colour");
+        ui.painter().circle_filled(swatch.center(), 16., accent);
+        ui.painter().circle_stroke(swatch.center(), 18., egui::Stroke::new(1.,tokens.text_secondary));
+        crate::icons::paint_asset(ui.painter(),swatch.shrink(12.),"plus",tokens.text_on_accent);
+        egui::Popup::menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                if egui::color_picker::color_picker_color32(ui, &mut accent, egui::color_picker::Alpha::Opaque) {
+                    settings.accent_color = hex(accent);
+                }
+            });
         ui.label(RichText::new(hex(tokens.accent)).monospace().color(tokens.text_secondary));
-        if ui.add_sized(vec2(126., 38.), egui::Button::new(
-            RichText::new("Reset accent").size(14.).strong().color(tokens.text_primary))
-            .fill(tokens.card_fill).stroke(egui::Stroke::new(1., tokens.text_secondary.gamma_multiply(0.55)))
-            .corner_radius(9.)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { settings.accent_color.clear(); }
+        let button = |name: &str| egui::Button::new(RichText::new(name).size(13.).color(tokens.text_primary))
+            .fill(tokens.field_fill).stroke(egui::Stroke::new(1., tokens.divider))
+            .min_size(vec2(114.,34.)).corner_radius(10);
+        if ui.add(button("Reset accent")).clicked() { settings.accent_color.clear(); }
+        if ui.add(button("Import custom theme…")).clicked() {
+            action = Some(ShellAction::LoadSkinPicker);
+        }
     });
     ui.add_space(12.);
     if settings.skin_id == "amber-dark" && settings.custom_skin_path.is_empty() {
@@ -194,17 +206,9 @@ pub(crate) fn appearance(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToke
         });
         ui.add_space(10.);
     }
-    ui.horizontal_wrapped(|ui| {
-        if ui.add_sized(vec2(196., 38.), egui::Button::new(
-            RichText::new("Import custom theme…").size(14.).strong().color(tokens.text_primary))
-            .fill(tokens.card_fill).stroke(egui::Stroke::new(1., tokens.text_secondary.gamma_multiply(0.55)))
-            .corner_radius(9.)).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { action = Some(ShellAction::LoadSkinPicker); }
-        if !settings.custom_skin_path.is_empty() {
-            if let Some(file) = std::path::Path::new(&settings.custom_skin_path).file_name() {
-                ui.label(RichText::new(file.to_string_lossy()).color(tokens.text_secondary));
-            }
-        }
-    });
+    if let Some(file) = std::path::Path::new(&settings.custom_skin_path).file_name() {
+        ui.label(RichText::new(file.to_string_lossy()).color(tokens.text_secondary));
+    }
     if let Some(err) = &state.skin_load_error {
         ui.label(RichText::new(err).color(tokens.danger_text));
     }
@@ -984,6 +988,15 @@ fn render_audio_tab(
     stack_controls: bool,
     slider_is_dragging: &mut bool,
 ) {
+    group_heading(ui, "Music equalizer & sound boost", tokens);
+    section_card(ui, tokens, |ui| {
+        egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.;
+            let palette = crate::music_eq::palette(tokens, state.settings.skin_id.eq_ignore_ascii_case("netflix"));
+            *slider_is_dragging |= crate::music_eq::controls(ui, &mut state.settings.music_eq, &palette);
+        });
+    });
+    ui.add_space(12.);
     group_heading(ui, "Volume & output", tokens);
     section_card(ui, tokens, |ui| {
         setting_row(
@@ -1816,6 +1829,8 @@ fn render_integrations_tab(
         state.settings.opensubtitles_auto_download,
         state.settings.opensubtitles_hash_match,
         state.settings.discord_rpc_enabled,
+        state.settings.audio_credits,
+        state.settings.audio_lyrics,
     );
 
     section_card(ui, tokens, |ui| {
@@ -1832,6 +1847,19 @@ fn render_integrations_tab(
         );
     });
     ui.add_space(20.0);
+    group_heading(ui, "Music and audio", tokens);
+    section_card(ui, tokens, |ui| {
+        setting_row(ui, tokens, "MusicBrainz and Cover Art Archive",
+            "Look up artists, albums and covers when you request song details.", "", false, |ui| {
+                toggle(ui, Id::new("audio_credits"), &mut state.settings.audio_credits, "Music credits", tokens);
+            });
+        row_divider(ui, tokens);
+        setting_row(ui, tokens, "LRCLIB",
+            "Search for lyrics on request. Embedded tags and local artwork work offline.", "", false, |ui| {
+                toggle(ui, Id::new("audio_lyrics"), &mut state.settings.audio_lyrics, "Lyrics", tokens);
+            });
+    });
+    ui.add_space(20.);
     group_heading(ui, "Trakt.tv", tokens);
     section_card(ui, tokens, |ui| {
         setting_row(
@@ -2150,7 +2178,9 @@ fn render_integrations_tab(
         state.settings.opensubtitles_auto_download,
         state.settings.opensubtitles_hash_match,
         state.settings.discord_rpc_enabled,
-    ) != (&prev.0, &prev.1, prev.2, prev.3, prev.4)
+        state.settings.audio_credits,
+        state.settings.audio_lyrics,
+    ) != (&prev.0, &prev.1, prev.2, prev.3, prev.4, prev.5, prev.6)
 }
 
 fn render_general_tab(

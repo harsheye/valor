@@ -1,5 +1,5 @@
 use crate::parser::parse_media_filename;
-use crate::scanner::{is_media_file, MIN_MEDIA_SIZE_BYTES};
+use crate::scanner::{is_media_file, passes_size_floor};
 use chrono::Utc;
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
@@ -176,7 +176,7 @@ impl ActiveWatcher {
         for (path, size_bytes) in ready_to_ingest {
             // Same 5 MiB floor as the scanner: samples/clips dropped
             // by watchers never re-enter the library.
-            if size_bytes < MIN_MEDIA_SIZE_BYTES {
+            if !passes_size_floor(std::path::Path::new(&path), size_bytes) {
                 continue;
             }
             if db.is_path_excluded(&path).unwrap_or(false) {
@@ -213,7 +213,7 @@ impl ActiveWatcher {
             let now = Utc::now();
             let path_hash = blake3::hash(path_str.as_bytes()).to_hex();
 
-            let item = MediaItem {
+            let mut item = MediaItem {
                 peer_metadata: None,
                 id: format!("item_{}", path_hash),
                 fingerprint: fingerprint.clone(),
@@ -234,6 +234,7 @@ impl ActiveWatcher {
                 updated_at: now,
             };
 
+            crate::scanner::apply_music_fields(&mut item);
             let record = ScannedFileRecord {
                 id: format!("file_{}", path_hash),
                 path: path_str,

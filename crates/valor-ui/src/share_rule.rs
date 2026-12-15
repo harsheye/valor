@@ -192,7 +192,7 @@ fn choose(
         ui.label(if files {
             "No matching library files."
         } else {
-            "No matches. Browse This PC to choose a folder."
+            "Use Browse This PC to select another folder."
         });
     }
     let mut picked = accept.then_some(index);
@@ -290,23 +290,43 @@ pub(super) fn show(
     let Some(mut draft) = state.share_modal.take() else {
         return;
     };
+    let palette = crate::music_eq::palette(
+        tokens,
+        state.settings.skin_id.eq_ignore_ascii_case("netflix"),
+    );
+    let tokens = &palette;
     let mut close = false;
     let modal = Modal::new(Id::unique("share_rule_editor"))
-        .frame(Frame::new().fill(tokens.window_bg).stroke(Stroke::new(1., tokens.divider))
-            .inner_margin(20).corner_radius(16))
+        .frame(Frame::new().fill(tokens.chrome_bg).stroke(Stroke::new(1., tokens.divider))
+            .inner_margin(22).corner_radius(20))
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 72.).clamp(230., 520.));
+            ui.set_width((ctx.content_rect().width() - 72.).clamp(230., 548.));
             ui.horizontal(|ui| {
-                ui.label(RichText::new("New sharing rule").strong().size(19.));
+                let (icon, _) = ui.allocate_exact_size(vec2(40.,40.),egui::Sense::hover());
+                ui.painter().rect_filled(icon,12,tokens.soft_accent);
+                crate::icons::paint_asset(ui.painter(),icon.shrink(9.),"folder-plus",tokens.text_primary);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("New sharing rule").strong().size(18.).color(tokens.text_primary));
+                    ui.label(RichText::new("Choose what to share and who can access it.").size(12.).color(tokens.text_secondary));
+                });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = ui.add_sized([30., 30.], Button::new("×")).on_hover_text("Close").clicked();
                 });
             });
-            ui.add_space(6.);
-            ScrollArea::vertical().id_salt("rule_form").max_height((ctx.content_rect().height()-170.).max(100.))
+            ui.add_space(12.);
+            ScrollArea::vertical().id_salt("rule_form").auto_shrink([false,true]).max_height((ctx.content_rect().height()-170.).max(100.))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 5.;
+                    ui.spacing_mut().item_spacing.y = 7.;
+                    ui.spacing_mut().interact_size.y = 36.;
+                    ui.visuals_mut().extreme_bg_color = tokens.field_fill;
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    widgets.inactive.weak_bg_fill = tokens.field_fill;
+                    widgets.inactive.bg_fill = tokens.field_fill;
+                    widgets.inactive.bg_stroke = Stroke::new(1.,tokens.divider);
+                    for w in [&mut widgets.inactive,&mut widgets.hovered,&mut widgets.active] {
+                        w.corner_radius = egui::CornerRadius::same(10);
+                    }
                     let scope = dropdown(ui, "What to share", draft.scope_kind.as_str(), &[
                         ("folder", "Folder and subfolders"), ("item", "Single library file"),
                         ("all", "Entire library")]);
@@ -323,16 +343,19 @@ pub(super) fn show(
                         choose(ui, &mut draft, state, items, action, tokens);
                     }
                     ui.add_space(5.);
-                    settings(ui, &mut draft);
+                    Frame::new().fill(tokens.window_bg).corner_radius(12).inner_margin(12).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        settings(ui, &mut draft);
+                    });
                     ui.add_space(4.);
-                    ui.small("File rules take priority, followed by the closest folder rule, then the library rule.");
+                    ui.label(RichText::new("File rules override folder rules. The closest folder takes priority over the library.").size(12.).color(tokens.text_secondary));
                     if let Some(error) = &draft.error_msg { ui.colored_label(tokens.danger_text, error); }
                 });
-            ui.separator();
+            ui.add_space(14.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ready = !draft.choosing && (draft.scope_kind == "all" || !draft.target_path.is_empty());
                 if ui.add_enabled(ready, Button::new(RichText::new("Create rule").strong().color(tokens.text_on_accent))
-                    .fill(tokens.accent).min_size(vec2(114., 36.)).corner_radius(8)).clicked() {
+                    .fill(tokens.accent).min_size(vec2(122., 38.)).corner_radius(12)).clicked() {
                     if draft.scope_kind != "all" && state.is_path_excluded(Path::new(&draft.target_path)) {
                         draft.error_msg = Some("This location is excluded. Include it in This PC first or choose another folder.".into());
                     } else if draft.access == "password" && draft.password.trim().is_empty() {
@@ -355,7 +378,7 @@ pub(super) fn show(
                 if draft.choosing && !draft.target_path.is_empty() && ui.button("Keep selection").clicked() {
                     draft.choosing = false;
                 }
-                close |= ui.add_sized([82., 36.], Button::new("Cancel")).clicked();
+                close |= ui.add_sized([82., 36.], Button::new("Cancel").fill(tokens.field_fill).corner_radius(12)).clicked();
             });
         });
     if !close && !modal.should_close() {

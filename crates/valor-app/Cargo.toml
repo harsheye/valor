@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+libmpv2 = "=7.0.1"
 arboard = { version = "3.7", default-features = false }
 valor-core = { path = "../valor-core" }
 valor-ui = { path = "../valor-ui" }
@@ -58,3 +59,5 @@ windows = { version = "0.58", features = [
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[build-dependencies]
+cc = "1"

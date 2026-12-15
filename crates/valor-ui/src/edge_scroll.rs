@@ -1,6 +1,6 @@
 use super::{NavItem, ShellAction, ShellState};
 use crate::shell_state::LibrarySubView;
-use egui::{vec2, Align2, Color32, Context, FontId, Id, Rect, Ui};
+use egui::{vec2, Color32, Context, FontId, Id, Rect, Ui};
 
 const PAGES: [(&str, &str); 4] = [
     ("home", "Home"),
@@ -106,6 +106,34 @@ impl Pull {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Arrival {
+    start: f64,
+    direction: f32,
+    nav: NavItem,
+    subview: LibrarySubView,
+}
+
+/// A scroll should feel continuous. Keep the incoming page visible as it settles.
+pub(super) fn transition(ui: &Ui, state: &ShellState, fallback: (f32, f32)) -> (f32, f32) {
+    let id = Id::new("edge_arrival");
+    let Some(entry) = ui.ctx().data(|d| d.get_temp::<Arrival>(id)) else {
+        return fallback;
+    };
+    let elapsed = ui.input(|i| i.time) - entry.start;
+    if state.settings_reduce_motion
+        || elapsed >= 0.32
+        || entry.nav != state.selected_nav
+        || entry.subview != state.library_subview
+    {
+        ui.ctx().data_mut(|d| d.remove::<Arrival>(id));
+        return fallback;
+    }
+    let remaining = (1. - (elapsed as f32 / 0.32).clamp(0., 1.)).powi(3);
+    ui.ctx().request_repaint();
+    (1. - 0.34 * remaining, entry.direction * 34. * remaining)
+}
+
 pub(super) fn update(ui: &Ui, rect: Rect, state: &mut ShellState, pc: bool) -> ShellAction {
     let ctx = ui.ctx();
     let id = Id::new("netflix_edge_pull");
@@ -146,40 +174,79 @@ pub(super) fn update(ui: &Ui, rect: Rect, state: &mut ShellState, pc: bool) -> S
     ctx.data_mut(|d| d.insert_temp(id, pull));
     if let Some(next) = destination {
         ctx.request_repaint();
-        return select(ctx, state, PAGES[next].0);
+        let action = select(ctx, state, PAGES[next].0);
+        if !state.settings_reduce_motion {
+            ctx.data_mut(|d| {
+                d.insert_temp(
+                    Id::new("edge_arrival"),
+                    Arrival {
+                        start: now,
+                        direction: if next > page { 1. } else { -1. },
+                        nav: state.selected_nav,
+                        subview: state.library_subview,
+                    },
+                )
+            });
+        }
+        return action;
     }
     if distance != 0. {
         ctx.request_repaint_after(std::time::Duration::from_secs_f64(TIMEOUT + 0.01));
         let up = distance > 0.;
         let next = if up { page - 1 } else { page + 1 };
+        let fraction = (distance.abs() / LIMIT).clamp(0., 1.);
+        let progress = if state.settings_reduce_motion {
+            fraction
+        } else {
+            ctx.animate_value_with_time(id.with(("progress", page, up)), fraction, 0.10)
+        };
+        let inset = if state.settings_reduce_motion {
+            32.
+        } else {
+            20. + progress * 15.
+        };
         let center = egui::pos2(
             rect.center().x,
             if up {
-                rect.top() + 38.
+                rect.top() + inset
             } else {
-                rect.bottom() - 38.
+                rect.bottom() - inset
             },
         );
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, id));
-        painter.rect_filled(
-            Rect::from_center_size(center, vec2(192., 48.)),
-            24,
-            Color32::from_black_alpha(234),
+        let label = PAGES[next].1;
+        let text = painter.layout_no_wrap(label.into(), FontId::proportional(13.), Color32::WHITE);
+        let pill = Rect::from_center_size(center, vec2(text.size().x + 64., 36.));
+        painter.rect(
+            pill,
+            18,
+            Color32::from_black_alpha(230),
+            egui::Stroke::new(1., Color32::from_white_alpha(42)),
+            egui::StrokeKind::Inside,
         );
-        let arrow = if up { "?" } else { "?" };
-        painter.text(
-            center - vec2(0., 5.),
-            Align2::CENTER_CENTER,
-            format!("{arrow}  Scroll to {}", PAGES[next].1),
-            FontId::proportional(14.),
+        let c = pill.left_center() + vec2(19., 0.);
+        let points = (0..=28)
+            .map(|n| {
+                let angle =
+                    std::f32::consts::TAU * progress * n as f32 / 28. - std::f32::consts::FRAC_PI_2;
+                c + vec2(angle.cos(), angle.sin()) * 11.
+            })
+            .collect();
+        painter.circle_stroke(c, 11., egui::Stroke::new(2., Color32::from_gray(55)));
+        painter.add(egui::Shape::line(
+            points,
+            egui::Stroke::new(2., Color32::from_rgb(245, 38, 52)),
+        ));
+        crate::icons::paint_asset(
+            &painter,
+            Rect::from_center_size(c, vec2(13., 13.)),
+            if up { "caret-up" } else { "caret-down" },
             Color32::WHITE,
         );
-        let track = Rect::from_center_size(center + vec2(0., 11.), vec2(144., 4.));
-        painter.rect_filled(track, 2, Color32::from_gray(70));
-        painter.rect_filled(
-            Rect::from_min_size(track.min, vec2(track.width() * distance.abs() / LIMIT, 4.)),
-            2,
-            Color32::from_rgb(232, 20, 32),
+        painter.galley(
+            pill.left_center() + vec2(39., -text.size().y * 0.5),
+            text,
+            Color32::WHITE,
         );
     }
     ShellAction::None

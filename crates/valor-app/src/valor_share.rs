@@ -1077,8 +1077,22 @@ fn shared_match(snap: &ValorShareSnapshot, item: &MediaItem) -> LibraryMatch {
     result.metadata.tmdb_id = result.metadata.tmdb_id
         .or_else(|| snap.telemetry.get(&item.fingerprint).and_then(|t| t.tmdb_id))
         .or_else(|| parsed.tmdb_id.map(u64::from)).filter(|id| *id > 0);
+    // Older scan rows may have only the filename. Preserve the host match,
+    // and fill in missing coordinates before the catalog and detail paths split.
+    if !snap.matches.contains_key(&item.fingerprint) && parsed.episode.is_some() {
+        result.metadata.category = MediaCategory::Series;
+    }
+    if valor_core::path_utils::audio_mime(Path::new(&item.file_path)).is_some() {
+        result.metadata.category = MediaCategory::OtherMedia;
+    }
     if result.metadata.category == MediaCategory::Series {
-        result.series.get_or_insert_with(|| result.title.clone());
+        result.season = result.season.or(parsed.season);
+        result.episode = result.episode.or(parsed.episode);
+        result.series = result.series.filter(|s| !s.trim().is_empty()).or_else(|| {
+            Some(if parsed.episode.is_some() && !parsed.title.is_empty() {
+                parsed.title
+            } else { result.title.clone() })
+        });
     } else {
         result.series = None;
         result.season = None;
@@ -1719,14 +1733,16 @@ fn handle_http_client(
                 };
                 let tele = snap.telemetry.get(&it.fingerprint);
                 let tmdb_id = info.metadata.tmdb_id;
-                let ladder = share_quality_ladder(it.height, limit);
+                let audio = valor_core::path_utils::audio_mime(Path::new(&it.file_path)).is_some();
+                let ladder = if audio { audio_qualities(limit > 0) } else { share_quality_ladder(it.height, limit) };
+                let limit = if audio { 0 } else { limit };
                 let stream_path = share_stream_path(&it.fingerprint, &st_tok, it.height, limit);
                 let hls_path = (limit > 0).then(|| format!("{stream_path}&quality=auto"));
                 ValorRemoteItemDto {
                     fingerprint: it.fingerprint.clone(),
-                    kind: info.wire_kind().into(),
-                    media_kind: Some(info.media_kind().into()),
-                    title: info.title,
+                    kind: if audio { "music" } else { info.wire_kind() }.into(),
+                    media_kind: Some(if audio { "music" } else { info.media_kind() }.into()),
+                    title: if audio { Path::new(&it.file_path).file_stem().unwrap_or_default().to_string_lossy().into_owned() } else { info.title },
                     folder,
                     series_name: info.series,
                     season_number: info.season,
@@ -1883,7 +1899,25 @@ fn handle_http_client(
             )
         };
         recent_clients.lock().insert(peer_ip.clone(), now_unix);
-        if method == "GET" && transcode_limit(&share_cfg) > 0 && !quality.eq_ignore_ascii_case("original") {
+        let audio = valor_core::path_utils::audio_mime(&file_path).is_some();
+        if audio && method == "GET" && quality == "aac" && transcode_limit(&share_cfg) > 0 {
+            if let Some(bin) = valor_cast::find_binary("ffmpeg") {
+                let mut cmd = std::process::Command::new(bin);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
+                cmd.args(["-nostdin", "-v", "error", "-ss", &start_secs.to_string(), "-i"])
+                    .arg(&file_path).args(["-map", "0:a:0", "-vn", "-c:a", "aac", "-b:a",
+                        "160k", "-ac", "2", "-f", "adts", "pipe:1"])
+                    .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+                if pipe_transcode(&mut stream, cmd, "audio/aac", &active_streams, &bytes_sent) {
+                    return;
+                }
+            }
+        }
+        if !audio && method == "GET" && transcode_limit(&share_cfg) > 0 && !quality.eq_ignore_ascii_case("original") {
             let src_height = src_height.filter(|h| *h > 0).or_else(|| {
                 valor_cast::probe_media(&file_path, 0.0, &[]).video.map(|v| v.height).filter(|h| *h > 0)
             });
@@ -2240,6 +2274,9 @@ pub(crate) fn gzip_request_body(body: &[u8]) -> (Vec<u8>, bool) {
 }
 
 fn mime_for_path(path: &Path) -> &'static str {
+    if let Some(mime) = valor_core::path_utils::audio_mime(path) {
+        return mime;
+    }
     match path
         .extension()
         .and_then(|e| e.to_str())
@@ -2266,6 +2303,12 @@ fn auto_video_cap(height: u32, configured: u32) -> u32 {
     if configured > 0 { budget.min(configured) } else { budget }
 }
 
+fn audio_qualities(transcode: bool) -> Vec<String> {
+    let mut choices = vec!["Original".into()];
+    if transcode { choices.push("AAC".into()); }
+    choices
+}
+
 fn share_quality_ladder(height: Option<u32>, limit: u32) -> Vec<String> {
     let mut ladder = quality_ladder_for_height(height, limit > 0);
     ladder.retain(|q| q.trim_end_matches('p').parse::<u32>().map_or(true, |h| h <= limit));
@@ -2288,8 +2331,9 @@ fn build_detail_json(
     tele: Option<&valor_core::models::MediaTelemetry>,
     pos: Option<&PlaybackPosition>,
 ) -> serde_json::Value {
-    let limit = transcode_limit(settings);
-    let allow_transcoding = limit > 0;
+    let audio = valor_core::path_utils::audio_mime(Path::new(&it.file_path)).is_some();
+    let allow_transcoding = transcode_limit(settings) > 0;
+    let limit = if audio { 0 } else { transcode_limit(settings) };
     let tmdb_id = info.metadata.tmdb_id;
     let probe = valor_cast::probe_media(Path::new(&it.file_path), it.duration, &[]);
     let duration = if probe.duration_secs > 0.0 { probe.duration_secs } else { it.duration };
@@ -2301,8 +2345,8 @@ fn build_detail_json(
     let height = it.height.filter(|h| *h > 0).or_else(|| probe.video.as_ref().map(|v| v.height).filter(|h| *h > 0));
     let stream_base = share_stream_path(&it.fingerprint, &st_suffix, height, limit);
     let join_q = |base: &str, q: &str| format!("{base}&quality={q}");
-    let ladder = share_quality_ladder(height, limit);
-    let stream_url = if allow_transcoding { join_q(&stream_base, "auto") } else { stream_base.clone() };
+    let ladder = if audio { audio_qualities(allow_transcoding) } else { share_quality_ladder(height, limit) };
+    let stream_url = if !audio && allow_transcoding { join_q(&stream_base, "auto") } else { stream_base.clone() };
     let qualities: Vec<serde_json::Value> = ladder.iter().map(|label| {
         let q = label.to_ascii_lowercase();
         let token = if q == "original" { "original".to_string() } else { q.clone() };
@@ -2323,8 +2367,8 @@ fn build_detail_json(
         "title": info.title,
         "file_name": Path::new(&it.file_path).file_name().map(|n| n.to_string_lossy().to_string()),
         "folder": folder,
-        "kind": info.wire_kind(),
-        "media_kind": info.media_kind(),
+        "kind": if audio { "music" } else { info.wire_kind() },
+        "media_kind": if audio { "music" } else { info.media_kind() },
         "series_name": info.series,
         "season_number": info.season,
         "episode_number": info.episode,
@@ -2348,7 +2392,7 @@ fn build_detail_json(
         "completed": pos.map(|pp| pp.completed).unwrap_or(false),
         "stream_url": stream_url,
         "direct_stream_url": stream_base,
-        "hls_stream_url": if allow_transcoding { Some(join_q(&stream_base, "auto")) } else { None },
+        "hls_stream_url": if !audio && allow_transcoding { Some(join_q(&stream_base, "auto")) } else { None },
         "thumb_url": format!("/api/valor/thumb/{}{}", it.fingerprint, st_suffix),
         "qualities": qualities,
         "quality_ladder": ladder,
@@ -3075,6 +3119,11 @@ fn serve_transcoded_stream(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
+    pipe_transcode(stream, cmd, "video/x-matroska", active_streams, bytes_sent)
+}
+
+fn pipe_transcode(stream: &mut TcpStream, mut cmd: std::process::Command, mime: &str,
+    active_streams: &AtomicUsize, bytes_sent: &AtomicU64) -> bool {
     let Ok(mut child) = cmd.spawn() else {
         return false;
     };
@@ -3107,7 +3156,7 @@ fn serve_transcoded_stream(
     }
 
     let _guard = StreamCounterGuard::enter(active_streams);
-    let hdr = "HTTP/1.1 200 OK\r\nContent-Type: video/x-matroska\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n";
+    let hdr = format!("HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
     if stream.write_all(hdr.as_bytes()).is_err() {
         let _ = child.kill();
         let _ = child.wait();
@@ -3709,15 +3758,15 @@ pub(crate) mod tests {
     fn share_rules_filter_scope_password_and_expiry() {
         let mut snap = ValorShareSnapshot::default();
         snap.items = vec![
-            mk_item("fp_a", "F:\\Movies\\Action\\DieHard.mkv"),
-            mk_item("fp_b", "F:\\Movies\\Drama\\Heat.mkv"),
-            mk_item("fp_c", "F:\\TV\\Show\\S01E01.mkv"),
+            mk_item("fp_a", "F:/Movies/Action/DieHard.mkv"),
+            mk_item("fp_b", "F:/Movies/Drama/Heat.mkv"),
+            mk_item("fp_c", "F:/TV/Show/S01E01.mkv"),
         ];
         snap.settings.rules = vec![
             ValorShareRule {
                 id: "r1".into(),
                 scope_kind: "folder".into(),
-                target_path: "F:\\Movies\\Action".into(),
+                target_path: "F:/Movies/Action".into(),
                 label: "Action Open".into(),
                 access_mode: "open".into(),
                 enabled: true,
@@ -3726,7 +3775,7 @@ pub(crate) mod tests {
             ValorShareRule {
                 id: "r2".into(),
                 scope_kind: "item".into(),
-                target_path: "F:\\Movies\\Drama\\Heat.mkv".into(),
+                target_path: "F:/Movies/Drama/Heat.mkv".into(),
                 label: "Secret Movie".into(),
                 access_mode: "password".into(),
                 username: "friend".into(),
@@ -3757,6 +3806,33 @@ pub(crate) mod tests {
 
         let expired = authorized_items_for(&snap, 2500, Some(&("friend".into(), "pw".into())));
         assert_eq!(expired.iter().map(|(i, _)| i.fingerprint.as_str()).collect::<Vec<_>>(), vec!["fp_a"]);
+    }
+
+    #[test]
+    fn music_share_original_and_aac() {
+        let Some(bin) = valor_cast::find_binary("ffmpeg") else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.wav");
+        assert!(std::process::Command::new(bin).args(["-v","error","-f","lavfi","-i",
+            "sine=frequency=440:duration=1"]).arg(&file).status().unwrap().success());
+        let mut manager = ValorShareManager::new();
+        let cfg = test_settings();
+        manager.update_data(&cfg, &[mk_item("song", file.to_str().unwrap())], &HashMap::new());
+        let get = |quality: &str| {
+            let mut stream = TcpStream::connect(("127.0.0.1",cfg.port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            write!(stream,"GET /api/valor/stream/song?quality={quality} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
+            let mut data = Vec::new();
+            stream.read_to_end(&mut data).unwrap();
+            let n = data.windows(4).position(|s|s==b"\r\n\r\n").unwrap();
+            (String::from_utf8_lossy(&data[..n]).into_owned(),data[n+4..].to_vec())
+        };
+        let (headers, bytes) = get("original");
+        assert!(headers.contains("audio/wav"), "{headers}");
+        assert_eq!(bytes, std::fs::read(file).unwrap());
+        let (headers, bytes) = get("aac");
+        assert!(headers.contains("audio/aac"), "{headers}");
+        assert!(bytes.len()>100 && bytes[0]==0xff && bytes[1]&0xf0==0xf0);
     }
 
     #[test]
@@ -3977,8 +4053,8 @@ pub(crate) mod tests {
 
     #[test]
     fn specific_password_rule_overrides_open_library_rule_fail_closed() {
-        let public_item = mk_item("fp_pub", r"F:\Movies\Public.mkv");
-        let secret_item = mk_item("fp_sec", r"F:\Private\Secret.mkv");
+        let public_item = mk_item("fp_pub", r"F:/Movies/Public.mkv");
+        let secret_item = mk_item("fp_sec", r"F:/Private/Secret.mkv");
         let snap = ValorShareSnapshot {
             rate_window: Default::default(),
             settings: ValorShareSettings {
@@ -4006,7 +4082,7 @@ pub(crate) mod tests {
                     ValorShareRule {
                         id: "r_priv_pwd".into(),
                         scope_kind: "folder".into(),
-                        target_path: r"F:\Private".into(),
+                        target_path: r"F:/Private".into(),
                         label: "Private".into(),
                         access_mode: "password".into(),
                         username: "alice".into(),

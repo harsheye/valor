@@ -1,7 +1,7 @@
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED},
+    Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWA_TRANSITIONS_FORCEDISABLED},
     UI::{
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::*,
@@ -23,6 +23,7 @@ pub fn install(context: &eframe::CreationContext<'_>) {
             return;
         }
         for (attribute, value) in [
+            (DWMWA_WINDOW_CORNER_PREFERENCE, 2), // DWMWCP_ROUND
             (DWMWA_BORDER_COLOR, 0xffff_fffe_u32),
             (DWMWA_TRANSITIONS_FORCEDISABLED, 1),
         ] {

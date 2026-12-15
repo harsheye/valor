@@ -4,8 +4,8 @@ use crate::shell_tokens::ShellTokens;
 use crate::texture_cache::LruTextureCache;
 use crate::view_models::{classify_media_item, MediaCategory, SeriesCardViewModel};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Key,
-    Layout, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Key,
+    Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, Ui,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -17,6 +17,7 @@ pub enum SearchFilterTab {
     Series,
     Movies,
     Videos,
+    Music,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -517,14 +518,13 @@ pub const TRACK: Color32 = Color32::from_rgb(0x2C, 0x2A, 0x2E);
 pub const SUCCESS_GREEN: Color32 = Color32::from_rgb(0x3D, 0xC8, 0x71);
 pub fn backdrop() -> Color32 { Color32::from_rgba_unmultiplied(10, 2, 4, 214) }
 
-const F_TITLE: f32 = 19.0;
-const F_INPUT: f32 = 20.0;
-const F_ROW: f32 = 17.0;
-const F_META: f32 = 13.5;
-const F_CHIP: f32 = 15.0;
-const F_SECTION: f32 = 14.0;
-const F_FOOT: f32 = 13.0;
-const F_EP: f32 = 14.0;
+const F_INPUT: f32 = 14.0;
+const F_ROW: f32 = 13.0;
+const F_META: f32 = 11.0;
+const F_CHIP: f32 = 11.5;
+const F_SECTION: f32 = 11.0;
+const F_FOOT: f32 = 11.0;
+const F_EP: f32 = 12.0;
 
 fn semi_bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("OutfitSemiBold".into()))
@@ -615,24 +615,10 @@ fn row_paint(painter: &egui::Painter, rect: Rect, is_sel: bool, hovered: bool) {
     } else {
         ROW_BG
     };
-    painter.rect(
-        rect,
-        CornerRadius::same(10),
-        fill,
-        if is_sel {
-            Stroke::new(1.4, RED)
-        } else {
-            Stroke::new(1.0, ROW_STROKE)
-        },
-        StrokeKind::Inside,
-    );
+    painter.rect_filled(rect,6,fill);
     if is_sel {
-        painter.rect_stroke(
-            rect.expand(1.0),
-            CornerRadius::same(11),
-            Stroke::new(1.0, RED.gamma_multiply(0.45)),
-            StrokeKind::Outside,
-        );
+        let tick = Rect::from_center_size(rect.left_center()+vec2(1.5,0.),vec2(3.,rect.height()-14.));
+        painter.rect_filled(tick,2,RED);
     }
 }
 
@@ -640,7 +626,7 @@ fn row_paint(painter: &egui::Painter, rect: Rect, is_sel: bool, hovered: bool) {
 fn section_heading(ui: &mut Ui, label: &str, count: usize) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-        let (bar_r, _) = ui.allocate_exact_size(vec2(4.0, 16.0), Sense::hover());
+        let (bar_r, _) = ui.allocate_exact_size(vec2(2.0, 11.0), Sense::hover());
         ui.painter()
             .rect_filled(bar_r, CornerRadius::same(2), RED_BRIGHT);
         ui.label(RichText::new(label).font(semi_bold(F_SECTION)).color(Color32::WHITE));
@@ -652,41 +638,6 @@ fn section_heading(ui: &mut Ui, label: &str, count: usize) {
     });
 }
 
-/// Kbd chip used in the header ("Esc") and footer ("Esc").
-fn kbd_chip(ui: &mut Ui, label: &str) {
-    let font = medium(12.5);
-    let galley = ui.painter().layout_no_wrap(label.to_string(), font.clone(), Color32::WHITE);
-    let r = Rect::from_min_size(
-        ui.available_rect_before_wrap().min,
-        vec2(galley.size().x + 14.0, 24.0),
-    );
-    let (r, _) = ui.allocate_exact_size(r.size(), Sense::hover());
-    ui.painter().rect(
-        r,
-        CornerRadius::same(6),
-        Color32::from_rgb(0x2A, 0x27, 0x2E),
-        Stroke::new(1.0, PANEL_STROKE),
-        StrokeKind::Inside,
-    );
-    ui.painter().text(r.center(), Align2::CENTER_CENTER, label, font, Color32::WHITE);
-}
-
-/// Small list-lines glyph for the Comfortable / Compact footer buttons.
-fn paint_lines(painter: &egui::Painter, center: Pos2, color: Color32) {
-    for dy in [-4.0_f32, 0.0, 4.0] {
-        painter.line_segment(
-            [
-                center + vec2(-6.0, dy),
-                center + vec2(6.0, dy),
-            ],
-            Stroke::new(1.7, color),
-        );
-    }
-}
-
-/// The search modal header + input, shared by the Ctrl+K modal and the
-/// standalone title-bar search. `on_submit` fires on Enter; `on_change`
-/// fires on any edit (used by the modal to reset dismissal state).
 pub fn render_search_header_input(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -695,52 +646,30 @@ pub fn render_search_header_input(
     on_submit: &mut dyn FnMut(),
     on_change: &mut dyn FnMut(),
 ) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new("Search your library")
-                .font(semi_bold(F_TITLE))
-                .color(Color32::WHITE),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            ui.label(
-                RichText::new("to close")
-                    .font(regular(14.0))
-                    .color(Color32::from_white_alpha(170)),
-            );
-            kbd_chip(ui, "Esc");
-        });
-    });
-
-    ui.add_space(14.0);
-
-    // Custom-framed TextEdit: we paint the fill/stroke ourselves and place
-    // the editor with ui.put so text starts after the magnifier — matching
-    // the reference exactly (frameless editor, red focus ring, 10px radius).
     let slot = Rect::from_min_size(
         ui.available_rect_before_wrap().min,
-        vec2(ui.available_width(), 48.0),
+        vec2(ui.available_width(), 36.0),
     );
     let (slot, _) = ui.allocate_exact_size(slot.size(), Sense::hover());
     let focused = ui.memory(|m| m.has_focus(egui::Id::new("centered_library_search")));
     ui.painter().rect(
         slot,
-        CornerRadius::same(10),
+        CornerRadius::same(7),
         FIELD_BG,
-        Stroke::new(1.4, if focused { RED } else { PANEL_STROKE }),
+        Stroke::new(1.0, if focused { RED } else { PANEL_STROKE }),
         StrokeKind::Inside,
     );
     // Magnifier, left inside the field.
-    let mag_c = pos2(slot.min.x + 26.0, slot.center().y - 1.0);
+    let mag_c = pos2(slot.min.x + 17.0, slot.center().y - 1.0);
     let mag_col = if focused { RED_BRIGHT } else { Color32::WHITE };
-    ui.painter().circle_stroke(mag_c, 7.5, Stroke::new(2.0, mag_col));
+    ui.painter().circle_stroke(mag_c, 5.5, Stroke::new(1.5, mag_col));
     ui.painter().line_segment(
-        [mag_c + vec2(5.0, 5.0), mag_c + vec2(10.5, 10.5)],
-        Stroke::new(2.2, mag_col),
+        [mag_c + vec2(4.0, 4.0), mag_c + vec2(8.0, 8.0)],
+        Stroke::new(1.5, mag_col),
     );
-    let clear_w = if state.search_query.is_empty() { 0.0 } else { 46.0 };
+    let clear_w = if state.search_query.is_empty() { 0.0 } else { 32.0 };
     let text_r = Rect::from_min_max(
-        pos2(slot.min.x + 52.0, slot.min.y + 5.0),
+        pos2(slot.min.x + 34.0, slot.min.y + 5.0),
         pos2(slot.max.x - clear_w - 10.0, slot.max.y - 5.0),
     );
     let resp = ui.put(
@@ -757,8 +686,8 @@ pub fn render_search_header_input(
     // Clear button (×) — full-height hit strip on the right edge.
     if !state.search_query.is_empty() {
         let clear_r = Rect::from_min_size(
-            pos2(slot.max.x - 46.0, slot.min.y),
-            vec2(46.0, slot.height()),
+            pos2(slot.max.x - 32.0, slot.min.y),
+            vec2(32.0, slot.height()),
         );
         let cref = ui.allocate_rect(clear_r, Sense::click());
         let col = if cref.hovered() {
@@ -767,7 +696,7 @@ pub fn render_search_header_input(
             Color32::from_white_alpha(170)
         };
         let c = clear_r.center();
-        let s = 6.5;
+        let s = 4.5;
         ui.painter().line_segment(
             [c + vec2(-s, -s), c + vec2(s, s)],
             Stroke::new(2.0, col),
@@ -828,8 +757,11 @@ pub fn render_search_overlay(
         return;
     }
     let q_raw = state.search_query.trim().to_string();
-    if q_raw.is_empty()
-        || state.search_dropdown_dismissed
+    if q_raw.is_empty() {
+        ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new("valor_search_last_query")));
+        return;
+    }
+    if state.search_dropdown_dismissed
         || state.settings_modal_open
         || state.theme_modal_open
     {
@@ -855,9 +787,9 @@ pub fn render_search_overlay(
     // Modal mode: the dropdown continues the search card directly (the
     // card's bottom corners open up and this surface takes over), so it
     // starts flush under the input. Standalone mode: anchored drop.
-    let drop_y = modal_bounds.map(|_| search_r.bottom() + 18.0)
+    let drop_y = modal_bounds.map(|_| search_r.bottom() + 9.0)
         .unwrap_or_else(|| (search_r.max.y - 8.0).min(window_rect.bottom() - 140.0));
-    let max_h = (window_rect.bottom() - drop_y - 20.0).clamp(200.0, 560.0);
+    let max_h = (window_rect.bottom() - drop_y - 20.0).clamp(150.0, 450.0);
 
     if ui.input(|i| i.key_pressed(Key::Escape)) {
         state.search_dropdown_dismissed = true;
@@ -865,7 +797,6 @@ pub fn render_search_overlay(
     }
 
     let filter_id = egui::Id::new("valor_search_filter_tab");
-    let compact_id = egui::Id::new("valor_search_compact_mode");
     let sel_idx_id = egui::Id::new("valor_search_selected_idx");
     let expanded_id = egui::Id::new("valor_search_expanded_series");
     let last_q_id = egui::Id::new("valor_search_last_query");
@@ -874,7 +805,6 @@ pub fn render_search_overlay(
         .ctx()
         .data(|d| d.get_temp(filter_id))
         .unwrap_or(SearchFilterTab::All);
-    let mut compact: bool = ui.ctx().data(|d| d.get_temp(compact_id)).unwrap_or(false);
     let mut sel_idx: usize = ui.ctx().data(|d| d.get_temp(sel_idx_id)).unwrap_or(0);
     let mut expanded: HashSet<String> = ui
         .ctx()
@@ -889,6 +819,7 @@ pub fn render_search_overlay(
     let results = execute_tree_search(&q_raw, &series_list, &dedup_items);
 
     if prev_q != q_raw {
+        if prev_q.is_empty() { filter_tab = SearchFilterTab::All; }
         sel_idx = 0;
         expanded.clear();
         for ms in &results.series {
@@ -902,7 +833,12 @@ pub fn render_search_overlay(
     let s_count = results.series.len();
     let m_count = results.movies.len();
     let v_count = results.videos.len();
-    let total_count = s_count + m_count + v_count;
+    let words = q_raw.split_whitespace().map(str::to_lowercase).collect::<Vec<_>>();
+    let audio: Vec<_> = state.music_search.iter().filter(|(name,_)| {
+        let name=name.to_lowercase();
+        words.iter().all(|word|name.contains(word))
+    }).cloned().collect();
+    let total_count = s_count + m_count + v_count + audio.len();
 
     let mut flat_rows: Vec<FlatRowKind> = Vec::new();
     if matches!(filter_tab, SearchFilterTab::All | SearchFilterTab::Series) {
@@ -933,6 +869,10 @@ pub fn render_search_overlay(
                 file_path: vd.item.file_path.clone(),
             });
         }
+    }
+
+    if matches!(filter_tab,SearchFilterTab::All | SearchFilterTab::Music) {
+        flat_rows.extend(audio.iter().map(|(_,path)|FlatRowKind::Video{file_path:path.clone()}));
     }
 
     if !flat_rows.is_empty() {
@@ -996,39 +936,31 @@ pub fn render_search_overlay(
         .show(ui.ctx(), |ui| {
             Frame::new()
                 .fill(card_bg)
-                .stroke(Stroke::new(1.2, PANEL_STROKE))
-                .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 14, se: 14 })
+                .stroke(Stroke::new(1.0, PANEL_STROKE))
+                .corner_radius(CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 })
                 .shadow(egui::Shadow {
-                    offset: [0, 16],
-                    blur: 48,
+                    offset: [0, 6],
+                    blur: 20,
                     spread: 0,
                     color: Color32::from_black_alpha(160),
                 })
                 .inner_margin(egui::Margin::ZERO)
                 .show(ui, |ui| {
-                    ui.set_width(drop_w);
+                    ui.set_width(drop_w - 2.);
+                    ui.spacing_mut().item_spacing.y = 2.;
 
                     Frame::new()
-                        .inner_margin(egui::Margin::symmetric(22, 14))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
                         .show(ui, |ui| {
-                            ui.set_width(drop_w - 44.0);
-                            if results.used_fallback {
-                                ui.label(
-                                    RichText::new("No word-start matches — showing substring matches")
-                                        .font(regular(12.5))
-                                        .color(RED_BRIGHT),
-                                );
-                                ui.add_space(10.0);
-                            }
-
-
+                            ui.set_width(drop_w - 22.0);
                             ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                                ui.spacing_mut().item_spacing = vec2(4.0, 3.0);
                                 let chips = [
                                     (SearchFilterTab::All, format!("All ({total_count})")),
                                     (SearchFilterTab::Series, format!("Series ({s_count})")),
                                     (SearchFilterTab::Movies, format!("Movies ({m_count})")),
                                     (SearchFilterTab::Videos, format!("Videos ({v_count})")),
+                                    (SearchFilterTab::Music, format!("Music ({})",audio.len())),
                                 ];
                                 let mut chip_slots: Vec<(SearchFilterTab, String, Rect, egui::Response, bool)> = Vec::with_capacity(chips.len());
                                 let mut chip_active_rect = None;
@@ -1040,9 +972,9 @@ pub fn render_search_overlay(
                                         font.clone(),
                                         Color32::WHITE,
                                     );
-                                    let w = galley.size().x + 30.0;
+                                    let w = galley.size().x + 14.0;
                                     let (r, resp) =
-                                        ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                                        ui.allocate_exact_size(vec2(w, 24.0), Sense::click());
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                     }
@@ -1060,7 +992,7 @@ pub fn render_search_overlay(
                                 ) {
                                     ui.painter().rect(
                                         glide_r,
-                                        CornerRadius::same(17),
+                                        CornerRadius::same(7),
                                         RED,
                                         Stroke::new(1.0, RED),
                                         StrokeKind::Inside,
@@ -1081,9 +1013,9 @@ pub fn render_search_overlay(
                                     if !active {
                                         ui.painter().rect(
                                             r,
-                                            CornerRadius::same(17),
+                                            CornerRadius::same(7),
                                             fill,
-                                            Stroke::new(1.0, CHIP_STROKE),
+                                            Stroke::NONE,
                                             StrokeKind::Inside,
                                         );
                                     }
@@ -1108,9 +1040,9 @@ pub fn render_search_overlay(
                         Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
                     );
 
-                    let body_max_h = (max_h - 150.0).max(120.0);
-                    let row_h = if compact { 44.0 } else { 64.0 };
-                    let ep_h = if compact { 36.0 } else { 44.0 };
+                    let body_max_h = (max_h - 86.0).max(120.0);
+                    let row_h = 40.0;
+                    let ep_h = 30.0;
                     let mut row_counter = 0usize;
 
                     egui::ScrollArea::vertical()
@@ -1119,19 +1051,19 @@ pub fn render_search_overlay(
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             Frame::new()
-                                .inner_margin(egui::Margin::symmetric(22, 12))
+                                .inner_margin(egui::Margin::symmetric(10, 3))
                                 .show(ui, |ui| {
-                                    ui.set_width(drop_w - 44.0);
+                                    ui.set_width(drop_w - 22.0);
                                     if total_count == 0 {
-                                        ui.add_space(16.0);
+                                        ui.add_space(3.);
                                         ui.vertical_centered(|ui| {
                                             ui.label(
                                                 RichText::new("No matching media found")
-                                                    .font(regular(15.0))
+                                                    .font(regular(12.5))
                                                     .color(Color32::from_white_alpha(170)),
                                             );
                                         });
-                                        ui.add_space(16.0);
+                                        ui.add_space(3.);
                                         return;
                                     }
 
@@ -1141,7 +1073,7 @@ pub fn render_search_overlay(
                                     ) && !results.series.is_empty()
                                     {
                                         section_heading(ui, "SERIES", s_count);
-                                        ui.add_space(10.0);
+                                        ui.add_space(3.);
 
                                         for ms in &results.series {
                                             let cur_idx = row_counter;
@@ -1173,7 +1105,7 @@ pub fn render_search_overlay(
                                             let arrow_r = Rect::from_center_size(arrow_c, vec2(28.0, 28.0));
 
                                             // Wide 16:9 backdrop thumb (reference rows are ~76×44).
-                                            let thumb_w = if compact { 58.0 } else { 82.0 };
+                                            let thumb_w = 50.0;
                                             let thumb_h = thumb_w * 9.0 / 16.0;
                                             let thumb_r = Rect::from_min_size(
                                                 pos2(arrow_r.max.x + 8.0, r.center().y - thumb_h * 0.5),
@@ -1183,7 +1115,7 @@ pub fn render_search_overlay(
                                                 .unwrap_or_else(|| ms.card.primary_fingerprint.clone());
                                             paint_thumb(ui, thumb_r, &thumb_fp, &ms.card.title, textures);
 
-                                            let title_x = thumb_r.max.x + 16.0;
+                                            let title_x = thumb_r.max.x + 9.0;
 
                                             // Right meta block: watched counter on top,
                                             // progress track beneath (series rows only).
@@ -1211,7 +1143,7 @@ pub fn render_search_overlay(
                                             let meta_cy = if ms.matched_by_episode {
                                                 r.center().y
                                             } else {
-                                                r.center().y - 9.0
+                                                r.center().y - 5.0
                                             };
                                             ui.painter().galley(
                                                 pos2(r.max.x - 18.0 - meta_w, meta_cy - meta_galley.size().y * 0.5),
@@ -1219,10 +1151,10 @@ pub fn render_search_overlay(
                                                 Color32::WHITE,
                                             );
                                             if !ms.matched_by_episode {
-                                                let bar_w = meta_w.max(150.0);
+                                                let bar_w = meta_w.max(84.0);
                                                 let bar_r = Rect::from_min_size(
                                                     pos2(r.max.x - 18.0 - bar_w, meta_cy + 12.0),
-                                                    vec2(bar_w, 5.0),
+                                                    vec2(bar_w, 3.0),
                                                 );
                                                 ui.painter().rect_filled(
                                                     bar_r,
@@ -1232,7 +1164,7 @@ pub fn render_search_overlay(
                                                 if prog_frac > 0.005 {
                                                     let fill_r = Rect::from_min_size(
                                                         bar_r.min,
-                                                        vec2(bar_r.width() * prog_frac, 5.0),
+                                                        vec2(bar_r.width() * prog_frac, bar_r.height()),
                                                     );
                                                     ui.painter().rect_filled(
                                                         fill_r,
@@ -1242,13 +1174,14 @@ pub fn render_search_overlay(
                                                 }
                                             }
 
-                                            let title_job = build_highlighted_job(
+                                            let mut title_job = build_highlighted_job(
                                                 &ms.card.title,
                                                 &ms.title_highlights,
                                                 semi_bold(F_ROW),
                                                 Color32::WHITE,
                                                 RED_BRIGHT,
                                             );
+                                            title_job.wrap = egui::text::TextWrapping::truncate_at_width((r.right()-title_x-meta_w.max(84.)-28.).max(30.));
                                             let title_galley = ui.painter().layout_job(title_job);
                                             ui.painter().galley(
                                                 pos2(title_x, r.center().y - title_galley.size().y * 0.5),
@@ -1358,13 +1291,14 @@ pub fn render_search_overlay(
                                                         RED_BRIGHT,
                                                     );
 
-                                                    let ep_title_job = build_highlighted_job(
+                                                    let mut ep_title_job = build_highlighted_job(
                                                         &ep.item.title,
                                                         &ep.highlights,
                                                         regular(F_EP),
                                                         Color32::WHITE,
                                                         RED_BRIGHT,
                                                     );
+                                                    ep_title_job.wrap = egui::text::TextWrapping::truncate_at_width((card_r.width()-180.).max(30.));
                                                     let ep_galley = ui.painter().layout_job(ep_title_job);
                                                     ui.painter().galley(
                                                         pos2(
@@ -1456,7 +1390,7 @@ pub fn render_search_overlay(
                                                     }
                                                 }
                                             }
-                                            ui.add_space(6.0);
+                                            ui.add_space(3.);
                                         }
                                     }
 
@@ -1467,9 +1401,9 @@ pub fn render_search_overlay(
                                             if items.is_empty() {
                                                 return;
                                             }
-                                            ui.add_space(14.0);
+                                            ui.add_space(3.);
                                             section_heading(ui, heading, items.len());
-                                            ui.add_space(10.0);
+                                            ui.add_space(3.);
                                             for mi in items {
                                                 let cur_idx = row_counter;
                                                 row_counter += 1;
@@ -1484,7 +1418,7 @@ pub fn render_search_overlay(
                                                 row_paint(ui.painter(), r, is_sel, resp.hovered());
                                                 // Movies/Videos: thumb starts near the
                                                 // row's left edge (no chevron column).
-                                                let thumb_w = if compact { 58.0 } else { 82.0 };
+                                                let thumb_w = 50.0;
                                                 let thumb_h = thumb_w * 9.0 / 16.0;
                                                 let thumb_r = Rect::from_min_size(
                                                     pos2(r.min.x + 14.0, r.center().y - thumb_h * 0.5),
@@ -1492,17 +1426,18 @@ pub fn render_search_overlay(
                                                 );
                                                 paint_thumb(ui, thumb_r, &mi.item.fingerprint, &mi.item.title, textures);
 
-                                                let title_job = build_highlighted_job(
+                                                let mut title_job = build_highlighted_job(
                                                     &mi.item.title,
                                                     &mi.highlights,
                                                     semi_bold(F_ROW),
                                                     Color32::WHITE,
                                                     RED_BRIGHT,
                                                 );
+                                                title_job.wrap = egui::text::TextWrapping::truncate_at_width((r.right()-thumb_r.right()-96.).max(30.));
                                                 let title_galley = ui.painter().layout_job(title_job);
                                                 ui.painter().galley(
                                                     pos2(
-                                                        thumb_r.max.x + 16.0,
+                                                        thumb_r.max.x + 9.0,
                                                         r.center().y - title_galley.size().y * 0.5,
                                                     ),
                                                     title_galley,
@@ -1524,7 +1459,7 @@ pub fn render_search_overlay(
                                                         PathBuf::from(&mi.item.file_path),
                                                     );
                                                 }
-                                                ui.add_space(8.0);
+                                                ui.add_space(3.);
                                             }
                                         };
 
@@ -1540,6 +1475,22 @@ pub fn render_search_overlay(
                                     ) {
                                         render_flat_group("VIDEOS", &results.videos, textures);
                                     }
+                                    if !audio.is_empty() && matches!(filter_tab, SearchFilterTab::All | SearchFilterTab::Music) {
+                                        ui.add_space(3.);
+                                        section_heading(ui,"MUSIC",audio.len());
+                                        for (title,path) in &audio {
+                                            let (r,resp)=ui.allocate_exact_size(vec2(ui.available_width(),row_h),Sense::click());
+                                            row_paint(ui.painter(),r,row_counter==sel_idx,resp.hovered());
+                                            row_counter+=1;
+                                            crate::icons::paint_asset(ui.painter(),Rect::from_center_size(r.left_center()+vec2(30.,0.),vec2(24.,24.)),"music-note-simple",_tokens.accent);
+                                            ui.painter().with_clip_rect(r.shrink(6.)).text(r.left_center()+vec2(56.,0.),Align2::LEFT_CENTER,title,semi_bold(F_ROW),Color32::WHITE);
+                                            if resp.on_hover_cursor(CursorIcon::PointingHand).clicked(){
+                                                state.search_dropdown_dismissed=true;
+                                                *action=ShellAction::PlayMedia(PathBuf::from(path));
+                                            }
+                                            ui.add_space(3.);
+                                        }
+                                    }
                                 });
                         });
 
@@ -1549,92 +1500,11 @@ pub fn render_search_overlay(
                         Stroke::new(1.0, ROW_STROKE.gamma_multiply(0.7)),
                     );
 
-                    Frame::new()
-                        .inner_margin(egui::Margin::symmetric(22, 12))
-                        .show(ui, |ui| {
-                            ui.set_width(drop_w - 44.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 10.0;
-                                let hint_font = regular(F_FOOT);
-                                let hint_col = Color32::from_white_alpha(170);
-                                // ↑↓ move Enter open ←→ expand [Esc] close
-                                ui.label(RichText::new("↑↓").font(hint_font.clone()).color(Color32::WHITE));
-                                ui.label(RichText::new("move").font(hint_font.clone()).color(hint_col));
-                                ui.label(RichText::new("Enter").font(hint_font.clone()).color(Color32::WHITE));
-                                ui.label(RichText::new("open").font(hint_font.clone()).color(hint_col));
-                                ui.label(RichText::new("←→").font(hint_font.clone()).color(Color32::WHITE));
-                                ui.label(RichText::new("expand").font(hint_font.clone()).color(hint_col));
-                                kbd_chip(ui, "Esc");
-                                ui.label(RichText::new("close").font(hint_font).color(hint_col));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    let mut mode_slots: Vec<(bool, Rect, egui::Response, bool)> = Vec::with_capacity(2);
-                                    let mut mode_active_rect = None;
-                                    for (is_c, _lbl) in [(true, "Compact"), (false, "Comfortable")] {
-                                        let act = compact == is_c;
-                                        let font = if act { semi_bold(F_FOOT) } else { medium(F_FOOT) };
-                                        let g = ui.painter().layout_no_wrap(_lbl.to_string(), font.clone(), Color32::WHITE);
-                                        let w = g.size().x + 42.0;
-                                        let (r, resp) =
-                                            ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
-                                        if resp.hovered() {
-                                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                        }
-                                        if act {
-                                            mode_active_rect = Some(r);
-                                        }
-                                        mode_slots.push((is_c, r, resp, act));
-                                    }
-                                    if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
-                                        ui,
-                                        egui::Id::new("valor_search_density_glide"),
-                                        Some(compact),
-                                        mode_active_rect,
-                                        state.settings_reduce_motion,
-                                    ) {
-                                        ui.painter().rect(
-                                            glide_r,
-                                            CornerRadius::same(8),
-                                            RED,
-                                            Stroke::new(1.0, RED),
-                                            StrokeKind::Inside,
-                                        );
-                                    }
-                                    for (is_c, lbl) in [(true, "Compact"), (false, "Comfortable")] {
-                                        let (r, resp, act) = mode_slots.iter()
-                                            .find(|(c, _, _, _)| *c == is_c)
-                                            .map(|(_, r, resp, act)| (*r, resp.clone(), *act))
-                                            .unwrap();
-                                        let font = if act { semi_bold(F_FOOT) } else { medium(F_FOOT) };
-                                        if !act {
-                                            ui.painter().rect(
-                                                r,
-                                                CornerRadius::same(8),
-                                                if resp.hovered() { HOVER_BG } else { CHIP_BG },
-                                                Stroke::new(1.0, CHIP_STROKE),
-                                                StrokeKind::Inside,
-                                            );
-                                        }
-                                        let fg = if act {
-                                            Color32::WHITE
-                                        } else {
-                                            Color32::from_white_alpha(210)
-                                        };
-                                        paint_lines(ui.painter(), pos2(r.min.x + 18.0, r.center().y), fg);
-                                        ui.painter().text(
-                                            pos2(r.min.x + 30.0, r.center().y),
-                                            Align2::LEFT_CENTER,
-                                            lbl,
-                                            font,
-                                            fg,
-                                        );
-                                        if resp.clicked() {
-                                            compact = is_c;
-                                        }
-                                    }
-                                });
-                            });
-                        });
+                    let (footer,_) = ui.allocate_exact_size(vec2(drop_w-2.,25.),Sense::hover());
+                    ui.painter().text(footer.left_center()+vec2(12.,0.),Align2::LEFT_CENTER,
+                        "↑↓  Move      Enter  Open      ←→  Expand", regular(F_FOOT), Color32::from_gray(170));
+                    ui.painter().text(footer.right_center()-vec2(12.,0.),Align2::RIGHT_CENTER,
+                        "Esc  Close", regular(F_FOOT), Color32::from_gray(170));
                 });
         });
 
@@ -1643,8 +1513,8 @@ pub fn render_search_overlay(
         state.search_focused = false;
     }
     ui.ctx().data_mut(|d| {
+        d.insert_temp(egui::Id::new("search_result_bottom"), area_resp.response.rect.bottom());
         d.insert_temp(filter_id, filter_tab);
-        d.insert_temp(compact_id, compact);
         d.insert_temp(sel_idx_id, sel_idx);
         d.insert_temp(expanded_id, expanded);
     });

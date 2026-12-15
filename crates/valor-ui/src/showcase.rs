@@ -96,16 +96,14 @@ pub fn feature(
     let info = key
         .and_then(|k| state.tmdb_info_for(k))
         .or_else(|| state.tmdb_library_details.get(&item.fingerprint));
-    let w = ui.available_width();
-    let h = if home {
-        (w * 0.46).clamp(290., 520.)
+    let available = ui.available_width();
+    let r = if home {
+        crate::hero_preview::billboard(ui, available)
     } else {
-        (w * 0.41).clamp(320., 570.)
-    };
-    if !home {
         ui.add_space(14.);
-    }
-    let (r, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+        ui.allocate_exact_size(vec2(available,(available*0.41).clamp(320.,570.)),Sense::hover()).0
+    };
+    let (w,h) = (r.width(),r.height());
     let cover = if home {
         r
     } else {
@@ -129,29 +127,9 @@ pub fn feature(
         }
     }
     if home {
-        let mut mesh = Mesh::default();
-        for n in 0..=32 {
-            let u = n as f32 / 32.;
-            let x = r.left() + u * w * 0.85;
-            let dx = (22. - u * w * 0.85).max(0.);
-            let inset = 22. - (484. - dx * dx).sqrt();
-            let alpha = (1. - u).powf(1.35);
-            mesh.colored_vertex(
-                pos2(x, r.top() + inset),
-                Color32::from_black_alpha((120. * alpha) as u8),
-            );
-            mesh.colored_vertex(
-                pos2(x, r.bottom() - inset),
-                Color32::from_black_alpha((224. * alpha) as u8),
-            );
-            if n > 0 {
-                let k = n * 2;
-                mesh.add_triangle(k - 2, k - 1, k);
-                mesh.add_triangle(k, k - 1, k + 1);
-            }
-        }
-        ui.painter().add(mesh);
-        crate::hero_preview::mask_corners(ui,r,22.,Color32::BLACK);
+        crate::hero_preview::scrim(ui, r, 22., true, 162.);
+        crate::hero_preview::scrim(ui, r, 22., false, 146.);
+        ui.painter().rect_stroke(r, 22, egui::Stroke::new(1.5, Color32::from_black_alpha(155)), egui::StrokeKind::Inside);
     }
     let x = if home {
         r.left() + 28.
@@ -163,11 +141,13 @@ pub fn feature(
     } else {
         r.right() - x - 12.
     };
-    let mut meta = vec![if key.is_some() {
-        "Series".to_string()
-    } else {
-        "Movie".to_string()
-    }];
+    let category = crate::view_models::classify_media_item_with_overrides(item, &state.tmdb_overrides);
+    let mut meta = vec![match category {
+        _ if key.is_some() => "Series",
+        crate::view_models::MediaCategory::Series => "Series",
+        crate::view_models::MediaCategory::Movie => "Movie",
+        crate::view_models::MediaCategory::OtherMedia => "Video",
+    }.to_string()];
     if let Some(i) = info {
         meta.push(i.release_year.clone());
         meta.extend(i.genres.iter().take(2).cloned());
@@ -255,22 +235,18 @@ pub fn feature(
         line(title.to_owned(), (width / 11.).clamp(24., 52.), 1);
     }
     if home && !item.is_missing {
-        for (offset, icon, label) in [
-            (94., if state.hero_preview_playing { "pause" } else { "play" },
-                if state.hero_preview_playing { "Pause preview" } else { "Resume preview" }),
-            (44., if state.hero_preview_muted { "speaker-simple-slash" } else { "speaker-simple-high" },
-                if state.hero_preview_muted { "Unmute preview" } else { "Mute preview" }),
-        ] {
-            let center = pos2(r.right() - offset, r.top() + 38.);
-            let hit = Rect::from_center_size(center, vec2(40., 40.));
-            let button = ui.interact(hit, response.id.with(offset as i32), Sense::click())
-                .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
-            crate::icons::paint_asset(ui.painter(), hit.shrink(if button.hovered() { 6. } else { 8. }), icon, Color32::WHITE);
-            if button.clicked() {
-                preview_control_clicked = true;
-                if offset == 94. { state.hero_preview_playing = !state.hero_preview_playing; }
-                else { state.hero_preview_muted = !state.hero_preview_muted; }
-            }
+        let (icon,label) = if state.hero_preview_muted {
+            ("speaker-simple-slash","Unmute preview")
+        } else { ("speaker-simple-high","Mute preview") };
+        let center = pos2(r.right()-44.,r.top()+38.);
+        let hit = Rect::from_center_size(center,vec2(40.,40.));
+        let button = ui.interact(hit,response.id.with("mute"),Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label);
+        ui.painter().circle_filled(center,18.,Color32::from_black_alpha(112));
+        crate::icons::paint_asset(ui.painter(),hit.shrink(9.),icon,Color32::WHITE);
+        if button.clicked() {
+            preview_control_clicked=true;
+            state.hero_preview_muted=!state.hero_preview_muted;
         }
     }
     !preview_control_clicked && (response.clicked() || play_clicked)
@@ -296,18 +272,19 @@ pub fn lane_range(
                 continue;
             }
             let x = if right {
-                row.right() - 14.
+                row.right() - 22.
             } else {
-                row.left() + 14.
+                row.left() + 22.
             };
             let center = pos2(x, row.center().y);
-            let rect = Rect::from_center_size(center, vec2(30., 58.));
+            let rect = Rect::from_center_size(center, vec2(38., 38.));
             ui.interact(rect, id.with(right), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand);
             let painter = ui.ctx().layer_painter(LayerId::new(Order::Foreground, id));
-            painter.rect_filled(rect, 15, Color32::from_black_alpha(215));
+            painter.circle_filled(center,19.,Color32::from_black_alpha(197));
+            painter.circle_stroke(center,18.5,Stroke::new(1.,Color32::from_white_alpha(68)));
             crate::icons::paint_asset(
-                &painter, Rect::from_center_size(center, vec2(26., 26.)),
+                &painter, Rect::from_center_size(center, vec2(20., 20.)),
                 if right { "caret-right" } else { "caret-left" }, Color32::WHITE,
             );
             if ui.rect_contains_pointer(rect) {
@@ -938,6 +915,7 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
     if opacity <= 0. {
         return;
     }
+    let radius = if full || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) { 0 } else { 12 };
     Area::new(id.with("controls"))
         .order(Order::Foreground)
         .anchor(egui::Align2::RIGHT_TOP, Vec2::ZERO)
@@ -945,7 +923,7 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
         .show(ctx, |ui| {
             ui.set_opacity(opacity);
             Frame::new()
-                .corner_radius(0)
+                .corner_radius(CornerRadius { ne: radius, sw: 12, ..Default::default() })
                 .fill(Color32::from_black_alpha(228))
                 .inner_margin(0)
                 .show(ui, |ui| {
@@ -959,7 +937,7 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
                             if resp.hovered() {
                                 ui.painter().rect_filled(
                                     rect,
-                                    0,
+                                    CornerRadius { ne: if n == 2 { radius } else { 0 }, sw: if n == 0 { 12 } else { 0 }, ..Default::default() },
                                     if n == 2 {
                                         Color32::from_rgb(232, 20, 32)
                                     } else {

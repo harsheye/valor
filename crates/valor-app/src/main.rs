@@ -80,7 +80,12 @@ fn main() -> eframe::Result<()> {
             .with_icon(std::sync::Arc::new(app_icon))
             .with_inner_size([win_w, win_h])
             .with_min_inner_size([960.0, 600.0])
-            .with_decorations(false)
+            // Keep the native macOS window mask and resize handles around custom chrome.
+            .with_decorations(cfg!(target_os = "macos"))
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_buttons_shown(false)
+            .with_titlebar_shown(false)
             .with_transparent(false),
         renderer: eframe::Renderer::Glow,
         ..Default::default()

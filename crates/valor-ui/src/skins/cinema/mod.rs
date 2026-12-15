@@ -313,7 +313,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     // error state at all — a failed stream just showed black. Show the
     // friendly message with Retry (fresh retry budget) and Back.
     if let Some(raw_err) = controller.error().map(|s| s.to_string()) {
-        match crate::playback_dialog::show(ui.ctx(), &raw_err, false) {
+        match crate::playback_dialog::themed(ui.ctx(), &raw_err, controller.tokens().skin.id == "netflix") {
             Some(crate::playback_dialog::Choice::Retry) => {
                 controller.action_mut().retry_playback = true;
                 let token = controller.snapshot().token;

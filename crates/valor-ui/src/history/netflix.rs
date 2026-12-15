@@ -172,7 +172,7 @@ pub fn render_history_page(
         }
     }
 
-    paint_background(outer_ui, available);
+    // The shell paints the gradient across the entire window before centering this page.
 
     let current_year = Local::now().date_naive().year();
     let selected_year = state.history_ui.selected_year.unwrap_or(current_year);

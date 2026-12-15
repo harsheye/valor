@@ -1,5 +1,36 @@
 use std::path::{Path, PathBuf};
 
+pub const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3","mp2","flac","wav","wave","ogg","opus","oga","m4a","alac","m4b","aac",
+    "aiff","aif","aifc","wma","mka","caf","ape","wv","amr","ac3","eac3","dts",
+    "tta","mpc","au","snd","dsf","dff","tak","m4r","weba","spx","aax","ra","w64",
+];
+
+pub fn audio_mime(path: &Path) -> Option<&'static str> {
+    Some(match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "mp3" | "mp2" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" | "wave" | "w64" => "audio/wav",
+        "ogg" | "opus" | "oga" => "audio/ogg",
+        "m4a" | "alac" | "m4b" | "m4r" | "aax" => "audio/mp4",
+        "aac" => "audio/aac",
+        "aiff" | "aif" | "aifc" => "audio/aiff",
+        "wma" => "audio/x-ms-wma",
+        "mka" => "audio/x-matroska",
+        "caf" => "audio/x-caf",
+        "amr" => "audio/amr",
+        "ac3" => "audio/ac3",
+        "eac3" => "audio/eac3",
+        "weba" => "audio/webm",
+        "ape" => "audio/x-ape",
+        "wv" => "audio/x-wavpack",
+        "au" | "snd" => "audio/basic",
+        "spx" => "audio/ogg",
+        ext if AUDIO_EXTENSIONS.contains(&ext) => "application/octet-stream",
+        _ => return None,
+    })
+}
+
 pub fn normalize_path(path: &Path) -> PathBuf {
     PathBuf::from(normalize_path_string(&path.to_string_lossy()))
 }

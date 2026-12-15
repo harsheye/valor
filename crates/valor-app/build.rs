@@ -8,6 +8,9 @@ fn main() {
     // eframe "glow". Done here (not .cargo/config.toml) so it applies
     // automatically in CI and locally without extra setup files.
     if target_os == "macos" {
+        println!("cargo:rerun-if-changed=src/mac_documents.m");
+        cc::Build::new().file("src/mac_documents.m").flag("-fobjc-arc").compile("valor_documents");
+        println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=OpenGL");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");

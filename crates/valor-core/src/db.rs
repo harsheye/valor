@@ -1180,7 +1180,8 @@ impl Database {
             let is_excluded = excluded_paths
                 .iter()
                 .any(|ex| path_is_within(Path::new(&path), Path::new(ex)));
-            let is_too_small = min_size_bytes > 0 && (size_bytes.max(0) as u64) < min_size_bytes;
+            let is_too_small = (size_bytes.max(0) as u64) < min_size_bytes
+                && (size_bytes <= 0 || crate::path_utils::audio_mime(Path::new(&path)).is_none());
             if is_excluded || is_too_small {
                 ids_to_delete.push(id);
                 fps_to_delete.push(fp);

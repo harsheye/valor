@@ -120,6 +120,7 @@ impl HeroPreviewService {
             init.set_option("demuxer-readahead-secs", 10.0_f64)?;
             init.set_option("demuxer-max-bytes", "64MiB")?;
             init.set_option("video-sync", "display-resample")?;
+            init.set_option("keepaspect", "yes")?;
             init.set_option("panscan", 1.0_f64)?;
             Ok(())
         })

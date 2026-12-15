@@ -81,10 +81,10 @@ impl ServerMediaItem {
     pub fn peer_metadata(&self) -> Option<valor_core::models::PeerMetadata> {
         use valor_core::models::{MediaCategory, PeerMetadata};
         if self.server_kind != "valor" { return None; }
-        let category = match self.media_kind.as_deref()? {
-            "Movie" => MediaCategory::Movie,
-            "Series" | "Episode" => MediaCategory::Series,
-            "Video" => MediaCategory::OtherMedia,
+        let category = match self.media_kind.as_deref().unwrap_or(&self.kind).trim().to_ascii_lowercase().as_str() {
+            "movie" => MediaCategory::Movie,
+            "series" | "episode" => MediaCategory::Series,
+            "video" => MediaCategory::OtherMedia,
             _ => return None,
         };
         Some(PeerMetadata { category, tmdb_id: self.tmdb_id.filter(|id| *id != 0), year: self.year })
@@ -143,6 +143,7 @@ pub struct DiscoveredValorPeer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavItem {
     Home,
+    Music,
     Library,
     Playlists,
     Servers,
@@ -346,9 +347,7 @@ impl Default for SortChoice {
 pub struct LibraryFacets {
     pub genre: String,
     pub availability: String,
-    pub decade: String,
     pub runtime: String,
-    pub certification: String,
     pub watchlisted: String,
 }
 
@@ -588,6 +587,13 @@ pub struct ShellState {
     pub quit_at_end_of_playlist: bool,
     pub mini_bar_dismissed_fingerprint: Option<String>,
     pub context_menu: Option<FolderContextMenu>,
+    pub music_tab: usize,
+    pub music_grid: bool,
+    pub music_toolbar: bool,
+    pub music_play_all: bool,
+    pub music_inside_list: bool,
+    pub music_summary: String,
+    pub music_search: Vec<(String, String)>,
     pub search_query: String,
     pub search_focused: bool,
     pub request_search_focus: bool,
@@ -602,9 +608,6 @@ pub struct ShellState {
     pub library_tab: crate::view_models::LibraryTab,
     pub library_subview: LibrarySubView,
     pub favourites: HashSet<String>,
-    pub favourites_search: String,
-    pub favourites_dropdown_open: bool,
-    pub focus_favourites_search: bool,
     pub exclude_modal_root: Option<PathBuf>,
     pub exclude_modal_current: Option<PathBuf>,
     pub scan_modal_open: bool,
@@ -906,6 +909,13 @@ impl ShellState {
             quit_at_end_of_playlist: false,
             mini_bar_dismissed_fingerprint: None,
             context_menu: None,
+            music_tab: 0,
+            music_grid: true,
+            music_toolbar: false,
+            music_play_all: false,
+            music_inside_list: false,
+            music_summary: String::new(),
+            music_search: Vec::new(),
             search_query: String::new(),
             search_focused: false,
             request_search_focus: false,
@@ -920,9 +930,6 @@ impl ShellState {
             library_tab: crate::view_models::LibraryTab::Movies,
             library_subview: LibrarySubView::Category,
             favourites: HashSet::new(),
-            favourites_search: String::new(),
-            favourites_dropdown_open: false,
-            focus_favourites_search: false,
             exclude_modal_root: None,
             exclude_modal_current: None,
             scan_modal_open: false,
@@ -1045,6 +1052,7 @@ impl ShellState {
     }
 
     pub fn bump_data_revision(&mut self) {
+        self.history_ui.cached_snapshot = None;
         self.data_revision = self.data_revision.wrapping_add(1);
     }
 
@@ -1379,6 +1387,7 @@ impl ShellState {
         }
         let mut active: Vec<valor_core::models::MediaItem> = items
             .iter()
+            .filter(|i| valor_core::path_utils::audio_mime(i.file_path.as_ref()).is_none())
             .filter(|i| self.is_item_visible(i))
             .cloned()
             .collect();
@@ -1392,6 +1401,7 @@ impl ShellState {
             let local_fps: std::collections::HashSet<String> =
                 active.iter().map(|i| i.fingerprint.clone()).collect();
             for r in &self.all_remote_items {
+                if r.kind == "music" { continue; }
                 let fp = if r.fingerprint.is_empty() {
                     r.stream_url.clone()
                 } else {
@@ -1428,7 +1438,12 @@ impl ShellState {
         // so the builders' classifier sees them too. Previously this
         // passed an empty map, so a matched movie with a clean filename
         // stayed in Videos until a rescan happened to rewrite its row.
-        let overrides = self.tmdb_overrides.clone();
+        let mut overrides = self.tmdb_overrides.clone();
+        // The host has already applied its matches. A stale local title-only
+        // match must not turn a peer episode into a movie.
+        for item in active.iter().filter(|item| item.peer_metadata.is_some()) {
+            overrides.remove(&item.fingerprint);
+        }
         for it in active.iter_mut() {
             if let Some(ov) = overrides.get(&it.fingerprint) {
                 crate::view_models::accept_override_locally(it, ov);
