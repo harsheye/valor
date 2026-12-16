@@ -24,6 +24,19 @@ Valor is a **100% native Rust** media player — no Electron, no Tauri, no WebVi
 
 > **Status:** Valor is in active development (v1.0.0). Expect rough edges, and contributions and bug reports are very welcome.
 
+## 🖼️ Screenshots
+
+<table>
+  <tr>
+    <td align="center"><strong>Default Theme</strong></td>
+    <td align="center"><strong>Netflix Theme</strong></td>
+  </tr>
+  <tr>
+    <td><img src="docs/screenshots/theme-default.png" alt="Valor Default Theme"></td>
+    <td><img src="docs/screenshots/theme-netflix.png" alt="Valor Netflix Theme"></td>
+  </tr>
+</table>
+
 ## ✨ Features
 
 ### 📚 Library & metadata
@@ -44,20 +57,24 @@ Valor is a **100% native Rust** media player — no Electron, no Tauri, no WebVi
 - **Magnet links** — paste a `magnet:` link and stream it in-player via a local aria2 daemon (optional dependency, fails gracefully if absent).
 - **Single-instance behaviour** — launching Valor again (or opening a file with it) forwards playback to the running instance instead of opening a second window. Files can also be opened by drag-and-drop.
 
+### 🎵 Music player
+- **Dedicated Music view** — browse local audio files and remote Valor Share music tracks across **Tracks**, **Favourites**, **Queue**, and **Playlists** tabs.
+- **Lossless & compressed formats** — plays `MP3`, `FLAC`, `WAV`, `OGG` / `Opus`, `M4A` / `ALAC`, `AAC`, and `M4B` on a dedicated `libmpv` audio pipeline (with optional `AAC` transcoding for remote server tracks).
+- **10-band equalizer & presets** — switch between **Flat**, **Bass**, **Vocals**, and **Bright**, or dial in custom band gains (`-12 dB` to `+12 dB`) saved persistently.
+- **Artwork, credits, lyrics & stats** — automatic cover-art loading, track credits and lyrics lookup, favourites, custom playlists, repeat/shuffle controls, and play-count / listening-time tracking.
+
 ### 📺 Casting & sharing
 - **Cast to your TV** — discover DLNA, Chromecast, Roku and AirPlay devices on your LAN, or add a device manually by IP.
 - **Direct Play, Remux, or HLS transcode** — Valor probes the source and the target and picks the cheapest route that works. HDR is passed through untouched to HDR-capable screens and tone-mapped to SDR only when the target needs it.
-- **Valor Share** — turn your PC into a personal streaming server (default port `9472`, auto-discovered on the LAN). Share your whole library or a single folder with optional username/password rules, expiry windows, and one-play-only links.
+- **SyncPlay (Watch Together)** — create rooms and send peer invites to keep playback synchronized across connected Valor instances.
 
-### 🗄️ Servers & integrations (all optional, configured in Settings)
-- **Jellyfin / Emby and Plex** — connect a media server and browse/play its libraries alongside your local files.
-- **Valor Peers** — other Valor installs discovered on your network via Valor Share.
-- **Metadata** — TMDB (and OMDB) for posters, overviews, and series info.
-- **Subtitles** — OpenSubtitles lookup with hash matching and auto-download.
-- **Trakt.tv** — scrobbling and watch-history/rating sync.
-- **TheIntroDB v4 and IntroDB** — keyless timestamps for intros, recaps, previews, credits and post-credits scenes. See [timestamp and network folder setup](docs/CONNECTED_SERVICES.md).
-- **Network folders** via existing mounts or configured rclone profiles for SFTP, FTP/FTPS, SMB and WebDAV. See the [remote playback optimization plan](docs/REMOTE_PLAYBACK_PLAN.md) for performance work.
-- **Discord Rich Presence.**
+### 🗄️ Valor Share server & integrations
+- **Built-in Valor Share media server** — host your local library over your LAN (default HTTP port `9472`, UDP multicast/broadcast discovery on port `9473`) with an X25519/ECDH + AEAD encrypted handshake and token authentication.
+- **Granular access rules** — share your whole library or individual folders with optional username/password credentials, expiry windows, and one-play-only links.
+- **Adaptive server streaming** — serves Direct Play HTTP byte-range streams or cached multi-quality **HLS** transcodes (with automatic hardware-to-`libx264` fallback), plus `AAC` audio streaming.
+- **Background tray hosting** — enable *Run in background* (and optional *Launch at login*) so Valor Share stays online in the system tray / menu bar even after closing the window.
+- **External servers & mounts** — connect **Jellyfin / Emby**, **Plex**, other **Valor Peers** on the LAN, or remote **SFTP / FTP / FTPS / SMB / WebDAV** folders via existing mounts or configured `rclone` profiles. See the [remote playback optimization plan](docs/REMOTE_PLAYBACK_PLAN.md).
+- **Optional metadata & services** — **TMDB** (and **OMDB**) for posters and series info, **OpenSubtitles** hash-matched subtitles, **Trakt.tv** scrobbling/ratings sync, **TheIntroDB v4 / IntroDB** skip timestamps (see [timestamp and network folder setup](docs/CONNECTED_SERVICES.md)), and **Discord Rich Presence**.
 
 ### 🎨 Skins & themes
 - **Player skins** — switch the whole player chrome between **Default**, **Cinema** (streaming-style), and **VLC Classic** without interrupting playback; a broken skin safely falls back to the default.
