@@ -37,6 +37,7 @@ use valor_ui::{
 };
 
 enum ScanUiEvent {
+    Changed(PathBuf),
     Progress(PathBuf, ScanProgress),
     Finished(PathBuf, Result<ScanProgress, String>),
 }
@@ -92,6 +93,8 @@ pub struct ValorShellApp {
     scan_tx: Sender<ScanUiEvent>,
     scan_rx: Receiver<ScanUiEvent>,
     scanning: HashSet<PathBuf>,
+    watches: HashMap<PathBuf, Result<valor_library::watcher::RootWatch, std::time::Instant>>,
+    pending_scans: HashSet<PathBuf>,
     textures: valor_ui::LruTextureCache,
     playback_started_at: chrono::DateTime<chrono::Utc>,
     last_scan_refresh: std::time::Instant,
@@ -420,7 +423,7 @@ enum ServerWorkerMsg {
         title: String,
         error: String,
     },
-    Error(String),
+    Error { server_id: String, error: String },
 }
 
 struct BookmarkSyncResult {
@@ -573,6 +576,8 @@ impl ValorShellApp {
             scan_tx,
             scan_rx,
             scanning: HashSet::new(),
+            watches: HashMap::new(),
+            pending_scans: HashSet::new(),
             textures: valor_ui::LruTextureCache::new(),
             playback_started_at: chrono::Utc::now(),
             last_scan_refresh: std::time::Instant::now(),
@@ -646,9 +651,6 @@ impl ValorShellApp {
         app.sync_rx = sync_rx;
         let _ = app.player.ensure_render_context();
         spawn_background_thumbnailer(&app.items, &app.state.excluded_paths, app.state.video_metadata.clone());
-        for folder in app.folders.clone() {
-            app.start_scan(folder);
-        }
         for item in &app.items {
             let key = format!("tmdb-details/{}", item.fingerprint);
             if let Ok(Some(raw)) = app.db.get_kv(&key) {
@@ -1019,9 +1021,6 @@ impl ValorShellApp {
             } else if self.db.add_folder_path(&path).is_ok() {
                 self.folders.push(path.clone());
                 self.state.add_folder(path);
-                if let Some(root) = self.folders.last().cloned() {
-                    self.start_scan(root);
-                }
             }
         }
     }
@@ -1694,8 +1693,34 @@ impl ValorShellApp {
     }
 
     fn process_library_scans(&mut self, ctx: &egui::Context) {
+        for root in &self.folders {
+            match self.watches.get(root) {
+                Some(Ok(_)) => continue,
+                Some(Err(retry)) if *retry > std::time::Instant::now() => continue,
+                _ => {}
+            }
+            let tx = self.scan_tx.clone();
+            let wake = ctx.clone();
+            let path = root.clone();
+            match valor_library::watcher::RootWatch::start(root.clone(), move || {
+                let _ = tx.send(ScanUiEvent::Changed(path.clone()));
+                wake.request_repaint();
+            }) {
+                Ok(watch) => { self.watches.insert(root.clone(), Ok(watch)); }
+                Err(error) => {
+                    tracing::warn!(%error, "Cannot start folder watcher");
+                    let delay = std::time::Duration::from_secs(30);
+                    self.watches.insert(root.clone(), Err(std::time::Instant::now() + delay));
+                    ctx.request_repaint_after(delay);
+                    self.pending_scans.insert(root.clone());
+                }
+            }
+        }
         while let Ok(event) = self.scan_rx.try_recv() {
             match event {
+                ScanUiEvent::Changed(path) => {
+                    self.pending_scans.insert(path);
+                }
                 ScanUiEvent::Progress(path, progress) => {
                     self.state.scan_status.insert(
                         path,
@@ -1740,6 +1765,17 @@ impl ValorShellApp {
             }
             ctx.request_repaint();
         }
+        for path in std::mem::take(&mut self.pending_scans) {
+            if !self.folders.contains(&path) { continue; }
+            if self.scanning.contains(&path) {
+                self.pending_scans.insert(path);
+            } else {
+                self.start_scan(path);
+            }
+        }
+        if !self.scanning.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
     }
 
     fn process_peer_updates(&mut self) {
@@ -1756,6 +1792,7 @@ impl ValorShellApp {
             match msg {
                 ServerWorkerMsg::Polled { .. } => unreachable!(),
                 ServerWorkerMsg::Delta { server_id, items, removed } => {
+                    self.state.set_server_connected(&server_id, true);
                     if items.is_empty() && removed.is_empty() { continue; }
                     spawn_remote_thumbnail_cache(&items);
                     let active = self.state.active_server_id.as_ref() == Some(&server_id);
@@ -1819,7 +1856,7 @@ impl ValorShellApp {
                     // rewrite settings N times — cache once per reply,
                     // settle flags only when the batch finishes.
                     let _ = self.state.settings.save();
-                    self.state.bump_data_revision();
+                    self.state.set_server_connected(&server.id, true);
                     spawn_remote_thumbnail_cache(&items);
                     if !sync_all {
                         self.state.active_server_id = Some(server.id.clone());
@@ -1904,6 +1941,7 @@ impl ValorShellApp {
                     lib_id,
                     items,
                 } => {
+                    self.state.set_server_connected(&server_id, true);
                     self.state
                         .all_remote_items
                         .retain(|r| !(r.server_id == server_id && (lib_id.is_empty() || r.lib_id == lib_id)));
@@ -1917,7 +1955,8 @@ impl ValorShellApp {
                     self.state.network_syncing_all = false;
                     self.state.network_syncing_server_id = None;
                 }
-                ServerWorkerMsg::Error(err) => {
+                ServerWorkerMsg::Error { server_id, error: err } => {
+                    self.state.set_server_connected(&server_id, false);
                     self.state.network_connecting_server = false;
                     self.state.network_syncing_all = false;
                     self.state.network_syncing_server_id = None;
@@ -3687,7 +3726,7 @@ impl eframe::App for ValorShellApp {
         }
         if self.state.search_focused || self.state.active_popup == Some(valor_ui::shell_state::ActivePopupMenu::SmallSearch)
             || (!self.state.search_query.is_empty() && !self.state.search_dropdown_dismissed) {
-            self.state.music_search = self.music.search_entries(&self.items, &self.state.all_remote_items);
+            self.state.music_search = self.music.search_entries(&self.items, &self.state);
         } else {
             self.state.music_search.clear();
         }
@@ -3777,6 +3816,8 @@ impl eframe::App for ValorShellApp {
                         if ui.button("Remove").clicked() {
                             match self.db.remove_folder_from_library(&path) {
                                 Ok(()) => {
+                                    self.watches.remove(&path);
+                                    self.pending_scans.remove(&path);
                                     self.folders.retain(|folder| folder != &path);
                                     self.state.remove_folder(&path);
                                     self.refresh_library_data();
@@ -3969,7 +4010,7 @@ impl eframe::App for ValorShellApp {
                     self.state.close_popup();
                     self.state.search_focused=false;
                     self.state.search_dropdown_dismissed=true;
-                    if self.music.play_search(&path, &self.items, &self.state.all_remote_items) {
+                    if self.music.play_search(&path, &self.items, &self.state) {
                         return;
                     }
                 }
@@ -4575,12 +4616,13 @@ impl eframe::App for ValorShellApp {
                         srv.device_id = previous.device_id;
                         srv.auto_sync = previous.auto_sync;
                     }
+                    let server_id = srv.id.clone();
                     match connect_and_browse_server(srv, &pass, false) {
                         Ok(msg) => {
                             let _ = tx.send(msg);
                         }
                         Err(e) => {
-                            let _ = tx.send(ServerWorkerMsg::Error(e));
+                            let _ = tx.send(ServerWorkerMsg::Error { server_id, error: e });
                         }
                     }
                 });
@@ -4598,12 +4640,13 @@ impl eframe::App for ValorShellApp {
                     let tx = self.server_tx.clone();
                     std::thread::spawn(move || {
                     let pass = srv.password.clone();
+                    let server_id = srv.id.clone();
                     match connect_and_browse_server(srv, &pass, false) {
                             Ok(msg) => {
                                 let _ = tx.send(msg);
                             }
                             Err(e) => {
-                                let _ = tx.send(ServerWorkerMsg::Error(e));
+                                let _ = tx.send(ServerWorkerMsg::Error { server_id, error: e });
                             }
                         }
                     });
@@ -4630,13 +4673,16 @@ impl eframe::App for ValorShellApp {
                                 });
                             }
                             Err(e) => {
-                                let _ = tx.send(ServerWorkerMsg::Error(e));
+                                let _ = tx.send(ServerWorkerMsg::Error { server_id, error: e });
                             }
                         }
                     });
                 }
             }
             ShellAction::DeleteServer(srv_id) => {
+                self.state.set_server_connected(&srv_id, false);
+                self.state.all_remote_items.retain(|r| r.server_id != srv_id);
+                self.lan.cache(&self.state.all_remote_items);
                 self.state
                     .settings
                     .media_servers
@@ -4780,8 +4826,7 @@ impl eframe::App for ValorShellApp {
                             return;
                         }
                         self.folders.push(path.clone());
-                        self.state.add_folder(path.clone());
-                        self.start_scan(path);
+                        self.state.add_folder(path);
                     } else if !self.items.iter().any(|item| !item.is_missing &&
                         path_is_within(std::path::Path::new(&item.file_path), &path)) {
                         self.start_scan(path);

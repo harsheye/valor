@@ -250,3 +250,101 @@ impl ActiveWatcher {
         }
     }
 }
+
+/// Coalesce filesystem changes into requests for the regular incremental
+/// scanner. It owns exclusions, metadata, deduplication and audio detection.
+pub struct RootWatch {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wake: std::sync::mpsc::SyncSender<()>,
+}
+
+impl Drop for RootWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.wake.try_send(());
+    }
+}
+
+impl RootWatch {
+    pub fn start(root: PathBuf, changed: impl Fn() + Send + 'static) -> std::io::Result<Self> {
+        use std::sync::{atomic::{AtomicBool, Ordering}, mpsc::sync_channel, Arc};
+        let stop = Arc::new(AtomicBool::new(false));
+        let (wake, rx) = sync_channel(1);
+        let handle = Self { stop: stop.clone(), wake: wake.clone() };
+        std::thread::Builder::new().name("valor-folder-watch".into()).spawn(move || {
+            let mut initial = true;
+            while !stop.load(Ordering::Acquire) {
+                let tx = wake.clone();
+                let watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+                    let relevant = match event {
+                        Err(_) => true,
+                        Ok(e) if e.need_rescan() => true,
+                        Ok(e) if matches!(e.kind, EventKind::Access(_)) => false,
+                        Ok(e) => e.paths.iter().any(|p| is_media_file(p) || p.is_dir()
+                            || matches!(e.kind, EventKind::Remove(notify::event::RemoveKind::Folder))),
+                    };
+                    if relevant {
+                        let _ = tx.try_send(());
+                    }
+                }).and_then(|mut watcher| {
+                    watcher.watch(&root, RecursiveMode::Recursive)?;
+                    Ok(watcher)
+                });
+                // Register before asking for the first scan so a file arriving
+                // during enumeration always schedules a follow-up pass.
+                if initial || root.is_dir() {
+                    changed();
+                    initial = false;
+                }
+                if watcher.is_err() {
+                    // Unmounted drive or a filesystem without native events.
+                    let _ = rx.recv_timeout(Duration::from_secs(30));
+                    continue;
+                }
+                while !stop.load(Ordering::Acquire) {
+                    if rx.recv_timeout(Duration::from_secs(30)).is_err() {
+                        if !root.is_dir() {
+                            changed();
+                            break;
+                        }
+                        continue;
+                    }
+                    while !stop.load(Ordering::Acquire)
+                        && rx.recv_timeout(Duration::from_millis(1200)).is_ok() {}
+                    if stop.load(Ordering::Acquire) { return; }
+                    changed();
+                    if !root.is_dir() { break; }
+                }
+            }
+        })?;
+        Ok(handle)
+    }
+}
+
+#[test]
+fn watched_root_picks_up_nested_audio_and_renamed_video() {
+    use crate::scanner::{scan_directory, MIN_MEDIA_SIZE_BYTES};
+    use std::sync::{atomic::AtomicBool, Arc};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db = Database::in_memory().unwrap();
+    let (tx, rx) = channel();
+    let _watch = RootWatch::start(root.clone(), move || { let _ = tx.send(()); }).unwrap();
+    let scan = || {
+        rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        scan_directory(&root, &db, Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)), |_| {}).unwrap();
+        db.get_all_items().unwrap()
+    };
+    assert!(scan().is_empty());
+    let sub = root.join("Season 1");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("Song.mp3"), b"test audio").unwrap();
+    assert_eq!(scan().len(), 1);
+    let part = sub.join("incoming.part");
+    fs::File::create(&part).unwrap().set_len(MIN_MEDIA_SIZE_BYTES + 1).unwrap();
+    fs::rename(part, sub.join("Vigilante.S01E02.mkv")).unwrap();
+    let items = scan();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|i| i.episode_number == Some(2)));
+}

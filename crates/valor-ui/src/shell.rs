@@ -4751,11 +4751,7 @@ impl<'a> ShellRenderer<'a> {
                 .unwrap_or(false)
                 || (state.selected_nav == NavItem::Library
                     && state.library_subview == crate::shell_state::LibrarySubView::Folders);
-            let use_this_pc_explorer = (state.selected_folder.is_none()
-                && this_pc_main_view
-                && (!gallery_items.is_empty() || !state.root_folders.is_empty()
-                    || !state.settings.media_servers.is_empty()))
-                || state.selected_folder.is_some();
+            let use_this_pc_explorer = this_pc_main_view || state.selected_folder.is_some();
 
             if gallery_items.is_empty() && !use_this_pc_explorer {
                 return self.empty_library(ui,rect.center(),state.root_folders.is_empty());
@@ -7571,8 +7567,7 @@ impl<'a> ShellRenderer<'a> {
                     };
                     let remote_matches: Vec<(&crate::shell_state::ServerMediaItem, MediaItem)> =
                         state
-                            .all_remote_items
-                            .iter()
+                            .connected_items()
                             .filter(|r| {
                                 r.server_id == srv_id
                                     && maybe_lib_id.as_ref().is_none_or(|lid| r.folder_remainder(lid).is_some())
@@ -7662,7 +7657,7 @@ impl<'a> ShellRenderer<'a> {
                 for srv in &state.settings.media_servers {
                     let mut kids = Vec::new();
                     let mut bytes = 0u64;
-                    for r in &state.all_remote_items {
+                    for r in state.connected_items() {
                         if r.server_id == srv.id {
                             bytes = bytes.saturating_add(r.size_bytes);
                             kids.push(MediaItem {
@@ -8574,6 +8569,9 @@ impl<'a> ShellRenderer<'a> {
                             let w = state.this_pc_col_widths;
 
 
+                            if state.selected_folder.is_none() && crate::video_grid::add_folder_row(ui, total_table_w, &self.tokens) {
+                                action = ShellAction::AddFolderPicker;
+                            }
                             for fc in folder_cards.iter() {
                                 let f_name = &fc.name;
                                 let f_path = &fc.path;
@@ -8768,6 +8766,9 @@ impl<'a> ShellRenderer<'a> {
                             egui::Frame::new()
                                 .inner_margin(8.0)
                                 .show(ui, |ui| {
+                                    if state.selected_folder.is_none() && crate::video_grid::add_folder_row(ui, left_w - 20., &self.tokens) {
+                                        action = ShellAction::AddFolderPicker;
+                                    }
                                     for fc in folder_cards.iter() {
                                         let f_name = &fc.name;
                                         let f_path = &fc.path;
@@ -8823,7 +8824,7 @@ impl<'a> ShellRenderer<'a> {
                                             state.this_pc_column_selected = Some(f_path.clone());
                                         }
                                     }
-                                    if folder_cards.is_empty() {
+                                    if folder_cards.is_empty() && state.selected_folder.is_some() {
                                         ui.label(egui::RichText::new("No subfolders").size(12.5).color(self.tokens.text_secondary));
                                     }
                                 });
@@ -8890,16 +8891,32 @@ impl<'a> ShellRenderer<'a> {
 
                 let large = state.this_pc_view == crate::shell_state::ThisPcViewMode::Tiles;
                 let width = ui.available_width();
-                    let target = if large {230.} else {158.};
-                    let (cols,cell,h) = crate::video_grid::pc_grid(width,target);
-                    let icon = h*0.63;
-                    for row in folder_cards.chunks(cols) {
-                        let (_, strip) = ui.allocate_space(vec2(width, h+54.));
+                let target = if large { 230. } else { 158. };
+                let (cols, cell, h) = crate::video_grid::pc_grid(width, target);
+                let icon = h * 0.63;
+                let offset = usize::from(state.selected_folder.is_none());
+                let count = folder_cards.len() + offset;
+                for start in (0..count).step_by(cols) {
+                    let (_, strip) = ui.allocate_space(vec2(width, h + 54.));
                     if !ui.is_rect_visible(strip) { continue; }
-                    for (col, folder) in row.iter().enumerate() {
-                            let r = Rect::from_min_size(strip.min + vec2(col as f32 * (cell + 8.), 0.), vec2(cell,h+46.));
-                            let face = Rect::from_min_size(r.min,vec2(cell,h));
-                            ui.painter().rect_filled(face, 8, self.tokens.card_fill);
+                    for col in 0..cols.min(count - start) {
+                        let r = Rect::from_min_size(strip.min + vec2(col as f32 * (cell + 8.), 0.), vec2(cell, h + 46.));
+                        let face = Rect::from_min_size(r.min, vec2(cell, h));
+                        ui.painter().rect_filled(face, 8, self.tokens.card_fill);
+                        let Some(index) = (start + col).checked_sub(offset) else {
+                            let resp = ui.interact(r, ui.scope_id().with("pc_add_folder"), Sense::click())
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text("Add a folder to the library");
+                            if resp.hovered() || resp.has_focus() {
+                                ui.painter().rect_filled(r, 7, self.tokens.hover_fill);
+                            }
+                            crate::video_grid::add_folder_icon(ui, Rect::from_center_size(face.center(), vec2(icon, icon)));
+                            ui.painter().text(Pos2::new(r.left()+3., face.bottom()+7.), Align2::LEFT_TOP,
+                                "Add folder", FontId::proportional(13.), self.tokens.text_primary);
+                            if resp.clicked() { action = ShellAction::AddFolderPicker; }
+                            continue;
+                        };
+                        let folder = &folder_cards[index];
                         let resp = ui.interact(r, ui.scope_id().with(("pc_folder", &folder.path)), Sense::click())
                             .on_hover_text(format!("{}\n{} videos · {}", folder.name, folder.kids.len(), format_file_size(folder.bytes)));
                         if resp.hovered() || resp.has_focus() {
@@ -10594,6 +10611,50 @@ mod redesign_tests {
     }
 
     #[test]
+    fn this_pc_add_folder_opens_picker_before_sorted_folders() {
+        use crate::shell_state::ThisPcViewMode::*;
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        for mode in [Tiles, Icons, Columns, Details] {
+            let ctx = egui::Context::default();
+            let mut state = ShellState::new();
+            state.this_pc_view = mode;
+            state.add_folder(PathBuf::from("/media/Albums"));
+            let mut textures = crate::texture_cache::LruTextureCache::new();
+            let mut frame = |events| {
+                let mut action = ShellAction::None;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 700.))),
+                    events,
+                    ..Default::default()
+                }, |ui| {
+                    action = renderer.render_this_pc_folder_page(
+                        ui, &mut state, &[], &Default::default(), &mut textures);
+                });
+                out.textures_delta.clear();
+                let labels = out.shapes.into_iter().filter_map(|shape| {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                    } else { None }
+                }).collect::<std::collections::HashMap<_,_>>();
+                (action, labels)
+            };
+            let (_, labels) = frame(vec![]);
+            let pos = labels["Add folder"];
+            let folder = labels["Albums"];
+            assert!(pos.x < folder.x || pos.y < folder.y);
+            for pressed in [true, false] {
+                let (action, _) = frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default()
+                }]);
+                if !pressed { assert!(matches!(action, ShellAction::AddFolderPicker)); }
+            }
+            assert_eq!(state.folder_cache.folder_cards.len(), 1);
+        }
+    }
+
+    #[test]
     fn details_rows_start_under_header() {
         let mut state = ShellState::new();
         state.settings.skin_id = "amber-dark".into();
@@ -10622,13 +10683,14 @@ mod redesign_tests {
             for shape in out.shapes {
                 if let egui::Shape::Text(t) = shape.shape {
                     if t.galley.text() == "Date modified" { header = Some(t.pos.y); }
-                    if matches!(t.galley.text(), "File folder" | "Video") && shape.clip_rect.contains(t.pos) {
+                    if t.galley.text() == "Add folder" && shape.clip_rect.contains(t.pos) {
                         first_entry.get_or_insert(t.pos.y);
                     }
                     if t.galley.text().starts_with("Row") && shape.clip_rect.contains(t.pos) { rows.push(t.pos.y); }
                 }
             }
             assert!(rows.len() >= 12, "{rows:?}");
+            assert!((rows[0] - first_entry.unwrap() - 33.).abs() < 2.);
             assert!((0.0..50.0).contains(&(first_entry.unwrap() - header.unwrap())), "{header:?} {first_entry:?} {rows:?}");
         }
     }
@@ -11723,6 +11785,7 @@ mod redesign_tests {
             auto_sync: true,
             last_seen_at: 0,
         });
+        state.set_server_connected("srv1", true);
         state.all_remote_items.push(crate::shell_state::ServerMediaItem {
             id: "e1".into(),
             server_id: "srv1".into(),

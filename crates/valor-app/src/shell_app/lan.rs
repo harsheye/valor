@@ -568,6 +568,7 @@ impl ValorShellApp {
                     self.state.active_server_lib_id=None;
                 }
                 self.state.server_status = Some(format!("{}: {err}",server.name));
+                self.state.set_server_connected(&id, false);
                 self.state.bump_data_revision();
                 let _ = self.state.settings.save();
                 return None;
@@ -576,6 +577,7 @@ impl ValorShellApp {
                 self.lan.next_scan = self.lan.scan_floor.max(now);
             }
             self.state.server_status = Some(format!("{}: {err}", server.name));
+            self.state.set_server_connected(&id, false);
             tracing::debug!(
                 failures = peer.failures,
                 "Server poll failed, retry scheduled"
@@ -744,6 +746,16 @@ mod tests {
         assert_eq!((old.season_number,old.episode_number),(Some(3),Some(9)));
         assert!(items.iter().any(|it| it.fingerprint=="audio" && it.kind=="music"));
         client.all_remote_items = items;
+        client.ensure_library_models(&[], &HashMap::new());
+        assert!(client.library_cache.active_items.is_empty());
+        client.set_server_connected(&config.id, true);
+        client.ensure_library_models(&[], &HashMap::new());
+        assert!(!client.library_cache.active_items.is_empty());
+        client.set_server_connected(&config.id, false);
+        client.set_server_connected("unrelated", true);
+        client.ensure_library_models(&[], &HashMap::new());
+        assert!(client.library_cache.active_items.is_empty());
+        client.set_server_connected(&config.id, true);
         client.ensure_library_models(&[], &HashMap::new());
         let cache = &client.library_cache;
         assert_eq!((cache.movies.len(), cache.series.len(), cache.other_videos.len()), (1, 2, 1));

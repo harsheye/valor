@@ -169,7 +169,19 @@ pub fn parse_media_filename(file_path: &str) -> ParsedFilename {
         }
     }
 
-    let clean = clean_without_group.replace(['.', '_'], " ");
+    // A release site can be glued to the show name. Strip domain tags
+    // before normalizing dots, keeping bracketed titles such as [REC].
+    let mut name = clean_without_group.as_str();
+    while let Some((tag, rest)) = name.strip_prefix('[').and_then(|s| s.split_once(']')) {
+        let rest = rest.trim_start_matches([' ', '.', '_', '-']);
+        if !tag.contains('.') || tag.contains(char::is_whitespace) || rest.is_empty()
+            || RE_TV.find(rest).is_some_and(|m| m.start() == 0)
+        {
+            break;
+        }
+        name = rest;
+    }
+    let clean = name.replace(['.', '_'], " ");
 
     let resolution = extract_resolution(&clean);
     let source = extract_source(&clean);
@@ -513,6 +525,17 @@ fn extract_audio_codec(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_site_is_not_part_of_the_series_name() {
+        for ep in 1..=2 {
+            let parsed = parse_media_filename(&format!(
+                "[MkvDrama.Org]Vigilante.S01E{ep:02}.2023.1080p.DSNP.WEB-DL.DDP5.1.H264-APEX.mkv"
+            ));
+            assert_eq!(parsed.title, "Vigilante");
+            assert_eq!((parsed.season, parsed.episode), (Some(1), Some(ep)));
+        }
+    }
 
     #[test]
     fn test_100_filename_release_patterns() {

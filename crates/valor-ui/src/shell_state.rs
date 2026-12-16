@@ -698,6 +698,8 @@ pub struct ShellState {
     pub active_server_lib_id: Option<String>,
     pub server_items: Vec<ServerMediaItem>,
     pub all_remote_items: Vec<ServerMediaItem>,
+    // Never persist reachability. Cached catalogs need a successful sync this session.
+    connected_server_ids: HashSet<String>,
     pub discovered_valor_peers: Vec<DiscoveredValorPeer>,
     pub server_status: Option<String>,
     pub server_form_kind: String,
@@ -1005,6 +1007,7 @@ impl ShellState {
             active_server_lib_id: None,
             server_items: Vec::new(),
             all_remote_items: Vec::new(),
+            connected_server_ids: HashSet::new(),
             discovered_valor_peers: Vec::new(),
             server_status: None,
             server_form_kind: "valor".to_string(),
@@ -1378,6 +1381,21 @@ impl ShellState {
         });
     }
 
+    pub fn set_server_connected(&mut self, id: &str, connected: bool) {
+        let changed = if connected {
+            self.connected_server_ids.insert(id.to_owned())
+        } else {
+            self.connected_server_ids.remove(id)
+        };
+        if changed {
+            self.bump_data_revision();
+        }
+    }
+
+    pub fn connected_items(&self) -> impl Iterator<Item = &ServerMediaItem> {
+        self.all_remote_items.iter().filter(|r| self.connected_server_ids.contains(&r.server_id))
+    }
+
     pub fn ensure_library_models(
         &mut self,
         items: &[valor_core::models::MediaItem],
@@ -1410,7 +1428,7 @@ impl ShellState {
         {
             let local_fps: std::collections::HashSet<String> =
                 active.iter().map(|i| i.fingerprint.clone()).collect();
-            for r in &self.all_remote_items {
+            for r in self.connected_items() {
                 if r.kind == "music" { continue; }
                 let fp = if r.fingerprint.is_empty() {
                     r.stream_url.clone()

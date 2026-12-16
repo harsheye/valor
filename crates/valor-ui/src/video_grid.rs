@@ -249,3 +249,24 @@ pub(crate) fn folder_icon(ui: &Ui, rect: Rect) {
         Color32::from_rgb(246, 199, 82),
     );
 }
+
+pub(crate) fn add_folder_icon(ui: &Ui, rect: Rect) {
+    folder_icon(ui, rect);
+    let center = rect.center() + vec2(0., 0.16 * rect.height());
+    let radius = rect.width() * 0.15;
+    let stroke = egui::Stroke::new((rect.width() * 0.05).max(1.4), egui::Color32::from_rgb(91, 55, 4));
+    for delta in [vec2(radius, 0.), vec2(0., radius)] {
+        ui.painter().line_segment([center - delta, center + delta], stroke);
+    }
+}
+
+pub(crate) fn add_folder_row(ui: &mut Ui, width: f32, tokens: &ShellTokens) -> bool {
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 32.), egui::Sense::click());
+    if resp.hovered() || resp.has_focus() {
+        ui.painter().rect_filled(r, 6, tokens.hover_fill);
+    }
+    add_folder_icon(ui, Rect::from_center_size(egui::pos2(r.left()+15., r.center().y), vec2(16., 16.)));
+    ui.painter().text(egui::pos2(r.left()+30., r.center().y), egui::Align2::LEFT_CENTER,
+        "Add folder", egui::FontId::proportional(13.), tokens.text_primary);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}

@@ -209,7 +209,10 @@ pub fn clean_episode_title_fallback(file_path: &str, ep_num: u32) -> String {
         .trim_matches(|c: char| c == '-' || c == '·' || c.is_whitespace())
         .to_string();
 
-    if cleaned.is_empty() {
+    let year_only = after_marker != stem
+        && cleaned.trim_matches(['(', ')', '[', ']']).parse::<u16>()
+            .is_ok_and(|year| (1900..=2099).contains(&year));
+    if cleaned.is_empty() || year_only {
         format!("Episode {ep_num}")
     } else {
         cleaned
@@ -341,6 +344,10 @@ mod tests {
 
     #[test]
     fn falls_back_to_episode_number_when_no_ep_title() {
+        assert_eq!(
+            clean_episode_title_fallback("[MkvDrama.Org]Vigilante.S01E01.2023.1080p.DSNP.WEB-DL.DDP5.1.H264-APEX.mkv", 1),
+            "Episode 1"
+        );
         let title = clean_episode_title_fallback("Trinity.S01E04.1080p.WEBRip.x264.mp4", 4);
         assert_eq!(title, "Episode 4");
     }

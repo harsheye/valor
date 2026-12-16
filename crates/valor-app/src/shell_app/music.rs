@@ -519,9 +519,9 @@ impl Music {
         &mut self,
         path: &Path,
         items: &[MediaItem],
-        remote: &[ServerMediaItem],
+        state: &valor_ui::shell_state::ShellState,
     ) -> bool {
-        let songs = self.catalog(items, remote);
+        let songs = self.catalog(items, state);
         let Some(index) = songs.iter().position(|song| Path::new(&song.path) == path) else {
             return false;
         };
@@ -956,21 +956,20 @@ impl Music {
         }
     }
 
-    fn catalog(&self, items: &[MediaItem], remote: &[ServerMediaItem]) -> Vec<Song> {
+    fn catalog(&self, items: &[MediaItem], state: &valor_ui::shell_state::ShellState) -> Vec<Song> {
         let mut songs: Vec<_> = items
             .iter()
             .filter(|it| !it.is_missing && audio_mime(it.file_path.as_ref()).is_some())
             .map(|it| Song::local(it.file_path.as_ref()))
             .chain(
-                remote
-                    .iter()
+                state.connected_items()
                     .filter(|r| r.kind == "music")
                     .map(Song::remote),
             )
             .collect();
         let mut seen: std::collections::HashSet<_> = songs.iter().map(|s| s.key.clone()).collect();
         for song in &self.queue {
-            if seen.insert(song.key.clone()) {
+            if !song.key.starts_with("server:") && seen.insert(song.key.clone()) {
                 songs.push(song.clone())
             }
         }
@@ -990,9 +989,9 @@ impl Music {
     pub(super) fn search_entries(
         &self,
         items: &[MediaItem],
-        remote: &[ServerMediaItem],
+        state: &valor_ui::shell_state::ShellState,
     ) -> Vec<(String, String)> {
-        self.catalog(items, remote)
+        self.catalog(items, state)
             .into_iter()
             .map(|song| {
                 let artist = self
@@ -1070,7 +1069,7 @@ impl Music {
         } else {
             t.card_fill
         };
-        let mut songs = self.catalog(items, &state.all_remote_items);
+        let mut songs = self.catalog(items, state);
         let playlists = state.music_tab == 3 && !state.music_inside_list;
         let mut missing = 0;
         if state.music_tab == 3 && state.music_inside_list {
