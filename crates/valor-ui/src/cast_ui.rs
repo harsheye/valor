@@ -157,7 +157,7 @@ pub fn render_cast_picker_modal(
         0.0
     };
     let options_h = if state.cast_options_expanded {
-        if modal_w < 528. { 474. } else { 258. }
+        if modal_w < 528. { 480. } else { 278. }
     } else {
         0.0
     };
@@ -209,10 +209,11 @@ pub fn render_cast_picker_modal(
             // Accent wash along the top edge of the card (dark mode only).
             netflix_cast::surface(ui, modal_rect, tokens, cinema);
 
-            let inner = modal_rect.shrink(24.0);
+            let inner = modal_rect.shrink(if modal_h < desired_h { 14. } else { 24. });
             let mut body = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             body.set_clip_rect(inner);
             netflix_cast::header(&mut body, state, tokens, is_casting);
+            let scroll_key = ("cast_body",state.cast_filter_proto,state.cast_options_expanded);
             let content = |mut cui: &mut Ui| {
             // Keep custom-painted controls inside the scrolling viewport.
                 let clipped = cui.new_child(egui::UiBuilder::new().max_rect(cui.max_rect()));
@@ -632,8 +633,11 @@ pub fn render_cast_picker_modal(
                 }
             }
             };
-            egui::ScrollArea::vertical().id_salt("cast_body")
+            let _body = egui::ScrollArea::vertical().id_salt(scroll_key)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .auto_shrink([false,false]).show(&mut body,content);
+            #[cfg(test)]
+            ui.ctx().data_mut(|d| d.insert_temp(Id::new("cast_overflow"), _body.content_size.y - _body.inner_rect.height()));
 
         });
     if pending && !state.cast_modal_open {
@@ -644,6 +648,7 @@ pub fn render_cast_picker_modal(
 
 #[path = "netflix_cast.rs"]
 mod netflix_cast;
+pub(crate) use netflix_cast::options as cast_options;
 
 pub fn render_active_cast_bar(
     ui: &mut Ui,
@@ -988,10 +993,18 @@ mod tests {
             Some("Living Room TV"),
             CastProtocol::Chromecast,
         )];
-        let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let r = ui.ctx().content_rect();
-            render_cast_picker_modal(ui, r, &mut state, &tokens);
-        });
-        out2.textures_delta.clear();
+        state.settings.skin_id = "netflix".into();
+        for height in [600., 720., 900.] {
+            let mut out2 = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., height))),
+                ..Default::default()
+            }, |ui| {
+                let r = ui.ctx().content_rect();
+                render_cast_picker_modal(ui, r, &mut state, &tokens);
+            });
+            out2.textures_delta.clear();
+            let overflow = ctx.data(|d| d.get_temp::<f32>(Id::new("cast_overflow"))).unwrap();
+            assert!(overflow <= 1., "expanded cast panel overflows by {overflow} at {height}");
+        }
     }
 }

@@ -70,6 +70,9 @@ pub struct PlayerSnapshot {
     /// HLS-start) stream: client seeks must reopen at the target time
     /// instead of mpv-seeking a pipe.
     pub server_started_stream: bool,
+    /// Network input is opening or only permits sequential reads.
+    #[serde(default)]
+    pub seek_blocked: bool,
     /// Bandwidth estimate for `auto` quality (kbps); 0 = unknown.
     pub measured_bw_kbps: u32,
     #[serde(default)]

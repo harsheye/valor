@@ -2386,9 +2386,9 @@ impl<'a> ShellRenderer<'a> {
             let rail_items: [(&str, &str, bool, f32); 7] = [
                 ("search", "Search", state.search_focused, mid-2.5*pitch),
                 ("home", "Home", !folders && state.selected_nav == NavItem::Home, mid-1.5*pitch),
-                ("computer", "This PC", folders && !history, mid-0.5*pitch),
-                ("nav.library", "Library", !folders && state.selected_nav == NavItem::Library, mid+0.5*pitch),
-                ("transport.audio", "Music", state.selected_nav == NavItem::Music, mid+1.5*pitch),
+                ("nav.library", "Library", !folders && state.selected_nav == NavItem::Library, mid-0.5*pitch),
+                ("transport.audio", "Music", state.selected_nav == NavItem::Music, mid+0.5*pitch),
+                ("computer", "This PC", folders && !history, mid+1.5*pitch),
                 ("globe", "Network", state.selected_nav == NavItem::Servers, mid+2.5*pitch),
                 ("settings", "Settings", state.settings_modal_open, rect.bottom()-36.0),
             ];
@@ -2428,7 +2428,6 @@ impl<'a> ShellRenderer<'a> {
                             state.request_search_focus = true;
                             state.toggle_popup(ActivePopupMenu::SmallSearch);
                         }
-                        "transport.audio" => return ShellAction::SelectNav(NavItem::Music),
                         "settings" => state.settings_modal_open = true,
                         _ => {
                             return edge_scroll::select(ui.ctx(), state, icon);
@@ -2456,7 +2455,7 @@ impl<'a> ShellRenderer<'a> {
         if rect.width() >= dimensions::NAV_WIDTH_MIN {
             return self.render_expanded_sidebar(ui, rect, state, ShellAction::None, 1.);
         }
-        self.scroll_nav(ui,rect,320.+48.*state.settings.media_servers.len() as f32,
+        self.scroll_nav(ui,rect,368.+48.*state.settings.media_servers.len() as f32,
             |ui,r| self.render_rail(ui,r,state))
     }
 
@@ -2559,15 +2558,15 @@ impl<'a> ShellRenderer<'a> {
                     .map(|_| "server")
             };
             let rail_slot_y = |key: &str| -> f32 {
-                let mut yy = rect.min.y + 30.0;
+                let yy = rect.min.y + 30.0;
                 match key {
-                    "home" => yy,
-                    "library" => yy + pitch,
-                    "history" => yy + pitch * 2.,
+                    "home" => yy + pitch,
+                    "library" => yy + pitch * 2.,
                     "music" => yy + pitch * 3.,
-                    "devices" => yy + pitch * 3. + 62.,
-                    "network" => yy + pitch * 4. + 62.,
-                    _ => yy + pitch * 5. + 62.,
+                    "devices" => yy + pitch * 4.,
+                    "network" => yy + pitch * 5.,
+                    "history" => yy + pitch * 5. + 62.,
+                    _ => yy + pitch * 6. + 62.,
                 }
             };
             let rail_target = rail_glide_key.map(|k| {
@@ -2584,6 +2583,12 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
+        if paint_rail_btn(ui, y, "search", "Search", state.search_focused) {
+            state.titlebar_popup_anchor = Pos2::new(rect.right(), rect.top() + 12.);
+            state.request_search_focus = true;
+            state.toggle_popup(ActivePopupMenu::SmallSearch);
+        }
+        y += pitch;
         let is_home = state.selected_nav == NavItem::Home
             && state.selected_folder.is_none()
             && !this_pc_active;
@@ -2611,26 +2616,10 @@ impl<'a> ShellRenderer<'a> {
             action = ShellAction::SelectNav(NavItem::Library);
         }
         y += pitch;
-        if paint_rail_btn(ui, y, "history", "History", state.selected_nav == NavItem::History) {
-            state.selected_nav = NavItem::History;
-            state.selected_folder = None;
-            state.selected_series = None;
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
-            action = ShellAction::SelectNav(NavItem::History);
+        if paint_rail_btn(ui, y, "transport.audio", "Music", state.selected_nav == NavItem::Music) {
+            action = edge_scroll::select(ui.ctx(), state, "transport.audio");
         }
         y += pitch;
-        if paint_rail_btn(ui, y, "transport.audio", "Music", state.selected_nav == NavItem::Music) {
-            action = ShellAction::SelectNav(NavItem::Music);
-        }
-        y += 32.0;
-
-        ui.painter().hline(
-            (rect.min.x + 14.0)..=(rect.max.x - 14.0),
-            layout::snap_to_pixel(y, ui.ctx().pixels_per_point()),
-            Stroke::new(1.0, self.tokens.divider),
-        );
-        y += 30.0;
-
         let is_server_selected = state
             .selected_folder
             .as_deref()
@@ -2657,7 +2646,24 @@ impl<'a> ShellRenderer<'a> {
                 .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
             action = ShellAction::SelectNav(NavItem::Servers);
         }
+        y += 32.0;
+
+        ui.painter().hline(
+            (rect.min.x + 14.0)..=(rect.max.x - 14.0),
+            layout::snap_to_pixel(y, ui.ctx().pixels_per_point()),
+            Stroke::new(1.0, self.tokens.divider),
+        );
+        y += 30.0;
+
+        if paint_rail_btn(ui, y, "history", "History", state.selected_nav == NavItem::History) {
+            state.selected_nav = NavItem::History;
+            state.selected_folder = None;
+            state.selected_series = None;
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+            action = ShellAction::SelectNav(NavItem::History);
+        }
         y += pitch;
+
 
         let servers_snapshot: Vec<(String, String, String)> = state
             .settings
@@ -2957,13 +2963,20 @@ impl<'a> ShellRenderer<'a> {
         };
         let is = |r: Row| active_row == Some(r);
 
-        // Home group — Trakt-style: text-only sub-rows under the
-        // icon-bearing headers (per annotated reference).
         if row(ui, state, &mut y, Some("home"), "Home", "", is(Row::Home), is(Row::Home)) {
             go(state, ui, NavItem::Home, None, false, &mut action);
         }
+        if row(ui, state, &mut y, Some("nav.library"), "Library", "", is(Row::Library), is(Row::Library)) {
+            go(state, ui, NavItem::Library, Some(LibrarySubView::Category), false, &mut action);
+        }
         if row(ui, state, &mut y, Some("transport.audio"), "Music", "", state.selected_nav == NavItem::Music, state.selected_nav == NavItem::Music) {
             go(state, ui, NavItem::Music, None, false, &mut action);
+        }
+        if row(ui, state, &mut y, Some("computer"), "This PC", "", is(Row::ThisPc), is(Row::ThisPc)) {
+            go(state, ui, NavItem::Library, Some(LibrarySubView::Folders), true, &mut action);
+        }
+        if row(ui, state, &mut y, Some("globe"), "Network", "", is(Row::Network), is(Row::Network)) {
+            go(state, ui, NavItem::Servers, None, false, &mut action);
         }
         y += 22.;
         // Lists group
@@ -2974,12 +2987,7 @@ impl<'a> ShellRenderer<'a> {
         if row(ui, state, &mut y, None, "Favourites", "", is(Row::Favourites), is(Row::Favourites)) {
             go(state, ui, NavItem::Library, Some(LibrarySubView::Favourites), false, &mut action);
         }
-        y += 22.;
 
-        // Library group
-        if row(ui, state, &mut y, Some("nav.library"), "Library", "", is(Row::Library), is(Row::Library)) {
-            go(state, ui, NavItem::Library, Some(LibrarySubView::Category), false, &mut action);
-        }
         let hist_label = if state.history_count > 0 {
             format!("History ({})", state.history_count)
         } else {
@@ -2990,14 +2998,6 @@ impl<'a> ShellRenderer<'a> {
         }
         y += 22.;
 
-        // Devices group
-        header(ui, &mut y, "computer", "Devices");
-        if row(ui, state, &mut y, None, "This PC", "", is(Row::ThisPc), is(Row::ThisPc)) {
-            go(state, ui, NavItem::Library, Some(LibrarySubView::Folders), true, &mut action);
-        }
-        if row(ui, state, &mut y, None, "Network", "", is(Row::Network), is(Row::Network)) {
-            go(state, ui, NavItem::Servers, None, false, &mut action);
-        }
         if row(ui, state, &mut y, None, "Scans & exclusions", "", is(Row::Scans), is(Row::Scans)) {
             go(state, ui, NavItem::Scans, None, false, &mut action);
         }
@@ -4765,9 +4765,10 @@ impl<'a> ShellRenderer<'a> {
                         gallery_items.iter().map(|item| item.id.clone()).collect();
                 }
                 if use_this_pc_explorer {
+                    let inset = if state.settings.skin_id.eq_ignore_ascii_case("netflix") { 16. } else { content_pad_x.min(24.) };
                     let content_rect = Rect::from_min_max(
-                        Pos2::new(header_left, body_y),
-                        Pos2::new(rect.max.x, rect.max.y),
+                        Pos2::new(rect.left() + inset, body_y),
+                        Pos2::new(rect.right() - inset, rect.bottom()),
                     );
                     let mut folder_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
                     action = self.render_this_pc_folder_page(
@@ -8050,7 +8051,7 @@ impl<'a> ShellRenderer<'a> {
                             // this bar (the old page header above the list
                             // was removed): play/queue/shuffle everything in
                             // the current scope.
-                            let right_controls_w = 444.0;
+                            let right_controls_w = 462.0;
                             let loc_w = (ui.available_width() - right_controls_w).max(60.0);
                             let (loc_r, _) = ui.allocate_exact_size(vec2(loc_w, 34.0), Sense::hover());
                             let is_editing = state.this_pc_editing_path.is_some();
@@ -11414,7 +11415,7 @@ mod redesign_tests {
 
     #[test]
     fn switching_from_this_pc_to_library_nav_shows_library() {
-        for (skin, library_y) in [("amber-dark", 130.), ("netflix", 424.)] {
+        for (skin, library_y) in [("amber-dark", 178.), ("netflix", 376.)] {
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
         let tokens = ShellTokens::from_accent_and_mode("orchid", "dark", false);

@@ -1218,10 +1218,13 @@ fn render_seek_bar(
         Pos2::new(left, bar_y - tk.px(16.0)),
         Pos2::new(right, bar_y + tk.px(16.0)),
     );
-    let resp = ui.interact(hit_rect, Id::new("cinema_seek_bar"), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
+    let can_seek = controller.can_seek() && controller.duration > 0.;
+    let resp = ui.interact(hit_rect, Id::new("cinema_seek_bar"),
+        if can_seek { Sense::click_and_drag() } else { Sense::hover() });
+    let resp = if can_seek { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Seek timeline"));
 
-    let hovering = resp.hovered() || resp.dragged() || ui.rect_contains_pointer(hit_rect);
+    let hovering = can_seek && (resp.hovered() || resp.dragged() || ui.rect_contains_pointer(hit_rect));
     if hovering {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         state.last_mouse_move = Instant::now();

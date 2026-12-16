@@ -654,6 +654,7 @@ pub fn issue_skip(
     exact: bool,
     command_sender: &mut dyn FnMut(PlayerCommand),
 ) {
+    if snapshot.seek_blocked { return; }
     let max_pos = if snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0 {
         snapshot.duration_secs
     } else {
@@ -689,6 +690,7 @@ pub fn issue_skip_rel(
         })
         .unwrap_or(snapshot.position_secs);
     let target = base + delta;
+    if snapshot.seek_blocked { return; }
     let max_pos = if snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0 {
         snapshot.duration_secs
     } else {
@@ -1389,7 +1391,7 @@ pub fn show(
             || state.subtitles_popup_open
             || state.more_options_open
             || state.panel.is_some();
-        let seek_near = (!any_popup_open
+        let seek_near = (!snapshot.seek_blocked && !any_popup_open
             && pointer_position.is_some_and(|p| {
                 (p.y - seek_y).abs() <= 24.0
                     && p.x >= seek_rect.left() - 10.0
@@ -1400,23 +1402,24 @@ pub fn show(
         let track_h = 2.0 + 3.0 * seek_grow_t;
         let thumb_radius = 4.5 + 1.5 * seek_grow_t;
 
+        let can_seek = has_duration && !snapshot.seek_blocked;
         let seek_response = ui.allocate_rect(
             seek_rect.expand2(Vec2::new(0.0, 10.0)),
-            if has_duration {
+            if can_seek {
                 Sense::click_and_drag()
             } else {
                 Sense::hover()
             },
         );
-        if seek_response.hovered() || seek_response.dragged() {
+        if can_seek && (seek_response.hovered() || seek_response.dragged()) {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
-        if has_duration && !any_popup_open && seek_response.drag_started() {
+        if can_seek && !any_popup_open && seek_response.drag_started() {
             state.is_seeking = true;
         }
 
-        if has_duration && !any_popup_open && seek_response.clicked() && !state.is_seeking {
+        if can_seek && !any_popup_open && seek_response.clicked() && !state.is_seeking {
             if let Some(pointer) = seek_response.interact_pointer_pos().or(pointer_position) {
                 let fraction = ((pointer.x - seek_rect.left()) / seek_rect.width()).clamp(0.0, 1.0);
                 pos = fraction as f64 * snapshot.duration_secs;
@@ -1430,7 +1433,7 @@ pub fn show(
             }
         }
 
-        if has_duration && state.is_seeking {
+        if can_seek && state.is_seeking {
             if ui.input(|i| i.pointer.primary_down()) {
                 if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
                     let fraction = ((pointer.x - seek_rect.left()) / seek_rect.width()).clamp(0.0, 1.0);

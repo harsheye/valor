@@ -226,7 +226,8 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         Pos2::new(seek_rect.left(), seek_rect.center().y - tk.px(10.0)),
         Pos2::new(seek_rect.right(), seek_rect.center().y + tk.px(10.0)),
     );
-    let seek_resp = ui.allocate_rect(seek_hit, Sense::click_and_drag());
+    let can_seek = controller.can_seek() && controller.duration > 0.;
+    let seek_resp = ui.allocate_rect(seek_hit, if can_seek { Sense::click_and_drag() } else { Sense::hover() });
     let has_dur = controller.duration.is_finite() && controller.duration > 0.0;
     let max_pos = if has_dur { controller.duration } else { 1.0 };
     let cur_pos = state
@@ -235,7 +236,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         .unwrap_or(controller.current_time)
         .clamp(0.0, max_pos);
     let was_dragging = state.is_dragging_seek;
-    if seek_resp.hovered() || seek_resp.dragged() {
+    if can_seek && seek_resp.hovered() || seek_resp.dragged() {
         ctx.set_cursor_icon(CursorIcon::PointingHand);
         if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
             let frac = ((p.x - seek_hit.left()) / seek_hit.width().max(1.0)).clamp(0.0, 1.0);
@@ -264,7 +265,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     }
 
     // Paint seek bar.
-    let seek_h = if seek_resp.hovered() || state.is_dragging_seek {
+    let seek_h = if can_seek && seek_resp.hovered() || state.is_dragging_seek {
         tk.seek_hover_h
     } else {
         tk.seek_h
@@ -294,7 +295,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             );
         }
     }
-    if seek_resp.hovered() || state.is_dragging_seek {
+    if can_seek && seek_resp.hovered() || state.is_dragging_seek {
         ui.painter().circle_filled(Pos2::new(fill_x, track.center().y), tk.handle_r, tk.accent);
         if let Some(preview) = state.seek_preview {
             let tip = format!("{}", fmt_time(preview));

@@ -3898,27 +3898,14 @@ fn render_series_detail_page(
 
             let stack_hero = avail_w < 660.;
             let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
-            let key = egui::Id::unique(("episode_layout", netflix));
+            let key = egui::Id::new(("episode_layout", netflix));
             let mut tiles = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(netflix);
             ui.horizontal_wrapped(|ui| {
                 if detail_back(ui, "← All series") {
                     state.selected_series = None;
                     state.selected_series_season = None;
                 }
-                ui.add_space(8.);
-                ui.spacing_mut().item_spacing.x = 2.;
-                for (mode, label) in [(false,"List"), (true,"Tiles")] {
-                    let selected = tiles == mode;
-                    let button = egui::Button::new(RichText::new(label).size(13.)
-                        .color(if selected {colors::ACCENT_TEXT} else {colors::TEXT}))
-                        .fill(if selected {colors::ACCENT} else {colors::BTN})
-                        .corner_radius(8).min_size(Vec2::new(62.,30.));
-                    if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        tiles = mode;
-                    }
-                }
             });
-            ui.ctx().data_mut(|d| d.insert_temp(key, tiles));
             ui.add_space(12.);
             let wide = next_ep_air.is_some() && avail_w >= 970.;
             let next_width = if wide {
@@ -4269,60 +4256,46 @@ fn render_series_detail_page(
                 .filter(|s| seasons_present.contains(s))
                 .unwrap_or(default_season);
 
-            if seasons_present.len() > 1 {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                    for &s_num in &seasons_present {
-                        let is_active = s_num == active_season;
-                        let lbl = if s_num == 0 {
-                            "Specials".to_string()
-                        } else {
-                            format!("Season {s_num}")
-                        };
-                        let font = FontId::proportional(13.5);
-                        let col = if is_active { colors::ACCENT_TEXT } else { colors::TEXT };
-                        let g = ui.painter().layout_no_wrap(lbl, font, col);
-                        let size = Vec2::new((g.size().x + 28.0).max(88.0), metrics::MIN_BUTTON_HEIGHT);
-                        let (r, resp) = ui.allocate_exact_size(size, Sense::click());
-                        if resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        ui.painter().rect(
-                            r,
-                            radii::BTN,
-                            if is_active {
-                                colors::ACCENT
-                            } else if resp.hovered() {
-                                colors::BTN_HOVER
-                            } else {
-                                colors::BTN
-                            },
-                            if is_active {
-                                Stroke::NONE
-                            } else {
-                                Stroke::new(1.0, colors::BORDER)
-                            },
-                            StrokeKind::Inside,
-                        );
-                        if resp.has_focus() {
-                            paint_focus_ring(ui.painter(), r, radii::BTN);
-                        }
-                        ui.painter().galley(
-                            Pos2::new(r.center().x - g.size().x * 0.5, r.center().y - g.size().y * 0.5),
-                            g,
-                            col,
-                        );
-                        if resp.clicked()
-                            || (resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                        {
-                            state.selected_series_season = Some(s_num);
-                            state.tmdb_attempted_at.remove(&item.series_key);
-                        }
+            let season_label = |n:u32| if n == 0 { "Specials".into() } else { format!("Season {n}") };
+            let row_width = avail_w.min(ui.clip_rect().right() - ui.next_widget_position().x);
+            ui.allocate_ui_with_layout(Vec2::new(row_width,34.), Layout::left_to_right(Align::Center), |ui| {
+                ui.set_max_width(row_width);
+                ui.spacing_mut().item_spacing.x = 4.;
+                let label = season_label(active_season);
+                let multi = seasons_present.len() > 1;
+                let text = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(17.), colors::TEXT);
+                let (r,response) = ui.allocate_exact_size(Vec2::new(text.size().x + if multi { 24. } else { 0. },34.),
+                    if multi {Sense::click()} else {Sense::hover()});
+                ui.painter().galley(r.left_center()-Vec2::new(0.,text.size().y/2.),text,colors::TEXT);
+                if multi {
+                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,true,&label));
+                    crate::icons::paint_asset(ui.painter(),Rect::from_center_size(r.right_center()-Vec2::new(8.,0.),Vec2::splat(16.)),"caret-down",colors::TEXT);
+                    egui::Popup::menu(&response).show(|ui| {
+                        ui.set_min_width(144.);
+                        egui::ScrollArea::vertical().max_height(260.).show(ui,|ui| {
+                            for &n in &seasons_present {
+                                if ui.selectable_label(n==active_season,season_label(n)).clicked() {
+                                    state.selected_series_season=Some(n);
+                                    state.tmdb_attempted_at.remove(&item.series_key);
+                                    ui.close();
+                                }
+                            }
+                        });
+                    });
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    for (mode,label) in [(true,"Tiles"),(false,"List")] {
+                        let selected=tiles==mode;
+                        let accent=if netflix {Color32::from_rgb(211,14,32)} else {colors::ACCENT};
+                        let button=egui::Button::new(RichText::new(label).size(13.).color(if selected && netflix {Color32::WHITE} else if selected {colors::ACCENT_TEXT} else {colors::TEXT}))
+                            .fill(if selected {accent} else {colors::BTN}).corner_radius(8).min_size(Vec2::new(62.,30.));
+                        if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {tiles=mode;}
                     }
                 });
-                ui.add_space(16.0);
-            }
-
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(key, tiles));
+            ui.add_space(10.);
             let tmdb_season_cnt = tmdb_info
                 .as_ref()
                 .and_then(|i| i.season_episode_counts.get(&active_season).copied())
@@ -4334,10 +4307,6 @@ fn render_series_detail_page(
                 .max()
                 .unwrap_or(0);
             let max_ep = tmdb_season_cnt.max(local_max_ep).max(1);
-            if tiles && seasons_present.len() == 1 {
-                ui.strong(format!("Season {active_season}"));
-                ui.add_space(12.);
-            }
             if tiles {
                 let cols = (((ui.available_width()+14.)/234.).floor() as usize).max(1);
                 let width = ((ui.available_width()+14.)/cols as f32-14.).min(380.);
@@ -4418,17 +4387,7 @@ fn render_series_detail_page(
                 }
             }
 
-            section_label(
-                ui,
-                &format!(
-                    "{} · {available_cnt} AVAILABLE · {missing_cnt} MISSING",
-                    if active_season == 0 {
-                        "SPECIALS".to_string()
-                    } else {
-                        format!("SEASON {active_season}")
-                    }
-                ),
-            );
+            section_label(ui, &format!("{available_cnt} AVAILABLE · {missing_cnt} MISSING"));
             ui.add_space(10.0);
 
             for ep_num in 1..=max_ep {
@@ -4597,11 +4556,13 @@ mod series_detail_tests {
             out.textures_delta.clear();
             let mut actions = Vec::new();
             let mut back = None;
+            let mut season = None;
             let mut view_modes = Vec::new();
             for shape in out.shapes {
                 if let egui::Shape::Text(t) = shape.shape {
                     match t.galley.text() {
                         "← All series" => back = Some(t.pos),
+                        "Season 1" => season = Some(t.pos),
                         "List" | "Tiles" => view_modes.push(t.pos),
                         "Resume S1 E7" => {
                             assert!(t.pos.x + t.galley.size().x <= width, "{title} {width} {:?} {}", t.pos, t.galley.text());
@@ -4614,8 +4575,9 @@ mod series_detail_tests {
             }
             let back = back.expect("missing series navigation");
             assert!(back.x < 100. && back.y < 80., "{title} {width}: {back:?}");
-            assert_eq!(view_modes.len(), 2);
-            assert!(view_modes.iter().all(|p| p.x > back.x && p.x < width && (p.y-back.y).abs() < 8.),
+            assert_eq!(view_modes.len(), 2, "{width} {season:?} {view_modes:?}");
+            let season = season.expect("season heading");
+            assert!(view_modes.iter().all(|p| p.x > season.x && p.x < width && (p.y-season.y).abs() < 8.),
                 "{title} {width}: {back:?} {view_modes:?}");
             assert_eq!(actions.len(), 1, "width {width}");
         }

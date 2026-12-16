@@ -230,7 +230,12 @@ impl<'a> PlayerController<'a> {
         });
     }
 
+    pub fn can_seek(&self) -> bool {
+        !self.snapshot.seek_blocked
+    }
+
     pub fn seek(&mut self, t: f64) {
+        if !self.can_seek() { return; }
         let clamped = if self.duration > 0.0 {
             t.clamp(0.0, self.duration)
         } else {
@@ -244,6 +249,7 @@ impl<'a> PlayerController<'a> {
     }
 
     pub fn skip(&mut self, delta: f64) {
+        if !self.can_seek() { return; }
         (self.command_sender)(PlayerCommand::SkipRel {
             token: self.snapshot.token,
             seconds: delta,
@@ -252,6 +258,7 @@ impl<'a> PlayerController<'a> {
 
     /// Skip to an absolute destination while keeping the last frame visible.
     pub fn skip_to(&mut self, t: f64, exact: bool) {
+        if !self.can_seek() { return; }
         let (duration, token) = (self.duration, self.snapshot.token);
         let clamped = if duration > 0.0 {
             t.clamp(0.0, duration)

@@ -2,10 +2,11 @@ use super::{NavItem, ShellAction, ShellState};
 use crate::shell_state::LibrarySubView;
 use egui::{vec2, Color32, Context, FontId, Id, Rect, Ui};
 
-const PAGES: [(&str, &str); 4] = [
+const PAGES: [(&str, &str); 5] = [
     ("home", "Home"),
-    ("computer", "This PC"),
     ("nav.library", "Library"),
+    ("transport.audio", "Music"),
+    ("computer", "This PC"),
     ("globe", "Network"),
 ];
 
@@ -23,6 +24,7 @@ pub(super) fn select(ctx: &Context, state: &mut ShellState, icon: &str) -> Shell
     state.selected_nav = match icon {
         "home" => NavItem::Home,
         "globe" => NavItem::Servers,
+        "transport.audio" => NavItem::Music,
         _ => NavItem::Library,
     };
     if devices {
@@ -139,9 +141,10 @@ pub(super) fn update(ui: &Ui, rect: Rect, state: &mut ShellState, pc: bool) -> S
     let id = Id::new("netflix_edge_pull");
     let page = match state.selected_nav {
         NavItem::Home => 0,
-        NavItem::Library if pc => 1,
-        NavItem::Library => 2,
-        NavItem::Servers => 3,
+        NavItem::Library if pc => 3,
+        NavItem::Library => 1,
+        NavItem::Music => 2,
+        NavItem::Servers => 4,
         _ => return ShellAction::None,
     };
     // ScrollArea consumes vertical movement until it reaches its boundary.
@@ -267,7 +270,7 @@ fn edge_navigation() {
         let result = pull.advance(1, 4. + i as f64 * 0.1, STEP);
         assert_eq!(result, (i == 5).then_some(0));
     }
-    assert_eq!(pull.advance(3, 6., -LIMIT), None);
+    assert_eq!(pull.advance(4, 6., -LIMIT), None);
     assert_eq!(pull.distance, 0.);
 }
 
@@ -281,4 +284,15 @@ fn edge_flick_reversal_and_pause_do_not_switch_pages() {
     assert_eq!(pull.distance, STEP);
     assert_eq!(pull.advance(2, 2.2, 0.), None);
     assert_eq!(pull.distance, 0.);
+}
+
+#[test]
+fn music_is_between_library_and_folders() {
+    let ctx = Context::default();
+    let mut state = ShellState::new();
+    for (index, nav) in [(3, NavItem::Library), (2, NavItem::Music), (1, NavItem::Library)] {
+        select(&ctx, &mut state, PAGES[index].0);
+        assert_eq!(state.selected_nav, nav);
+        assert_eq!(state.library_subview == LibrarySubView::Folders, index == 3);
+    }
 }

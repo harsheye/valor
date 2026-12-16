@@ -142,6 +142,15 @@ struct SkipTransition {
 
 unsafe impl Send for PlayerCore {}
 
+// Headless tests exercise the same load, cache and seek paths.
+const VIDEO_OUTPUT: &str = if cfg!(test) { "null" } else { "libmpv" };
+
+fn supports_random_seek(mpv: &Mpv) -> bool {
+    // mpv also reports seekable for a sequential stream with a rolling cache.
+    mpv.get_property::<bool>("seekable").unwrap_or(false)
+        && !mpv.get_property::<bool>("partially-seekable").unwrap_or(true)
+}
+
 impl PlayerService {
     pub fn with_frame_notifications(wake: impl Fn() + Send + 'static) -> Self {
         let (tx, rx) = crossbeam_channel::bounded(1);
@@ -156,7 +165,9 @@ impl PlayerService {
         let snapshot = Arc::new(RwLock::new(PlayerSnapshot::default()));
         let mpv = Mpv::with_initializer(|init| {
             init.set_option("volume-max", crate::MAX_VOLUME as i64)?;
-            init.set_option("vo", "libmpv")?;
+            init.set_option("vo", VIDEO_OUTPUT)?;
+            #[cfg(test)]
+            init.set_option("ao", "null")?;
             init.set_option("terminal", false)?;
             init.set_option("keep-open", "yes")?;
             let _ = init.set_option("hwdec", "auto-safe");
@@ -227,7 +238,8 @@ impl PlayerService {
             let _ = init.set_option("cache-pause", "yes");
             let _ = init.set_option("cache-pause-initial", "yes");
             let _ = init.set_option("cache-pause-wait", 0.5_f64);
-            let _ = init.set_option("cache-on-disk", "yes");
+            // Disk caching can retain every packet until the file closes.
+            let _ = init.set_option("cache-on-disk", "no");
             let _ = init.set_option("demuxer-readahead-secs", 30.0_f64);
             // Cold Valor Share transcodes can take several seconds before
             // the first byte arrives (ffmpeg startup + first segment).
@@ -369,6 +381,12 @@ impl PlayerService {
     }
 
     pub fn send(&self, command: PlayerCommand) -> Result<(), String> {
+        if matches!(&command, PlayerCommand::Seek { .. } | PlayerCommand::SeekRel { .. }
+            | PlayerCommand::Skip { .. } | PlayerCommand::SkipRel { .. })
+            && self.snapshot.read().seek_blocked
+        {
+            return Ok(());
+        }
         match command {
             PlayerCommand::Open {
                 paths,
@@ -388,6 +406,7 @@ impl PlayerService {
                     let mut snap = self.snapshot.write();
                     snap.state = PlaybackState::Loading;
                     snap.error_message = None;
+                    snap.seek_blocked = is_remote_stream_path(&path);
                     snap.path = Some(path);
                     snap.title = Some(title);
                     snap.position_secs = start_position_secs.max(0.0);
@@ -2023,7 +2042,7 @@ impl PlayerCore {
                     self.skip = None;
                     self.snapshot.write().seek_in_progress = false;
                     if let Some(mpv) = self.mpv.as_mut() {
-                        let _ = mpv.set_property("vo", "libmpv");
+                        let _ = mpv.set_property("vo", VIDEO_OUTPUT);
                         let _ = mpv.set_property("vid", "auto");
                         // Re-apply explicit picks after a same-file
                         // restart (retry / queue replay): loadfile resets
@@ -2039,6 +2058,12 @@ impl PlayerCore {
                             let _ = mpv.set_property("sub-visibility", true);
                             let _ = mpv.set_property("sid", sid);
                         }
+                    }
+                    let seek_blocked = self.active_path.as_deref().is_some_and(is_remote_stream_path)
+                        && !self.server_started_stream
+                        && !self.mpv.as_ref().is_some_and(supports_random_seek);
+                    if seek_blocked {
+                        self.pending_seek_secs = 0.0;
                     }
                     if self.pending_seek_secs > 0.0 {
                         if let Some(mpv) = self.mpv.as_mut() {
@@ -2077,6 +2102,7 @@ impl PlayerCore {
                     snapshot.state = if paused { PlaybackState::Paused } else { PlaybackState::Playing };
                     snapshot.token = self.token;
                     snapshot.start_offset_secs = self.start_offset_secs;
+                    snapshot.seek_blocked = seek_blocked;
                     snapshot.server_started_stream = self.server_started_stream;
                     snapshot.chapters = chapters;
                     snapshot.file_size_bytes = file_size_bytes;
@@ -2460,7 +2486,7 @@ impl PlayerCore {
                     std::ptr::from_ref(tx).cast_mut().cast()),
             );
         }
-        let _ = mpv.set_property("vo", "libmpv");
+        let _ = mpv.set_property("vo", VIDEO_OUTPUT);
         let _ = mpv.set_property("vid", "auto");
         let _ = mpv.set_property("hr-seek", "no");
         let _ = mpv.set_property("hr-seek-framedrop", "yes");
@@ -3267,7 +3293,6 @@ fn load_path(
         let _ = mpv.set_property("demuxer-readahead-secs", 60.0_f64);
         let _ = mpv.set_property("demuxer-max-bytes", "600MiB");
         let _ = mpv.set_property("demuxer-max-back-bytes", "200MiB");
-        let _ = mpv.set_property("cache-on-disk", "yes");
         let _ = mpv.set_property("hr-seek", "no");
     } else {
         let _ = mpv.set_property("cache-pause-wait", 0.1_f64);
@@ -3275,9 +3300,8 @@ fn load_path(
         let _ = mpv.set_property("demuxer-readahead-secs", 20.0_f64);
         let _ = mpv.set_property("demuxer-max-bytes", "150MiB");
         let _ = mpv.set_property("demuxer-max-back-bytes", "64MiB");
-        let _ = mpv.set_property("cache-on-disk", "no");
     }
-    let _ = mpv.set_property("vo", "libmpv");
+    let _ = mpv.set_property("vo", VIDEO_OUTPUT);
     let _ = mpv.set_property("vid", "auto");
     let _ = mpv.set_property("sub-auto", if is_remote { "no" } else { "fuzzy" });
     apply_track_preferences_to_mpv(
@@ -3299,6 +3323,7 @@ fn load_path(
     let mut state = snapshot.write();
     state.token = token;
     state.state = PlaybackState::Loading;
+    state.seek_blocked = is_remote;
     state.path = Some(path.clone());
     state.title = Some(title.clone());
     state.position_secs = 0.0;
@@ -3383,6 +3408,48 @@ fn native_gl_proc(_: &(), _: &str) -> *mut c_void {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[ignore = "set VALOR_TEST_STREAM to a long HTTP video and VALOR_SEQUENTIAL for no ranges"]
+    fn progressive_http() {
+        use super::*;
+        let url = std::env::var("VALOR_TEST_STREAM").unwrap();
+        let sequential = std::env::var_os("VALOR_SEQUENTIAL").is_some();
+        let player = PlayerService::spawn(None);
+        player.send(PlayerCommand::Open {
+            paths: vec![url.into()],
+            start_index: 0,
+            start_position_secs: 0.,
+            origin: crate::OpenOrigin::default(),
+            server_started: false,
+        }).unwrap();
+        let start = Instant::now();
+        let mut target = None;
+        loop {
+            player.pump();
+            let snap = player.snapshot().read().clone();
+            assert_ne!(snap.state, PlaybackState::Error, "{:?}", snap.error_message);
+            assert!(start.elapsed().as_secs() < 75, "{:?} at {}", snap.state, snap.position_secs);
+            if snap.state == PlaybackState::Playing && snap.position_secs > 0.5 {
+                assert_eq!(snap.seek_blocked, sequential);
+                if let Some(t) = target {
+                    if sequential {
+                        assert!(snap.position_secs < 10.);
+                    }
+                    if snap.position_secs > t {
+                        eprintln!("resumed at {} after {:?}", snap.position_secs, start.elapsed());
+                        break;
+                    }
+                } else if snap.duration_secs > 20. {
+                    let seconds = snap.duration_secs * 0.7;
+                    eprintln!("playing after {:?}, seeking to {seconds}", start.elapsed());
+                    player.send(PlayerCommand::Seek { token: snap.token, seconds, exact: true }).unwrap();
+                    target = Some(if sequential { snap.position_secs + 1. } else { seconds + 0.5 });
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
     use super::{
         auto_height_for_bw, auto_next_height, quality_token_of, valor_stream_url_with_bw,
         display_name_from_url, friendly_load_error, is_remote_stream_path,

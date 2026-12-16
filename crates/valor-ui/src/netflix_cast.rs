@@ -459,7 +459,7 @@ fn setting_switch(ui: &mut Ui, name: &str, on: &mut bool, t: &ShellTokens) {
     );
 }
 
-pub(super) fn options(ui: &mut Ui, c: &mut valor_core::settings::CastPreferences, t: &ShellTokens) {
+pub(crate) fn options(ui: &mut Ui, c: &mut valor_core::settings::CastPreferences, t: &ShellTokens) {
     ui.spacing_mut().item_spacing = vec2(18., 6.);
     let n = if ui.available_width() < 428. { 1 } else { 2 };
     let mut encoders = vec![

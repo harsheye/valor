@@ -524,6 +524,9 @@ fn render_tab_strip(
 
     let width = ui.available_width();
     let font = crate::cnx_theme::font_outfit_medium(if width >= 1040. { 16. } else { 14. });
+    let compact = width < 960.;
+    let icon_sz = if compact { 16. } else { 20. };
+    let gap = if compact { 4. } else { 7. };
     let total: f32 = SETTINGS_CATEGORIES
         .iter()
         .map(|cat| {
@@ -531,10 +534,10 @@ fn render_tab_strip(
                 f.layout_no_wrap(cat.title.into(), font.clone(), tokens.text_primary)
                     .size()
                     .x
-            }) + 27.
+            }) + icon_sz + gap
         })
         .sum();
-    let padding = ((width - total - 12.) / (2. * SETTINGS_CATEGORIES.len() as f32)).max(7.);
+    let padding = ((width - total - 12.) / (2. * SETTINGS_CATEGORIES.len() as f32)).max(4.);
     ui.scope(|ui| {
         let mut slots: Vec<(
             usize,
@@ -555,11 +558,9 @@ fn render_tab_strip(
                 let galley = ui.ctx().fonts_mut(|f| {
                     f.layout_no_wrap(cat.title.to_string(), font.clone(), tokens.text_primary)
                 });
-                let icon_sz = 20.;
-                let gap = 7.0;
                 let pad_x = padding;
                 let tab_w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
-                let tab_h = if width < 740. { 34. } else { 49. };
+                let tab_h = if compact { 34. } else { 49. };
 
                 let (tab_rect, resp) = ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
                 if resp.hovered() {
@@ -601,7 +602,6 @@ fn render_tab_strip(
                 .rect_filled(glide_r, CornerRadius::same(2), tokens.accent);
         }
 
-        let gap = 7.0;
         for (idx, cat, font, tab_rect, icon_rect, resp, selected) in slots {
             let fg = if selected || resp.hovered() {
                 tokens.text_primary
@@ -897,106 +897,165 @@ fn render_playback_tab(
     });
 }
 
-fn render_picture_tab(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    tokens: &ShellTokens,
-    stack_controls: bool,
-) {
-    group_heading(ui, "Video processing", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "HDR tone-mapping",
-            "Algorithm used to map 10-bit HDR onto an SDR display",
-            "",
-            stack_controls || ui.available_width() < 740.0,
-            |ui| {
-                let keys = ["clip", "hable", "mobius", "bt.2446a", "auto"];
-                let mut idx = keys
-                    .iter()
-                    .position(|k| *k == state.settings.tone_mapping_mode)
-                    .unwrap_or(4);
-                if segmented_control(
-                    ui,
-                    Id::new("set_hdr_tone_map"),
-                    &["Clip", "Hable", "Mobius", "BT.2446a", "Auto"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    state.settings.tone_mapping_mode = keys[idx].to_string();
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Hardware decode",
-            "Use the GPU to decode video, or fall back to CPU",
-            "",
-            false,
-            |ui| {
-                let keys = ["software", "nvdec", "d3d11va", "auto-safe"];
-                let mut idx = if state.settings.decoding_mode == "auto" {
-                    3
-                } else {
-                    keys.iter()
-                        .position(|k| *k == state.settings.decoding_mode)
-                        .unwrap_or(3)
-                };
-                if segmented_control(
-                    ui,
-                    Id::new("set_hw_decode"),
-                    &["Software", "NVDEC", "D3D11VA", "Auto"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    state.settings.decoding_mode = keys[idx].to_string();
-                }
-            },
-        );
+fn paired_groups(ui: &mut Ui, tokens: &ShellTokens, content: impl FnOnce(&mut [Ui])) {
+    let wide = ui.available_width() >= 800.;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = if wide { 48. } else { 8. };
+        ui.columns(if wide { 2 } else { 1 }, |columns| {
+            for col in columns.iter_mut() {
+                col.spacing_mut().item_spacing.x = 8.;
+            }
+            content(columns);
+            if wide {
+                let a = columns[0].min_rect();
+                let b = columns[1].min_rect();
+                columns[0].painter().vline(
+                    b.left() - 24.,
+                    a.top()..=a.bottom().max(b.bottom()),
+                    Stroke::new(1., tokens.divider),
+                );
+            }
+        });
     });
+}
 
-    ui.add_space(20.0);
-    group_heading(ui, "Visual effects", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Timeline peek thumbnails",
-            "Show frame previews when hovering the seek bar",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_timeline_peek"),
-                    &mut state.settings.timeline_peek,
-                    "Timeline peek thumbnails",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Ambiance glow",
-            "Subtle warm frame glow around the video surface",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_ambiance_glow"),
-                    &mut state.settings.ambiance_glow,
-                    "Ambiance glow",
-                    tokens,
-                );
-            },
-        );
+fn settings_group(ui: &mut Ui, content: impl FnOnce(&mut Ui)) {
+    ui.vertical(|ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 0.;
+        content(ui);
+    });
+}
+
+fn switch_row(ui: &mut Ui, tokens: &ShellTokens, label: &str, hint: &str, control: impl FnOnce(&mut Ui)) {
+    ui.add_space(10.);
+    ui.horizontal(|ui| {
+        let width = (ui.available_width() - ui.spacing().item_spacing.x - 48.).max(100.);
+        ui.vertical(|ui| {
+            ui.set_width(width);
+            ui.label(RichText::new(label).size(16.).color(tokens.text_primary));
+            ui.add_space(4.);
+            ui.label(RichText::new(hint).size(13.).color(tokens.text_secondary));
+        });
+        control(ui);
+    });
+    ui.add_space(10.);
+}
+
+fn choice_menu(ui: &mut Ui, id: Id, choices: &[&str], index: &mut usize, _tokens: &ShellTokens) -> bool {
+    if let Some(i) = cnx_select(
+        ui,
+        id,
+        ui.available_width().min(320.),
+        36.,
+        choices[*index],
+        choices,
+        false,
+    ) {
+        *index = i;
+        true
+    } else {
+        false
+    }
+}
+
+fn render_picture_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens, stack_controls: bool) {
+    paired_groups(ui, tokens, |columns| {
+        let last = columns.len() - 1;
+        let ui = &mut columns[0];
+        group_heading(ui, "Video processing", tokens);
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                tokens,
+                "HDR tone-mapping",
+                "Algorithm used to map 10-bit HDR onto an SDR display",
+                "",
+                stack_controls || ui.available_width() < 740.0,
+                |ui| {
+                    let keys = ["clip", "hable", "mobius", "bt.2446a", "auto"];
+                    let mut idx = keys
+                        .iter()
+                        .position(|k| *k == state.settings.tone_mapping_mode)
+                        .unwrap_or(4);
+                    if choice_menu(
+                        ui,
+                        Id::new("set_hdr_tone_map"),
+                        &["Clip", "Hable", "Mobius", "BT.2446a", "Auto"],
+                        &mut idx,
+                        tokens,
+                    ) {
+                        state.settings.tone_mapping_mode = keys[idx].to_string();
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Hardware decode",
+                "Use the GPU to decode video, or fall back to CPU",
+                "",
+                false,
+                |ui| {
+                    let keys = ["software", "nvdec", "d3d11va", "auto-safe"];
+                    let mut idx = if state.settings.decoding_mode == "auto" {
+                        3
+                    } else {
+                        keys.iter()
+                            .position(|k| *k == state.settings.decoding_mode)
+                            .unwrap_or(3)
+                    };
+                    if choice_menu(
+                        ui,
+                        Id::new("set_hw_decode"),
+                        &["Software", "NVDEC", "D3D11VA", "Auto"],
+                        &mut idx,
+                        tokens,
+                    ) {
+                        state.settings.decoding_mode = keys[idx].to_string();
+                    }
+                },
+            );
+        });
+        if last == 0 {
+            ui.add_space(20.);
+        }
+        let ui = &mut columns[last];
+        group_heading(ui, "Visual effects", tokens);
+        settings_group(ui, |ui| {
+            switch_row(
+                ui,
+                tokens,
+                "Timeline peek thumbnails",
+                "Show frame previews when hovering the seek bar",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_timeline_peek"),
+                        &mut state.settings.timeline_peek,
+                        "Timeline peek thumbnails",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "Ambiance glow",
+                "Subtle warm frame glow around the video surface",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_ambiance_glow"),
+                        &mut state.settings.ambiance_glow,
+                        "Ambiance glow",
+                        tokens,
+                    );
+                },
+            );
+        });
     });
 }
 
@@ -1007,132 +1066,138 @@ fn render_audio_tab(
     stack_controls: bool,
     slider_is_dragging: &mut bool,
 ) {
-    group_heading(ui, "Music equalizer & sound boost", tokens);
-    section_card(ui, tokens, |ui| {
-        egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 10.;
-            let palette = crate::music_eq::palette(tokens, state.settings.skin_id.eq_ignore_ascii_case("netflix"));
-            *slider_is_dragging |= crate::music_eq::controls(ui, &mut state.settings.music_eq, &palette);
+    paired_groups(ui, tokens, |columns| {
+        let last = columns.len() - 1;
+        let ui = &mut columns[0];
+        group_heading(ui, "Equalizer", tokens);
+        settings_group(ui, |ui| {
+            egui::Frame::NONE.inner_margin(0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.;
+                let palette =
+                    crate::music_eq::palette(tokens, state.settings.skin_id.eq_ignore_ascii_case("netflix"));
+                *slider_is_dragging |= crate::music_eq::controls(ui, &mut state.settings.music_eq, &palette);
+            });
         });
-    });
-    ui.add_space(12.);
-    group_heading(ui, "Volume & output", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Default volume",
-            "Starting audio level for new playback sessions",
-            "",
-            stack_controls,
-            |ui| {
-                let mut pct = (state.settings.volume * 100.0).round() as i32;
-                let resp = percentage_slider(
-                    ui,
-                    Id::new("set_default_volume"),
-                    &mut pct,
-                    0..=100,
-                    "Default volume",
-                    tokens,
-                );
-                if resp.dragged() {
-                    *slider_is_dragging = true;
-                }
-                if resp.changed() {
-                    state.settings.volume = (pct as f64) / 100.0;
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Start muted",
-            "Begin playback with audio muted",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_start_muted"),
-                    &mut state.settings.is_muted,
-                    "Start muted",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Output device",
-            "Choose which audio output device Valor sends sound to",
-            "",
-            false,
-            |ui| {
-                let mut entries: Vec<(String, String)> = Vec::new();
-                if !state.available_audio_devices.iter().any(|(n, _)| n == "auto") {
-                    entries.push(("auto".into(), "Autoselect device".into()));
-                }
-                for (name, desc) in &state.available_audio_devices {
-                    let label = if desc.trim().is_empty() {
-                        name.clone()
-                    } else {
-                        desc.clone()
-                    };
-                    entries.push((name.clone(), label));
-                }
-                let cur_dev = if state.settings.audio_device.is_empty() {
-                    "auto"
-                } else {
-                    state.settings.audio_device.as_str()
-                };
-                let cur_label = entries
-                    .iter()
-                    .find(|(n, _)| n == cur_dev)
-                    .map(|(_, d)| d.as_str())
-                    .unwrap_or("Autoselect device");
-                let labels: Vec<&str> = entries.iter().map(|(_, d)| d.as_str()).collect();
-                let w = ui.available_width().clamp(180.0, 280.0);
-                if let Some(idx) = cnx_select(
-                    ui,
-                    Id::new("set_audio_device"),
-                    w,
-                    34.0,
-                    cur_label,
-                    &labels,
-                    false,
-                ) {
-                    if let Some((dev_name, _)) = entries.get(idx) {
-                        state.settings.audio_device = dev_name.clone();
+        if last == 0 {
+            ui.add_space(20.);
+        }
+        let ui = &mut columns[last];
+        group_heading(ui, "Volume & output", tokens);
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                tokens,
+                "Default volume",
+                "Starting audio level for new playback sessions",
+                "",
+                stack_controls,
+                |ui| {
+                    let mut pct = (state.settings.volume * 100.0).round() as i32;
+                    let resp = percentage_slider(
+                        ui,
+                        Id::new("set_default_volume"),
+                        &mut pct,
+                        0..=100,
+                        "Default volume",
+                        tokens,
+                    );
+                    if resp.dragged() {
+                        *slider_is_dragging = true;
                     }
-                }
-            },
-        );
-    });
+                    if resp.changed() {
+                        state.settings.volume = (pct as f64) / 100.0;
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "Start muted",
+                "Begin playback with audio muted",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_start_muted"),
+                        &mut state.settings.is_muted,
+                        "Start muted",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Output device",
+                "Choose which audio output device Valor sends sound to",
+                "",
+                false,
+                |ui| {
+                    let mut entries: Vec<(String, String)> = Vec::new();
+                    if !state.available_audio_devices.iter().any(|(n, _)| n == "auto") {
+                        entries.push(("auto".into(), "Autoselect device".into()));
+                    }
+                    for (name, desc) in &state.available_audio_devices {
+                        let label = if desc.trim().is_empty() {
+                            name.clone()
+                        } else {
+                            desc.clone()
+                        };
+                        entries.push((name.clone(), label));
+                    }
+                    let cur_dev = if state.settings.audio_device.is_empty() {
+                        "auto"
+                    } else {
+                        state.settings.audio_device.as_str()
+                    };
+                    let cur_label = entries
+                        .iter()
+                        .find(|(n, _)| n == cur_dev)
+                        .map(|(_, d)| d.as_str())
+                        .unwrap_or("Autoselect device");
+                    let labels: Vec<&str> = entries.iter().map(|(_, d)| d.as_str()).collect();
+                    let w = ui.available_width().clamp(180.0, 280.0);
+                    if let Some(idx) = cnx_select(
+                        ui,
+                        Id::new("set_audio_device"),
+                        w,
+                        34.0,
+                        cur_label,
+                        &labels,
+                        false,
+                    ) {
+                        if let Some((dev_name, _)) = entries.get(idx) {
+                            state.settings.audio_device = dev_name.clone();
+                        }
+                    }
+                },
+            );
+        });
 
-    ui.add_space(20.0);
-    group_heading(ui, "Language", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Preferred audio language",
-            "Auto-select this track when a file offers it",
-            "",
-            false,
-            |ui| {
-                if let Some(code) = render_lang_select(
-                    ui,
-                    Id::new("set_audio_lang"),
-                    AUDIO_LANG_OPTIONS,
-                    &state.settings.default_audio_lang,
-                    "English",
-                ) {
-                    state.settings.default_audio_lang = code.to_string();
-                }
-            },
-        );
+        ui.add_space(20.0);
+        group_heading(ui, "Language", tokens);
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                tokens,
+                "Preferred audio language",
+                "Auto-select this track when a file offers it",
+                "",
+                false,
+                |ui| {
+                    if let Some(code) = render_lang_select(
+                        ui,
+                        Id::new("set_audio_lang"),
+                        AUDIO_LANG_OPTIONS,
+                        &state.settings.default_audio_lang,
+                        "English",
+                    ) {
+                        state.settings.default_audio_lang = code.to_string();
+                    }
+                },
+            );
+        });
     });
 }
 
@@ -1169,185 +1234,174 @@ fn render_subtitles_tab(
         ("Box", Color32::from_black_alpha(200)),
     ];
 
-    group_heading(ui, "Preview & language", tokens);
-    section_card(ui, tokens, |ui| {
-        Frame::new()
-            .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, 18))
-            .show(ui, |ui| {
-                Frame::new()
-                    .fill(Color32::from_rgb(16, 22, 30))
-                    .stroke(Stroke::new(1.0, tokens.card_border))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(egui::Margin::symmetric(20, 24))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.vertical_centered(|ui| {
-                            let preview_size = 15.0 * (scale_pct as f32 / 100.0);
-                            let fg_col = fg_colors.get(fg_idx).map(|c| c.1).unwrap_or(Color32::WHITE);
-                            let bg_col = bg_options
-                                .get(bg_idx)
-                                .map(|b| b.1)
-                                .unwrap_or(Color32::TRANSPARENT);
-                            let font = match font_name.as_str() {
-                                "Mono" => crate::cnx_theme::font_mono(preview_size),
-                                "Segoe UI" => FontId::new(preview_size, FontFamily::Proportional),
-                                _ => crate::cnx_theme::font_outfit_semibold(preview_size),
-                            };
-                            Frame::new()
-                                .fill(bg_col)
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(14, 6))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new("This is how your subtitles will look.")
-                                            .font(font)
-                                            .color(fg_col),
-                                    );
-                                });
+    paired_groups(ui, tokens, |columns| {
+        let last = columns.len() - 1;
+        let ui = &mut columns[0];
+        group_heading(ui, "Preview & language", tokens);
+        settings_group(ui, |ui| {
+            Frame::new()
+                .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, 18))
+                .show(ui, |ui| {
+                    Frame::new()
+                        .fill(Color32::from_rgb(16, 22, 30))
+                        .stroke(Stroke::new(1.0, tokens.card_border))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(20, 24))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.vertical_centered(|ui| {
+                                let preview_size = 15.0 * (scale_pct as f32 / 100.0);
+                                let fg_col = fg_colors.get(fg_idx).map(|c| c.1).unwrap_or(Color32::WHITE);
+                                let bg_col = bg_options
+                                    .get(bg_idx)
+                                    .map(|b| b.1)
+                                    .unwrap_or(Color32::TRANSPARENT);
+                                let font = match font_name.as_str() {
+                                    "Mono" => crate::cnx_theme::font_mono(preview_size),
+                                    "Segoe UI" => FontId::new(preview_size, FontFamily::Proportional),
+                                    _ => crate::cnx_theme::font_outfit_semibold(preview_size),
+                                };
+                                Frame::new()
+                                    .fill(bg_col)
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(egui::Margin::symmetric(14, 6))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new("This is how your subtitles will look.")
+                                                .font(font)
+                                                .color(fg_col),
+                                        );
+                                    });
+                            });
                         });
-                    });
-            });
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Show subtitles",
-            "Show subtitles when a video starts",
-            "",
-            false,
-            |ui| {
-                if toggle(
-                    ui,
-                    Id::new("set_show_subtitles"),
-                    &mut state.settings.subtitles_overlay,
-                    "Show subtitles",
-                    tokens,
-                )
-                .changed()
-                    && state.settings.subtitles_overlay
-                    && state.settings.default_sub_lang.eq_ignore_ascii_case("off")
-                {
-                    state.settings.default_sub_lang = "auto".to_string();
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Subtitle language",
-            "Preferred subtitle track language",
-            "",
-            false,
-            |ui| {
-                let cur = if !state.settings.subtitles_overlay
-                    || state.settings.default_sub_lang.eq_ignore_ascii_case("off")
-                {
-                    "off"
-                } else {
-                    state.settings.default_sub_lang.as_str()
-                };
-                if let Some(code) = render_lang_select(
-                    ui,
-                    Id::new("set_sub_lang"),
-                    SUB_LANG_OPTIONS,
-                    cur,
-                    "Auto",
-                ) {
-                    state.settings.default_sub_lang = code.to_string();
-                    state.settings.subtitles_overlay = code != "off";
-                }
-            },
-        );
+                });
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Show subtitles",
+                "Show subtitles when a video starts",
+                "",
+                false,
+                |ui| {
+                    if toggle(
+                        ui,
+                        Id::new("set_show_subtitles"),
+                        &mut state.settings.subtitles_overlay,
+                        "Show subtitles",
+                        tokens,
+                    )
+                    .changed()
+                        && state.settings.subtitles_overlay
+                        && state.settings.default_sub_lang.eq_ignore_ascii_case("off")
+                    {
+                        state.settings.default_sub_lang = "auto".to_string();
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Subtitle language",
+                "Preferred subtitle track language",
+                "",
+                false,
+                |ui| {
+                    let cur = if !state.settings.subtitles_overlay
+                        || state.settings.default_sub_lang.eq_ignore_ascii_case("off")
+                    {
+                        "off"
+                    } else {
+                        state.settings.default_sub_lang.as_str()
+                    };
+                    if let Some(code) =
+                        render_lang_select(ui, Id::new("set_sub_lang"), SUB_LANG_OPTIONS, cur, "Auto")
+                    {
+                        state.settings.default_sub_lang = code.to_string();
+                        state.settings.subtitles_overlay = code != "off";
+                    }
+                },
+            );
+        });
+        if last == 0 {
+            ui.add_space(20.);
+        }
+        let ui = &mut columns[last];
+        group_heading(ui, "Appearance", tokens);
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                tokens,
+                "Text size",
+                "Subtitle scale (75%–150%)",
+                "",
+                stack_controls,
+                |ui| {
+                    let pcts = [150, 125, 100, 80];
+                    let mut idx = pcts.iter().position(|p| *p == scale_pct).unwrap_or(2);
+                    if choice_menu(
+                        ui,
+                        Id::new("set_sub_size"),
+                        &["XL", "L", "M", "S"],
+                        &mut idx,
+                        tokens,
+                    ) {
+                        scale_pct = pcts[idx];
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Text colour",
+                "Colour for subtitle lettering",
+                "",
+                stack_controls,
+                |ui| {
+                    color_swatch_group(ui, Id::new("set_sub_colour"), &fg_colors, &mut fg_idx, tokens);
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Text style",
+                "Backdrop box or clear outline",
+                "",
+                stack_controls,
+                |ui| {
+                    let mut idx = bg_idx.min(2);
+                    if choice_menu(
+                        ui,
+                        Id::new("set_sub_style"),
+                        &["Clear", "Dim", "Box"],
+                        &mut idx,
+                        tokens,
+                    ) {
+                        bg_idx = idx;
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Font",
+                "Typeface for rendered subtitles",
+                "",
+                stack_controls,
+                |ui| {
+                    let fonts = ["Mono", "Segoe UI", "Outfit"];
+                    let mut idx = fonts.iter().position(|f| *f == font_name).unwrap_or(2);
+                    if choice_menu(ui, Id::new("set_sub_font"), &fonts, &mut idx, tokens) {
+                        font_name = fonts[idx].to_string();
+                    }
+                },
+            );
+        });
     });
-
-    ui.add_space(20.0);
-    group_heading(ui, "Appearance", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Text size",
-            "Subtitle scale (75%–150%)",
-            "",
-            stack_controls,
-            |ui| {
-                let pcts = [150, 125, 100, 80];
-                let mut idx = pcts.iter().position(|p| *p == scale_pct).unwrap_or(2);
-                if segmented_control(
-                    ui,
-                    Id::new("set_sub_size"),
-                    &["XL", "L", "M", "S"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    scale_pct = pcts[idx];
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Text colour",
-            "Colour for subtitle lettering",
-            "",
-            stack_controls,
-            |ui| {
-                color_swatch_group(
-                    ui,
-                    Id::new("set_sub_colour"),
-                    &fg_colors,
-                    &mut fg_idx,
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Text style",
-            "Backdrop box or clear outline",
-            "",
-            stack_controls,
-            |ui| {
-                let mut idx = bg_idx.min(2);
-                if segmented_control(
-                    ui,
-                    Id::new("set_sub_style"),
-                    &["Clear", "Dim", "Box"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    bg_idx = idx;
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Font",
-            "Typeface for rendered subtitles",
-            "",
-            stack_controls,
-            |ui| {
-                let fonts = ["Mono", "Segoe UI", "Outfit"];
-                let mut idx = fonts.iter().position(|f| *f == font_name).unwrap_or(2);
-                if segmented_control(
-                    ui,
-                    Id::new("set_sub_font"),
-                    &fonts,
-                    &mut idx,
-                    tokens,
-                ) {
-                    font_name = fonts[idx].to_string();
-                }
-            },
-        );
-    });
-
     let changed = (font_name.clone(), scale_pct, fg_idx, bg_idx) != prev_temp;
     ui.data_mut(|d| {
         d.insert_temp(font_id_key, font_name);
@@ -1358,359 +1412,163 @@ fn render_subtitles_tab(
     changed
 }
 
-fn render_casting_tab(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    tokens: &ShellTokens,
-    stack_controls: bool,
-) {
-    group_heading(ui, "Transcoding & quality", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Max resolution",
-            "Fast mode: transcoding is capped at 720p with speed presets for instant starts",
-            "",
-            stack_controls || ui.available_width() < 640.0,
-            |ui| {
-                let vals = [0u32, 2160, 1080, 720, 480];
-                let mut idx = vals
-                    .iter()
-                    .position(|v| *v == state.settings.cast.max_height)
-                    .unwrap_or(3);
-                if segmented_control(
-                    ui,
-                    Id::new("set_cast_max_height"),
-                    &["Original", "4K", "1080p", "720p", "480p"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    state.settings.cast.max_height = vals[idx];
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Max bitrate",
-            "Target video bitrate cap when transcoding",
-            "",
-            stack_controls || ui.available_width() < 640.0,
-            |ui| {
-                let vals = [0u32, 20, 12, 8, 4];
-                let mut idx = vals
-                    .iter()
-                    .position(|v| *v == state.settings.cast.max_bitrate_mbps)
-                    .unwrap_or(0);
-                if segmented_control(
-                    ui,
-                    Id::new("set_cast_max_bitrate"),
-                    &["Auto", "20M", "12M", "8M", "4M"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    state.settings.cast.max_bitrate_mbps = vals[idx];
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Video encoder",
-            "Hardware or software H.264 encoder for cast HLS transcoding",
-            "",
-            stack_controls || ui.available_width() < 640.0,
-            |ui| {
-                let opts = [
-                    ("auto", "Auto"),
-                    ("nvenc", "NVENC"),
-                    ("qsv", "QSV"),
-                    ("amf", "AMF"),
-                    ("mf", "Win MF"),
-                    ("software", "CPU (x264)"),
-                ];
-                let cur = opts
-                    .iter()
-                    .find(|(c, _)| c.eq_ignore_ascii_case(&state.settings.cast.preferred_encoder))
-                    .map(|(_, l)| *l)
-                    .unwrap_or("Auto");
-                let labels: Vec<&str> = opts.iter().map(|(_, l)| *l).collect();
-                let w = ui.available_width().clamp(160.0, 220.0);
-                if let Some(i) = cnx_select(ui, Id::new("set_cast_encoder"), w, 34.0, cur, &labels, false) {
-                    state.settings.cast.preferred_encoder = opts[i].0.to_string();
-                    state.settings.cast.force_software_encode = opts[i].0 == "software";
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Force SDR tone-mapping",
-            "Convert 10-bit HDR (PQ/HLG) to BT.709 SDR during cast transcodes",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_cast_force_sdr"),
-                    &mut state.settings.cast.force_sdr,
-                    "Force SDR tone-mapping",
-                    tokens,
-                );
-            },
-        );
-    });
+fn render_casting_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens, stack_controls: bool) {
+    paired_groups(ui, tokens, |columns| {
+        let last = columns.len() - 1;
+        let ui = &mut columns[0];
+        group_heading(ui, "Casting", tokens);
+        ui.scope(|ui| crate::cast_ui::cast_options(ui, &mut state.settings.cast, tokens));
 
-    ui.add_space(18.0);
-    group_heading(ui, "Subtitles & audio", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Start with subtitles",
-            "Automatically select preferred subtitle track when casting starts",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_cast_start_sub"),
-                    &mut state.settings.cast.start_subtitle,
-                    "Start with subtitles",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Always burn subtitles",
-            "Burn subtitles into the video stream for TVs with limited caption support",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_cast_burn_sub"),
-                    &mut state.settings.cast.always_burn_subtitles,
-                    "Always burn subtitles",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Burned subtitle backdrop",
-            "Draw a dark translucent backdrop behind burned-in subtitles",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_cast_burn_bg"),
-                    &mut state.settings.cast.burned_subtitle_background,
-                    "Burned subtitle backdrop",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Force stereo audio",
-            "Downmix multi-channel surround audio to 2.0 AAC during cast",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_cast_stereo"),
-                    &mut state.settings.cast.force_stereo,
-                    "Force stereo audio",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Normalize audio loudness",
-            "Apply EBU R128 loudness normalization when casting",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_cast_loudnorm"),
-                    &mut state.settings.cast.normalize_loudness,
-                    "Normalize audio loudness",
-                    tokens,
-                );
-            },
-        );
-    });
-
-    ui.add_space(20.0);
-    group_heading(ui, "Network Streaming & Transcoding", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Allow adaptive transcoding",
-            "Transcode shared streams on the fly when clients select a lower quality",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_stream_allow_tx"),
-                    &mut state.settings.valor_share.allow_transcoding,
-                    "Allow adaptive transcoding",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Max streaming resolution",
-            "Upper resolution limit for remote Valor peer transcodes",
-            "",
-            stack_controls || ui.available_width() < 640.0,
-            |ui| {
-                let vals = [0u32, 2160, 1080, 720, 480, 360];
-                let mut idx = vals
-                    .iter()
-                    .position(|v| *v == state.settings.valor_share.max_stream_height)
-                    .unwrap_or(0);
-                if segmented_control(
-                    ui,
-                    Id::new("set_stream_max_height"),
-                    &["Original", "4K", "1080p", "720p", "480p", "360p"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    state.settings.valor_share.max_stream_height = vals[idx];
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Max streaming bitrate",
-            "Video bitrate cap when transcoding over LAN",
-            "",
-            stack_controls || ui.available_width() < 640.0,
-            |ui| {
-                let vals = [0u32, 20, 12, 8, 4];
-                let mut idx = vals
-                    .iter()
-                    .position(|v| *v == state.settings.valor_share.max_stream_bitrate_mbps)
-                    .unwrap_or(0);
-                if segmented_control(
-                    ui,
-                    Id::new("set_stream_max_bitrate"),
-                    &["Auto", "20M", "12M", "8M", "4M"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    state.settings.valor_share.max_stream_bitrate_mbps = vals[idx];
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Streaming encoder",
-            "H.264 encoder used when transcoding shared Valor streams",
-            "",
-            stack_controls || ui.available_width() < 640.0,
-            |ui| {
-                let opts = [
-                    ("auto", "Auto"),
-                    ("nvenc", "NVENC"),
-                    ("qsv", "QSV"),
-                    ("amf", "AMF"),
-                    ("software", "CPU (x264)"),
-                ];
-                let cur = opts
-                    .iter()
-                    .find(|(c, _)| c.eq_ignore_ascii_case(&state.settings.valor_share.stream_encoder))
-                    .map(|(_, l)| *l)
-                    .unwrap_or("Auto");
-                let labels: Vec<&str> = opts.iter().map(|(_, l)| *l).collect();
-                let w = ui.available_width().clamp(160.0, 220.0);
-                if let Some(i) = cnx_select(ui, Id::new("set_stream_encoder"), w, 34.0, cur, &labels, false) {
-                    state.settings.valor_share.stream_encoder = opts[i].0.to_string();
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Force SDR tone-mapping",
-            "Convert 10-bit HDR to BT.709 SDR during remote transcodes",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_stream_force_sdr"),
-                    &mut state.settings.valor_share.stream_force_sdr,
-                    "Force SDR tone-mapping",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Force stereo audio",
-            "Downmix surround audio to 2.0 AAC during remote transcodes",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_stream_stereo"),
-                    &mut state.settings.valor_share.stream_force_stereo,
-                    "Force stereo audio",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Normalize streaming loudness",
-            "Apply EBU R128 loudness normalization to transcoded streams",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_stream_loudnorm"),
-                    &mut state.settings.valor_share.stream_normalize_loudness,
-                    "Normalize streaming loudness",
-                    tokens,
-                );
-            },
-        );
+        if last == 0 {
+            ui.add_space(20.);
+        }
+        let ui = &mut columns[last];
+        group_heading(ui, "Media server", tokens);
+        settings_group(ui, |ui| {
+            switch_row(
+                ui,
+                tokens,
+                "Allow adaptive transcoding",
+                "Transcode shared streams on the fly when clients select a lower quality",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_stream_allow_tx"),
+                        &mut state.settings.valor_share.allow_transcoding,
+                        "Allow adaptive transcoding",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Max streaming resolution",
+                "Upper resolution limit for remote Valor peer transcodes",
+                "",
+                stack_controls || ui.available_width() < 640.0,
+                |ui| {
+                    let vals = [0u32, 2160, 1080, 720, 480, 360];
+                    let mut idx = vals
+                        .iter()
+                        .position(|v| *v == state.settings.valor_share.max_stream_height)
+                        .unwrap_or(0);
+                    if choice_menu(
+                        ui,
+                        Id::new("set_stream_max_height"),
+                        &["Original", "4K", "1080p", "720p", "480p", "360p"],
+                        &mut idx,
+                        tokens,
+                    ) {
+                        state.settings.valor_share.max_stream_height = vals[idx];
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Max streaming bitrate",
+                "Video bitrate cap when transcoding over LAN",
+                "",
+                stack_controls || ui.available_width() < 640.0,
+                |ui| {
+                    let vals = [0u32, 20, 12, 8, 4];
+                    let mut idx = vals
+                        .iter()
+                        .position(|v| *v == state.settings.valor_share.max_stream_bitrate_mbps)
+                        .unwrap_or(0);
+                    if choice_menu(
+                        ui,
+                        Id::new("set_stream_max_bitrate"),
+                        &["Auto", "20M", "12M", "8M", "4M"],
+                        &mut idx,
+                        tokens,
+                    ) {
+                        state.settings.valor_share.max_stream_bitrate_mbps = vals[idx];
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Streaming encoder",
+                "H.264 encoder used when transcoding shared Valor streams",
+                "",
+                stack_controls || ui.available_width() < 640.0,
+                |ui| {
+                    let opts = [
+                        ("auto", "Auto"),
+                        ("nvenc", "NVENC"),
+                        ("qsv", "QSV"),
+                        ("amf", "AMF"),
+                        ("software", "CPU (x264)"),
+                    ];
+                    let cur = opts
+                        .iter()
+                        .find(|(c, _)| c.eq_ignore_ascii_case(&state.settings.valor_share.stream_encoder))
+                        .map(|(_, l)| *l)
+                        .unwrap_or("Auto");
+                    let labels: Vec<&str> = opts.iter().map(|(_, l)| *l).collect();
+                    let w = ui.available_width().clamp(160.0, 220.0);
+                    if let Some(i) =
+                        cnx_select(ui, Id::new("set_stream_encoder"), w, 34.0, cur, &labels, false)
+                    {
+                        state.settings.valor_share.stream_encoder = opts[i].0.to_string();
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "Force SDR tone-mapping",
+                "Convert 10-bit HDR to BT.709 SDR during remote transcodes",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_stream_force_sdr"),
+                        &mut state.settings.valor_share.stream_force_sdr,
+                        "Force SDR tone-mapping",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "Force stereo audio",
+                "Downmix surround audio to 2.0 AAC during remote transcodes",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_stream_stereo"),
+                        &mut state.settings.valor_share.stream_force_stereo,
+                        "Force stereo audio",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "Normalize streaming loudness",
+                "Apply EBU R128 loudness normalization to transcoded streams",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_stream_loudnorm"),
+                        &mut state.settings.valor_share.stream_normalize_loudness,
+                        "Normalize streaming loudness",
+                        tokens,
+                    );
+                },
+            );
+        });
     });
 }
 
@@ -1722,91 +1580,92 @@ fn render_library_tab(
 ) -> Option<ShellAction> {
     let mut out = None;
 
-    group_heading(ui, "Watched folders", tokens);
-    section_card(ui, tokens, |ui| {
-        Frame::new()
-            .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                    if action_button(ui, "+ Add folder", ButtonVariant::Primary, tokens).clicked() {
-                        out = Some(ShellAction::AddFolderPicker);
-                    }
-                    if action_button(ui, "Rescan all", ButtonVariant::Default, tokens).clicked() {
-                        out = Some(ShellAction::ScanAllFolders);
-                    }
-                    if action_button(ui, "Exclude subfolder", ButtonVariant::Default, tokens)
-                        .clicked()
-                    {
-                        out = Some(ShellAction::ExcludeSubfolderPicker);
-                    }
-                });
-            });
-
-        row_divider(ui, tokens);
-
-        Frame::new()
-            .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
-            .show(ui, |ui| {
-                if state.root_folders.is_empty() {
-                    ui.label(
-                        RichText::new("No folders added yet.")
-                            .size(13.0)
-                            .color(tokens.text_secondary),
-                    );
-                } else {
-                    for (idx, folder) in state.root_folders.iter().enumerate() {
-                        if idx > 0 {
-                            ui.add_space(8.0);
-                        }
-                        let path_str = folder.path.display().to_string();
-                        folder_row(ui, &folder.name, &path_str, false, tokens, icons, |ui| {
-                            if action_button(ui, "Remove", ButtonVariant::Default, tokens).clicked()
-                            {
-                                out = Some(ShellAction::RemoveFolder(folder.path.clone()));
-                            }
-                            if action_button(ui, "Exclude...", ButtonVariant::Default, tokens)
-                                .clicked()
-                            {
-                                out = Some(ShellAction::ExcludeSubfolderInRoot(folder.path.clone()));
-                            }
-                            if action_button(ui, "Rescan", ButtonVariant::Default, tokens).clicked()
-                            {
-                                out = Some(ShellAction::ScanFolder(folder.path.clone()));
-                            }
-                        });
-                    }
-                }
-            });
-    });
-
-    if !state.excluded_paths.is_empty() {
-        ui.add_space(20.0);
-        group_heading(ui, "Excluded folders", tokens);
-        section_card(ui, tokens, |ui| {
+    paired_groups(ui, tokens, |columns| {
+        let last = columns.len() - 1;
+        let ui = &mut columns[0];
+        group_heading(ui, "Watched folders", tokens);
+        settings_group(ui, |ui| {
             Frame::new()
                 .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
                 .show(ui, |ui| {
-                    for (idx, excluded) in state.excluded_paths.iter().enumerate() {
-                        if idx > 0 {
-                            ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                        if action_button(ui, "+ Add folder", ButtonVariant::Primary, tokens).clicked() {
+                            out = Some(ShellAction::AddFolderPicker);
                         }
-                        let ex_path = excluded.display().to_string();
-                        let ex_name = excluded
-                            .file_name()
-                            .map(|s| s.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| ex_path.clone());
-                        folder_row(ui, &ex_name, &ex_path, true, tokens, icons, |ui| {
-                            if action_button(ui, "Restore", ButtonVariant::Default, tokens)
-                                .clicked()
-                            {
-                                out = Some(ShellAction::IncludeSubfolder(excluded.clone()));
+                        if action_button(ui, "Rescan all", ButtonVariant::Default, tokens).clicked() {
+                            out = Some(ShellAction::ScanAllFolders);
+                        }
+                        if action_button(ui, "Exclude subfolder", ButtonVariant::Default, tokens).clicked() {
+                            out = Some(ShellAction::ExcludeSubfolderPicker);
+                        }
+                    });
+                });
+
+            row_divider(ui, tokens);
+
+            Frame::new()
+                .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
+                .show(ui, |ui| {
+                    if state.root_folders.is_empty() {
+                        ui.label(
+                            RichText::new("No folders added yet.")
+                                .size(13.0)
+                                .color(tokens.text_secondary),
+                        );
+                    } else {
+                        for (idx, folder) in state.root_folders.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(8.0);
                             }
-                        });
+                            let path_str = folder.path.display().to_string();
+                            folder_row(ui, &folder.name, &path_str, false, tokens, icons, |ui| {
+                                if action_button(ui, "Remove", ButtonVariant::Default, tokens).clicked() {
+                                    out = Some(ShellAction::RemoveFolder(folder.path.clone()));
+                                }
+                                if action_button(ui, "Exclude...", ButtonVariant::Default, tokens).clicked() {
+                                    out = Some(ShellAction::ExcludeSubfolderInRoot(folder.path.clone()));
+                                }
+                                if action_button(ui, "Rescan", ButtonVariant::Default, tokens).clicked() {
+                                    out = Some(ShellAction::ScanFolder(folder.path.clone()));
+                                }
+                            });
+                        }
                     }
                 });
         });
-    }
+
+        if last == 0 {
+            ui.add_space(20.);
+        }
+        let ui = &mut columns[last];
+        group_heading(ui, "Excluded folders", tokens);
+        if state.excluded_paths.is_empty() {
+            ui.label(RichText::new("No folders excluded").color(tokens.text_secondary));
+        } else {
+            settings_group(ui, |ui| {
+                Frame::new()
+                    .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
+                    .show(ui, |ui| {
+                        for (idx, excluded) in state.excluded_paths.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(8.0);
+                            }
+                            let ex_path = excluded.display().to_string();
+                            let ex_name = excluded
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| ex_path.clone());
+                            folder_row(ui, &ex_name, &ex_path, true, tokens, icons, |ui| {
+                                if action_button(ui, "Restore", ButtonVariant::Default, tokens).clicked() {
+                                    out = Some(ShellAction::IncludeSubfolder(excluded.clone()));
+                                }
+                            });
+                        }
+                    });
+            });
+        }
+    });
 
     out
 }
@@ -1821,7 +1680,9 @@ fn api_status_color(state: &ShellState, service_id: &str, tokens: &ShellTokens) 
 }
 
 fn any_api_checking(state: &ShellState) -> bool {
-    ["tmdb", "omdb", "theintrodb", "introdb", "opensubtitles", "trakt"].iter().any(|id| state.api_connection_checking.contains(*id))
+    ["tmdb", "omdb", "theintrodb", "introdb", "opensubtitles", "trakt"]
+        .iter()
+        .any(|id| state.api_connection_checking.contains(*id))
 }
 
 fn api_check_all_button(ui: &mut Ui, tokens: &ShellTokens, state: &ShellState, out_action: &mut ShellAction) {
@@ -1829,7 +1690,11 @@ fn api_check_all_button(ui: &mut Ui, tokens: &ShellTokens, state: &ShellState, o
     if checking {
         ui.ctx().request_repaint();
     }
-    let label = if checking { "Checking\u{2026}" } else { "Check all connections" };
+    let label = if checking {
+        "Checking\u{2026}"
+    } else {
+        "Check all connections"
+    };
     if action_button(ui, label, ButtonVariant::Primary, tokens).clicked() && !checking {
         *out_action = ShellAction::CheckAllApiConnections;
     }
@@ -1854,7 +1719,7 @@ fn render_integrations_tab(
         state.settings.theintrodb_enabled,
     );
 
-    section_card(ui, tokens, |ui| {
+    settings_group(ui, |ui| {
         setting_row(
             ui,
             tokens,
@@ -1868,161 +1733,211 @@ fn render_integrations_tab(
         );
     });
     ui.add_space(20.0);
-    group_heading(ui, "Music and audio", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(ui, tokens, "MusicBrainz and Cover Art Archive",
-            "Look up artists, albums and covers when you request song details.", "", false, |ui| {
-                toggle(ui, Id::new("audio_credits"), &mut state.settings.audio_credits, "Music credits", tokens);
-            });
-        row_divider(ui, tokens);
-        setting_row(ui, tokens, "LRCLIB",
-            "Search for lyrics on request. Embedded tags and local artwork work offline.", "", false, |ui| {
-                toggle(ui, Id::new("audio_lyrics"), &mut state.settings.audio_lyrics, "Lyrics", tokens);
-            });
-    });
-    ui.add_space(20.);
-    group_heading(ui, "Trakt.tv", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Scrobble watched items",
-            "Automatically mark movies & episodes watched on Trakt",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_trakt_scrobble"),
-                    &mut state.settings.trakt_scrobble,
-                    "Scrobble watched items",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Sync ratings",
-            "Keep ratings in sync with your Trakt account",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_trakt_ratings"),
-                    &mut state.settings.trakt_sync_ratings,
-                    "Sync ratings",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        // Show an editable username only during setup.
-        setting_row_colored(
-            ui,
-            tokens,
-            "Trakt account",
-            if !state.settings.trakt_access_token.trim().is_empty() {
-                ""
-            } else {
-                "Connect with a device code at trakt.tv/activate"
-            },
-            "",
-            state.settings.trakt_access_token.trim().is_empty(),
-            if state.api_connection_status.get("trakt") == Some(&crate::shell::ApiConnectionStatus::Active) || (!state.settings.trakt_access_token.trim().is_empty() && !state.api_connection_status.contains_key("trakt")) { Color32::from_rgb(0x34, 0xD3, 0x99) } else if state.api_connection_status.contains_key("trakt") { Color32::from_rgb(0xF8, 0x71, 0x71) } else { tokens.text_primary },
-            |ui| {
-                let connected = !state.settings.trakt_access_token.trim().is_empty();
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let edit_id = Id::new("edit_trakt_username");
-                    let editing = ui.data(|d| d.get_temp::<bool>(edit_id)).unwrap_or_default();
-                    if !connected || editing {
-                        styled_text_input(ui, Id::new("set_trakt_username"),
-                            &mut state.settings.trakt_username, "Username (optional)", false, 170., tokens);
-                    }
-                    if connected {
-                        let username = state.settings.trakt_username.trim();
-                        let status = if username.is_empty() { "Connected".to_owned() } else { format!("@{username}") };
-                        let label = if editing { "Done".to_owned() } else { status };
-                        if ui.add(egui::Button::new(RichText::new(label).color(tokens.success)).frame(false))
-                            .on_hover_text("Edit Trakt username").clicked() {
-                            ui.data_mut(|d| d.insert_temp(edit_id, !editing));
+    paired_groups(ui, tokens, |columns| {
+        let last = columns.len() - 1;
+        let ui = &mut columns[0];
+        group_heading(ui, "Music and audio", tokens);
+        settings_group(ui, |ui| {
+            switch_row(
+                ui,
+                tokens,
+                "MusicBrainz and Cover Art Archive",
+                "Look up artists, albums and covers when you request song details.",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("audio_credits"),
+                        &mut state.settings.audio_credits,
+                        "Music credits",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "LRCLIB",
+                "Search for lyrics on request. Embedded tags and local artwork work offline.",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("audio_lyrics"),
+                        &mut state.settings.audio_lyrics,
+                        "Lyrics",
+                        tokens,
+                    );
+                },
+            );
+        });
+        ui.add_space(20.);
+        group_heading(ui, "Trakt.tv", tokens);
+        settings_group(ui, |ui| {
+            switch_row(
+                ui,
+                tokens,
+                "Scrobble watched items",
+                "Automatically mark movies & episodes watched on Trakt",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_trakt_scrobble"),
+                        &mut state.settings.trakt_scrobble,
+                        "Scrobble watched items",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "Sync ratings",
+                "Keep ratings in sync with your Trakt account",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_trakt_ratings"),
+                        &mut state.settings.trakt_sync_ratings,
+                        "Sync ratings",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            // Show an editable username only during setup.
+            setting_row_colored(
+                ui,
+                tokens,
+                "Trakt account",
+                if !state.settings.trakt_access_token.trim().is_empty() {
+                    ""
+                } else {
+                    "Connect with a device code at trakt.tv/activate"
+                },
+                "",
+                state.settings.trakt_access_token.trim().is_empty(),
+                if state.api_connection_status.get("trakt")
+                    == Some(&crate::shell::ApiConnectionStatus::Active)
+                    || (!state.settings.trakt_access_token.trim().is_empty()
+                        && !state.api_connection_status.contains_key("trakt"))
+                {
+                    Color32::from_rgb(0x34, 0xD3, 0x99)
+                } else if state.api_connection_status.contains_key("trakt") {
+                    Color32::from_rgb(0xF8, 0x71, 0x71)
+                } else {
+                    tokens.text_primary
+                },
+                |ui| {
+                    let connected = !state.settings.trakt_access_token.trim().is_empty();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let edit_id = Id::new("edit_trakt_username");
+                        let editing = ui.data(|d| d.get_temp::<bool>(edit_id)).unwrap_or_default();
+                        if !connected || editing {
+                            styled_text_input(
+                                ui,
+                                Id::new("set_trakt_username"),
+                                &mut state.settings.trakt_username,
+                                "Username (optional)",
+                                false,
+                                170.,
+                                tokens,
+                            );
                         }
-                        if action_button(ui, "Disconnect", ButtonVariant::Danger, tokens).clicked() {
-                            *out_action = ShellAction::DisconnectTrakt;
+                        if connected {
+                            let username = state.settings.trakt_username.trim();
+                            let status = if username.is_empty() {
+                                "Connected".to_owned()
+                            } else {
+                                format!("@{username}")
+                            };
+                            let label = if editing { "Done".to_owned() } else { status };
+                            if ui
+                                .add(
+                                    egui::Button::new(RichText::new(label).color(tokens.success))
+                                        .frame(false),
+                                )
+                                .on_hover_text("Edit Trakt username")
+                                .clicked()
+                            {
+                                ui.data_mut(|d| d.insert_temp(edit_id, !editing));
+                            }
+                            if action_button(ui, "Disconnect", ButtonVariant::Danger, tokens).clicked() {
+                                *out_action = ShellAction::DisconnectTrakt;
+                            }
+                        } else if let Some((user_code, _device_code, verify_url)) =
+                            state.trakt_device_code.clone()
+                        {
+                            ui.label(
+                                RichText::new(format!("Code {user_code} — {verify_url}"))
+                                    .size(12.5)
+                                    .color(tokens.text_secondary),
+                            );
+                            if action_button(ui, "Verify activation", ButtonVariant::Primary, tokens)
+                                .clicked()
+                            {
+                                *out_action = ShellAction::PollTraktDeviceToken;
+                            }
+                            if action_button(ui, "Cancel", ButtonVariant::Default, tokens).clicked() {
+                                state.trakt_device_code = None;
+                                state.trakt_status_msg = Some("Trakt activation cancelled.".to_string());
+                            }
+                        } else {
+                            if action_button(ui, "Connect Trakt", ButtonVariant::Primary, tokens).clicked() {
+                                *out_action = ShellAction::StartTraktDeviceAuth;
+                            }
                         }
-                    } else if let Some((user_code, _device_code, verify_url)) =
-                        state.trakt_device_code.clone()
-                    {
+                    });
+                    if let Some(msg) = &state.trakt_status_msg {
+                        ui.add_space(6.0);
                         ui.label(
-                            RichText::new(format!("Code {user_code} — {verify_url}"))
+                            RichText::new(msg.as_str())
                                 .size(12.5)
                                 .color(tokens.text_secondary),
                         );
-                        if action_button(ui, "Verify activation", ButtonVariant::Primary, tokens).clicked() {
-                            *out_action = ShellAction::PollTraktDeviceToken;
-                        }
-                        if action_button(ui, "Cancel", ButtonVariant::Default, tokens).clicked() {
-                            state.trakt_device_code = None;
-                            state.trakt_status_msg =
-                                Some("Trakt activation cancelled.".to_string());
-                        }
-                    } else {
-                        if action_button(ui, "Connect Trakt", ButtonVariant::Primary, tokens).clicked() {
-                            *out_action = ShellAction::StartTraktDeviceAuth;
-                        }
                     }
-                });
-                if let Some(msg) = &state.trakt_status_msg {
-                    ui.add_space(6.0);
-                    ui.label(
-                        RichText::new(msg.as_str())
-                            .size(12.5)
-                            .color(tokens.text_secondary),
+                },
+            );
+        });
+        if last == 0 {
+            ui.add_space(20.);
+        }
+        let ui = &mut columns[last];
+        group_heading(ui, "Metadata", tokens);
+        settings_group(ui, |ui| {
+            switch_row(
+                ui,
+                tokens,
+                "Enable TMDB metadata",
+                "Fetch artwork and episode metadata automatically",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_tmdb_enabled"),
+                        &mut state.settings.tmdb_enabled,
+                        "Enable TMDB metadata",
+                        tokens,
                     );
-                }
-            },
-        );
-    });
-
-    ui.add_space(20.0);
-    group_heading(ui, "Metadata", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Enable TMDB metadata",
-            "Fetch artwork and episode metadata automatically",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_tmdb_enabled"),
-                    &mut state.settings.tmdb_enabled,
-                    "Enable TMDB metadata",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row_colored(
-            ui,
-            tokens,
-            "TMDB API Key",
-            // No description when TMDB is verified active (green label).
-            if state.api_connection_status.get("tmdb") == Some(&crate::shell::ApiConnectionStatus::Active) {
-                ""
-            } else {
-                "Your v3 API key or v4 Read Access Token (masked and stored locally)"
-            },
-            "",
-            false,
-            api_status_color(state, "tmdb", tokens),
-            |ui| {
-                styled_text_input(
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row_colored(
+                ui,
+                tokens,
+                "TMDB API Key",
+                // No description when TMDB is verified active (green label).
+                if state.api_connection_status.get("tmdb") == Some(&crate::shell::ApiConnectionStatus::Active)
+                {
+                    ""
+                } else {
+                    "Your v3 API key or v4 Read Access Token (masked and stored locally)"
+                },
+                "",
+                false,
+                api_status_color(state, "tmdb", tokens),
+                |ui| {
+                    styled_text_input(
                         ui,
                         Id::new("set_tmdb_api_key"),
                         &mut state.settings.tmdb_api_key,
@@ -2031,23 +1946,24 @@ fn render_integrations_tab(
                         250.0,
                         tokens,
                     );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row_colored(
-            ui,
-            tokens,
-            "OMDb API Key",
-            if state.api_connection_status.get("omdb") == Some(&crate::shell::ApiConnectionStatus::Active) {
-                ""
-            } else {
-                "Optional OMDb API key for IMDb ratings (stored locally)"
-            },
-            "",
-            false,
-            api_status_color(state, "omdb", tokens),
-            |ui| {
-                styled_text_input(
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row_colored(
+                ui,
+                tokens,
+                "OMDb API Key",
+                if state.api_connection_status.get("omdb") == Some(&crate::shell::ApiConnectionStatus::Active)
+                {
+                    ""
+                } else {
+                    "Optional OMDb API key for IMDb ratings (stored locally)"
+                },
+                "",
+                false,
+                api_status_color(state, "omdb", tokens),
+                |ui| {
+                    styled_text_input(
                         ui,
                         Id::new("set_omdb_api_key"),
                         &mut state.settings.omdb_api_key,
@@ -2056,39 +1972,55 @@ fn render_integrations_tab(
                         250.0,
                         tokens,
                     );
-            },
-        );
-        row_divider(ui, tokens);
-        for (id, name, hint) in [
-            ("theintrodb", "TheIntroDB v4", "Intro, recap, preview and credits by media ID. No key required."),
-            ("introdb", "IntroDB", "IMDb-based timestamps and post-credits scenes. No key required."),
-        ] {
-            if id == "introdb" { row_divider(ui, tokens); }
-            let color = api_status_color(state, id, tokens);
-            let enabled = if id == "introdb" { &mut state.settings.introdb_enabled } else { &mut state.settings.theintrodb_enabled };
-            setting_row_colored(ui, tokens, name, hint, "", false, color, |ui| {
-                toggle(ui, Id::new(("segment_provider",id)), enabled, name, tokens);
-            });
-        }
-    });
+                },
+            );
+            row_divider(ui, tokens);
+            for (id, name, hint) in [
+                (
+                    "theintrodb",
+                    "TheIntroDB v4",
+                    "Intro, recap, preview and credits by media ID. No key required.",
+                ),
+                (
+                    "introdb",
+                    "IntroDB",
+                    "IMDb-based timestamps and post-credits scenes. No key required.",
+                ),
+            ] {
+                if id == "introdb" {
+                    row_divider(ui, tokens);
+                }
+                let color = api_status_color(state, id, tokens);
+                let enabled = if id == "introdb" {
+                    &mut state.settings.introdb_enabled
+                } else {
+                    &mut state.settings.theintrodb_enabled
+                };
+                setting_row_colored(ui, tokens, name, hint, "", false, color, |ui| {
+                    toggle(ui, Id::new(("segment_provider", id)), enabled, name, tokens);
+                });
+            }
+        });
 
-    ui.add_space(20.0);
-    group_heading(ui, "OpenSubtitles & Discord", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row_colored(
-            ui,
-            tokens,
-            "OpenSubtitles API Key",
-            if state.api_connection_status.get("opensubtitles") == Some(&crate::shell::ApiConnectionStatus::Active) {
-                ""
-            } else {
-                "Your OpenSubtitles.com REST API key (stored locally)"
-            },
-            "",
-            false,
-            api_status_color(state, "opensubtitles", tokens),
-            |ui| {
-                styled_text_input(
+        ui.add_space(20.0);
+        group_heading(ui, "OpenSubtitles & Discord", tokens);
+        settings_group(ui, |ui| {
+            setting_row_colored(
+                ui,
+                tokens,
+                "OpenSubtitles API Key",
+                if state.api_connection_status.get("opensubtitles")
+                    == Some(&crate::shell::ApiConnectionStatus::Active)
+                {
+                    ""
+                } else {
+                    "Your OpenSubtitles.com REST API key (stored locally)"
+                },
+                "",
+                false,
+                api_status_color(state, "opensubtitles", tokens),
+                |ui| {
+                    styled_text_input(
                         ui,
                         Id::new("set_osub_api_key"),
                         &mut state.settings.opensubtitles_api_key,
@@ -2097,89 +2029,83 @@ fn render_integrations_tab(
                         250.0,
                         tokens,
                     );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "OpenSubtitles language",
-            "Default subtitle download language",
-            "",
-            stack_controls,
-            |ui| {
-                let langs = ["English (en)", "Japanese (ja)", "Spanish (es)"];
-                let mut idx = langs
-                    .iter()
-                    .position(|l| *l == state.settings.opensubtitles_language)
-                    .unwrap_or(0);
-                if segmented_control(
-                    ui,
-                    Id::new("set_osub_lang"),
-                    &["English", "Japanese", "Spanish"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    state.settings.opensubtitles_language = langs[idx].to_string();
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Auto-download subtitles",
-            "Automatically fetch missing subtitles on playback",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_osub_auto_dl"),
-                    &mut state.settings.opensubtitles_auto_download,
-                    "Auto-download subtitles",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Hash matching",
-            "Prefer exact file-hash subtitle matches",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_osub_hash"),
-                    &mut state.settings.opensubtitles_hash_match,
-                    "Hash matching",
-                    tokens,
-                );
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Discord Rich Presence",
-            "Show active movie or episode in your Discord status",
-            "",
-            false,
-            |ui| {
-                toggle(
-                    ui,
-                    Id::new("set_discord_rpc"),
-                    &mut state.settings.discord_rpc_enabled,
-                    "Discord Rich Presence",
-                    tokens,
-                );
-            },
-        );
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "OpenSubtitles language",
+                "Default subtitle download language",
+                "",
+                stack_controls,
+                |ui| {
+                    let langs = ["English (en)", "Japanese (ja)", "Spanish (es)"];
+                    let mut idx = langs
+                        .iter()
+                        .position(|l| *l == state.settings.opensubtitles_language)
+                        .unwrap_or(0);
+                    if choice_menu(
+                        ui,
+                        Id::new("set_osub_lang"),
+                        &["English", "Japanese", "Spanish"],
+                        &mut idx,
+                        tokens,
+                    ) {
+                        state.settings.opensubtitles_language = langs[idx].to_string();
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "Auto-download subtitles",
+                "Automatically fetch missing subtitles on playback",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_osub_auto_dl"),
+                        &mut state.settings.opensubtitles_auto_download,
+                        "Auto-download subtitles",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "Hash matching",
+                "Prefer exact file-hash subtitle matches",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_osub_hash"),
+                        &mut state.settings.opensubtitles_hash_match,
+                        "Hash matching",
+                        tokens,
+                    );
+                },
+            );
+            row_divider(ui, tokens);
+            switch_row(
+                ui,
+                tokens,
+                "Discord Rich Presence",
+                "Show active movie or episode in your Discord status",
+                |ui| {
+                    toggle(
+                        ui,
+                        Id::new("set_discord_rpc"),
+                        &mut state.settings.discord_rpc_enabled,
+                        "Discord Rich Presence",
+                        tokens,
+                    );
+                },
+            );
+        });
     });
-
     (
         &state.settings.opensubtitles_api_key,
         &state.settings.opensubtitles_language,
@@ -2190,125 +2116,130 @@ fn render_integrations_tab(
         state.settings.audio_lyrics,
         state.settings.introdb_enabled,
         state.settings.theintrodb_enabled,
-    ) != (&prev.0, &prev.1, prev.2, prev.3, prev.4, prev.5, prev.6, prev.7, prev.8)
+    ) != (
+        &prev.0, &prev.1, prev.2, prev.3, prev.4, prev.5, prev.6, prev.7, prev.8,
+    )
 }
 
-fn render_permissions(
-    ui: &mut Ui,
-    state: &mut ShellState,
-    tokens: &ShellTokens,
-    action: &mut ShellAction,
-) {
-    let button = |ui: &mut Ui, label: &str| {
-        action_button(ui, label, ButtonVariant::Default, tokens).clicked()
-    };
-    group_heading(ui, "Local network", tokens);
-    section_card(ui, tokens, |ui| {
-        Frame::new().inner_margin(16).show(ui,|ui|{
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("Discovery, casting and hosting").strong().size(16.));
-            let receivers=state.cast_devices.iter().filter(|d|d.protocol!=valor_cast::CastProtocol::WebReceiver).count();
-            let status=if state.network_scanning_lan || state.cast_snapshot.scanning {"Searching…".into()}
-                else if !state.discovered_valor_peers.is_empty() || receivers>0 {
-                    format!("{} Valor peers · {} known cast devices",state.discovered_valor_peers.len(),receivers)
-                } else if state.network_lan_scan_done {"No replies. Check network access and make sure both devices are on the same network.".into()}
-                else {"Scan to check for nearby devices. Your system may request local network access.".into()};
-            ui.label(RichText::new(status).color(tokens.text_secondary));
-            if let Some(error)=&state.lan_access_error {ui.colored_label(tokens.danger_text,error);}
-            #[cfg(target_os="macos")]
-            ui.label("If access was denied, enable Valor in Privacy & Security → Local Network, then scan again.");
-            ui.label(if state.share_server_url.is_some() {"Hosting · Listening"} else if state.settings.valor_share.enabled {"Hosting · Not listening"} else {"Hosting · Off"});
-            ui.add_space(6.);
-            ui.horizontal_wrapped(|ui|{
-                for (name,id) in [("Scan devices","scan"),("Network settings","network"),("Firewall","firewall")] {
-                    if button(ui,name){*action=ShellAction::Permission(id);}
-                }
-            });
-            #[cfg(windows)] {
-                ui.add_space(8.);
-                ui.label("Allow this copy of Valor to receive TCP streams and UDP discovery (9473–9474) from the local subnet on private networks only. Windows will ask for administrator approval.");
+fn render_permissions(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens, action: &mut ShellAction) {
+    let button =
+        |ui: &mut Ui, label: &str| action_button(ui, label, ButtonVariant::Default, tokens).clicked();
+    paired_groups(ui, tokens, |columns| {
+        let last = columns.len() - 1;
+        let ui = &mut columns[0];
+        group_heading(ui, "Local network", tokens);
+        settings_group(ui, |ui| {
+            Frame::new().inner_margin(16).show(ui,|ui|{
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Discovery, casting and hosting").strong().size(16.));
+                let receivers=state.cast_devices.iter().filter(|d|d.protocol!=valor_cast::CastProtocol::WebReceiver).count();
+                let status=if state.network_scanning_lan || state.cast_snapshot.scanning {"Searching…".into()}
+                    else if !state.discovered_valor_peers.is_empty() || receivers>0 {
+                        format!("{} Valor peers · {} known cast devices",state.discovered_valor_peers.len(),receivers)
+                    } else if state.network_lan_scan_done {"No replies. Check network access and make sure both devices are on the same network.".into()}
+                    else {"Scan to check for nearby devices. Your system may request local network access.".into()};
+                ui.label(RichText::new(status).color(tokens.text_secondary));
+                if let Some(error)=&state.lan_access_error {ui.colored_label(tokens.danger_text,error);}
+                #[cfg(target_os="macos")]
+                ui.label("If access was denied, enable Valor in Privacy & Security → Local Network, then scan again.");
+                ui.label(if state.share_server_url.is_some() {"Hosting · Listening"} else if state.settings.valor_share.enabled {"Hosting · Not listening"} else {"Hosting · Off"});
+                ui.add_space(6.);
                 ui.horizontal_wrapped(|ui|{
-                    if button(ui,"Allow private LAN"){*action=ShellAction::Permission("allow");}
-                    if button(ui,"Remove Valor rules"){*action=ShellAction::Permission("remove");}
+                    for (name,id) in [("Scan devices","scan"),("Network settings","network"),("Firewall","firewall")] {
+                        if button(ui,name){*action=ShellAction::Permission(id);}
+                    }
                 });
-            }
-            if !state.permission_message.is_empty(){ui.label(&state.permission_message);}
+                #[cfg(windows)] {
+                    ui.add_space(8.);
+                    ui.label("Allow this copy of Valor to receive TCP streams and UDP discovery (9473–9474) from the local subnet on private networks only. Windows will ask for administrator approval.");
+                    ui.horizontal_wrapped(|ui|{
+                        if button(ui,"Allow private LAN"){*action=ShellAction::Permission("allow");}
+                        if button(ui,"Remove Valor rules"){*action=ShellAction::Permission("remove");}
+                    });
+                }
+                if !state.permission_message.is_empty(){ui.label(&state.permission_message);}
+            });
         });
-    });
-    ui.add_space(14.);
-    group_heading(ui, "Background and startup", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Run in background",
-            "Close to the tray and keep the server and peer discovery running. Use Quit Valor to exit.",
-            "",
-            false,
-            |ui| {
-                let mut bg = state.settings.valor_share.run_in_background;
-                if toggle(
-                    ui,
-                    Id::new("set_run_in_background"),
-                    &mut bg,
-                    "Run in background",
-                    tokens,
-                ).changed() {
-                    state.settings.valor_share.run_in_background = bg;
-                    *action = ShellAction::SaveValorShareSettings;
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Start at sign-in",
-            "Launch Valor automatically when you sign in.",
-            "",
-            false,
-            |ui| {
-                let mut autostart = state.settings.valor_share.start_at_sign_in;
-                if toggle(
-                    ui,
-                    Id::new("set_start_at_sign_in"),
-                    &mut autostart,
-                    "Start at sign-in",
-                    tokens,
-                )
-                .changed()
-                {
-                    state.settings.valor_share.start_at_sign_in = autostart;
-                    *action = ShellAction::SaveValorShareSettings;
-                }
-            },
-        );
+        if last == 0 {
+            ui.add_space(20.);
+        }
+        let ui = &mut columns[last];
+        group_heading(ui, "Background and startup", tokens);
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                tokens,
+                "Run in background",
+                "Close to the tray and keep the server and peer discovery running. Use Quit Valor to exit.",
+                "",
+                false,
+                |ui| {
+                    let mut bg = state.settings.valor_share.run_in_background;
+                    if toggle(
+                        ui,
+                        Id::new("set_run_in_background"),
+                        &mut bg,
+                        "Run in background",
+                        tokens,
+                    )
+                    .changed()
+                    {
+                        state.settings.valor_share.run_in_background = bg;
+                        *action = ShellAction::SaveValorShareSettings;
+                    }
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Start at sign-in",
+                "Launch Valor automatically when you sign in.",
+                "",
+                false,
+                |ui| {
+                    let mut autostart = state.settings.valor_share.start_at_sign_in;
+                    if toggle(
+                        ui,
+                        Id::new("set_start_at_sign_in"),
+                        &mut autostart,
+                        "Start at sign-in",
+                        tokens,
+                    )
+                    .changed()
+                    {
+                        state.settings.valor_share.start_at_sign_in = autostart;
+                        *action = ShellAction::SaveValorShareSettings;
+                    }
+                },
+            );
 
-        Frame::new().inner_margin(12).show(ui, |ui| {
-            ui.label(if state.tray_ready {
-                "Background icon active"
-            } else if state.settings.valor_share.run_in_background {
-                "Background icon unavailable · Closing will quit Valor"
-            } else {
-                "Background operation off"
-            });
-            ui.label(format!("Startup · {}", state.login_status));
-            ui.horizontal_wrapped(|ui| {
-                if button(ui, "Startup settings") {
-                    *action = ShellAction::Permission("startup");
-                }
-                if button(ui, "Refresh") {
-                    *action = ShellAction::Permission("refresh");
-                }
-                if state.tray_ready && button(ui, "Quit Valor") {
-                    *action = ShellAction::QuitApplication;
-                }
+            Frame::new().inner_margin(12).show(ui, |ui| {
+                ui.label(if state.tray_ready {
+                    "Background icon active"
+                } else if state.settings.valor_share.run_in_background {
+                    "Background icon unavailable · Closing will quit Valor"
+                } else {
+                    "Background operation off"
+                });
+                ui.label(format!("Startup · {}", state.login_status));
+                ui.horizontal_wrapped(|ui| {
+                    if button(ui, "Startup settings") {
+                        *action = ShellAction::Permission("startup");
+                    }
+                    if button(ui, "Refresh") {
+                        *action = ShellAction::Permission("refresh");
+                    }
+                    if state.tray_ready && button(ui, "Quit Valor") {
+                        *action = ShellAction::QuitApplication;
+                    }
+                });
             });
         });
+        ui.add_space(14.);
     });
-    ui.add_space(14.);
     group_heading(ui, "Files and removable drives", tokens);
-    section_card(ui, tokens, |ui| {
+    settings_group(ui, |ui| {
         Frame::new().inner_margin(16).show(ui,|ui|{
             ui.set_width(ui.available_width());
             #[cfg(windows)]
@@ -2336,15 +2267,20 @@ fn render_general_tab(
     confirm_dialog: &mut Option<ConfirmDialogKind>,
 ) -> Option<ShellAction> {
     let mut out_action = None;
-    if ui.add(egui::Button::new("Replay quick tour").corner_radius(12).min_size(vec2(150.,36.))).clicked() {
-        state.settings_modal_open = false;
-        state.tour.start();
-    }
-    if !state.settings.valor_share.run_in_background && action_button(ui, "Quit Valor", ButtonVariant::Default, tokens).clicked() {
-        return Some(ShellAction::QuitApplication);
-    }
+    ui.horizontal_wrapped(|ui| {
+        if action_button(ui, "Replay quick tour", ButtonVariant::Default, tokens).clicked() {
+            state.settings_modal_open = false;
+            state.tour.start();
+        }
+        if !state.settings.valor_share.run_in_background
+            && action_button(ui, "Quit Valor", ButtonVariant::Default, tokens).clicked()
+        {
+            out_action = Some(ShellAction::QuitApplication);
+        }
+    });
+    ui.add_space(16.);
     group_heading(ui, "Appearance", tokens);
-    section_card(ui, tokens, |ui| {
+    settings_group(ui, |ui| {
         Frame::new()
             .inner_margin(egui::Margin::symmetric(ROW_PAD_X as i8, ROW_PAD_Y as i8))
             .show(ui, |ui| {
@@ -2364,7 +2300,7 @@ fn render_general_tab(
                     .iter()
                     .position(|v| *v == state.settings.text_scale_pct)
                     .unwrap_or(2);
-                if segmented_control(
+                if choice_menu(
                     ui,
                     Id::new("set_interface_text_size"),
                     &["120%", "110%", "100%", "90%"],
@@ -2378,90 +2314,82 @@ fn render_general_tab(
     });
 
     ui.add_space(20.0);
-    group_heading(ui, "Privacy", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Clear watch history",
-            "Removes watch history and recents",
-            "",
-            stack_controls,
-            |ui| {
-                if action_button(ui, "Clear watch history", ButtonVariant::Danger, tokens).clicked()
-                {
-                    *confirm_dialog = Some(ConfirmDialogKind::ClearWatchHistory);
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Clear all resume positions",
-            "Reset every video to start from the beginning",
-            "",
-            stack_controls,
-            |ui| {
-                if action_button(
-                    ui,
-                    "Clear all resume positions",
-                    ButtonVariant::Danger,
-                    tokens,
-                )
-                .clicked()
-                {
-                    *confirm_dialog = Some(ConfirmDialogKind::ClearResumePositions);
-                }
-            },
-        );
-    });
-
-    ui.add_space(20.0);
-    #[cfg(windows)]
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Open with Valor",
-            "Bind Windows 'Open with' and media formats to the native Rust player",
-            "",
-            stack_controls,
-            |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    if action_button(ui, "Repair Open With", ButtonVariant::Primary, tokens).clicked() {
-                        out_action = Some(ShellAction::RegisterFileAssociations);
+    paired_groups(ui, tokens, |columns| {
+        let last = columns.len() - 1;
+        let ui = &mut columns[0];
+        group_heading(ui, "Privacy", tokens);
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                tokens,
+                "Clear watch history",
+                "Removes watch history and recents",
+                "",
+                stack_controls,
+                |ui| {
+                    if action_button(ui, "Clear watch history", ButtonVariant::Danger, tokens).clicked() {
+                        *confirm_dialog = Some(ConfirmDialogKind::ClearWatchHistory);
                     }
-                    if action_button(ui, "Default Apps…", ButtonVariant::Default, tokens).clicked() {
-                        out_action = Some(ShellAction::OpenDefaultAppsSettings);
-                    }
-                    if state.settings.valor_share.run_in_background
-                        && action_button(ui, "Quit Valor", ButtonVariant::Danger, tokens).clicked()
+                },
+            );
+            row_divider(ui, tokens);
+            setting_row(
+                ui,
+                tokens,
+                "Clear all resume positions",
+                "Reset every video to start from the beginning",
+                "",
+                stack_controls,
+                |ui| {
+                    if action_button(ui, "Clear all resume positions", ButtonVariant::Danger, tokens)
+                        .clicked()
                     {
-                        out_action = Some(ShellAction::QuitApplication);
+                        *confirm_dialog = Some(ConfirmDialogKind::ClearResumePositions);
                     }
-                });
-            },
-        );
-    });
+                },
+            );
+        });
 
-    ui.add_space(20.0);
-    group_heading(ui, "About", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Valor",
-            "Version 0.1.0",
-            "",
-            false,
-            |ui| {
+        ui.add_space(20.0);
+        #[cfg(windows)]
+        settings_group(ui, |ui| {
+            setting_row(
+                ui,
+                tokens,
+                "Open with Valor",
+                "Bind Windows 'Open with' and media formats to the native Rust player",
+                "",
+                stack_controls,
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if action_button(ui, "Repair Open With", ButtonVariant::Primary, tokens).clicked() {
+                            out_action = Some(ShellAction::RegisterFileAssociations);
+                        }
+                        if action_button(ui, "Default Apps…", ButtonVariant::Default, tokens).clicked() {
+                            out_action = Some(ShellAction::OpenDefaultAppsSettings);
+                        }
+                        if state.settings.valor_share.run_in_background
+                            && action_button(ui, "Quit Valor", ButtonVariant::Danger, tokens).clicked()
+                        {
+                            out_action = Some(ShellAction::QuitApplication);
+                        }
+                    });
+                },
+            );
+        });
+        if last == 0 {
+            ui.add_space(20.);
+        }
+        let ui = &mut columns[last];
+        group_heading(ui, "About", tokens);
+        settings_group(ui, |ui| {
+            setting_row(ui, tokens, "Valor", "Version 0.1.0", "", false, |ui| {
                 if action_button(ui, "Reset defaults", ButtonVariant::Danger, tokens).clicked() {
                     *confirm_dialog = Some(ConfirmDialogKind::ResetDefaults);
                 }
-            },
-        );
+            });
+        });
     });
     out_action
 }
@@ -2889,12 +2817,13 @@ mod tests {
             (560.0, 660.0, 1.0, 7),
             (560.0, 660.0, 1.0, 8),
             (1280.0, 800.0, 1.0, 8),
-        ] {
+        ].into_iter().chain((0..SETTINGS_CATEGORIES.len()).map(|tab| (960., 600., 1., tab))) {
             ctx.set_zoom_factor(zoom);
             let mut state = ShellState::new();
             state.selected_nav = NavItem::Home;
             state.settings_modal_open = true;
             state.settings_section = tab;
+            if w == 960. { state.settings.skin_id = "netflix".into(); }
 
             let raw_input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(w / zoom, h / zoom))),

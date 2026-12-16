@@ -77,6 +77,7 @@ fn main() -> eframe::Result<()> {
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Valor")
+            .with_drag_and_drop(true)
             .with_icon(std::sync::Arc::new(app_icon))
             .with_inner_size([win_w, win_h])
             .with_min_inner_size([960.0, 600.0])

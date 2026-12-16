@@ -39,6 +39,61 @@ use valor_ui::{
     shell_tokens::ShellTokens,
 };
 
+fn take_media_drop(ctx: &egui::Context, playlist: bool) -> Vec<PathBuf> {
+    ctx.input_mut(|i| {
+        let mut paths = Vec::new();
+        i.raw.dropped_files.retain(|file| {
+            let path = file.path();
+            if !valor_library::scanner::is_media_file(path) || !path.is_file() {
+                return false;
+            }
+            if playlist && valor_core::path_utils::audio_mime(path).is_none() {
+                return true;
+            }
+            paths.push(path.to_path_buf());
+            false
+        });
+        paths
+    })
+}
+
+#[test]
+fn media_drop_handles_mixed_files_once_and_respects_playlist_editor() {
+    #[derive(Debug)]
+    struct File(PathBuf);
+    impl egui::DroppedFile for File {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let files = ["notes.txt", "clip.mp4", "sound.flac", "movie.mkv"].map(|name| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, []).unwrap();
+        path
+    });
+    for playlist in [false, true] {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput::default();
+        for path in &files {
+            input.dropped_files.push(Arc::new(File(path.clone())));
+        }
+        let mut output = ctx.run_ui(input, |ui| {
+            let expected = if playlist { &files[2..3] } else { &files[1..] };
+            assert_eq!(take_media_drop(ui.ctx(), playlist), expected);
+            assert!(take_media_drop(ui.ctx(), playlist).is_empty());
+            assert_eq!(
+                ui.ctx().input(|i| i.raw.dropped_files.len()),
+                if playlist { 2 } else { 0 }
+            );
+        });
+        output.textures_delta.clear();
+    }
+}
+
 enum ScanUiEvent {
     Mounted(PathBuf, String, Result<mounts::Mount,String>),
     Changed(PathBuf),
@@ -860,7 +915,7 @@ impl ValorShellApp {
     }
 
     fn open_multiple_files(&mut self) {
-        if let Some(mut paths) = rfd::FileDialog::new()
+        if let Some(paths) = rfd::FileDialog::new()
             .add_filter(
                 "Media Files",
                 &[
@@ -869,28 +924,156 @@ impl ValorShellApp {
             )
             .pick_files()
         {
-            self.music.separate(&mut paths,false);
-            if !paths.is_empty() {
-                self.player_error = None;
-                self.playback_started_at = chrono::Utc::now();
-                self.begin_opening(
-                    paths[0]
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| "Media".to_string()),
-                );
-                if let Err(error) = self.player.send(PlayerCommand::Open {
-                    paths: self.expand_single(paths),
-                    start_index: 0,
-                    start_position_secs: 0.0,
-                    origin: valor_player::OpenOrigin::default(),
+            self.open_media_paths(paths);
+        }
+    }
+
+    fn open_media_paths(&mut self, mut paths: Vec<PathBuf>) {
+        self.music.separate(&mut paths, false);
+        if !paths.is_empty() {
+            self.player_error = None;
+            self.playback_started_at = chrono::Utc::now();
+            self.begin_opening(
+                paths[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "Media".to_string()),
+            );
+            if let Err(error) = self.player.send(PlayerCommand::Open {
+                paths: self.expand_single(paths),
+                start_index: 0,
+                start_position_secs: 0.0,
+                origin: valor_player::OpenOrigin::default(),
                 server_started: false,
-                }) {
-                    self.opening_media = None;
-                    self.player_error = Some(error);
+            }) {
+                self.opening_media = None;
+                self.player_error = Some(error);
+            }
+        }
+    }
+
+    fn leave_video(&mut self, ctx: &egui::Context, snapshot: &valor_player::PlayerSnapshot) {
+        let waiting = matches!(
+            snapshot.state,
+            PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking
+        );
+        self.opening_media = None;
+        self.opening_token = self.opening_token.wrapping_add(1);
+        self.resolving_magnet = None;
+        *self.player_render_error.lock() = None;
+        self.player_ui.audio_only = false;
+        self.exit_pip(ctx);
+        if self.is_fullscreen || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+            self.is_fullscreen = false;
+            self.player_ui.is_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        if let Some(path) = snapshot.path.as_deref().filter(|_| !waiting) {
+            self.save_playback_session(path, snapshot.position_secs, snapshot.duration_secs);
+        }
+        let _ = self.player.send(PlayerCommand::Stop {
+            token: snapshot.token,
+        });
+        self.player_error = None;
+    }
+
+    fn handle_media_input(&mut self, ctx: &egui::Context) {
+        if self.state.settings.skin_id.eq_ignore_ascii_case("netflix")
+            && !ctx.egui_wants_keyboard_input()
+            && !self.state.search_focused
+            && self.file_dialog.is_none()
+            && self.stream_bar.is_none()
+            && !self.state.settings_modal_open
+            && !self.state.cast_modal_open
+            && self.state.active_popup.is_none()
+            && self.matcher.is_none()
+        {
+            let link = ctx.input_mut(|input| {
+                let (index, link) = input.events.iter().enumerate().find_map(|(index, event)| {
+                    let egui::Event::Paste(text) = event else {
+                        return None;
+                    };
+                    clipboard::pasted_link(text).ok().map(|link| (index, link))
+                })?;
+                input.events.remove(index);
+                input.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
+                Some(link)
+            });
+            if let Some(link) = link {
+                self.player_error = None;
+                if link.starts_with("magnet:?") {
+                    self.play_any_source(&link);
+                } else {
+                    self.start_playback(PathBuf::from(link));
                 }
             }
         }
+
+        let (hovering, dropping) =
+            ctx.input(|i| (!i.raw.hovered_files.is_empty(), !i.raw.dropped_files.is_empty()));
+        if !hovering && !dropping {
+            return;
+        }
+        let snapshot = self.player.snapshot().read().clone();
+        let video_active = snapshot.state != PlaybackState::Idle || self.opening_media.is_some();
+        // The playlist editor owns video drops while it is visible.
+        let playlist = !video_active
+            && self.state.selected_playlist_id.is_some()
+            && !self.state.settings_modal_open
+            && !self.state.cast_modal_open
+            && (self.state.selected_nav == NavItem::Playlists
+                || (self.state.selected_nav == NavItem::Library
+                    && self.state.library_subview == valor_ui::shell_state::LibrarySubView::Category
+                    && self.state.library_tab == LibraryTab::Playlists));
+        if hovering && !dropping && !playlist {
+            let area = ctx.content_rect();
+            let painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::new("media_drop"),
+            ));
+            painter.rect_filled(area, 12, egui::Color32::from_black_alpha(182));
+            painter.rect_stroke(
+                area.shrink(14.),
+                16,
+                egui::Stroke::new(2., egui::Color32::WHITE),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                "Drop to play",
+                egui::FontId::proportional(26.),
+                egui::Color32::WHITE,
+            );
+        }
+        if !dropping {
+            return;
+        }
+        let paths = take_media_drop(ctx, playlist);
+        if paths.is_empty() {
+            return;
+        }
+        if paths
+            .iter()
+            .all(|p| valor_core::path_utils::audio_mime(p).is_some())
+        {
+            if video_active {
+                self.leave_video(ctx, &snapshot);
+            }
+            self.music.open_files(&paths);
+            if playlist && ctx.input(|i| !i.raw.dropped_files.is_empty()) {
+                return;
+            }
+            self.state.selected_nav = NavItem::Music;
+            self.state.selected_folder = None;
+            self.state.library_subview = valor_ui::shell_state::LibrarySubView::Category;
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
+        } else if paths.len() == 1 {
+            self.start_playback(paths.into_iter().next().unwrap());
+        } else {
+            self.open_media_paths(paths);
+        }
+        ctx.request_repaint();
     }
 
     fn open_from_clipboard(&mut self) {
@@ -2147,16 +2330,7 @@ impl eframe::App for ValorShellApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.quit_requested { return; }
-        let mut dropped: Vec<_> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        if !dropped.is_empty() {
-            self.music.separate(&mut dropped,false);
-            if dropped.is_empty() {
-                self.state.selected_nav = NavItem::Music;
-                self.state.selected_folder = None;
-            } else if dropped[0].is_file() && valor_library::scanner::is_media_file(&dropped[0]) {
-                self.start_playback(dropped[0].clone());
-            }
-        }
+        self.handle_media_input(ui.ctx());
         ui.ctx().all_styles_mut(|s| {
             s.interaction.tooltip_delay = 31_536_000.;
             s.interaction.tooltip_grace_time = 0.;
@@ -3456,28 +3630,7 @@ impl eframe::App for ValorShellApp {
                 ctx.request_repaint_after(std::time::Duration::from_millis(33));
             }
             if action.leave {
-                self.opening_media=None;
-                self.opening_token=self.opening_token.wrapping_add(1);
-                self.resolving_magnet=None;
-                *self.player_render_error.lock()=None;
-                self.player_ui.audio_only = false;
-                self.exit_pip(&ctx);
-                if self.is_fullscreen || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
-                    self.is_fullscreen = false;
-                    self.player_ui.is_fullscreen = false;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                }
-                if let Some(path) = snapshot.path.as_deref().filter(|_| !waiting) {
-                    self.save_playback_session(
-                        path,
-                        snapshot.position_secs,
-                        snapshot.duration_secs,
-                    );
-                }
-                let _ = self.player.send(PlayerCommand::Stop {
-                    token: snapshot.token,
-                });
-                self.player_error = None;
+                self.leave_video(&ctx, &snapshot);
             }
             return;
         }

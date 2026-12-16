@@ -338,6 +338,7 @@ fn issue_smooth_seek(
     seconds: f64,
     command_sender: &mut dyn FnMut(PlayerCommand),
 ) {
+    if snapshot.seek_blocked { return; }
     let max_pos = if snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0 {
         snapshot.duration_secs
     } else {
@@ -832,8 +833,9 @@ pub fn show_cnx_player(
         }
 
         let seek_hit = Rect::from_min_max(pos2(seek_left, seek_y - 12.0), pos2(seek_right, seek_y + 12.0));
-        let seek_resp = ui.allocate_rect(seek_hit, Sense::click_and_drag());
-        if seek_resp.hovered() || seek_resp.dragged() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
+        let can_seek = has_dur && !snapshot.seek_blocked;
+        let seek_resp = ui.allocate_rect(seek_hit, if can_seek { Sense::click_and_drag() } else { Sense::hover() });
+        if can_seek && (seek_resp.hovered() || seek_resp.dragged()) { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
         if seek_resp.dragged() {
             if !state.is_seeking {
                 state.is_seeking = true;
@@ -910,7 +912,7 @@ pub fn show_cnx_player(
         let thumb_r = if seek_resp.hovered() || state.is_seeking { 6.0 } else { 5.0 };
         ui.painter().circle_filled(pos2(thumb_x, seek_y), thumb_r, Color32::WHITE);
         ui.painter().circle_stroke(pos2(thumb_x, seek_y), thumb_r, Stroke::new(2.0, theme_accent));
-        if state.is_seeking || (seek_resp.hovered() && state.timeline_peek && has_dur) {
+        if state.is_seeking || (seek_resp.hovered() && state.timeline_peek && can_seek) {
             let peek_pos = if state.is_seeking {
                 cur_pos
             } else {
