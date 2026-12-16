@@ -1238,11 +1238,7 @@ pub fn show(
         if back_resp.clicked() {
             action.leave = true;
         }
-        let top_title = snapshot
-            .title
-            .clone()
-            .or_else(|| snapshot.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "Playing".to_string());
+        let top_title = valor_player::resolve_snapshot_title(snapshot, state.remote_title.as_deref());
         let top_sub = {
             let ext = snapshot.path.as_ref().filter(|p| !valor_player::is_network_source(p)).and_then(|p| p.extension()).map(|e| e.to_string_lossy().to_uppercase()).unwrap_or_default();
             let res = if snapshot.video_width > 0 { format!("{}x{}", snapshot.video_width, snapshot.video_height) } else { String::new() };
@@ -1371,16 +1367,13 @@ pub fn show(
 
         let is_paused = snapshot.state != PlaybackState::Playing;
         if is_paused || state.media_banner_start.elapsed() < Duration::from_secs(6) {
-            let display_title = state.remote_title.as_deref()
-                .or(snapshot.title.as_deref())
-                .or_else(|| snapshot.path.as_deref()?.file_name()?.to_str())
-                .unwrap_or_default();
+            let display_title = valor_player::resolve_snapshot_title(snapshot, state.remote_title.as_deref());
             if !display_title.is_empty() {
                 let title_color = Color32::from_white_alpha((240.0 * overlay_alpha) as u8);
                 ui.painter().text(
                     Pos2::new(seek_rect.left(), seek_y - 18.0),
                     Align2::LEFT_BOTTOM,
-                    display_title,
+                    &display_title,
                     FontId::proportional(20.0),
                     title_color,
                 );

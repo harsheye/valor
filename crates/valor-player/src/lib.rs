@@ -8,7 +8,11 @@ pub mod preview;
 pub mod queue;
 pub mod service;
 pub use preview::{HeroPreviewService, PreviewBridge};
-pub use service::PlayerService;
+pub use service::{
+    clean_remote_media_title, clean_title_from_filename, display_name_from_url,
+    is_generic_or_opaque_remote_title, parse_content_disposition, resolve_snapshot_title,
+    PlayerService,
+};
 
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};

@@ -473,6 +473,13 @@ impl<'a> ShellRenderer<'a> {
             vec2(available_rect.width(), if is_netflix_theme { 0.0 } else { dimensions::TITLEBAR_HEIGHT }),
         );
         state.ensure_library_models(items, positions);
+        if state.selected_nav == NavItem::Library
+            && state.library_subview == crate::shell_state::LibrarySubView::Category
+            && state.selected_series.is_none()
+            && state.selected_folder.is_none()
+        {
+            state.apply_default_library_tab();
+        }
         let active_items = std::sync::Arc::clone(&state.library_cache.active_items);
         let visible_total_videos = if items.is_empty() {
             total_videos
@@ -902,7 +909,7 @@ impl<'a> ShellRenderer<'a> {
         if is_netflix_theme && state.active_popup.is_none()
             && state.selected_media_info.is_none() && state.history_ui.repeat_watch.is_none()
         {
-            crate::showcase::window_controls(ui, &mut action, state.settings.valor_share.run_in_background);
+            crate::showcase::window_controls(ui, &mut action, state.settings.valor_share.run_in_background && state.settings.valor_share.enabled);
         }
 
         if state.tour.active() && !state.settings_modal_open {
@@ -1503,7 +1510,7 @@ impl<'a> ShellRenderer<'a> {
             .on_hover_cursor(CursorIcon::PointingHand);
         let close_resp = ui
             .interact(close_rect, ui.id().with("win_close"), Sense::click())
-            .on_hover_text(if state.settings.valor_share.run_in_background { "Hide to tray" } else { "Quit Valor" })
+            .on_hover_text(if state.settings.valor_share.run_in_background && state.settings.valor_share.enabled { "Hide to tray" } else { "Quit Valor" })
             .on_hover_cursor(CursorIcon::PointingHand);
 
         for (response, area) in [(&min_resp, min_rect), (&max_resp, max_rect)] {
@@ -2198,6 +2205,7 @@ impl<'a> ShellRenderer<'a> {
                         state.library_subview = crate::shell_state::LibrarySubView::Category;
                         state.selected_folder = None;
                         state.library_tab = tabs[next_idx].0;
+                        state.library_tab_user_picked = true;
                         state.selected_series = None;
                     } else if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
                         let prev_idx = (idx + tabs.len() - 1) % tabs.len();
@@ -2205,6 +2213,7 @@ impl<'a> ShellRenderer<'a> {
                         state.library_subview = crate::shell_state::LibrarySubView::Category;
                         state.selected_folder = None;
                         state.library_tab = tabs[prev_idx].0;
+                        state.library_tab_user_picked = true;
                         state.selected_series = None;
                     }
                 }
@@ -2213,6 +2222,7 @@ impl<'a> ShellRenderer<'a> {
                     state.library_subview = crate::shell_state::LibrarySubView::Category;
                     state.selected_folder = None;
                     state.library_tab = tab;
+                    state.library_tab_user_picked = true;
                     state.selected_series = None;
                     ui.ctx()
                         .data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
@@ -6600,6 +6610,7 @@ impl<'a> ShellRenderer<'a> {
                                     for (tab,label,icon) in [(LibraryTab::Movies,"Movies","video"),(LibraryTab::Series,"Shows","tv"),(LibraryTab::Videos,"Media","play")] {
                                         if icon_button(ui,icon,label,state.library_tab==tab) {
                                             state.library_tab=tab;
+                                            state.library_tab_user_picked = true;
                                             state.library_subview=crate::shell_state::LibrarySubView::Category;
                                             state.selected_series=None;
                                         }
@@ -9068,6 +9079,13 @@ impl<'a> ShellRenderer<'a> {
         let purple = self.tokens.accent;
 
         state.ensure_library_models(items, positions);
+        if state.selected_nav == NavItem::Library
+            && state.library_subview == crate::shell_state::LibrarySubView::Category
+            && state.selected_series.is_none()
+            && state.selected_folder.is_none()
+        {
+            state.apply_default_library_tab();
+        }
         let (active_items_arc, series_cards_arc): (
             std::sync::Arc<Vec<MediaItem>>,
             std::sync::Arc<Vec<crate::view_models::SeriesCardViewModel>>,

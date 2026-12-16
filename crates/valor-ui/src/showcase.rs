@@ -803,6 +803,7 @@ pub fn previews(
             } else {
                 crate::view_models::LibraryTab::Series
             };
+            state.library_tab_user_picked = true;
             ui.ctx().data_mut(|d| {
                 d.insert_temp(Id::new("valor_this_pc_main_view"), false);
                 d.remove::<Tile>(active);

@@ -2195,6 +2195,12 @@ pub fn render_library(
     page.set_clip_rect(page_rect);
     let ui = &mut page;
     state.ensure_library_models(items, positions);
+    if state.library_subview == crate::shell_state::LibrarySubView::Category
+        && state.selected_series.is_none()
+        && state.selected_folder.is_none()
+    {
+        state.apply_default_library_tab();
+    }
     let active_items = std::sync::Arc::clone(&state.library_cache.active_items);
     let movies = std::sync::Arc::clone(&state.library_cache.movies);
     let series = std::sync::Arc::clone(&state.library_cache.series);
@@ -2329,6 +2335,7 @@ pub fn render_library(
                     if resp.clicked() {
                         state.library_subview = crate::shell_state::LibrarySubView::Category;
                         state.library_tab = tab;
+                        state.library_tab_user_picked = true;
                         state.selected_series = None;
                     }
                 }
@@ -4285,12 +4292,17 @@ fn render_series_detail_page(
                     });
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                    for (mode,label) in [(true,"Tiles"),(false,"List")] {
+                    for (mode,icon,label) in [(true,"view-grid","Tiles"),(false,"view-list","List")] {
                         let selected=tiles==mode;
                         let accent=if netflix {Color32::from_rgb(211,14,32)} else {colors::ACCENT};
-                        let button=egui::Button::new(RichText::new(label).size(13.).color(if selected && netflix {Color32::WHITE} else if selected {colors::ACCENT_TEXT} else {colors::TEXT}))
-                            .fill(if selected {accent} else {colors::BTN}).corner_radius(8).min_size(Vec2::new(62.,30.));
-                        if ui.add(button).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {tiles=mode;}
+                        let fill=if selected {accent} else {colors::BTN};
+                        let icon_col=if selected && netflix {Color32::WHITE} else if selected {colors::ACCENT_TEXT} else {colors::TEXT};
+                        let (r,resp)=ui.allocate_exact_size(Vec2::new(34.,30.),Sense::click());
+                        ui.painter().rect_filled(r,8,fill);
+                        crate::icons::paint_asset(ui.painter(),Rect::from_center_size(r.center(),Vec2::splat(18.)),icon,icon_col);
+                        let resp=resp.on_hover_text(label).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button,true,selected,label));
+                        if resp.clicked() {tiles=mode;}
                     }
                 });
             });
@@ -4559,18 +4571,21 @@ mod series_detail_tests {
             let mut season = None;
             let mut view_modes = Vec::new();
             for shape in out.shapes {
-                if let egui::Shape::Text(t) = shape.shape {
-                    match t.galley.text() {
+                match &shape.shape {
+                    egui::Shape::Text(t) => match t.galley.text() {
                         "← All series" => back = Some(t.pos),
-                        "Season 1" => season = Some(t.pos),
-                        "List" | "Tiles" => view_modes.push(t.pos),
+                        "Season 1" => season = Some(egui::pos2(t.pos.x, t.pos.y + t.galley.size().y * 0.5)),
                         "Resume S1 E7" => {
                             assert!(t.pos.x + t.galley.size().x <= width, "{title} {width} {:?} {}", t.pos, t.galley.text());
                             actions.push(t.pos.y);
                         }
                         "0 watched" => assert_eq!(t.galley.rows.len(), 1),
                         _ => {}
+                    },
+                    egui::Shape::Rect(r) if (r.rect.width() - 34.).abs() < 0.5 && (r.rect.height() - 30.).abs() < 0.5 => {
+                        view_modes.push(r.rect.center());
                     }
+                    _ => {}
                 }
             }
             let back = back.expect("missing series navigation");

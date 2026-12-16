@@ -745,12 +745,7 @@ pub fn show_cnx_player(
             action.leave = true;
         }
 
-        let title_str = state
-            .remote_title
-            .clone()
-            .or_else(|| snapshot.title.clone())
-            .or_else(|| snapshot.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "Playing".to_string());
+        let title_str = valor_player::resolve_snapshot_title(snapshot, state.remote_title.as_deref());
         let title_galley = layout_single_line(
             ui.ctx(),
             &title_str,

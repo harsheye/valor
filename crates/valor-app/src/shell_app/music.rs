@@ -606,6 +606,24 @@ impl Music {
     pub(super) fn playing(&self) -> bool {
         !self.queue.is_empty() && !self.paused && !self.interrupted && self.error.is_empty()
     }
+    pub(super) fn stop(&mut self) {
+        self.last_sample = None;
+        self.flush();
+        self.paused = true;
+        self.loaded = false;
+        self.repeats_left = 0;
+        self.error.clear();
+        self.pending = None;
+        self.cover_rx = None;
+        self.queue.clear();
+        self.index = 0;
+        self.elapsed = 0.;
+        self.duration = 0.;
+        self.info = Info::default();
+        if let Some(m) = self.mpv.take() {
+            let _ = m.command("stop", &[]);
+        }
+    }
     fn sync_pause(&self) {
         if let Some(m) = &self.mpv {
             let _ = m.set_property("pause", self.paused || self.interrupted);
@@ -1559,10 +1577,17 @@ impl Music {
                             &s.label
                         };
                         let p = ui.painter().with_clip_rect(hit.shrink(5.));
+                        let max_text_w = (hit.max.x - text.x - 12.).max(20.);
+                        let title_fit = valor_ui::ui_helpers::truncate_text_exact(
+                            &p,
+                            title,
+                            FontId::proportional(16.),
+                            max_text_w,
+                        );
                         p.text(
                             text,
                             Align2::LEFT_CENTER,
-                            title,
+                            title_fit,
                             FontId::proportional(16.),
                             t.text_primary,
                         );
@@ -1580,10 +1605,16 @@ impl Music {
                                 clock(stat.seconds)
                             )
                         };
+                        let meta_fit = valor_ui::ui_helpers::truncate_text_exact(
+                            &p,
+                            &meta,
+                            FontId::proportional(12.),
+                            max_text_w,
+                        );
                         p.text(
                             text + vec2(0., 23.),
                             Align2::LEFT_CENTER,
-                            meta,
+                            meta_fit,
                             FontId::proportional(12.),
                             t.text_secondary,
                         );

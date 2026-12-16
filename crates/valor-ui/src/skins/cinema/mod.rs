@@ -1002,12 +1002,20 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                     tk.text_primary,
                 );
             } else if let Some(ref item) = controller.current_item {
-                let galley = ui.painter().layout(
-                    item.title.clone(),
-                    FontId::proportional(tk.title_font),
-                    tk.text_primary,
-                    title_max_w,
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &item.title,
+                    0.0,
+                    egui::TextFormat {
+                        font_id: FontId::proportional(tk.title_font),
+                        color: tk.text_primary,
+                        ..Default::default()
+                    },
                 );
+                job.wrap.max_width = title_max_w;
+                job.wrap.max_rows = 1;
+                job.wrap.break_anywhere = true;
+                let galley = ui.painter().layout_job(job);
                 let gx = (mid_x - galley.size().x * 0.5).max(title_left);
                 ui.painter().galley(
                     Pos2::new(gx, cy - galley.size().y * 0.5),

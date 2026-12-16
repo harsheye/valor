@@ -732,7 +732,7 @@ pub(crate) fn paint_asset(painter: &egui::Painter, rect: Rect, name: &'static st
                 "oklch(49% .217 289)", if name == "trakt" { "#6035d5" } else { "#000000" });
             render_svg_to_image(&svg, size, size).ok()?
         } else {
-            let svg = asset(name)?.replace("#000000", "white");
+            let svg = supplied(name).or_else(|| asset(name))?.replace("#000000", "white");
             render_svg_to_image(&svg, size, size).ok()?
         };
         let texture = ctx.load_texture(name, image, TextureOptions::LINEAR);

@@ -127,16 +127,7 @@ impl<'a> PlayerController<'a> {
 
         let current_item = snapshot.path.as_ref().map(|p| {
             let id = p.to_string_lossy().to_string();
-            let title = snapshot
-                .title
-                .clone()
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| {
-                    p.file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Untitled")
-                        .to_string()
-                });
+            let title = valor_player::resolve_snapshot_title(snapshot, ui_state.remote_title.as_deref());
             ControllerItem {
                 id,
                 title,

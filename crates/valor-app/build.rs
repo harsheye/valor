@@ -42,8 +42,8 @@ fn main() {
     let rc_contents = format!(
         "1 ICON \"{ico_escaped}\"\n\
 1 VERSIONINFO\n\
-FILEVERSION 0,1,0,0\n\
-PRODUCTVERSION 0,1,0,0\n\
+FILEVERSION 1,0,0,0\n\
+PRODUCTVERSION 1,0,0,0\n\
 FILEFLAGSMASK 0x3fL\n\
 FILEFLAGS 0x0L\n\
 FILEOS 0x40004L\n\
@@ -56,11 +56,11 @@ BEGIN\n\
         BEGIN\n\
             VALUE \"CompanyName\", \"Valor\"\n\
             VALUE \"FileDescription\", \"Valor Media Player\"\n\
-            VALUE \"FileVersion\", \"0.1.0\"\n\
+            VALUE \"FileVersion\", \"1.0.0\"\n\
             VALUE \"InternalName\", \"Valor\"\n\
             VALUE \"OriginalFilename\", \"Valor.exe\"\n\
             VALUE \"ProductName\", \"Valor\"\n\
-            VALUE \"ProductVersion\", \"0.1.0\"\n\
+            VALUE \"ProductVersion\", \"1.0.0\"\n\
         END\n\
     END\n\
     BLOCK \"VarFileInfo\"\n\

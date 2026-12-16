@@ -22,7 +22,7 @@
 
 Valor is a **100% native Rust** media player — no Electron, no Tauri, no WebView, no HTML/CSS/JS runtime. Video is decoded by **libmpv** and rendered straight into the application's own OpenGL context, with the egui interface drawn on top in the same frame. The result is a media library that feels instant, idles at near-zero CPU, and plays virtually every container and codec FFmpeg supports.
 
-> **Status:** Valor is in active development (v0.1.0). Expect rough edges, and contributions and bug reports are very welcome.
+> **Status:** Valor is in active development (v1.0.0). Expect rough edges, and contributions and bug reports are very welcome.
 
 ## ✨ Features
 

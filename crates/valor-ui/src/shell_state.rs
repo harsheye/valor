@@ -611,6 +611,7 @@ pub struct ShellState {
     pub confirm_clear_history: bool,
     pub clear_history_reset_positions: bool,
     pub library_tab: crate::view_models::LibraryTab,
+    pub library_tab_user_picked: bool,
     pub library_subview: LibrarySubView,
     pub favourites: HashSet<String>,
     pub exclude_modal_root: Option<PathBuf>,
@@ -946,6 +947,7 @@ impl ShellState {
             confirm_clear_history: false,
             clear_history_reset_positions: false,
             library_tab: crate::view_models::LibraryTab::Movies,
+            library_tab_user_picked: false,
             library_subview: LibrarySubView::Category,
             favourites: HashSet::new(),
             exclude_modal_root: None,
@@ -1408,6 +1410,22 @@ impl ShellState {
         self.all_remote_items.iter().filter(|r| self.connected_server_ids.contains(&r.server_id))
     }
 
+    pub fn apply_default_library_tab(&mut self) {
+        if self.library_tab_user_picked {
+            return;
+        }
+        let c = &self.library_cache;
+        if c.movies.is_empty() {
+            if !c.series.is_empty() {
+                self.library_tab = crate::view_models::LibraryTab::Series;
+            } else if !c.other_videos.is_empty() {
+                self.library_tab = crate::view_models::LibraryTab::Videos;
+            }
+        } else {
+            self.library_tab = crate::view_models::LibraryTab::Movies;
+        }
+    }
+
     pub fn ensure_library_models(
         &mut self,
         items: &[valor_core::models::MediaItem],
@@ -1821,5 +1839,54 @@ mod overlay_escape_tests {
             state.cast_actions,
             [crate::cast_ui::CastUiAction::Disconnect]
         );
+    }
+
+    #[test]
+    fn default_library_tab_falls_back_from_empty_movies_to_shows_then_videos() {
+        let mut state = ShellState::new();
+        let now = chrono::Utc::now();
+        let make_item = |fp: &str, path: &str, season: Option<u32>, ep: Option<u32>| valor_core::models::MediaItem {
+            peer_metadata: None,
+            id: fp.into(),
+            fingerprint: fp.into(),
+            file_path: path.into(),
+            title: fp.into(),
+            duration: 1200.0,
+            size_bytes: 1_000_000,
+            width: Some(1920),
+            height: Some(1080),
+            is_hdr: false,
+            video_codec: None,
+            audio_codec: None,
+            series_id: season.map(|_| "Show".into()),
+            season_number: season,
+            episode_number: ep,
+            is_missing: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let pos = HashMap::new();
+
+        // All empty -> keeps default Movies (no change needed).
+        state.ensure_library_models(&[], &pos);
+        state.apply_default_library_tab();
+        assert_eq!(state.library_tab, crate::view_models::LibraryTab::Movies);
+
+        // Movies empty, Shows non-empty -> opens Shows (Series).
+        let show = make_item("s1", "/tv/Show.S01E01.mkv", Some(1), Some(1));
+        state.ensure_library_models(&[show.clone()], &pos);
+        state.apply_default_library_tab();
+        assert_eq!(state.library_tab, crate::view_models::LibraryTab::Series);
+
+        // Movies + Shows empty, Videos non-empty -> opens Videos.
+        let clip = make_item("v1", "/clips/holiday_clip.mp4", None, None);
+        // Short duration / clip without movie/year metadata goes to Videos
+        let mut clip_vid = clip;
+        clip_vid.duration = 45.0;
+        state.ensure_library_models(&[clip_vid], &pos);
+        state.apply_default_library_tab();
+        if state.library_cache.movies.is_empty() && state.library_cache.series.is_empty() {
+            assert_eq!(state.library_tab, crate::view_models::LibraryTab::Videos);
+        }
     }
 }

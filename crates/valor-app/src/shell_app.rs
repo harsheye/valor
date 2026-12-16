@@ -177,6 +177,9 @@ pub struct ValorShellApp {
     torrent: Arc<valor_cast::TorrentStreamer>,
     remote_resolve_tx: Sender<RemoteResolveMsg>,
     remote_resolve_rx: Receiver<RemoteResolveMsg>,
+    remote_name_tx: Sender<(String, Option<String>)>,
+    remote_name_rx: Receiver<(String, Option<String>)>,
+    remote_name_cache: HashMap<String, Option<String>>,
     clipboard_check: Option<Receiver<clipboard::Result>>,
     clipboard_error: Option<&'static str>,
     /// Media name while a magnet is resolving (metadata + first pieces).
@@ -581,6 +584,7 @@ impl ValorShellApp {
         let (server_tx, server_rx) = mpsc::channel();
         let (lan_scan_tx, lan_scan_rx) = mpsc::channel();
         let (remote_resolve_tx, remote_resolve_rx) = mpsc::channel();
+        let (remote_name_tx, remote_name_rx) = mpsc::channel();
         let mut state = ShellState::new();
         state.history_ui.bookmarks = db.history_bookmarks().unwrap_or_default();
         if let Ok(Some(raw)) = db.get_kv("library-filter") {
@@ -663,6 +667,9 @@ impl ValorShellApp {
             torrent: Arc::new(valor_cast::TorrentStreamer::new()),
             remote_resolve_tx,
             remote_resolve_rx,
+            remote_name_tx,
+            remote_name_rx,
+            remote_name_cache: HashMap::new(),
             clipboard_check: None,
             clipboard_error: None,
             resolving_magnet: None,
@@ -781,7 +788,57 @@ impl ValorShellApp {
         }));
     }
 
-    /// Ask the app to actually quit: stop share/player off the UI thread
+    /// Stop all foreground playback, previews, opening spinners, and UI overlays
+    /// when closing the window or quitting, leaving only background scripts
+    /// (folder watcher + share server) when hiding to the tray.
+    fn stop_foreground_activities(&mut self, ctx: &egui::Context) {
+        let snap = self.player.snapshot().read().clone();
+        if let Some(path) = snap.path.as_deref() {
+            self.save_playback_session(path, snap.position_secs, snap.duration_secs);
+        }
+        if snap.state != PlaybackState::Idle || snap.path.is_some() {
+            let _ = self.player.send(PlayerCommand::Stop { token: snap.token });
+        }
+        self.music.stop();
+        self.hero_preview.stop();
+        self.hero_autoplay = Default::default();
+        self.opening_media = None;
+        self.opening_poster = None;
+        self.opening_token = self.opening_token.wrapping_add(1);
+        self.resolving_magnet = None;
+        self.clipboard_check = None;
+        self.clipboard_error = None;
+        (self.remote_resolve_tx, self.remote_resolve_rx) = mpsc::channel();
+        self.player_error = None;
+        *self.player_render_error.lock() = None;
+        self.player_ui.audio_only = false;
+        self.player_ui.remote_title = None;
+        self.player_ui.remote_resolutions.clear();
+        self.player_ui.series_data = None;
+        self.player_ui.bookmark_fingerprint = None;
+        self.exit_pip(ctx);
+        if self.is_fullscreen || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
+            self.is_fullscreen = false;
+            self.player_ui.is_fullscreen = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        self.stream_bar = None;
+        self.file_dialog = None;
+        self.matcher = None;
+        let _ = self.music.dismiss_dialog();
+        let _ = self.state.dismiss_overlay(ctx);
+        egui::Popup::close_all(ctx);
+    }
+
+    fn server_running(&self) -> bool {
+        self.state.settings.valor_share.enabled || self.valor_share.listen_url.is_some()
+    }
+
+    fn maybe_resolve_remote_name(&mut self, url: &str) {
+        maybe_queue_remote_head(url, &mut self.remote_name_cache, &self.remote_name_tx);
+    }
+
+    /// Ask the app to actually quit: stop foreground playback, share/watchers off the UI thread
     /// (player shutdown takes the same core lock the render callback
     /// holds — calling it inline on the UI thread can deadlock the whole
     /// process), then close the window with `quit_requested` already set so
@@ -791,7 +848,12 @@ impl ValorShellApp {
             return;
         }
         self.quit_requested = true;
+        self.stop_foreground_activities(ctx);
         self.valor_share.stop();
+        self.watches.clear();
+        self.tray_icon.take();
+        self.tray_show_id = None;
+        self.tray_quit_id = None;
         let _ = self.state.settings.save();
         let mut player = std::mem::replace(
             &mut self.player,
@@ -1787,36 +1849,40 @@ impl Default for ValorShellApp {
     }
 }
 
-fn close_to_tray(background: bool, tray_available: bool) -> bool {
-    background && tray_available
+fn close_to_tray(background: bool, server_running: bool, tray_available: bool) -> bool {
+    background && server_running && tray_available
 }
 
 #[test]
 fn close_requires_background_mode_and_a_working_tray() {
-    assert!(close_to_tray(true, true));
-    assert!(!close_to_tray(false, true));
-    assert!(!close_to_tray(false, false));
-    assert!(!close_to_tray(true, false));
+    assert!(close_to_tray(true, true, true));
+    assert!(!close_to_tray(true, false, true));
+    assert!(!close_to_tray(false, true, true));
+    assert!(!close_to_tray(false, false, false));
+    assert!(!close_to_tray(true, true, false));
 }
 
 impl ValorShellApp {
     fn close_window(&mut self, ctx: &egui::Context, native: bool) {
         if self.quit_requested { return; }
-        if !close_to_tray(self.state.settings.valor_share.run_in_background, self.tray_icon.is_some()) {
+        if !close_to_tray(
+            self.state.settings.valor_share.run_in_background,
+            self.server_running(),
+            self.tray_icon.is_some(),
+        ) {
             self.request_quit(ctx);
             return;
         }
         if native {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
-        self.hero_preview.stop();
-        self.hero_autoplay = Default::default();
+        self.stop_foreground_activities(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         ctx.request_repaint();
     }
 
     fn handle_window_events(&mut self, ctx: &egui::Context) {
-        if !self.state.settings.valor_share.run_in_background {
+        if !(self.state.settings.valor_share.run_in_background && self.server_running()) {
             self.tray_icon.take();
             self.tray_show_id = None;
             self.tray_quit_id = None;
@@ -3286,7 +3352,23 @@ impl eframe::App for ValorShellApp {
             let matched_remote = peer_index.and_then(|i| self.state.all_remote_items.get(i))
                 .or_else(|| self.state.all_remote_items.iter().find(|r|
                     r.stream_url == cur_path_str || r.stream_url == base_stream_url));
-            self.player_ui.remote_title = matched_remote.map(|r| r.playback_title());
+            while let Ok((head_url, resolved)) = self.remote_name_rx.try_recv() {
+                if let Some(ref title) = resolved {
+                    if cur_path_str == head_url && self.player_ui.remote_title.is_none() {
+                        self.player_ui.remote_title = Some(title.clone());
+                    }
+                    if self.opening_media.as_deref() == Some("Remote Media") {
+                        self.opening_media = Some(title.clone());
+                    }
+                }
+                self.remote_name_cache.insert(head_url, resolved);
+            }
+            if matched_remote.is_none() && (cur_path_str.starts_with("http://") || cur_path_str.starts_with("https://")) {
+                maybe_queue_remote_head(&cur_path_str, &mut self.remote_name_cache, &self.remote_name_tx);
+            }
+            self.player_ui.remote_title = matched_remote
+                .map(|r| r.playback_title())
+                .or_else(|| self.remote_name_cache.get(&cur_path_str).and_then(|v| v.clone()));
             if let Some(rm) = matched_remote {
                 if rm.stream_url.contains("/api/valor/stream/") {
                     // Ladder from the server detail/items payload when
@@ -5339,7 +5421,11 @@ impl eframe::App for ValorShellApp {
                 clipboard::StreamAction::Play(url) => {
                     self.player_error = None;
                     self.playback_started_at = chrono::Utc::now();
-                    self.begin_opening("Network stream".into());
+                    let label = valor_player::clean_remote_media_title(
+                        &valor_player::display_name_from_url(&url),
+                    );
+                    self.begin_opening(label);
+                    self.maybe_resolve_remote_name(&url);
                     let _ = self.player.send(PlayerCommand::Open {
                         paths: vec![PathBuf::from(url)], start_index: 0, start_position_secs: 0.,
                         origin: valor_player::OpenOrigin::default(), server_started: false,
@@ -5416,6 +5502,12 @@ impl eframe::App for ValorShellApp {
                 } else if !self.music.open_files(&[PathBuf::from(&target)]) {
                     self.player_error = None;
                     self.playback_started_at = chrono::Utc::now();
+                    if valor_player::is_network_source(std::path::Path::new(&target)) {
+                        self.begin_opening(valor_player::clean_remote_media_title(
+                            &valor_player::display_name_from_url(&target),
+                        ));
+                        self.maybe_resolve_remote_name(&target);
+                    }
                     let _ = self.player.send(PlayerCommand::Open {
                         paths: self.expand_single(vec![PathBuf::from(target)]),
                         start_index: 0,
@@ -6233,6 +6325,56 @@ fn trakt_client_id() -> String {
     } else {
         from_env
     }
+}
+
+fn maybe_queue_remote_head(
+    url: &str,
+    cache: &mut HashMap<String, Option<String>>,
+    tx: &Sender<(String, Option<String>)>,
+) {
+    let trimmed = url.trim();
+    if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+        return;
+    }
+    if trimmed.contains("/api/valor/stream/") || cache.contains_key(trimmed) {
+        return;
+    }
+    if !valor_player::display_name_from_url(trimmed).eq_ignore_ascii_case("Remote Media") {
+        return;
+    }
+    cache.insert(trimmed.to_string(), None);
+    let url_owned = trimmed.to_string();
+    let tx = tx.clone();
+    std::thread::Builder::new()
+        .name("valor-remote-head".into())
+        .spawn(move || {
+            let title = resolve_remote_header_title(&url_owned);
+            let _ = tx.send((url_owned, title));
+        })
+        .ok();
+}
+
+fn resolve_remote_header_title(url: &str) -> Option<String> {
+    let mut cmd = silent_curl();
+    cmd.args(["-sI", "-L", "--max-time", "3", "-A", "Valor/1.0.0", url]);
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let headers = String::from_utf8_lossy(&out.stdout);
+    for line in headers.lines().rev() {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-disposition") {
+                if let Some(filename) = valor_player::parse_content_disposition(value) {
+                    let clean = valor_player::clean_remote_media_title(&filename);
+                    if !valor_player::is_generic_or_opaque_remote_title(&clean) {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn curl_http_json(

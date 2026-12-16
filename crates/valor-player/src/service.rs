@@ -399,7 +399,7 @@ impl PlayerService {
                 let ticket = generation.fetch_add(1, AtomicOrdering::AcqRel).wrapping_add(1);
                 if let Some(path) = paths.get(start_index).cloned() {
                     let title = if is_remote_stream_path(&path) {
-                        display_name_from_url(&path.to_string_lossy())
+                        clean_remote_media_title(&display_name_from_url(&path.to_string_lossy()))
                     } else {
                         path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
                     };
@@ -779,7 +779,7 @@ impl PlayerCore {
                     .enumerate()
                     .map(|(index, path)| {
                         let title = if is_remote_stream_path(&path) {
-                            display_name_from_url(&path.to_string_lossy())
+                            clean_remote_media_title(&display_name_from_url(&path.to_string_lossy()))
                         } else {
                             path.file_name()
                                 .map(|name| name.to_string_lossy().into_owned())
@@ -1474,7 +1474,7 @@ impl PlayerCore {
                 for path in paths {
                     let next_idx = self.queue.items.len();
                     let title = if is_remote_stream_path(&path) {
-                        display_name_from_url(&path.to_string_lossy())
+                        clean_remote_media_title(&display_name_from_url(&path.to_string_lossy()))
                     } else {
                         path.file_name()
                             .map(|name| name.to_string_lossy().into_owned())
@@ -2086,6 +2086,14 @@ impl PlayerCore {
                             )));
                         }
                     }
+                    let mpv_media_title = self
+                        .active_path
+                        .as_deref()
+                        .filter(|p| is_remote_stream_path(p))
+                        .and_then(|_| self.mpv.as_ref())
+                        .and_then(|mpv| {
+                            read_mpv_remote_title(mpv, self.active_path.as_deref())
+                        });
                     let chapters = self
                         .mpv
                         .as_ref()
@@ -2098,23 +2106,44 @@ impl PlayerCore {
                         .and_then(|p| std::fs::metadata(p).ok())
                         .map(|m| m.len())
                         .unwrap_or(0);
-                    let mut snapshot = self.snapshot.write();
-                    snapshot.state = if paused { PlaybackState::Paused } else { PlaybackState::Playing };
-                    snapshot.token = self.token;
-                    snapshot.start_offset_secs = self.start_offset_secs;
-                    snapshot.seek_blocked = seek_blocked;
-                    snapshot.server_started_stream = self.server_started_stream;
-                    snapshot.chapters = chapters;
-                    snapshot.file_size_bytes = file_size_bytes;
-                    snapshot.is_dolby_vision = false;
-                    snapshot.error_message = None;
-                    snapshot.retry_count = 0;
-                    snapshot.retry_in_progress = false;
-                    snapshot.next_retry_at_ms = 0;
-                    let _ = self.event_tx.send(PlayerEvent::StateChanged {
-                        token: self.token,
-                        state: snapshot.state,
-                    });
+                    let mut updated_item_title = None;
+                    {
+                        let mut snapshot = self.snapshot.write();
+                        snapshot.state = if paused { PlaybackState::Paused } else { PlaybackState::Playing };
+                        snapshot.token = self.token;
+                        snapshot.start_offset_secs = self.start_offset_secs;
+                        snapshot.seek_blocked = seek_blocked;
+                        snapshot.server_started_stream = self.server_started_stream;
+                        snapshot.chapters = chapters;
+                        snapshot.file_size_bytes = file_size_bytes;
+                        snapshot.is_dolby_vision = false;
+                        snapshot.error_message = None;
+                        snapshot.retry_count = 0;
+                        snapshot.retry_in_progress = false;
+                        snapshot.next_retry_at_ms = 0;
+                        if let Some(ref resolved) = mpv_media_title {
+                            let cur_is_fallback = snapshot.title.as_deref().is_none_or(|t| {
+                                t.eq_ignore_ascii_case("Remote Media")
+                                    || t.eq_ignore_ascii_case("Shared video")
+                                    || is_generic_or_opaque_remote_title(t)
+                            });
+                            if cur_is_fallback {
+                                snapshot.title = Some(resolved.clone());
+                                updated_item_title = Some(resolved.clone());
+                            }
+                        }
+                        let _ = self.event_tx.send(PlayerEvent::StateChanged {
+                            token: self.token,
+                            state: snapshot.state,
+                        });
+                    }
+                    if let (Some(path), Some(title)) = (self.active_path.clone(), updated_item_title) {
+                        let _ = self.event_tx.send(PlayerEvent::ItemChanged {
+                            token: self.token,
+                            path,
+                            title,
+                        });
+                    }
                 }
                 Event::PlaybackRestart => {
                     self.remote.mark("playback-restart");
@@ -3192,33 +3221,600 @@ fn is_remote_stream_path(path: &std::path::Path) -> bool {
     crate::is_network_source(path)
 }
 
-/// Display name for a remote URL, mirroring VLC's item naming in
-/// `src/input/item.c`: strip the scheme+authority, take the last path
-/// segment, percent-decode it (strictly: '+' stays '+', invalid escapes
-/// stay literal), then turn '/' into ' '. Falls back to the host when
-/// the path is empty ("http://host:9472/" -> "host").
-fn display_name_from_url(url: &str) -> String {
+/// Returns true when a title/segment is generic, a raw URL, or an opaque token/hash.
+pub fn is_generic_or_opaque_remote_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("rtsp://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("udp://")
+        || lower.starts_with("tcp://")
+        || lower.starts_with("hls://")
+    {
+        return true;
+    }
+    let stem = lower
+        .rsplit_once('.')
+        .filter(|(_, ext)| {
+            matches!(
+                *ext,
+                "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "ts" | "flv" | "wmv" | "mpg"
+                    | "mpeg" | "m3u8" | "mpd"
+            )
+        })
+        .map_or(lower.as_str(), |(s, _)| s);
+    let clean = stem.trim();
+    if matches!(
+        clean,
+        "" | "remote stream"
+            | "remote media"
+            | "embedded video"
+            | "embedded media"
+            | "video"
+            | "untitled"
+            | "unknown title"
+            | "unknown series"
+            | "unknown media"
+            | "stream"
+            | "play"
+            | "index"
+            | "manifest"
+            | "master"
+            | "playlist"
+            | "chunk"
+            | "file"
+            | "files"
+            | "media"
+            | "remote"
+            | "watch"
+            | "embed"
+            | "hls"
+            | "dash"
+            | "api"
+            | "v1"
+            | "v2"
+            | "v3"
+    ) {
+        return true;
+    }
+    if clean.len() >= 16 && clean.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    // Reject long opaque tokens/hashes (e.g. base64/signature segments >= 20 chars)
+    // while allowing dotted release filenames ("Show.S01E01.1080p") or multi-word titles.
+    let raw_stem = trimmed
+        .rsplit_once('.')
+        .filter(|(_, ext)| {
+            let ext_l = ext.to_ascii_lowercase();
+            matches!(
+                ext_l.as_str(),
+                "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "ts" | "flv" | "wmv" | "mpg"
+                    | "mpeg" | "m3u8" | "mpd"
+            )
+        })
+        .map_or(trimmed, |(s, _)| s)
+        .trim();
+    if raw_stem.len() >= 20
+        && raw_stem
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'='))
+    {
+        return true;
+    }
+    false
+}
+
+fn decode_base64_str(input: &str) -> Option<String> {
+    let mut b64: Vec<u8> = Vec::with_capacity(input.len() + 3);
+    for b in input.bytes() {
+        let mapped = match b {
+            b'-' => b'+',
+            b'_' => b'/',
+            _ => b,
+        };
+        if mapped.is_ascii_alphanumeric() || mapped == b'+' || mapped == b'/' || mapped == b'=' {
+            b64.push(mapped);
+        } else {
+            return None;
+        }
+    }
+    while b64.len() % 4 != 0 {
+        b64.push(b'=');
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((b64.len() / 4) * 3);
+    for chunk in b64.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Checks if a URL path segment is Base64/Base64URL encoded and carries an embedded path or media filename.
+fn try_decode_base64_segment(segment: &str) -> Option<String> {
+    let candidate = segment.trim();
+    if candidate.is_empty() {
+        return None;
+    }
+    let mut parts_to_try = vec![candidate];
+    if let Some((stem, _)) = candidate.rsplit_once('.') {
+        if !stem.is_empty() {
+            parts_to_try.push(stem);
+        }
+    }
+    for part in parts_to_try {
+        if part.len() < 16 {
+            continue;
+        }
+        let Some(decoded) = decode_base64_str(part) else {
+            continue;
+        };
+        if decoded.bytes().any(|b| b < 0x20 && !matches!(b, b'\t')) {
+            continue;
+        }
+        let lower = decoded.to_ascii_lowercase();
+        let has_media_ext = [".mkv", ".mp4", ".webm", ".avi", ".m4v", ".ts", ".mov", ".flv", ".wmv"]
+            .iter()
+            .any(|ext| lower.contains(ext));
+        if decoded.contains('/') || decoded.contains('\\') || has_media_ext {
+            if let Some(last) = decoded.split(['/', '\\']).rfind(|s| !s.trim().is_empty()) {
+                let unescaped = percent_decode_uri_component(last.trim());
+                if !unescaped.is_empty() {
+                    return Some(unescaped);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Strips a trailing media extension from a resolved header filename.
+pub fn clean_title_from_filename(file_name: &str) -> String {
+    let trimmed = file_name.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_ext = trimmed
+        .rsplit_once('.')
+        .filter(|(_, ext)| {
+            let ext_l = ext.to_ascii_lowercase();
+            matches!(
+                ext_l.as_str(),
+                "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "ts" | "flv" | "wmv" | "mpg"
+                    | "mpeg"
+            )
+        })
+        .map_or(trimmed, |(s, _)| s)
+        .trim();
+    if without_ext.is_empty() {
+        trimmed.to_string()
+    } else {
+        without_ext.to_string()
+    }
+}
+
+/// Parses HTTP Content-Disposition (`filename*=UTF-8''...` or `filename="..."`) matching Valor Devs.
+pub fn parse_content_disposition(header: &str) -> Option<String> {
+    let header = header.trim();
+    if header.is_empty() {
+        return None;
+    }
+    for part in header.split(';').skip(1) {
+        let part = part.trim();
+        let lower = part.to_ascii_lowercase();
+        if let Some(rest_start) = lower.strip_prefix("filename*") {
+            if let Some(eq_pos) = rest_start.find('=') {
+                let mut val = part["filename*".len() + eq_pos + 1..].trim();
+                if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+                    val = &val[1..val.len() - 1];
+                }
+                let encoded = val.split_once("''").map_or(val, |(_, enc)| enc).trim();
+                let decoded = percent_decode_uri_component(encoded);
+                if let Some(last) = decoded.split(['/', '\\']).rfind(|s| !s.trim().is_empty()) {
+                    let clean = last.trim().to_string();
+                    if !clean.is_empty() {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+    for part in header.split(';').skip(1) {
+        let part = part.trim();
+        let lower = part.to_ascii_lowercase();
+        if let Some(rest_start) = lower.strip_prefix("filename") {
+            let trimmed_rest = rest_start.trim_start();
+            if trimmed_rest.starts_with('=') {
+                let eq_offset = part.find('=')? + 1;
+                let mut val = part[eq_offset..].trim();
+                if val.starts_with('"') && val.ends_with('"') && val.len() >= 2 {
+                    val = &val[1..val.len() - 1];
+                }
+                let decoded = percent_decode_uri_component(val);
+                if let Some(last) = decoded.split(['/', '\\']).rfind(|s| !s.trim().is_empty()) {
+                    let clean = last.trim().to_string();
+                    if !clean.is_empty() {
+                        return Some(clean);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_mpv_remote_title(mpv: &Mpv, active_path: Option<&std::path::Path>) -> Option<String> {
+    let url_str = active_path.map(|p| p.to_string_lossy()).unwrap_or_default();
+    let raw_last = url_str
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(&url_str)
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or("");
+    for key in ["metadata/by-key/title", "media-title"] {
+        if let Ok(raw) = mpv.get_property::<String>(key) {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed == url_str.as_ref()
+                || (!raw_last.is_empty() && trimmed == raw_last && is_generic_or_opaque_remote_title(trimmed))
+                || is_generic_or_opaque_remote_title(trimmed)
+            {
+                continue;
+            }
+            let cleaned = clean_remote_media_title(trimmed);
+            if !cleaned.is_empty() && !is_generic_or_opaque_remote_title(&cleaned) {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+/// Display name for a remote URL, following Valor Devs + VLC naming rules:
+/// `/api/valor/stream/` -> `"Shared video"`; query `title`/`name`/`file`/`filename`;
+/// base64-encoded media filename segments; right-to-left non-generic/non-opaque path segments;
+/// bare host when path is empty; and `"Remote Media"` when no readable name can be derived.
+pub fn display_name_from_url(url: &str) -> String {
     let url = url.trim();
     let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     let (authority, path_and_query) = match after_scheme.find('/') {
         Some(pos) => (&after_scheme[..pos], &after_scheme[pos..]),
         None => (after_scheme, ""),
     };
-    let path = path_and_query
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(path_and_query)
-        .trim_end_matches('/');
+    let (path_part, query_part) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, q.split('#').next().unwrap_or(q)),
+        None => (path_and_query.split('#').next().unwrap_or(path_and_query), ""),
+    };
+    let path = path_part.trim_end_matches('/');
     if path.starts_with("/api/valor/stream/") {
         return "Shared video".to_owned();
     }
-    let last_segment = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("");
-    let decoded = percent_decode_uri_component(last_segment);
-    let name = decoded.trim().replace('/', " ");
-    if name.is_empty() {
-        authority.to_string()
+    if !query_part.is_empty() {
+        for pair in query_part.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "title" | "name" | "file" | "filename"
+                ) {
+                    let decoded = percent_decode_uri_component(&v.replace('+', " "));
+                    let clean = decoded.trim().replace('/', " ");
+                    if !is_generic_or_opaque_remote_title(&clean) {
+                        return clean;
+                    }
+                }
+            }
+        }
+    }
+    if path.is_empty() {
+        return if authority.is_empty() {
+            "Remote Media".to_owned()
+        } else {
+            authority.to_string()
+        };
+    }
+    for segment in path.rsplit('/').filter(|s| !s.is_empty()) {
+        if let Some(decoded_b64) = try_decode_base64_segment(segment) {
+            let clean = decoded_b64.trim().replace('/', " ");
+            if !is_generic_or_opaque_remote_title(&clean) {
+                return clean;
+            }
+        }
+        let decoded = percent_decode_uri_component(segment);
+        let name = decoded.trim().replace('/', " ");
+        if !is_generic_or_opaque_remote_title(&name) {
+            return name;
+        }
+    }
+    "Remote Media".to_owned()
+}
+
+/// Regex-style remote media filename/title cleaner matching Valor Devs (`classifyVideoTitle`):
+/// strips extensions, bracketed release tags, website prefixes, codec/resolution junk,
+/// and formats series (`Title · S01E08`) or movies (`Title (2026)` / `Title`).
+pub fn clean_remote_media_title(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.eq_ignore_ascii_case("Remote Media") || trimmed.eq_ignore_ascii_case("Shared video") {
+        return trimmed.to_string();
+    }
+    // Preserve bare host[:port] names (when a URL had no path).
+    if !trimmed.contains(' ') && !trimmed.contains('/') && trimmed.contains(':') {
+        let host_like = trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+        if host_like && !trimmed.rsplit('.').next().is_some_and(is_media_ext) {
+            return trimmed.to_string();
+        }
+    }
+
+    fn is_media_ext(ext: &str) -> bool {
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "mp4" | "mkv" | "webm" | "avi" | "mov" | "m4v" | "ts" | "flv" | "wmv" | "mpg"
+                | "mpeg" | "iso" | "m3u8" | "mpd"
+        )
+    }
+
+    fn is_junk_token(tok: &str) -> bool {
+        let low = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '-' | ':' | ',')).to_ascii_lowercase();
+        if matches!(
+            low.as_str(),
+            "2160p" | "1080p" | "720p" | "576p" | "480p" | "4k" | "uhd" | "hd" | "sd"
+                | "web-dl" | "webdl" | "web-rip" | "webrip" | "web" | "dl"
+                | "bluray" | "blu-ray" | "bdrip" | "brrip" | "hdrip" | "dvdrip" | "remux" | "imax"
+                | "camrip" | "telesync" | "hdcam" | "hdtv"
+                | "x264" | "x265" | "h264" | "h265" | "hevc" | "avc" | "av1" | "xvid" | "divx"
+                | "10bit" | "8bit" | "hdr" | "hdr10" | "hdr10+" | "dv" | "sdr"
+                | "viu" | "nf" | "amzn" | "dsnp" | "hmax" | "atvp" | "yts" | "psa" | "rarbg"
+                | "eztv" | "tgx" | "galaxytv" | "bollyflix" | "bilibili"
+                | "dual-audio" | "multi-audio" | "multi-sub" | "esub" | "esubs" | "subs"
+                | "subbed" | "dubbed" | "proper" | "repack" | "rerip"
+                | "ddp5" | "dd5" | "ddp" | "dd" | "atmos" | "truehd" | "dts" | "dts-hd"
+                | "aac" | "aac2" | "ac3" | "mp3" | "flac" | "eac3"
+                | "ita" | "eng" | "english" | "hindi" | "tamil" | "telugu" | "korean"
+                | "japanese" | "spanish" | "french" | "german" | "mandarin" | "cantonese"
+                | "thai" | "vietnamese" | "russian" | "italian"
+        ) {
+            return true;
+        }
+        // DDP5.1 / AAC5.1 / 2.0 trailing number parts after normalizing '.' -> ' '
+        low.starts_with("ddp5") || low.starts_with("aac2") || low.starts_with("aac5")
+    }
+
+    fn strip_brackets(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut sq = 0usize;
+        let mut cur = 0usize;
+        for ch in s.chars() {
+            match ch {
+                '[' => { sq += 1; out.push(' '); }
+                ']' if sq > 0 => { sq -= 1; out.push(' '); }
+                '{' => { cur += 1; out.push(' '); }
+                '}' if cur > 0 => { cur -= 1; out.push(' '); }
+                _ if sq == 0 && cur == 0 => out.push(ch),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn parse_year(tok: &str) -> Option<u32> {
+        let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '-' | ':' | ','));
+        if clean.len() == 4 && clean.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(y) = clean.parse::<u32>() {
+                if (1900..=2039).contains(&y) {
+                    return Some(y);
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_se_token(tok: &str) -> Option<(u32, u32)> {
+        let low = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '-' | ':' | ',')).to_ascii_lowercase();
+        if let Some(rest) = low.strip_prefix('s') {
+            if let Some((s_str, e_str)) = rest.split_once('e') {
+                let s_digits = s_str.trim();
+                let e_digits: String = e_str.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !s_digits.is_empty() && s_digits.bytes().all(|b| b.is_ascii_digit()) && !e_digits.is_empty() {
+                    if let (Ok(s), Ok(e)) = (s_digits.parse::<u32>(), e_digits.parse::<u32>()) {
+                        return Some((s, e));
+                    }
+                }
+            }
+        }
+        if let Some((s_str, e_str)) = low.split_once('x') {
+            if !s_str.is_empty()
+                && !e_str.is_empty()
+                && s_str.bytes().all(|b| b.is_ascii_digit())
+                && e_str.bytes().all(|b| b.is_ascii_digit())
+                && s_str.len() <= 2
+                && e_str.len() <= 3
+            {
+                if let (Ok(s), Ok(e)) = (s_str.parse::<u32>(), e_str.parse::<u32>()) {
+                    return Some((s, e));
+                }
+            }
+        }
+        None
+    }
+
+    fn clean_title_tokens(tokens: &[String]) -> (String, Option<u32>) {
+        let mut kept: Vec<String> = Vec::new();
+        let mut year: Option<u32> = None;
+        for (idx, tok) in tokens.iter().enumerate() {
+            if let Some(y) = parse_year(tok) {
+                if idx > 0 || !kept.is_empty() {
+                    year = Some(y);
+                    break;
+                }
+            }
+            if idx > 0 && is_junk_token(tok) {
+                break;
+            }
+            if is_junk_token(tok) {
+                break;
+            }
+            let cleaned = tok.trim_matches(|c: char| matches!(c, '-' | '–' | '—' | ':'));
+            if !cleaned.is_empty() {
+                kept.push(cleaned.to_string());
+            }
+        }
+        let joined = kept
+            .join(" ")
+            .trim_matches(|c: char| matches!(c, '-' | '–' | '—' | ':' | ' '))
+            .to_string();
+        (joined, year)
+    }
+
+    // 1. Strip media extension
+    let without_ext = trimmed
+        .rsplit_once('.')
+        .filter(|(_, ext)| is_media_ext(ext))
+        .map_or(trimmed, |(stem, _)| stem)
+        .trim();
+
+    // 2. Strip bracketed tags `[...]` / `{...}`
+    let no_brackets = strip_brackets(without_ext);
+
+    // 3. Normalize '.' and '_' into spaces (preserving dots inside words? No, scene names use dots between every word)
+    let normalized: String = no_brackets
+        .chars()
+        .map(|c| if c == '.' || c == '_' { ' ' } else { c })
+        .collect();
+    let tokens: Vec<String> = normalized.split_whitespace().map(str::to_string).collect();
+    if tokens.is_empty() {
+        return trimmed.to_string();
+    }
+
+    // 4. Detect TV patterns: `S01E08`, `1x08`, `S01 E08`, `Season 1 Episode 8`, `Episode 8`
+    for i in 0..tokens.len() {
+        if let Some((s, e)) = parse_se_token(&tokens[i]) {
+            let (series_raw, year) = clean_title_tokens(&tokens[..i]);
+            let series = if series_raw.is_empty() {
+                "Unknown Series".to_string()
+            } else if let Some(y) = year {
+                format!("{series_raw} ({y})")
+            } else {
+                series_raw
+            };
+            return format!("{series} · S{s:02}E{e:02}");
+        }
+        if i + 1 < tokens.len() {
+            let a = tokens[i].to_ascii_lowercase();
+            let b = tokens[i + 1].to_ascii_lowercase();
+            if a.starts_with('s')
+                && a[1..].bytes().all(|x| x.is_ascii_digit())
+                && !a[1..].is_empty()
+                && b.starts_with('e')
+                && b[1..].bytes().all(|x| x.is_ascii_digit())
+                && !b[1..].is_empty()
+            {
+                if let (Ok(s), Ok(e)) = (a[1..].parse::<u32>(), b[1..].parse::<u32>()) {
+                    let (series_raw, year) = clean_title_tokens(&tokens[..i]);
+                    let series = if series_raw.is_empty() {
+                        "Unknown Series".to_string()
+                    } else if let Some(y) = year {
+                        format!("{series_raw} ({y})")
+                    } else {
+                        series_raw
+                    };
+                    return format!("{series} · S{s:02}E{e:02}");
+                }
+            }
+            if matches!(a.as_str(), "episode" | "ep") && b.bytes().all(|x| x.is_ascii_digit()) {
+                if let Ok(e) = b.parse::<u32>() {
+                    let (series_raw, _) = clean_title_tokens(&tokens[..i]);
+                    let series = if series_raw.is_empty() {
+                        "Unknown Series".to_string()
+                    } else {
+                        series_raw
+                    };
+                    return format!("{series} · Episode {e}");
+                }
+            }
+        }
+    }
+
+    // 5. Movie / general title cleanup
+    let (movie_title, year) = clean_title_tokens(&tokens);
+    let final_title = if movie_title.is_empty() {
+        tokens.join(" ")
     } else {
-        name
+        movie_title
+    };
+    if let Some(y) = year {
+        format!("{final_title} ({y})")
+    } else {
+        final_title
+    }
+}
+
+/// Best human-readable playback title for UI overlays and player skins.
+pub fn resolve_snapshot_title(snapshot: &crate::PlayerSnapshot, remote_title: Option<&str>) -> String {
+    let is_remote = snapshot.path.as_deref().is_some_and(is_remote_stream_path);
+    if let Some(rt) = remote_title.map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_remote {
+            return rt.to_owned();
+        }
+        if rt.eq_ignore_ascii_case("Remote Media") || rt.eq_ignore_ascii_case("Shared video") {
+            return rt.to_owned();
+        }
+        if !is_generic_or_opaque_remote_title(rt) {
+            return clean_remote_media_title(rt);
+        }
+    }
+    if let Some(st) = snapshot.title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !is_remote {
+            return st.to_owned();
+        }
+        if st.eq_ignore_ascii_case("Remote Media") || st.eq_ignore_ascii_case("Shared video") {
+            return st.to_owned();
+        }
+        if !is_generic_or_opaque_remote_title(st) {
+            return clean_remote_media_title(st);
+        }
+    }
+    if let Some(path) = snapshot.path.as_deref() {
+        if is_remote_stream_path(path) {
+            let from_url = display_name_from_url(&path.to_string_lossy());
+            return clean_remote_media_title(&from_url);
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()).filter(|s| !s.trim().is_empty()) {
+            return name.to_owned();
+        }
+    }
+    if is_remote {
+        "Remote Media".to_owned()
+    } else {
+        "Playing".to_owned()
     }
 }
 
@@ -3270,7 +3866,7 @@ fn load_path(
     // yields just the fingerprint), so remote titles use the last URL path
     // segment with any query stripped, percent-decoded, and '/' -> ' '.
     let title = if is_remote_stream_path(&path) {
-        display_name_from_url(&path.to_string_lossy())
+        clean_remote_media_title(&display_name_from_url(&path.to_string_lossy()))
     } else {
         path.file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -3451,9 +4047,11 @@ mod tests {
     }
 
     use super::{
-        auto_height_for_bw, auto_next_height, quality_token_of, valor_stream_url_with_bw,
+        auto_height_for_bw, auto_next_height, clean_remote_media_title,
+        clean_title_from_filename, quality_token_of, valor_stream_url_with_bw,
         display_name_from_url, friendly_load_error, is_remote_stream_path,
-        is_retryable_load_error, mpv_error_from_end_file, percent_decode_uri_component,
+        is_retryable_load_error, mpv_error_from_end_file, parse_content_disposition,
+        percent_decode_uri_component,
     };
     use std::path::Path;
 
@@ -3506,6 +4104,50 @@ mod tests {
         // Invalid escapes stay verbatim.
         assert_eq!(percent_decode_uri_component("100%zz"), "100%zz");
         assert_eq!(percent_decode_uri_component("100%25"), "100%");
+    }
+
+    #[test]
+    fn remote_display_name_handles_tokens_base64_and_fallback() {
+        // Opaque token/hash path segments fall back to "Remote Media".
+        assert_eq!(
+            display_name_from_url(
+                "https://cdn.example.com/v2/MTc5NzQ0MTkxOTpkODdlVXc4QUdudmRMRURoV2VMVjFGdms4ZnAtazdTSF3VVVNGRzZ"
+            ),
+            "Remote Media"
+        );
+        assert_eq!(
+            display_name_from_url("https://cdn.example.com/stream/master.m3u8"),
+            "Remote Media"
+        );
+        // Base64-encoded embedded path yields the filename cleanly.
+        assert_eq!(
+            display_name_from_url(
+                "https://cdn.example.com/MTc5NDk5L2VjaG8xMS9raURuYXAuR0FNRS5TMDFFMDYubWt2"
+            ),
+            "kiDnap.GAME.S01E06.mkv"
+        );
+        // Query title overrides generic path segments.
+        assert_eq!(
+            display_name_from_url("https://cdn.example.com/watch?title=Spirited%20Away"),
+            "Spirited Away"
+        );
+        assert_eq!(
+            parse_content_disposition(
+                r#"attachment; filename="Movie.mkv"; filename*=UTF-8''Spirited%20Away%20(2001).mkv"#
+            ).as_deref(),
+            Some("Spirited Away (2001).mkv")
+        );
+        assert_eq!(clean_title_from_filename("Spirited Away (2001).mkv"), "Spirited Away (2001)");
+        // Regex cleaner formats remote series & movie filenames just like Valor Devs.
+        assert_eq!(
+            clean_remote_media_title("kiDnap.GAME.S01E08.VIU.x264.1080p[MkvDrama.net].mkv"),
+            "kiDnap GAME · S01E08"
+        );
+        assert_eq!(
+            clean_remote_media_title("By.Any.Means.2026.1080p.WEB-DL.H264[TGx].mp4"),
+            "By Any Means (2026)"
+        );
+        assert_eq!(clean_remote_media_title("Remote Media"), "Remote Media");
     }
 
     #[test]

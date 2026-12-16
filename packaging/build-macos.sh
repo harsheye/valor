@@ -24,7 +24,8 @@ cat >"$root/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>Valor</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>Audio</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string><key>LSItemContentTypes</key><array><string>public.audio</string><string>public.mp3</string><string>public.flac</string><string>public.mpeg-4-audio</string><string>com.microsoft.waveform-audio</string></array></dict></array>
-<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0.0</string>
+<key>CFBundleVersion</key><string>1.0.0</string>
 <key>NSLocalNetworkUsageDescription</key><string>Valor finds nearby screens and media servers and streams your selected media to devices on your local network.</string>
 <key>NSBonjourServices</key><array>
 <string>_googlecast._tcp</string><string>_airplay._tcp</string>
