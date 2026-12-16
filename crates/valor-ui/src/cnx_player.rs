@@ -2718,8 +2718,8 @@ fn handle_cnx_segment_skip(
                 "preview" => ("Preview", state.auto_skip_outro, false, 0.0, true),
                 _ => continue,
             };
-            let end_opt = bm.end_secs.or_else(|| {
-                if allow_open_end {
+            let end_opt = state.segment_end(bm, snapshot.duration_secs).or_else(|| {
+                if allow_open_end && !is_credits {
                     Some((snapshot.duration_secs - 0.5).max(bm.start_secs))
                 } else {
                     None
@@ -2740,6 +2740,7 @@ fn handle_cnx_segment_skip(
     if matched_seg.is_none() && snapshot.state == PlaybackState::Playing && !state.is_seeking
         && snapshot.queue_index + 1 < snapshot.queue.len()
         && !state.bookmarks.iter().any(|b| matches!(b.category.to_ascii_lowercase().as_str(), "outro" | "credits"))
+        && !state.no_outro
         && !state.dismissed_segment_ids.contains("episode-credits")
         && !state.skipped_segment_ids.contains("episode-credits")
         && state.series_data.as_ref().is_some_and(|series| series.next_episode.is_some()
@@ -2750,6 +2751,7 @@ fn handle_cnx_segment_skip(
 
     if let Some((seg_id, label, end_secs, is_credits, should_auto)) = matched_seg {
         let target = end_secs.min((snapshot.duration_secs - 0.5).max(0.0));
+        let terminal = is_credits && end_secs >= snapshot.duration_secs - 0.5;
         let started_at = match &state.active_skip_prompt_started {
             Some((id, ts)) if id == &seg_id => *ts,
             _ => {
@@ -2765,11 +2767,11 @@ fn handle_cnx_segment_skip(
             if is_credits && should_auto {
                 state.skipped_segment_ids.insert(seg_id);
                 action.skips_delta = action.skips_delta.saturating_add(1);
-                if snapshot.queue_index + 1 < snapshot.queue.len() {
+                if terminal && snapshot.queue_index + 1 < snapshot.queue.len() {
                     command_sender(PlayerCommand::Next { token: snapshot.token });
                     push_osd_island(state, "next", "Playing next…");
                 } else {
-                    crate::player_ui::issue_skip(state, snapshot, (snapshot.duration_secs - 0.5).max(0.0), true, command_sender);
+                    crate::player_ui::issue_skip(state, snapshot, target, true, command_sender);
                 }
             } else {
                 state.dismissed_segment_ids.insert(seg_id);
@@ -2783,7 +2785,7 @@ fn handle_cnx_segment_skip(
                 .min(win_rect.bottom() - 32. * scale).max(win_rect.top() + size.y);
             let right = win_rect.right() - 36. * scale;
             let primary = Rect::from_min_size(pos2(right - size.x, bottom - size.y), size);
-            let next = is_credits && snapshot.queue_index + 1 < snapshot.queue.len();
+            let next = terminal && snapshot.queue_index + 1 < snapshot.queue.len();
             let caption = if next { "Next Episode".to_owned() } else { format!("Skip {label}") };
             let mut watch = false;
             let mut skip = false;
@@ -3294,6 +3296,24 @@ mod tests {
         }
 
         assert_eq!(sent_margins, vec![106], "sub margin must stay fixed regardless of UI visibility");
+    }
+
+    #[test]
+    fn split_credits_preserve_post_credits_scenes() {
+        let mut credits = valor_core::models::Bookmark {
+            id:"credits".into(),fingerprint:"movie".into(),title:"Credits".into(),
+            start_secs:100.,end_secs:None,category:"credits".into(),created_at:chrono::Utc::now()
+        };
+        let mut scene=credits.clone();
+        scene.category="post_credits".into();
+        scene.start_secs=150.;
+        scene.end_secs=Some(175.);
+        let state = PlayerUiState {bookmarks:vec![scene],..Default::default()};
+        assert_eq!(state.segment_end(&credits,200.),Some(150.));
+        credits.start_secs=155.;
+        assert_eq!(state.segment_end(&credits,200.),None);
+        credits.start_secs=175.;
+        assert_eq!(state.segment_end(&credits,200.),Some(200.));
     }
 
     #[test]

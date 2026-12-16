@@ -364,9 +364,16 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let credits_trigger = series_opt
         .as_ref()
         .and_then(|s| s.effective_credits_start(controller.duration));
-    let in_credits_window = credits_trigger.is_some_and(|cs| {
-        controller.duration > 1.0 && controller.current_time >= cs
-    });
+    let mut explicit_credits = controller.ui_state().bookmarks.iter()
+        .filter(|b| matches!(b.category.as_str(), "credits" | "outro")).peekable();
+    let in_credits_window = !controller.ui_state().no_outro && controller.duration > 1.0 &&
+        if explicit_credits.peek().is_some() {
+            explicit_credits.any(|b| controller.current_time >= b.start_secs
+                && controller.ui_state().segment_end(b, controller.duration)
+                    .is_some_and(|end| end >= controller.duration - 0.5))
+        } else {
+            credits_trigger.is_some_and(|cs| controller.current_time >= cs)
+        };
     let next_ep_dismissed = state.dismissed_next_ep_for_item.as_deref() == Some(&item_id_str);
     let show_next_ep_auto = in_credits_window && next_ep_opt.is_some() && !next_ep_dismissed;
 
@@ -448,9 +455,12 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         controller.toggle_fullscreen();
     }
     if skip_intro_req {
-        if let Some((_, Some(end))) = series_opt.as_ref().and_then(|s| s.intro_marker) {
-            controller.skip_to(end, true);
-        }
+        let current = controller.ui_state().bookmarks.iter().find_map(|b| {
+            let end = b.end_secs?;
+            (matches!(b.category.as_str(), "intro" | "recap") && controller.current_time >= b.start_secs
+                && controller.current_time < end).then_some(end)
+        });
+        if let Some(end) = current { controller.skip_to(end, true); }
     }
     if next_ep_req && next_ep_opt.is_some() {
         controller.next();
@@ -564,24 +574,19 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    let intro_range: Option<(f64, f64)> = series_opt
-        .as_ref()
-        .and_then(|s| s.intro_marker.and_then(|(st, en)| en.map(|e| (st, e))))
-        .or_else(|| {
-            controller
-                .ui_state()
-                .bookmarks
-                .iter()
-                .find(|bm| {
-                    let cat = bm.category.to_ascii_lowercase();
-                    cat == "intro" || cat == "recap"
-                })
-                .and_then(|bm| bm.end_secs.map(|e| (bm.start_secs, e)))
-        });
-
-    if let Some((start, end)) = intro_range {
-        let dismissed = state.dismissed_intro_for_item.as_deref() == Some(&item_id_str);
-        if !dismissed && controller.current_time >= start && controller.current_time < end - 0.5 {
+    let active = controller.ui_state().bookmarks.iter().find_map(|bm| {
+        let label = match bm.category.as_str() {
+            "intro" => "Skip Intro",
+            "recap" => "Skip Recap",
+            "preview" => "Skip Preview",
+            _ => return None,
+        };
+        let end = bm.end_secs?;
+        (controller.current_time >= bm.start_secs && controller.current_time < end - 0.5)
+            .then(|| (bm.id.clone(), label, end))
+    });
+    if let Some((id, label, end)) = active {
+        if state.dismissed_intro_for_item.as_ref() != Some(&id) {
             let btn_rect = Rect::from_min_size(
                 Pos2::new(
                     win_rect.right() - tk.px(230.0),
@@ -589,24 +594,20 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 ),
                 Vec2::new(tk.px(180.0), tk.px(56.0)),
             );
-            if segment_button(ui, btn_rect, Id::new("cinema_skip_intro_btn"), "Skip Intro", tk.px(24.), &tk).clicked() {
+            if segment_button(ui, btn_rect, Id::new("cinema_skip_intro_btn"), label, tk.px(24.), &tk).clicked() {
                 controller.skip_to(end, true);
-                state.dismissed_intro_for_item = Some(item_id_str.clone());
+                state.dismissed_intro_for_item = Some(id);
             }
         }
     }
 
-    let outro_end: Option<Option<f64>> = controller
-        .ui_state()
-        .bookmarks
-        .iter()
-        .find(|bm| {
-            let cat = bm.category.to_ascii_lowercase();
-            (cat == "outro" || cat == "credits") && controller.current_time >= bm.start_secs
-        })
-        .map(|bm| bm.end_secs);
-    if let Some(bm_end) = outro_end {
-        let can_next = next_ep_opt.is_some();
+    let outro_end = controller.ui_state().bookmarks.iter().find_map(|bm| {
+        if !matches!(bm.category.as_str(), "credits" | "outro") { return None; }
+        let end = controller.ui_state().segment_end(bm, controller.duration)?;
+        (controller.current_time >= bm.start_secs && controller.current_time < end - 0.5).then_some(end)
+    });
+    if let Some(end) = outro_end {
+        let can_next = next_ep_opt.is_some() && end >= controller.duration - 0.5;
         let lbl = if can_next { "Next Episode" } else { "Skip Credits" };
         let btn_rect = Rect::from_min_size(
             Pos2::new(
@@ -618,10 +619,8 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         if segment_button(ui, btn_rect, Id::new("cinema_skip_outro_btn"), lbl, tk.px(22.), &tk).clicked() {
             if can_next {
                 controller.next();
-            } else if let Some(end) = bm_end {
+            } else {
                 controller.skip_to(end, true);
-            } else if controller.duration > 1.0 {
-                controller.skip_to((controller.duration - 0.5).max(0.0), true);
             }
         }
     }

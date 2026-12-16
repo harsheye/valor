@@ -1,6 +1,9 @@
 //! Runs the library shell while the playback implementation is being replaced.
 
 mod permissions;
+mod segments;
+mod mounts;
+pub(crate) mod offline;
 mod clipboard;
 mod music;
 mod lan;
@@ -37,6 +40,7 @@ use valor_ui::{
 };
 
 enum ScanUiEvent {
+    Mounted(PathBuf, String, Result<mounts::Mount,String>),
     Changed(PathBuf),
     Progress(PathBuf, ScanProgress),
     Finished(PathBuf, Result<ScanProgress, String>),
@@ -63,6 +67,8 @@ const MIN_APP_WIDTH: f32 = 960.0;
 const MIN_APP_HEIGHT: f32 = 600.0;
 
 pub struct ValorShellApp {
+    mounts: mounts::Mounts,
+    download: Option<offline::Job>,
     db: Database,
     permissions: permissions::Runtime,
     state: ShellState,
@@ -431,6 +437,8 @@ struct BookmarkSyncResult {
     bookmarks: Vec<valor_core::models::Bookmark>,
     tmdb_rating: Option<f32>,
     tidb_synced: bool,
+    tvdb_id: Option<u64>,
+    no_outro: bool,
 }
 
 struct ResumeSaveState {
@@ -458,7 +466,6 @@ impl ValorShellApp {
         let creds = (
             self.state.settings.tmdb_api_key.clone(),
             self.state.settings.omdb_api_key.clone(),
-            self.state.settings.theintrodb_api_key.clone(),
             self.state.settings.opensubtitles_api_key.clone(),
             self.state.settings.trakt_access_token.clone(),
         );
@@ -526,6 +533,9 @@ impl ValorShellApp {
             state.filter_choice = state.saved_filter.clone().unwrap_or_default();
         }
         let tmdb_token = load_tmdb_token(&state.settings.tmdb_api_key);
+        state.mount_sources = folder_records.iter().filter_map(|r| {
+            Some((PathBuf::from(&r.path), r.folder_type.strip_prefix(mounts::PREFIX)?.to_owned()))
+        }).collect();
         state.root_folders = folders.iter().cloned().map(FolderTreeNode::new).collect();
         state.excluded_paths = excluded_paths;
         state.folder_counts = db.folder_media_counts().unwrap_or_default();
@@ -545,6 +555,8 @@ impl ValorShellApp {
             }
         }
         let mut app = Self {
+            mounts: Default::default(),
+            download: None,
             permissions: Default::default(),
             music: music::Music::new(db.clone()),
             lan: lan::Scheduler::new(db.clone()),
@@ -1694,6 +1706,7 @@ impl ValorShellApp {
 
     fn process_library_scans(&mut self, ctx: &egui::Context) {
         for root in &self.folders {
+            if self.state.mount_sources.contains_key(root) { continue; }
             match self.watches.get(root) {
                 Some(Ok(_)) => continue,
                 Some(Err(retry)) if *retry > std::time::Instant::now() => continue,
@@ -1718,6 +1731,7 @@ impl ValorShellApp {
         }
         while let Ok(event) = self.scan_rx.try_recv() {
             match event {
+                ScanUiEvent::Mounted(path, source, result) => self.accept_mount(path, source, result),
                 ScanUiEvent::Changed(path) => {
                     self.pending_scans.insert(path);
                 }
@@ -2123,6 +2137,8 @@ impl eframe::App for ValorShellApp {
         self.handle_window_events(ctx);
         self.update_permissions(ctx);
         if self.quit_requested { return; }
+        self.poll_download(ctx);
+        self.update_mounts(ctx);
         self.process_library_scans(ctx);
         self.process_peer_updates();
         self.sync_share_server(ctx);
@@ -2395,11 +2411,25 @@ impl eframe::App for ValorShellApp {
                 if res.tmdb_rating.is_some() {
                     self.player_ui.active_tmdb_rating = res.tmdb_rating;
                 }
+                if let Some(id) = res.tvdb_id {
+                    let _ = self.db.set_kv(&format!("tvdb/{}", res.fingerprint), &id.to_string());
+                }
+                self.player_ui.no_outro = res.no_outro;
                 if res.tidb_synced {
                     self.player_ui.active_tidb_synced = true;
                 }
                 let mut changed = false;
                 for bm in res.bookmarks {
+                    if bm.id.starts_with("tidb-") || bm.id.starts_with("introdb-") {
+                        if let Some(old) = self.player_ui.bookmarks.iter_mut().find(|b| b.id == bm.id) {
+                            if (old.start_secs, old.end_secs) != (bm.start_secs, bm.end_secs) {
+                                let _ = self.db.save_bookmark(&bm);
+                                *old = bm;
+                                changed = true;
+                            }
+                            continue;
+                        }
+                    }
                     let dup = self.player_ui.bookmarks.iter().any(|existing| {
                         existing.id == bm.id
                             || (existing.category.eq_ignore_ascii_case(&bm.category)
@@ -2849,6 +2879,7 @@ impl eframe::App for ValorShellApp {
                 self.player_ui.bookmark_fingerprint = fingerprint.clone();
                 self.player_ui.active_tmdb_rating = None;
                 self.player_ui.active_tidb_synced = false;
+                self.player_ui.no_outro = false;
                 self.player_ui.skipped_segment_ids.clear();
                 self.player_ui.skip_toast = None;
                 self.player_ui.bookmarks = fingerprint
@@ -2859,7 +2890,29 @@ impl eframe::App for ValorShellApp {
                 if let Some(fp) = fingerprint.clone() {
                     let tx = self.bookmark_sync_tx.clone();
                     let tmdb_token = load_tmdb_token(&self.state.settings.tmdb_api_key);
-                    let introdb_key = self.state.settings.theintrodb_api_key.clone();
+                    let local = matched_item.and_then(|i| library_match(i, &self.state));
+                    let details = self.state.tmdb_library_details.get(&fp).or_else(|| {
+                        let name = local.as_ref()?.series.as_deref()?;
+                        self.state.tmdb_series_cache.get(&valor_ui::shell_state::ShellState::tmdb_cache_key(name))
+                    });
+                    // Jellyfin episode ProviderIds identify an episode, not its parent show.
+                    let identity = peer.filter(|p| p.server_kind == "valor" || p.episode_number.is_none());
+                    let mut lookup = segments::Lookup {
+                        tmdb: identity.and_then(|p|p.tmdb_id).or_else(||local.as_ref()?.metadata.tmdb_id)
+                            .or_else(||self.state.media_telemetry.get(&fp)?.tmdb_id),
+                        imdb: identity.and_then(|p|p.imdb_id.clone()).or_else(||details?.imdb_id.clone()),
+                        rating: peer.and_then(|p|p.tmdb_rating).or_else(||details.map(|d| d.vote_average)),
+                        tvdb: None, mapping: None,
+                        introdb: self.state.settings.introdb_enabled,
+                        theintrodb: self.state.settings.theintrodb_enabled,
+                    };
+                    let name = peer.and_then(|p|p.file_name.as_deref())
+                        .or_else(||snapshot.path.as_ref()?.file_name()?.to_str()).unwrap_or_default();
+                    lookup.tags(name);
+                    let parsed = valor_library::parser::parse_media_filename(name);
+                    let allow = |id: &str| (!id.starts_with("tidb-") || lookup.theintrodb)
+                        && (!id.starts_with("introdb-") || lookup.introdb);
+                    self.player_ui.bookmarks.retain(|b| allow(&b.id));
                     let title = matched_item
                         .as_ref()
                         .map(|i| i.title.clone())
@@ -2869,20 +2922,20 @@ impl eframe::App for ValorShellApp {
                             })
                         })
                         .unwrap_or_default();
-                    let season = matched_item.as_ref().and_then(|i| i.season_number).or_else(|| peer?.season_number);
-                    let episode = matched_item.as_ref().and_then(|i| i.episode_number).or_else(|| peer?.episode_number);
-                    let peer_match = peer.map(|r| (r.tmdb_id, r.tmdb_rating));
-                    let duration_secs = snapshot.duration_secs;
+                    let season = local.as_ref().and_then(|m|m.season).or_else(||matched_item?.season_number).or_else(|| peer?.season_number).or(parsed.season);
+                    let episode = local.as_ref().and_then(|m|m.episode).or_else(||matched_item?.episode_number).or_else(|| peer?.episode_number).or(parsed.episode);
+                    let duration_secs = if snapshot.duration_secs > 1. { snapshot.duration_secs }
+                        else { matched_item.map(|i|i.duration).or_else(||peer.map(|p|p.duration_secs)).unwrap_or_default() };
+                    let search = peer.is_none() && !fp.contains("://");
                     std::thread::spawn(move || {
                         let res = fetch_web_db_and_tidb_bookmarks(
                             &fp,
-                            peer_match,
+                            lookup, search,
                             &title,
                             season,
                             episode,
                             duration_secs,
                             &tmdb_token,
-                            &introdb_key,
                         );
                         let _ = tx.send(res);
                     });
@@ -3178,19 +3231,21 @@ impl eframe::App for ValorShellApp {
                     let quality = Some(quality_owned.as_str());
                     let (open_url, server_started) =
                         self.valor_open_url(&PathBuf::from(next_url), pos, quality);
-                    self.begin_opening(
-                        snapshot
-                            .title
-                            .clone()
-                            .unwrap_or_else(|| "Switching quality…".to_string()),
-                    );
-                    let _ = self.player.send(PlayerCommand::Open {
-                        paths: std::iter::once(open_url).chain(snapshot.queue.iter().skip(snapshot.queue_index + 1).map(|e| e.path.clone())).collect(),
-                        start_index: 0,
-                        start_position_secs: pos,
-                        origin: valor_player::OpenOrigin::default(),
-                        server_started,
-                    });
+                    if !self.player.switch_quality(open_url.clone()) {
+                        self.begin_opening(
+                            snapshot
+                                .title
+                                .clone()
+                                .unwrap_or_else(|| "Switching quality…".to_string()),
+                        );
+                        let _ = self.player.send(PlayerCommand::Open {
+                            paths: std::iter::once(open_url).chain(snapshot.queue.iter().skip(snapshot.queue_index + 1).map(|e| e.path.clone())).collect(),
+                            start_index: 0,
+                            start_position_secs: pos,
+                            origin: valor_player::OpenOrigin::default(),
+                            server_started,
+                        });
+                    }
                 }
             }
             if let Some(item_id) = action.play_item_id {
@@ -3816,6 +3871,7 @@ impl eframe::App for ValorShellApp {
                         if ui.button("Remove").clicked() {
                             match self.db.remove_folder_from_library(&path) {
                                 Ok(()) => {
+                                    self.forget_mount(&path);
                                     self.watches.remove(&path);
                                     self.pending_scans.remove(&path);
                                     self.folders.retain(|folder| folder != &path);
@@ -3930,7 +3986,8 @@ impl eframe::App for ValorShellApp {
                 let keyed: Vec<&str> = [
                     (!self.state.settings.tmdb_api_key.trim().is_empty(), "tmdb"),
                     (!self.state.settings.omdb_api_key.trim().is_empty(), "omdb"),
-                    (!self.state.settings.theintrodb_api_key.trim().is_empty(), "theintrodb"),
+                    (self.state.settings.theintrodb_enabled, "theintrodb"),
+                    (self.state.settings.introdb_enabled, "introdb"),
                     (!self.state.settings.opensubtitles_api_key.trim().is_empty(), "opensubtitles"),
                     (!self.state.settings.trakt_access_token.trim().is_empty(), "trakt"),
                 ]
@@ -4087,7 +4144,9 @@ impl eframe::App for ValorShellApp {
                 }
             }
             ShellAction::Permission(id) => self.permission_action(id,&ctx),
+            ShellAction::Download(server,fp) => self.start_download(server,fp),
             ShellAction::AddFolderPicker => self.choose_folder(),
+            ShellAction::MountProfile(source) => self.mount_source(source, &ctx),
             ShellAction::LoadSkinPicker => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Valor Skin Bundle", &["json", "zip", "valorskin"])
@@ -5448,16 +5507,16 @@ fn http_probe(url: &str, bearer: &str) -> CurlJson {
 }
 
 /// One Integrations "Check connection" probe. `creds` is
-/// `(tmdb, omdb, theintrodb, opensubtitles, trakt_access_token)`.
+/// `(tmdb, omdb, opensubtitles, trakt_access_token)`.
 /// Each service is probed at the cheapest authenticated endpoint:
 /// TMDB `configuration`, OMDb `?t=test`, TheIntroDB `/v4/media`,
 /// OpenSubtitles `login` (Api-Key header), Trakt `users/me`.
 fn check_api_connection(
     service_id: &str,
-    creds: &(String, String, String, String, String),
+    creds: &(String, String, String, String),
 ) -> valor_ui::shell::ApiConnectionStatus {
     use valor_ui::shell::ApiConnectionStatus as S;
-    let (tmdb, omdb, introdb, osub, trakt) = creds;
+    let (tmdb, omdb, osub, trakt) = creds;
     match service_id {
         "tmdb" => {
             let token = load_tmdb_token(tmdb);
@@ -5507,23 +5566,16 @@ fn check_api_connection(
                 }
             }
         }
-        "theintrodb" => {
-            let key = introdb.trim();
-            if key.is_empty() {
-                return S::Invalid("Paste a TheIntroDB key above, then check".to_string());
-            }
-            match http_probe("https://api.theintrodb.org/v4/media?tmdb_id=1399", key) {
-                CurlJson::Ok(_) => S::Active,
-                CurlJson::HttpError(v) => S::Invalid(
-                    v.get("message")
-                        .or_else(|| v.get("error"))
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("TheIntroDB rejected this key")
-                        .to_string(),
-                ),
-                CurlJson::Unreachable => S::Unreachable(
-                    "Could not reach TheIntroDB — check your connection".to_string(),
-                ),
+        "theintrodb" | "introdb" => {
+            let (url, field) = if service_id == "introdb" {
+                ("https://api.introdb.app/segments?imdb_id=tt0903747&season=1&episode=1", "imdb_id")
+            } else {
+                ("https://api.theintrodb.org/v4/media?tvdb_id=71663&season=1&episode=1", "tvdb_id")
+            };
+            match http_probe(url, "") {
+                CurlJson::Ok(v) if !v[field].is_null() => S::Active,
+                CurlJson::Unreachable => S::Unreachable("Timestamp service unavailable".into()),
+                _ => S::Invalid("Unexpected timestamp response".into()),
             }
         }
         "opensubtitles" => {
@@ -5869,57 +5921,19 @@ fn parse_web_db_bookmarks(fingerprint: &str, json: &serde_json::Value) -> Vec<va
     out
 }
 
-fn parse_tidb_segments(fingerprint: &str, json: &serde_json::Value) -> Vec<valor_core::models::Bookmark> {
-    let mut out = Vec::new();
-    for (field, category, label) in [
-        ("intro", "intro", "Intro"),
-        ("recap", "recap", "Recap"),
-        ("credits", "credits", "Outro / Credits"),
-        ("outro", "credits", "Outro"),
-    ] {
-        if let Some(arr) = json.get(field).and_then(|v| v.as_array()) {
-            for (idx, seg) in arr.iter().enumerate() {
-                let start_secs = seg
-                    .get("start_ms")
-                    .and_then(|v| v.as_f64())
-                    .map(|ms| ms / 1000.0)
-                    .or_else(|| seg.get("start_sec").and_then(|v| v.as_f64()))
-                    .unwrap_or(-1.0);
-                let end_secs = seg
-                    .get("end_ms")
-                    .and_then(|v| v.as_f64())
-                    .map(|ms| ms / 1000.0)
-                    .or_else(|| seg.get("end_sec").and_then(|v| v.as_f64()));
-                if start_secs >= 0.0 {
-                    out.push(valor_core::models::Bookmark {
-                        id: format!("tidb-{fingerprint}-{category}-{idx}"),
-                        fingerprint: fingerprint.to_string(),
-                        title: label.to_string(),
-                        start_secs,
-                        end_secs: end_secs.filter(|e| *e > start_secs),
-                        category: category.to_string(),
-                        created_at: chrono::Utc::now(),
-                    });
-                }
-            }
-        }
-    }
-    out
-}
-
 fn fetch_web_db_and_tidb_bookmarks(
     fingerprint: &str,
-    peer_match: Option<(Option<u64>, Option<f32>)>,
+    mut lookup: segments::Lookup,
+    search: bool,
     title: &str,
     season: Option<u32>,
     episode: Option<u32>,
     duration_secs: f64,
     tmdb_token: &str,
-    introdb_key: &str,
 ) -> BookmarkSyncResult {
-    let (mut tmdb_id, mut tmdb_rating) = peer_match.unwrap_or_default();
+    let (mut tmdb_id, mut tmdb_rating) = (lookup.tmdb, lookup.rating);
 
-    if peer_match.is_none() && !tmdb_token.is_empty() && !title.trim().is_empty() {
+    if search && tmdb_id.is_none() && lookup.imdb.is_none() && lookup.tvdb.is_none() && !tmdb_token.is_empty() && !title.trim().is_empty() {
         let is_tv = season.is_some() || episode.is_some();
         let endpoint = if is_tv { "tv" } else { "movie" };
         let search_url = format!(
@@ -5939,8 +5953,8 @@ fn fetch_web_db_and_tidb_bookmarks(
     }
 
     let mut web_url = format!(
-        "https://player.streamiteasy.xyz/api/timestamps?videoId={}&autoSync=true",
-        url_encode_query(fingerprint)
+        "https://player.streamiteasy.xyz/api/timestamps?videoId={}&autoSync={}",
+        url_encode_query(fingerprint), lookup.theintrodb
     );
     if let Some(id) = tmdb_id {
         web_url.push_str(&format!("&tmdbId={id}"));
@@ -5955,7 +5969,9 @@ fn fetch_web_db_and_tidb_bookmarks(
     let mut bookmarks = Vec::new();
     let mut tidb_synced = false;
 
-    if let Some(web_json) = http_get_json(&web_url, "") {
+    let web = (!fingerprint.contains("://") && !fingerprint.contains(['/', '\\']))
+        .then(|| http_get_json(&web_url, "")).flatten();
+    if let Some(web_json) = web {
         tidb_synced = web_json
             .get("inIntroDb")
             .and_then(|v| v.as_bool())
@@ -5963,33 +5979,26 @@ fn fetch_web_db_and_tidb_bookmarks(
         bookmarks.extend(parse_web_db_bookmarks(fingerprint, &web_json));
     }
 
-    // Direct TheIntroDB v4 fallback if web player DB is offline or has no intro/outro yet
-    let has_intro_or_outro = bookmarks
-        .iter()
-        .any(|b| b.category == "intro" || b.category == "credits");
-    if !has_intro_or_outro {
+    lookup.tmdb = tmdb_id;
+    if lookup.introdb && lookup.imdb.is_none() && !tmdb_token.is_empty() {
         if let Some(id) = tmdb_id {
-            let mut tidb_url = format!("https://api.theintrodb.org/v4/media?tmdb_id={id}");
-            if let (Some(s), Some(e)) = (season, episode) {
-                if s > 0 {
-                    tidb_url.push_str(&format!("&season={s}&episode={e}"));
-                }
-            }
-            if let Some(tidb_json) = http_get_json(&tidb_url, introdb_key) {
-                let tidb_bms = parse_tidb_segments(fingerprint, &tidb_json);
-                if !tidb_bms.is_empty() {
-                    tidb_synced = true;
-                    bookmarks.extend(tidb_bms);
-                }
-            }
+            let kind = if season.is_some() { "tv" } else { "movie" };
+            let url = format!("https://api.themoviedb.org/3/{kind}/{id}/external_ids");
+            lookup.imdb = tmdb_get_json(tmdb_token, &url)
+                .and_then(|v| v["imdb_id"].as_str().map(str::to_owned));
         }
     }
+    let before = bookmarks.len();
+    let (tvdb_id,no_outro) = lookup.fetch(fingerprint,season,episode,duration_secs,&mut bookmarks);
+    tidb_synced |= bookmarks.len() > before;
 
     BookmarkSyncResult {
         fingerprint: fingerprint.to_string(),
         bookmarks,
         tmdb_rating,
         tidb_synced,
+        tvdb_id,
+        no_outro,
     }
 }
 
@@ -7579,11 +7588,11 @@ fn fetch_server_library_items(
     // Jellyfin / Emby
     let items_url = if srv.user_id.is_empty() {
         format!(
-            "{base}/Items?ParentId={lib_id}&IncludeItemTypes=Movie,Episode,Video&Recursive=true&Fields=MediaSources,RunTimeTicks,ProductionYear&Limit=300"
+            "{base}/Items?ParentId={lib_id}&IncludeItemTypes=Movie,Episode,Video&Recursive=true&Fields=MediaSources,RunTimeTicks,ProductionYear,ProviderIds&Limit=300"
         )
     } else {
         format!(
-            "{base}/Users/{}/Items?ParentId={lib_id}&IncludeItemTypes=Movie,Episode,Video&Recursive=true&Fields=MediaSources,RunTimeTicks,ProductionYear&Limit=300",
+            "{base}/Users/{}/Items?ParentId={lib_id}&IncludeItemTypes=Movie,Episode,Video&Recursive=true&Fields=MediaSources,RunTimeTicks,ProductionYear,ProviderIds&Limit=300",
             srv.user_id
         )
     };

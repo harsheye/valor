@@ -109,7 +109,7 @@ pub const SETTINGS_CATEGORIES: &[SettingsCategory] = &[
         id: "integrations",
         title: "Integrations",
         icon: "settings.integrations",
-        description: "Trakt.tv, TMDB, TheIntroDB, OpenSubtitles and Discord.",
+        description: "Trakt.tv, TMDB, IntroDB, TheIntroDB, OpenSubtitles and Discord.",
     },
     SettingsCategory {
         id: "general",
@@ -1809,7 +1809,7 @@ fn api_status_color(state: &ShellState, service_id: &str, tokens: &ShellTokens) 
 }
 
 fn any_api_checking(state: &ShellState) -> bool {
-    ["tmdb", "omdb", "theintrodb", "opensubtitles"].iter().any(|id| state.api_connection_checking.contains(*id))
+    ["tmdb", "omdb", "theintrodb", "introdb", "opensubtitles", "trakt"].iter().any(|id| state.api_connection_checking.contains(*id))
 }
 
 fn api_check_all_button(ui: &mut Ui, tokens: &ShellTokens, state: &ShellState, out_action: &mut ShellAction) {
@@ -1838,6 +1838,8 @@ fn render_integrations_tab(
         state.settings.discord_rpc_enabled,
         state.settings.audio_credits,
         state.settings.audio_lyrics,
+        state.settings.introdb_enabled,
+        state.settings.theintrodb_enabled,
     );
 
     section_card(ui, tokens, |ui| {
@@ -1845,7 +1847,7 @@ fn render_integrations_tab(
             ui,
             tokens,
             "Connection check",
-            "Check TMDB, OMDb, TheIntroDB, OpenSubtitles and Trakt in one go. A green label means active, red means the key was rejected.",
+            "Test enabled timestamp services and connected accounts. Green means reachable.",
             "",
             false,
             |ui| {
@@ -2045,30 +2047,17 @@ fn render_integrations_tab(
             },
         );
         row_divider(ui, tokens);
-        setting_row_colored(
-            ui,
-            tokens,
-            "TheIntroDB API Key",
-            if state.api_connection_status.get("theintrodb") == Some(&crate::shell::ApiConnectionStatus::Active) {
-                ""
-            } else {
-                "Optional API key for reading & submitting intro/outro timestamps"
-            },
-            "",
-            false,
-            api_status_color(state, "theintrodb", tokens),
-            |ui| {
-                styled_text_input(
-                        ui,
-                        Id::new("set_introdb_api_key"),
-                        &mut state.settings.theintrodb_api_key,
-                        "Enter TheIntroDB key...",
-                        true,
-                        250.0,
-                        tokens,
-                    );
-            },
-        );
+        for (id, name, hint) in [
+            ("theintrodb", "TheIntroDB v4", "Intro, recap, preview and credits by media ID. No key required."),
+            ("introdb", "IntroDB", "IMDb-based timestamps and post-credits scenes. No key required."),
+        ] {
+            if id == "introdb" { row_divider(ui, tokens); }
+            let color = api_status_color(state, id, tokens);
+            let enabled = if id == "introdb" { &mut state.settings.introdb_enabled } else { &mut state.settings.theintrodb_enabled };
+            setting_row_colored(ui, tokens, name, hint, "", false, color, |ui| {
+                toggle(ui, Id::new(("segment_provider",id)), enabled, name, tokens);
+            });
+        }
     });
 
     ui.add_space(20.0);
@@ -2187,7 +2176,9 @@ fn render_integrations_tab(
         state.settings.discord_rpc_enabled,
         state.settings.audio_credits,
         state.settings.audio_lyrics,
-    ) != (&prev.0, &prev.1, prev.2, prev.3, prev.4, prev.5, prev.6)
+        state.settings.introdb_enabled,
+        state.settings.theintrodb_enabled,
+    ) != (&prev.0, &prev.1, prev.2, prev.3, prev.4, prev.5, prev.6, prev.7, prev.8)
 }
 
 fn render_permissions(

@@ -1493,9 +1493,11 @@ pub fn prune_segments_unless(root: &Path, max_bytes: u64, is_live: impl Fn(&Path
         total += bytes;
         dirs.push((newest, path, bytes));
     }
+    if total <= max_bytes { return; }
     dirs.sort_unstable();
+    let low_water = max_bytes - max_bytes / 5;
     for (_, path, bytes) in dirs {
-        if total <= max_bytes { break; }
+        if total <= low_water { break; }
         if !is_live(&path) && fs::remove_dir_all(path).is_ok() {
             total = total.saturating_sub(bytes);
         }

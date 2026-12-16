@@ -3,6 +3,7 @@ pub const MAX_VOLUME: f64 = 200.0;
 
 pub mod audio_graph;
 mod auto_quality;
+mod remote;
 pub mod preview;
 pub mod queue;
 pub mod service;
@@ -71,6 +72,8 @@ pub struct PlayerSnapshot {
     pub server_started_stream: bool,
     /// Bandwidth estimate for `auto` quality (kbps); 0 = unknown.
     pub measured_bw_kbps: u32,
+    #[serde(default)]
+    pub remote_starving: bool,
     /// Desired stream quality token parsed from the active Valor Share
     /// stream URL (`auto`, `1080p`, `720p`, `480p`, `360p`, `original`).
     /// Empty for local files. The Netflix player defaults remote streams

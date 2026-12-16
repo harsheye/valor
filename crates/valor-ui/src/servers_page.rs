@@ -20,7 +20,7 @@ const SECTIONS: [(&str, &str); 6] = [
     ("Server", "server host ip port background sign-in quit encrypt x25519 chacha20"),
     ("Transcoding", "transcode resolution 4k 1080p 720p 480p bitrate encoder nvenc qsv amf x264 hdr sdr tone-mapping"),
     ("Sync Play", "sync play watch together room code join create leave participants"),
-    ("Servers", "connected media servers library poster grid open sync delete"),
+    ("Servers", "connected media servers library poster grid open sync delete ftp sftp smb samba webdav rclone"),
     ("Share rules", "share rules library folder file pause resume remove password open lan"),
 ];
 
@@ -426,12 +426,55 @@ fn section(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens,
         2 => render_transcoding_section(ui, state, tokens, action),
         3 => render_sync_play_section(ui, state, tokens, action),
         4 => {
+            if !state.download_message.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(&state.download_message);
+                    if state.downloading && ui.button("Pause download").clicked() { state.pause_download = true; }
+                });
+            }
             render_connected_servers_section(ui, state, tokens, textures, action);
             ui.add_space(24.0);
+            network_folders(ui, state, tokens, action);
+            ui.add_space(24.);
             cards::rules(ui, state, tokens, action);
         }
         _ => render_connect_server_section(ui, state, tokens, action),
     }
+}
+
+fn network_folders(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut ShellAction) {
+    let mut browse = false;
+    section_header(ui, "Network folders", "", t, Some(("Add mounted folder", &mut browse)));
+    if browse { *action = ShellAction::AddFolderPicker; }
+    section_card(ui, t, |ui| {
+        ui.label(RichText::new("SFTP   ·   FTP / FTPS   ·   SMB / Samba   ·   WebDAV").strong().color(t.text_primary));
+        ui.add_space(4.);
+        let driver = if cfg!(windows) { "WinFsp" } else if cfg!(target_os="macos") { "macFUSE" } else { "FUSE" };
+        ui.label(RichText::new(format!("Use a configured rclone profile with {driver}. Valor mounts it read-only, scans subfolders and reconnects at startup. Library sharing rules apply.")).size(12.).color(t.text_secondary));
+        ui.add_space(8.);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut state.mount_profile)
+                .hint_text("HomeNAS:Movies").desired_width((ui.available_width()-140.).clamp(122., 360.)));
+            if action_button(ui, "Connect", ButtonVariant::Primary, t).clicked() {
+                *action = ShellAction::MountProfile(state.mount_profile.trim().to_owned());
+            }
+        });
+        if !state.mount_status.is_empty() {
+            ui.label(RichText::new(&state.mount_status).size(12.).color(t.text_secondary));
+        }
+        for (path,source) in &state.mount_sources {
+            row_divider(ui,t);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(source).color(t.text_primary));
+                if action_button(ui,"Reconnect",ButtonVariant::Default,t).clicked() {
+                    *action = ShellAction::MountProfile(source.clone());
+                }
+                if action_button(ui,"Remove",ButtonVariant::Danger,t).clicked() {
+                    *action = ShellAction::RemoveFolder(path.clone());
+                }
+            });
+        }
+    });
 }
 
 pub fn render_servers_page(
@@ -1616,6 +1659,14 @@ fn render_connected_servers_section(
                                         FontId::new(10.5, FontFamily::Proportional),
                                         tokens.text_tertiary,
                                     );
+                                    if item.server_kind == "valor" {
+                                        resp.context_menu(|ui| {
+                                            if ui.add_enabled(!state.downloading, egui::Button::new("Save offline…")).clicked() {
+                                                *action = ShellAction::Download(item.server_id.clone(), item.fingerprint.clone());
+                                                ui.close();
+                                            }
+                                        });
+                                    }
                                     if resp.clicked() {
                                         // Click on the checkbox (top-right
                                         // 20x20) selects for library; click

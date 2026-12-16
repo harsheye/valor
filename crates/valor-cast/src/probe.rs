@@ -180,7 +180,20 @@ pub fn probe_media(path: &Path, fallback_duration: f64, fallback_tracks: &[CastT
         }
         guard.entry(key).or_default().clone()
     };
-    cell.get_or_init(|| probe_uncached(path, size_bytes, fallback_duration, fallback_tracks)).clone()
+    cell.get_or_init(|| {
+        // Serialize probes on one mount without holding the global metadata cache lock.
+        static LANES: OnceLock<[Mutex<()>;32]>=OnceLock::new();
+        let mut components=path.components();
+        let source=components.find(|p|p.as_os_str()=="mounts" || p.as_os_str()=="Volumes")
+            .and_then(|_|components.next()).map(|c|c.as_os_str());
+        let _permit=source.map(|name|{
+            use std::hash::{Hash,Hasher};
+            let mut h=std::collections::hash_map::DefaultHasher::new();
+            name.hash(&mut h);
+            LANES.get_or_init(Default::default)[h.finish() as usize%32].lock()
+        });
+        probe_uncached(path, size_bytes, fallback_duration, fallback_tracks)
+    }).clone()
 }
 
 fn probe_uncached(path: &Path, size_bytes: u64, fallback_duration: f64, fallback_tracks: &[CastTrackInfo]) -> SourceProbe {

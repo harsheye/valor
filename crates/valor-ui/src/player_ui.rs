@@ -408,6 +408,7 @@ pub struct PlayerUiState {
     pub skip_toast: Option<(String, Instant)>,
     pub active_tmdb_rating: Option<f32>,
     pub active_tidb_synced: bool,
+    pub no_outro: bool,
     pub media_banner_start: Instant,
     pub picture_enabled: bool,
     pub picture_lighting: i32,
@@ -477,6 +478,21 @@ pub struct PlayerUiState {
     pub(crate) last_activity: Instant,
 }
 
+impl PlayerUiState {
+    /// An open-ended credits marker must never swallow a post-credits scene.
+    pub(crate) fn segment_end(&self, b: &valor_core::models::Bookmark, duration: f64) -> Option<f64> {
+        if !matches!(b.category.as_str(), "credits" | "outro") { return b.end_secs; }
+        let mut end = b.end_secs.unwrap_or(duration).min(duration);
+        for scene in self.bookmarks.iter().filter(|s| s.category == "post_credits") {
+            if scene.start_secs <= b.start_secs && b.start_secs < scene.end_secs.unwrap_or(duration) {
+                return None;
+            }
+            if scene.start_secs > b.start_secs { end = end.min(scene.start_secs); }
+        }
+        Some(end)
+    }
+}
+
 impl Default for PlayerUiState {
     fn default() -> Self {
         Self {
@@ -510,6 +526,7 @@ impl Default for PlayerUiState {
             skip_toast: None,
             active_tmdb_rating: None,
             active_tidb_synced: false,
+            no_outro: false,
             media_banner_start: Instant::now(),
             picture_enabled: true,
             picture_lighting: 0,
@@ -818,15 +835,19 @@ pub fn show(
         let mut active_segment: Option<(String, String, f64, bool)> = None;
         for bm in &state.bookmarks {
             let cat = bm.category.to_ascii_lowercase();
-            let is_intro = cat == "intro" || bm.title.to_ascii_lowercase().contains("intro");
-            let is_outro = cat == "credits" || cat == "outro" || bm.title.to_ascii_lowercase().contains("outro") || bm.title.to_ascii_lowercase().contains("credits");
-            if !is_intro && !is_outro {
-                continue;
-            }
-            if let Some(end) = bm.end_secs {
+            let (label, should_auto) = match cat.as_str() {
+                "intro" => ("Intro", state.auto_skip_intro),
+                "recap" => ("Recap", state.auto_skip_intro),
+                "preview" => ("Preview", state.auto_skip_outro),
+                "credits" | "outro" => ("Credits", state.auto_skip_outro),
+                "post_credits" => continue,
+                _ if bm.title.to_lowercase().contains("intro") => ("Intro", state.auto_skip_intro),
+                _ if bm.title.to_lowercase().contains("outro") || bm.title.to_lowercase().contains("credits") => ("Credits", state.auto_skip_outro),
+                _ => continue,
+            };
+            if let Some(end) = state.segment_end(bm, snapshot.duration_secs) {
                 if end > bm.start_secs + 2.0 && cur_pos >= bm.start_secs && cur_pos < end - 2.0 && !bookmark_soon {
-                    let should_auto = (is_intro && state.auto_skip_intro) || (is_outro && state.auto_skip_outro);
-                    let label = if is_intro { "Intro".to_string() } else { "Outro".to_string() };
+                    let label = label.to_owned();
                     active_segment = Some((bm.id.clone(), label, end, should_auto));
                     break;
                 }
@@ -3613,7 +3634,7 @@ pub fn show(
                                     ui.label(RichText::new("Bookmark Showcase").size(15.0).strong().color(Color32::WHITE));
                                     if state.active_tidb_synced {
                                         ui.label(
-                                            RichText::new("TIDB")
+                                            RichText::new("Synced")
                                                 .size(10.5)
                                                 .strong()
                                                 .color(Color32::from_rgb(6, 182, 212)),

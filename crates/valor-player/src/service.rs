@@ -127,6 +127,7 @@ struct PlayerCore {
     /// (transcoded) stream whose restart failed mid-seek.
     retry_resume_secs: f64,
     auto: crate::auto_quality::AutoQuality,
+    remote: crate::remote::Remote,
     recent_rates: crate::auto_quality::RecentRates,
     /// Netflix-style skip transition (see `SkipTransition`). `None` when
     /// the player is not skipping.
@@ -306,6 +307,7 @@ impl PlayerService {
             ever_loaded: false,
             retry_resume_secs: 0.0,
             auto: Default::default(),
+            remote: Default::default(),
             recent_rates: Default::default(),
             skip: None,
         };
@@ -563,6 +565,21 @@ impl PlayerService {
         if let Some(mut core) = self.core.try_lock() { core.pump(); }
     }
 
+    pub fn switch_quality(&self, path: PathBuf) -> bool {
+        let mut core = self.core.lock();
+        let Some(old) = core.active_path.as_ref() else {
+            return false;
+        };
+        let url = path.to_string_lossy();
+        if !url.contains("/api/valor/stream/")
+            || old.to_string_lossy().split('?').next() != url.split('?').next()
+        {
+            return false;
+        }
+        core.request_switch(path, false);
+        true
+    }
+
     pub fn recent_bandwidth(&self, url: &str) -> Option<u32> {
         self.core.try_lock()?.recent_rates.get(url, Instant::now())
     }
@@ -585,6 +602,7 @@ impl PlayerService {
         let mut core = self.core.lock();
         core.auto = Default::default();
         core.snapshot.write().measured_bw_kbps = 0;
+        core.remote.switch=None;
         core.recent_rates = Default::default();
         let Some((old, new)) = rebase else { return };
         let mut queue_changed = false;
@@ -700,6 +718,12 @@ impl PlayerCore {
             return Ok(());
         }
         let active_token = self.snapshot.read().token;
+        match &command {
+            PlayerCommand::Seek{..}|PlayerCommand::SeekRel{..}|PlayerCommand::Skip{..}|PlayerCommand::SkipRel{..}=>self.remote.seek(),
+            PlayerCommand::SelectTrack{..}|PlayerCommand::DisableSubtitles{..}|PlayerCommand::LoadSubtitle{..}=>self.remote.switch=None,
+            PlayerCommand::Open{..}|PlayerCommand::Stop{..}|PlayerCommand::Shutdown=>self.remote=Default::default(),
+            _=>{}
+        }
         let queue_changed = matches!(
             command,
             PlayerCommand::Open { .. }
@@ -778,6 +802,7 @@ impl PlayerCore {
                         recoverable: true,
                     });
                 } else {
+                    if is_remote_stream_path(&path) {self.remote.open(self.token);}
                     self.start_offset_secs = if server_started { start_position_secs.max(0.0) } else { 0.0 };
                     self.server_started_stream = server_started;
                     self.auto = Default::default();
@@ -1553,6 +1578,53 @@ impl PlayerCore {
         *self.seek_guard.lock() = None;
     }
 
+    fn request_switch(&mut self, path: PathBuf, urgent: bool) {
+        self.remote.switch = None;
+        let pos = self.snapshot.read().position_secs.max(0.);
+        let url = self.restart_url(&path.to_string_lossy(), pos);
+        self.remote.mark("quality-request");
+        if !urgent
+            && self.ever_loaded
+            && valor_server_started(&url)
+            && url.split('&').any(|p| p == "prep=1")
+            && std::env::var_os("VALOR_IMMEDIATE_SWITCH").is_none()
+        {
+            self.remote.switch = Some(crate::remote::Switch::prepare(path, url));
+        } else {
+            self.remote.fallback = self.active_path.replace(path);
+            self.restart_at_media_time(pos);
+        }
+    }
+
+    fn poll_switch(&mut self) {
+        let Some(pending) = &self.remote.switch else {
+            return;
+        };
+        let ready = match pending.ready.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            result => result.unwrap_or(false),
+        };
+        let path = pending.path.clone();
+        self.remote.switch = None;
+        let (state, pos) = {
+            let s = self.snapshot.read();
+            (s.state, s.position_secs)
+        };
+        if ready
+            && matches!(
+                state,
+                PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering
+            )
+        {
+            self.remote.mark("quality-ready");
+            self.remote.fallback = self.active_path.replace(path);
+            self.restart_at_media_time(pos.max(0.));
+        } else {
+            self.remote.mark("quality-aborted");
+            self.auto.encoder_slow(Instant::now());
+        }
+    }
+
     /// Seek on an unseekable server-transcoded stream = reopen the URL
     /// at the target media time. The server answers with ffmpeg `-ss`
     /// before input (instant start); mpv must not seek afterwards.
@@ -1568,6 +1640,11 @@ impl PlayerCore {
         }
         self.seek_restart_in_flight = Instant::now();
         self.pending_restart_secs = None;
+        self.remote.switch=None;
+        if self.remote.restore.is_none(){
+            let s=self.snapshot.read();
+            self.remote.restore=Some((s.state==PlaybackState::Paused,if s.speed>0. {s.speed} else {1.}));
+        }
         let Some(current) = self.active_path.clone() else { return };
         let url = current.to_string_lossy().to_string();
         let new_url = self.restart_url(&url, target_secs);
@@ -1576,6 +1653,7 @@ impl PlayerCore {
         self.pending_seek_secs = if self.server_started_stream { 0.0 } else { target_secs };
         {
             let mut snap = self.snapshot.write();
+            snap.active_quality=quality_token_of(&new_url).unwrap_or_else(||"original".into());
             snap.path = Some(PathBuf::from(&new_url));
             snap.position_secs = target_secs;
             snap.start_offset_secs = self.start_offset_secs;
@@ -1593,7 +1671,7 @@ impl PlayerCore {
         self.ever_loaded = false;
         if let Some(mpv) = self.mpv.as_mut() {
             let _ = mpv.command("loadfile", &[&path.to_string_lossy(), "replace"]);
-            let _ = mpv.set_property("pause", false);
+            let _ = mpv.set_property("pause", self.remote.restore.is_some_and(|r|r.0));
         }
     }
 
@@ -1650,7 +1728,7 @@ impl PlayerCore {
             self.active_path = Some(path.clone());
             if let Some(mpv) = self.mpv.as_mut() {
                 let _ = mpv.command("loadfile", &[&path.to_string_lossy(), "replace"]);
-                let _ = mpv.set_property("pause", false);
+                let _ = mpv.set_property("pause", self.remote.restore.is_some_and(|r|r.0));
             }
         } else {
             self.pending_seek_secs = self.snapshot.read().position_secs.max(0.0);
@@ -1702,6 +1780,14 @@ impl PlayerCore {
     /// friendly, recoverable error. Already-loaded playback that ends in
     /// an error mid-stream is treated as a failure too (the stream died).
     fn handle_load_failure(&mut self, mpv_code: i32, detail: &str) {
+        self.remote.switch=None;
+        if let Some(previous)=self.remote.fallback.take() {
+            self.remote.mark("restore-prior-quality");
+            self.active_path=Some(previous);
+            self.auto.encoder_slow(Instant::now());
+            self.restart_at_media_time(self.retry_resume_secs);
+            return;
+        }
         let Some(path) = self.active_path.clone() else { return };
         // A retry is already scheduled: further EndFile(ERROR) events
         // for the dead load must not consume more of the budget or
@@ -1782,7 +1868,7 @@ impl PlayerCore {
 
     fn pump_auto_quality(&mut self) {
         let now = Instant::now();
-        if !self.ever_loaded || self.next_retry_at.is_some() || !self.auto.due(now)
+        if self.remote.switch.is_some() || self.remote.fallback.is_some() || !self.ever_loaded || self.next_retry_at.is_some() || !self.auto.due(now)
             || self.pending_restart_secs.is_some() || self.skip.is_some() { return; }
         let Some(path) = &self.active_path else { return };
         let url = path.to_string_lossy();
@@ -1817,8 +1903,7 @@ impl PlayerCore {
         let Some(want) = next else { return };
         if tail { return; }
         // Keep the user's mode and requested rendition independent.
-        self.active_path = Some(PathBuf::from(with_auto_rung(&url, want)));
-        self.restart_at_media_time(pos.max(0.0));
+        self.request_switch(PathBuf::from(with_auto_rung(&url, want)),stalled && want<current);
     }
 
     fn pump_retries(&mut self) {
@@ -1830,7 +1915,9 @@ impl PlayerCore {
     }
 
     fn play_queue_path(&mut self, path: Option<PathBuf>, token: u64) -> Result<(), String> {
+        self.remote=Default::default();
         if let Some(path) = path {
+            if is_remote_stream_path(&path) {self.remote.open(token);}
             let _ = self.ensure_render_context();
             self.pending_seek_secs = 0.0;
             self.start_offset_secs = 0.0;
@@ -1962,8 +2049,13 @@ impl PlayerCore {
                         }
                         self.pending_seek_secs = 0.0;
                     }
+                    self.remote.fallback=None;
+                    self.remote.ready();
+                    let restore=self.remote.restore.take();
+                    let paused=restore.is_some_and(|v|v.0);
                     if let Some(mpv) = self.mpv.as_mut() {
-                        if let Err(error) = mpv.set_property("pause", false) {
+                        if let Some((_,speed))=restore {let _=mpv.set_property("speed",speed);}
+                        if let Err(error) = mpv.set_property("pause", paused) {
                             let _ = self.event_tx.send(PlayerEvent::Fatal(format!(
                                 "Could not start playback: {error}"
                             )));
@@ -1982,7 +2074,7 @@ impl PlayerCore {
                         .map(|m| m.len())
                         .unwrap_or(0);
                     let mut snapshot = self.snapshot.write();
-                    snapshot.state = PlaybackState::Playing;
+                    snapshot.state = if paused { PlaybackState::Paused } else { PlaybackState::Playing };
                     snapshot.token = self.token;
                     snapshot.start_offset_secs = self.start_offset_secs;
                     snapshot.server_started_stream = self.server_started_stream;
@@ -1995,10 +2087,11 @@ impl PlayerCore {
                     snapshot.next_retry_at_ms = 0;
                     let _ = self.event_tx.send(PlayerEvent::StateChanged {
                         token: self.token,
-                        state: PlaybackState::Playing,
+                        state: snapshot.state,
                     });
                 }
                 Event::PlaybackRestart => {
+                    self.remote.mark("playback-restart");
                     let paused = self.mpv.as_ref().is_some_and(|mpv| mpv.get_property::<bool>("pause").unwrap_or(false));
                     let state = if paused { PlaybackState::Paused } else { PlaybackState::Playing };
                     self.snapshot.write().state = state;
@@ -2285,6 +2378,13 @@ impl PlayerCore {
                     self.last_audio_devices = Instant::now();
                 }
             }
+            if self.ever_loaded && self.active_path.as_deref().is_some_and(is_remote_stream_path) {
+                let remaining={let s=self.snapshot.read();s.duration_secs-s.position_secs};
+                if let Some(starving)=self.mpv.as_ref().and_then(|m|self.remote.sample(m,remaining)){
+                    self.snapshot.write().remote_starving=starving;
+                }
+            }
+            self.poll_switch();
             self.pump_auto_quality();
             if let Some(target) = self.pending_restart_secs {
                 if self.seek_restart_in_flight.elapsed() >= std::time::Duration::from_millis(120) {
@@ -2422,6 +2522,7 @@ impl PlayerCore {
         }
         self.refresh_frame = false;
         unsafe { mpv_sys::mpv_render_context_report_swap(context.as_ptr()) };
+        if self.remote.frame && !cached {self.remote.mark("frame-rendered");self.remote.frame=false;}
         Ok(true)
     }
 
@@ -3155,7 +3256,8 @@ fn load_path(
     // to an unbuffered spot has a network+ffmpeg round trip), local files
     // the smaller one (disk is fast; RAM is better spent elsewhere).
     if is_remote {
-        // Deep, smooth profile: 120s cache window + 60s readahead keeps
+        // Initial profile until the first bitrate and memory sample.
+        // The fixed profile keeps a large window to absorb
         // LAN/WAN jitter invisible. cache-pause (-initial) ON means the
         // first play pre-buffers briefly before the first frame instead of
         // stalling on segment 1 (the old cache-pause=off profile).
@@ -3203,6 +3305,7 @@ fn load_path(
     state.duration_secs = 0.0;
     state.error_message = None;
     state.next_retry_at_ms = 0;
+    state.remote_starving=false;
     state.active_quality = quality_token_of(&path.to_string_lossy()).unwrap_or_default();
     state.auto_quality_height = 0;
     state.measured_bw_kbps = 0;
@@ -3445,6 +3548,42 @@ mod tests {
         assert!(!is_network_source(Path::new(r"F:\Movies\Heat.mkv")));
         assert!(!is_network_source(Path::new("C:/Movies/Heat.mkv")));
         assert!(!is_network_source(Path::new("")));
+    }
+
+    #[test]
+    fn manual_switch_preserves_state_and_recovers_failed_rendition() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        let mut core = player.core.lock();
+        core.mpv = None;
+        let old = "http://peer/api/valor/stream/a?src_h=1080&quality=original";
+        core.active_path = Some(old.into());
+        core.user_audio_track_id = Some(2);
+        core.user_sub_track_id = Some(3);
+        {
+            let mut s = core.snapshot.write();
+            s.state = PlaybackState::Paused;
+            s.speed = 1.5;
+            s.position_secs = 19.25;
+        }
+        core.seek_restart_in_flight = Instant::now() - std::time::Duration::from_secs(1);
+        core.request_switch(old.replace("original", "480p").into(), false);
+        assert_eq!(core.remote.restore, Some((true, 1.5)));
+        assert_eq!(core.snapshot.read().active_quality, "480p");
+        let url = core
+            .active_path
+            .as_ref()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        for p in ["aid=1", "sid=2", "t=19.25"] {
+            assert!(url.contains(p));
+        }
+        core.seek_restart_in_flight = Instant::now() - std::time::Duration::from_secs(1);
+        core.handle_load_failure(-13, "decoder failed");
+        assert_eq!(core.snapshot.read().active_quality, "original");
+        assert_eq!(core.pending_seek_secs, 19.25);
+        assert!(core.remote.fallback.is_none());
     }
 
     #[test]

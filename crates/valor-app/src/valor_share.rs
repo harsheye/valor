@@ -146,6 +146,10 @@ pub struct ShareHlsSession {
     pub abr: bool,
     pub last_access: std::time::Instant,
     pub profile: String,
+    rule: ValorShareRule,
+    access_until: i64,
+    prepared_until:Option<f64>,
+    _temporary: Option<tempfile::TempDir>,
     viewers: Viewers,
     cpu: bool,
     encoder: &'static str,
@@ -423,6 +427,11 @@ impl ValorShareManager {
             let mut snap = self.snapshot.write();
             if snap.settings.rules != settings.rules {
                 snap.sessions.clear();
+                // Retire old capability URLs immediately, even if a rule is later restored.
+                let retired=std::mem::take(&mut *snap.hls_sessions.lock());
+                if !retired.is_empty(){
+                    std::thread::spawn(move||drop(retired));
+                }
                 // Revoke previously signed media URLs when the access policy changes.
                 ring::rand::SecureRandom::fill(&SystemRandom::new(), &mut snap.hmac_secret)
                     .expect("system random source unavailable");
@@ -757,7 +766,7 @@ fn start_share_server(
         .name("valor-share-http".into())
         .spawn(move || {
             valor_core::net::serve_tcp(listener, flag_http, SHARE_WORKERS, move |stream| {
-                handle_http_client(stream, snap_http.clone(), hs_http.clone(), &changes_tx)
+                handle_http_client(stream, snap_http.clone(), hs_http.clone(), &changes_tx, 7)
             });
         })
         .map_err(|e| format!("Failed to spawn HTTP server thread: {e}"))?;
@@ -795,6 +804,9 @@ fn start_share_server(
                 for id in idle { expired.push(map.remove(&id)); }
                 !map.is_empty()
             };
+            if ticks==1 {
+                runtime::clear_interrupted(&root,|path|sessions.lock().values().any(|s|s.dir==path));
+            }
             let prune = !expired.is_empty() || ticks == 1 || (ticks % 60 == 0 && has_sessions);
             for session in expired.iter().flatten() { archives.remember(session); }
             drop(expired);
@@ -1353,6 +1365,7 @@ fn handle_http_client(
     snapshot: Arc<RwLock<ValorShareSnapshot>>,
     handshakes: HandshakeStore,
     changes_tx: &changes::Sender,
+    reuse_left:u8,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
@@ -1745,7 +1758,8 @@ fn handle_http_client(
                 let audio = valor_core::path_utils::audio_mime(Path::new(&it.file_path)).is_some();
                 let ladder = if audio { audio_qualities(limit > 0) } else { share_quality_ladder(it.height, limit) };
                 let limit = if audio { 0 } else { limit };
-                let stream_path = share_stream_path(&it.fingerprint, &st_tok, it.height, limit);
+                let mut stream_path = share_stream_path(&it.fingerprint, &st_tok, it.height, limit);
+                if !rule.one_play_only && snap.settings.stream_method!="pipe" && limit>0 {stream_path.push_str("&prep=1");}
                 let hls_path = (limit > 0).then(|| format!("{stream_path}&quality=auto"));
                 ValorRemoteItemDto {
                     fingerprint: it.fingerprint.clone(),
@@ -1865,16 +1879,26 @@ fn handle_http_client(
             write_simple(&mut stream, "400 Bad Request", "text/plain", b"Invalid stream identifier");
             return;
         }
+        let auth_start=std::time::Instant::now();
         let target_info = {
             let snap = snapshot.read();
             let parsed_auth = extract_request_credentials(&headers, &query, &snap, now_unix);
             authorized_item(&snap, now_unix, &parsed_auth, &fp)
-            .map(|(it, _)| (PathBuf::from(&it.file_path), it.title.clone(), it.height, snap.settings.clone()))
+             .map(|(it, rule)| {
+                let expiry = parsed_auth.stream_st.as_deref().and_then(|t|t.split_once('.')?.0.parse::<i64>().ok())
+                    .or_else(||snap.sessions.get(parsed_auth.session_token.as_ref()?).map(|s|s.expires_at))
+                    .unwrap_or(i64::MAX);
+                (PathBuf::from(&it.file_path), it.title.clone(), it.height, snap.settings.clone(), rule.clone(),expiry)
+            })
         };
-        let Some((file_path, media_title, src_height, share_cfg)) = target_info else {
+        let Some((file_path, media_title, src_height, share_cfg, rule,access_until)) = target_info else {
             write_simple(&mut stream, "403 Forbidden", "text/plain", b"Unauthorized or expired share");
             return;
         };
+        let preparing=query.get("prepare").is_some_and(|v|v=="1");
+        if std::env::var_os("VALOR_REMOTE_TRACE").is_some() {
+            eprintln!("remote access_us={} preparing={preparing}",auth_start.elapsed().as_micros());
+        }
         // Leave workers available for playlist, segment and control requests,
         // even if multiple opens are waiting for the same cold encoder.
         let opens = snapshot.read().stream_opens.clone();
@@ -1909,6 +1933,10 @@ fn handle_http_client(
         };
         recent_clients.lock().insert(peer_ip.clone(), now_unix);
         let audio = valor_core::path_utils::audio_mime(&file_path).is_some();
+        if preparing && (audio || rule.one_play_only || share_cfg.stream_method=="pipe") {
+            write_simple(&mut stream,"409 Conflict","text/plain",b"Cannot prepare");
+            return;
+        }
         if audio && method == "GET" && quality == "aac" && transcode_limit(&share_cfg) > 0 {
             if let Some(bin) = valor_cast::find_binary("ffmpeg") {
                 let mut cmd = std::process::Command::new(bin);
@@ -1940,13 +1968,13 @@ fn handle_http_client(
                 if quality.eq_ignore_ascii_case("auto") {
                     share_cfg.max_stream_bitrate_mbps = auto_video_cap(target_h, share_cfg.max_stream_bitrate_mbps);
                 }
-                *stream_detail.lock() = Some((
+                if !preparing { *stream_detail.lock() = Some((
                     media_title.clone(),
                     peer_ip.clone(),
                     target_h,
                     format!("Transcode ({})", share_cfg.stream_encoder),
                     std::time::Instant::now(),
-                ));
+                )); }
                 // Preferred: cached HLS session (seekable, resumable,
                 // segments survive for replay). The legacy Matroska pipe
                 // remains as fallback when session start fails.
@@ -1963,9 +1991,13 @@ fn handle_http_client(
                         want_audio,
                         want_sub,
                         quality.eq_ignore_ascii_case("auto") && !query.contains_key("desktop"),
-                        viewer,
+                        viewer, &rule, access_until, preparing,
                     );
                     if start_hls(&mut stream, &share_cfg) { return; }
+                    if preparing {
+                        write_simple(&mut stream,"503 Service Unavailable","text/plain",b"Preparation failed");
+                        return;
+                    }
                     let prefs = share_prefs(&share_cfg, target_h);
                     let available = valor_cast::transcode::encoders_for(&prefs);
                     if available.x264 && valor_cast::transcode::select_video_encoder(&prefs, &available).0 != "libx264" {
@@ -1989,6 +2021,10 @@ fn handle_http_client(
                     return;
                 }
             }
+        }
+        if preparing {
+            write_simple(&mut stream,"409 Conflict","text/plain",b"No rendition");
+            return;
         }
         if method == "GET" {
             if let Some(id) = viewer { detach_viewer(&mut snapshot.read().hls_sessions.lock(), id); }
@@ -2022,14 +2058,40 @@ fn handle_http_client(
             std::time::Instant::now(),
         ));
         let range_hdr = headers.get("range").map(|s| s.as_str());
-        serve_file_range(
+        let offline = headers.get("x-valor-offline").is_some_and(|v| v=="1");
+        if offline && std::env::var_os("VALOR_DISABLE_OFFLINE").is_some(){
+            write_simple(&mut stream,"403 Forbidden","text/plain",b"Offline disabled");
+            return;
+        }
+        if offline && (rule.one_play_only || quality != "original") {
+            write_simple(&mut stream, "403 Forbidden", "text/plain", b"Original unavailable for offline use");
+            return;
+        }
+        // Reuse only unambiguous, explicitly persistent bodyless range reads.
+        // Re-enter request parsing and authorization on every request.
+        static POOL:AtomicUsize=AtomicUsize::new(0);
+        let persistent=reuse_left>0 && !offline && range_hdr.is_some()
+            && headers.get("connection").is_some_and(|v|v.eq_ignore_ascii_case("keep-alive"))
+            && !headers.contains_key("transfer-encoding") && !headers.contains_key("content-length")
+            && buf.len()==header_end && std::env::var_os("VALOR_CLOSE_RANGES").is_none();
+        let slot=persistent.then(||StreamCounterGuard::try_enter(&POOL,3)).flatten();
+        let complete=serve_file_range(
             &mut stream,
             &file_path,
             method == "HEAD",
             range_hdr,
+            headers.get("if-range").map(String::as_str), offline,slot.is_some(),
             &active_streams,
             &bytes_sent,
         );
+        drop(_open);
+        if complete && slot.is_some() {
+            let _=stream.set_read_timeout(Some(Duration::from_millis(200)));
+            if matches!(stream.peek(&mut [0;1]),Ok(1)){
+                drop(slot);
+                handle_http_client(stream,snapshot,handshakes,changes_tx,reuse_left-1);
+            }
+        }
         return;
     }
 
@@ -2352,7 +2414,8 @@ fn build_detail_json(
         format!("?st={}", sign_stream_url_token(secret, &it.fingerprint, now_unix + 12 * 3600))
     } else { String::new() };
     let height = it.height.filter(|h| *h > 0).or_else(|| probe.video.as_ref().map(|v| v.height).filter(|h| *h > 0));
-    let stream_base = share_stream_path(&it.fingerprint, &st_suffix, height, limit);
+    let mut stream_base = share_stream_path(&it.fingerprint, &st_suffix, height, limit);
+    if !rule.one_play_only && settings.stream_method!="pipe" && limit>0 {stream_base.push_str("&prep=1");}
     let join_q = |base: &str, q: &str| format!("{base}&quality={q}");
     let ladder = if audio { audio_qualities(allow_transcoding) } else { share_quality_ladder(height, limit) };
     let stream_url = if !audio && allow_transcoding { join_q(&stream_base, "auto") } else { stream_base.clone() };
@@ -2708,6 +2771,9 @@ fn serve_hls_transcoded(
     want_sub: Option<usize>,
     adaptive_client: bool,
     viewer: Option<u128>,
+    rule: &ValorShareRule,
+    access_until: i64,
+    preparing:bool,
 ) -> bool {
     if !file_path.is_file() {
         return false;
@@ -2746,11 +2812,11 @@ fn serve_hls_transcoded(
     // not change the encoded format, so it must not split a live session.
     let mut profile_plan = plan.clone();
     profile_plan.nvdec = false;
-    let policy = format!("{profile_plan:?}/{use_abr}/{target_height}/{}/{:?}", probe.size_bytes, cfg.stream_encoder);
+    let policy = format!("v3/{sel_audio}/{sel_sub:?}/{profile_plan:?}/{use_abr}/{target_height}/{}/{:?}", probe.size_bytes, cfg.stream_encoder);
     let hash = runtime::key(file_path, fingerprint, &policy);
     let profile = hash.clone().unwrap_or(policy);
     let archives = snapshot.read().archives.clone();
-    let eligible = !use_abr && !plan.burn_subtitles && plan.subtitle_track_count == 0 && probe.duration_secs > 0.0;
+    let eligible = rule.access_mode=="open" && rule.expires_at_unix.is_none() && !rule.one_play_only && hash.is_some() && !use_abr && !plan.burn_subtitles && plan.subtitle_track_count == 0 && probe.duration_secs > 0.0;
     let saved = hash.as_ref().filter(|_| eligible && start_secs < probe.duration_secs)
         .and_then(|key| archives.find(&root, key)).filter(|dir| runtime::valid(dir, probe.duration_secs));
     let sessions = snapshot.read().hls_sessions.clone();
@@ -2759,27 +2825,28 @@ fn serve_hls_transcoded(
     let mut retired = None;
     let (session_id, handle, offset, reused, encoder) = {
         let mut map = sessions.lock();
-        if let Some(id) = viewer { detach_viewer(&mut map, id); }
+        if !preparing {if let Some(id) = viewer { detach_viewer(&mut map, id); }}
         let reuse = map.iter_mut().find(|(_, s)| {
             let offset = start_secs - s.begin_secs;
-            if s.fingerprint != fingerprint || s.profile != profile || offset < 0.0
+            if s.rule != *rule || s.access_until != access_until || s.fingerprint != fingerprint || s.profile != profile || offset < 0.0
                 || (use_abr && offset > 0.001) { return false; }
             let finished = s.handle.progress.lock().finished;
             if finished {
                 return start_secs < s.handle.encoded_upto_secs() && s.dir.join("master.m3u8").is_file();
             }
-            s.handle.is_alive() && (offset < 0.001 || s.handle.encoded_upto_secs() >= start_secs + 2.0)
+            s.handle.is_alive() && (offset < 0.001 || s.prepared_until.is_some_and(|t|start_secs<t) || s.handle.encoded_upto_secs() >= start_secs + 2.0)
         });
         if let Some((id, s)) = reuse {
-            s.viewers.join(viewer);
+            if !preparing { s.viewers.join(viewer); }
             s.last_access = std::time::Instant::now();
             (id.clone(), s.handle.clone(), start_secs - s.begin_secs, true, s.encoder)
         } else if let Some(dir) = saved.filter(|d| d.join("master.m3u8").is_file()) {
             let id = generate_random_hex(16);
             let handle = valor_cast::HlsTranscodeSession::completed(dir.clone(), probe.duration_secs);
             let mut viewers = Viewers::default();
-            viewers.join(viewer);
+            if !preparing { viewers.join(viewer); }
             map.insert(id.clone(), ShareHlsSession {
+                prepared_until:None,_temporary:None,rule:rule.clone(),access_until,
                 title: media_title.to_owned(), encoder_label: "HLS (disk cache)".into(),
                 dir, fingerprint: fingerprint.to_owned(), height: target_height,
                 begin_secs: 0.0, handle: handle.clone(), started, abr: false,
@@ -2796,6 +2863,11 @@ fn serve_hls_transcoded(
             let encoder = plan.ffmpeg_encoder;
             let cpu = encoder == "libx264";
             let cpu_full = cpu && !cpu_capacity;
+            if preparing && (cpu_full || busy >= MAX_HLS_ENCODERS || use_abr) {
+                drop(map);
+                write_simple(stream,"503 Service Unavailable","text/plain",b"No spare encoder");
+                return true;
+            }
             if cpu_full || busy >= MAX_HLS_ENCODERS {
                 // Rapid seeks may fill all slots during the grace period.
                 // Only reclaim an abandoned encoder with no in-flight readers.
@@ -2815,6 +2887,13 @@ fn serve_hls_transcoded(
                 Some(key) if eligible && start_secs == 0.0 => root.join(format!("{key}_{id}")),
                 _ => root.join(&id),
             };
+            // Only complete, public, non-expiring zero-based variants may survive the session.
+            let temporary=if !eligible || start_secs>0. {
+                if std::fs::create_dir_all(&root).is_err(){return false;}
+                let Ok(tmp)=tempfile::Builder::new().prefix("transient-").tempdir_in(&root) else {return false};
+                Some(tmp)
+            } else {None};
+            let dir=temporary.as_ref().map(|t|t.path().to_owned()).unwrap_or(dir);
             let contexts = if !use_abr { 1 } else if cpu { 2 } else {
                 valor_cast::transcode::abr_ladder_for(target_height, plan.hevc_hw && encoder == "h264_nvenc").len()
             };
@@ -2833,8 +2912,9 @@ fn serve_hls_transcoded(
             };
             handle.set_playhead_secs(start_secs.max(0.001));
             let mut viewers = Viewers::default();
-            viewers.join(viewer);
+            if !preparing { viewers.join(viewer); }
             map.insert(id.clone(), ShareHlsSession {
+                prepared_until:None,_temporary:temporary,rule:rule.clone(),access_until,
                 title: media_title.to_owned(), encoder_label: format!("HLS ({encoder})"),
                 dir, fingerprint: fingerprint.to_string(), height: target_height,
                 begin_secs: start_secs, handle: handle.clone(), started, abr: use_abr,
@@ -2845,6 +2925,30 @@ fn serve_hls_transcoded(
     };
     drop(retired);
     let master = handle.output_dir.join("master.m3u8");
+    if preparing {
+        // FFmpeg publishes the playlist after atomically renaming its independent TS segments.
+        // Wait for the segment covering the advancing playhead, not just a playlist header.
+        let mut ready=None;
+        while started.elapsed()<Duration::from_secs(4) {
+            let frontier=offset+started.elapsed().as_secs_f64()+0.25;
+            if let Some(end)=runtime::independent_at(&handle.output_dir,frontier){
+                ready=Some(end);
+                break;
+            }
+            if !handle.is_alive() {break;}
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if let Some(end)=ready {
+            if let Some(s)=sessions.lock().get_mut(&session_id) {
+                s.last_access=std::time::Instant::now();
+                s.prepared_until=Some(s.begin_secs+end);
+            }
+            write_simple(stream,"200 OK","text/plain",b"VALOR-READY");
+        } else {
+            write_simple(stream,"503 Service Unavailable","text/plain",b"Not ready");
+        }
+        return true;
+    }
     let deadline = std::time::Instant::now() + Duration::from_secs(25);
     while !master.is_file() && std::time::Instant::now() < deadline && handle.is_alive() {
         // FFmpeg progress reports can trail the atomic playlist rename by 250 ms.
@@ -2928,6 +3032,15 @@ fn serve_share_hls_file(
         let mut map = snap.hls_sessions.lock();
         match map.get_mut(session_id) {
             Some(sess) => {
+                let now = chrono::Utc::now().timestamp();
+                let Some(item) = snap.index.get(&sess.fingerprint).and_then(|i|snap.items.get(*i)) else {return false};
+                let active: Vec<_> = snap.settings.rules.iter().filter(|r|r.is_active_at(now)).collect();
+                let rules = winning_rules(&active,item);
+                if now >= sess.access_until || !rules.contains(&&sess.rule)
+                    || (sess.rule.access_mode != "password" && rules.iter().any(|r|r.access_mode=="password")) {
+                    write_simple(stream,"403 Forbidden","text/plain",b"Share expired");
+                    return true;
+                }
                 sess.last_access = std::time::Instant::now();
                 (
                 sess.dir.clone(),
@@ -3003,7 +3116,7 @@ fn serve_share_hls_file(
         let snap = snapshot.read();
         (snap.active_streams.clone(), snap.bytes_sent.clone())
     };
-    serve_file_range(stream, &target, head_only, range_hdr, &active, &bytes);
+    serve_file_range(stream, &target, head_only, range_hdr, None, false,false, &active, &bytes);
     true
 }
 
@@ -3217,49 +3330,88 @@ fn serve_file_range(
     path: &Path,
     head_only: bool,
     range_hdr: Option<&str>,
+    if_range: Option<&str>,
+    offline: bool,
+    persistent: bool,
     active_streams: &AtomicUsize,
     bytes_sent: &AtomicU64,
-) {
+) -> bool {
+    let start_time = std::time::Instant::now();
     let Ok(mut file) = File::open(path) else {
         write_simple(stream, "404 Not Found", "text/plain", b"File not found");
-        return;
+        return false;
     };
     let total = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mime = mime_for_path(path);
 
-    let (status, start, end) = if let Some(rh) = range_hdr.and_then(|r| parse_range(r, total)) {
-        ("206 Partial Content", rh.0, rh.1)
-    } else {
-        ("200 OK", 0, total.saturating_sub(1))
+    // Hash the same file handle we serve. Never read an entire movie just
+    // to start playback. Offline requests opt into a strong validator.
+    let mut cache_hdr = String::from("Cache-Control: private, no-store\r\n");
+    let mut tag = None;
+    if offline {
+        static HASHING: AtomicUsize = AtomicUsize::new(0);
+        let Some(_hash) = StreamCounterGuard::try_enter(&HASHING, 2) else {
+            write_simple(
+                stream,
+                "503 Service Unavailable",
+                "text/plain",
+                b"Download capacity reached",
+            );
+            return false;
+        };
+        let Ok(hash) = super::shell_app::offline::digest(&mut file) else {
+            write_simple(
+                stream,
+                "503 Service Unavailable",
+                "text/plain",
+                b"Cannot verify file",
+            );
+            return false;
+        };
+        let etag = format!("\"{hash}\"");
+        cache_hdr.push_str(&format!("ETag: {etag}\r\n"));
+        tag = Some(etag);
+    }
+    let ranges = std::env::var_os("VALOR_FULL_READS").is_none()
+        && !head_only
+        && if_range.is_none_or(|v| Some(v) == tag.as_deref());
+    let range = range_hdr
+        .filter(|_| ranges)
+        .map(|v| byte_range(v, total))
+        .unwrap_or(ByteRange::Full);
+    let (status, start, end) = match range {
+        ByteRange::Partial(start, end) => ("206 Partial Content", start, end),
+        ByteRange::Full => ("200 OK", 0, total.saturating_sub(1)),
+        ByteRange::Unsatisfiable => {
+            let _=write!(stream,"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total}\r\n{cache_hdr}Content-Length: 0\r\nConnection: close\r\n\r\n");
+            return false;
+        }
     };
-
-    let len = if total == 0 {
-        0
-    } else {
-        end.saturating_sub(start) + 1
-    };
-    // HLS segments (seg_NNNNN.ts/.m4s, init.mp4) are immutable once written;
-    // cache them hard. Direct-play files never match these names. Playlist
-    // (.m3u8) stays short-cache via write_simple_gz, not this path.
-    let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let cache_hdr = if fname.contains("seg_") || fname == "init.mp4" {
-        "Cache-Control: public, max-age=31536000, immutable\r\n"
-    } else {
-        ""
-    };
+    let len = if total == 0 { 0 } else { end - start + 1 };
+    let connection = if persistent { "keep-alive" } else { "close" };
     let mut hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\n{cache_hdr}Content-Length: {len}\r\nConnection: close\r\n"
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nAccept-Ranges: bytes\r\nAccess-Control-Allow-Origin: *\r\n{cache_hdr}Content-Length: {len}\r\nConnection: {connection}\r\n"
     );
     if status.starts_with("206") {
         hdr.push_str(&format!("Content-Range: bytes {start}-{end}/{total}\r\n"));
     }
     hdr.push_str("\r\n");
-    if stream.write_all(hdr.as_bytes()).is_err() || head_only || len == 0 {
-        return;
+    if stream.write_all(hdr.as_bytes()).is_err() {
+        return false;
+    }
+    if std::env::var_os("VALOR_REMOTE_TRACE").is_some() {
+        eprintln!(
+            "remote response_us={} bytes={len} partial={} persistent={persistent}",
+            start_time.elapsed().as_micros(),
+            status.starts_with("206")
+        );
+    }
+    if head_only || len == 0 {
+        return true;
     }
 
     if file.seek(SeekFrom::Start(start)).is_err() {
-        return;
+        return false;
     }
     let _guard = StreamCounterGuard::enter(active_streams);
     let mut remaining = len;
@@ -3278,41 +3430,51 @@ fn serve_file_range(
             Err(_) => break,
         }
     }
+    remaining == 0
 }
 
-fn parse_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
-    if total == 0 {
-        return None;
-    }
-    let spec = hdr.trim().strip_prefix("bytes=")?.trim();
-    // Multipart ranges ("0-99, 200-299") are legal HTTP. A single-part
-    // server cannot answer them with a plain 206, so a range-aware
-    // client sending them (VLC, browsers) must get the whole entity
-    // (200 OK) instead of a 416 or a wrong partial. Cover only the
-    // first range in full: answering with the first part alone is what
-    // VLC's httpd does too.
-    let first = spec.split(',').next()?.trim();
-    let (s_str, e_str) = first.split_once('-')?;
-    let s_str = s_str.trim();
-    let e_str = e_str.trim();
-    if s_str.is_empty() {
-        if e_str.is_empty() {
-            return None;
-        }
-        let suffix: u64 = e_str.parse().ok()?;
-        let start = total.saturating_sub(suffix);
-        return Some((start, total - 1));
-    }
-    let start: u64 = s_str.parse().ok()?;
-    let end = if e_str.is_empty() {
-        total - 1
-    } else {
-        e_str.parse::<u64>().ok()?.min(total - 1)
+#[derive(Debug, PartialEq)]
+enum ByteRange {
+    Full,
+    Partial(u64, u64),
+    Unsatisfiable,
+}
+
+fn byte_range(header: &str, total: u64) -> ByteRange {
+    use ByteRange::*;
+    let Some((unit, spec)) = header.trim().split_once('=') else {
+        return Full;
     };
-    if start <= end && start < total {
-        Some((start, end))
+    if !unit.eq_ignore_ascii_case("bytes") || spec.contains(',') {
+        return Full;
+    }
+    let Some((start, end)) = spec.split_once('-') else {
+        return Full;
+    };
+    let (start, end) = (start.trim(), end.trim());
+    if !start.bytes().chain(end.bytes()).all(|b| b.is_ascii_digit()) {
+        return Full;
+    }
+    if start.is_empty() {
+        if end.is_empty() {
+            return Full;
+        }
+        let size = end.parse().unwrap_or(u64::MAX);
+        if size == 0 || total == 0 {
+            return Unsatisfiable;
+        }
+        return Partial(total.saturating_sub(size), total - 1);
+    }
+    let Ok(start) = start.parse::<u64>() else {
+        return Unsatisfiable;
+    };
+    let end = end.parse().unwrap_or(u64::MAX);
+    if end < start {
+        Full
+    } else if start >= total {
+        Unsatisfiable
     } else {
-        None
+        Partial(start, end.min(total - 1))
     }
 }
 
@@ -3647,6 +3809,123 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    #[ignore="needs VALOR_TEST_VIDEO and mpv, ffprobe, curl on PATH"]
+    fn real_remote_playback() {
+        let file = std::env::var("VALOR_TEST_VIDEO").unwrap();
+        let mut manager = ValorShareManager::new();
+        let mut settings = test_settings();
+        let mut item = mk_item("real", &file);
+        let probe = valor_cast::probe_media(Path::new(&file), 0., &[]);
+        item.height = probe.video.map(|v| v.height);
+        assert!(item.height.unwrap() > 360);
+        manager.update_data(&settings, &[item.clone()], &HashMap::new());
+        let url = format!(
+            "http://127.0.0.1:{}/api/valor/stream/real?desktop=1&prep=1&viewer={:032x}",
+            settings.port, 1
+        );
+        let play = |u: &str| {
+            let output = std::process::Command::new("mpv")
+                .args([
+                    "--no-config",
+                    "--vo=null",
+                    "--ao=null",
+                    "--frames=12",
+                    "--network-timeout=5",
+                    u,
+                ])
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && log.contains("VO:") && log.contains("AO:"),
+                "{log}"
+            );
+        };
+        play(&format!("{url}&quality=original"));
+        for mode in ["close", "keep-alive"] {
+            use std::io::BufRead;
+            let now = std::time::Instant::now();
+            let mut conn = None;
+            for i in 0..64 {
+                let stream = conn.get_or_insert_with(|| {
+                    std::io::BufReader::new(
+                        TcpStream::connect(("127.0.0.1", settings.port)).unwrap(),
+                    )
+                });
+                let start = i * 16384;
+                write!(stream.get_mut(),"GET /api/valor/stream/real HTTP/1.1\r\nHost: localhost\r\nRange: bytes={start}-{}\r\nConnection: {mode}\r\n\r\n",start+16383).unwrap();
+                let mut hdr = String::new();
+                while !hdr.ends_with("\r\n\r\n") {
+                    assert!(stream.read_line(&mut hdr).unwrap() > 0);
+                }
+                assert!(hdr.contains("206 Partial Content"));
+                stream.read_exact(&mut [0; 16384]).unwrap();
+                if hdr.contains("Connection: close") {
+                    conn = None;
+                }
+            }
+            eprintln!("64 partial reads {mode} {:?}", now.elapsed());
+        }
+        let next = format!("{url}&quality=360p");
+        let prep = std::process::Command::new("curl")
+            .args([
+                "-q",
+                "-fsS",
+                "--max-time",
+                "6",
+                &format!("{next}&t=4&prepare=1"),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(prep.stdout, b"VALOR-READY");
+        let sessions = manager.snapshot.read().hls_sessions.clone();
+        let (id, dir) = {
+            let map = sessions.lock();
+            let (id, s) = map.iter().next().unwrap();
+            (id.clone(), s.dir.clone())
+        };
+        let packet = std::process::Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "packet=flags",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(dir.join("seg_00000.ts"))
+            .output()
+            .unwrap();
+        assert!(packet.stdout.starts_with(b"K"));
+        play(&format!("{next}&t=4.5"));
+        assert_eq!(sessions.lock().len(), 1);
+        // Keep the listener up while revoking this item's access.
+        settings.rules[0].scope_kind = "item".into();
+        settings.rules[0].target_path = "other-file".into();
+        manager.update_data(&settings, &[item], &HashMap::new());
+        let reply = std::process::Command::new("curl")
+            .args([
+                "-q",
+                "-fsS",
+                "--max-time",
+                "3",
+                &format!(
+                    "http://127.0.0.1:{}/api/valor/hls/{id}/seg_00000.ts",
+                    settings.port
+                ),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            reply.status.code(),
+            Some(22),
+            "Expected HTTP rejection after revocation"
+        );
+    }
+
     fn exercise_share(encoder: &str, clients: usize) {
         use std::time::Instant;
         let (Some(ffmpeg), Some(_)) = (valor_cast::find_binary("ffmpeg"), valor_cast::find_binary("ffprobe")) else {
@@ -3727,7 +4006,15 @@ pub(crate) mod tests {
         assert!(trimmed.contains("#EXT-X-MEDIA-SEQUENCE:1"), "{trimmed}");
         assert!(!trimmed.contains("seg_00000.ts"));
         assert!(fetch(&first).contains("seg_00000.ts"));
-        assert_ne!(redirect(&format!("{}&viewer={:032x}", link.replace("480", "360"), 1)), first);
+        let next=format!("{}&viewer={:032x}", link.replace("480", "360"), 1);
+        let prep=Instant::now();
+        let reply=fetch(&format!("{next}&prepare=1"));
+        assert!(reply.ends_with("VALOR-READY"),"{reply}");
+        assert_eq!(manager.stats().active_streams,clients);
+        let warm_switch=Instant::now();
+        assert_ne!(redirect(&format!("{next}&t=0.75")), first);
+        eprintln!("prepare={:?} handoff={:?}",warm_switch.duration_since(prep),warm_switch.elapsed());
+        assert_eq!(sessions.lock().len(),2);
         assert_eq!(manager.stats().active_streams, clients);
         let before = manager.stats().bytes_sent;
         let start = Instant::now();
@@ -3888,13 +4175,104 @@ pub(crate) mod tests {
 
         let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
         let req2 = format!(
-            "GET /api/valor/stream/fp_stream_test?token={token} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=4-9\r\n\r\n"
-        );
+        "GET /api/valor/stream/fp_stream_test?token={token} HTTP/1.1\r\nHost: localhost\r\nRange: bytes=4-9\r\n\r\n"
+    );
         s2.write_all(req2.as_bytes()).unwrap();
         let mut resp2 = String::new();
         s2.read_to_string(&mut resp2).unwrap();
         assert!(resp2.contains("206 Partial Content"), "got {resp2}");
         assert!(resp2.ends_with("456789"), "got {resp2}");
+
+        use crate::shell_app::offline::{digest, transfer};
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("partial");
+        let out = dir.path().join("output");
+        let url = format!("http://127.0.0.1:{port}/api/valor/stream/fp_stream_test?token={token}");
+        for (method, range, status, length) in [
+            ("HEAD", "0-0", "200", 16),
+            ("GET", "0-0", "206", 1),
+            ("GET", "16-", "416", 0),
+            ("GET", "-2", "206", 2),
+        ] {
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(socket,"{method} /api/valor/stream/fp_stream_test?token={token} HTTP/1.1\r\nHost: localhost\r\nRange: bytes={range}\r\n\r\n").unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+            assert!(response.contains(&format!("Content-Length: {length}\r\n")));
+            if method == "HEAD" {
+                assert!(response.ends_with("\r\n\r\n"));
+            }
+            if status == "416" {
+                assert!(response.contains("Content-Range: bytes */16"));
+            }
+        }
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+        for i in 0..3 {
+            use std::io::BufRead;
+            write!(socket,"GET /api/valor/stream/fp_stream_test?token={token} HTTP/1.1\r\nHost: localhost\r\nRange: bytes={i}-{i}\r\nConnection: keep-alive\r\n\r\n").unwrap();
+            let mut header = String::new();
+            while !header.ends_with("\r\n\r\n") {
+                assert!(reader.read_line(&mut header).unwrap() > 0);
+            }
+            assert!(header.contains("206 Partial Content"));
+            let mut byte = [0];
+            reader.read_exact(&mut byte).unwrap();
+            assert_eq!(byte[0], b'0' + i);
+        }
+        drop(reader);
+        drop(socket);
+        let data = std::env::var_os("VALOR_TEST_VIDEO")
+            .map(|p| std::fs::read(p).unwrap())
+            .unwrap_or_else(|| vec![23; 524288]);
+        std::fs::write(tmp.path(), &data).unwrap();
+        let tag = digest(&mut data.as_slice()).unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(
+            transfer(&url, &base, &out, &stop, || true, |_, _| {})
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(!out.exists());
+        let run = |url: &str| transfer(url, &base, &out, &stop, || false, |_, _| {});
+        assert!(run(&url.replace(token, "invalid")).is_err());
+        assert!(!out.exists());
+        for size in [data.len() / 2, data.len(), 1, 0] {
+            std::fs::write(base.with_extension("part"), &data[..size]).unwrap();
+            let expected = if size == 1 {
+                "0".repeat(64)
+            } else {
+                tag.clone()
+            };
+            std::fs::write(
+                base.with_extension("json"),
+                serde_json::json!({"total":data.len(),"tag":expected}).to_string(),
+            )
+            .unwrap();
+            run(&url).unwrap();
+            assert_eq!(
+                digest(&mut std::fs::File::open(&out).unwrap()).unwrap(),
+                tag
+            );
+            std::fs::remove_file(&out).unwrap();
+        }
+        assert!(transfer(
+            &url,
+            &base,
+            &out,
+            &stop,
+            || false,
+            |_, _| stop.store(true, std::sync::atomic::Ordering::Relaxed)
+        )
+        .is_err());
+        stop.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(!out.exists());
+        std::fs::write(base.with_extension("part"), b"broken").unwrap();
+        assert!(run(&url).is_err());
+        assert!(!out.exists());
+        run(&url).unwrap();
     }
 
     #[test]
@@ -4011,18 +4389,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn range_header_is_tolerant_like_vlc_httpd() {
-        assert_eq!(parse_range("bytes=10-19", 100), Some((10, 19)));
-        assert_eq!(parse_range("bytes=10-", 100), Some((10, 99)));
-        assert_eq!(parse_range("bytes=-10", 100), Some((90, 99)));
-        // Whitespace around the spec and numbers (VLC trims tokens).
-        assert_eq!(parse_range("bytes= 5-9 ", 100), Some((5, 9)));
-        // Multipart: answer the first range, as VLC's httpd does.
-        assert_eq!(parse_range("bytes=0-9, 20-29", 100), Some((0, 9)));
-        // Clamped end and unsatisfiable ranges.
-        assert_eq!(parse_range("bytes=90-500", 100), Some((90, 99)));
-        assert_eq!(parse_range("bytes=100-200", 100), None);
-        assert_eq!(parse_range("items=0-9", 100), None);
+    fn range_semantics() {
+        use ByteRange::*;
+        for (spec,expected) in [("0-0",Partial(0,0)),("99-",Partial(99,99)),("-10",Partial(90,99)),
+            ("90-500",Partial(90,99)),(" 5-9 ",Partial(5,9)),("100-",Unsatisfiable),("-0",Unsatisfiable),
+            ("0-9,20-29",Full),("4-3",Full),("x-y",Full)] {
+            assert_eq!(byte_range(&format!("bytes={spec}"),100),expected);
+        }
+        assert_eq!(byte_range("bytes=0-",0),Unsatisfiable);
+        assert_eq!(byte_range("items=0-9",100),Full);
     }
 
     #[test]

@@ -49,6 +49,8 @@ pub enum ShellAction {
     MinimizeWindow,
     ToggleMaximizeWindow,
     AddFolderPicker,
+    MountProfile(String),
+    Download(String,String),
     ExcludeSubfolderPicker,
     ExcludeSubfolderInRoot(PathBuf),
     SelectNav(NavItem),

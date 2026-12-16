@@ -55,7 +55,8 @@ Valor is a **100% native Rust** media player — no Electron, no Tauri, no WebVi
 - **Metadata** — TMDB (and OMDB) for posters, overviews, and series info.
 - **Subtitles** — OpenSubtitles lookup with hash matching and auto-download.
 - **Trakt.tv** — scrobbling and watch-history/rating sync.
-- **TheIntroDB** — intro/credits detection for auto-skip.
+- **TheIntroDB v4 and IntroDB** — keyless timestamps for intros, recaps, previews, credits and post-credits scenes. See [timestamp and network folder setup](docs/CONNECTED_SERVICES.md).
+- **Network folders** via existing mounts or configured rclone profiles for SFTP, FTP/FTPS, SMB and WebDAV. See the [remote playback optimization plan](docs/REMOTE_PLAYBACK_PLAN.md) for performance work.
 - **Discord Rich Presence.**
 
 ### 🎨 Skins & themes

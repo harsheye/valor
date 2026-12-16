@@ -401,6 +401,10 @@ pub struct Settings {
     pub omdb_api_key: String,
     #[serde(default)]
     pub theintrodb_api_key: String,
+    #[serde(default = "default_true")]
+    pub theintrodb_enabled: bool,
+    #[serde(default = "default_true")]
+    pub introdb_enabled: bool,
     pub opensubtitles_api_key: String,
     pub opensubtitles_language: String,
     pub opensubtitles_auto_download: bool,
@@ -480,6 +484,8 @@ impl Default for Settings {
             tmdb_api_key: String::new(),
             omdb_api_key: String::new(),
             theintrodb_api_key: String::new(),
+            theintrodb_enabled: true,
+            introdb_enabled: true,
             opensubtitles_api_key: String::new(),
             opensubtitles_language: "English (en)".to_string(),
             opensubtitles_auto_download: true,

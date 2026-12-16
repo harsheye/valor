@@ -91,6 +91,10 @@ where
         });
     }
 
+    let scan_start=std::time::Instant::now();
+    let mut fingerprint_time=std::time::Duration::ZERO;
+    let mut probe_time=std::time::Duration::ZERO;
+    let mut fingerprint_bytes=0u64;
     let mut progress = ScanProgress::default();
     let mut batch: Vec<ScannedFileRecord> = Vec::with_capacity(BATCH_SIZE);
     let mut tmdb_seeds: Vec<(String, u64)> = Vec::new();
@@ -218,6 +222,7 @@ where
             }
         }
 
+        let start=std::time::Instant::now();
         let fingerprint = match compute_fingerprint(p) {
             Ok(fp) => fp,
             Err(e) => {
@@ -230,6 +235,8 @@ where
             }
         };
 
+        fingerprint_time+=start.elapsed();
+        fingerprint_bytes+=size_bytes.min(1048576)+1048576*u64::from(size_bytes>1048576)+1048576*u64::from(size_bytes>2097152);
         let parsed = parse_media_filename(&path_str);
         let now = Utc::now();
         let is_hdr = path_str.to_lowercase().contains("hdr")
@@ -267,11 +274,13 @@ where
         // truncates real titles such as "The Substitute".
         let series_id = is_series.then(|| parsed.title.trim().to_owned());
 
+        let start=std::time::Instant::now();
         let duration = probe_media_duration_secs(p);
 
         let embedded_tmdb = crate::metadata_embed::read_embedded_tmdb_id(p)
             .or_else(|| parsed.tmdb_id.map(u64::from));
 
+        probe_time+=start.elapsed();
         let mut item = MediaItem {
             peer_metadata: None,
             id: format!("item_{}", path_hash),
@@ -338,6 +347,9 @@ where
         batch.clear();
     }
 
+    if std::env::var_os("VALOR_REMOTE_TRACE").is_some(){
+        eprintln!("scan elapsed_ms={} fingerprint_ms={} fingerprint_bytes={fingerprint_bytes} probe_ms={} reused={}",scan_start.elapsed().as_millis(),fingerprint_time.as_millis(),probe_time.as_millis(),progress.files_skipped);
+    }
     progress.current_path = None;
     progress_callback(progress.clone());
 
