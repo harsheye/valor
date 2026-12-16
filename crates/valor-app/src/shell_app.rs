@@ -4193,6 +4193,10 @@ impl eframe::App for ValorShellApp {
                             }
                             self.state.trakt_device_code = None;
                             self.state.trakt_status_msg = Some("Connected to Trakt.tv!".to_string());
+                            self.state.api_connection_status.insert(
+                                "trakt".to_string(),
+                                valor_ui::shell::ApiConnectionStatus::Active,
+                            );
                             let _ = self.state.settings.save();
                             // Pull the user's Trakt ratings in the background —
                             // they're the fallback when TMDB has no vote.
@@ -4225,6 +4229,7 @@ impl eframe::App for ValorShellApp {
                 self.state.settings.trakt_refresh_token.clear();
                 self.state.trakt_ratings.clear();
                 self.state.trakt_device_code = None;
+                self.state.api_connection_status.remove("trakt");
                 self.state.trakt_status_msg = Some("Disconnected from Trakt.tv.".to_string());
                 let _ = self.state.settings.save();
                 self.state.bump_data_revision();
@@ -5788,12 +5793,28 @@ fn check_api_connection(
             if token.is_empty() {
                 return S::Invalid("Not connected to Trakt".to_string());
             }
-            match http_probe("https://api.trakt.tv/users/me", token) {
-                CurlJson::Ok(_) => S::Active,
-                CurlJson::HttpError(_) => S::Invalid("Trakt session rejected — reconnect".to_string()),
-                CurlJson::Unreachable => {
-                    S::Unreachable("Could not reach Trakt — check your connection".to_string())
-                }
+            let cid = trakt_client_id();
+            let auth = format!("Bearer {token}");
+            let (status, _, reached) = curl_http_json(
+                "GET",
+                "https://api.trakt.tv/users/me",
+                None,
+                &[
+                    ("Accept", "application/json"),
+                    ("Authorization", &auth),
+                    ("trakt-api-version", "2"),
+                    ("trakt-api-key", &cid),
+                    ("User-Agent", "Valor/1.0.0"),
+                ],
+            );
+            if !reached || status == 0 {
+                S::Unreachable("Could not reach Trakt — check your connection".to_string())
+            } else if (200..300).contains(&status) {
+                S::Active
+            } else if status == 401 || status == 403 {
+                S::Invalid("Trakt session rejected — reconnect".to_string())
+            } else {
+                S::Unreachable(format!("Trakt returned HTTP {status}"))
             }
         }
         other => S::Invalid(format!("Unknown service {other}")),
@@ -6214,22 +6235,52 @@ fn trakt_client_id() -> String {
     }
 }
 
+fn curl_http_json(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, Option<serde_json::Value>, bool) {
+    let mut cmd = silent_curl();
+    cmd.args(["-sS", "--max-time", "8", "-X", method, "-w", "\n%{http_code}"]);
+    for (k, v) in extra_headers {
+        cmd.args(["-H", &format!("{k}: {v}")]);
+    }
+    if let Some(payload) = body {
+        cmd.args(["-H", "Content-Type: application/json", "-d", payload]);
+    }
+    cmd.arg(url);
+    let Ok(output) = cmd.output() else {
+        return (0, None, false);
+    };
+    if !output.status.success() {
+        return (0, None, false);
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let (raw_body, code_str) = match text.rsplit_once('\n') {
+        Some((b, c)) => (b.trim(), c.trim()),
+        None => ("", text.trim()),
+    };
+    let status = code_str.parse::<u16>().unwrap_or(0);
+    let json = if raw_body.is_empty() {
+        None
+    } else {
+        serde_json::from_str::<serde_json::Value>(raw_body).ok()
+    };
+    (status, json, status > 0)
+}
+
 fn http_post_json_resp(url: &str, body: &serde_json::Value, extra_headers: &[(&str, &str)]) -> Option<serde_json::Value> {
     let payload = serde_json::to_string(body).ok()?;
     if let Some((base, path)) = url.split_once("/api/valor/").filter(|(base, _)| base.starts_with("http://")) {
         return crate::valor_share::peer_json_request(base, "POST", &format!("/api/valor/{path}"), Some(payload.as_bytes()), extra_headers).ok();
     }
-    let mut cmd = silent_curl();
-    cmd.args(["-sS", "--max-time", "8", "-X", "POST", "-H", "Content-Type: application/json"]);
-    for (k, v) in extra_headers {
-        cmd.args(["-H", &format!("{k}: {v}")]);
+    let (status, json, _) = curl_http_json("POST", url, Some(&payload), extra_headers);
+    if (200..300).contains(&status) {
+        json
+    } else {
+        None
     }
-    cmd.args(["-d", &payload, url]);
-    let output = cmd.output().ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    serde_json::from_slice(&output.stdout).ok()
 }
 
 fn request_trakt_device_code() -> Option<(String, String, String)> {
@@ -6257,21 +6308,72 @@ fn request_trakt_device_code() -> Option<(String, String, String)> {
 }
 
 fn poll_trakt_device_token(device_code: &str) -> Result<(String, String, String), String> {
-    let res = http_post_json_resp(
+    let cid = trakt_client_id();
+    let secret = load_env_key(&["TRAKT_CLIENT_SECRET", "VITE_TRAKT_CLIENT_SECRET"]);
+    let proxy_payload = serde_json::json!({ "code": device_code }).to_string();
+    let (proxy_status, proxy_json, proxy_ok) = curl_http_json(
+        "POST",
         "https://player.streamiteasy.xyz/api/trakt/device/token",
-        &serde_json::json!({ "code": device_code }),
+        Some(&proxy_payload),
         &[],
-    )
-    .or_else(|| {
-        let cid = trakt_client_id();
-        http_post_json_resp(
+    );
+    let (status, json, reached) = if proxy_ok && proxy_status > 0 && proxy_status < 500 {
+        (proxy_status, proxy_json, true)
+    } else {
+        let mut direct_body = serde_json::json!({
+            "code": device_code,
+            "client_id": cid,
+        });
+        if !secret.trim().is_empty() {
+            direct_body["client_secret"] = serde_json::Value::String(secret);
+        }
+        let direct_payload = direct_body.to_string();
+        curl_http_json(
+            "POST",
             "https://api.trakt.tv/oauth/device/token",
-            &serde_json::json!({ "code": device_code, "client_id": cid }),
-            &[("trakt-api-version", "2"), ("trakt-api-key", &cid), ("User-Agent", "Valor/1.0.0")],
+            Some(&direct_payload),
+            &[
+                ("trakt-api-version", "2"),
+                ("trakt-api-key", &cid),
+                ("User-Agent", "Valor/1.0.0"),
+            ],
         )
-    })
-    .ok_or_else(|| "Unable to reach Trakt backend.".to_string())?;
+    };
 
+    if !reached || status == 0 {
+        return Err("Unable to reach Trakt backend.".to_string());
+    }
+    if status == 400 {
+        return Err("Authorization still pending — finish entering the code on trakt.tv/activate and try again.".to_string());
+    }
+    if status == 404 {
+        return Err("Device code not found — click Connect Trakt to request a new code.".to_string());
+    }
+    if status == 409 {
+        return Err("Code was already used — click Connect Trakt for a new code.".to_string());
+    }
+    if status == 410 {
+        return Err("Device code expired — click Connect Trakt to request a new code.".to_string());
+    }
+    if status == 418 {
+        return Err("Authorization was denied on Trakt.".to_string());
+    }
+    if status == 429 {
+        return Err("Polling too fast — wait a few seconds and try again.".to_string());
+    }
+    if !(200..300).contains(&status) {
+        let detail = json
+            .as_ref()
+            .and_then(|v| {
+                v.get("error_description")
+                    .or_else(|| v.get("error"))
+                    .and_then(|m| m.as_str())
+            })
+            .unwrap_or("Unexpected response from Trakt");
+        return Err(format!("{detail} (HTTP {status})."));
+    }
+
+    let res = json.ok_or_else(|| "Empty token response from Trakt.".to_string())?;
     let Some(access_token) = res.get("access_token").and_then(|v| v.as_str()) else {
         return Err("Authorization still pending — finish entering the code on trakt.tv/activate and try again.".to_string());
     };
@@ -6294,6 +6396,29 @@ fn poll_trakt_device_token(device_code: &str) -> Result<(String, String, String)
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+    } else {
+        let auth = format!("Bearer {access_token}");
+        let (ustatus, ujson, _) = curl_http_json(
+            "GET",
+            "https://api.trakt.tv/users/me",
+            None,
+            &[
+                ("Accept", "application/json"),
+                ("Authorization", &auth),
+                ("trakt-api-version", "2"),
+                ("trakt-api-key", &cid),
+                ("User-Agent", "Valor/1.0.0"),
+            ],
+        );
+        if (200..300).contains(&ustatus) {
+            if let Some(ujson) = ujson {
+                username = ujson
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
     }
     Ok((access_token.to_string(), refresh_token, username))
 }
@@ -6433,7 +6558,11 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
     {
         std::process::Command::new("explorer").arg(url).spawn()?;
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("/usr/bin/open").arg(url).spawn();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }

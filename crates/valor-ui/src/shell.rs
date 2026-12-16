@@ -4638,8 +4638,13 @@ impl<'a> ShellRenderer<'a> {
             && state.selected_folder.is_none()
             && !this_pc_main_view_top
         {
+            let home_top = if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                body_y
+            } else {
+                rect.min.y
+            };
             let content_rect = Rect::from_min_max(
-                Pos2::new(header_left, body_y),
+                Pos2::new(header_left, home_top),
                 Pos2::new(rect.max.x, rect.max.y),
             );
             let mut home_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
@@ -9361,7 +9366,7 @@ impl<'a> ShellRenderer<'a> {
                 .inner_margin(egui::Margin {
                     left: 0,
                     right: if netflix {12} else {content_pad_x as i8},
-                    top: if netflix {0} else {4},
+                    top: if netflix {0} else {12},
                     bottom: 24,
                 })
                 .show(ui, |ui| {

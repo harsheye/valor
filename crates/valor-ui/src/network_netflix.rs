@@ -314,7 +314,7 @@ pub(super) fn render(
     let active = state.network_active_section;
     crate::ui_helpers::slim_vscroll(ui, ("network_content", active), |ui| {
         ui.spacing_mut().item_spacing.y = 5.;
-        ui.set_width((ui.available_width() - 4.).max(240.));
+        ui.set_width((ui.available_width() - 16.).max(240.));
         section(ui, state, &t, textures, action, active);
         ui.add_space(20.);
     });

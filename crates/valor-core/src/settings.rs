@@ -36,6 +36,30 @@ fn default_audio_device() -> String {
     "auto".to_string()
 }
 
+fn default_display_output() -> String {
+    "hdr_to_sdr".to_string()
+}
+
+fn default_subtitle_font() -> String {
+    "Inter".to_string()
+}
+
+fn default_subtitle_scale_pct() -> u8 {
+    100
+}
+
+fn default_subtitle_color() -> String {
+    "#FFFFFF".to_string()
+}
+
+fn default_subtitle_backdrop() -> String {
+    "semi".to_string()
+}
+
+fn default_removable_drive_access() -> String {
+    "all".to_string()
+}
+
 fn default_theme_accent() -> String {
     "ember".to_string()
 }
@@ -371,6 +395,18 @@ pub struct Settings {
     pub timeline_peek: bool,
     pub lock_controls: bool,
     pub tone_mapping_mode: String,
+    #[serde(default = "default_display_output")]
+    pub display_output: String,
+    #[serde(default = "default_subtitle_font")]
+    pub subtitle_font: String,
+    #[serde(default = "default_subtitle_scale_pct")]
+    pub subtitle_scale_pct: u8,
+    #[serde(default = "default_subtitle_color")]
+    pub subtitle_color: String,
+    #[serde(default = "default_subtitle_backdrop")]
+    pub subtitle_backdrop: String,
+    #[serde(default = "default_removable_drive_access")]
+    pub scoped_removable_drive_access: String,
 
     pub skin_id: String,
     #[serde(default = "default_theme_accent")]
@@ -467,6 +503,12 @@ impl Default for Settings {
             timeline_peek: true,
             lock_controls: false,
             tone_mapping_mode: "auto".to_string(),
+            display_output: default_display_output(),
+            subtitle_font: default_subtitle_font(),
+            subtitle_scale_pct: default_subtitle_scale_pct(),
+            subtitle_color: default_subtitle_color(),
+            subtitle_backdrop: default_subtitle_backdrop(),
+            scoped_removable_drive_access: default_removable_drive_access(),
             skin_id: "amber-dark".to_string(),
             theme_accent: default_theme_accent(),
             theme_mode: default_theme_mode(),
@@ -588,5 +630,11 @@ mod tests {
         assert!(!roundtrip.opensubtitles_auto_download);
         assert!(!roundtrip.opensubtitles_hash_match);
         assert!(roundtrip.discord_rpc_enabled);
+        assert_eq!(roundtrip.display_output, "hdr_to_sdr");
+        assert_eq!(roundtrip.subtitle_font, "Inter");
+        assert_eq!(roundtrip.subtitle_scale_pct, 100);
+        assert_eq!(roundtrip.subtitle_color, "#FFFFFF");
+        assert_eq!(roundtrip.subtitle_backdrop, "semi");
+        assert_eq!(roundtrip.scoped_removable_drive_access, "all");
     }
 }

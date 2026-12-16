@@ -319,14 +319,16 @@ fn styled_input(
         .fill(tokens.field_fill)
         .stroke(Stroke::new(1.0, stroke_col))
         .corner_radius(CornerRadius::same(8))
-        .inner_margin(egui::Margin::symmetric(12, 8))
+        .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             let iw = (width - 24.0).max(40.0);
             let te = egui::TextEdit::singleline(value)
                 .frame(egui::Frame::NONE)
-                .hint_text(hint)
+                .hint_text(RichText::new(hint).color(tokens.text_secondary))
                 .password(password)
                 .text_color(tokens.text_primary)
+                .vertical_align(Align::Center)
+                .min_size(vec2(iw, 20.0))
                 .desired_width(iw);
             let r = ui.add(te);
             if r.has_focus() {
@@ -443,36 +445,75 @@ fn section(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens,
 }
 
 fn network_folders(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut ShellAction) {
-    let mut browse = false;
-    section_header(ui, "Network folders", "", t, Some(("Add mounted folder", &mut browse)));
-    if browse { *action = ShellAction::AddFolderPicker; }
-    section_card(ui, t, |ui| {
-        ui.label(RichText::new("SFTP   ·   FTP / FTPS   ·   SMB / Samba   ·   WebDAV").strong().color(t.text_primary));
-        ui.add_space(4.);
-        let driver = if cfg!(windows) { "WinFsp" } else if cfg!(target_os="macos") { "macFUSE" } else { "FUSE" };
-        ui.label(RichText::new(format!("Use a configured rclone profile with {driver}. Valor mounts it read-only, scans subfolders and reconnects at startup. Library sharing rules apply.")).size(12.).color(t.text_secondary));
-        ui.add_space(8.);
-        ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut state.mount_profile)
-                .hint_text("HomeNAS:Movies").desired_width((ui.available_width()-140.).clamp(122., 360.)));
-            if action_button(ui, "Connect", ButtonVariant::Primary, t).clicked() {
-                *action = ShellAction::MountProfile(state.mount_profile.trim().to_owned());
-            }
-        });
-        if !state.mount_status.is_empty() {
-            ui.label(RichText::new(&state.mount_status).size(12.).color(t.text_secondary));
+    let netflix_mode = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+    if netflix_mode {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
+        ui.painter().text(
+            row.left_center(),
+            Align2::LEFT_CENTER,
+            "Network folders",
+            FontId::proportional(20.),
+            t.text_primary,
+        );
+        let mut controls = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(row)
+                .layout(Layout::right_to_left(Align::Center)),
+        );
+        if netflix::button(&mut controls, "folder-plus", "Add mounted folder", true, false, t) {
+            *action = ShellAction::AddFolderPicker;
         }
-        for (path,source) in &state.mount_sources {
-            row_divider(ui,t);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(source).color(t.text_primary));
-                if action_button(ui,"Reconnect",ButtonVariant::Default,t).clicked() {
-                    *action = ShellAction::MountProfile(source.clone());
-                }
-                if action_button(ui,"Remove",ButtonVariant::Danger,t).clicked() {
-                    *action = ShellAction::RemoveFolder(path.clone());
+        ui.add_space(7.);
+    } else {
+        let mut browse = false;
+        section_header(ui, "Network folders", "", t, Some(("Add mounted folder", &mut browse)));
+        if browse { *action = ShellAction::AddFolderPicker; }
+    }
+    section_card(ui, t, |ui| {
+        Frame::new()
+            .inner_margin(egui::Margin::symmetric(18, 16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("SFTP   ·   FTP / FTPS   ·   SMB / Samba   ·   WebDAV").strong().color(t.text_primary));
+                ui.add_space(4.);
+                let driver = if cfg!(windows) { "WinFsp" } else if cfg!(target_os="macos") { "macFUSE" } else { "FUSE" };
+                ui.label(RichText::new(format!("Use a configured rclone profile with {driver}. Valor mounts it read-only, scans subfolders and reconnects at startup. Library sharing rules apply.")).size(12.).color(t.text_secondary));
+                ui.add_space(12.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10., 8.);
+                    let input_w = (ui.available_width() - 140.).clamp(160., 360.);
+                    styled_input(ui, &mut state.mount_profile, "HomeNAS:Movies", input_w, false, t, false);
+                    let connect_clicked = if netflix_mode {
+                        netflix::button(ui, "plugs", "Connect", true, false, t)
+                    } else {
+                        action_button(ui, "Connect", ButtonVariant::Primary, t).clicked()
+                    };
+                    if connect_clicked {
+                        *action = ShellAction::MountProfile(state.mount_profile.trim().to_owned());
+                    }
+                });
+                if !state.mount_status.is_empty() {
+                    ui.add_space(8.);
+                    ui.label(RichText::new(&state.mount_status).size(12.).color(t.text_secondary));
                 }
             });
+        for (path,source) in &state.mount_sources {
+            row_divider(ui,t);
+            Frame::new()
+                .inner_margin(egui::Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(10., 8.);
+                        ui.label(RichText::new(source).color(t.text_primary));
+                        if action_button(ui,"Reconnect",ButtonVariant::Default,t).clicked() {
+                            *action = ShellAction::MountProfile(source.clone());
+                        }
+                        if action_button(ui,"Remove",ButtonVariant::Danger,t).clicked() {
+                            *action = ShellAction::RemoveFolder(path.clone());
+                        }
+                    });
+                });
         }
     });
 }
