@@ -60,7 +60,6 @@ pub struct CastSnapshot {
     pub media_path: Option<PathBuf>,
     pub media_title: String,
     pub stream_url: Option<String>,
-    pub receiver_url: Option<String>,
     pub route_mode: CastRouteMode,
     pub encoder_label: String,
     pub transcode_percent: f32,

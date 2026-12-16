@@ -1045,7 +1045,13 @@ pub fn show(
         });
     }
     if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-        if state.panel.take().is_some() {
+        if state.volume_popup_open {
+            state.volume_popup_open = false;
+        } else if state.subtitles_popup_open {
+            state.subtitles_popup_open = false;
+        } else if state.more_options_open {
+            state.more_options_open = false;
+        } else if state.panel.take().is_some() {
         } else if state.is_fullscreen || ui.input(|i| i.viewport().fullscreen.unwrap_or(false)) {
             state.is_fullscreen = false;
             action.toggle_fullscreen = Some(false);

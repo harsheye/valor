@@ -13,14 +13,14 @@ pub trait HeroPreviewSource {
 const DELAY: f64 = 3.0;
 
 pub(crate) fn billboard(ui: &mut Ui, available: f32) -> Rect {
-    let width = (ui.ctx().content_rect().width() * 0.70).min(available);
-    let height = (width / 2.18)
-        .max(242.)
-        .min(ui.ctx().content_rect().height() * 0.8);
+    let viewport = ui.ctx().content_rect();
+    let height = (viewport.height() * 0.70).min(available / 1.45);
+    // Fill regular windows. Limit the crop on ultrawide displays.
+    let width = available.min((height * 2.45).max(1920.));
     let (row, _) = ui.allocate_exact_size(egui::vec2(available, height), egui::Sense::hover());
     let mut center = row.center();
     // Center on the window until an expanded sidebar needs the space.
-    center.x = ui.ctx().content_rect().center().x.max(row.left() + width * 0.5);
+    center.x = viewport.center().x.max(row.left() + width * 0.5).min(row.right() - width * 0.5);
     Rect::from_center_size(center, egui::vec2(width, height))
 }
 
@@ -118,6 +118,29 @@ pub(crate) fn scrim(ui: &Ui, rect: Rect, radius: f32, horizontal: bool, alpha: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hero_fills_desktop_and_limits_ultrawide_crop() {
+        for (w, h) in [(1280., 620.), (1440., 900.), (3440., 1440.)] {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, h))),
+                    ..Default::default()
+                },
+                |ui| {
+                    let r = billboard(ui, w - 96.);
+                    assert!((r.height() - h * 0.7).abs() < 1.);
+                    if w < 2000. {
+                        assert!((r.width() - (w - 96.)).abs() < 1.);
+                    } else {
+                        assert!(r.width() < w * 0.8 && (r.center().x - w / 2.).abs() < 1.);
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        }
+    }
 
     #[test]
     fn waits_for_continuous_visibility_and_rearms_on_scroll_or_title_change() {

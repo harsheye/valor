@@ -724,6 +724,35 @@ pub(crate) fn love_icon(saved: bool, hovered: bool, pressed: bool) -> &'static s
     }
 }
 
+pub(crate) fn round_action(
+    ui: &mut Ui,
+    icon: &'static str,
+    label: &str,
+    selected: bool,
+    tint: Color32,
+) -> egui::Response {
+    let (r, response) = ui.allocate_exact_size(egui::Vec2::splat(42.), egui::Sense::click());
+    let fg = if selected { Color32::BLACK } else { tint };
+    let fill = if selected {
+        tint
+    } else if response.hovered() {
+        Color32::from_white_alpha(40)
+    } else {
+        Color32::from_black_alpha(85)
+    };
+    ui.painter().circle_filled(r.center(), 20., fill);
+    ui.painter().circle_stroke(
+        r.center(),
+        20.,
+        egui::Stroke::new(1., tint.gamma_multiply(0.5)),
+    );
+    paint_asset(ui.painter(), r.shrink(10.), icon, fg);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
+}
+
 pub(crate) fn love_button(ui: &mut Ui, saved: bool, tint: Color32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(42.), egui::Sense::click());
     let hover = response.hovered();

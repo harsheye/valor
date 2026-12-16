@@ -1530,6 +1530,49 @@ impl ShellState {
         }
     }
 
+    /// Dismiss one layer in reverse render order. The caller consumes the event.
+    pub fn dismiss_overlay(&mut self, ctx: &egui::Context) -> bool {
+        if crate::cnx_kit::dismiss_select(ctx) { return true; }
+        if self.share_modal.take().is_some() {
+            return true;
+        }
+        if self.add_to_playlist_target.is_some() || self.add_folder_to_playlist_target.is_some() {
+            self.add_to_playlist_target = None;
+            self.add_folder_to_playlist_target = None;
+        } else if self.cast_modal_open {
+            use valor_cast::CastPrepStage::*;
+            self.cast_modal_open = false;
+            if !matches!(self.cast_snapshot.stage, Idle | Playing | Paused | Error) {
+                self.cast_actions.push(crate::cast_ui::CastUiAction::Disconnect);
+            }
+        } else if self.settings_modal_open {
+            // Settings owns its nested confirmation and shortcuts dialogs.
+            ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_dismiss_top"), true));
+        } else if self.exclude_modal_root.take().is_some() {
+            self.exclude_modal_current = None;
+        } else if self.theme_modal_open {
+            self.theme_modal_open = false;
+        } else if self.scan_modal_open {
+            self.scan_modal_open = false;
+        } else if self.network_confirm_stop_open {
+            self.network_confirm_stop_open = false;
+        } else if self.playlist_picker_open {
+            self.playlist_picker_open = false;
+        } else if self.playlist_from_source_open {
+            self.playlist_from_source_open = false;
+        } else if self.context_menu.take().is_some() {
+            return true;
+        } else if self.active_popup.take().is_some() {
+            self.search_focused = false;
+            self.search_dropdown_dismissed = true;
+        } else if self.history_ui.repeat_watch.take().is_some() || self.selected_media_info.take().is_some() {
+            return true;
+        } else {
+            return false;
+        }
+        true
+    }
+
     pub fn close_popup(&mut self) {
         self.active_popup = None;
     }
@@ -1740,5 +1783,43 @@ mod tests {
         small_unlinked.season_number = Some(1);
         small_unlinked.episode_number = Some(2);
         assert!(state.is_item_visible(&small_unlinked));
+    }
+}
+#[cfg(test)]
+mod overlay_escape_tests {
+    use super::*;
+    use crate::{icons::IconRegistry, shell_tokens::ShellTokens};
+
+    #[test]
+    fn escape_closes_one_layer_and_keeps_playing_cast() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        state.settings_modal_open = true;
+        state.cast_modal_open = true;
+        state.cast_snapshot.stage = valor_cast::CastPrepStage::Playing;
+        state.selected_media_info = Some("movie".into());
+        assert!(state.dismiss_overlay(&ctx));
+        assert!(!state.cast_modal_open && state.cast_actions.is_empty());
+        assert!(state.settings_modal_open);
+        assert!(state.dismiss_overlay(&ctx));
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            crate::settings_page::render_modal(ui, ui.max_rect(), &mut state, &tokens, &icons);
+        });
+        output.textures_delta.clear();
+        assert!(!state.settings_modal_open);
+        assert!(state.selected_media_info.is_some());
+        assert!(state.dismiss_overlay(&ctx));
+        assert!(!state.dismiss_overlay(&ctx));
+        state.cast_modal_open = true;
+        state.cast_snapshot.stage = valor_cast::CastPrepStage::Transcoding;
+        assert!(state.dismiss_overlay(&ctx));
+        assert_eq!(
+            state.cast_actions,
+            [crate::cast_ui::CastUiAction::Disconnect]
+        );
     }
 }

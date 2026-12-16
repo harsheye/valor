@@ -4094,13 +4094,7 @@ fn render_series_detail_page(
                                 }
                             }
                             if !item.episodes.is_empty()
-                                && ActionButton::secondary(
-                                    ui.scope_id().with("series_hero_queue_all"),
-                                    Some(ButtonIcon::Plus),
-                                    "Queue all",
-                                )
-                                .show(ui)
-                                .clicked()
+                                && crate::icons::round_action(ui, "queue", "Queue all", false, colors::TEXT).clicked()
                             {
                                 let mut eps = item.episodes.clone();
                                 eps.sort_by_key(|e| (e.season_number.unwrap_or(0), e.episode_number.unwrap_or(0)));
@@ -4111,18 +4105,9 @@ fn render_series_detail_page(
                                 );
                             }
                             if !item.episodes.is_empty() {
-                                let mark_lbl = if item.is_completed {
-                                    "Watched"
-                                } else {
-                                    "Mark watched"
-                                };
-                                if ActionButton::secondary(
-                                    ui.scope_id().with("series_hero_mark_watched"),
-                                    Some(ButtonIcon::Check),
-                                    mark_lbl,
-                                )
-                                .show(ui)
-                                .clicked()
+                                let label = if item.is_completed { "Mark unwatched" } else { "Mark watched" };
+                                if crate::icons::round_action(ui, if item.is_completed { "check" } else { "eye" },
+                                    label, item.is_completed, colors::TEXT).clicked()
                                 {
                                     action = ShellAction::MarkSeriesWatched {
                                         series_key: item.series_key.clone(),
@@ -4618,7 +4603,7 @@ mod series_detail_tests {
                     match t.galley.text() {
                         "← All series" => back = Some(t.pos),
                         "List" | "Tiles" => view_modes.push(t.pos),
-                        "Resume S1 E7" | "Queue all" | "Mark watched" => {
+                        "Resume S1 E7" => {
                             assert!(t.pos.x + t.galley.size().x <= width, "{title} {width} {:?} {}", t.pos, t.galley.text());
                             actions.push(t.pos.y);
                         }
@@ -4632,8 +4617,7 @@ mod series_detail_tests {
             assert_eq!(view_modes.len(), 2);
             assert!(view_modes.iter().all(|p| p.x > back.x && p.x < width && (p.y-back.y).abs() < 8.),
                 "{title} {width}: {back:?} {view_modes:?}");
-            assert_eq!(actions.len(), 3, "width {width}");
-            if width >= 1000. { assert!((actions[0] - actions[2]).abs() < 2.); }
+            assert_eq!(actions.len(), 1, "width {width}");
         }
         }
     }

@@ -107,7 +107,7 @@ pub(super) fn empty(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, h: f32
 pub(super) fn surface(ui: &Ui, r: Rect, t: &ShellTokens, cinema: bool) {
     let p = ui.painter();
     let wine = if cinema {
-        Color32::from_rgb(61, 18, 27)
+        Color32::from_rgb(35, 20, 24)
     } else {
         Color32::from_rgb(73, 22, 50)
     };
@@ -175,9 +175,10 @@ pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live:
     let title = state
         .cast_target_path
         .as_ref()
-        .and_then(|path| path.file_name())
+        .and_then(|path| path.file_stem())
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| state.cast_snapshot.media_title.clone());
+    let title = display_title(&title);
     let subtitle = if title.is_empty() {
         "Choose a device on your network"
     } else {
@@ -204,7 +205,7 @@ pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live:
             .max_rect(Rect::from_min_max(pos2(r.right() - 144., r.top()), r.max))
             .layout(Layout::right_to_left(Align::Center)),
     );
-    if modal_close_button(&mut buttons, Id::new("cast_modal_close_btn"), t).clicked() {
+    if cast_icon(&mut buttons, CnxIcon::CloseX, "Close casting", t.text_primary).clicked() {
         state.cast_modal_open = false;
     }
     if scan
@@ -395,5 +396,265 @@ fn netflix_cast_states() {
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(text) if text.galley.text() == *expected)), "{expected}");
             }
         }
+    }
+}
+fn select<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    name: &str,
+    value: &mut T,
+    items: &[(T, &str)],
+    t: &ShellTokens,
+) {
+    let text = items
+        .iter()
+        .find(|(k, _)| k == value)
+        .map_or("Auto", |(_, s)| *s);
+    ui.label(
+        RichText::new(name)
+            .font(font_outfit_medium(12.))
+            .color(t.text_secondary),
+    );
+    ui.spacing_mut().interact_size.y = 30.;
+    ui.visuals_mut().widgets.inactive.weak_bg_fill = t.card_fill;
+    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1., t.card_border);
+    ui.visuals_mut().selection.bg_fill = t.soft_accent;
+    ui.visuals_mut().override_text_color = Some(t.text_primary);
+    egui::ComboBox::from_id_salt(name)
+        .selected_text(RichText::new(text).font(font_outfit_medium(13.)))
+        .width(ui.available_width())
+        .show_ui(ui, |ui| {
+            for (k, label) in items {
+                ui.selectable_value(value, k.clone(), *label);
+            }
+        });
+}
+
+fn setting_switch(ui: &mut Ui, name: &str, on: &mut bool, t: &ShellTokens) {
+    let (r, mut resp) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, name));
+    resp.on_hover_cursor(CursorIcon::PointingHand);
+    let center = pos2(r.right() - 17., r.center().y);
+    let color = if *on { t.accent } else { t.control_track };
+    ui.painter()
+        .rect_filled(Rect::from_center_size(center, vec2(34., 20.)), 10, color);
+    ui.painter().circle_filled(
+        center + vec2(if *on { 7. } else { -7. }, 0.),
+        7.,
+        if *on {
+            contrast_on_accent(color)
+        } else {
+            t.text_primary
+        },
+    );
+    ui.painter().text(
+        r.left_center(),
+        Align2::LEFT_CENTER,
+        name,
+        font_outfit_regular(12.),
+        t.text_primary,
+    );
+}
+
+pub(super) fn options(ui: &mut Ui, c: &mut valor_core::settings::CastPreferences, t: &ShellTokens) {
+    ui.spacing_mut().item_spacing = vec2(18., 6.);
+    let n = if ui.available_width() < 428. { 1 } else { 2 };
+    let mut encoders = vec![
+        ("auto".to_string(), "Automatic"),
+        ("software".into(), "CPU · x264"),
+    ];
+    if cfg!(target_os = "macos") {
+        encoders.push(("videotoolbox".into(), "VideoToolbox"));
+    } else {
+        encoders.extend([
+            ("nvenc".into(), "NVIDIA NVENC"),
+            ("qsv".into(), "Intel QSV"),
+            ("amf".into(), "AMD AMF"),
+        ]);
+        if cfg!(windows) {
+            encoders.push(("mf".into(), "Media Foundation"));
+        }
+    }
+    if !encoders.iter().any(|(id,_)|id==&c.preferred_encoder) {
+        encoders.push((c.preferred_encoder.clone(),"Saved preference"));
+    }
+    let previous = c.preferred_encoder.clone();
+    for start in (0..4).step_by(n) {
+        ui.columns(n, |cols| {
+            for (i, col) in cols.iter_mut().enumerate() {
+                col.spacing_mut().item_spacing.y = 3.;
+                match start + i {
+                    0 => select(
+                        col,
+                        "Resolution",
+                        &mut c.max_height,
+                        &[
+                            (0, "Original"),
+                            (2160, "4K"),
+                            (1080, "1080p"),
+                            (720, "720p"),
+                            (480, "480p"),
+                        ],
+                        t,
+                    ),
+                    1 => select(
+                        col,
+                        "Bitrate limit",
+                        &mut c.max_bitrate_mbps,
+                        &[
+                            (0, "Unlimited"),
+                            (20, "20 Mbps"),
+                            (12, "12 Mbps"),
+                            (8, "8 Mbps"),
+                            (4, "4 Mbps"),
+                        ],
+                        t,
+                    ),
+                    2 => select(col, "Encoder", &mut c.preferred_encoder, &encoders, t),
+                    _ => select(
+                        col,
+                        "Dynamic range",
+                        &mut c.force_sdr,
+                        &[(false, "Automatic"), (true, "Convert HDR to SDR")],
+                        t,
+                    ),
+                }
+            }
+        });
+    }
+    if previous != c.preferred_encoder {
+        c.force_software_encode = c.preferred_encoder == "software";
+    }
+    ui.separator();
+    let mut flags = [
+        ("Force stereo", &mut c.force_stereo),
+        ("Normalize loudness", &mut c.normalize_loudness),
+        ("Start with subtitles", &mut c.start_subtitle),
+        ("Burn in subtitles", &mut c.always_burn_subtitles),
+        ("Subtitle backdrop", &mut c.burned_subtitle_background),
+    ];
+    for row in flags.chunks_mut(n) {
+        ui.columns(n, |cols| {
+            for (col, (label, on)) in cols.iter_mut().zip(row.iter_mut()) {
+                setting_switch(col, label, on, t);
+            }
+        });
+    }
+}
+
+pub(super) fn controls(
+    ui: &mut Ui,
+    snap: &valor_cast::CastSnapshot,
+    actions: &mut Vec<CastUiAction>,
+    t: &ShellTokens,
+) {
+    ui.set_width(252.);
+    ui.spacing_mut().item_spacing = vec2(8., 6.);
+    ui.visuals_mut().override_text_color = Some(t.text_primary);
+    ui.horizontal(|ui| {
+        let (icon, label) = if snap.muted {
+            (CnxIcon::Mute, "Unmute")
+        } else {
+            (CnxIcon::Volume, "Mute")
+        };
+        if cast_icon(ui, icon, label, t.text_primary).clicked() {
+            actions.push(CastUiAction::ToggleMute);
+        }
+        let mut v = snap.volume.clamp(0., 100.);
+        ui.spacing_mut().slider_width = 156.;
+        if ui
+            .add(egui::Slider::new(&mut v, 0.0..=100.0).show_value(false))
+            .changed()
+        {
+            actions.push(CastUiAction::SetVolume(v));
+        }
+        ui.label(
+            RichText::new(format!("{v:.0}%"))
+                .font(font_mono(11.))
+                .color(t.text_secondary),
+        );
+    });
+    let track_name = |idx: usize, track: &valor_cast::CastTrackInfo| {
+        let lang = if track.language.is_empty() {
+            "Unknown"
+        } else {
+            &track.language
+        };
+        let name = if track.title.is_empty() {
+            &track.codec
+        } else {
+            &track.title
+        };
+        format!("{} · {lang} · {name}", idx + 1)
+    };
+    if snap.audio_tracks.len() > 1 {
+        let labels = snap
+            .audio_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, v)| track_name(i, v))
+            .collect::<Vec<_>>();
+        let choices = labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| (i, label.as_str()))
+            .collect::<Vec<_>>();
+        let mut current = snap.selected_audio;
+        select(ui, "Audio", &mut current, &choices, t);
+        if current != snap.selected_audio {
+            actions.push(CastUiAction::SelectAudio(current));
+            ui.close();
+        }
+    }
+    if !snap.subtitle_tracks.is_empty() {
+        let labels = snap
+            .subtitle_tracks
+            .iter()
+            .enumerate()
+            .map(|(i, v)| track_name(i, v))
+            .collect::<Vec<_>>();
+        let mut choices = vec![(None, "Off")];
+        choices.extend(
+            labels
+                .iter()
+                .enumerate()
+                .map(|(i, label)| (Some(i), label.as_str())),
+        );
+        let mut current = snap.selected_subtitle;
+        select(ui, "Subtitles", &mut current, &choices, t);
+        if current != snap.selected_subtitle {
+            actions.push(CastUiAction::SelectSubtitle(current));
+            ui.close();
+        }
+    }
+    let mut looping = snap.loop_enabled;
+    setting_switch(ui, "Repeat video", &mut looping, t);
+    if looping != snap.loop_enabled {
+        actions.push(CastUiAction::ToggleLoop);
+    }
+    ui.separator();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click());
+    if resp.hovered() {
+        ui.painter().rect_filled(rect, 8, t.hover_fill);
+    }
+    crate::icons::paint_asset(
+        ui.painter(),
+        Rect::from_center_size(rect.left_center() + vec2(16., 0.), vec2(18., 18.)),
+        "desktop",
+        t.text_primary,
+    );
+    ui.painter().text(
+        rect.left_center() + vec2(34., 0.),
+        Align2::LEFT_CENTER,
+        "Continue on this device",
+        font_outfit_medium(13.),
+        t.text_primary,
+    );
+    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        actions.push(CastUiAction::ContinueHere);
+        ui.close();
     }
 }

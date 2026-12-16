@@ -264,7 +264,8 @@ pub fn render_modal(
     let mut temp_changed = false;
     let mut slider_is_dragging = false;
 
-    if ui.input(|i| i.key_pressed(Key::Escape)) {
+    let dismiss = ui.ctx().data_mut(|d| d.remove_temp::<bool>(egui::Id::new("settings_dismiss_top"))).unwrap_or(false);
+    if dismiss || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         if confirm_dialog.is_some() {
             confirm_dialog = None;
         } else if shortcuts_open {
@@ -274,8 +275,8 @@ pub fn render_modal(
         }
     }
 
-    let modal_w = (window_rect.width() - 48.0).clamp(360.0, 940.0);
-    let modal_h = (window_rect.height() - 56.0).clamp(360.0, 740.0);
+    let modal_w = (window_rect.width() * 0.92).min(1280.);
+    let modal_h = (window_rect.height() - 36.).min((modal_w * 0.5).clamp(540., 660.));
     let modal_rect = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
     let sub_dialog_active = confirm_dialog.is_some() || shortcuts_open;
 
@@ -291,7 +292,7 @@ pub fn render_modal(
             ui.painter().rect_filled(
                 window_rect,
                 CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 175),
+                Color32::from_rgba_unmultiplied(0, 0, 0, 115),
             );
             if backdrop_resp.clicked() && !sub_dialog_active {
                 if let Some(pos) = backdrop_resp.interact_pointer_pos() {
@@ -307,13 +308,16 @@ pub fn render_modal(
             ui.painter().rect(
                 modal_rect,
                 CornerRadius::same(18),
-                tokens.content_surface,
-                Stroke::new(1.0, tokens.card_border),
+                if state.settings.skin_id == "netflix" {
+                    Color32::from_rgb(16, 17, 19)
+                } else {
+                    tokens.content_surface
+                },
+                Stroke::new(1.0, tokens.divider),
                 StrokeKind::Inside,
             );
 
-            crate::ui_helpers::paint_atmosphere(ui, modal_rect.shrink(2.), tokens.accent);
-            let pad_x = if modal_w < 640.0 { 18.0 } else { 28.0 };
+            let pad_x = (modal_w * 0.031).clamp(14., 40.);
             let pad_top = 22.0;
             let pad_bottom = 20.0;
             let content_rect = Rect::from_min_max(
@@ -324,7 +328,7 @@ pub fn render_modal(
             let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
             inner_ui.set_clip_rect(content_rect);
 
-            render_modal_header(&mut inner_ui, state, tokens, icons, &mut action);
+            render_modal_header(&mut inner_ui, state, tokens, icons);
             inner_ui.add_space(12.0);
 
             render_tab_strip(&mut inner_ui, state, tokens, icons);
@@ -365,6 +369,7 @@ pub fn render_modal(
                             state,
                             tokens,
                             stack_controls,
+                            icons,
                             &mut shortcuts_open,
                         ),
                         "picture" => render_picture_tab(ui, state, tokens, stack_controls),
@@ -477,16 +482,16 @@ fn render_modal_header(
     state: &mut ShellState,
     tokens: &ShellTokens,
     icons: &IconRegistry,
-    action: &mut ShellAction,
 ) {
-    let header_h = 34.0;
-    let (row_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), header_h), Sense::hover());
+    let header_h = 36.0;
+    let (row_rect, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), header_h), Sense::hover());
 
     ui.painter().text(
         pos2(row_rect.left(), row_rect.center().y),
         Align2::LEFT_CENTER,
         "Settings",
-        FontId::new(21.0, FontFamily::Proportional),
+        crate::cnx_theme::font_outfit_semibold(29.),
         tokens.text_primary,
     );
 
@@ -494,78 +499,16 @@ fn render_modal_header(
         pos2(row_rect.right() - 32.0, row_rect.center().y - 16.0),
         vec2(32.0, 32.0),
     );
-    let shutdown_rect = Rect::from_min_size(
-        pos2(close_rect.left() - 40.0, row_rect.center().y - 16.0),
-        vec2(32.0, 32.0),
-    );
-    let shutdown_resp = ui
-        .allocate_rect(shutdown_rect, Sense::click())
-        .on_hover_text("Quit Valor");
-    if shutdown_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let shutdown_bg = if shutdown_resp.hovered() {
-        Color32::from_rgb(220, 38, 38)
-    } else {
-        Color32::from_rgba_unmultiplied(220, 38, 38, 38)
-    };
-    let shutdown_border = Color32::from_rgba_unmultiplied(239, 68, 68, 150);
-    ui.painter().rect(
-        shutdown_rect,
-        CornerRadius::same(8),
-        shutdown_bg,
-        Stroke::new(1.0, shutdown_border),
-        StrokeKind::Inside,
-    );
-    let p_center = shutdown_rect.center();
-    let p_col = if shutdown_resp.hovered() {
-        Color32::WHITE
-    } else {
-        Color32::from_rgb(248, 113, 113)
-    };
-    let mut arc_pts = Vec::with_capacity(21);
-    let start_a = -std::f32::consts::FRAC_PI_2 + 0.55;
-    let end_a = std::f32::consts::TAU - std::f32::consts::FRAC_PI_2 - 0.55;
-    let r = 6.2;
-    for i in 0..=20 {
-        let a = start_a + (end_a - start_a) * (i as f32 / 20.0);
-        arc_pts.push(pos2(p_center.x + r * a.cos(), p_center.y + 0.8 + r * a.sin()));
-    }
-    ui.painter().add(egui::Shape::line(arc_pts, Stroke::new(1.8, p_col)));
-    ui.painter().line_segment(
-        [pos2(p_center.x, p_center.y - 7.0), pos2(p_center.x, p_center.y - 0.5)],
-        Stroke::new(1.8, p_col),
-    );
-    if shutdown_resp.clicked() {
-        *action = ShellAction::QuitApplication;
-    }
     let close_resp = ui
         .allocate_rect(close_rect, Sense::click())
         .on_hover_text("Close settings (Esc)");
     if close_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    ui.painter().rect(
-        close_rect,
-        CornerRadius::same(8),
-        if close_resp.hovered() {
-            tokens.hover_fill
-        } else {
-            tokens.control_track
-        },
-        Stroke::new(1.0, tokens.card_border),
-        StrokeKind::Inside,
-    );
-    icons.paint_icon(
-        ui,
-        "close",
-        Rect::from_center_size(close_rect.center(), vec2(14.0, 14.0)),
-        if close_resp.hovered() {
-            tokens.text_primary
-        } else {
-            tokens.text_secondary
-        },
-    );
+    if close_resp.hovered() {
+        ui.painter().rect_filled(close_rect, 8, tokens.hover_fill);
+    }
+    icons.paint_icon(ui, "close", close_rect.shrink(5.), tokens.text_primary);
     if close_resp.clicked() {
         state.settings_modal_open = false;
     }
@@ -579,129 +522,303 @@ fn render_tab_strip(
 ) {
     let active_idx = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
 
-    Frame::new()
-        .fill(tokens.control_track)
-        .stroke(Stroke::new(1.0, tokens.card_border))
-        .corner_radius(CornerRadius::same(11))
-        .inner_margin(4.0)
-        .show(ui, |ui| {
-            let mut slots: Vec<(usize, &SettingsCategory, FontId, Rect, Rect, egui::Response, bool)> =
-                Vec::with_capacity(SETTINGS_CATEGORIES.len());
-            let mut active_tab_rect = None;
+    let width = ui.available_width();
+    let font = crate::cnx_theme::font_outfit_medium(if width >= 1040. { 16. } else { 14. });
+    let total: f32 = SETTINGS_CATEGORIES
+        .iter()
+        .map(|cat| {
+            ui.fonts_mut(|f| {
+                f.layout_no_wrap(cat.title.into(), font.clone(), tokens.text_primary)
+                    .size()
+                    .x
+            }) + 27.
+        })
+        .sum();
+    let padding = ((width - total - 12.) / (2. * SETTINGS_CATEGORIES.len() as f32)).max(7.);
+    ui.scope(|ui| {
+        let mut slots: Vec<(
+            usize,
+            &SettingsCategory,
+            FontId,
+            Rect,
+            Rect,
+            egui::Response,
+            bool,
+        )> = Vec::with_capacity(SETTINGS_CATEGORIES.len());
+        let mut active_tab_rect = None;
 
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                for (idx, cat) in SETTINGS_CATEGORIES.iter().enumerate() {
-                    let selected = idx == active_idx;
-                    let font = FontId::new(13.0, FontFamily::Proportional);
-                    let galley = ui.ctx().fonts_mut(|f| {
-                        f.layout_no_wrap(cat.title.to_string(), font.clone(), tokens.text_primary)
-                    });
-                    let icon_sz = 14.0;
-                    let gap = 7.0;
-                    let pad_x = 12.0;
-                    let tab_w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
-                    let tab_h = 32.0;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(0., 2.);
+            for (idx, cat) in SETTINGS_CATEGORIES.iter().enumerate() {
+                let selected = idx == active_idx;
+                let font = font.clone();
+                let galley = ui.ctx().fonts_mut(|f| {
+                    f.layout_no_wrap(cat.title.to_string(), font.clone(), tokens.text_primary)
+                });
+                let icon_sz = 20.;
+                let gap = 7.0;
+                let pad_x = padding;
+                let tab_w = (pad_x * 2.0 + icon_sz + gap + galley.size().x).ceil();
+                let tab_h = if width < 740. { 34. } else { 49. };
 
-                    let (tab_rect, resp) =
-                        ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
-                    if resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-
-                    if selected {
-                        active_tab_rect = Some(tab_rect);
-                    } else if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(tab_rect, CornerRadius::same(8), tokens.hover_fill);
-                    }
-
-                    let icon_rect = Rect::from_min_size(
-                        pos2(tab_rect.left() + pad_x, tab_rect.center().y - icon_sz * 0.5),
-                        vec2(icon_sz, icon_sz),
-                    );
-                    slots.push((idx, cat, font, tab_rect, icon_rect, resp, selected));
+                let (tab_rect, resp) = ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
-            });
 
-            if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
-                ui,
-                egui::Id::new("valor_settings_tab_glide"),
-                Some(active_idx),
-                active_tab_rect,
-                state.settings_reduce_motion,
-            ) {
-                ui.painter()
-                    .rect_filled(glide_r, CornerRadius::same(8), tokens.accent);
-            }
-
-            let gap = 7.0;
-            for (idx, cat, font, tab_rect, icon_rect, resp, selected) in slots {
-                let fg = if selected {
-                    tokens.text_on_accent
+                if selected {
+                    active_tab_rect = Some(Rect::from_min_max(
+                        tab_rect.left_bottom() - vec2(0., 4.),
+                        tab_rect.right_bottom(),
+                    ));
                 } else if resp.hovered() {
-                    tokens.text_primary
-                } else {
-                    tokens.text_secondary
-                };
+                    ui.painter()
+                        .rect_filled(tab_rect, CornerRadius::same(8), tokens.hover_fill);
+                }
 
-                icons.paint_icon(ui, cat.icon, icon_rect, fg);
-                ui.painter().text(
-                    pos2(icon_rect.right() + gap, tab_rect.center().y),
-                    Align2::LEFT_CENTER,
-                    cat.title,
-                    font,
-                    fg,
+                let icon_rect = Rect::from_min_size(
+                    pos2(tab_rect.left() + pad_x, tab_rect.center().y - icon_sz * 0.5),
+                    vec2(icon_sz, icon_sz),
                 );
-
-                if resp.has_focus() {
-                    paint_focus_ring(ui, tab_rect, 8, tokens.accent);
-                    if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
-                        state.settings_section = (idx + 1) % SETTINGS_CATEGORIES.len();
-                    } else if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
-                        state.settings_section =
-                            (idx + SETTINGS_CATEGORIES.len() - 1) % SETTINGS_CATEGORIES.len();
-                    }
-                }
-                if resp.clicked() {
-                    state.settings_section = idx;
-                }
+                slots.push((idx, cat, font, tab_rect, icon_rect, resp, selected));
             }
         });
+
+        let strip = ui.min_rect();
+        ui.painter().hline(
+            strip.left()..=strip.left() + width,
+            strip.bottom(),
+            Stroke::new(1., tokens.divider),
+        );
+        if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
+            ui,
+            egui::Id::new("valor_settings_tab_glide"),
+            Some(active_idx),
+            active_tab_rect,
+            state.settings_reduce_motion,
+        ) {
+            ui.painter()
+                .rect_filled(glide_r, CornerRadius::same(2), tokens.accent);
+        }
+
+        let gap = 7.0;
+        for (idx, cat, font, tab_rect, icon_rect, resp, selected) in slots {
+            let fg = if selected || resp.hovered() {
+                tokens.text_primary
+            } else {
+                tokens.text_secondary
+            };
+
+            icons.paint_icon(ui, cat.icon, icon_rect, fg);
+            ui.painter().text(
+                pos2(icon_rect.right() + gap, tab_rect.center().y),
+                Align2::LEFT_CENTER,
+                cat.title,
+                font,
+                fg,
+            );
+
+            if resp.has_focus() {
+                paint_focus_ring(ui, tab_rect, 8, tokens.accent);
+                if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                    state.settings_section = (idx + 1) % SETTINGS_CATEGORIES.len();
+                } else if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                    state.settings_section =
+                        (idx + SETTINGS_CATEGORIES.len() - 1) % SETTINGS_CATEGORIES.len();
+                }
+            }
+            if resp.clicked() {
+                state.settings_section = idx;
+            }
+        }
+    });
 }
 
-fn group_heading(_ui: &mut Ui, _title: &str, _tokens: &ShellTokens) {}
+fn group_heading(ui: &mut Ui, title: &str, tokens: &ShellTokens) {
+    ui.label(
+        RichText::new(title)
+            .font(crate::cnx_theme::font_outfit_semibold(23.))
+            .color(tokens.text_primary),
+    );
+    ui.add_space(7.);
+}
+
+fn playback_select(
+    ui: &mut Ui,
+    tokens: &ShellTokens,
+    label: &str,
+    current: &str,
+    options: &[&str],
+) -> Option<usize> {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        vec2(width, 58.),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.add_sized(
+                [width.min(420.) * 0.27, 38.],
+                egui::Label::new(RichText::new(label).size(17.).color(tokens.text_primary))
+                    .halign(Align::Min),
+            );
+            cnx_select(
+                ui,
+                Id::new(("playback", label)),
+                ui.available_width(),
+                38.,
+                current,
+                options,
+                false,
+            )
+        },
+    )
+    .inner
+}
 
 fn render_playback_tab(
     ui: &mut Ui,
     state: &mut ShellState,
     tokens: &ShellTokens,
     stack_controls: bool,
+    icons: &IconRegistry,
     shortcuts_open: &mut bool,
 ) {
-    group_heading(ui, "Playback defaults", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Playback starts",
-            "Where a video opens — from the start or where you left off",
-            "",
-            stack_controls,
-            |ui| {
-                let mut idx = usize::from(state.settings.pause_info_card);
-                if segmented_control(
-                    ui,
-                    Id::new("set_playback_starts"),
-                    &["Start over", "Resume"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    state.settings.pause_info_card = idx == 1;
+    let settings = &mut state.settings;
+    let wide = ui.available_width() >= 730.;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = if wide { 54. } else { 6. };
+        ui.columns(if wide { 2 } else { 1 }, |cols| {
+            let ui = &mut cols[0];
+            ui.spacing_mut().item_spacing = vec2(8., 2.);
+            group_heading(ui, "Video", tokens);
+            let modes = ["auto", "clip", "hable", "mobius", "bt.2446a"];
+            let labels = ["Auto", "Clip", "Hable", "Mobius", "BT.2446A"];
+            let index = modes
+                .iter()
+                .position(|m| *m == settings.tone_mapping_mode)
+                .unwrap_or(0);
+            if let Some(i) = playback_select(ui, tokens, "HDR mapping", labels[index], &labels) {
+                settings.tone_mapping_mode = modes[i].into();
+            }
+            ui.separator();
+            let modes = ["auto-safe", "software", "nvdec", "d3d11va"];
+            let labels = ["Auto (recommended)", "Software", "NVDEC", "D3D11VA"];
+            let index = modes
+                .iter()
+                .position(|m| *m == settings.decoding_mode)
+                .unwrap_or(0);
+            if let Some(i) = playback_select(ui, tokens, "Decoder", labels[index], &labels) {
+                settings.decoding_mode = modes[i].into();
+            }
+            ui.separator();
+            let step = format!("{} seconds", settings.skip_secs);
+            if let Some(i) = playback_select(
+                ui,
+                tokens,
+                "Skip step",
+                &step,
+                &["5 seconds", "10 seconds", "15 seconds", "30 seconds"],
+            ) {
+                settings.skip_secs = [5, 10, 15, 30][i];
+            }
+            if wide {
+                let rect = ui.min_rect();
+                ui.painter().vline(
+                    rect.right() + 27.,
+                    rect.y_range(),
+                    Stroke::new(1., tokens.divider),
+                );
+            } else {
+                ui.add_space(16.);
+            }
+            let ui = &mut cols[usize::from(wide)];
+            ui.spacing_mut().item_spacing = vec2(8., 2.);
+            group_heading(ui, "Automation", tokens);
+            for (icon, label, value) in [
+                (
+                    "dock.autonext",
+                    "Play next episode",
+                    &mut settings.auto_next,
+                ),
+                (
+                    "dock.fast_forward",
+                    "Skip intros & outros",
+                    &mut settings.auto_skip_intro,
+                ),
+                ("repeat", "Resume playback", &mut settings.pause_info_card),
+            ] {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 58.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(24., 24.), Sense::hover());
+                        icons.paint_icon(ui, icon, rect, tokens.text_primary);
+                        ui.add_space(6.);
+                        ui.label(RichText::new(label).size(17.).color(tokens.text_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if toggle(ui, Id::new(("automation", label)), value, label, tokens)
+                                .changed()
+                            {
+                                match icon {
+                                    "dock.fast_forward" => settings.auto_skip_outro = *value,
+                                    "dock.autonext" => {
+                                        settings.end_of_collection_action =
+                                            if *value { "home" } else { "stay" }.into()
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    },
+                );
+                if label != "Resume playback" {
+                    ui.separator();
                 }
-            },
-        );
-        row_divider(ui, tokens);
+            }
+        });
+        ui.add_space(12.);
+        ui.separator();
+        ui.add_space(10.);
+        group_heading(ui, "Language", tokens);
+        ui.columns(if wide { 2 } else { 1 }, |cols| {
+            for (idx, label, options, code) in [
+                (
+                    0,
+                    "Audio",
+                    AUDIO_LANG_OPTIONS,
+                    &mut settings.default_audio_lang,
+                ),
+                (
+                    usize::from(wide),
+                    "Subtitles",
+                    SUB_LANG_OPTIONS,
+                    &mut settings.default_sub_lang,
+                ),
+            ] {
+                let ui = &mut cols[idx];
+                ui.spacing_mut().item_spacing.x = 8.;
+                let current = if label == "Subtitles" && !settings.subtitles_overlay {
+                    "off"
+                } else {
+                    code.as_str()
+                };
+                let selected = options
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case(current))
+                    .map_or("Auto", |(_, name)| *name);
+                let labels: Vec<_> = options.iter().map(|(_, name)| *name).collect();
+                if let Some(i) = playback_select(ui, tokens, label, selected, &labels) {
+                    *code = options[i].0.into();
+                    if label == "Subtitles" {
+                        settings.subtitles_overlay = code != "off";
+                    }
+                }
+            }
+        });
+    });
+
+    ui.add_space(20.0);
+    group_heading(ui, "Controls & shortcuts", tokens);
+    section_card(ui, tokens, |ui| {
         setting_row(
             ui,
             tokens,
@@ -728,111 +845,6 @@ fn render_playback_tab(
             },
         );
         row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Skip step",
-            "Seconds jumped on forward / backward skip",
-            "",
-            stack_controls,
-            |ui| {
-                let vals = [30u32, 15, 10, 5];
-                let mut idx = vals
-                    .iter()
-                    .position(|v| *v == state.settings.skip_secs)
-                    .unwrap_or(2);
-                if segmented_control(
-                    ui,
-                    Id::new("set_skip_step"),
-                    &["30s", "15s", "10s", "5s"],
-                    &mut idx,
-                    tokens,
-                ) {
-                    state.settings.skip_secs = vals[idx];
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Auto-skip intro & outro",
-            "Automatically skip detected intro and credits segments",
-            "",
-            false,
-            |ui| {
-                let mut both = state.settings.auto_skip_intro;
-                if toggle(
-                    ui,
-                    Id::new("set_auto_skip"),
-                    &mut both,
-                    "Auto-skip intro and outro",
-                    tokens,
-                )
-                .changed()
-                {
-                    state.settings.auto_skip_intro = both;
-                    state.settings.auto_skip_outro = both;
-                }
-            },
-        );
-    });
-
-    ui.add_space(20.0);
-    group_heading(ui, "Default tracks", tokens);
-    section_card(ui, tokens, |ui| {
-        setting_row(
-            ui,
-            tokens,
-            "Default audio track",
-            "Preferred audio language when opening a video",
-            "",
-            stack_controls,
-            |ui| {
-                if let Some(code) = render_lang_select(
-                    ui,
-                    Id::new("set_playback_default_audio"),
-                    AUDIO_LANG_OPTIONS,
-                    &state.settings.default_audio_lang,
-                    "English",
-                ) {
-                    state.settings.default_audio_lang = code.to_string();
-                }
-            },
-        );
-        row_divider(ui, tokens);
-        setting_row(
-            ui,
-            tokens,
-            "Default subtitle track",
-            "Preferred subtitle language (or Off to start disabled)",
-            "",
-            stack_controls,
-            |ui| {
-                let cur = if !state.settings.subtitles_overlay
-                    || state.settings.default_sub_lang.eq_ignore_ascii_case("off")
-                {
-                    "off"
-                } else {
-                    state.settings.default_sub_lang.as_str()
-                };
-                if let Some(code) = render_lang_select(
-                    ui,
-                    Id::new("set_playback_default_sub"),
-                    SUB_LANG_OPTIONS,
-                    cur,
-                    "Auto",
-                ) {
-                    state.settings.default_sub_lang = code.to_string();
-                    state.settings.subtitles_overlay = code != "off";
-                }
-            },
-        );
-    });
-
-    ui.add_space(20.0);
-    group_heading(ui, "Controls & shortcuts", tokens);
-    section_card(ui, tokens, |ui| {
         setting_row(
             ui,
             tokens,
@@ -2328,6 +2340,9 @@ fn render_general_tab(
         state.settings_modal_open = false;
         state.tour.start();
     }
+    if !state.settings.valor_share.run_in_background && action_button(ui, "Quit Valor", ButtonVariant::Default, tokens).clicked() {
+        return Some(ShellAction::QuitApplication);
+    }
     group_heading(ui, "Appearance", tokens);
     section_card(ui, tokens, |ui| {
         Frame::new()
@@ -2863,6 +2878,7 @@ mod tests {
 
         for (w, h, zoom, tab) in [
             (1280.0, 800.0, 1.0, 0),
+            (560.0, 660.0, 1.0, 0),
             (820.0, 700.0, 1.0, 1),
             (1280.0, 800.0, 1.2, 2),
             (1280.0, 800.0, 1.0, 3),

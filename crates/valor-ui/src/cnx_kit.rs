@@ -811,6 +811,16 @@ pub fn cnx_toggle(ui: &mut Ui, id: Id, on: &mut bool) -> bool {
     changed
 }
 
+pub(crate) fn dismiss_select(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data_mut(|data| {
+        let Some((id, shown)) = data.get_temp::<(Id,u64)>(Id::new("visible_cnx_select")) else {return false};
+        if pass.saturating_sub(shown)>1 || !data.get_temp::<bool>(id).unwrap_or(false) {return false;}
+        data.insert_temp(id, false);
+        true
+    })
+}
+
 pub fn cnx_select(
     ui: &mut Ui,
     id: Id,
@@ -883,6 +893,8 @@ pub fn cnx_select(
         is_open = false;
     }
     if is_open && !disabled {
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.data_mut(|d| d.insert_temp(Id::new("visible_cnx_select"), (open_id,pass)));
         let screen = ui.ctx().content_rect();
         let rows = options.len().min(7).min(((screen.height() - 24.) / 34.).floor().max(1.) as usize);
         let pop_h = rows as f32 * 34.0 + 8.0;

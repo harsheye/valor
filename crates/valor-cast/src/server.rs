@@ -1,7 +1,6 @@
 
 use crate::probe::find_binary;
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{self, File},
@@ -22,31 +21,12 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ReceiverControlState {
-    pub media_url: String,
-    pub subtitle_url: Option<String>,
-    pub title: String,
-    pub paused: bool,
-    pub seek_seq: u64,
-    pub seek_target_secs: f64,
-    pub volume: f64,
-    pub muted: bool,
-    pub loop_enabled: bool,
-    pub stopped: bool,
-    pub reported_pos_secs: f64,
-    pub reported_duration_secs: f64,
-    pub reported_playing: bool,
-    pub last_report_epoch: u64,
-}
-
 #[derive(Default)]
 pub struct ServerSharedState {
     pub session_token: String,
     pub media_path: Option<PathBuf>,
     pub hls_dir: Option<PathBuf>,
     pub subtitle_source: Option<SubtitleServeSpec>,
-    pub receiver: ReceiverControlState,
     /// Live transcode session (throttle frontier + segment-ready condvar).
     /// Set when an HLS encode is running; cleared on stop/disconnect.
     pub hls_session: Option<Arc<crate::transcode::HlsTranscodeSession>>,
@@ -66,7 +46,7 @@ pub struct LocalVideoServer {
 
 impl LocalVideoServer {
     pub fn start() -> Result<Self, String> {
-        let listener = TcpListener::bind("0.0.0.0:0")
+        let listener = TcpListener::bind(if cfg!(test) { "127.0.0.1:0" } else { "0.0.0.0:0" })
             .map_err(|e| format!("Failed binding LocalVideoServer: {e}"))?;
         let port = listener
             .local_addr()
@@ -103,10 +83,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
     let _ = stream.set_nodelay(true);
     let mut buf = [0u8; 8192];
-    let n = match stream.read(&mut buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
-    };
+    // Receivers can split the request line and range headers across TCP writes.
+    let mut n = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if Instant::now() >= deadline || n == buf.len() { return; }
+        let from = n.saturating_sub(3);
+        match stream.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => return,
+            Ok(count) => n += count,
+        }
+        if buf[from..n].windows(4).any(|part| part == b"\r\n\r\n") { break; }
+    }
     let req_txt = String::from_utf8_lossy(&buf[..n]);
     let mut lines = req_txt.lines();
     let first = lines.next().unwrap_or("");
@@ -139,7 +127,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
 
     if let Some(rest) = path_only.strip_prefix("/hls/") {
         let file_part = rest.split_once('/').map(|(_, f)| f).unwrap_or(rest);
-        if file_part.contains("..") {
+        if file_part.contains(['/', '\\', ':']) || file_part.contains("..") {
             write_simple(&mut stream, "403 Forbidden", "text/plain", b"Invalid path");
             return;
         }
@@ -204,51 +192,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<RwLock<ServerSharedState>>) {
         return;
     }
 
-    if path_only == "/receiver" || path_only == "/" {
-        write_bytes_with_cache_gz(
-            &mut stream,
-            "200 OK",
-            "text/html; charset=utf-8",
-            RECEIVER_HTML.as_bytes(),
-            false,
-            client_accepts_gzip,
-        );
-        return;
-    }
-
-    if path_only == "/receiver/status" {
-        let json = serde_json::to_vec(&state.read().receiver).unwrap_or_else(|_| b"{}".to_vec());
-        write_bytes_with_cache_gz(&mut stream, "200 OK", "application/json; charset=utf-8", &json, false, client_accepts_gzip);
-        return;
-    }
-
-    if path_only == "/receiver/report" && method == "POST" {
-        let body_bytes = req_txt
-            .split_once("\r\n\r\n")
-            .map(|(_, b)| b.as_bytes())
-            .unwrap_or(&[]);
-        if let Ok(rep) = serde_json::from_slice::<ReceiverReport>(body_bytes) {
-            let mut st = state.write();
-            st.receiver.reported_pos_secs = rep.pos;
-            st.receiver.reported_duration_secs = rep.dur;
-            st.receiver.reported_playing = rep.playing;
-            st.receiver.last_report_epoch = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-        }
-        write_simple(&mut stream, "200 OK", "application/json", b"{\"ok\":true}");
-        return;
-    }
-
     write_simple(&mut stream, "404 Not Found", "text/plain", b"Not Found");
-}
-
-#[derive(Deserialize)]
-struct ReceiverReport {
-    pos: f64,
-    dur: f64,
-    playing: bool,
 }
 
 fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
@@ -492,7 +436,7 @@ fn write_bytes_with_cache_gz(
 ) {
     let (payload, gzipped) = maybe_gzip(body, mime, accept_gzip);
     // Playlists advance as encoding proceeds: short public cache.
-    // Everything else here is live state (receiver/status): no-store.
+    // Live playlists must not be cached.
     let cache = if mime.contains("mpegurl") {
         "Cache-Control: public, max-age=4\r\n"
     } else if no_cache {
@@ -513,142 +457,6 @@ fn write_bytes_with_cache_gz(
     let _ = stream.write_all(hdr.as_bytes());
     let _ = stream.write_all(&payload);
 }
-
-const RECEIVER_HTML: &str = r##"<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Valor Cast Receiver</title>
-<style>
-  html, body { margin:0; height:100%; background:#0a0a0c; color:#f5f5f7; font-family:system-ui,sans-serif; overflow:hidden; }
-  video { width:100%; height:100%; object-fit:contain; background:#000; }
-  #hud { position:fixed; top:16px; left:20px; padding:8px 14px; border-radius:10px; background:rgba(20,20,24,0.78); font-size:14px; pointer-events:none; }
-  #err { position:fixed; inset:auto 16px 16px 16px; padding:10px 14px; border-radius:10px; background:rgba(90,20,20,0.88); font-size:13px; display:none; }
-</style>
-</head>
-<body>
-<div id="hud">Valor Cast Receiver — waiting for media…</div>
-<div id="err"></div>
-<video id="vid" controls autoplay playsinline crossorigin="anonymous"></video>
-<script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.13/dist/hls.min.js"></script>
-<script>
-const v = document.getElementById('vid');
-const hud = document.getElementById('hud');
-const errBox = document.getElementById('err');
-let curUrl = '', lastSeq = -1, hls = null, seekAt = 0, retryTimer = null;
-
-function showErr(msg) {
-  if (!msg) { errBox.style.display = 'none'; return; }
-  errBox.textContent = msg;
-  errBox.style.display = 'block';
-}
-function destroyHls() {
-  if (hls) { try { hls.destroy(); } catch(_) {} hls = null; }
-}
-function isHls(u) { return /\.m3u8($|\?)/i.test(u || ''); }
-function scheduleRetry(url) {
-  // Transient network/transcode failures: retry with backoff instead of
-  // leaving a dead player on the TV. Gives up after ~30s of attempts.
-  if (retryTimer) return;
-  let tries = 0;
-  const attempt = () => {
-    tries++;
-    if (tries > 6 || curUrl !== url) { retryTimer = null; return; }
-    const delay = Math.min(1000 * Math.pow(2, tries - 1), 8000);
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      if (curUrl !== url) return;
-      loadMedia(url, seekAt, true);
-      if (tries < 6) scheduleRetry(url);
-    }, delay);
-  };
-  attempt();
-}
-
-function loadMedia(url, seekSecs, isRetry) {
-  destroyHls();
-  showErr('');
-  seekAt = Number.isFinite(seekSecs) ? seekSecs : 0;
-  if (isHls(url) && window.Hls && Hls.isSupported()) {
-    // MSE path (Chrome/Firefox/Smart-TV browsers): HLS plays natively
-    // through hls.js. Safari uses native HLS below.
-    hls = new Hls({ enableWorker: true, lowLatencyMode: false, backBufferLength: 90, maxBufferLength: 30, liveSyncDurationCount: 3 });
-    hls.on(Hls.Events.ERROR, (evt, data) => {
-      if (!data || !data.fatal) return;
-      if (data.type === Hls.ErrorTypes.NETWORK_ERROR) hls.startLoad();
-      else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
-      else scheduleRetry(url);
-    });
-    hls.loadSource(url);
-    hls.attachMedia(v);
-    v.addEventListener('loadedmetadata', function once() {
-      if (seekAt > 1 && v.duration > seekAt) v.currentTime = seekAt;
-      v.removeEventListener('loadedmetadata', once);
-    });
-  } else if (isHls(url) && v.canPlayType('application/vnd.apple.mpegurl')) {
-    v.src = url; // Safari native HLS
-    v.addEventListener('loadedmetadata', function once() {
-      if (seekAt > 1 && v.duration > seekAt) v.currentTime = seekAt;
-      v.removeEventListener('loadedmetadata', once);
-    });
-  } else {
-    v.src = url; // progressive file (mp4/webm direct play)
-    if (seekAt > 1) {
-      const onMeta = () => { try { v.currentTime = seekAt; } catch(_) {} v.removeEventListener('loadedmetadata', onMeta); };
-      v.addEventListener('loadedmetadata', onMeta);
-    }
-  }
-  v.play().catch(()=>{});
-}
-
-v.addEventListener('error', () => {
-  const msg = (v.error && v.error.message) || 'Media failed to load';
-  showErr(msg + ' — retrying automatically…');
-  if (curUrl) scheduleRetry(curUrl);
-}, true);
-
-async function poll() {
-  try {
-    const r = await fetch('/receiver/status');
-    const st = await r.json();
-    if (st.stopped) { destroyHls(); v.pause(); v.removeAttribute('src'); curUrl=''; hud.textContent='Cast stopped'; return; }
-    if (st.media_url && st.media_url !== curUrl) {
-      curUrl = st.media_url;
-      hud.textContent = st.title || 'Valor Cast';
-      loadMedia(curUrl, st.seek_target_secs || 0, false);
-    }
-    if (st.seek_seq !== lastSeq) {
-      lastSeq = st.seek_seq;
-      if (Number.isFinite(st.seek_target_secs) && Math.abs(v.currentTime - st.seek_target_secs) > 1.5) {
-        v.currentTime = st.seek_target_secs;
-      }
-    }
-    v.muted = !!st.muted;
-    v.volume = Math.max(0, Math.min(1, (st.volume ?? 100) / 100));
-    v.loop = !!st.loop_enabled;
-    if (st.paused && !v.paused) v.pause();
-    else if (!st.paused && v.paused && curUrl) v.play().catch(()=>{});
-  } catch(_) {}
-}
-async function report() {
-  try {
-    await fetch('/receiver/report', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({ pos: v.currentTime || 0, dur: v.duration || 0, playing: !v.paused })
-    });
-  } catch(_) {}
-}
-async function repeat(action, delay) {
-  await action();
-  setTimeout(() => repeat(action, delay), delay());
-}
-repeat(poll, () => curUrl ? 750 : 2000);
-repeat(report, () => v.paused ? 5000 : 2000);
-</script>
-</body>
-</html>"##;
 
 #[cfg(test)]
 mod tests {

@@ -11407,7 +11407,7 @@ mod redesign_tests {
             let rail = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.size()==vec2(48.,300.) && r.rect.center().y==400.));
             out.textures_delta.clear();
             assert_eq!(rail, skin=="netflix");
-            let hero = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if (r.rect.width()-896.).abs()<1. && (r.rect.height()-411.).abs()<1. && r.corner_radius.nw==22));
+            let hero = out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.width()>1150. && (r.rect.height()-560.).abs()<1. && r.corner_radius.nw==22));
             assert_eq!(hero,skin=="netflix");
         }
     }

@@ -471,7 +471,9 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
     if esc_req {
-        if state.active_panel.is_some() {
+        if state.volume_popup_open {
+            state.volume_popup_open = false;
+        } else if state.active_panel.is_some() {
             begin_panel_close(&mut state);
         } else if show_next_ep_auto {
             state.dismissed_next_ep_for_item = Some(item_id_str.clone());

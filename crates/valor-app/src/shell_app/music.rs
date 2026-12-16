@@ -181,6 +181,17 @@ impl Music {
         self.notice = "Added to queue".into();
     }
 
+    pub(super) fn dismiss_dialog(&mut self) -> bool {
+        if !self.eq_open && !self.picker {
+            return false;
+        }
+        self.eq_open = false;
+        self.picker = false;
+        self.target = None;
+        self.draft.clear();
+        true
+    }
+
     pub(super) fn dialogs(
         &mut self,
         ctx: &egui::Context,
@@ -413,10 +424,7 @@ impl Music {
                     }
                 });
             if close || modal.should_close() {
-                self.eq_open = false;
-                self.picker = false;
-                self.target = None;
-                self.draft.clear();
+                self.dismiss_dialog();
             }
         }
         if before != settings.music_eq {

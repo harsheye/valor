@@ -45,7 +45,7 @@ Valor is a **100% native Rust** media player — no Electron, no Tauri, no WebVi
 - **Single-instance behaviour** — launching Valor again (or opening a file with it) forwards playback to the running instance instead of opening a second window. Files can also be opened by drag-and-drop.
 
 ### 📺 Casting & sharing
-- **Cast to your TV** — discover DLNA, Chromecast, Roku, AirPlay, and web-receiver devices on your LAN, or add a device manually by IP.
+- **Cast to your TV** — discover DLNA, Chromecast, Roku and AirPlay devices on your LAN, or add a device manually by IP.
 - **Direct Play, Remux, or HLS transcode** — Valor probes the source and the target and picks the cheapest route that works. HDR is passed through untouched to HDR-capable screens and tone-mapped to SDR only when the target needs it.
 - **Valor Share** — turn your PC into a personal streaming server (default port `9472`, auto-discovered on the LAN). Share your whole library or a single folder with optional username/password rules, expiry windows, and one-play-only links.
 

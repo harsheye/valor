@@ -75,13 +75,10 @@ impl CastManager {
         let server_port = Arc::new(std::sync::atomic::AtomicU16::new(0));
         let published_port = server_port.clone();
         let encoders = Arc::new(std::sync::OnceLock::new());
-        let snapshot = Arc::new(RwLock::new(CastSnapshot {
-            receiver_url: None,
-            ..Default::default()
-        }));
+        let snapshot = Arc::new(RwLock::new(CastSnapshot::default()));
 
         let mut cached = load_device_cache();
-        ensure_web_receiver_entry(&mut cached);
+        retain_receivers(&mut cached);
         let devices = Arc::new(RwLock::new(cached));
 
         let (tx, rx) = mpsc::channel();
@@ -130,7 +127,6 @@ impl CastManager {
                             Ok(server) => {
                                 rt.server_port=server.port;
                                 published_port.store(server.port, Ordering::Release);
-                                rt.snapshot.write().receiver_url=build_receiver_url(server.port);
                                 rt.server_state=Some(Arc::clone(&server.state));
                                 rt._server=Some(server);
                             }
@@ -337,24 +333,22 @@ impl CastRuntime {
                         merged.push(keep);
                     }
                 }
-                ensure_web_receiver_entry(&mut merged);
+                retain_receivers(&mut merged);
                 *guard = merged.clone();
                 drop(guard);
                 save_device_cache(&merged);
-                let receiver_url = build_receiver_url(self.server_port);
                 let mut snap = self.snapshot.write();
                 snap.scanning = false;
-                snap.receiver_url = receiver_url;
             }
             WorkerCmd::AddManual { ip, name, protocol } => {
-                if ip.trim().is_empty() {
+                if protocol == CastProtocol::WebReceiver || ip.trim().is_empty() {
                     return;
                 }
                 let dev = manual_device(&ip, name.as_deref(), protocol);
                 let mut guard = self.devices.write();
                 guard.retain(|d| d.id != dev.id);
                 guard.insert(0, dev);
-                ensure_web_receiver_entry(&mut guard);
+                retain_receivers(&mut guard);
                 let cloned = guard.clone();
                 drop(guard);
                 save_device_cache(&cloned);
@@ -439,9 +433,6 @@ impl CastRuntime {
                 } else {
                     CastPrepStage::Playing
                 };
-                if let Some(ref st) = self.server_state {
-                    st.write().receiver.paused = target_paused;
-                }
                 match self.active_device.as_ref().map(|d| d.protocol) {
                     Some(CastProtocol::Dlna) => {
                         if let Some(ctrl) = self.active_device.as_ref().and_then(|d| d.av_transport_url.as_deref()) {
@@ -474,11 +465,6 @@ impl CastRuntime {
                     return;
                 }
                 self.snapshot.write().position_secs = target;
-                if let Some(ref st) = self.server_state {
-                    let mut g = st.write();
-                    g.receiver.seek_target_secs = target;
-                    g.receiver.seek_seq += 1;
-                }
                 match self.active_device.as_ref().map(|d| d.protocol) {
                     Some(CastProtocol::Dlna) => {
                         if let Some(ctrl) = self.active_device.as_ref().and_then(|d| d.av_transport_url.as_deref()) {
@@ -502,9 +488,6 @@ impl CastRuntime {
                 let v = vol.clamp(0.0, 100.0);
                 let muted = self.snapshot.read().muted;
                 self.snapshot.write().volume = v;
-                if let Some(ref st) = self.server_state {
-                    st.write().receiver.volume = v;
-                }
                 match self.active_device.as_ref().map(|d| d.protocol) {
                     Some(CastProtocol::Dlna) => {
                         if let Some(rc) = self.active_device.as_ref().and_then(|d| d.rendering_control_url.as_deref()) {
@@ -525,9 +508,6 @@ impl CastRuntime {
                     snap.muted = !snap.muted;
                     (snap.volume, snap.muted)
                 };
-                if let Some(ref st) = self.server_state {
-                    st.write().receiver.muted = new_muted;
-                }
                 match self.active_device.as_ref().map(|d| d.protocol) {
                     Some(CastProtocol::Dlna) => {
                         if let Some(rc) = self.active_device.as_ref().and_then(|d| d.rendering_control_url.as_deref()) {
@@ -545,9 +525,6 @@ impl CastRuntime {
             WorkerCmd::ToggleLoop => {
                 let mut snap = self.snapshot.write();
                 snap.loop_enabled = !snap.loop_enabled;
-                if let Some(ref st) = self.server_state {
-                    st.write().receiver.loop_enabled = snap.loop_enabled;
-                }
             }
             WorkerCmd::SelectAudio { idx, prefs } => {
                 self.hls = None;
@@ -571,12 +548,8 @@ impl CastRuntime {
                 self.hls_prev = None;
                 self.active_device = None;
                 self.active_probe = None;
-                let receiver_url = build_receiver_url(self.server_port);
                 let mut snap = self.snapshot.write();
-                *snap = CastSnapshot {
-                    receiver_url,
-                    ..Default::default()
-                };
+                *snap = CastSnapshot::default();
             }
         }
     }
@@ -689,12 +662,11 @@ impl CastRuntime {
                 }
                 // Align to a 2s bucket: the device plays from segment 0,
                 // so reported position = begin + device position, and the
-                // web receiver is told to jump `within` seconds in.
+                // receiver starts at the requested offset within the segment.
                 let begin = (start_secs / 2.0).floor().max(0.0) * 2.0;
                 // Small seek INSIDE already-encoded segments: reuse the live
                 // session (no ffmpeg restart). The device/receiver jumps
-                // within its existing playlist; seek_target below carries
-                // the within-session offset. Only relaunch when the target
+                // within its existing playlist. Only relaunch when the target
                 // is beyond the encoded frontier.
                 let prev_arc = match (&self.hls, &self.hls_prev) {
                     (Some(cur), _) if start_secs >= cur.begin_secs
@@ -738,20 +710,24 @@ impl CastRuntime {
                     )?;
                     hls.set_playhead_secs(begin.max(0.001));
                     let master = hls.output_dir.join("master.m3u8");
-                    let timeout = if plan.ffmpeg_encoder == "libx264" { 20 } else { 6 };
+                    let timeout = if plan.ffmpeg_encoder == "libx264" { 25 } else { 12 };
                     let deadline = Instant::now() + Duration::from_secs(timeout);
-                    while !master.is_file() && Instant::now() < deadline && hls.is_alive() {
+                    while !cast_ready(&master) && Instant::now() < deadline && hls.is_alive() {
                         if self.cancelled.load(Ordering::Acquire) {return Err("Cancelled".to_owned());}
                         hls.wait_for_next_segment(Duration::from_millis(50));
                     }
-                    if master.is_file() { Ok(hls) } else {
-                        Err(hls.error_text().unwrap_or_else(|| "Cast playlist did not become ready".into()))
+                    if cast_ready(&master) { Ok(hls) } else {
+                        Err(if hls.is_alive() {
+                            "Video preparation timed out. Try a lower resolution.".into()
+                        } else {
+                            "Couldn’t encode this video. Check the file and subtitle track.".into()
+                        })
                     }
                 };
                 let mut result = start(&plan);
                 if self.cancelled.load(Ordering::Acquire) {return;}
-                if result.is_err() && plan.mode == CastRouteMode::HlsTranscode
-                    && plan.ffmpeg_encoder != "libx264" && caps.x264 {
+                if result.is_err() && (plan.mode == CastRouteMode::RemuxAudio || plan.ffmpeg_encoder != "libx264") && caps.x264 {
+                    plan.mode = CastRouteMode::HlsTranscode;
                     plan.ffmpeg_encoder = "libx264";
                     plan.encoder_label = "CPU (x264 fallback)".into();
                     plan.nvdec = false;
@@ -793,26 +769,10 @@ impl CastRuntime {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "Valor Video".into());
 
-        if let Some(ref st) = self.server_state {
-            let mut g = st.write();
-            g.receiver.media_url = stream_url.clone();
-            g.receiver.subtitle_url = subtitle_url.clone();
-            g.receiver.title = title.clone();
-            g.receiver.paused = false;
-            g.receiver.stopped = false;
-            g.receiver.seek_target_secs = if plan.mode == CastRouteMode::DirectPlay {
-                start_secs
-            } else {
-                (start_secs - self.active_offset_secs).max(0.0)
-            };
-            g.receiver.seek_seq += 1;
-        }
-
         {
             let mut snap = self.snapshot.write();
             snap.stage = CastPrepStage::Connecting;
             snap.stream_url = Some(stream_url.clone());
-            snap.receiver_url = Some(format!("http://{lan_ip}:{}/receiver", self.server_port));
             snap.route_mode = plan.mode;
             snap.encoder_label = plan.encoder_label.clone();
             snap.duration_secs = probe.duration_secs;
@@ -907,7 +867,7 @@ impl CastRuntime {
                 self.airplay_sent = result.is_ok();
                 result
             }
-            CastProtocol::WebReceiver => Ok(()),
+            CastProtocol::WebReceiver => Err("Choose a supported cast device.".into()),
         };
 
         match res {
@@ -1012,18 +972,6 @@ impl CastRuntime {
                     }
                 }
             }
-            CastProtocol::WebReceiver => {
-                if let Some(ref st) = self.server_state {
-                    let rec = st.read().receiver.clone();
-                    let mut snap = self.snapshot.write();
-                    if rec.reported_pos_secs > 0.0 || rec.reported_playing {
-                        snap.position_secs = self.active_offset_secs + rec.reported_pos_secs;
-                    }
-                    if rec.reported_duration_secs > 0.0 && snap.duration_secs <= 0.0 {
-                        snap.duration_secs = rec.reported_duration_secs;
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -1031,8 +979,7 @@ impl CastRuntime {
     fn stop_active_transport(&mut self) {
         if let Some(ref st) = self.server_state {
             let mut g = st.write();
-            g.receiver.stopped = true;
-            g.receiver.media_url.clear();
+            g.subtitle_source = None;
             g.media_path = None;
             g.hls_dir = None;
             g.hls_session = None;
@@ -1083,37 +1030,27 @@ fn pick_track_index(tracks: &[CastTrackInfo], pref_lang: &str) -> Option<usize> 
         .or(Some(0))
 }
 
-fn ensure_web_receiver_entry(list: &mut Vec<CastDevice>) {
-    let ip = local_ipv4_for_lan()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| "127.0.0.1".into());
-    let receiver = CastDevice {
-        id: "web-receiver".into(),
-        name: "Smart TV / Web Browser Receiver".into(),
-        ip,
-        port: 0,
-        protocol: CastProtocol::WebReceiver,
-        manufacturer: "Valor".into(),
-        model: "Browser TV / LAN".into(),
-        descriptor_url: None,
-        av_transport_url: None,
-        rendering_control_url: None,
-        capabilities: "hls,mp4,vtt".into(),
-        manual: false,
-        last_seen_epoch: 0,
+fn cast_ready(master: &std::path::Path) -> bool {
+    let Ok(list) = fs::read_to_string(master) else {
+        return false;
     };
-    list.retain(|d| d.id != "web-receiver");
-    list.push(receiver);
+    let Some(segment) = list
+        .lines()
+        .find(|line| !line.starts_with('#') && !line.is_empty())
+    else {
+        return false;
+    };
+    segment.starts_with("seg_")
+        && segment.ends_with(".ts")
+        && !segment.contains(['/', '\\'])
+        && master
+            .with_file_name(segment)
+            .metadata()
+            .is_ok_and(|m| m.len() > 0)
 }
 
-fn build_receiver_url(port: u16) -> Option<String> {
-    if port == 0 {
-        return None;
-    }
-    let ip = local_ipv4_for_lan()
-        .map(|a| a.to_string())
-        .unwrap_or_else(|| "127.0.0.1".into());
-    Some(format!("http://{ip}:{port}/receiver"))
+fn retain_receivers(devices: &mut Vec<CastDevice>) {
+    devices.retain(|d| d.protocol != CastProtocol::WebReceiver && d.id != "web-receiver");
 }
 
 fn cache_file_path() -> PathBuf {
@@ -1169,6 +1106,105 @@ fn save_device_cache(devices: &[CastDevice]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Set VALOR_CAST_TEST_FILE to a multitrack video with two audio and two text tracks"]
+    fn cast_multitrack_playlist() {
+        let file = PathBuf::from(std::env::var_os("VALOR_CAST_TEST_FILE").unwrap());
+        let probe = probe_media(&file, 0., &[]);
+        assert!(probe.audio_tracks.len() >= 2 && probe.subtitle_tracks.len() >= 2);
+        let server = LocalVideoServer::start().unwrap();
+        let get = |path: &str| {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(("127.0.0.1", server.port)).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
+            write!(s, "GET {path} HTTP/1.1\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+            s.write_all(b"Host: localhost\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            let mut bytes = vec![];
+            s.read_to_end(&mut bytes).unwrap();
+            bytes
+        };
+        for path in ["/", "/receiver", "/receiver/report", "/receiver/status"] {
+            assert!(get(path).starts_with(b"HTTP/1.1 404"));
+        }
+        for enc in ["software", "auto"] {
+            let prefs = CastPreferences {
+                preferred_encoder: enc.into(),
+                max_height: 480,
+                ..Default::default()
+            };
+            let plan = plan_cast_route(
+                &probe,
+                CastProtocol::Chromecast,
+                1,
+                Some(0),
+                &prefs,
+                &crate::transcode::encoders_for(&prefs),
+            );
+            let id = format!("qa-{}-{enc}", std::process::id());
+            let hls = HlsTranscodeSession::start_with_cache(
+                &file,
+                &id,
+                2.,
+                probe.duration_secs,
+                &plan,
+                &Default::default(),
+            )
+            .unwrap();
+            let master = hls.output_dir.join("master.m3u8");
+            let started = Instant::now();
+            while !cast_ready(&master) && started.elapsed() < Duration::from_secs(15) && hls.is_alive()
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(cast_ready(&master), "{:?}", hls.error_text());
+            eprintln!("{} ready in {:?}", plan.ffmpeg_encoder, started.elapsed());
+            {
+                let mut s = server.state.write();
+                s.hls_dir = Some(hls.output_dir.clone());
+                s.hls_session = Some(hls.clone());
+            }
+            let playlist = String::from_utf8(get(&format!("/hls/{id}/master.m3u8"))).unwrap();
+            assert!(playlist.contains("#EXTINF"));
+            let segment = playlist.lines().find(|l| l.ends_with(".ts")).unwrap();
+            let data = get(&format!("/hls/{id}/{segment}"));
+            assert!(data.starts_with(b"HTTP/1.1 200") && data.len() > 1024);
+            let output = std::process::Command::new("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,channels",
+                    "-of",
+                    "json",
+                ])
+                .arg(hls.output_dir.join(segment))
+                .output()
+                .unwrap();
+            let tracks = serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+            let audio = tracks["streams"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["codec_type"] == "audio")
+                .collect::<Vec<_>>();
+            assert_eq!(audio.len(), 1);
+            assert_eq!(audio[0]["channels"], 2);
+        }
+    }
+
+    #[test]
+    fn stale_browser_devices_are_removed() {
+        let mut list = vec![
+            manual_device("192.0.2.1", None, CastProtocol::WebReceiver),
+            manual_device("192.0.2.2", None, CastProtocol::AirPlay),
+        ];
+        retain_receivers(&mut list);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].protocol, CastProtocol::AirPlay);
+    }
 
     #[test]
     fn cancel_hides_late_worker_updates_and_invalidates_preparation() {

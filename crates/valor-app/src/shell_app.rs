@@ -2162,6 +2162,20 @@ impl eframe::App for ValorShellApp {
             s.interaction.tooltip_grace_time = 0.;
         });
         let ctx = ui.ctx().clone();
+        // Route Escape before preparing playback, fullscreen or page shortcuts can see it.
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            let handled = if egui::Popup::is_any_open(&ctx) {
+                egui::Popup::close_all(&ctx);
+                true
+            } else {
+                self.file_dialog.take().is_some() || self.matcher.take().is_some()
+                    || self.music.dismiss_dialog() || self.state.dismiss_overlay(&ctx)
+            };
+            if handled {
+                ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                ctx.request_repaint();
+            }
+        }
         // Clear the entire client area, including strips outside a panel's
         // previous clip rectangle during a resize or layout change.
         let viewport = ctx.input(|i| i.viewport_rect());

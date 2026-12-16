@@ -510,6 +510,17 @@ pub fn build_ffmpeg_hls_args_with_cache(
     plan: &CastPlan,
     cache: &HlsCacheOptions,
 ) -> Vec<String> {
+    hls_args(input_path, output_dir, start_secs, plan, cache, false)
+}
+
+fn hls_args(
+    input_path: &Path,
+    output_dir: &Path,
+    start_secs: f64,
+    plan: &CastPlan,
+    cache: &HlsCacheOptions,
+    cast_only: bool,
+) -> Vec<String> {
     // ABR ladder (Share/browser): one decode -> multiple renditions in a
     // single ffmpeg, identical GOP timing, one master playlist. hls.js
     // then adapts to *measured* throughput instead of a static guess.
@@ -547,7 +558,10 @@ pub fn build_ffmpeg_hls_args_with_cache(
 
     args.push("-map".into());
     args.push("0:v:0?".into());
-    for ai in 0..hls_audio_map_count(plan) {
+    // A physical receiver gets one language. Library shares keep the full menu.
+    let audio_maps = if cast_only { 1 } else { hls_audio_map_count(plan) };
+    for ai in 0..audio_maps {
+        let ai = if cast_only { plan.selected_audio_idx } else { ai };
         args.push("-map".into());
         args.push(format!("0:a:{}?", ai));
     }
@@ -624,8 +638,8 @@ pub fn build_ffmpeg_hls_args_with_cache(
                 args.push("-realtime".into());
                 args.push("1".into());
                 if !plan.capped {
-                    args.push("-cq".into());
-                    args.push(cq.to_string());
+                    // VideoToolbox uses the FFmpeg quality scale (0–100).
+                    args.extend(["-q:v".into(), "65".into()]);
                 }
                 args.push("-bf".into());
                 args.push("0".into());
@@ -734,7 +748,6 @@ pub fn build_ffmpeg_hls_args_with_cache(
     // loudnorm/stereo-downmix flags only make sense on the encode path.
     // Note: RemuxAudio plans always have audio_copy=false (see planner), so
     // that route keeps its video-copy + AAC-audio contract unchanged.
-    let audio_maps = hls_audio_map_count(plan);
     if plan.audio_copy && audio_maps <= 1 {
         args.push("-c:a".into());
         args.push("copy".into());
@@ -1167,7 +1180,11 @@ impl HlsTranscodeSession {
             .join(session_id);
         let _ = fs::remove_dir_all(&base_dir);
         fs::create_dir_all(&base_dir).map_err(|e| format!("Failed creating HLS dir: {e}"))?;
-        let args = build_ffmpeg_hls_args_with_cache(input_path, &base_dir, start_secs, plan, cache);
+        // Cast subtitles use the dedicated subtitle URL or the burn-in filter.
+        // FFmpeg's single-variant WebVTT muxer rejects multiple subtitle tracks.
+        let mut cast = plan.clone();
+        cast.subtitle_track_count = 0;
+        let args = hls_args(input_path, &base_dir, start_secs, &cast, cache, true);
         let throttle = cache.throttle_ahead_secs;
         Self::spawn_with_args(ffmpeg, base_dir, args, start_secs, duration_secs, false, throttle)
             .map(Arc::new)
