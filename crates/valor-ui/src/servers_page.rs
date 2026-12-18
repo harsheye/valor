@@ -1300,6 +1300,18 @@ fn render_sync_play_section(
         Frame::new().inner_margin(20).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().item_spacing = vec2(10., 10.);
+            if state.settings.valor_share.enabled {
+                ui.checkbox(&mut state.companion_enabled, "Allow iPhone remote control");
+                if state.companion_enabled {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Control code");
+                        ui.monospace(&state.companion_pin);
+                        if ui.button("Change code").clicked() { state.companion_pin.clear(); }
+                    });
+                    ui.small("Only give this code to people who can control playback. Disable to revoke access.");
+                }
+                ui.separator();
+            }
             if let Some(room) = &state.active_sync_room {
                 ui.horizontal_wrapped(|ui| {
                     Frame::new().fill(tokens.soft_accent).corner_radius(12)

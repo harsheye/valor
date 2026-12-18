@@ -1,7 +1,7 @@
 # Valor: Pure Native Rust Architecture & Technical Specification
 
 ## 1. Executive Summary & Hard Constraints
-- **100% Native Rust**: Absolutely no Electron, no Tauri, no WebView, and no HTML/CSS/JS runtime.
+- **Native Rust**: Built with Rust, `eframe`/`egui`, and `libmpv` rendering directly into OpenGL.
 - **Unified GPU Surface**: Native `libmpv` OpenGL Render API (`mpv_render_context`) rendering directly into the application's OpenGL context. Video frames render directly into an offscreen Framebuffer Object (FBO), while native GPU-accelerated UI panels are drawn on top in the same window.
 - **Direct Playback**: Hardware decoding (`hwdec=auto-safe`), HDR tone mapping, subtitle rasterization (libass), and audio rendering handled natively by `libmpv` and FFmpeg. Zero media bytes pass through any intermediate scripting layer.
 - **Universal Codec Coverage**: Plays every container and codec FFmpeg supports; content-based probing via `libmpv`/FFmpeg stream detection, with an extensive extension whitelist for initial filesystem scanning.

@@ -50,7 +50,7 @@ pub(crate) fn controls_alpha(ctx: &egui::Context, visible: bool, reduced: bool) 
 
 // mpv measures subtitle margins in a 720-unit reference frame.
 pub(crate) fn subtitle_drop(alpha: f32, reduced: bool) -> f32 {
-    if reduced { 0. } else { 12. * (1. - alpha) }
+    if reduced { 0. } else { 24. * (1. - alpha) }
 }
 
 pub(crate) fn subtitle_margin_change(
@@ -118,10 +118,11 @@ pub fn compute_layout(win: Rect, s: f32, is_fs: bool, panel: Option<PanelKind>, 
     let title_w = (top_pill.left() - title_x - 16.0 * s).max(40.0);
     let title_block = Rect::from_min_size(pos2(title_x, video.top() + 18.0 * s), vec2(title_w, 44.0 * s));
 
-    let seek_y = if is_compact { video.bottom() - 96.0 * s } else { video.bottom() - 86.0 * s };
+    let lower_by = if is_fs { 10.0 * s } else { 0.0 };
+    let seek_y = video.bottom() + lower_by - (if is_compact { 96.0 } else { 86.0 }) * s;
     let seek_row = Rect::from_min_size(pos2(video.left() + 16.0 * s, seek_y - 12.0 * s), vec2((stage_w - 32.0 * s).max(40.0), 24.0 * s));
 
-    let ctrl_y = video.bottom() - 42.0 * s;
+    let ctrl_y = video.bottom() + lower_by - 42.0 * s;
     let control_row = Rect::from_min_size(pos2(video.left(), ctrl_y - 27.0 * s), vec2(stage_w, 54.0 * s));
 
     let left_pill_w = if stage_narrow { 46.0 * s } else { 184.0 * s };
@@ -424,7 +425,8 @@ pub fn show_cnx_player(
         .path
         .as_deref()
         .is_some_and(valor_player::is_network_source);
-    let layout = compute_layout(win_rect, 1.0, state.is_fullscreen, active_panel, show_quality_btn);
+    let full_layout = crate::player_ui::fullscreen_layout(ui.ctx(), state.is_fullscreen);
+    let layout = compute_layout(win_rect, 1.0, full_layout, active_panel, show_quality_btn);
 
     if snapshot.path != state.active_path {
         state.active_path = snapshot.path.clone();
@@ -1210,7 +1212,7 @@ pub fn show_cnx_player(
     let panel_rect = if selected_panel == active_panel {
         layout.panel
     } else {
-        compute_layout(win_rect, 1.0, state.is_fullscreen, selected_panel, show_quality_btn).panel
+        compute_layout(win_rect, 1.0, full_layout, selected_panel, show_quality_btn).panel
     };
     if let (Some(pk), Some(p_rect)) = (selected_panel, panel_rect) {
         match pk {
@@ -3007,10 +3009,8 @@ mod tests {
             let win = Rect::from_min_size(pos2(0.0, 0.0), vec2(w, h));
             let l_windowed = compute_layout(win, 1.0, false, None, true);
             let l_fullscreen = compute_layout(win, 1.0, true, None, true);
-            assert_eq!(
-                compute_static_sub_margin_y(&l_windowed),
-                compute_static_sub_margin_y(&l_fullscreen)
-            );
+            assert_eq!(l_fullscreen.control_row.bottom(), win.bottom() - 5.);
+            assert_eq!(l_fullscreen.seek_row.top(), l_windowed.seek_row.top() + 10.);
             let margin = compute_static_sub_margin_y(&l_fullscreen);
             let scaled_px = (margin as f32) * (h / 720.0);
             let timeline_from_bottom = l_fullscreen.video.bottom() - l_fullscreen.seek_row.top();
@@ -3326,9 +3326,9 @@ mod tests {
         }
 
         assert_eq!(sent_margins.first(), Some(&106));
-        assert_eq!(sent_margins.iter().min(), Some(&94));
+        assert_eq!(sent_margins.iter().min(), Some(&82));
         assert_eq!(sent_margins.last(), Some(&106));
-        assert!(sent_margins.iter().any(|v| (95..106).contains(v)));
+        assert!(sent_margins.iter().any(|v| (83..106).contains(v)));
         assert_eq!(subtitle_drop(0., true), 0.);
     }
 

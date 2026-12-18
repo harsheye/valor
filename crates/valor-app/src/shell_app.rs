@@ -227,6 +227,7 @@ pub struct ValorShellApp {
     sync_tx: Sender<SyncWorkerMsg>,
     sync_rx: Receiver<SyncWorkerMsg>,
     last_sync_poll: std::time::Instant,
+    companion_tick: Option<std::time::Instant>,
     tray_menu_events: Option<Receiver<tray_icon::menu::MenuEvent>>,
     tray_events: Option<Receiver<tray_icon::TrayIconEvent>>,
     ipc_rx: Option<Receiver<crate::ipc::IpcMessage>>,
@@ -250,9 +251,38 @@ impl valor_ui::hero_preview::HeroPreviewSource for AppHeroPreviewSource<'_> {
         if !self.gate.update(ui, rect, path) { return None; }
         self.request = Some((path.to_owned(), start));
         let bridge = self.bridge.clone();
-        Some(video_surface(rect, self.error.clone(), None, self.radius, None,
+        Some(video_surface(rect, self.error.clone(), None, self.radius, None, false,
             move |fbo, w, h, _| bridge.render_frame(fbo, w, h)))
     }
+}
+
+// Inspect a narrow vertical strip of the rendered frame. Only remove matching,
+// small black borders when both edges have a clear transition to picture.
+fn vertical_padding(strip: &[u8], height: usize) -> Option<usize> {
+    let stride = strip.len() / height;
+    let edge = |rows: &mut dyn Iterator<Item = &[u8]>| {
+        for (y, row) in rows.take(height / 25 + 1).enumerate() {
+            let peak = row.chunks_exact(4).flat_map(|px| &px[..3]).copied().max()?;
+            if peak > 12 { return (peak >= 20).then_some(y); }
+        }
+        None
+    };
+    let low = edge(&mut strip.chunks_exact(stride))?;
+    let high = edge(&mut strip.chunks_exact(stride).rev())?;
+    (low.abs_diff(high) <= 2).then_some(low.min(high))
+}
+
+#[test]
+fn fullscreen_padding_requires_matching_black_edges() {
+    let mut pixels = vec![0; 1440 * 4];
+    pixels[28*4..1412*4].fill(80);
+    assert_eq!(vertical_padding(&pixels, 1440), Some(28));
+    pixels[..28*4].fill(80);
+    assert_eq!(vertical_padding(&pixels, 1440), None);
+    pixels.fill(80);
+    assert_eq!(vertical_padding(&pixels, 1440), Some(0));
+    pixels.fill(0);
+    assert_eq!(vertical_padding(&pixels, 1440), None);
 }
 
 /// Render into a persistent GPU surface. If the video thread is busy seeking,
@@ -263,6 +293,7 @@ fn video_surface(
     token: Option<u64>,
     radius: f32,
     destination: Option<egui::Rect>,
+    fit_height: bool,
     render: impl Fn(i32, i32, i32, bool) -> Result<bool, String> + Send + Sync + 'static,
 ) -> egui::Shape {
         let video_callback = egui_glow::CallbackFn::new(move |info, painter| {
@@ -294,6 +325,8 @@ fn video_surface(
             // and ignores the caller's scissor/viewport.
             struct VideoSurface {
                 last_frame: Option<u64>,
+                padding: Option<i32>,
+                samples: u32,
                 fbo: egui_glow::glow::NativeFramebuffer,
                 rbo: egui_glow::glow::NativeRenderbuffer,
                 w: i32,
@@ -332,7 +365,7 @@ fn video_surface(
                             );
                             gl.bind_renderbuffer(glow::RENDERBUFFER, None);
                             gl.bind_framebuffer(glow::FRAMEBUFFER, std::num::NonZeroU32::new(fbo as u32).map(glow::NativeFramebuffer));
-                            *slot = Some(VideoSurface { last_frame: None, fbo: new_fbo, rbo: new_rbo, w, h });
+                            *slot = Some(VideoSurface { last_frame: None, padding: None, samples: 0, fbo: new_fbo, rbo: new_rbo, w, h });
                         }
                     }
                 }
@@ -364,7 +397,13 @@ fn video_surface(
             };
             if fresh {
                 SURFACES.with(|cell| {
-                    if let Some(s) = &mut cell.borrow_mut()[index] { s.last_frame = token; }
+                    if let Some(s) = &mut cell.borrow_mut()[index] {
+                        if s.last_frame != token {
+                            s.padding = None;
+                            s.samples = 0;
+                        }
+                        s.last_frame = token;
+                    }
                 });
             }
             if fresh || cached {
@@ -379,6 +418,23 @@ fn video_surface(
                         glow::DRAW_FRAMEBUFFER,
                         std::num::NonZeroU32::new(fbo as u32).map(glow::NativeFramebuffer),
                     );
+                    let padding = if fit_height && w > h && h >= 100 {
+                        SURFACES.with(|cell| {
+                            let mut surfaces = cell.borrow_mut();
+                            let s = surfaces[index].as_mut().unwrap();
+                            if fresh && s.padding.is_none() && s.samples < 180 {
+                                // Bound GPU readbacks during dark opening frames.
+                                if s.samples % 15 == 0 {
+                                    let mut strip = vec![0; 32 * h as usize * 4];
+                                    gl.read_pixels(w / 2 - 16, 0, 32, h, glow::RGBA, glow::UNSIGNED_BYTE,
+                                        glow::PixelPackData::Slice(Some(&mut strip)));
+                                    s.padding = vertical_padding(&strip, h as usize).map(|n| n as i32);
+                                }
+                                s.samples += 1;
+                            }
+                            s.padding.unwrap_or(0)
+                        })
+                    } else { 0 };
                     gl.enable(glow::SCISSOR_TEST);
                     // Restrict the actual framebuffer copy, including partially scrolled previews.
                     let left = viewport.left_px;
@@ -398,6 +454,10 @@ fn video_surface(
                         gl.blit_framebuffer(0, 0, w, h,
                             left + px(target.left() - rect.left()), bottom + px(rect.bottom() - target.bottom()),
                             left + px(target.right() - rect.left()), bottom + px(rect.bottom() - target.top()),
+                            glow::COLOR_BUFFER_BIT, glow::LINEAR);
+                    } else if padding > 0 {
+                        let side = (w as f64 * padding as f64 / h as f64).round() as i32;
+                        gl.blit_framebuffer(side, padding, w-side, h-padding, left, bottom, left+w, bottom+h,
                             glow::COLOR_BUFFER_BIT, glow::LINEAR);
                     } else {
                         copy(0,radius,h-radius);
@@ -727,6 +787,7 @@ impl ValorShellApp {
             sync_tx: std::sync::mpsc::channel().0,
             sync_rx: std::sync::mpsc::channel().1,
             last_sync_poll: std::time::Instant::now(),
+            companion_tick: None,
             tray_events: None,
             tray_menu_events: None,
             ipc_rx: None,
@@ -2450,6 +2511,26 @@ impl eframe::App for ValorShellApp {
         self.process_library_scans(ctx);
         self.process_peer_updates();
         self.sync_share_server(ctx);
+        if !self.state.settings.valor_share.enabled {
+            self.state.companion_enabled = false;
+        }
+        if !self.state.companion_enabled {
+            self.state.companion_pin.clear();
+        } else if self.state.companion_pin.is_empty() {
+            self.state.companion_pin = crate::valor_share::generate_random_hex(5).to_uppercase();
+        }
+        let code = self.state.active_sync_room.as_ref().filter(|r| r.is_host)
+            .map(|r| r.room_code.as_str()).unwrap_or("");
+        let enabled = self.state.settings.valor_share.enabled && (self.state.companion_enabled || !code.is_empty());
+        if enabled { ctx.request_repaint_after(std::time::Duration::from_millis(200)); }
+        if (enabled && self.companion_tick.is_none_or(|t| t.elapsed().as_millis() >= 150))
+            || (!enabled && self.companion_tick.is_some()) {
+            self.companion_tick = enabled.then(std::time::Instant::now);
+            let snap = self.player.snapshot().read().clone();
+            if let Some(dispatch) = self.valor_share.companion_tick(&self.state.companion_pin, if enabled {code} else {""}, &snap) {
+                dispatch.finish(|command| self.player.send(command).is_ok());
+            }
+        }
         self.poll_lan_servers(ctx);
     }
 
@@ -2858,6 +2939,8 @@ impl eframe::App for ValorShellApp {
                         room.is_playing = active.is_playing;
                         room.updated_at_ms = chrono::Utc::now().timestamp_millis();
                         active.participants = room.participants.clone();
+                        let guests = self.valor_share.mobile_guests(&active.room_code);
+                        active.participants.extend((1..=guests).map(|n| format!("iPhone {n}")));
                         self.valor_share.upsert_sync_room(room);
                     }
                 } else if !self.lan.sync_play_pending {
@@ -3323,7 +3406,8 @@ impl eframe::App for ValorShellApp {
             }
             let tokens = &self.tokens;
             let icons = &self.icons;
-            let player_rect = ui.max_rect();
+            let full_layout = !self.is_pip && valor_ui::player_ui::fullscreen_layout(&ctx, self.is_fullscreen);
+            let player_rect = if full_layout { ctx.viewport_rect() } else { ui.max_rect() };
             if self.is_pip {
                 let border = 7.0;
                 if let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) {
@@ -3358,9 +3442,10 @@ impl eframe::App for ValorShellApp {
             }
             let video_rect = player_rect;
             let mut player_ui = ui.new_child(egui::UiBuilder::new().max_rect(player_rect));
+            if full_layout { player_ui.set_clip_rect(player_rect); }
             let bridge = self.player.render_bridge();
             let callback_error = std::sync::Arc::clone(&self.player_render_error);
-            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., expansion,
+            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., expansion, full_layout && !snapshot.zoom_to_fill,
                 move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached));
             let player = &self.player;
             // Prefer the player core's friendly message (set with retry

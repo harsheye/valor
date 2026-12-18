@@ -20,9 +20,9 @@
 
 ---
 
-Valor is a **100% native Rust** media player — no Electron, no Tauri, no WebView, no HTML/CSS/JS runtime. Video is decoded by **libmpv** and rendered straight into the application's own OpenGL context, with the egui interface drawn on top in the same frame. The result is a media library that feels instant, idles at near-zero CPU, and plays virtually every container and codec FFmpeg supports.
+Valor is a **native Rust** media player. Video is decoded by **libmpv** and rendered straight into the application's own OpenGL context, with the egui interface drawn on top in the same frame. The result is a media library that feels instant, idles at near-zero CPU, and plays virtually every container and codec FFmpeg supports.
 
-> **Status:** Valor is in active development (v1.0.0). Expect rough edges, and contributions and bug reports are very welcome.
+> **Status:** Valor is in active development (v1.0.1). Expect rough edges, and contributions and bug reports are very welcome.
 
 ## 🖼️ Screenshots
 
@@ -219,7 +219,7 @@ Issues and pull requests are welcome! Please:
 
 ## 📄 License
 
-Valor is released under the **MIT License** — see the `license` field in [`Cargo.toml`](Cargo.toml). Bundled third-party assets keep their own licences (see e.g. [`assets/shaders/LICENSE.txt`](assets/shaders/LICENSE.txt)).
+Valor is released under the **MIT License** — see [`LICENSE`](LICENSE) (and the `license` field in [`Cargo.toml`](Cargo.toml)). Bundled third-party assets keep their own licences (see e.g. [`assets/shaders/LICENSE.txt`](assets/shaders/LICENSE.txt)).
 
 ---
 

@@ -1,3 +1,5 @@
+#[path = "share_companion.rs"]
+mod companion;
 #[path = "share_progress.rs"]
 mod progress;
 #[path = "share_runtime.rs"]
@@ -126,6 +128,7 @@ pub struct ValorSession {
     pub aead_key: [u8; 32],
     pub expires_at: i64,
     catalog: Arc<Mutex<PeerCatalog>>,
+    companion_nonces: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 #[derive(Default)]
@@ -213,6 +216,7 @@ impl LibraryMatch {
 }
 
 pub struct ValorShareSnapshot {
+    bridge: companion::Bridge,
     library_roots: Vec<PathBuf>,
     matches: HashMap<String, LibraryMatch>,
     pub settings: ValorShareSettings,
@@ -258,6 +262,7 @@ impl Default for ValorShareSnapshot {
         let mut hmac_secret = [0u8; 32];
         let _ = SystemRandom::new().fill(&mut hmac_secret);
         Self {
+            bridge: Default::default(),
             settings: ValorShareSettings::default(),
             items: Vec::new(),
             index: HashMap::new(),
@@ -515,6 +520,7 @@ impl ValorShareManager {
         }
         if self.running_port.is_some() {
             let mut snap = self.snapshot.write();
+            snap.bridge = Default::default();
             snap.archives = Default::default();
             let old = std::mem::take(&mut *snap.hls_sessions.lock());
             drop(snap);
@@ -1447,6 +1453,11 @@ fn handle_http_client(
 
     let now_unix = chrono::Utc::now().timestamp();
 
+    if method == "POST" && path_only == "/api/valor/companion" {
+        companion::handle(&mut stream, &snapshot, &headers, &body, now_unix);
+        return;
+    }
+
     if method == "POST" && path_only == "/api/valor/progress" {
         progress::handle(&mut stream, &snapshot, &headers, &body, now_unix);
         return;
@@ -1664,6 +1675,7 @@ fn handle_http_client(
                 aead_key: session_aead,
                 expires_at: now_unix + 12 * 3600,
                 catalog: Default::default(),
+                companion_nonces: Default::default(),
             },
         );
         drop(snap);
@@ -3571,6 +3583,55 @@ pub(crate) mod tests {
         }
     }
     #[cfg(target_os = "macos")]
+    fn ios_sources() -> PathBuf {
+        std::env::var_os("VALOR_IOS_DIR").map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mobile/ios"))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires Swift client sources and swiftc"]
+    fn companion_loopback() {
+        use valor_player::{PlayerCommand, PlaybackState};
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("companion");
+        assert!(std::process::Command::new("swiftc").current_dir(ios_sources())
+            .args(["Sources/ShareClient.swift", "Tests/Companion.swift", "-o"])
+            .arg(&binary).status().unwrap().success());
+        let file = dir.path().join("sample.mp4");
+        std::fs::write(&file, b"fixture").unwrap();
+        let cfg = test_settings();
+        let mut manager = ValorShareManager::new();
+        manager.update_data(&cfg, &[mk_item("sample", file.to_str().unwrap())], &HashMap::new());
+        let mut snap = valor_player::PlayerSnapshot::default();
+        let mut child = std::process::Command::new(binary).arg(cfg.port.to_string()).spawn().unwrap();
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if let Some(request) = manager.companion_tick("ABCD123456", "ABCDEF", &snap) {
+                request.finish(|cmd| {
+                    match cmd {
+                        PlayerCommand::Open { paths, start_position_secs, .. } => {
+                            assert_eq!(paths, [file.clone()]);
+                            snap.path = Some(file.clone());
+                            snap.position_secs = start_position_secs;
+                            snap.state = PlaybackState::Playing;
+                        }
+                        PlayerCommand::Seek { seconds, .. } => snap.position_secs = seconds,
+                        PlayerCommand::Pause { .. } => snap.state = PlaybackState::Paused,
+                        PlayerCommand::Play { .. } => snap.state = PlaybackState::Playing,
+                        _ => panic!("unexpected remote command"),
+                    }
+                    true
+                });
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "requires swiftc, AVFoundation and FFmpeg"]
     fn avplayer_loopback() {
@@ -3579,7 +3640,7 @@ pub(crate) mod tests {
         let movie = tmp.path().join("test.mp4");
         let binary = tmp.path().join("swift-play");
         assert!(Command::new("swiftc")
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mobile/ios"))
+            .current_dir(ios_sources())
             .args(["Sources/ShareClient.swift", "Sources/Media.swift", "Sources/History.swift", "Sources/Offline.swift", "Tests/Stream.swift", "-o"])
             .arg(&binary).status().unwrap().success());
         assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
@@ -3604,7 +3665,7 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let binary = dir.path().join("music-smoke");
         assert!(Command::new("swiftc")
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mobile/ios"))
+            .current_dir(ios_sources())
             .args(["Sources/ShareClient.swift", "Sources/Media.swift", "Sources/MusicDeck.swift",
                 "Sources/Offline.swift", "Tests/Music.swift", "-o"])
             .arg(&binary).status().unwrap().success());
@@ -4377,7 +4438,7 @@ pub(crate) mod tests {
             let dir = tempfile::tempdir().unwrap();
             let binary = dir.path().join("valor-share-smoke");
             let build = std::process::Command::new("swiftc")
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mobile/ios"))
+                .current_dir(ios_sources())
                 .args(["Sources/ShareClient.swift", "Sources/Media.swift", "Tests/Smoke.swift", "-o"])
                 .arg(&binary)
                 .status()
@@ -4525,6 +4586,7 @@ pub(crate) mod tests {
         let public_item = mk_item("fp_pub", r"F:/Movies/Public.mkv");
         let secret_item = mk_item("fp_sec", r"F:/Private/Secret.mkv");
         let snap = ValorShareSnapshot {
+            bridge: Default::default(),
             rate_window: Default::default(),
             settings: ValorShareSettings {
                 enabled: true,

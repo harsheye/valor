@@ -4371,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "valor-app"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "arboard",
  "base64",
@@ -4410,7 +4410,7 @@ dependencies = [
 
 [[package]]
 name = "valor-cast"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "flate2",
  "libc",
@@ -4427,7 +4427,7 @@ dependencies = [
 
 [[package]]
 name = "valor-core"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -4446,7 +4446,7 @@ dependencies = [
 
 [[package]]
 name = "valor-library"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -4465,7 +4465,7 @@ dependencies = [
 
 [[package]]
 name = "valor-player"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -4477,7 +4477,7 @@ dependencies = [
 
 [[package]]
 name = "valor-skins"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "regex",
  "serde",
@@ -4485,7 +4485,7 @@ dependencies = [
 
 [[package]]
 name = "valor-ui"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "chrono",
  "directories",
@@ -4505,7 +4505,7 @@ dependencies = [
 
 [[package]]
 name = "valor-walkthrough"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "egui",
 ]

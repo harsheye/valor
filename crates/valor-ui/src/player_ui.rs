@@ -773,6 +773,16 @@ fn track_title(title: Option<&str>, language: Option<&str>, fallback: &str) -> S
 
 
 #[allow(clippy::too_many_arguments, unused_variables)]
+pub fn fullscreen_layout(ctx: &egui::Context, requested: bool) -> bool {
+    requested || ctx.input(|i| {
+        let viewport = i.viewport();
+        viewport.fullscreen == Some(true) || viewport.monitor_size.is_some_and(|screen| {
+            let delta = (screen - i.viewport_rect().size()).abs();
+            delta.x <= 2. && delta.y <= 2.
+        })
+    })
+}
+
 pub fn show_with_artwork<'a>(
     ui: &mut Ui,
     snapshot: &'a PlayerSnapshot,

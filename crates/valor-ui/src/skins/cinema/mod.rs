@@ -228,6 +228,13 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let win_rect = ui.max_rect();
     let colors = controller.tokens();
     let mut tk = CinemaTokens::for_viewport(win_rect, colors.accent);
+    if crate::player_ui::fullscreen_layout(&ctx, controller.fullscreen) {
+        // Keep popovers and the timeline aligned with the lower fullscreen row.
+        let shift = tk.px(22.);
+        tk.control_row_bottom -= shift;
+        tk.seekbar_bottom -= shift;
+        tk.panel_bottom_anchor -= shift;
+    }
     if colors.skin.id == "netflix" {
         tk.panel_bg = colors.card_fill;
         tk.body_bg = colors.window_bg;
