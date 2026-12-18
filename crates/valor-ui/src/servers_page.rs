@@ -169,6 +169,8 @@ fn net_row_menu_popover(
         .order(egui::Order::Foreground)
         .fixed_pos(pos2(pop_x, pop_y))
         .show(ui.ctx(), |ui| {
+            let t = crate::motion::popup(ui, menu_id.with(key), crate::motion::reduced(ui.ctx()));
+            crate::motion::dropdown(ui, pop_rect.size(), t);
             Frame::new()
                 .fill(tokens.window_bg)
                 .stroke(Stroke::new(1.0, tokens.divider))
@@ -1555,7 +1557,10 @@ fn render_connected_servers_section(
                 .inner_margin(egui::Margin::symmetric(20, 18))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if items.is_empty() && !has_folders {
+                    let syncing = state.network_syncing_all || state.network_syncing_server_id.as_ref() == Some(&browsing_id);
+                    if items.is_empty() && !has_folders && syncing {
+                        crate::motion::skeleton_grid(ui, state.settings_reduce_motion);
+                    } else if items.is_empty() && !has_folders {
                         ui.label(
                             RichText::new("No cached items yet. Click Sync on this server to load its library.")
                                 .size(13.0)
@@ -1567,6 +1572,12 @@ fn render_connected_servers_section(
                         let gap = 14.0_f32;
                         let cols = ((avail + gap) / (card_w + gap)).floor().max(1.0) as usize;
                         for row in items.chunks(cols) {
+                            let row_rect = Rect::from_min_size(ui.cursor().min, vec2(avail,224.));
+                            if !ui.is_rect_visible(row_rect) {
+                                ui.allocate_space(row_rect.size());
+                                ui.add_space(12.);
+                                continue;
+                            }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for item in row {
@@ -1581,6 +1592,8 @@ fn render_connected_servers_section(
                                         vec2(card_w, 224.0),
                                         Sense::click(),
                                     );
+                                    if !ui.is_rect_visible(card_r) { continue; }
+                                    let card_r = crate::motion::reveal(ui, card_r);
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                     }
@@ -1607,12 +1620,23 @@ fn render_connected_servers_section(
                                         &item.fingerprint,
                                         thumb_path.as_ref(),
                                     ) {
+                                        if resp.clicked() { crate::motion::origin(ui.ctx(), poster_r, Some(tex)); }
                                         ui.painter().image(
                                             tex.id(),
                                             poster_r,
                                             Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
                                             Color32::WHITE,
                                         );
+                                        if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                                            let background = tex.clone();
+                                            let info = item.series_name.as_deref()
+                                                .and_then(|name| state.tmdb_series_cache.get(&crate::shell_state::ShellState::tmdb_cache_key(name)))
+                                                .or_else(|| state.tmdb_library_details.get(&item.fingerprint));
+                                            let logo = crate::title_art::load_logo(ui.ctx(), state.movie_logos.as_ref(), textures, info);
+                                            crate::title_art::paint(ui.painter(), poster_r, Some(&background), logo.as_ref(), "", 0.);
+                                        }
+                                    } else if syncing || (thumb_path.is_some() && textures.pending()) {
+                                        crate::motion::skeleton(ui, poster_r, state.settings_reduce_motion);
                                     } else {
                                         ui.painter().rect_filled(
                                             poster_r,

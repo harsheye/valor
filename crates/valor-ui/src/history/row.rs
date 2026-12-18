@@ -183,7 +183,7 @@ fn is_completed(item: &HistoryItem) -> bool {
 /// Cached backdrop/poster texture first (same key as before), then the local
 /// history thumbnail. Missing/blank art falls back to a dark neutral
 /// placeholder (spec §5) — never a bright rectangle.
-fn paint_thumb(ui: &mut Ui, textures: &mut LruTextureCache, rect: Rect, item: &HistoryItem, rad: CornerRadius) {
+fn paint_thumb(ui: &mut Ui, state: &crate::shell_state::ShellState, textures: &mut LruTextureCache, rect: Rect, item: &HistoryItem, rad: CornerRadius) {
     let key = if item.fingerprint.is_empty() {
         format!("hist:{}", item.session_id)
     } else {
@@ -222,6 +222,9 @@ fn paint_thumb(ui: &mut Ui, textures: &mut LruTextureCache, rect: Rect, item: &H
             .uv(Rect::from_min_max(uv_min, uv_max))
             .corner_radius(rad)
             .paint_at(ui, rect);
+        let info = crate::title_art::info(state, &item.fingerprint, item.series_key.as_deref());
+        let logo = crate::title_art::logo(ui.ctx(), state, textures, info);
+        crate::title_art::paint(painter, rect, Some(&h), logo.as_ref(), "", 0.);
     } else {
         painter.rect_filled(rect, rad, THUMB_PLACEHOLDER);
         crate::icons::paint_asset(painter, Rect::from_center_size(rect.center(), vec2(26., 26.)), "image", MUTED);
@@ -650,6 +653,7 @@ fn kind_label(item: &HistoryItem) -> &'static str {
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_history_row(
+    state: &crate::shell_state::ShellState,
     ui: &mut Ui,
     textures: &mut LruTextureCache,
     row_rect: Rect,
@@ -734,7 +738,7 @@ pub fn render_history_row(
     let left = row_rect.left() + pad_x;
     let text_x = if tw > 0.0 {
         let thumb = Rect::from_center_size(pos2(left + tw * 0.5, cy), vec2(tw, tw * 9.0 / 16.0));
-        paint_thumb(ui, textures, thumb, item, r(THUMB_RADIUS * s));
+        paint_thumb(ui, state, textures, thumb, item, r(THUMB_RADIUS * s));
         thumb.right() + 14.0 * s
     } else {
         left

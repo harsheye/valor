@@ -1815,6 +1815,12 @@ fn render_playlist_detail_page(
                             });
                             if let Some(tex) = drawn {
                                 paint_cover_image(ui, tex, thumb_r, thumb_rad);
+                                if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                                    let background = tex.clone();
+                                    let info = media.and_then(|m| crate::title_art::info(state, &m.fingerprint, m.series_id.as_deref()));
+                                    let logo = crate::title_art::logo(ui.ctx(), state, textures, info);
+                                    crate::title_art::paint(ui.painter(), thumb_r, Some(&background), logo.as_ref(), "", 0.);
+                                }
                             } else {
                                 paint_gradient_tile(ui.painter(), thumb_r, thumb_rad, &title);
                             }
@@ -2078,6 +2084,7 @@ fn render_playlist_detail_page(
         }
     }
 
+    let (picker_t,_) = crate::ui_helpers::arke_cue_transition(ui, picker_open_key.with("morph"), add_popover_open, state.settings_reduce_motion);
     if add_popover_open {
         let anchor = if add_anchor != Rect::NOTHING {
             add_anchor
@@ -2096,6 +2103,7 @@ fn render_playlist_detail_page(
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
+                crate::motion::dropdown(ui, vec2(pop_w,340.), picker_t);
                 egui::Frame::new()
                     .fill(tokens.chrome_bg)
                     .stroke(Stroke::new(1.0, tokens.divider))

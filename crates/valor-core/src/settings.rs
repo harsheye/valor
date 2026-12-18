@@ -372,6 +372,11 @@ pub struct Settings {
 
     pub volume: f64,
     pub is_muted: bool,
+    pub player_eq_preset: String,
+    pub player_eq_bands: [f32; 10],
+    pub audio_boost_preset: String,
+    pub audio_downmix: String,
+    pub audio_delay_secs: f64,
     pub default_audio_lang: String,
     pub default_sub_lang: String,
     #[serde(default = "default_audio_device")]
@@ -483,6 +488,11 @@ impl Default for Settings {
             version: 1,
             volume: 1.0,
             is_muted: false,
+            player_eq_preset: "Disabled".into(),
+            player_eq_bands: [0.; 10],
+            audio_boost_preset: "off".into(),
+            audio_downmix: "auto".into(),
+            audio_delay_secs: 0.,
             default_audio_lang: "eng".to_string(),
             default_sub_lang: "eng".to_string(),
             audio_device: default_audio_device(),

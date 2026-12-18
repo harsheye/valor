@@ -42,6 +42,31 @@ pub struct CnxLayout {
     pub is_sheet: bool,
 }
 
+pub(crate) fn controls_alpha(ctx: &egui::Context, visible: bool, reduced: bool) -> f32 {
+    if reduced { return if visible { 1. } else { 0. }; }
+    let t = ctx.animate_bool_with_time(Id::new("player_controls_fade"), visible, 0.30);
+    t * t * (3. - 2. * t)
+}
+
+// mpv measures subtitle margins in a 720-unit reference frame.
+pub(crate) fn subtitle_drop(alpha: f32, reduced: bool) -> f32 {
+    if reduced { 0. } else { 12. * (1. - alpha) }
+}
+
+pub(crate) fn subtitle_margin_change(
+    ui: &Ui, token: u64, base: i64, drop: f32,
+) -> Option<PlayerCommand> {
+    let margin_y = (base - drop.round() as i64).max(10);
+    let id = Id::new("player_last_sub_margin");
+    ui.data_mut(|d| {
+        if d.get_temp::<(u64, i64)>(id) == Some((token, margin_y)) {
+            return None;
+        }
+        d.insert_temp(id, (token, margin_y));
+        Some(PlayerCommand::SetSubMarginY { token, margin_y })
+    })
+}
+
 pub fn compute_static_sub_margin_y(layout: &CnxLayout) -> i64 {
     let timeline_top_from_bottom = (layout.video.bottom() - layout.seek_row.top()).max(0.0);
     let desired_from_bottom = timeline_top_from_bottom + 8.0;
@@ -559,7 +584,8 @@ pub fn show_cnx_player(
 
 
     let pointer_moved = ui.input(|i| i.pointer.delta().length_sq() > 0.5 || i.pointer.any_click());
-    let any_panel_open = active_panel.is_some() || state.licences_dialog_open || state.is_seeking;
+    let cast_t = crate::cast_ui::player_cast_progress(ui.ctx());
+    let any_panel_open = cast_t > 0. || active_panel.is_some() || state.licences_dialog_open || state.is_seeking;
 
     if pointer_moved || any_panel_open {
         state.last_activity = Instant::now();
@@ -573,11 +599,11 @@ pub fn show_cnx_player(
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
 
-    let overlay_alpha = ui.ctx().animate_bool_with_time(
-        Id::new("cnx_overlay_alpha"),
+    let overlay_alpha = controls_alpha(
+        ui.ctx(),
         state.overlays_visible || any_panel_open
             || (snapshot.state == PlaybackState::Paused && state.skip_transition.is_none()),
-        0.20,
+        state.prefers_reduced_motion,
     );
 
     // Loading spinner: stays until Playing (first frame), gone the
@@ -594,12 +620,9 @@ pub fn show_cnx_player(
         crate::spinner::render_red_arc_spinner(ui, center, 26.0, t);
     }
 
-    let target_sub_margin = compute_static_sub_margin_y(&layout);
-    let last_margin_id = Id::new("cnx_last_sub_margin");
-    let prev_state = ui.data(|d| d.get_temp::<(u64, i64)>(last_margin_id));
-    if prev_state != Some((snapshot.token, target_sub_margin)) {
-        ui.data_mut(|d| d.insert_temp(last_margin_id, (snapshot.token, target_sub_margin)));
-        command_sender(PlayerCommand::SetSubMarginY { token: snapshot.token, margin_y: target_sub_margin });
+    let drop = subtitle_drop(overlay_alpha, state.prefers_reduced_motion);
+    if let Some(cmd) = subtitle_margin_change(ui, snapshot.token, compute_static_sub_margin_y(&layout), drop) {
+        command_sender(cmd);
     }
 
     let debug_id = Id::new("cnx_f12_debug");
@@ -710,7 +733,7 @@ pub fn show_cnx_player(
 
     let canvas_rect = Rect::from_min_max(layout.video.min, pos2(layout.video.right(), layout.seek_row.top() - 6.0));
     let canvas_resp = ui.allocate_rect(canvas_rect, Sense::click());
-    if canvas_resp.double_clicked() {
+    if cast_t > 0. { state.pending_canvas_click = None; } else if canvas_resp.double_clicked() {
         state.pending_canvas_click = None;
         state.is_fullscreen = !state.is_fullscreen;
         action.toggle_fullscreen = Some(state.is_fullscreen);
@@ -732,16 +755,18 @@ pub fn show_cnx_player(
 
     let mut panel_just_opened = false;
     if overlay_alpha > 0.01 {
+        let opacity = ui.opacity();
+        ui.multiply_opacity(overlay_alpha);
         let bot_scrim_h = if state.is_fullscreen { 200.0 } else { 160.0 };
-        draw_scrim_top(ui.painter(), layout.top_overlay, overlay_alpha);
+        draw_scrim_top(ui.painter(), layout.top_overlay, 1.0);
         draw_scrim_bottom(
             ui.painter(),
             Rect::from_min_size(pos2(layout.video.left(), layout.video.bottom() - bot_scrim_h), vec2(layout.video.width(), bot_scrim_h)),
-            overlay_alpha,
+            1.0,
         );
 
         let top_back_r = Rect::from_center_size(pos2(layout.video.left() + 34.0, layout.title_block.center().y), vec2(36.0, 36.0));
-        if cnx_icon_button(ui, Id::new("top_back_btn"), top_back_r, CnxIcon::Back, 18.0, false, true, overlay_alpha, "Back to Library (Esc)").clicked() {
+        if cnx_icon_button(ui, Id::new("top_back_btn"), top_back_r, CnxIcon::Back, 18.0, false, true, 1.0, "Back to Library (Esc)").clicked() {
             action.leave = true;
         }
 
@@ -750,7 +775,7 @@ pub fn show_cnx_player(
             ui.ctx(),
             &title_str,
             font_outfit_semibold(if state.is_fullscreen { 18.0 } else { 16.0 }),
-            Color32::from_white_alpha((242.0 * overlay_alpha) as u8),
+            Color32::from_white_alpha((242.0 * 1.0) as u8),
             layout.title_block.width(),
         );
         ui.painter().galley(layout.title_block.min, title_galley, TEXT_PRIMARY);
@@ -765,7 +790,7 @@ pub fn show_cnx_player(
             ui.ctx(),
             &sub_str,
             font_outfit_regular(12.0),
-            Color32::from_rgba_unmultiplied(TEXT_SECONDARY.r(), TEXT_SECONDARY.g(), TEXT_SECONDARY.b(), (255.0 * overlay_alpha) as u8),
+            Color32::from_rgba_unmultiplied(TEXT_SECONDARY.r(), TEXT_SECONDARY.g(), TEXT_SECONDARY.b(), (255.0 * 1.0) as u8),
             layout.title_block.width(),
         );
         ui.painter().galley(pos2(layout.title_block.left(), layout.title_block.top() + 24.0), sub_galley, TEXT_SECONDARY);
@@ -787,7 +812,13 @@ pub fn show_cnx_player(
         };
         for (idx, (ico, tip, act)) in top_icons.iter().enumerate() {
             let br = Rect::from_min_size(pos2(layout.top_pill.left() + 4.0 + idx as f32 * 38.0, layout.top_pill.top() + 4.0), vec2(34.0, 34.0));
-            let resp = cnx_icon_button(ui, Id::new(("top_ico", idx)), br, *ico, 18.0, *act, *act, overlay_alpha, tip);
+            let resp = if matches!(ico, CnxIcon::Cast) && cast_t > 0. {
+                let glyph = crate::cast_ui::cast_toggle(ui, br, 18., cast_t);
+                crate::cnx_kit::draw_cnx_icon(ui.painter(), glyph, *ico, Color32::WHITE.gamma_multiply(1. - cast_t), 1.8);
+                ui.allocate_rect(br, Sense::click()).on_hover_text("Close Cast")
+            } else {
+                cnx_icon_button(ui, Id::new(("top_ico", idx)), br, *ico, 18.0, *act, *act, 1.0, tip)
+            };
             if resp.clicked() {
                 match ico {
                     CnxIcon::Cast => action.open_cast_picker = true,
@@ -938,7 +969,7 @@ pub fn show_cnx_player(
         ui.painter().rect_filled(layout.left_pill, CornerRadius::same(14), PILL_BG);
         let vol_btn_r = Rect::from_center_size(pos2(layout.left_pill.left() + 23.0, ctrl_y), vec2(34.0, 34.0));
         let vol_ico = if snapshot.muted || snapshot.volume <= 0.1 { CnxIcon::Mute } else { CnxIcon::Volume };
-        if cnx_icon_button(ui, Id::new("ctrl_vol"), vol_btn_r, vol_ico, 18.0, false, false, overlay_alpha, "Mute (M)").clicked() {
+        if cnx_icon_button(ui, Id::new("ctrl_vol"), vol_btn_r, vol_ico, 18.0, false, false, 1.0, "Mute (M)").clicked() {
             command_sender(PlayerCommand::SetMute { token: snapshot.token, muted: !snapshot.muted });
         }
         if !layout.is_narrow {
@@ -964,7 +995,7 @@ pub fn show_cnx_player(
 
             let spd_r = Rect::from_center_size(pos2(layout.left_pill.right() - 21.0, ctrl_y), vec2(30.0, 30.0));
             ui.painter().rect_filled(spd_r, CornerRadius::same(8), SURFACE_RAISED);
-            if cnx_icon_button(ui, Id::new("ctrl_spd"), spd_r, CnxIcon::SpeedGauge, 16.0, state.panel == Some(PlayerPanel::Speed), false, overlay_alpha, "Playback speed").clicked() {
+            if cnx_icon_button(ui, Id::new("ctrl_spd"), spd_r, CnxIcon::SpeedGauge, 16.0, state.panel == Some(PlayerPanel::Speed), false, 1.0, "Playback speed").clicked() {
                 state.panel = if state.panel == Some(PlayerPanel::Speed) { None } else { Some(PlayerPanel::Speed) };
                 state.subtitles_popup_open = false;
                 panel_just_opened = true;
@@ -996,7 +1027,7 @@ pub fn show_cnx_player(
         if !layout.is_narrow { center_btns.push((135.0, CnxIcon::StopSquare, "Stop", 4u8)); }
         for (dx, ico, tip, kind) in center_btns {
             let br = Rect::from_center_size(pos2(cx + dx, ctrl_y), vec2(40.0, 40.0));
-            if cnx_icon_button(ui, Id::new(("ctr", kind)), br, ico, 22.0, false, true, overlay_alpha, tip).clicked() {
+            if cnx_icon_button(ui, Id::new(("ctr", kind)), br, ico, 22.0, false, true, 1.0, tip).clicked() {
                 match kind {
                     0 => command_sender(PlayerCommand::Prev { token: snapshot.token }),
                     1 => {
@@ -1042,7 +1073,7 @@ pub fn show_cnx_player(
             if *kind == 4 {
                 qual_anchor_rect = br;
             }
-            if cnx_icon_button(ui, Id::new(("rp", *kind)), br, *ico, 20.0, *act, *act, overlay_alpha, tip).clicked() {
+            if cnx_icon_button(ui, Id::new(("rp", *kind)), br, *ico, 20.0, *act, *act, 1.0, tip).clicked() {
                 match kind {
                     0 => {
                         state.panel = if state.panel == Some(PlayerPanel::Bookmarks) { None } else { Some(PlayerPanel::Bookmarks) };
@@ -1172,6 +1203,7 @@ pub fn show_cnx_player(
                 });
         }
         ui.data_mut(|d| d.insert_temp(qual_pop_id, qual_pop_open));
+        ui.set_opacity(opacity);
     }
 
     let selected_panel = active_player_panel(state);
@@ -3250,7 +3282,7 @@ mod tests {
     }
 
     #[test]
-    fn sub_margin_does_not_move_when_ui_hides_or_shows() {
+    fn sub_margin_glides_down_and_returns_with_controls() {
         let ctx = egui::Context::default();
         let tokens = crate::shell_tokens::ShellTokens::default();
         let snapshot = PlayerSnapshot {
@@ -3265,7 +3297,8 @@ mod tests {
         };
 
         let mut sent_margins = Vec::new();
-        for visible in [true, false, true, false] {
+        for frame in 0..60 {
+            let visible = !(5..32).contains(&frame);
             ui_state.overlays_visible = visible;
             ui_state.last_activity = if visible {
                 Instant::now()
@@ -3292,7 +3325,11 @@ mod tests {
             out.textures_delta.clear();
         }
 
-        assert_eq!(sent_margins, vec![106], "sub margin must stay fixed regardless of UI visibility");
+        assert_eq!(sent_margins.first(), Some(&106));
+        assert_eq!(sent_margins.iter().min(), Some(&94));
+        assert_eq!(sent_margins.last(), Some(&106));
+        assert!(sent_margins.iter().any(|v| (95..106).contains(v)));
+        assert_eq!(subtitle_drop(0., true), 0.);
     }
 
     #[test]

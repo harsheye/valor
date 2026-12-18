@@ -473,6 +473,14 @@ pub(crate) fn render_named_poster_card(
     }
 }
 
+fn file_actions(path: &str) -> [(&'static str, &'static str, ShellAction); 3] {
+    [
+        ("pencil-simple", "Rename…", ShellAction::RenameFile(path.into())),
+        ("folder-open", "Move to…", ShellAction::MoveFile(path.into())),
+        ("trash", "Delete…", ShellAction::DeleteFile(path.into())),
+    ]
+}
+
 pub(crate) fn attach_media_context_menu(
     resp: &egui::Response,
     file_path: &str,
@@ -480,10 +488,23 @@ pub(crate) fn attach_media_context_menu(
     selected_media_info: &mut Option<String>,
     action: &mut ShellAction,
 ) {
+    attach_file_menu(resp, file_path, fingerprint, selected_media_info, action, false);
+}
+
+pub(crate) fn attach_file_menu(
+    resp: &egui::Response,
+    file_path: &str,
+    fingerprint: &str,
+    selected_media_info: &mut Option<String>,
+    action: &mut ShellAction,
+    this_pc: bool,
+) {
     let palette = crate::ui_kit::palette(&resp.ctx);
     let frame = egui::Frame::popup(&resp.ctx.global_style()).fill(palette.card)
         .stroke(Stroke::new(1., palette.line)).corner_radius(11).inner_margin(5);
     egui::Popup::context_menu(resp).frame(frame).show(|ui| {
+        let t = crate::motion::popup(ui, resp.id.with("menu_reveal"), crate::motion::reduced(ui.ctx()));
+        crate::motion::dropdown(ui, Vec2::new(300., 460.), t);
         ui.set_width(192.);
         ui.spacing_mut().item_spacing.y = 2.;
         let entry = |ui: &mut Ui, icon, label: &str| {
@@ -526,6 +547,15 @@ pub(crate) fn attach_media_context_menu(
             *action = ShellAction::OpenWithApp(std::path::PathBuf::from(file_path));
             ui.close();
         }
+        if this_pc && std::path::Path::new(file_path).is_absolute() {
+            ui.separator();
+            for (icon, label, op) in file_actions(file_path) {
+                if entry(ui, icon, label) {
+                    *action = op;
+                    ui.close();
+                }
+            }
+        }
         if entry(ui, "folder-open", "Show in Explorer") {
             *action = ShellAction::OpenInExplorer(std::path::PathBuf::from(file_path));
             ui.close();
@@ -567,6 +597,7 @@ pub(crate) fn render_card_options_popover(
     anchor_id: egui::Id,
     dots_rect: Rect,
     dots_clicked: bool,
+    this_pc: bool,
     key: &str,
     title: &str,
     meta_line: &str,
@@ -580,17 +611,20 @@ pub(crate) fn render_card_options_popover(
     if open_fp.as_deref() != Some(key) {
         return;
     }
+    let menu_t = crate::motion::popup(ui, menu_id.with(key), state.settings_reduce_motion);
     let a_rect: Rect = ui.data(|d| d.get_temp(anchor_id)).unwrap_or(dots_rect);
     let pop_w = 276.0;
     let screen = ui.ctx().content_rect();
     let pop_x = (a_rect.right() - pop_w).clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0));
     let is_remote = file_path.starts_with("http://") || file_path.starts_with("https://");
-    let pop_y = (a_rect.bottom() + 6.0).min((screen.bottom() - if is_remote { 290.0 } else { 320.0 }).max(8.0));
+    let manage = this_pc && std::path::Path::new(file_path).is_absolute();
+    let pop_y = (a_rect.bottom() + 6.0).min((screen.bottom() - if is_remote { 290.0 } else if manage { 410.0 } else { 320.0 }).max(8.0));
     let pop_pos = egui::pos2(pop_x, pop_y);
     let pop_area = egui::Area::new(ui.scope_id().with(("card_more_area", key)))
         .order(egui::Order::Foreground)
         .fixed_pos(pop_pos)
         .show(ui.ctx(), |ui| {
+            crate::motion::dropdown(ui, Vec2::new(pop_w,410.), menu_t);
             Frame::new()
                 .fill(tokens.window_bg)
                 .stroke(Stroke::new(1.0, tokens.divider))
@@ -699,6 +733,11 @@ pub(crate) fn render_card_options_popover(
                     rows.push((8, "Share to Network…"));
                     }
         if !is_remote { rows.push((6, "Show in Explorer")); }
+                    if manage {
+                        for (idx, (_, label, _)) in file_actions(file_path).into_iter().enumerate() {
+                            rows.push((10 + idx as u8, label));
+                        }
+                    }
                     for (act_id, lbl) in rows {
                         let (rr, r_resp) = ui.allocate_exact_size(Vec2::new(pop_w - 28.0, 28.0), Sense::click());
                         if r_resp.hovered() {
@@ -714,6 +753,7 @@ pub(crate) fn render_card_options_popover(
                         );
                         if r_resp.clicked() {
                             match act_id {
+                                10..=12 => *action = file_actions(file_path).into_iter().nth((act_id - 10) as usize).unwrap().2,
                                 0 => *action = ShellAction::PlayMedia(std::path::PathBuf::from(file_path)),
                                 1 => *action = ShellAction::CastMedia(std::path::PathBuf::from(file_path)),
                                 2 => *action = ShellAction::EnqueueMedia(vec![std::path::PathBuf::from(file_path)]),
@@ -760,13 +800,13 @@ pub(crate) fn render_unified_media_card(
     let mut response = ui.interact(
         if state.settings.skin_id.eq_ignore_ascii_case("netflix") { thumb_rect } else { card_rect },
         ui.scope_id().with((scope_salt, "card", card.file_path)),
-        Sense::click(),
+        if scope_salt == "this_pc" { Sense::click_and_drag() } else { Sense::click() },
     );
     let netflix=state.settings.skin_id.eq_ignore_ascii_case("netflix");
     if netflix && scope_salt=="lib_movie" && !state.select_mode {
         if let Some(m) = state.library_cache.path_index.get(card.file_path).and_then(|&idx| state.library_cache.active_items.get(idx)) {
             attach_media_context_menu(&response,card.file_path,card.fingerprint,&mut state.selected_media_info,action);
-            if crate::showcase::resume(ui,state,textures,m,None,card.title,thumb_rect,&response,card.resume_pos_secs.unwrap_or_default(),card.duration_secs,action){
+            if crate::showcase::resume(ui,state,textures,m,m.series_id.as_deref(),card.title,thumb_rect,&response,card.resume_pos_secs.unwrap_or_default(),card.duration_secs,action){
                 if state.library_tab == LibraryTab::Movies {
                     ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("library_movie"), m.fingerprint.clone()));
                 } else { *action=ShellAction::PlayMedia(m.file_path.clone().into()); }
@@ -774,6 +814,7 @@ pub(crate) fn render_unified_media_card(
             return;
         }
     }
+    let thumb_rect = crate::motion::reveal(ui, thumb_rect);
     let gallery = matches!(scope_salt, "this_pc" | "videos" | "river");
     if let Some(tip)=card.tooltip.as_ref().filter(|_|gallery || !netflix){
         response = response.on_hover_text(tip);
@@ -806,6 +847,7 @@ pub(crate) fn render_unified_media_card(
         .as_ref()
         .and_then(|p| textures.get_or_request(ui.ctx(), &texture_key, Some(p)))
     {
+        if response.clicked() { crate::motion::origin(ui.ctx(), thumb_rect, Some(tex)); }
         ui.painter().rect_filled(thumb_rect, tile_radius, tokens.content_surface);
         let turn = if gallery {
             state.video_metadata.read().get(card.file_path).map_or(0, |m| m.rotate)
@@ -814,6 +856,12 @@ pub(crate) fn render_unified_media_card(
             crate::video_grid::paint_thumbnail(ui, tex, thumb_rect, turn);
         } else {
             crate::design_tokens::paint_cover_image(ui, tex, thumb_rect, tile_radius);
+        }
+        if netflix && details.is_some() {
+            let background = tex.clone();
+            let info = crate::title_art::info(state, card.fingerprint, None);
+            let logo = crate::title_art::logo(ui.ctx(), state, textures, info);
+            crate::title_art::paint(ui.painter(), thumb_rect, Some(&background), logo.as_ref(), "", 12.);
         }
         if let Some(p) = card.progress {
             if p > 0.0 {
@@ -844,6 +892,8 @@ pub(crate) fn render_unified_media_card(
                 crate::ui_kit::contrast_on_accent(tokens.accent),
             );
         }
+    } else if (thumb.is_some() && textures.pending()) || (card.is_remote && state.network_syncing_all) {
+        crate::motion::skeleton(ui, thumb_rect, state.settings_reduce_motion);
     } else {
         render_named_poster_card(
             ui,
@@ -930,15 +980,19 @@ pub(crate) fn render_unified_media_card(
         );
     }
 
-    attach_media_context_menu(
+    attach_file_menu(
         &response,
         card.file_path,
         card.fingerprint,
         &mut state.selected_media_info,
         action,
+        scope_salt == "this_pc",
     );
 
-    if response.clicked() {
+    let handled = scope_salt == "this_pc" && crate::pc_selection::interact(
+        ui, &response, state, card.id, card.file_path, tokens.accent,
+    );
+    if response.clicked() && !handled {
         if state.select_mode {
             if selected {
                 state.selected_media.remove(card.id);
@@ -1051,6 +1105,7 @@ pub(crate) fn render_unified_media_card(
         anchor_id,
         dots_rect,
         dots_clicked,
+        scope_salt == "this_pc",
         key,
         card.title,
         &metadata,
@@ -2235,7 +2290,12 @@ pub fn render_library(
                         }
                         ui.add_space(14.);
                         let title = info.map(|i|i.name.as_str()).filter(|t|!t.is_empty()).unwrap_or(&movie.title);
-                        ui.label(RichText::new(title).size((width*0.036).clamp(26.,42.)).color(tokens.text_primary));
+                        if let Some(logo) = crate::title_art::logo(ui.ctx(), state, textures, info) {
+                            ui.add(egui::Image::new(egui::load::SizedTexture::from_handle(&logo))
+                                .max_size(Vec2::new(ui.available_width().min(320.), 80.))).on_hover_text(title);
+                        } else {
+                            ui.label(RichText::new(title).size((width*0.036).clamp(26.,42.)).color(tokens.text_primary));
+                        }
                         ui.add_space(12.);
                         let mut tags = vec![];
                         if let Some(i) = info {
@@ -4345,7 +4405,13 @@ fn render_series_detail_page(
                                     let path=still(ui,detail.and_then(|d|d.still_path.as_deref()))
                                         .or_else(||ep.and_then(|e|thumbnail_path(&e.fingerprint)));
                                     if let Some(t)=path.as_ref().and_then(|p|textures.get_or_request(ui.ctx(),&p.to_string_lossy(),Some(p))) {
-                                        paint_cover_image(ui,t,r,CornerRadius::same(12));
+                                        if resp.clicked() { crate::motion::origin(ui.ctx(), r, Some(t)); }
+                                        paint_cover_image(ui,t,crate::motion::reveal(ui,r),CornerRadius::same(12));
+                                        if netflix {
+                                            let still = t.clone();
+                                            let logo = crate::title_art::logo(ui.ctx(), state, textures, tmdb_info.as_ref());
+                                            crate::title_art::paint(ui.painter(), r, Some(&still), logo.as_ref(), "", 0.);
+                                        }
                                     } else {
                                         ui.painter().text(r.center(),Align2::CENTER_CENTER,format!("Episode {n}"),FontId::proportional(16.),colors::TEXT);
                                     }

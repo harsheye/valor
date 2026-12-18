@@ -61,6 +61,8 @@ fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, label: &str, current: T, options: 
                     .map_or("Choose…", |o| o.1),
             )
             .show_ui(ui, |ui| {
+                let t = crate::motion::popup(ui, ui.id().with(label), crate::motion::reduced(ui.ctx()));
+                crate::motion::dropdown(ui, egui::vec2(width, (options.len() as f32 * 40.).min(252.)), t);
                 ui.set_min_width((width - 16.).max(1.));
                 for &(v, name) in options {
                     ui.selectable_value(&mut value, v, name);

@@ -109,6 +109,7 @@ impl HeroPreviewService {
             init.set_option("keep-open", "yes")?;
             init.set_option("aid", "auto")?;
             init.set_option("mute", "yes")?;
+            init.set_option("volume", 50.0_f64)?;
             init.set_option("sub-auto", "no")?;
             init.set_option("sid", "no")?;
             init.set_option("hwdec", "auto-safe")?;
@@ -139,6 +140,11 @@ impl HeroPreviewService {
             core: Arc::clone(&core),
         };
         Self { core, bridge }
+    }
+
+    /// Call on the GL thread before the window is destroyed.
+    pub fn shutdown(&self) {
+        self.core.lock().shutdown();
     }
 
     pub fn bridge(&self) -> PreviewBridge {
@@ -369,6 +375,14 @@ impl PreviewBridge {
 
 impl Drop for PreviewCore {
     fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl PreviewCore {
+    fn shutdown(&mut self) {
+        self.active = None;
+        self.ready = false;
         if let Some(context) = self.render_context.take() {
             unsafe { mpv_sys::mpv_render_context_free(context.as_ptr()) };
         }
@@ -390,6 +404,7 @@ mod tests {
             let core = preview.core.lock();
             let mpv = core.mpv.as_ref().expect("preview mpv initialized");
             assert_eq!(mpv.get_property::<bool>("mute").unwrap(), muted);
+            assert_eq!(mpv.get_property::<f64>("volume").unwrap(), 50.0);
             assert_eq!(mpv.get_property::<String>("aid").unwrap(), "auto");
         }
     }

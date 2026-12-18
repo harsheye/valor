@@ -603,6 +603,7 @@ pub struct ShellState {
     pub search_focused: bool,
     pub request_search_focus: bool,
     pub select_mode: bool,
+    pub pc_anchor: Option<String>,
     pub selected_media: HashSet<String>,
     pub history_search: String,
     pub history_filter: crate::view_models::HistoryFilterPill,
@@ -622,9 +623,12 @@ pub struct ShellState {
     pub library_sort: crate::view_models::SortOption,
     pub series_tiles: bool,
     pub library_view: crate::view_models::ViewMode,
+    /// Unwatched library arrivals, restored from import dates and playback history.
+    pub discovered_media: HashSet<String>,
     pub selected_series: Option<String>,
     pub selected_series_season: Option<u32>,
     pub series_reminders: HashSet<String>,
+    pub movie_logos: Option<std::sync::mpsc::SyncSender<(u64, egui::Context)>>,
     pub tmdb_library_details: std::collections::HashMap<String, TmdbSeriesInfo>,
     pub tmdb_series_cache: std::collections::HashMap<String, TmdbSeriesInfo>,
     /// Manual TMDB matches by fingerprint (DB `metadata_overrides`),
@@ -939,6 +943,7 @@ impl ShellState {
             search_focused: false,
             request_search_focus: false,
             select_mode: false,
+            pc_anchor: None,
             selected_media: HashSet::new(),
             history_search: String::new(),
             history_filter: crate::view_models::HistoryFilterPill::All,
@@ -958,9 +963,11 @@ impl ShellState {
             library_sort: crate::view_models::SortOption::DateAddedDesc,
             series_tiles: false,
             library_view: initial_lib_view,
+            discovered_media: HashSet::new(),
             selected_series: None,
             selected_series_season: None,
             series_reminders: HashSet::new(),
+            movie_logos: None,
             tmdb_library_details: Default::default(),
             tmdb_series_cache: std::collections::HashMap::new(),
             tmdb_overrides: std::collections::HashMap::new(),
@@ -1563,11 +1570,11 @@ impl ShellState {
             if !matches!(self.cast_snapshot.stage, Idle | Playing | Paused | Error) {
                 self.cast_actions.push(crate::cast_ui::CastUiAction::Disconnect);
             }
+        } else if self.exclude_modal_root.take().is_some() {
+            self.exclude_modal_current = None;
         } else if self.settings_modal_open {
             // Settings owns its nested confirmation and shortcuts dialogs.
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_dismiss_top"), true));
-        } else if self.exclude_modal_root.take().is_some() {
-            self.exclude_modal_current = None;
         } else if self.theme_modal_open {
             self.theme_modal_open = false;
         } else if self.scan_modal_open {

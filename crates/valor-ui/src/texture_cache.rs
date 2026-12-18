@@ -16,6 +16,7 @@ const UPLOAD_BUDGET: Duration = Duration::from_millis(3);
 #[derive(Clone, Copy)]
 pub(crate) struct AmbientPalette {
     pub mean: [u8; 3],
+    pub title: crate::title_art::Analysis,
     pub corners: [[f32; 3]; 4],
 }
 
@@ -47,7 +48,7 @@ impl AmbientPalette {
             let gain = (150. / peak.max(1.)).clamp(0.5, 4.);
             rgb.map(|c| ((c + (c - gray) * 0.65) * gain).clamp(0., 185.))
         });
-        Self { mean: mean.map(|v| (v / 256) as u8), corners }
+        Self { title: crate::title_art::Analysis::sample(img), mean: mean.map(|v| (v / 256) as u8), corners }
     }
 }
 
@@ -322,6 +323,11 @@ impl LruTextureCache {
     ) -> Option<&TextureHandle> {
         let pb = path.to_path_buf();
         self.get_or_request(ctx, fingerprint, Some(&pb))
+    }
+
+    pub(crate) fn pending(&self) -> bool {
+        let state = self.loader.state.lock();
+        !state.queue.is_empty() || !state.in_flight.is_empty()
     }
 
     pub fn loaded_gpu_count(&self) -> usize {

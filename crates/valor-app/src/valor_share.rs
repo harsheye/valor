@@ -1,3 +1,5 @@
+#[path = "share_progress.rs"]
+mod progress;
 #[path = "share_runtime.rs"]
 mod runtime;
 #[path = "share_changes.rs"]
@@ -1445,6 +1447,11 @@ fn handle_http_client(
 
     let now_unix = chrono::Utc::now().timestamp();
 
+    if method == "POST" && path_only == "/api/valor/progress" {
+        progress::handle(&mut stream, &snapshot, &headers, &body, now_unix);
+        return;
+    }
+
     if method == "GET" && path_only == "/api/valor/changes" {
         changes::subscribe(stream, &snapshot, changes_tx, &headers, &query, now_unix);
         return;
@@ -1962,7 +1969,9 @@ fn handle_http_client(
                 .and_then(|s| s.parse::<u32>().ok()).filter(|h| matches!(h, 360 | 480 | 720 | 1080) || Some(*h) == src_height);
             let target = explicit.or_else(|| resolve_transcode_height(quality, None, bw_kbps))
                 .map(|h| if share_cfg.max_stream_height > 0 { h.min(share_cfg.max_stream_height) } else { h })
-                .filter(|h| src_height.filter(|src| *src > 0).is_none_or(|src| *h < src));
+                // AVPlayer may need a codec change even without downscaling.
+                .and_then(|h| share_rendition(h, src_height,
+                    quality == "auto" && query.get("client").is_some_and(|c| c == "avplayer")));
             if let Some(target_h) = target {
                 let mut share_cfg = share_cfg;
                 if quality.eq_ignore_ascii_case("auto") {
@@ -2517,6 +2526,13 @@ pub fn stamp_hls_start_offset(playlist: &[u8], begin_secs: f64) -> String {
     let mut body = out.join("\n");
     body.push('\n');
     body
+}
+
+fn share_rendition(request: u32, source: Option<u32>, avplayer: bool) -> Option<u32> {
+    match source.filter(|&h| h > 0) {
+        Some(h) if request >= h => avplayer.then_some(h),
+        _ => Some(request),
+    }
 }
 
 pub fn resolve_transcode_height(
@@ -3554,6 +3570,57 @@ pub(crate) mod tests {
             ..Default::default()
         }
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires swiftc, AVFoundation and FFmpeg"]
+    fn avplayer_loopback() {
+        use std::process::Command;
+        let tmp = tempfile::tempdir().unwrap();
+        let movie = tmp.path().join("test.mp4");
+        let binary = tmp.path().join("swift-play");
+        assert!(Command::new("swiftc")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mobile/ios"))
+            .args(["Sources/ShareClient.swift", "Sources/Media.swift", "Sources/History.swift", "Sources/Offline.swift", "Tests/Stream.swift", "-o"])
+            .arg(&binary).status().unwrap().success());
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=640x360:rate=24", "-t", "8", "-c:v", "libx264",
+            "-preset", "ultrafast", "-g", "48", "-movflags", "+faststart"])
+            .arg(&movie).status().unwrap().success());
+        let cfg = test_settings();
+        let mut item = mk_item(&generate_random_hex(16), movie.to_str().unwrap());
+        item.height = Some(360);
+        item.duration = 8.0;
+        let mut manager = ValorShareManager::new();
+        manager.update_data(&cfg, &[item], &HashMap::new());
+        assert!(Command::new(binary).arg(cfg.port.to_string()).status().unwrap().success());
+        assert!(!manager.snapshot.read().hls_sessions.lock().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires swiftc, AVFoundation and FFmpeg"]
+    fn music_deck_loopback() {
+        use std::process::Command;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("music-smoke");
+        assert!(Command::new("swiftc")
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mobile/ios"))
+            .args(["Sources/ShareClient.swift", "Sources/Media.swift", "Sources/MusicDeck.swift",
+                "Sources/Offline.swift", "Tests/Music.swift", "-o"])
+            .arg(&binary).status().unwrap().success());
+        let mut tracks = Vec::new();
+        for name in ["first.wav", "second.m4a", "third.ogg"] {
+            let file = dir.path().join(name);
+            assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i",
+                "anullsrc=r=44100:cl=stereo", "-t", "2"]).arg(&file).status().unwrap().success());
+            tracks.push(mk_item(&generate_random_hex(16), file.to_str().unwrap()));
+        }
+        let cfg = test_settings();
+        let mut manager = ValorShareManager::new();
+        manager.update_data(&cfg, &tracks, &HashMap::new());
+        assert!(Command::new(binary).arg(cfg.port.to_string()).status().unwrap().success());
+    }
+
     #[test]
     fn auto_caps_respect_server_and_source() {
         assert_eq!(auto_video_cap(360, 0), 1);
@@ -4304,6 +4371,21 @@ pub(crate) mod tests {
         mgr.update_data(&settings, &[item], &HashMap::new());
         std::thread::sleep(Duration::from_millis(80));
 
+        // Opt in to exercising the iPhone wire client against this live fixture.
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("VALOR_TEST_SWIFT").is_some() {
+            let dir = tempfile::tempdir().unwrap();
+            let binary = dir.path().join("valor-share-smoke");
+            let build = std::process::Command::new("swiftc")
+                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mobile/ios"))
+                .args(["Sources/ShareClient.swift", "Sources/Media.swift", "Tests/Smoke.swift", "-o"])
+                .arg(&binary)
+                .status()
+                .unwrap();
+            assert!(build.success());
+            assert!(std::process::Command::new(binary).status().unwrap().success());
+        }
+
         let mut s_hs = TcpStream::connect(("127.0.0.1", port)).unwrap();
         s_hs.write_all(b"GET /api/valor/handshake HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
         let mut hs_resp = String::new();
@@ -4375,6 +4457,9 @@ pub(crate) mod tests {
 
     #[test]
     fn transcode_height_caps_at_original_and_adapts_to_bandwidth() {
+        assert_eq!(share_rendition(720, Some(480), true), Some(480));
+        assert_eq!(share_rendition(720, Some(720), false), None);
+        assert_eq!(share_rendition(720, Some(1080), true), Some(720));
         assert_eq!(resolve_transcode_height("original", Some(720), None), None);
         assert_eq!(resolve_transcode_height("1080p", Some(720), None), None);
         assert_eq!(resolve_transcode_height("720p", Some(720), None), None);

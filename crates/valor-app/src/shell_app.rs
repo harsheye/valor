@@ -1,11 +1,14 @@
 //! Runs the library shell while the playback implementation is being replaced.
 
+mod arrivals;
+mod file_ops;
 mod permissions;
 mod segments;
 mod mounts;
 pub(crate) mod offline;
 mod clipboard;
 mod music;
+mod sound;
 mod lan;
 mod episodes;
 
@@ -135,6 +138,7 @@ pub struct ValorShellApp {
     sessions: Vec<WatchSession>,
     positions: HashMap<String, PlaybackPosition>,
     folders: Vec<PathBuf>,
+    file_op: Option<file_ops::Dialog>,
     pending_remove: Option<PathBuf>,
     matcher: Option<TmdbPicker>,
     last_detail_request: Option<(String, std::time::Instant)>,
@@ -149,6 +153,7 @@ pub struct ValorShellApp {
     hero_preview: valor_player::HeroPreviewService,
     hero_preview_error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     player_ui: PlayerUiState,
+    sound: sound::SoundPreferences,
     player_error: Option<String>,
     player_render_error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     scan_tx: Sender<ScanUiEvent>,
@@ -245,7 +250,7 @@ impl valor_ui::hero_preview::HeroPreviewSource for AppHeroPreviewSource<'_> {
         if !self.gate.update(ui, rect, path) { return None; }
         self.request = Some((path.to_owned(), start));
         let bridge = self.bridge.clone();
-        Some(video_surface(rect, self.error.clone(), None, self.radius,
+        Some(video_surface(rect, self.error.clone(), None, self.radius, None,
             move |fbo, w, h, _| bridge.render_frame(fbo, w, h)))
     }
 }
@@ -257,6 +262,7 @@ fn video_surface(
     callback_error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     token: Option<u64>,
     radius: f32,
+    destination: Option<egui::Rect>,
     render: impl Fn(i32, i32, i32, bool) -> Result<bool, String> + Send + Sync + 'static,
 ) -> egui::Shape {
         let video_callback = egui_glow::CallbackFn::new(move |info, painter| {
@@ -386,7 +392,16 @@ fn video_surface(
                         gl.blit_framebuffer(x,y,w-x,end,left+x,bottom+y,left+w-x,bottom+end,
                             glow::COLOR_BUFFER_BIT,glow::NEAREST);
                     };
-                    copy(0,radius,h-radius);
+                    // Keep the mpv FBO at its final resolution throughout the expansion.
+                    if let Some(target) = destination {
+                        let px = |v: f32| (v * info.pixels_per_point).round() as i32;
+                        gl.blit_framebuffer(0, 0, w, h,
+                            left + px(target.left() - rect.left()), bottom + px(rect.bottom() - target.bottom()),
+                            left + px(target.right() - rect.left()), bottom + px(rect.bottom() - target.top()),
+                            glow::COLOR_BUFFER_BIT, glow::LINEAR);
+                    } else {
+                        copy(0,radius,h-radius);
+                    }
                     // Adjacent scanlines with the same inset share a single blit.
                     let mut start = 0;
                     let mut inset = radius;
@@ -629,6 +644,7 @@ impl ValorShellApp {
             sessions,
             positions,
             folders,
+            file_op: None,
             pending_remove: None,
             matcher: None,
             last_detail_request: None,
@@ -642,6 +658,7 @@ impl ValorShellApp {
             hero_preview: valor_player::HeroPreviewService::spawn(),
             hero_preview_error: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             player_ui: PlayerUiState::default(),
+            sound: Default::default(),
             player_error: None,
             player_render_error: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             scan_tx,
@@ -734,8 +751,10 @@ impl ValorShellApp {
             }
         }
         app.link_library_episodes();
+        app.state.discovered_media = arrivals::pending(&app.db, &app.items);
         app.last_token_setting = app.state.settings.tmdb_api_key.clone();
         app.refresh_matches(app.items.clone());
+        app.sound.restore(&app.player, &mut app.player_ui, &app.state.settings);
         app
     }
 
@@ -838,11 +857,7 @@ impl ValorShellApp {
         maybe_queue_remote_head(url, &mut self.remote_name_cache, &self.remote_name_tx);
     }
 
-    /// Ask the app to actually quit: stop foreground playback, share/watchers off the UI thread
-    /// (player shutdown takes the same core lock the render callback
-    /// holds — calling it inline on the UI thread can deadlock the whole
-    /// process), then close the window with `quit_requested` already set so
-    /// the run-in-background intercept cannot swallow the close.
+    /// The player stays on the window thread until eframe calls on_exit.
     fn request_quit(&mut self, ctx: &egui::Context) {
         if self.quit_requested {
             return;
@@ -855,13 +870,6 @@ impl ValorShellApp {
         self.tray_show_id = None;
         self.tray_quit_id = None;
         let _ = self.state.settings.save();
-        let mut player = std::mem::replace(
-            &mut self.player,
-            valor_player::PlayerService::spawn(None),
-        );
-        std::thread::spawn(move || {
-            player.shutdown(std::time::Duration::from_millis(300));
-        });
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         ctx.request_repaint();
     }
@@ -1078,6 +1086,20 @@ impl ValorShellApp {
         }
         let snapshot = self.player.snapshot().read().clone();
         let video_active = snapshot.state != PlaybackState::Idle || self.opening_media.is_some();
+        // Let the explorer resolve the actual folder under the pointer.
+        let explorer = self.state.selected_folder.is_some()
+            || (self.state.selected_nav == NavItem::Library
+                && (self.state.library_subview == valor_ui::shell_state::LibrarySubView::Folders
+                    || ctx.data(|d| d.get_temp(egui::Id::new("valor_this_pc_main_view")).unwrap_or(false))));
+        if !video_active && explorer {
+            if self.state.settings_modal_open || self.state.exclude_modal_root.is_some()
+                || self.state.cast_modal_open || self.file_op.is_some() || self.state.share_modal.is_some()
+                || self.pending_remove.is_some() || self.state.selected_media_info.is_some()
+                || self.state.add_to_playlist_target.is_some() || self.file_dialog.is_some() {
+                ctx.input_mut(|i| {i.raw.dropped_files.clear(); i.raw.hovered_files.clear();});
+            }
+            return;
+        }
         // The playlist editor owns video drops while it is visible.
         let playlist = !video_active
             && self.state.selected_playlist_id.is_some()
@@ -1682,6 +1704,9 @@ impl ValorShellApp {
                 self.resume_save_state.last_key = Some(save_key);
                 self.resume_save_state.last_saved_at = std::time::Instant::now();
                 self.resume_save_state.last_pos = position_secs;
+                if position.completed {
+                    self.state.discovered_media.remove(&fingerprint);
+                }
                 self.positions.insert(fingerprint.clone(), position);
                 // Existing positions can change the series target without changing the map length.
                 self.state.bump_data_revision();
@@ -1697,7 +1722,7 @@ impl ValorShellApp {
         let Some(root) = self
             .folders
             .iter()
-            .filter(|root| path_is_within(&path, root))
+            .filter(|root| path != **root && valor_core::path_utils::directory_in_root(&path, root))
             .max_by_key(|root| root.components().count())
             .cloned()
         else {
@@ -1814,6 +1839,7 @@ impl ValorShellApp {
             self.db.get_all_metadata_overrides().unwrap_or_default();
         let previous: std::collections::HashSet<_> =
             self.items.iter().map(|i| i.fingerprint.clone()).collect();
+        self.state.discovered_media = arrivals::pending(&self.db, &items);
         self.items = items;
         if let Ok(telemetry) = self.db.get_all_media_telemetry() {
             for (fp, row) in telemetry {
@@ -2015,7 +2041,15 @@ impl ValorShellApp {
                             );
                         }
                         Err(error) => {
-                            self.state.status_toast=Some((format!("{error} · Settings → Permissions"),std::time::Instant::now()));
+                            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                            let message = if error.starts_with("Folder unavailable.") {
+                                format!("“{name}” is unavailable.\nReconnect the drive or check this path.\n{}", path.display())
+                            } else if error.starts_with("Folder access denied.") {
+                                format!("Access denied for “{name}”.\nReview folder access in Settings → Permissions, then retry.\n{}", path.display())
+                            } else {
+                                format!("Couldn’t scan “{name}”.\n{error}\n{}", path.display())
+                            };
+                            self.state.status_toast = Some((message, std::time::Instant::now()));
                             self.state
                                 .scan_status
                                 .insert(path, format!("Scan failed: {error}"));
@@ -2379,6 +2413,31 @@ impl ValorShellApp {
 }
 
 impl eframe::App for ValorShellApp {
+    fn on_exit(&mut self, _gl: Option<&egui_glow::glow::Context>) {
+        // mpv_render_context_free deletes GL objects. Both renderers must be
+        // released here while eframe still owns the current graphics context.
+        self.sound.flush(&self.state.settings);
+        self.hero_preview.shutdown();
+        self.player.shutdown(std::time::Duration::from_millis(300));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if raw.hovered_files.is_empty() && raw.dropped_files.is_empty() { return; }
+        unsafe extern "C" {
+            fn valor_finder_position(x: *mut f64, y: *mut f64) -> bool;
+        }
+        let (mut x, mut y) = (0., 0.);
+        // AppKit runs on the UI thread. Both outputs are valid for this call.
+        if unsafe { valor_finder_position(&mut x, &mut y) } {
+            let pos = egui::pos2(x as f32, y as f32) / ctx.zoom_factor();
+            raw.events.push(egui::Event::PointerMoved(pos));
+        }
+        if !raw.hovered_files.is_empty() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
+    }
+
     // eframe skips ui() for hidden windows. Keep tray actions, discovery,
     // catalog changes and peer polling on the same scheduled logic loop.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2396,6 +2455,7 @@ impl eframe::App for ValorShellApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.quit_requested { return; }
+        self.sound.update(ui.ctx(), &self.player, &self.state.settings);
         self.handle_media_input(ui.ctx());
         ui.ctx().all_styles_mut(|s| {
             s.interaction.tooltip_delay = 31_536_000.;
@@ -2820,6 +2880,7 @@ impl eframe::App for ValorShellApp {
         if self.last_token_setting != self.state.settings.tmdb_api_key {
             self.last_token_setting = self.state.settings.tmdb_api_key.clone();
             self.tmdb_token = load_tmdb_token(&self.last_token_setting);
+            self.state.movie_logos = None;
             self.last_detail_request = None;
             self.state.tmdb_pending.clear();
             self.state.tmdb_attempted_at.clear();
@@ -3008,6 +3069,8 @@ impl eframe::App for ValorShellApp {
         let watching = snapshot.state == PlaybackState::Playing ||
             (matches!(snapshot.state, PlaybackState::Seeking | PlaybackState::Buffering) &&
              self.playback_power.mode() == crate::power::WakeMode::DisplayAndSystem);
+        let expansion = valor_ui::motion::player(ui, snapshot.state != PlaybackState::Idle || self.opening_media.is_some(),
+            self.state.settings_reduce_motion);
         self.music.tick(&ctx, snapshot.state != PlaybackState::Idle || self.opening_media.is_some());
         self.playback_power.update(watching || self.music.playing(), watching);
         let peer_index = snapshot.path.as_deref().and_then(|p| p.to_str())
@@ -3297,7 +3360,7 @@ impl eframe::App for ValorShellApp {
             let mut player_ui = ui.new_child(egui::UiBuilder::new().max_rect(player_rect));
             let bridge = self.player.render_bridge();
             let callback_error = std::sync::Arc::clone(&self.player_render_error);
-            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0.,
+            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., expansion,
                 move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached));
             let player = &self.player;
             // Prefer the player core's friendly message (set with retry
@@ -3308,10 +3371,14 @@ impl eframe::App for ValorShellApp {
                 .or_else(|| self.player_error.clone());
             let player_error = &mut self.player_error;
             self.player_ui.scrub_preview_texture = None;
+            let mut audio_changes = Vec::new();
             let mut send = |command: PlayerCommand| {
+                let audio = sound::preference_change(&command);
                 if let Err(error) = player.send(command) {
                     tracing::error!("Player command failed: {error}");
                     *player_error = Some(error);
+                } else if let Some(change) = audio {
+                    audio_changes.push(change);
                 }
             };
             self.player_ui.auto_next = self.state.settings.auto_next;
@@ -3447,6 +3514,7 @@ impl eframe::App for ValorShellApp {
                 let key = if fingerprint.is_empty() { &ep.id } else { fingerprint };
                 self.textures.get_or_request(&ctx, key, path.as_ref()).map(|tex| tex.id())
             };
+            valor_ui::cast_ui::begin_player_cast(&ctx, &mut self.state);
             let mut action = valor_ui::player_ui::show_with_artwork(
                 &mut player_ui,
                 &snapshot,
@@ -3458,6 +3526,10 @@ impl eframe::App for ValorShellApp {
                 &mut send,
                 Some(&mut artwork),
             );
+            for change in audio_changes {
+                self.sound.remember(change, &self.player_ui, &mut self.state.settings);
+                ctx.request_repaint();
+            }
             if waiting && !self.state.cast_modal_open && player_error_display.is_none() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
                 if cancel_wait {action.leave=true;}
@@ -3473,20 +3545,17 @@ impl eframe::App for ValorShellApp {
                 self.player_error = None;
             }
             if action.open_cast_picker {
-                self.state.cast_target_path = snapshot.path.clone();
-                self.state.cast_target_start_secs = snapshot.position_secs.max(0.0);
-                self.state.cast_modal_open = true;
-                self.cast.rescan();
+                self.state.cast_modal_open = !self.state.cast_modal_open;
+                if self.state.cast_modal_open {
+                    self.state.cast_target_path = snapshot.path.clone();
+                    self.cast.rescan();
+                }
+                ctx.request_repaint();
             }
             if self.state.cast_modal_open {
-                let modal_bounds = player_ui.max_rect();
-                valor_ui::cast_ui::render_cast_picker_modal(
-                    &mut player_ui,
-                    modal_bounds,
-                    &mut self.state,
-                    tokens,
-                );
+                self.state.cast_target_start_secs = snapshot.position_secs.max(0.0);
             }
+            valor_ui::cast_ui::render_player_cast(&mut player_ui, player_rect, &mut self.state, tokens);
             if let Some(q_idx) = action.switch_remote_resolution {
                 if let Some((qlabel, next_url)) = self.player_ui.remote_resolutions.get(q_idx).cloned() {
                     self.player_ui.active_remote_resolution_idx = q_idx;
@@ -3819,7 +3888,7 @@ impl eframe::App for ValorShellApp {
                     if let Some(tex) = &poster {
                         ui.painter().image(
                             tex.id(),
-                            rect,
+                            expansion.unwrap_or(rect),
                             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
                             egui::Color32::from_white_alpha(alpha),
                         );
@@ -4020,12 +4089,24 @@ impl eframe::App for ValorShellApp {
             tx
         });
         let netflix = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
+        if netflix && self.state.movie_logos.is_none() && !self.tmdb_token.is_empty() {
+            let token = self.tmdb_token.clone();
+            let (tx, rx) = mpsc::sync_channel::<(u64, egui::Context)>(48);
+            self.state.movie_logos = Some(tx);
+            std::thread::spawn(move || {
+                while let Ok((id, ctx)) = rx.recv() {
+                    let url = format!("https://api.themoviedb.org/3/movie/{id}/images?include_image_language=en,null");
+                    let path = tmdb_get_json(&token, &url).and_then(|images| tmdb_logo(id, &images));
+                    valor_ui::title_art::movie_logo_ready(&ctx, id, path);
+                }
+            });
+        }
         if !self.state.tour.active() && !ctx.egui_wants_keyboard_input() && !self.state.search_focused
             && self.state.active_popup.is_none() && !self.state.settings_modal_open
             && !self.state.cast_modal_open && !self.state.theme_modal_open
             && self.state.selected_media_info.is_none() && self.matcher.is_none()
             && self.file_dialog.is_none() && self.stream_bar.is_none()
-            && self.pending_remove.is_none() && self.state.share_modal.is_none() {
+            && self.pending_remove.is_none() && self.file_op.is_none() && self.state.share_modal.is_none() {
             self.music.shortcuts(&ctx);
         }
         if self.state.search_focused || self.state.active_popup == Some(valor_ui::shell_state::ActivePopupMenu::SmallSearch)
@@ -4034,7 +4115,7 @@ impl eframe::App for ValorShellApp {
         } else {
             self.state.music_search.clear();
         }
-        if self.music.transport(ui, &self.icons, &self.tokens, netflix) {
+        if self.music.transport(ui, &self.icons, &self.tokens, netflix, self.state.settings.audio_lyrics) {
             self.state.selected_nav = NavItem::Music;
             self.state.selected_folder = None;
         }
@@ -4106,6 +4187,7 @@ impl eframe::App for ValorShellApp {
             ))
             .rect_filled(screen_rect, 0.0, egui::Color32::from_black_alpha(dim_alpha));
         }
+        self.render_file_operation(&ctx);
         if let Some(path) = self.pending_remove.clone() {
             let name = path
                 .file_name()
@@ -4205,7 +4287,7 @@ impl eframe::App for ValorShellApp {
         }
         // The player and opening screens return before this shell-only point.
         let action = if action == ShellAction::None && snapshot.state == PlaybackState::Idle
-            && self.opening_media.is_none() && self.matcher.is_none() && self.pending_remove.is_none()
+            && self.opening_media.is_none() && self.matcher.is_none() && self.pending_remove.is_none() && self.file_op.is_none()
             && self.file_dialog.is_none() && self.stream_bar.is_none()
             && self.clipboard_error.is_none() && self.clipboard_check.is_none()
             && !self.state.settings_modal_open && !self.state.cast_modal_open
@@ -4428,11 +4510,15 @@ impl eframe::App for ValorShellApp {
                 self.state.settings.custom_skin_path.clear();
                 let _ = self.state.settings.save();
             }
-            ShellAction::ExcludeSubfolderPicker => {
-                if let Some(path) = rfd::FileDialog::new().pick_folder() {
-                    self.exclude_subfolder(path);
+            ShellAction::ExcludeSubfolderInRoot(root) => {
+                if self.folders.iter().any(|f| valor_core::path_utils::directory_in_root(&root, f)) {
+                    self.state.exclude_modal_current = Some(root.clone());
+                    self.state.exclude_modal_root = Some(root);
+                } else {
+                    self.state.status_toast = Some(("Parent folder unavailable".into(), std::time::Instant::now()));
                 }
             }
+            ShellAction::ImportFiles(paths, folder) => self.import_files(paths, folder),
             ShellAction::ClearHistory { reset_positions } => {
                 let db = self.db.clone();
                 let _ = std::thread::Builder::new()
@@ -4636,6 +4722,11 @@ impl eframe::App for ValorShellApp {
                     }
                 }
             }
+            ShellAction::RenameFile(path) => self.file_op = Some(file_ops::Dialog::rename(path)),
+            ShellAction::DeleteFile(path) => self.file_op = Some(file_ops::Dialog::Delete(vec![path])),
+            ShellAction::MoveFile(path) => self.move_files(vec![path], None),
+            ShellAction::MoveFiles(paths, folder) => self.move_files(paths, folder),
+            ShellAction::DeleteFiles(paths) => self.file_op = Some(file_ops::Dialog::Delete(paths)),
             ShellAction::ScanFolder(path) => self.start_scan(path),
             ShellAction::ScanAllFolders => {
                 for path in self.folders.clone() {
@@ -6128,10 +6219,7 @@ fn fetch_tmdb_series_info(
 
     if !info.episode_details.is_empty() { publish(&info); }
     if let Some(images) = get(token, &format!("https://api.themoviedb.org/3/tv/{tmdb_id}/images?include_image_language=en,null")) {
-        let logo = images["logos"].as_array().into_iter().flatten()
-            .filter_map(|logo| logo["file_path"].as_str())
-            .find(|path| path.ends_with(".png"));
-        info.logo_path = tmdb_artwork(tmdb_id, "logo", "w500", logo);
+        info.logo_path = tmdb_logo(tmdb_id, &images);
     }
     Some(info)
 }
@@ -6709,6 +6797,13 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
         let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     }
     Ok(())
+}
+
+fn tmdb_logo(id: u64, images: &serde_json::Value) -> Option<PathBuf> {
+    let logo = images["logos"].as_array()?.iter()
+        .filter(|logo| logo["file_path"].as_str().is_some_and(|p| p.ends_with(".png")))
+        .min_by_key(|logo| logo["iso_639_1"] != "en")?;
+    tmdb_artwork(id, "logo", "w500", logo["file_path"].as_str())
 }
 
 fn tmdb_artwork(id: u64, kind: &str, size: &str, image: Option<&str>) -> Option<PathBuf> {

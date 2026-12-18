@@ -70,6 +70,17 @@ pub fn paths_equal(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Require both the displayed path and the resolved directory to remain under the parent.
+pub fn directory_in_root(path: &Path, root: &Path) -> bool {
+    if !path.starts_with(root) || path.components().any(|c| matches!(c, std::path::Component::ParentDir)) || !path.is_dir() {
+        return false;
+    }
+    match (root.canonicalize(), path.canonicalize()) {
+        (Ok(parent), Ok(dir)) => dir == parent && path == root || dir != parent && dir.starts_with(parent),
+        _ => false,
+    }
+}
+
 pub fn path_is_within(path: &Path, root: &Path) -> bool {
     let path = normalize_path_string(&path.to_string_lossy());
     let root = normalize_path_string(&root.to_string_lossy());
@@ -135,5 +146,26 @@ pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn exclusion_parent_boundary() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("library");
+    let child = root.join("child");
+    let sibling = temp.path().join("library-other");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
+    assert!(directory_in_root(&root, &root));
+    assert!(directory_in_root(&child, &root));
+    assert!(!directory_in_root(&sibling, &root));
+    assert!(!directory_in_root(&root.join("../library-other"), &root));
+    assert!(!directory_in_root(temp.path(), &root));
+    #[cfg(unix)]
+    {
+        let link = root.join("escape");
+        std::os::unix::fs::symlink(&sibling, &link).unwrap();
+        assert!(!directory_in_root(&link, &root));
     }
 }

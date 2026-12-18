@@ -61,3 +61,20 @@ int valor_login_item(int requested) {
         return -2;
     }
 }
+
+// Finder drags suppress ordinary mouse-moved events. Return content coordinates
+// in Cocoa points, measured from the top left like egui's viewport.
+bool valor_finder_position(double *x, double *y) {
+    @autoreleasepool {
+        for (NSWindow *window in NSApp.orderedWindows) {
+            NSView *view = window.contentView;
+            if (!window.visible || !view) continue;
+            NSPoint p = [view convertPoint:window.mouseLocationOutsideOfEventStream fromView:nil];
+            if (!NSPointInRect(p, view.bounds)) continue;
+            *x = p.x - NSMinX(view.bounds);
+            *y = view.flipped ? p.y - NSMinY(view.bounds) : NSMaxY(view.bounds) - p.y;
+            return true;
+        }
+        return false;
+    }
+}

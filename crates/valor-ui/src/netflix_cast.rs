@@ -139,7 +139,7 @@ pub(super) fn surface(ui: &Ui, r: Rect, t: &ShellTokens, cinema: bool) {
     );
 }
 
-pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live: bool) {
+pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live: bool, player: bool) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::hover());
     let p = ui.painter();
     let center = pos2(r.left() + 24., r.center().y);
@@ -205,7 +205,9 @@ pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live:
             .max_rect(Rect::from_min_max(pos2(r.right() - 144., r.top()), r.max))
             .layout(Layout::right_to_left(Align::Center)),
     );
-    if cast_icon(&mut buttons, CnxIcon::CloseX, "Close casting", t.text_primary).clicked() {
+    if player {
+        buttons.add_space(36.);
+    } else if cast_icon(&mut buttons, CnxIcon::CloseX, "Close casting", t.text_primary).clicked() {
         state.cast_modal_open = false;
     }
     if scan

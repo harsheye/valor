@@ -1,4 +1,5 @@
-use super::{egui, silent_curl, url_encode_query, MediaItem, PathBuf};
+mod local;
+use super::{egui, MediaItem, PathBuf};
 use super::{Database, IconRegistry, ShellTokens};
 use egui::Color32;
 use libmpv2::Mpv;
@@ -32,6 +33,7 @@ struct Song {
     path: String,
     label: String,
     source: String,
+    duration: f64,
 }
 impl Song {
     fn local(path: &std::path::Path) -> Self {
@@ -44,6 +46,7 @@ impl Song {
                 .into_owned(),
             path: path.to_string_lossy().into_owned(),
             source: "Local".into(),
+            duration: 0.,
         }
     }
     fn remote(r: &ServerMediaItem) -> Self {
@@ -52,6 +55,7 @@ impl Song {
             path: r.stream_url.clone(),
             label: r.title.clone(),
             source: r.server_name.clone(),
+            duration: r.duration_secs,
         }
     }
 }
@@ -61,7 +65,10 @@ struct Info {
     artist: String,
     title: String,
     album: String,
-    lyrics: String,
+    lyrics: local::Lyrics,
+    year: String,
+    genre: String,
+    duration: f64,
     cover: Option<egui::TextureHandle>,
 }
 
@@ -74,9 +81,11 @@ pub(super) struct Music {
     notice: String,
     toast: Option<(Instant, String)>,
     target: Option<Song>,
+    confirmation: Option<(String, &'static str, Instant)>,
     pub(super) eq: MusicEq,
     eq_open: bool,
-    show_details: bool,
+    tags: local::Cache,
+    tags_loaded: bool,
     repeats_left: u8,
     save_eq: bool,
     mpv: Option<Mpv>,
@@ -97,9 +106,7 @@ pub(super) struct Music {
     loaded: bool,
     error: String,
     info: Info,
-    pending: Option<mpsc::Receiver<Info>>,
     aac: bool,
-    cover_rx: Option<mpsc::Receiver<Option<egui::TextureHandle>>>,
 }
 
 impl Drop for Music {
@@ -158,6 +165,7 @@ impl Music {
     fn add_to_list(&mut self, name: String) {
         let keys = self.lists.entry(name.clone()).or_default();
         self.notice = if let Some(song) = self.target.take() {
+            self.confirmation = Some((song.key.clone(), "folder-plus", Instant::now()));
             if keys.contains(&song.key) {
                 format!("Already in {name}")
             } else {
@@ -174,6 +182,7 @@ impl Music {
     }
 
     fn enqueue(&mut self, song: Song) {
+        self.confirmation = Some((song.key.clone(), "queue", Instant::now()));
         self.queue.push(song);
         if self.queue.len() == 1 {
             self.load(0);
@@ -567,8 +576,7 @@ impl Music {
         self.loaded = false;
         self.poll = Some(Instant::now());
         self.error.clear();
-        self.pending = None;
-        self.cover_rx = None;
+        self.tags_loaded = false;
         self.info = Info::default();
         let (artist, title) = song.label.split_once(" - ").unwrap_or(("", &song.label));
         self.info.artist = artist.into();
@@ -613,8 +621,7 @@ impl Music {
         self.loaded = false;
         self.repeats_left = 0;
         self.error.clear();
-        self.pending = None;
-        self.cover_rx = None;
+        self.tags_loaded = false;
         self.queue.clear();
         self.index = 0;
         self.elapsed = 0.;
@@ -630,6 +637,32 @@ impl Music {
         }
     }
     pub(super) fn tick(&mut self, ctx: &egui::Context, video: bool) {
+        self.tags.poll();
+        if !self.tags_loaded {
+            if let Some(song) = self.queue.get(self.index) {
+                if let Some(tags) = self.tags.request(song, ctx) {
+                    self.tags_loaded = true;
+                    for (field, value) in [
+                        (&mut self.info.artist, &tags.artist),
+                        (&mut self.info.title, &tags.title),
+                        (&mut self.info.album, &tags.album),
+                        (&mut self.info.year, &tags.year),
+                        (&mut self.info.genre, &tags.genre),
+                    ] {
+                        if !value.is_empty() {
+                            field.clone_from(value);
+                        }
+                    }
+                    if !tags.lyrics.empty() {
+                        self.info.lyrics = tags.lyrics.clone();
+                    }
+                    self.info.cover = tags.cover.clone();
+                    if self.duration <= 0. {
+                        self.duration = tags.duration;
+                    }
+                }
+            }
+        }
         if self.interrupted != video {
             self.last_sample = None;
             self.flush();
@@ -639,14 +672,6 @@ impl Music {
         let Some(m) = &self.mpv else { return };
         if !self.error.is_empty() {
             return;
-        }
-        if let Some(rx) = &self.cover_rx {
-            if let Ok(cover) = rx.try_recv() {
-                if cover.is_some() {
-                    self.info.cover = cover
-                }
-                self.cover_rx = None;
-            }
         }
         if self.playing() || !self.loaded {
             ctx.request_repaint_after(Duration::from_millis(200));
@@ -667,21 +692,16 @@ impl Music {
             self.duration = m.get_property("duration").unwrap_or_default();
             if !self.loaded {
                 self.loaded = true;
-                let path = PathBuf::from(&self.queue[self.index].path);
-                if path.is_absolute() {
-                    let (tx, rx) = mpsc::channel();
-                    self.cover_rx = Some(rx);
-                    let ctx = ctx.clone();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(local_cover(path, &ctx));
-                        ctx.request_repaint();
-                    });
+                if self.info.lyrics.empty() {
+                    if let Ok(text) = m.get_property::<String>("metadata/by-key/lyrics") {
+                        self.info.lyrics = local::Lyrics::parse(&text);
+                    }
                 }
                 for (key, field) in [
                     ("artist", &mut self.info.artist),
                     ("title", &mut self.info.title),
                     ("album", &mut self.info.album),
-                    ("lyrics", &mut self.info.lyrics),
+                    ("genre", &mut self.info.genre),
                 ] {
                     if let Ok(v) = m.get_property::<String>(&format!("metadata/by-key/{key}")) {
                         if !v.is_empty() {
@@ -720,6 +740,7 @@ impl Music {
         icons: &IconRegistry,
         t: &ShellTokens,
         netflix: bool,
+        show_lyrics: bool,
     ) -> bool {
         if self.queue.is_empty() {
             return false;
@@ -735,12 +756,35 @@ impl Music {
         } else {
             t.chrome_bg
         };
+        let lyric_height = if show_lyrics && !self.info.lyrics.empty() {
+            30.
+        } else {
+            0.
+        };
         egui::Panel::bottom("audio_bar")
             .resizable(false)
-            .exact_size(76.)
+            .exact_size(76. + lyric_height)
             .frame(egui::Frame::NONE.fill(bg))
             .show(ui, |ui| {
-                let r = ui.max_rect();
+                let mut r = ui.max_rect();
+                if lyric_height > 0. {
+                    let line = self.info.lyrics.line(self.elapsed, self.duration);
+                    let font = egui::FontId::proportional(16.);
+                    let label = valor_ui::ui_helpers::truncate_text_exact(
+                        ui.painter(),
+                        line,
+                        font.clone(),
+                        (r.width() - 36.).max(1.),
+                    );
+                    ui.painter().text(
+                        r.center_top() + egui::vec2(0., 19.),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        font,
+                        t.text_primary,
+                    );
+                    r.min.y += lyric_height;
+                }
                 let compact = r.width() < 790.;
                 let c = r.center() + egui::vec2(0., 2.);
                 let step = if compact { 40. } else { 47. };
@@ -790,10 +834,10 @@ impl Music {
                     );
                 }
                 self.heart(ui, icons, &song.key, at(-3.), t.text_primary);
-                if icon(ui, icons, "queue", at(-2.), t.text_primary) {
+                if self.add_icon(ui, icons, &song.key, "queue", at(-2.), t.text_primary) {
                     self.enqueue(song.clone());
                 }
-                if icon(ui, icons, "folder-plus", at(2.), t.text_primary) {
+                if self.add_icon(ui, icons, &song.key, "folder-plus", at(2.), t.text_primary) {
                     self.target = Some(song);
                     self.picker = true;
                 }
@@ -873,7 +917,7 @@ impl Music {
                 }
                 let end = r.right() - 24.;
                 let y = c.y;
-                let edge = egui::Rect::from_min_size(r.min, egui::vec2(r.width(), 4.));
+                let edge = egui::Rect::from_min_size(ui.max_rect().min, egui::vec2(r.width(), 4.));
                 let response = ui
                     .interact(
                         edge.expand2(egui::vec2(0., 8.)),
@@ -949,11 +993,44 @@ impl Music {
                     self.flush();
                     self.mpv = None;
                     self.queue.clear();
-                    self.pending = None;
                     self.info = Info::default();
                 }
             });
         open
+    }
+
+    fn add_icon(
+        &self,
+        ui: &mut egui::Ui,
+        icons: &IconRegistry,
+        key: &str,
+        name: &str,
+        c: egui::Pos2,
+        tint: Color32,
+    ) -> bool {
+        let confirmed = self
+            .confirmation
+            .as_ref()
+            .is_some_and(|(song, action, at)| {
+                if song != key || *action != name || at.elapsed() >= Duration::from_millis(1100) {
+                    return false;
+                }
+                ui.ctx().request_repaint_after(
+                    Duration::from_millis(1100).saturating_sub(at.elapsed()),
+                );
+                true
+            });
+        icon(
+            ui,
+            icons,
+            if confirmed { "check" } else { name },
+            c,
+            if confirmed {
+                Color32::from_rgb(81, 220, 149)
+            } else {
+                tint
+            },
+        )
     }
 
     fn heart(
@@ -986,9 +1063,13 @@ impl Music {
         let mut songs: Vec<_> = items
             .iter()
             .filter(|it| !it.is_missing && audio_mime(it.file_path.as_ref()).is_some())
-            .map(|it| Song::local(it.file_path.as_ref()))
+            .map(|it| Song {
+                duration: it.duration,
+                ..Song::local(it.file_path.as_ref())
+            })
             .chain(
-                state.connected_items()
+                state
+                    .connected_items()
                     .filter(|r| r.kind == "music")
                     .map(Song::remote),
             )
@@ -1288,11 +1369,10 @@ impl Music {
             let x = art.right() + 16.;
             let cy = card.center().y;
             let wide = card.width() > 760.;
-            let button = Rect::from_center_size(pos2(card.right() - 80., cy), vec2(126., 36.));
             let limit = if wide {
-                card.left() + card.width() * 0.51
+                card.right() - 280.
             } else {
-                button.left() - 20.
+                card.right() - 16.
             };
             let meta = paint.with_clip_rect(Rect::from_min_max(
                 pos2(x, card.top()),
@@ -1334,11 +1414,16 @@ impl Music {
             } else {
                 &self.info.artist
             };
-            let byline = if self.info.album.is_empty() {
-                artist.clone()
-            } else {
-                format!("{artist}  ·  {}", self.info.album)
-            };
+            let byline = [
+                artist.as_str(),
+                &self.info.album,
+                &self.info.year,
+                &self.info.genre,
+            ]
+            .into_iter()
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
             meta.text(
                 pos2(x, cy + 25.),
                 Align2::LEFT_CENTER,
@@ -1348,10 +1433,10 @@ impl Music {
             );
             if wide {
                 let stat = self.stats.get(&song.key).cloned().unwrap_or_default();
-                let step = (button.left() - limit - 20.) / 2.;
+                let step = (card.right() - limit) / 2.;
                 for (i, (name, value)) in [
                     ("Plays", stat.plays.to_string()),
-                    ("Listening time", clock(stat.seconds)),
+                    ("Duration", length(self.duration)),
                 ]
                 .into_iter()
                 .enumerate()
@@ -1374,76 +1459,7 @@ impl Music {
                     );
                 }
             }
-            paint.rect_filled(
-                button,
-                18,
-                if self.show_details {
-                    accent
-                } else {
-                    t.field_fill
-                },
-            );
-            let tint = if self.show_details {
-                if netflix {
-                    Color32::WHITE
-                } else {
-                    t.text_on_accent
-                }
-            } else {
-                t.text_primary
-            };
-            paint.text(
-                button.center() - vec2(10., 0.),
-                Align2::CENTER_CENTER,
-                "Track info",
-                FontId::proportional(13.),
-                tint,
-            );
-            icons.paint_icon(
-                ui,
-                if self.show_details {
-                    "caret-up"
-                } else {
-                    "caret-down"
-                },
-                Rect::from_center_size(button.right_center() - vec2(22., 0.), vec2(15., 15.)),
-                tint,
-            );
-            if ui
-                .interact(button, ui.id().with("track_info"), Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                self.show_details = !self.show_details;
-            }
             left.min.y = card.bottom() + 16.;
-            if self.show_details {
-                let h = (left.height() * 0.48).clamp(110., 268.);
-                let region = Rect::from_min_size(left.min, vec2(left.width(), h));
-                let mut info_ui = ui.new_child(egui::UiBuilder::new().max_rect(region));
-                info_ui.shrink_clip_rect(region);
-                egui::ScrollArea::vertical()
-                    .id_salt(("track_details", &song.key))
-                    .auto_shrink([false, true])
-                    .show(&mut info_ui, |ui| {
-                        egui::Frame::new()
-                            .fill(panel)
-                            .inner_margin(16)
-                            .corner_radius(14)
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                self.details(
-                                    ui,
-                                    state.settings.audio_lyrics,
-                                    state.settings.audio_credits,
-                                    t,
-                                    accent,
-                                    netflix,
-                                );
-                            });
-                    });
-                left.min.y = info_ui.min_rect().bottom().min(region.bottom()) + 14.;
-            }
         }
         if songs.is_empty() {
             let (glyph, title, caption) = match state.music_tab {
@@ -1501,7 +1517,7 @@ impl Music {
         } else {
             1
         };
-        let h = if state.music_grid { 214. } else { 60. };
+        let h = if state.music_grid { 240. } else { 78. };
         list.spacing_mut().item_spacing.y = 8.;
         egui::ScrollArea::vertical()
             .id_salt((
@@ -1527,6 +1543,7 @@ impl Music {
                             .get(self.index)
                             .is_some_and(|song| song.key == s.key)
                             && (state.music_tab != 2 || self.index == i);
+                        let r = valor_ui::motion::reveal(ui, r);
                         if state.music_grid || current {
                             ui.painter().rect_filled(
                                 r,
@@ -1534,6 +1551,19 @@ impl Music {
                                 if current { t.selected_fill } else { panel },
                             );
                         }
+                        let empty = Info::default();
+                        let info = if current {
+                            &self.info
+                        } else {
+                            self.tags.request(s, ui.ctx()).unwrap_or(&empty)
+                        };
+                        let seconds = if current && self.duration > 0. {
+                            self.duration
+                        } else if info.duration > 0. {
+                            info.duration
+                        } else {
+                            s.duration
+                        };
                         let mut hit = r;
                         let text = if state.music_grid {
                             hit.max.y -= 42.;
@@ -1541,36 +1571,40 @@ impl Music {
                                 pos2(r.center().x, r.top() + 58.),
                                 vec2(94., 94.),
                             );
-                            if current {
-                                cover(ui, icons, &self.info, art, accent)
+                            if std::ptr::eq(info, &empty) && s.key.starts_with("file:") {
+                                valor_ui::motion::skeleton(ui, art, state.settings_reduce_motion);
                             } else {
-                                cover(ui, icons, &Info::default(), art, t.text_secondary)
+                                cover(
+                                    ui,
+                                    icons,
+                                    info,
+                                    art,
+                                    if current { accent } else { t.text_secondary },
+                                );
                             }
                             pos2(r.left() + 12., r.top() + 122.)
                         } else {
                             hit.max.x -= if state.music_tab == 3 { 150. } else { 114. };
-                            let c = pos2(r.left() + 22., r.center().y);
-                            if current {
-                                icons.paint_icon(
-                                    ui,
-                                    "transport.audio",
-                                    Rect::from_center_size(c, vec2(22., 22.)),
-                                    accent,
-                                )
+                            let art = Rect::from_center_size(
+                                pos2(r.left() + 38., r.center().y),
+                                vec2(56., 56.),
+                            );
+                            if std::ptr::eq(info, &empty) && s.key.starts_with("file:") {
+                                valor_ui::motion::skeleton(ui, art, state.settings_reduce_motion);
                             } else {
-                                ui.painter().text(
-                                    c,
-                                    Align2::CENTER_CENTER,
-                                    format!("{:02}", i + 1),
-                                    FontId::proportional(13.),
-                                    t.text_secondary,
+                                cover(
+                                    ui,
+                                    icons,
+                                    info,
+                                    art,
+                                    if current { accent } else { t.text_secondary },
                                 );
                             }
-                            pos2(r.left() + 46., r.center().y - 11.)
+                            pos2(r.left() + 80., r.center().y - 20.)
                         };
                         let stat = self.stats.get(&s.key).cloned().unwrap_or_default();
-                        let title = if current && !self.info.title.is_empty() {
-                            &self.info.title
+                        let title = if !info.title.is_empty() {
+                            &info.title
                         } else if !stat.title.is_empty() {
                             &stat.title
                         } else {
@@ -1578,11 +1612,19 @@ impl Music {
                         };
                         let p = ui.painter().with_clip_rect(hit.shrink(5.));
                         let max_text_w = (hit.max.x - text.x - 12.).max(20.);
+                        let duration = length(seconds);
+                        p.text(
+                            pos2(hit.right() - 12., text.y),
+                            Align2::RIGHT_CENTER,
+                            &duration,
+                            FontId::proportional(13.),
+                            t.text_secondary,
+                        );
                         let title_fit = valor_ui::ui_helpers::truncate_text_exact(
                             &p,
                             title,
                             FontId::proportional(16.),
-                            max_text_w,
+                            (max_text_w - 48.).max(1.),
                         );
                         p.text(
                             text,
@@ -1591,35 +1633,47 @@ impl Music {
                             FontId::proportional(16.),
                             t.text_primary,
                         );
-                        let meta = if hit.width() < 330. {
-                            format!("{}   ·   {}", plays(stat.plays), clock(stat.seconds))
+                        let (artist, _) = s.label.split_once(" - ").unwrap_or(("", ""));
+                        let artist = [
+                            info.artist.as_str(),
+                            stat.artist.as_str(),
+                            artist,
+                            s.source.as_str(),
+                        ]
+                        .into_iter()
+                        .find(|v| !v.is_empty())
+                        .unwrap_or_default();
+                        let details = [info.year.as_str(), &info.genre, &info.album]
+                            .into_iter()
+                            .filter(|v| !v.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · ");
+                        let details = if details.is_empty() {
+                            plays(stat.plays)
                         } else {
-                            format!(
-                                "{}   ·   {}   ·   {} listened",
-                                if stat.artist.is_empty() {
-                                    &s.source
-                                } else {
-                                    &stat.artist
-                                },
-                                plays(stat.plays),
-                                clock(stat.seconds)
-                            )
+                            details
                         };
-                        let meta_fit = valor_ui::ui_helpers::truncate_text_exact(
-                            &p,
-                            &meta,
-                            FontId::proportional(12.),
-                            max_text_w,
-                        );
-                        p.text(
-                            text + vec2(0., 23.),
-                            Align2::LEFT_CENTER,
-                            meta_fit,
-                            FontId::proportional(12.),
-                            t.text_secondary,
-                        );
+                        for (offset, value, size) in
+                            [(21., artist, 13.), (40., details.as_str(), 12.)]
+                        {
+                            let font = FontId::proportional(size);
+                            let fit = valor_ui::ui_helpers::truncate_text_exact(
+                                &p,
+                                value,
+                                font.clone(),
+                                max_text_w,
+                            );
+                            p.text(
+                                text + vec2(0., offset),
+                                Align2::LEFT_CENTER,
+                                fit,
+                                font,
+                                t.text_secondary,
+                            );
+                        }
                         if ui
                             .interact(hit, ui.id().with(("audio_song", i)), Sense::click())
+                            .on_hover_text(format!("{title} · {duration}\n{artist}\n{details}"))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -1634,9 +1688,10 @@ impl Music {
                             r.right_center() - vec2(20., 0.)
                         };
                         self.heart(ui, icons, &s.key, end - vec2(76., 0.), t.text_secondary);
-                        if icon(
+                        if self.add_icon(
                             ui,
                             icons,
+                            &s.key,
                             "folder-plus",
                             end - vec2(38., 0.),
                             t.text_secondary,
@@ -1644,7 +1699,7 @@ impl Music {
                             self.target = Some(s.clone());
                             self.picker = true
                         }
-                        if icon(ui, icons, "queue", end, t.text_secondary) {
+                        if self.add_icon(ui, icons, &s.key, "queue", end, t.text_secondary) {
                             self.enqueue(s.clone())
                         }
                         if state.music_tab == 3
@@ -1765,87 +1820,6 @@ impl Music {
                 }
             });
     }
-    fn details(
-        &mut self,
-        ui: &mut egui::Ui,
-        lyrics: bool,
-        credits: bool,
-        t: &ShellTokens,
-        accent: Color32,
-        netflix: bool,
-    ) {
-        if self.queue.is_empty() {
-            ui.heading("Nothing playing");
-            ui.weak("Choose a track to see credits and lyrics.");
-            return;
-        }
-        if let Some(rx) = &self.pending {
-            match rx.try_recv() {
-                Ok(mut result) => {
-                    result.cover = result.cover.or(self.info.cover.take());
-                    self.info = result;
-                    self.pending = None
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
-                _ => {}
-            }
-        }
-        ui.spacing_mut().item_spacing.y = 8.;
-        ui.label(
-            egui::RichText::new("Credits & lyrics")
-                .strong()
-                .size(16.)
-                .color(t.text_primary),
-        );
-        if self.pending.is_some() {
-            ui.spinner();
-        } else if (lyrics || credits)
-            && ui
-                .add_enabled(
-                    self.loaded,
-                    egui::Button::new(
-                        egui::RichText::new(match (lyrics, credits) {
-                            (true, true) => "Find artwork, credits and lyrics",
-                            (true, false) => "Find lyrics",
-                            _ => "Find artwork and credits",
-                        })
-                        .color(if netflix {
-                            Color32::WHITE
-                        } else {
-                            t.text_on_accent
-                        }),
-                    )
-                    .corner_radius(9)
-                    .min_size(egui::vec2(200., 34.))
-                    .fill(accent),
-                )
-                .clicked()
-        {
-            let (tx, rx) = mpsc::channel();
-            self.pending = Some(rx);
-            let ctx = ui.ctx().clone();
-            let info = self.info.clone();
-            let duration = self.duration;
-            std::thread::spawn(move || {
-                let _ = tx.send(lookup(info, duration, &ctx, lyrics, credits));
-                ctx.request_repaint();
-            });
-        }
-        ui.weak(match (lyrics, credits) {
-            (true, true) => "On request • MusicBrainz, Cover Art Archive and LRCLIB",
-            (true, false) => "On request • LRCLIB",
-            (false, true) => "On request • MusicBrainz and Cover Art Archive",
-            _ => "Online lookup is off in Settings → Integrations.",
-        });
-        if !self.info.lyrics.is_empty() {
-            ui.separator();
-            ui.label(
-                egui::RichText::new(&self.info.lyrics)
-                    .color(t.text_primary)
-                    .size(15.),
-            );
-        }
-    }
 }
 
 fn cover(ui: &mut egui::Ui, icons: &IconRegistry, info: &Info, r: egui::Rect, accent: Color32) {
@@ -1882,14 +1856,36 @@ fn icon(
     color: Color32,
 ) -> bool {
     let r = egui::Rect::from_center_size(c, egui::vec2(36., 36.));
-    icons.paint_icon(ui, name, r.shrink(8.), color);
-    ui.interact(
-        r,
-        ui.id().with((name, c.x as i32, c.y as i32)),
-        egui::Sense::click(),
-    )
-    .on_hover_cursor(egui::CursorIcon::PointingHand)
-    .clicked()
+    let response = ui
+        .interact(
+            r,
+            ui.id().with(("audio_icon", c.x as i32, c.y as i32)),
+            egui::Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    let glyph = match (
+        name,
+        response.hovered(),
+        response.is_pointer_button_down_on(),
+    ) {
+        ("heart-fill", true, true) => "heart-break-fill",
+        ("heart-fill", true, _) => "heart-break",
+        ("heart", true, _) => "heart-fill",
+        ("queue", true, _) => "plus",
+        ("folder-plus", true, _) => "plus",
+        _ => name,
+    };
+    icons.paint_icon(
+        ui,
+        glyph,
+        r.shrink(if response.is_pointer_button_down_on() {
+            9.
+        } else {
+            8.
+        }),
+        color,
+    );
+    response.clicked()
 }
 fn bar(
     ui: &mut egui::Ui,
@@ -1934,8 +1930,25 @@ fn artwork(bytes: &[u8], ctx: &egui::Context) -> Option<egui::TextureHandle> {
 }
 
 fn local_cover(path: PathBuf, ctx: &egui::Context) -> Option<egui::TextureHandle> {
-    for name in ["cover.jpg", "folder.jpg", "cover.png", "Folder.jpg"] {
-        let file = path.parent()?.join(name);
+    let folder = path.parent()?;
+    for file in ["jpg", "png", "jpeg", "webp"]
+        .into_iter()
+        .map(|ext| path.with_extension(ext))
+        .chain(
+            [
+                "cover.jpg",
+                "folder.jpg",
+                "cover.png",
+                "Folder.jpg",
+                "cover.webp",
+                "front.jpg",
+                "album.jpg",
+                "cover.jpeg",
+            ]
+            .into_iter()
+            .map(|name| folder.join(name)),
+        )
+    {
         if file
             .metadata()
             .is_ok_and(|m| m.is_file() && m.len() < 8_388_608)
@@ -1945,31 +1958,15 @@ fn local_cover(path: PathBuf, ctx: &egui::Context) -> Option<egui::TextureHandle
             }
         }
     }
-    let mut cmd = std::process::Command::new(valor_cast::find_binary("ffmpeg")?);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
+    None
+}
+
+fn length(seconds: f64) -> String {
+    if seconds > 0. {
+        clock(seconds.round())
+    } else {
+        "—".into()
     }
-    let out = cmd
-        .args(["-nostdin", "-v", "error", "-i"])
-        .arg(path)
-        .args([
-            "-map",
-            "0:v:0",
-            "-frames:v",
-            "1",
-            "-vf",
-            "scale=250:250:force_original_aspect_ratio=decrease",
-            "-f",
-            "image2pipe",
-            "-c:v",
-            "png",
-            "pipe:1",
-        ])
-        .output()
-        .ok()?;
-    artwork(&out.stdout, ctx)
 }
 
 fn plays(n: u64) -> String {
@@ -1978,116 +1975,6 @@ fn plays(n: u64) -> String {
 
 fn clock(t: f64) -> String {
     format!("{}:{:02}", t as u64 / 60, t as u64 % 60)
-}
-
-fn fetch(url: &str) -> Option<Vec<u8>> {
-    let out = silent_curl()
-        .args([
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--max-time",
-            "9",
-            "--max-filesize",
-            "4194304",
-            "-A",
-            "Valor/0.1 (desktop music library)",
-            url,
-        ])
-        .output()
-        .ok()?;
-    out.status.success().then_some(out.stdout)
-}
-fn json(url: &str) -> Option<serde_json::Value> {
-    serde_json::from_slice(&fetch(url)?).ok()
-}
-
-fn matches_song(info: &Info, title: &str, artist: &str, seconds: f64, duration: f64) -> bool {
-    title.trim().to_lowercase() == info.title.trim().to_lowercase()
-        && (info.artist.is_empty()
-            || artist.trim().to_lowercase() == info.artist.trim().to_lowercase())
-        && (seconds <= 0. || duration <= 0. || (seconds - duration).abs() < 5.)
-}
-fn lookup(mut info: Info, duration: f64, ctx: &egui::Context, lyrics: bool, credits: bool) -> Info {
-    if lyrics {
-        let query = url_encode_query(&format!("{} {}", info.artist, info.title));
-        if let Some(data) = json(&format!("https://lrclib.net/api/search?q={query}")) {
-            if let Some(hit) = data.as_array().and_then(|a| {
-                a.iter().find(|h| {
-                    matches_song(
-                        &info,
-                        h["trackName"].as_str().unwrap_or_default(),
-                        h["artistName"].as_str().unwrap_or_default(),
-                        h["duration"].as_f64().unwrap_or_default(),
-                        duration,
-                    )
-                })
-            }) {
-                if let Some(s) = hit["artistName"].as_str() {
-                    info.artist = s.into()
-                }
-                if info.album.is_empty() {
-                    info.album = hit["albumName"].as_str().unwrap_or_default().into()
-                }
-                if let Some(s) = hit["plainLyrics"]
-                    .as_str()
-                    .or_else(|| hit["syncedLyrics"].as_str())
-                {
-                    info.lyrics = s.into()
-                }
-            }
-        }
-    }
-    if !credits {
-        return info;
-    }
-    let mut q = format!("recording:\"{}\"", info.title.replace('"', ""));
-    if !info.artist.is_empty() {
-        q.push_str(&format!(" AND artist:\"{}\"", info.artist.replace('"', "")))
-    }
-    if let Some(data) = json(&format!(
-        "https://musicbrainz.org/ws/2/recording/?fmt=json&limit=8&query={}",
-        url_encode_query(&q)
-    )) {
-        if let Some(hit) = data["recordings"].as_array().and_then(|a| {
-            a.iter().find(|h| {
-                matches_song(
-                    &info,
-                    h["title"].as_str().unwrap_or_default(),
-                    h["artist-credit"][0]["name"].as_str().unwrap_or_default(),
-                    h["length"].as_f64().unwrap_or_default() / 1000.,
-                    duration,
-                )
-            })
-        }) {
-            if let Some(s) = hit["artist-credit"][0]["name"].as_str() {
-                info.artist = s.into()
-            }
-            if let Some(release) = hit["releases"].as_array().and_then(|a| {
-                a.iter().find(|r| {
-                    info.album.is_empty()
-                        || r["title"]
-                            .as_str()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(&info.album))
-                })
-            }) {
-                if let Some(s) = release["title"].as_str() {
-                    info.album = s.into()
-                }
-                if let Some(id) = release["id"].as_str().filter(|s| {
-                    s.len() == 36 && s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
-                }) {
-                    if info.cover.is_none() {
-                        info.cover = fetch(&format!(
-                            "https://coverartarchive.org/release/{id}/front-250"
-                        ))
-                        .and_then(|bytes| artwork(&bytes, ctx));
-                    }
-                }
-            }
-        }
-    }
-    info
 }
 
 #[cfg(test)]
@@ -2127,7 +2014,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    music.transport(ui, &icons, &tokens, true);
+                    music.transport(ui, &icons, &tokens, true, true);
                 },
             );
             out.textures_delta.clear();
@@ -2209,6 +2096,9 @@ mod tests {
             .unwrap();
         let mut music = Music::default();
         let ctx = egui::Context::default();
+        let tags = local::read(&path, &ctx);
+        assert!(tags.cover.is_some());
+        assert_eq!(length(tags.duration), "0:02");
         assert!(music.open_files(std::slice::from_ref(&path)));
         music.enqueue(Song::local(&path));
         assert_eq!(music.index, 0);

@@ -923,6 +923,7 @@ pub fn render_history_page(
                                     let is_fav = state.favourites.contains(&item.fingerprint);
                                     let has_bm = state.history_ui.bookmarks.contains(&item.fingerprint);
                                     let out = render_history_row(
+                                        state,
                                         &mut item_ui,
                                         textures,
                                         inner_rect,

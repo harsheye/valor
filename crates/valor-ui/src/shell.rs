@@ -51,7 +51,6 @@ pub enum ShellAction {
     AddFolderPicker,
     MountProfile(String),
     Download(String,String),
-    ExcludeSubfolderPicker,
     ExcludeSubfolderInRoot(PathBuf),
     SelectNav(NavItem),
     SelectFolder(PathBuf),
@@ -60,6 +59,12 @@ pub enum ShellAction {
     RemoveFolder(PathBuf),
     ExcludeSubfolder(PathBuf),
     IncludeSubfolder(PathBuf),
+    RenameFile(PathBuf),
+    MoveFile(PathBuf),
+    MoveFiles(Vec<PathBuf>, Option<PathBuf>),
+    ImportFiles(Vec<PathBuf>, Option<PathBuf>),
+    DeleteFiles(Vec<PathBuf>),
+    DeleteFile(PathBuf),
     ScanFolder(PathBuf),
     ScanAllFolders,
     OpenInExplorer(PathBuf),
@@ -693,14 +698,15 @@ impl<'a> ShellRenderer<'a> {
             Rect::from_center_size(content_rect.center(),vec2(content_rect.width().min(width),content_rect.height()))
         } else { content_rect };
         let movie = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new("library_movie")));
-        let detail = is_netflix_theme.then(|| (movie, state.selected_series.clone(),
-            state.selected_series_season, state.selected_folder.clone(), state.selected_playlist_id.clone()));
-        let page = (state.selected_nav, state.library_subview, detail);
+        let detail = (movie, state.selected_series.clone(),
+            state.selected_series_season, state.selected_folder.clone(), state.selected_playlist_id.clone());
+        let page = (state.selected_nav, state.library_subview, detail, state.library_tab,
+            state.music_tab, state.music_inside_list, state.music_grid, state.network_folder.clone(), state.library_view);
         let (page_opacity, offset) = crate::ui_helpers::arke_cue_transition(
             ui, egui::Id::new("shell_navigation_transition"), page, state.settings_reduce_motion);
         let (page_opacity, offset) = if is_netflix_theme {
             edge_scroll::transition(ui, state, (page_opacity,offset*2.))
-        } else { (page_opacity, 0.) };
+        } else { (page_opacity, offset) };
         if is_netflix_theme && (page_opacity < 0.05 || state.settings_modal_open) {
             crate::showcase::dismiss_preview(ui.ctx());
         }
@@ -708,10 +714,15 @@ impl<'a> ShellRenderer<'a> {
         let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(bounds));
         content_ui.set_clip_rect(content_rect);
         content_ui.set_opacity(page_opacity);
+        crate::motion::page(ui.ctx(), page_opacity, state.settings_reduce_motion);
         let original_view=state.library_view;
         let pc=state.selected_folder.is_some() || (state.selected_nav==NavItem::Library && state.library_subview==crate::shell_state::LibrarySubView::Folders);
         if is_netflix_theme && !pc {state.library_view=crate::view_models::ViewMode::Grid;}
-        let content_action = if state.selected_nav == NavItem::Music {
+        let scanning = items.is_empty() && state.scan_status.values().any(|s| s.starts_with("Scanning"));
+        let content_action = if scanning && matches!(state.selected_nav, NavItem::Home | NavItem::Library) && !pc {
+            crate::motion::skeleton_grid(&mut content_ui, state.settings_reduce_motion);
+            ShellAction::None
+        } else if state.selected_nav == NavItem::Music {
             music(&mut content_ui, state);
             ShellAction::None
         } else {
@@ -775,9 +786,6 @@ impl<'a> ShellRenderer<'a> {
         if state.theme_modal_open {
             self.render_theme_modal(ui, available_rect, state);
         }
-        if state.exclude_modal_root.is_some() {
-            self.render_exclude_subfolder_modal(ui, available_rect, state, &mut action);
-        }
         if state.settings_modal_open {
             let settings_action =
                 crate::settings_page::render_modal(ui, available_rect, state, self.tokens, self.icons);
@@ -785,38 +793,8 @@ impl<'a> ShellRenderer<'a> {
                 action = settings_action;
             }
         }
-        if let Some((ref msg, ts)) = state.status_toast.clone() {
-            if ts.elapsed().as_secs_f32() < 4.5 {
-                let toast_w = (msg.len() as f32 * 7.5 + 32.0).clamp(220.0, 540.0);
-                let toast_r = Rect::from_center_size(
-                    Pos2::new(available_rect.center().x, available_rect.bottom() - 32.0),
-                    vec2(toast_w, 36.0),
-                );
-                egui::Area::new(ui.scope_id().with("valor_status_toast"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(toast_r.min)
-                    .show(ui.ctx(), |ui| {
-                        let (r, _) = ui.allocate_exact_size(toast_r.size(), Sense::hover());
-                        ui.painter().rect(
-                            r,
-                            CornerRadius::same(10),
-                            self.tokens.chrome_bg,
-                            Stroke::new(1.0, self.tokens.accent),
-                            StrokeKind::Inside,
-                        );
-                        ui.painter().text(
-                            r.center(),
-                            Align2::CENTER_CENTER,
-                            msg,
-                            FontId::proportional(13.0),
-                            self.tokens.text_primary,
-                        );
-                    });
-                ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-            } else {
-                state.status_toast = None;
-            }
-        }
+        crate::exclusion_picker::show(ui.ctx(), state, &mut action);
+        self.render_notification(ui, available_rect, state);
         crate::cast_ui::render_active_cast_bar(ui, available_rect, state, self.tokens);
         crate::cast_ui::render_cast_picker_modal(ui, available_rect, state, self.tokens);
         crate::playlists_tab::render_add_to_playlist_modal(
@@ -951,6 +929,104 @@ impl<'a> ShellRenderer<'a> {
             }) { action=ShellAction::AddFolderPicker; }
         }
         action
+    }
+
+    fn render_notification(&self, ui: &Ui, bounds: Rect, state: &mut ShellState) {
+        let Some((message, created)) = state.status_toast.as_ref() else { return };
+        let id = ui.scope_id().with("valor_status_toast");
+        let (mut expanded, mut last_active) = ui.ctx().data_mut(|data| {
+            data.get_temp::<(std::time::Instant, bool, std::time::Instant)>(id)
+                .filter(|(stamp, _, _)| stamp == created)
+                .map(|(_, open, active)| (open, active))
+                .unwrap_or((false, *created))
+        });
+        if !expanded && last_active.elapsed().as_secs_f32() >= 5.0 {
+            state.status_toast = None;
+            return;
+        }
+
+        let width = (bounds.width() - 36.0).clamp(150.0, 356.0);
+        let (summary, details) = message.split_once('\n')
+            .or_else(|| message.split_once(" · "))
+            .unwrap_or((message, ""));
+        let mut dismiss = false;
+        let card = egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .fixed_pos(bounds.right_top() + vec2(-width - 18.0, 48.0))
+            .movable(false)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(self.tokens.nav_surface)
+                    .stroke(Stroke::new(1.0, self.tokens.divider_strong))
+                    .corner_radius(16)
+                    .shadow(egui::Shadow {
+                        offset: [0, 5], blur: 18, spread: 0,
+                        color: Color32::from_black_alpha(64),
+                    })
+                    .inner_margin(14)
+                    .show(ui, |ui| {
+                        ui.set_width(width - 30.0);
+                        let top = ui.cursor().min;
+                        let icon = Rect::from_min_size(top, vec2(32.0, 32.0));
+                        ui.painter().rect_filled(icon, 9, self.tokens.active_nav_tint);
+                        self.icons.paint_icon(ui, "info", icon.shrink(6.0), self.tokens.accent);
+                        let close = Rect::from_center_size(
+                            top + vec2(width - 40.0, 9.0), vec2(22.0, 22.0),
+                        );
+                        let response = ui.interact(close, id.with("close"), Sense::click())
+                            .on_hover_text("Close notification");
+                        dismiss = response.clicked();
+                        ui.painter().circle_filled(close.center(), 10.0,
+                            if response.hovered() { self.tokens.hover_fill } else { self.tokens.field_fill });
+                        for y in [-3.5, 3.5] {
+                            let d = vec2(3.5, y);
+                            ui.painter().line_segment([close.center() - d, close.center() + d],
+                                Stroke::new(1.5, self.tokens.text_primary));
+                        }
+                        ui.horizontal_top(|ui| {
+                            ui.add_space(42.0);
+                            ui.vertical(|ui| {
+                                ui.set_width(width - 102.0);
+                                ui.label(egui::RichText::new("Valor").strong().size(14.0).color(self.tokens.text_primary));
+                                let mut job = egui::text::LayoutJob::simple(
+                                    summary.to_owned(), FontId::proportional(13.0),
+                                    self.tokens.text_primary, ui.available_width(),
+                                );
+                                job.wrap.max_rows = 2;
+                                let preview = ui.painter().layout_job(job);
+                                let clipped = preview.elided;
+                                if expanded {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt(created)
+                                        .max_height((bounds.height() * 0.4).min(220.0))
+                                        .show(ui, |ui| {
+                                            ui.label(egui::RichText::new(message).size(13.0).color(self.tokens.text_primary));
+                                        });
+                                } else {
+                                    let (rect, _) = ui.allocate_exact_size(preview.size(), Sense::hover());
+                                    ui.painter().galley(rect.min, preview, self.tokens.text_primary);
+                                }
+                                if clipped || !details.is_empty() {
+                                    ui.add_space(3.0);
+                                    let label = if expanded { "Show less" } else { "Show more" };
+                                    if ui.button(egui::RichText::new(label).size(12.0)).clicked() {
+                                        expanded = !expanded;
+                                        last_active = std::time::Instant::now();
+                                    }
+                                }
+                            });
+                        });
+                    });
+            });
+        if card.response.contains_pointer() {
+            last_active = std::time::Instant::now();
+        }
+        ui.ctx().data_mut(|data| data.insert_temp(id, (*created, expanded, last_active)));
+        if dismiss {
+            state.status_toast = None;
+        } else if !expanded {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+        }
     }
 
     fn render_resize_edges(&self, ui: &mut Ui, rect: Rect) {
@@ -4773,7 +4849,7 @@ impl<'a> ShellRenderer<'a> {
             if gallery_items.is_empty() && !use_this_pc_explorer {
                 return self.empty_library(ui,rect.center(),state.root_folders.is_empty());
             } else {
-                if state.select_mode
+                if !use_this_pc_explorer && state.select_mode
                     && ui.input(|input| input.modifiers.command && input.key_pressed(Key::A))
                 {
                     state.selected_media =
@@ -6036,6 +6112,8 @@ impl<'a> ShellRenderer<'a> {
         history: &[HistoryEntry],
         action: &mut ShellAction,
     ) {
+        let (menu_t, _) = crate::ui_helpers::arke_cue_transition(ui, egui::Id::unique("list_menu_morph"),
+            state.active_popup, state.settings_reduce_motion);
         if let Some(popup) = state.active_popup {
             let page_pad_x = if ui.ctx().content_rect().width() >= 1100.0 {
                 layout::PAGE_PAD_X_WIDE
@@ -6098,6 +6176,7 @@ impl<'a> ShellRenderer<'a> {
                         .order(egui::Order::Foreground)
                         .fixed_pos(pos)
                         .show(ui.ctx(), |ui| {
+                            crate::motion::dropdown(ui, vec2(s_w,640.), menu_t);
                             egui::Frame::new()
                                 .fill(crate::search_overlay::PANEL_BG)
                                 .stroke(Stroke::new(1.0, crate::search_overlay::PANEL_STROKE))
@@ -6150,6 +6229,7 @@ impl<'a> ShellRenderer<'a> {
                         .order(egui::Order::Foreground)
                         .fixed_pos(menu_rect.min)
                         .show(ui.ctx(), |ui| {
+                            crate::motion::dropdown(ui, menu_rect.size(), menu_t);
                             let (rect, _) = ui.allocate_exact_size(menu_rect.size(), Sense::hover());
                             ui.painter().rect_filled(
                                 rect,
@@ -6488,6 +6568,7 @@ impl<'a> ShellRenderer<'a> {
                         .order(egui::Order::Foreground)
                         .fixed_pos(menu_rect.min)
                         .show(ui.ctx(), |ui| {
+                            crate::motion::dropdown(ui, menu_rect.size(), menu_t);
                             let (r, _) = ui.allocate_exact_size(menu_rect.size(), Sense::hover());
                             ui.painter().rect_filled(r, CornerRadius::same(12), self.tokens.chrome_bg);
                             ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, self.tokens.divider), StrokeKind::Inside);
@@ -6575,6 +6656,7 @@ impl<'a> ShellRenderer<'a> {
                         .order(egui::Order::Foreground).movable(false)
                         .anchor(egui::Align2::RIGHT_TOP,vec2(-4.,4.))
                         .show(ui.ctx(), |ui| {
+                            crate::motion::dropdown(ui, vec2(width+32.,ui.available_height()), menu_t);
                         egui::Frame::new().fill(Color32::from_rgb(22,21,27)).inner_margin(15)
                             .corner_radius(18).stroke(Stroke::new(1.,edge)).show(ui,|ui| {
                             ui.set_width(width);
@@ -6753,6 +6835,7 @@ impl<'a> ShellRenderer<'a> {
                         .order(egui::Order::Foreground)
                         .fixed_pos(pos)
                         .show(ui.ctx(), |ui| {
+                            crate::motion::dropdown(ui, vec2(f_w,menu_h), menu_t);
                             let (r, _) = ui.allocate_exact_size(vec2(f_w, menu_h), Sense::hover());
                             ui.painter().rect_filled(r, CornerRadius::same(12), self.tokens.chrome_bg);
                             ui.painter().rect_stroke(r, CornerRadius::same(12), Stroke::new(1.0, self.tokens.divider), StrokeKind::Inside);
@@ -7042,6 +7125,7 @@ impl<'a> ShellRenderer<'a> {
                 ("Share to Network…", 5),
                 ("Open in Explorer", 2),
             ];
+            if ctx_menu.path.is_absolute() { items.push(("Exclude subfolder…", 8)); }
             if ctx_menu.is_root {
                 items.push(("Remove from library", 3));
             } else {
@@ -7104,6 +7188,7 @@ impl<'a> ShellRenderer<'a> {
                         1 => *action = ShellAction::ScanFolder(ctx_menu.path.clone()),
                         2 => *action = ShellAction::OpenInExplorer(ctx_menu.path.clone()),
                         3 => *action = ShellAction::RemoveFolder(ctx_menu.path.clone()),
+                        8 => *action = ShellAction::ExcludeSubfolderInRoot(ctx_menu.path.clone()),
                         4 => *action = ShellAction::ExcludeSubfolder(ctx_menu.path.clone()),
                         5 => {
                             *action = ShellAction::QuickSharePath {
@@ -7317,188 +7402,6 @@ impl<'a> ShellRenderer<'a> {
         }
     }
 
-    fn render_exclude_subfolder_modal(
-        &self,
-        ui: &mut Ui,
-        window_rect: Rect,
-        state: &mut ShellState,
-        action: &mut ShellAction,
-    ) {
-        let Some(root) = state.exclude_modal_root.clone() else {
-            return;
-        };
-        let mut current = state
-            .exclude_modal_current
-            .clone()
-            .filter(|c| valor_core::path_utils::path_is_within(c, &root))
-            .unwrap_or_else(|| root.clone());
-
-        let modal_w = (window_rect.width() - 48.0).clamp(360.0, 560.0);
-        let modal_h = (window_rect.height() - 80.0).clamp(320.0, 500.0);
-        let modal_r = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
-
-        egui::Area::new(ui.scope_id().with("exclude_subfolder_restricted_modal"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(window_rect.min)
-            .show(ui.ctx(), |ui| {
-                let bg_resp = ui.allocate_rect(window_rect, Sense::click());
-                ui.painter().rect_filled(window_rect, CornerRadius::ZERO, Color32::from_black_alpha(150));
-                if bg_resp.clicked() && bg_resp.interact_pointer_pos().is_some_and(|p| !modal_r.contains(p)) {
-                    state.exclude_modal_root = None;
-                    return;
-                }
-
-                ui.painter().rect(
-                    modal_r,
-                    CornerRadius::same(14),
-                    self.tokens.chrome_bg,
-                    Stroke::new(1.0, self.tokens.divider),
-                    StrokeKind::Inside,
-                );
-
-                let body_r = modal_r.shrink(20.0);
-                let mut m_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_r));
-                m_ui.set_clip_rect(body_r);
-
-                m_ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(
-                            egui::RichText::new("Exclude subfolder")
-                                .size(17.0)
-                                .strong()
-                                .color(self.tokens.text_primary),
-                        );
-                        ui.label(
-                            egui::RichText::new(format!("Restricted within parent: {}", root.display()))
-                                .size(12.0)
-                                .color(self.tokens.text_secondary),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            state.exclude_modal_root = None;
-                        }
-                    });
-                });
-
-                m_ui.add_space(10.0);
-                if state.root_folders.len() > 1 {
-                    m_ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            egui::RichText::new("Parent:")
-                                .size(12.0)
-                                .color(self.tokens.text_secondary),
-                        );
-                        for rf in &state.root_folders {
-                            let active = rf.path == root;
-                            if ui.selectable_label(active, &rf.name).clicked() {
-                                state.exclude_modal_root = Some(rf.path.clone());
-                                state.exclude_modal_current = Some(rf.path.clone());
-                                return;
-                            }
-                        }
-                    });
-                    m_ui.add_space(8.0);
-                }
-
-                m_ui.horizontal(|ui| {
-                    let at_root = current == root;
-                    if !at_root && ui.button("↑ Parent").clicked() {
-                        if let Some(p) = current.parent() {
-                            let pb = p.to_path_buf();
-                            if valor_core::path_utils::path_is_within(&pb, &root) {
-                                current = pb.clone();
-                                state.exclude_modal_current = Some(pb);
-                            }
-                        }
-                    }
-                    ui.label(
-                        egui::RichText::new(current.display().to_string())
-                            .size(12.5)
-                            .strong()
-                            .color(self.tokens.accent),
-                    );
-                });
-
-                m_ui.add_space(10.0);
-                let mut subdirs: Vec<PathBuf> = std::fs::read_dir(&current)
-                    .ok()
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_dir()
-                            && valor_core::path_utils::path_is_within(p, &root)
-                            && !p
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .is_some_and(|n| n.starts_with('.') || n.eq_ignore_ascii_case("$recycle.bin") || n.eq_ignore_ascii_case("System Volume Information"))
-                    })
-                    .collect();
-                subdirs.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-
-                egui::ScrollArea::vertical()
-                    .id_salt("exclude_modal_dirs")
-                    .max_height((modal_h - 190.0).max(140.0))
-                    .show(&mut m_ui, |ui| {
-                        if subdirs.is_empty() {
-                            ui.label(
-                                egui::RichText::new("No subfolders inside this directory.")
-                                    .size(13.0)
-                                    .color(self.tokens.text_secondary),
-                            );
-                        } else {
-                            for dir in subdirs {
-                                let name = dir
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("Folder")
-                                    .to_string();
-                                let already = state.is_path_excluded(&dir);
-                                egui::Frame::new()
-                                    .fill(self.tokens.field_fill)
-                                    .stroke(Stroke::new(1.0, self.tokens.divider))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(12, 8))
-                                    .show(ui, |ui| {
-                                        ui.set_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            if ui
-                                                .selectable_label(false, egui::RichText::new(format!("📁  {name}")).color(self.tokens.text_primary))
-                                                .clicked()
-                                            {
-                                                state.exclude_modal_current = Some(dir.clone());
-                                            }
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                if already {
-                                                    if ui.button("Restore").clicked() {
-                                                        *action = ShellAction::IncludeSubfolder(dir.clone());
-                                                    }
-                                                } else if ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("Exclude")
-                                                                .color(self.tokens.text_on_accent),
-                                                        )
-                                                        .fill(self.tokens.accent)
-                                                        .corner_radius(CornerRadius::same(6)),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    *action = ShellAction::ExcludeSubfolder(dir.clone());
-                                                    state.exclude_modal_root = None;
-                                                }
-                                            });
-                                        });
-                                    });
-                                ui.add_space(6.0);
-                            }
-                        }
-                    });
-            });
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn render_this_pc_folder_page(
         &self,
@@ -7624,22 +7527,21 @@ impl<'a> ShellRenderer<'a> {
                     let mut sub_map: std::collections::BTreeMap<String, (PathBuf, Vec<MediaItem>, u64)> =
                         std::collections::BTreeMap::new();
                     for item in gallery_items {
-                        total_bytes = total_bytes.saturating_add(item.size_bytes);
-                        let ip = PathBuf::from(&item.file_path);
-                        if let Ok(rel) = ip.strip_prefix(&folder) {
-                            let mut comps = rel.components();
-                            if let Some(first) = comps.next() {
-                                if comps.next().is_some() {
-                                    let sub_name = first.as_os_str().to_string_lossy().into_owned();
-                                    let entry = sub_map
-                                        .entry(sub_name.clone())
-                                        .or_insert_with(|| (folder.join(&sub_name), Vec::new(), 0));
-                                    entry.1.push(item.clone());
-                                    entry.2 = entry.2.saturating_add(item.size_bytes);
-                                    continue;
-                                }
+                        let path = std::path::Path::new(&item.file_path);
+                        let Ok(relative) = path.strip_prefix(&folder) else { continue };
+                        let Some(first) = relative.components().next() else { continue };
+                        if path.parent() != Some(folder.as_path()) {
+                            // Deeper descendants establish the folder even when it has no files of its own.
+                            let name = first.as_os_str().to_string_lossy().into_owned();
+                            let entry = sub_map.entry(name)
+                                .or_insert_with(|| (folder.join(first), Vec::new(), 0));
+                            if path.parent() == Some(entry.0.as_path()) {
+                                entry.1.push(item.clone());
+                                entry.2 = entry.2.saturating_add(item.size_bytes);
                             }
+                            continue;
                         }
+                        total_bytes = total_bytes.saturating_add(item.size_bytes);
                         visible_videos.push(item.clone());
                     }
                     for (name, (p, kids, b)) in sub_map {
@@ -7657,10 +7559,7 @@ impl<'a> ShellRenderer<'a> {
                     let mut kids = Vec::new();
                     let mut bytes = 0u64;
                     for item in gallery_items {
-                        if valor_core::path_utils::path_is_within(
-                            PathBuf::from(&item.file_path).as_path(),
-                            &r.path,
-                        ) {
+                        if std::path::Path::new(&item.file_path).parent() == Some(r.path.as_path()) {
                             kids.push(item.clone());
                             bytes = bytes.saturating_add(item.size_bytes);
                         }
@@ -7713,14 +7612,6 @@ impl<'a> ShellRenderer<'a> {
                         bytes,
                     });
                 }
-                for item in gallery_items {
-                    if !item.file_path.starts_with("http://")
-                        && !item.file_path.starts_with("https://")
-                    {
-                        total_bytes = total_bytes.saturating_add(item.size_bytes);
-                        visible_videos.push(item.clone());
-                    }
-                }
             }
 
             let metadata = state.video_metadata.read();
@@ -7767,28 +7658,10 @@ impl<'a> ShellRenderer<'a> {
                 if state.this_pc_sort_asc { ord } else { ord.reverse() }
             });
 
-            let all_scope_paths: Vec<PathBuf> = if state
-                .selected_folder
-                .as_deref()
-                .and_then(crate::shell_state::parse_server_folder_path)
-                .is_some()
-            {
-                let mut paths: Vec<PathBuf> = visible_videos
-                    .iter()
-                    .map(|i| PathBuf::from(&i.file_path))
-                    .collect();
-                for fc in &folder_cards {
-                    for kid in &fc.kids {
-                        paths.push(PathBuf::from(&kid.file_path));
-                    }
-                }
-                paths
-            } else {
-                gallery_items
-                    .iter()
-                    .map(|i| PathBuf::from(&i.file_path))
-                    .collect()
-            };
+            let all_scope_paths: Vec<PathBuf> = visible_videos
+                .iter()
+                .map(|item| PathBuf::from(&item.file_path))
+                .collect();
             state.folder_cache.pc_key = Some(pc_key);
             state.folder_cache.folder_cards = std::sync::Arc::new(folder_cards);
             state.folder_cache.visible_videos = std::sync::Arc::new(visible_videos);
@@ -7798,6 +7671,10 @@ impl<'a> ShellRenderer<'a> {
 
         let folder_cards = std::sync::Arc::clone(&state.folder_cache.folder_cards);
         let visible_videos = std::sync::Arc::clone(&state.folder_cache.visible_videos);
+        if !state.selected_media.is_empty() {
+            let visible: std::collections::HashSet<_> = crate::pc_selection::files(state).iter().map(|v|v.id.clone()).collect();
+            state.selected_media.retain(|id| visible.contains(id));
+        }
         let total_bytes = state.folder_cache.total_bytes;
         let all_scope_paths = std::sync::Arc::clone(&state.folder_cache.all_scope_paths);
 
@@ -8232,6 +8109,7 @@ impl<'a> ShellRenderer<'a> {
                                     let gw = ui.painter().layout_no_wrap(clip_lbl.clone(), font.clone(), Color32::WHITE).size().x + 10.0;
                                     let seg_r = Rect::from_min_size(Pos2::new(bx, inner_r.top() + 2.0), vec2(gw.min(max_bx - bx), inner_r.height() - 4.0));
                                     let sresp = ui.interact(seg_r, ui.scope_id().with(("pc_crumb", idx)), Sense::click());
+                                    if let Some(path) = target_path { crate::pc_selection::target(ui, &sresp, path, self.tokens.accent, &mut action); }
                                     if sresp.hovered() {
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                         ui.painter().rect_filled(seg_r, CornerRadius::same(5), self.tokens.hover_fill);
@@ -8597,6 +8475,7 @@ impl<'a> ShellRenderer<'a> {
                                 let kids = &fc.kids;
                                 let bytes = &fc.bytes;
                                 let (rr, resp) = ui.allocate_exact_size(vec2(total_table_w, 32.0), Sense::click());
+                                crate::pc_selection::target(ui, &resp, f_path, self.tokens.accent, &mut action);
                                 if !ui.is_rect_visible(rr) {
                                     continue;
                                 }
@@ -8656,7 +8535,7 @@ impl<'a> ShellRenderer<'a> {
                             }
 
                             for item in visible_videos.iter() {
-                                let (rr, resp) = ui.allocate_exact_size(vec2(total_table_w, 32.0), Sense::click());
+                                let (rr, resp) = ui.allocate_exact_size(vec2(total_table_w, 32.0), Sense::click_and_drag());
                                 if !ui.is_rect_visible(rr) {
                                     continue;
                                 }
@@ -8746,14 +8625,16 @@ impl<'a> ShellRenderer<'a> {
                                     );
                                     rx += w[ci + 1];
                                 }
-                                crate::media_pages::attach_media_context_menu(
+                                crate::media_pages::attach_file_menu(
                                     &resp,
                                     &item.file_path,
                                     &item.fingerprint,
                                     &mut state.selected_media_info,
                                     &mut action,
+                                    true,
                                 );
-                                if resp.clicked() {
+                                let handled = crate::pc_selection::interact(ui, &resp, state, &item.id, &item.file_path, self.tokens.accent);
+                                if resp.clicked() && !handled {
                                     action = ShellAction::PlayMedia(PathBuf::from(&item.file_path));
                                 }
 
@@ -8793,6 +8674,7 @@ impl<'a> ShellRenderer<'a> {
                                         let f_path = &fc.path;
                                         let is_sel = state.this_pc_column_selected.as_ref() == Some(f_path);
                                         let (rr, resp) = ui.allocate_exact_size(vec2(left_w - 20.0, 32.0), Sense::click());
+                                        crate::pc_selection::target(ui, &resp, f_path, self.tokens.accent, &mut action);
                                         if resp.hovered() {
                                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                         }
@@ -8863,7 +8745,7 @@ impl<'a> ShellRenderer<'a> {
                                 .inner_margin(8.0)
                                 .show(ui, |ui| {
                                     for item in &col_videos {
-                                        let (rr, resp) = ui.allocate_exact_size(vec2(right_w - 20.0, 32.0), Sense::click());
+                                        let (rr, resp) = ui.allocate_exact_size(vec2(right_w - 20.0, 32.0), Sense::click_and_drag());
                                         if resp.hovered() {
                                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                             ui.painter().rect_filled(rr, CornerRadius::same(6), self.tokens.hover_fill);
@@ -8888,14 +8770,16 @@ impl<'a> ShellRenderer<'a> {
                                             FontId::proportional(13.0),
                                             if resp.hovered() { self.tokens.accent } else { self.tokens.text_primary },
                                         );
-                                        crate::media_pages::attach_media_context_menu(
+                                        crate::media_pages::attach_file_menu(
                                             &resp,
                                             &item.file_path,
                                             &item.fingerprint,
                                             &mut state.selected_media_info,
                                             &mut action,
+                                            true,
                                         );
-                                        if resp.clicked() {
+                                        let handled = crate::pc_selection::interact(ui, &resp, state, &item.id, &item.file_path, self.tokens.accent);
+                                        if resp.clicked() && !handled {
                                             action = ShellAction::PlayMedia(PathBuf::from(&item.file_path));
                                         }
                                     }
@@ -8938,6 +8822,7 @@ impl<'a> ShellRenderer<'a> {
                         let folder = &folder_cards[index];
                         let resp = ui.interact(r, ui.scope_id().with(("pc_folder", &folder.path)), Sense::click())
                             .on_hover_text(format!("{}\n{} videos · {}", folder.name, folder.kids.len(), format_file_size(folder.bytes)));
+                        crate::pc_selection::target(ui, &resp, &folder.path, self.tokens.accent, &mut action);
                         if resp.hovered() || resp.has_focus() {
                             ui.painter().rect_filled(r, CornerRadius::same(7), self.tokens.hover_fill);
                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -8969,6 +8854,10 @@ impl<'a> ShellRenderer<'a> {
 
         // Permanent explorer status bar: item counts, total size and the
         // current selection, always visible at the bottom of the page.
+        crate::pc_selection::explorer_drop(ui, state, &mut action);
+        if crate::pc_selection::footer(ui, state, &mut action) {
+            return action;
+        }
         self.render_this_pc_status_bar(
             ui,
             state,
@@ -9008,6 +8897,14 @@ impl<'a> ShellRenderer<'a> {
             Stroke::new(1.0, self.tokens.divider),
         );
 
+        if bar_rect.width() > 360. && crate::pc_selection::files(state).iter().any(|v| std::path::Path::new(&v.file_path).is_absolute()) {
+            let button = Rect::from_center_size(
+                Pos2::new(bar_rect.right() - 46., bar_rect.center().y), vec2(76., 24.));
+            if ui.place(button, egui::Button::new("Select")).clicked() {
+                state.select_mode = true;
+                state.pc_anchor = None;
+            }
+        }
         let mut parts: Vec<String> = Vec::new();
         parts.push(format!(
             "{} folder{}",
@@ -10544,6 +10441,7 @@ mod redesign_tests {
         let icons = IconRegistry::new();
         let renderer = ShellRenderer::new(&tokens, &icons);
         let mut state = ShellState::new();
+        state.navigate_this_pc(Some(PathBuf::from("F:/")));
         state.this_pc_view = crate::shell_state::ThisPcViewMode::Icons;
         let mut clip = sample_item("c", "Trip", "clip", "F:/IMG_6022.MOV");
         clip.duration = 46.;
@@ -10578,6 +10476,48 @@ mod redesign_tests {
         // Portrait clips and landscape videos now occupy equal This PC cells.
         let wide_gap = labels["Zoom"].x - labels["Wide"].x;
         assert!(gap > 0. && (gap - wide_gap).abs() < 2., "{labels:?}");
+    }
+
+    #[test]
+    fn notification_expands_and_closes_at_top_right() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut state = ShellState::new();
+        state.status_toast = Some(("Offline\n/Volumes/Movies".into(), std::time::Instant::now()));
+        let mut frame = |click: Option<Pos2>| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+                ..Default::default()
+            };
+            if let Some(pos) = click {
+                input.events.push(egui::Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary, modifiers: Default::default(),
+                    });
+                }
+            }
+            let mut out = ctx.run_ui(input, |ui| renderer.render_notification(ui, ui.max_rect(), &mut state));
+            out.textures_delta.clear();
+            out.shapes.into_iter().filter_map(|shape| {
+                if let egui::Shape::Text(t) = shape.shape {
+                    Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                } else { None }
+            }).collect::<std::collections::HashMap<_, _>>()
+        };
+        frame(None);
+        frame(None);
+        let labels = frame(None);
+        let more = labels["Show more"];
+        assert!(more.x > 400. && more.y < 200.);
+        assert!(!labels.keys().any(|s| s.contains("/Volumes")));
+        frame(Some(more));
+        let expanded = frame(None);
+        assert!(expanded.keys().any(|s| s.contains("/Volumes")), "{expanded:?}");
+        frame(Some(egui::pos2(757., 72.)));
+        assert!(state.status_toast.is_none());
     }
 
     #[test]
@@ -10637,6 +10577,95 @@ mod redesign_tests {
     }
 
     #[test]
+    fn this_pc_only_lists_direct_files() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut state = ShellState::new();
+        state.add_folder(PathBuf::from("/media"));
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let items = [
+            sample_item("a", "A", "a", "/media/a.mp4"),
+            sample_item("b", "B", "b", "/media/sub/b.mp4"),
+            sample_item("c", "C", "c", "/media/sub/deep/c.mp4"),
+        ];
+        for (folder, expected) in [(None, None), (Some("/media"), Some("a")),
+            (Some("/media/sub"), Some("b")), (Some("/media/sub/deep"), Some("c"))] {
+            state.navigate_this_pc(folder.map(PathBuf::from));
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                renderer.render_this_pc_folder_page(ui, &mut state, &items, &Default::default(), &mut textures);
+            });
+            output.textures_delta.clear();
+            let cache = &state.folder_cache;
+            assert_eq!(cache.visible_videos.len(), expected.iter().count());
+            assert_eq!(cache.visible_videos.first().map(|v| v.id.as_str()), expected);
+            assert_eq!(cache.all_scope_paths.len(), cache.visible_videos.len());
+            if expected != Some("c") {
+                assert_eq!(cache.folder_cards[0].kids.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn this_pc_select_and_drag_files() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.this_pc_view = crate::shell_state::ThisPcViewMode::Details;
+        let root = std::env::temp_dir().join("valor-ui-test");
+        state.navigate_this_pc(Some(root.clone()));
+        let items = ["Alpha", "Beta", "Gamma", "Albums/Nested"].map(|name|
+            sample_item(name, name, name, &root.join(format!("{name}.mp4")).to_string_lossy()));
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let mut frame = |events, modifiers| {
+            let mut action = ShellAction::None;
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 700.))),
+                events: std::iter::once(egui::Event::ModifiersChanged(modifiers)).chain(events).collect(), ..Default::default()
+            }, |ui| {
+                action = renderer.render_this_pc_folder_page(
+                    ui, &mut state, &items, &Default::default(), &mut textures);
+            });
+            out.textures_delta.clear();
+            let labels = out.shapes.into_iter().filter_map(|shape| {
+                if let egui::Shape::Text(t) = shape.shape {
+                    Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                } else { None }
+            }).collect::<std::collections::HashMap<_,_>>();
+            (action, labels, state.selected_media.len())
+        };
+        let none = egui::Modifiers::NONE;
+        let (_, labels, _) = frame(vec![], none);
+        let a = labels["Alpha"];
+        let target = labels["Albums"];
+        let pointer = |pos, pressed, modifiers| vec![egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {pos, button: egui::PointerButton::Primary, pressed, modifiers}];
+        for (pos, mods, expected) in [(a, egui::Modifiers::COMMAND, 1),
+            (labels["Gamma"], egui::Modifiers::SHIFT, 3), (labels["Beta"], egui::Modifiers::COMMAND, 2)] {
+            frame(pointer(pos, true, mods), mods);
+            let (action, _, count) = frame(pointer(pos, false, mods), mods);
+            assert!(matches!(action, ShellAction::None));
+            assert_eq!(count, expected);
+        }
+        let (_, labels, _) = frame(vec![], none);
+        let delete = labels["Delete…"];
+        frame(pointer(delete, true, none), none);
+        let (delete_action, _, _) = frame(pointer(delete, false, none), none);
+        assert!(matches!(delete_action, ShellAction::DeleteFiles(paths) if paths.len() == 2));
+        frame(pointer(a, true, none), none);
+        frame(vec![egui::Event::PointerMoved(a + vec2(15., 0.))], none);
+        frame(vec![egui::Event::PointerMoved(target)], none);
+        let (action, _, _) = frame(pointer(target, false, none), none);
+        let ShellAction::MoveFiles(paths, Some(folder)) = action else {panic!("No drop")};
+        assert_eq!(folder, root.join("Albums"));
+        assert_eq!(paths.len(), 2);
+        assert!(paths.contains(&root.join("Alpha.mp4")) && paths.contains(&root.join("Gamma.mp4")));
+    }
+
+    #[test]
     fn this_pc_add_folder_opens_picker_before_sorted_folders() {
         use crate::shell_state::ThisPcViewMode::*;
         let tokens = ShellTokens::default();
@@ -10683,6 +10712,7 @@ mod redesign_tests {
     #[test]
     fn details_rows_start_under_header() {
         let mut state = ShellState::new();
+        state.navigate_this_pc(Some(PathBuf::from("F:/")));
         state.settings.skin_id = "amber-dark".into();
         state.selected_nav = NavItem::Library;
         state.library_subview = crate::shell_state::LibrarySubView::Folders;
@@ -10693,7 +10723,8 @@ mod redesign_tests {
         let icons = IconRegistry::new();
         let renderer = ShellRenderer::new(&tokens, &icons);
         let mut textures = crate::texture_cache::LruTextureCache::new();
-        let items: Vec<_> = (0..21).map(|i| sample_item(&i.to_string(), &format!("Row{i:02}"), &i.to_string(), &format!("F:/Row{i}.mkv"))).collect();
+        let mut items: Vec<_> = (0..21).map(|i| sample_item(&i.to_string(), &format!("Row{i:02}"), &i.to_string(), &format!("F:/Row{i}.mkv"))).collect();
+        items.push(sample_item("nested", "Nested", "nested", "F:/Albums/Nested.mkv"));
         for width in [1280., 1920.] {
             let out = ctx.run_ui(egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 760.))),
@@ -10709,7 +10740,7 @@ mod redesign_tests {
             for shape in out.shapes {
                 if let egui::Shape::Text(t) = shape.shape {
                     if t.galley.text() == "Date modified" { header = Some(t.pos.y); }
-                    if t.galley.text() == "Add folder" && shape.clip_rect.contains(t.pos) {
+                    if t.galley.text() == "Albums" && shape.clip_rect.contains(t.pos) {
                         first_entry.get_or_insert(t.pos.y);
                     }
                     if t.galley.text().starts_with("Row") && shape.clip_rect.contains(t.pos) { rows.push(t.pos.y); }
@@ -10866,6 +10897,119 @@ mod redesign_tests {
             assert!(state.active_popup.is_none());
             out_esc.textures_delta.clear();
         }
+    }
+
+    #[test]
+    fn recent_series_badge_tracks_new_episode_even_when_an_older_episode_is_next() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let items = [1, 2].map(|n| {
+            let name = format!("Test S01E0{n}");
+            let mut item = sample_item(&name, &name, &name, &format!("F:/Shows/{name}.mkv"));
+            item.series_id = Some("test".into());
+            item.episode_number = Some(n);
+            item.season_number = Some(1);
+            item
+        });
+        state.ensure_library_models(&items, &Default::default());
+        let key = state.library_cache.series[0].series_key.clone();
+        for pending in [true, false] {
+            state.discovered_media.clear();
+            if pending { state.discovered_media.insert(items[1].fingerprint.clone()); }
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 650.))),
+                ..Default::default()
+            }, |ui| {
+                crate::showcase::lane(ui, &mut state, &mut textures, &mut ShellAction::None,
+                    "recent", &[crate::showcase::Entry(&items[0], Some(&key), "Test", 0., 100.)]);
+            });
+            out.textures_delta.clear();
+            assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Text(t) if t.galley.text() == "New Episode")), pending);
+        }
+    }
+
+    #[test]
+    fn watch_now_opens_new_episode_and_card_keeps_resume_target() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let items = [1,2].map(|n| {
+            let title = format!("Show S01E0{n}");
+            let mut item = sample_item(&title,&title,&title,&format!("F:/Show/{title}.mkv"));
+            item.series_id = Some("show".into());
+            item.episode_number = Some(n);
+            item.season_number = Some(1);
+            item
+        });
+        state.ensure_library_models(&items,&Default::default());
+        state.discovered_media.insert(items[1].fingerprint.clone());
+        let key = state.library_cache.series[0].series_key.clone();
+        let rect = Rect::from_min_size(egui::pos2(40.,40.),vec2(318.,179.));
+        for (point, badge) in [(rect.center_bottom()-vec2(0.,12.),true),(rect.center(),false)] {
+            let mut action = ShellAction::None;
+            for pressed in [None,Some(true),Some(false)] {
+                let mut events = vec![egui::Event::PointerMoved(point)];
+                if let Some(pressed)=pressed {
+                    events.push(egui::Event::PointerButton{pos:point,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()});
+                }
+                let mut output = ctx.run_ui(egui::RawInput{events,..Default::default()},|ui|{
+                    let response=ui.interact(rect,ui.id().with("arrival"),Sense::click());
+                    if crate::showcase::resume(ui,&state,&mut textures,&items[0],Some(&key),"Show",rect,&response,40.,90.,&mut action) {
+                        action=ShellAction::PlayMedia(items[0].file_path.clone().into());
+                    }
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(action,ShellAction::PlayMedia(items[usize::from(badge)].file_path.clone().into()));
+        }
+    }
+
+    #[test]
+    #[ignore = "local release frame timing"]
+    fn benchmark_library_reveal() {
+        let ctx=egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens=ShellTokens::from_skin_id("netflix");
+        let icons=IconRegistry::new();
+        let renderer=ShellRenderer::new(&tokens,&icons);
+        let mut state=ShellState::new();
+        state.settings.skin_id="netflix".into();
+        state.settings_reduce_motion=false;
+        state.selected_nav=NavItem::Library;
+        state.library_tab=crate::view_models::LibraryTab::Movies;
+        let mut textures=crate::texture_cache::LruTextureCache::new();
+        let items=(0..5000).map(|i|{
+            let name=format!("Title {i}");
+            let mut item=sample_item(&name,&name,&name,&format!("/Movies/{name}.mkv"));
+            item.duration=7200.;
+            item
+        }).collect::<Vec<_>>();
+        let positions=Default::default();
+        let mut timings=Vec::new();
+        for n in 0..121 {
+            let start=std::time::Instant::now();
+            let mut out=ctx.run_ui(egui::RawInput{
+                time:Some(n as f64/60.),
+                screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1440.,900.))),
+                ..Default::default()
+            },|ui|{
+                crate::motion::player(ui, n%24!=0, false);
+                renderer.show_with_data(ui,&mut state,items.len(),0,&items,&[],&[],&positions,&mut textures);
+                crate::motion::skeleton(ui,Rect::from_min_size(Pos2::ZERO,vec2(220.,125.)),false);
+            });
+            if n==1 {
+                let titles=out.shapes.iter().filter(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("Title "))).count();
+                assert!(titles>0, "benchmark requires visible movie cards");
+            }
+            let _=ctx.tessellate(out.shapes,out.pixels_per_point);
+            out.textures_delta.clear();
+            let ms=start.elapsed().as_secs_f64()*1000.;
+            if n==0 {eprintln!("Cold frame {ms:.2} ms");} else {timings.push(ms);}
+        }
+        timings.sort_by(f64::total_cmp);
+        eprintln!("Library CPU frames, {} movies, p95 {:.2} ms, max {:.2} ms",state.library_cache.movies.len(),timings[113],timings[119]);
     }
 
     #[test]
@@ -11224,6 +11368,13 @@ mod redesign_tests {
                 }).state.clamped_offset().y;
                 crate::showcase::previews(ui,&mut state,&mut textures,&mut ShellAction::None);
             });
+            if preview {
+                assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == Color32::LIGHT_GRAY
+                        && (points[1].x - points[0].x - 180.).abs() < 0.1)),
+                    "collapsed progress track leaked under the preview");
+            }
             preview |= out.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Rect(r) if r.fill == Color32::from_gray(24) && r.rect.width() > 300.));
             assert!(!out.shapes.iter().any(|s| matches!(&s.shape,

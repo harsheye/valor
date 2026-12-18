@@ -93,21 +93,54 @@ fn fmt_hms(secs: f64) -> String {
     }
 }
 
+pub fn begin_player_cast(ctx: &egui::Context, state: &mut ShellState) {
+    if state.cast_modal_open && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+        state.cast_modal_open = false;
+        if !matches!(state.cast_snapshot.stage, CastPrepStage::Idle | CastPrepStage::Playing | CastPrepStage::Paused | CastPrepStage::Error) {
+            state.cast_actions.push(CastUiAction::Disconnect);
+        }
+    }
+    let t = ctx.animate_bool_with_time(Id::new("player_cast_motion"), state.cast_modal_open, 0.26);
+    ctx.data_mut(|d| d.insert_temp(Id::new("player_cast_progress"), t * t * (3. - 2. * t)));
+}
+
+pub(crate) fn player_cast_progress(ctx: &egui::Context) -> f32 {
+    ctx.data(|d| d.get_temp(Id::new("player_cast_progress"))).unwrap_or_default()
+}
+
+pub(crate) fn cast_toggle(ui: &Ui, rect: Rect, size: f32, t: f32) -> Rect {
+    ui.ctx().data_mut(|d| d.insert_temp(Id::new("player_cast_origin"), rect.center()));
+    let squash = 4. * t * (1. - t);
+    let glyph = Rect::from_center_size(rect.center(), size * vec2(1. + 0.12 * squash, 1. - 0.42 * squash));
+    glyph
+}
+
+pub fn render_player_cast(ui: &mut Ui, bounds: Rect, state: &mut ShellState, tokens: &ShellTokens) {
+    let t = player_cast_progress(ui.ctx());
+    if t > 0. {
+        render_picker(ui, bounds, state, tokens, Some(t));
+    }
+}
+
 pub fn render_cast_picker_modal(
     ui: &mut Ui,
     window_rect: Rect,
     state: &mut ShellState,
     tokens: &ShellTokens,
 ) {
-    if !state.cast_modal_open {
-        return;
+    if state.cast_modal_open {
+        render_picker(ui, window_rect, state, tokens, None);
     }
+}
+
+fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens: &ShellTokens, motion: Option<f32>) {
+    let was_open = state.cast_modal_open;
     let cinema = state.settings.skin_id.eq_ignore_ascii_case("netflix");
     let themed = cinema.then(|| netflix_cast::palette(tokens));
     let tokens = themed.as_ref().unwrap_or(tokens);
     let pending = !matches!(state.cast_snapshot.stage,
         CastPrepStage::Idle | CastPrepStage::Playing | CastPrepStage::Paused | CastPrepStage::Error);
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if motion.is_none() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         state.cast_modal_open = false;
         if pending {state.cast_actions.push(CastUiAction::Disconnect);}
         return;
@@ -144,7 +177,14 @@ pub fn render_cast_picker_modal(
     let is_casting = matches!(state.cast_snapshot.stage, CastPrepStage::Playing | CastPrepStage::Paused)
         && state.cast_snapshot.device.is_some();
     let preparing = pending;
-    let modal_w = (window_rect.width() - 48.).clamp(300., 680.);
+    let anchor = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(Id::new("player_cast_origin")))
+        .unwrap_or(window_rect.right_top() + vec2(-36., 36.));
+    let inset = vec2(-26., 26.);
+    let modal_w = if motion.is_some() {
+        (anchor.x - inset.x - window_rect.left() - 8.).clamp(300., 680.)
+    } else {
+        (window_rect.width() - 48.).clamp(300., 680.)
+    };
     let list_h = if filtered_devices.is_empty() {
         if cinema && modal_w >= 513. {112.} else {152.}
     } else {
@@ -176,33 +216,42 @@ pub fn render_cast_picker_modal(
     let modal_h = desired_h.min((window_rect.height() - 32.).max(120.));
     let modal_rect = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
 
-    // Entrance: fade/slide the card in over ~180ms (UI Pro Max: exit faster than enter).
-    let open_t = ui
-        .ctx()
-        .animate_bool_with_time(Id::new("valor_cast_picker_open"), true, 0.18);
-    let modal_rect = modal_rect.translate(vec2(0.0, (1.0 - open_t) * 10.0));
-
-    egui::Area::new(Id::new("valor_cast_picker_modal"))
+    let open_t = motion.unwrap_or_else(|| ui.ctx().animate_bool_with_time(Id::new("valor_cast_picker_open"), true, 0.18));
+    let modal_rect = if motion.is_some() {
+        // Keep the close button over the original Cast button as the list grows.
+        let corner = anchor - inset;
+        let left = (corner.x - modal_w).max(window_rect.left() + 8.);
+        let top = corner.y.max(window_rect.top() + 8.);
+        Rect::from_min_size(pos2(left, top), vec2(modal_w.min(window_rect.right() - left - 8.),
+            modal_h.min((window_rect.bottom() - top - 8.).max(120.))))
+    } else {
+        modal_rect.translate(vec2(0., (1. - open_t) * 10.))
+    };
+    let modal_h = modal_rect.height();
+    let area_id = Id::new(("valor_cast_picker_modal", motion.is_some()));
+    egui::Area::new(area_id)
         .order(Order::Foreground)
         .fixed_pos(window_rect.min)
+        .fade_in(motion.is_none())
         .show(ui.ctx(), |ui| {
             let backdrop = ui.allocate_rect(window_rect, Sense::click());
-            let scrim_alpha = (176. * open_t) as u8;
-            ui.painter().rect_filled(
-                window_rect,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, scrim_alpha),
-            );
+            if motion.is_none() {
+                ui.painter().rect_filled(window_rect, CornerRadius::ZERO, Color32::from_black_alpha((176. * open_t) as u8));
+            }
             if backdrop.clicked() {
                 let inside = backdrop
                     .interact_pointer_pos()
                     .is_some_and(|p| modal_rect.contains(p));
                 if !inside {
                     state.cast_modal_open = false;
-                    return;
+                    if motion.is_none() { return; }
                 }
             }
 
+            if motion.is_some() && open_t < 1. {
+                ui.disable();
+                ui.set_opacity((open_t * 2.).min(1.));
+            }
             ui.allocate_rect(modal_rect, Sense::click());
             if !cinema { paint_modal_card(ui, modal_rect, 20, tokens); }
 
@@ -212,7 +261,7 @@ pub fn render_cast_picker_modal(
             let inner = modal_rect.shrink(if modal_h < desired_h { 14. } else { 24. });
             let mut body = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             body.set_clip_rect(inner);
-            netflix_cast::header(&mut body, state, tokens, is_casting);
+            netflix_cast::header(&mut body, state, tokens, is_casting, motion.is_some());
             let scroll_key = ("cast_body",state.cast_filter_proto,state.cast_options_expanded);
             let content = |mut cui: &mut Ui| {
             // Keep custom-painted controls inside the scrolling viewport.
@@ -639,8 +688,30 @@ pub fn render_cast_picker_modal(
             #[cfg(test)]
             ui.ctx().data_mut(|d| d.insert_temp(Id::new("cast_overflow"), _body.content_size.y - _body.inner_rect.height()));
 
+            if let Some(t) = motion {
+                let pivot = modal_rect.right_top() + inset;
+                let scale = 0.05 + 0.95 * t;
+                let center = anchor.lerp(pivot, t);
+                ui.ctx().transform_layer_shapes(ui.layer_id(), egui::emath::TSTransform::new(
+                    center.to_vec2() - pivot.to_vec2() * scale, scale));
+
+                // Paint after scaling the card so the toggle stays full size.
+                let hit = Rect::from_center_size(center, vec2(36., 36.));
+                let close = ui.interact(hit, Id::new("player_cast_close"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close Cast");
+                let color = tokens.text_primary;
+                ui.painter().circle_filled(center, 18., color.gamma_multiply(if close.hovered() { 0.18 } else { 0.08 }));
+                let squash = 4. * t * (1. - t);
+                let arm = vec2(6.5 + squash, 6.5 - 3. * squash);
+                for delta in [arm, vec2(arm.x, -arm.y)] {
+                    ui.painter().line_segment([center - delta, center + delta],
+                        Stroke::new(2., color.gamma_multiply(t)));
+                }
+                if close.clicked() { state.cast_modal_open = false; }
+            }
         });
-    if pending && !state.cast_modal_open {
+    if was_open != state.cast_modal_open { ui.ctx().request_repaint(); }
+    if pending && was_open && !state.cast_modal_open {
         state.cast_actions.push(CastUiAction::Disconnect);
     }
     if !state.cast_actions.is_empty() { ui.ctx().request_repaint(); }
@@ -969,6 +1040,30 @@ mod tests {
                 "{skin} {pos:?}"
             );
           }
+        }
+    }
+
+    #[test]
+    fn player_picker_animates_both_ways_without_cast_commands() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let mut state = ShellState::new();
+        let tokens = ShellTokens::from_accent_and_mode("orchid", "dark", false);
+        for open in [false, true, false] {
+            state.cast_modal_open = open;
+            let mut intermediate = false;
+            for _ in 0..24 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    begin_player_cast(ui.ctx(), &mut state);
+                    let t = player_cast_progress(ui.ctx());
+                    intermediate |= t > 0. && t < 1.;
+                    render_player_cast(ui, ui.ctx().content_rect(), &mut state, &tokens);
+                });
+                output.textures_delta.clear();
+                assert!(state.cast_actions.is_empty());
+            }
+            assert_eq!(player_cast_progress(&ctx), if open { 1. } else { 0. });
+            if open { assert!(intermediate); }
         }
     }
 

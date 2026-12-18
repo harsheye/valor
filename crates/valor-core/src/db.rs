@@ -1607,6 +1607,17 @@ impl Database {
         Ok(pos)
     }
 
+    /// Replaying a completed episode must not make it new again.
+    pub fn completed_fingerprints(&self) -> Result<std::collections::HashSet<String>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT fingerprint FROM playback_positions WHERE completed = 1
+             UNION SELECT fingerprint FROM watch_sessions WHERE completed = 1",
+        )?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn get_all_playback_positions(
         &self,
     ) -> Result<std::collections::HashMap<String, PlaybackPosition>, DbError> {
@@ -2260,6 +2271,24 @@ impl Database {
     pub fn delete_item(&self, item_id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM items WHERE id = ?1;", params![item_id])?;
+        Ok(())
+    }
+
+    /// Change just this path, even when other copies share its fingerprint.
+    pub fn apply_file_change(&self, old: &str, new: Option<&str>, title: Option<&str>) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let old = normalize_path_string(old);
+        if let Some(new) = new {
+            let new = normalize_path_string(new);
+            tx.execute("DELETE FROM media_files WHERE path = ?1 AND path != ?2", params![new, old])?;
+            tx.execute("UPDATE items SET title = COALESCE(?1, title) WHERE file_id IN (SELECT id FROM media_files WHERE path = ?2)", params![title, old])?;
+            tx.execute("UPDATE media_files SET path = ?1, folder_id = NULL WHERE path = ?2", params![new, old])?;
+        } else {
+            tx.execute("DELETE FROM items WHERE file_id IN (SELECT id FROM media_files WHERE path = ?1)", params![old])?;
+            tx.execute("DELETE FROM media_files WHERE path = ?1", params![old])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

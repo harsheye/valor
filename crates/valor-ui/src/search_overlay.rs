@@ -544,6 +544,8 @@ fn fmt_watched_meta(watched: usize, total: usize) -> String {
 /// ready; falls back to a darkened letter tile so rows never look empty.
 fn paint_thumb(
     ui: &Ui,
+    state: &ShellState,
+    key: Option<&str>,
     rect: Rect,
     fingerprint: &str,
     title: &str,
@@ -551,6 +553,15 @@ fn paint_thumb(
 ) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(0x0E, 0x0D, 0x10));
+    if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+        if let Some(tex) = crate::showcase::art(ui, state, textures, fingerprint, key, false) {
+            crate::design_tokens::paint_cover_image(ui, &tex, rect, CornerRadius::same(8));
+            let info = crate::title_art::info(state, fingerprint, key);
+            let logo = crate::title_art::logo(ui.ctx(), state, textures, info);
+            crate::title_art::paint(painter, rect, Some(&tex), logo.as_ref(), "", 0.);
+            return;
+        }
+    }
     let path = crate::media_pages::thumbnail_path(fingerprint);
     let tex = textures.get_or_request(ui.ctx(), fingerprint, path.as_ref());
     if let Some(tex) = tex {
@@ -1113,7 +1124,7 @@ pub fn render_search_overlay(
                                             );
                                             let thumb_fp = ms.episodes.first().map(|e| e.item.fingerprint.clone())
                                                 .unwrap_or_else(|| ms.card.primary_fingerprint.clone());
-                                            paint_thumb(ui, thumb_r, &thumb_fp, &ms.card.title, textures);
+                                            paint_thumb(ui, state, Some(&ms.card.series_key), thumb_r, &thumb_fp, &ms.card.title, textures);
 
                                             let title_x = thumb_r.max.x + 9.0;
 
@@ -1424,7 +1435,7 @@ pub fn render_search_overlay(
                                                     pos2(r.min.x + 14.0, r.center().y - thumb_h * 0.5),
                                                     vec2(thumb_w, thumb_h),
                                                 );
-                                                paint_thumb(ui, thumb_r, &mi.item.fingerprint, &mi.item.title, textures);
+                                                paint_thumb(ui, state, None, thumb_r, &mi.item.fingerprint, &mi.item.title, textures);
 
                                                 let mut title_job = build_highlighted_job(
                                                     &mi.item.title,

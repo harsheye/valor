@@ -293,6 +293,8 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
+    let cast_t = crate::cast_ui::player_cast_progress(ui.ctx());
+    if cast_t > 0. { state.pending_click_at = None; }
     if let Some(clicked_at) = state.pending_click_at {
         if clicked_at.elapsed() >= Duration::from_millis(220) {
             state.pending_click_at = None;
@@ -337,7 +339,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     // full-window canvas interact at all — the panel is the only
     // interactive surface, and clicks outside it still fall through to
     // the close-on-outside logic below.
-    let panel_open_now = state.active_panel.is_some() || state.volume_popup_open;
+    let panel_open_now = cast_t > 0. || state.active_panel.is_some() || state.volume_popup_open;
     let canvas_resp = if panel_open_now {
         ui.interact(
             Rect::NOTHING,
@@ -486,18 +488,26 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
     let panel_open = state.active_panel.is_some() || show_next_ep_auto || state.volume_popup_open;
     let skipping = controller.snapshot().seek_in_progress || controller.ui_state().skip_transition.is_some();
-    let chrome_visible = (!skipping && controller.snapshot().state == PlaybackState::Paused)
+    let chrome_visible = cast_t > 0. || (!skipping && controller.snapshot().state == PlaybackState::Paused)
         || panel_open
         || state.panel_hover.is_some()
         || state.is_dragging_seek
         || state.last_mouse_move.elapsed() < Duration::from_secs(3);
 
-    if !chrome_visible {
+    let alpha = crate::cnx_player::controls_alpha(&ctx, chrome_visible, prefers_reduced);
+    let drop = crate::cnx_player::subtitle_drop(alpha, prefers_reduced);
+    if let Some(cmd) = crate::cnx_player::subtitle_margin_change(ui, controller.snapshot().token, 106, drop) {
+        controller.raw_command(cmd);
+    }
+    if let Some(delay) = Duration::from_secs(3).checked_sub(state.last_mouse_move.elapsed()) {
+        ctx.request_repaint_after(delay);
+    }
+    if alpha <= 0. {
         ctx.set_cursor_icon(CursorIcon::None);
     }
 
     if !controller.cues.trim().is_empty() {
-        render_subtitles(ui.painter(), win_rect, &tk, &controller.cues, controller);
+        render_subtitles(ui.painter(), win_rect.translate(Vec2::new(0., drop * win_rect.height() / 720.)), &tk, &controller.cues, controller);
     }
 
     draw_cinema_volume_osd(ui, win_rect, &tk, &mut state, prefers_reduced);
@@ -645,7 +655,9 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     };
     let mut hover_trigger_rect: Option<Rect> = None;
 
-    if chrome_visible {
+    if alpha > 0. {
+        let opacity = ui.opacity();
+        ui.multiply_opacity(alpha);
         let top_grad = Rect::from_min_size(win_rect.min, Vec2::new(win_rect.width(), tk.top_gradient_h));
         draw_gradient_rect(ui.painter(), top_grad, tk.gradient_top, Color32::TRANSPARENT);
 
@@ -682,13 +694,14 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 ),
                 Vec2::splat(tk.top_back_glyph),
             );
+            let glyph = crate::cast_ui::cast_toggle(ui, cast_top_rect, tk.top_back_glyph, cast_t);
             let cast_top_resp = accessible_button(ui, cast_top_rect, Id::new("cinema_top_cast"), "Cast to device", &tk);
             draw_icon(
                 ui.painter(),
                 cast_top_rect.center(),
-                tk.top_back_glyph,
+                glyph.height(),
                 tk.icon_stroke,
-                if cast_top_resp.hovered() { tk.text_primary } else { Color32::from_rgb(0xe8, 0xe8, 0xe8) },
+                (if cast_top_resp.hovered() { tk.text_primary } else { Color32::from_rgb(0xe8, 0xe8, 0xe8) }).gamma_multiply(1. - cast_t),
                 CinemaIcon::Cast,
             );
             if cast_top_resp.clicked() {
@@ -1024,6 +1037,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 );
             }
         }
+        ui.set_opacity(opacity);
     }
 
     controller.show_window_actions(ui, win_rect);

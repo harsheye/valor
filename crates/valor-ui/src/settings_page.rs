@@ -1893,7 +1893,7 @@ fn render_audio_tab(
                     ui,
                     Id::new("set_default_volume"),
                     &mut pct,
-                    0..=100,
+                    0..=valor_player::MAX_VOLUME as i32,
                     &pct_text,
                     tokens,
                 );
@@ -2884,10 +2884,21 @@ fn render_library_tab(
                     .color(tokens.text_primary),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if outline_icon_button(ui, tokens, Some(icons), None, "Exclude folder…", 124.0)
-                    .clicked()
-                {
-                    out = Some(ShellAction::ExcludeSubfolderPicker);
+                let button = outline_icon_button(ui, tokens, Some(icons), None, "Exclude folder…", 124.0);
+                if let [root] = state.root_folders.as_slice() {
+                    if button.clicked() {
+                        out = Some(ShellAction::ExcludeSubfolderInRoot(root.path.clone()));
+                    }
+                } else {
+                    egui::Popup::menu(&button).show(|ui| {
+                        ui.label(if state.root_folders.is_empty() { "Add a library folder first." } else { "Choose a parent folder" });
+                        for root in &state.root_folders {
+                            if ui.button(root.path.display().to_string()).clicked() {
+                                out = Some(ShellAction::ExcludeSubfolderInRoot(root.path.clone()));
+                                ui.close();
+                            }
+                        }
+                    });
                 }
             });
         },
@@ -3278,37 +3289,13 @@ fn render_integrations_tab(
             }
             hairline(ui, tokens);
 
-            // LRCLIB
-            let (dot, st) =
-                integration_status_visual(state, "lrclib", state.settings.audio_lyrics, tokens);
-            if state.settings.audio_lyrics {
-                integration_row(
-                    ui,
-                    tokens,
-                    icons,
-                    Id::new("int_lrclib"),
-                    "settings.lrclib",
-                    "LRCLIB",
-                    dot,
-                    st,
-                    IntegrationControl::Toggle(&mut state.settings.audio_lyrics),
-                );
-            } else {
-                let (row_click, clicked) = integration_row(
-                    ui,
-                    tokens,
-                    icons,
-                    Id::new("int_lrclib"),
-                    "settings.lrclib",
-                    "LRCLIB",
-                    dot,
-                    st,
-                    IntegrationControl::ConnectButton,
-                );
-                if row_click || clicked {
-                    state.settings.audio_lyrics = true;
-                }
-            }
+            let enabled = state.settings.audio_lyrics;
+            let (clicked, _) = integration_row(
+                ui, tokens, icons, Id::new("player_lyrics"), "transport.audio", "Player lyrics",
+                if enabled { tokens.accent } else { tokens.text_secondary }, "Local files",
+                IntegrationControl::Toggle(&mut state.settings.audio_lyrics),
+            );
+            if clicked { state.settings.audio_lyrics = !enabled; }
         }
     });
 
@@ -3316,7 +3303,6 @@ fn render_integrations_tab(
     hairline(ui, tokens);
     ui.add_space(12.0);
 
-    // Bottom bar: MusicBrainz on left | Check connections on right.
     let checking = any_api_checking(state);
     if checking {
         ui.ctx().request_repaint();
@@ -3325,38 +3311,6 @@ fn render_integrations_tab(
         vec2(ui.available_width(), 44.0),
         Layout::left_to_right(Align::Center),
         |ui| {
-            let (dot, st) = integration_status_visual(
-                state,
-                "musicbrainz",
-                state.settings.audio_credits,
-                tokens,
-            );
-            let (mb_r, mb_resp) = ui.allocate_exact_size(vec2(260.0, 36.0), Sense::click());
-            if mb_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if mb_resp.clicked() {
-                state.settings.audio_credits = !state.settings.audio_credits;
-            }
-            let icon_r = Rect::from_center_size(pos2(mb_r.left() + 14.0, mb_r.center().y), vec2(22.0, 22.0));
-            icons.paint_icon(ui, "settings.musicbrainz", icon_r, tokens.text_primary);
-            ui.painter().text(
-                pos2(mb_r.left() + 38.0, mb_r.center().y),
-                Align2::LEFT_CENTER,
-                "MusicBrainz",
-                crate::cnx_theme::font_outfit_semibold(15.0),
-                tokens.text_primary,
-            );
-            ui.painter()
-                .circle_filled(pos2(mb_r.left() + 150.0, mb_r.center().y), 3.5, dot);
-            ui.painter().text(
-                pos2(mb_r.left() + 159.0, mb_r.center().y),
-                Align2::LEFT_CENTER,
-                st,
-                FontId::proportional(13.0),
-                tokens.text_secondary,
-            );
-
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let lbl = if checking {
                     "Checking…"
@@ -3812,18 +3766,18 @@ fn render_permissions_tab(
             let discovery_text = if scanning {
                 "Scanning…"
             } else if state.lan_access_error.is_some() {
-                "Blocked"
+                "Scan failed"
             } else {
-                "On"
+                "Idle"
             };
             let casting_text = if state.share_server_url.is_some()
                 || receivers > 0
                 || !state.discovered_valor_peers.is_empty()
-                || !state.settings.valor_share.enabled
+
             {
                 "Ready"
             } else {
-                "Listening"
+                "No devices found"
             };
 
             let w = ui.available_width();
@@ -3837,9 +3791,11 @@ fn render_permissions_tab(
                     ui.add_space(8.0);
                     ui.label(RichText::new(label).size(14.5).color(tokens.text_primary));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (cr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                        icons.paint_icon(ui, "check", cr, tokens.text_primary);
-                        ui.add_space(4.0);
+                        if val == "Ready" {
+                            let (cr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                            icons.paint_icon(ui, "check", cr, tokens.text_primary);
+                            ui.add_space(4.0);
+                        }
                         ui.label(RichText::new(val).size(13.5).color(tokens.text_primary));
                     });
                 });
@@ -3851,6 +3807,10 @@ fn render_permissions_tab(
                 ui.spacing_mut().item_spacing.x = 18.0;
                 if solid_accent_button(ui, tokens, "Scan devices", 126.0).clicked() {
                     *action = ShellAction::Permission("scan");
+                }
+                #[cfg(target_os = "macos")]
+                if outline_icon_button(ui, tokens, Some(icons), None, "Local Network", 126.0).clicked() {
+                    *action = ShellAction::Permission("network");
                 }
                 let (fw_r, fw_resp) = ui.allocate_exact_size(vec2(86.0, 32.0), Sense::click());
                 if fw_resp.hovered() {
@@ -3942,6 +3902,7 @@ fn render_permissions_tab(
             }
             ui.add_space(16.0);
 
+            ui.label(RichText::new(&state.login_status).size(12.5).color(tokens.text_secondary));
             let btn_w = ui.available_width();
             let (btn_r, btn_resp) = ui.allocate_exact_size(vec2(btn_w, 38.0), Sense::click());
             if btn_resp.hovered() {
@@ -3966,7 +3927,7 @@ fn render_permissions_tab(
             ui.painter().text(
                 pos2(btn_r.left() + 36.0, btn_r.center().y),
                 Align2::LEFT_CENTER,
-                "Open system settings",
+                if cfg!(target_os = "macos") { "Open Login Items" } else { "Open system settings" },
                 FontId::proportional(13.5),
                 tokens.text_primary,
             );
@@ -3986,6 +3947,38 @@ fn render_permissions_tab(
     ui.add_space(14.0);
 
     group_heading(ui, "Files & removable drives", tokens);
+    if cfg!(target_os = "macos") {
+        ui.label(RichText::new("Choose a folder to scan. If access is denied, allow Valor in Files & Folders, then retry.")
+            .size(13.0).color(tokens.text_secondary));
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if solid_accent_button(ui, tokens, "Add folder", 112.0).clicked() {
+                *action = ShellAction::AddFolderPicker;
+            }
+            if outline_icon_button(ui, tokens, Some(icons), None, "Files & Folders", 136.0).clicked() {
+                *action = ShellAction::Permission("files");
+            }
+        });
+        for root in &state.root_folders {
+            ui.add_space(8.0);
+            hairline(ui, tokens);
+            let status = state.scan_status.get(&root.path).map(String::as_str)
+                .unwrap_or(if root.is_missing { "Folder unavailable" } else { "Access not checked" });
+            let failed = status.starts_with("Scan failed:") || status == "Folder unavailable";
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(&root.name).strong().color(tokens.text_primary));
+                if !status.starts_with("Scanning") && outline_icon_button(
+                    ui, tokens, Some(icons), None, if failed { "Retry" } else { "Scan" }, 76.0,
+                ).clicked() {
+                    *action = ShellAction::ScanFolder(root.path.clone());
+                }
+            });
+            ui.label(RichText::new(root.path.display().to_string()).size(12.0).color(tokens.text_secondary));
+            ui.label(RichText::new(status).size(13.0)
+                .color(if failed { tokens.danger_text } else { tokens.text_secondary }));
+        }
+        return;
+    }
     let full_w = ui.available_width();
     let left_col_w = (full_w * 0.34).clamp(228.0, 290.0);
     let manage_w = 92.0;

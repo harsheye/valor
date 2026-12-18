@@ -12,9 +12,7 @@ pub(crate) fn art(
     key: Option<&str>,
     poster: bool,
 ) -> Option<TextureHandle> {
-    let info = key
-        .and_then(|k| state.tmdb_info_for(k))
-        .or_else(|| state.tmdb_library_details.get(fp));
+    let info = crate::title_art::info(state, fp, key);
     let wide = info.and_then(|i| i.backdrop_path.clone());
     let tall = info.and_then(|i| i.poster_path.clone());
     let local = crate::media_pages::thumbnail_path(fp);
@@ -93,9 +91,7 @@ pub fn feature(
 ) -> bool {
     let tex = art(ui, state, cache, &item.fingerprint, key, !home);
     ambient(ui, tex.as_ref(), home);
-    let info = key
-        .and_then(|k| state.tmdb_info_for(k))
-        .or_else(|| state.tmdb_library_details.get(&item.fingerprint));
+    let info = crate::title_art::info(state, &item.fingerprint, key);
     let available = ui.available_width();
     let r = if home {
         crate::hero_preview::billboard(ui, available)
@@ -114,8 +110,8 @@ pub fn feature(
         .on_hover_cursor(CursorIcon::PointingHand);
     ui.painter()
         .rect_filled(cover, 22, Color32::from_rgb(24, 24, 24));
-    if let Some(t) = tex {
-        paint_cover_image(ui, &t, cover, CornerRadius::same(22));
+    if let Some(t) = &tex {
+        paint_cover_image(ui, t, cover, CornerRadius::same(22));
     }
     let preview_path = std::path::Path::new(&item.file_path);
     let mut preview_control_clicked = false;
@@ -219,10 +215,7 @@ pub fn feature(
         14.,
         1,
     );
-    if let Some(t) = info
-        .and_then(|i| i.logo_path.as_ref())
-        .and_then(|p| cache.get_or_request(ui.ctx(), &p.to_string_lossy(), Some(p)))
-    {
+    if let Some(t) = crate::title_art::logo(ui.ctx(), state, cache, info) {
         let size = t.size_vec2();
         let scale = (width / size.x).min(((y - r.top() - 8.).clamp(28., 125.)) / size.y);
         ui.painter().image(
@@ -249,7 +242,9 @@ pub fn feature(
             state.hero_preview_muted=!state.hero_preview_muted;
         }
     }
-    !preview_control_clicked && (response.clicked() || play_clicked)
+    let play = !preview_control_clicked && (response.clicked() || play_clicked);
+    if play { crate::motion::origin(ui.ctx(), cover, tex.as_ref()); }
+    play
 }
 
 pub fn lane_range(
@@ -312,6 +307,35 @@ pub struct Entry<'a>(
     pub f64,
     pub f64,
 );
+fn arrival<'a>(state: &'a ShellState, item: &'a MediaItem, key: Option<&str>) -> Option<&'a MediaItem> {
+    if state.discovered_media.is_empty() { return None; }
+    let episodes = key.and_then(|k| state.library_cache.series_index.get(k))
+        .and_then(|&i| state.library_cache.series.get(i))
+        .map_or(std::slice::from_ref(item), |series| series.episodes.as_slice());
+    episodes.iter().filter(|e| !e.is_missing && e.episode_number.is_some()
+        && state.discovered_media.contains(&e.fingerprint))
+        .min_by_key(|e| (e.season_number.unwrap_or(1), e.episode_number))
+}
+
+fn episode_badge(p: &Painter, r: Rect, ep: &MediaItem) -> Rect {
+    let scale = (r.width()/318.).min(1.15);
+    let red = Color32::from_rgb(229,9,20);
+    let half = vec2(104.,27.)*scale;
+    let split = r.center_bottom()-vec2(0.,half.y);
+    let left = Rect::from_min_size(split-vec2(half.x,0.),half);
+    let right = Rect::from_min_size(split,half);
+    p.rect_filled(left,CornerRadius{nw:4,..Default::default()},red);
+    p.rect_filled(right,CornerRadius{ne:4,..Default::default()},Color32::WHITE);
+    let font = FontId::proportional(14.*scale);
+    p.text(left.center(),Align2::CENTER_CENTER,"New Episode",font.clone(),Color32::WHITE);
+    p.text(right.center(),Align2::CENTER_CENTER,"Watch Now",font,Color32::BLACK);
+    let tag = Rect::from_min_size(r.min,vec2(78.,25.)*scale);
+    p.rect_filled(tag,CornerRadius{nw:10,se:5,..Default::default()},red);
+    p.text(tag.center(),Align2::CENTER_CENTER,format!("S{:02} E{:02}",ep.season_number.unwrap_or(1),
+        ep.episode_number.unwrap_or_default()),FontId::proportional(14.*scale),Color32::WHITE);
+    left.union(right)
+}
+
 pub fn lane(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -320,7 +344,8 @@ pub fn lane(
     name: &str,
     entries: &[Entry<'_>],
 ) {
-    let cols = (((ui.available_width() + 16.) / 226.).floor() as usize).max(1);
+    let stride = 226.;
+    let cols = (((ui.available_width() + 16.) / stride).floor() as usize).max(1);
     let w = ((ui.available_width() + 16.) / cols as f32 - 16.).min(380.);
     let h = w * 0.5625;
     let id = ui.id().with(("lane", name));
@@ -340,9 +365,8 @@ pub fn lane(
             &mut state.selected_media_info,
             action,
         );
-        if resume(
-            ui, state, cache, m, key, title, r, &resp, start, dur, action,
-        ) && !ui
+        let clicked = resume(ui, state, cache, m, key, title, r, &resp, start, dur, action);
+        if clicked && !ui
             .ctx()
             .data(|d| d.get_temp::<bool>(Id::new("nf_arrow")).unwrap_or(false))
         {
@@ -366,31 +390,47 @@ pub fn resume(
     response: &Response,
     start: f64,
     duration: f64,
-    _action: &mut crate::shell::ShellAction,
+    action: &mut crate::shell::ShellAction,
 ) -> bool {
+    if !ui.is_rect_visible(r) { return false; }
+    if candidate(ui, response) {
+        let mut current = item.clone();
+        current.duration = duration;
+        tile(ui, state, &current, key, title, r, response, start);
+        // The preview owns the artwork, badge, clicks and progress until it closes.
+        if ui.ctx().data(|d| d.get_temp::<Tile>(Id::new("nf_active"))
+            .is_some_and(|active| active.id == response.id)) {
+            return false;
+        }
+    }
+    let new = arrival(state, item, key);
     let tex = art(ui, state, cache, &item.fingerprint, key, false);
+    let info = crate::title_art::info(state, &item.fingerprint, key);
+    let logo = crate::title_art::logo(ui.ctx(), state, cache, info);
     let draw = |ui: &Ui, r: Rect, tex: Option<&TextureHandle>| {
         ui.painter().rect_filled(r, 12, Color32::from_gray(32));
         if let Some(t) = tex {
             paint_cover_image(ui, t, r, CornerRadius::same(12));
         }
-        let f = FontId::proportional(18.);
-        let name =
-            crate::ui_helpers::truncate_text_exact(ui.painter(), title, f.clone(), r.width() - 22.);
-        let p = r.left_bottom() + vec2(11., -13.);
-        ui.painter().text(
-            p + vec2(1., 1.),
-            Align2::LEFT_BOTTOM,
-            &name,
-            f.clone(),
-            Color32::BLACK,
-        );
-        ui.painter()
-            .text(p, Align2::LEFT_BOTTOM, name, f, Color32::WHITE);
+        if tex.is_none() && cache.pending() {
+            crate::motion::skeleton(ui, r, state.settings_reduce_motion);
+        }
+        crate::title_art::paint(ui.painter(), r, tex, logo.as_ref(), title, if new.is_some() {r.height()*0.18} else {0.});
     };
     let hover = ui.ctx().animate_bool_with_time(response.id.with("lift"), response.hovered(),
         if state.settings_reduce_motion { 0. } else { 0.09 });
-    draw(ui, r.expand(3. * hover), tex.as_ref());
+    let visual = crate::motion::reveal(ui, r.expand(3. * hover));
+    draw(ui, visual, tex.as_ref());
+    if response.clicked() {
+        crate::motion::origin(ui.ctx(), visual, tex.as_ref());
+    }
+    if let Some(ep) = new {
+        let target = episode_badge(ui.painter(), visual, ep);
+        if response.clicked() && response.interact_pointer_pos().is_some_and(|pos| target.contains(pos)) {
+            *action = crate::shell::ShellAction::PlayMedia(ep.file_path.clone().into());
+            return false;
+        }
+    }
     let track = |ui: &Ui, p: Pos2, w: f32| {
         ui.painter()
             .hline(p.x..=p.x + w, p.y, Stroke::new(3., Color32::LIGHT_GRAY));
@@ -406,11 +446,6 @@ pub fn resume(
             r.left_bottom() + vec2(r.width() * 0.2, 6.),
             r.width() * 0.6,
         );
-    }
-    if candidate(ui, response) {
-        let mut current = item.clone();
-        current.duration = duration;
-        tile(ui, state, &current, key, title, r, response, start);
     }
     response.clicked()
 }
@@ -630,14 +665,15 @@ pub fn previews(
     if !want && t <= 0. {
         ui.ctx().data_mut(|d| d.remove::<Tile>(active));
         ui.ctx().request_repaint();
-        return;
+        // Draw the collapsed image for this last frame before the row takes over.
+    } else {
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(active, tile.clone());
+            if previous.is_none() || opening != want {
+                d.insert_temp(timer, (now, t, want));
+            }
+        });
     }
-    ui.ctx().data_mut(|d| {
-        d.insert_temp(active, tile.clone());
-        if previous.is_none() || opening != want {
-            d.insert_temp(timer, (now, t, want));
-        }
-    });
     if t < 1. || !want {
         ui.ctx().request_repaint();
     }
@@ -654,9 +690,7 @@ pub fn previews(
     let duration = item.duration.max(start);
     let (pos, size, w) = (end.min, end.size(), end.width());
     let episode_card = key.is_some() && state.selected_series.as_deref() == key;
-    let info = key
-        .and_then(|k| state.tmdb_info_for(k))
-        .or_else(|| state.tmdb_library_details.get(&item.fingerprint));
+    let info = crate::title_art::info(state, &item.fingerprint, key);
     let episode = info.and_then(|i| {
         i.episode_details
             .get(&(item.season_number?, item.episode_number?))
@@ -694,7 +728,7 @@ pub fn previews(
     layer.add(shadow.as_shape(panel, CornerRadius::same(10)));
     let mut painter = layer.with_clip_rect(panel);
     painter.rect_filled(panel, 10, Color32::from_gray(24));
-    if let Some(tex) = still {
+    if let Some(tex) = &still {
         let shape = epaint::RectShape::filled(
             image,
             CornerRadius {
@@ -709,6 +743,17 @@ pub fn previews(
         let ratio = image.aspect_ratio().max(0.001) / aspect;
         let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(ratio.min(1.), ratio.recip().min(1.)));
         painter.add(shape.with_texture(tex.id(), uv));
+    }
+    let logo = crate::title_art::logo(ui.ctx(), state, cache, info);
+    let new = if episode_card { None } else { arrival(state, item, key) };
+    crate::title_art::paint(&painter, image, still.as_ref(), logo.as_ref(), "", if new.is_some() {image.height()*0.18} else {0.});
+    if let Some(ep) = new {
+        let badge = episode_badge(&painter,image,ep);
+        if want && hit.clicked() && hit.interact_pointer_pos().is_some_and(|pos|badge.contains(pos)) {
+            crate::motion::origin(ui.ctx(), image, still.as_ref());
+            *action = crate::shell::ShellAction::PlayMedia(ep.file_path.clone().into());
+            return;
+        }
     }
     // Keep the artwork in place as the controls fade in under it.
     let reveal = ((t - 0.48) / 0.52).clamp(0., 1.);
@@ -725,7 +770,7 @@ pub fn previews(
         _ => title.to_owned(),
     };
     let mut play = false;
-    for n in 0..3 {
+    for n in 0..4 {
         let center = p + vec2(17. + 43. * n as f32, 15.);
         let b = popup.interact(
             Rect::from_center_size(center, vec2(36., 36.)),
@@ -748,7 +793,12 @@ pub fn previews(
         let saved = state.favourites.contains(&item.fingerprint);
         let icon = match n {
             0 => "play",
+            1 if state.playlists.iter().any(|pl| pl.item_ids.iter().any(|v| v == &item.file_path || v == &item.fingerprint)) => "check",
+            1 if b.hovered() => "folder-plus",
             1 => "plus",
+            3 if state.active_queue_paths.iter().any(|v| v == std::path::Path::new(&item.file_path)) => "check",
+            3 if b.hovered() => "plus",
+            3 => "queue",
             _ => crate::icons::love_icon(saved, b.hovered(), b.is_pointer_button_down_on()),
         };
         let tint = if n == 0 { Color32::BLACK } else if n == 2 && saved { Color32::LIGHT_RED } else { Color32::WHITE };
@@ -761,6 +811,7 @@ pub fn previews(
                     *action =
                         crate::shell::ShellAction::OpenAddToPlaylistModal(item.file_path.clone())
                 }
+                3 => *action = crate::shell::ShellAction::EnqueueMedia(vec![item.file_path.clone().into()]),
                 _ => *action = crate::shell::ShellAction::ToggleFavourite(item.fingerprint.clone()),
             }
         }
@@ -874,6 +925,7 @@ pub fn previews(
         }
     }
     if want && (play || hit.clicked()) && *action == crate::shell::ShellAction::None {
+        crate::motion::origin(ui.ctx(), image, still.as_ref());
         *action = crate::shell::ShellAction::PlayMediaFromMiniBar {
             path: item.file_path.clone().into(),
             start_secs: start,
