@@ -1,0 +1,50 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 77;
+ objects = {
+ 000000000000000000000001 = { isa = PBXProject; buildConfigurationList = 000000000000000000000002; developmentRegion = en; knownRegions = (en, Base); mainGroup = 000000000000000000000003; productRefGroup = 000000000000000000000004; preferredProjectObjectVersion = 77; projectDirPath = ""; projectRoot = ""; targets = (000000000000000000000005,); };
+ 000000000000000000000002 = { isa = XCConfigurationList; buildConfigurations = (00000000000000000000000A,00000000000000000000000B,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+ 000000000000000000000003 = { isa = PBXGroup; children = (000000000000000000000006,000000000000000000000004,); sourceTree = "<group>"; };
+ 000000000000000000000004 = { isa = PBXGroup; children = (000000000000000000000007,); name = Products; sourceTree = "<group>"; };
+ 000000000000000000000005 = { isa = PBXNativeTarget; buildConfigurationList = 000000000000000000000008; buildPhases = (000000000000000000000009,00000000000000000000000E,00000000000000000000000F,); buildRules = (); dependencies = (); fileSystemSynchronizedGroups = (000000000000000000000006,); name = Valor; productName = Valor; productReference = 000000000000000000000007; productType = "com.apple.product-type.application"; };
+ 000000000000000000000006 = { isa = PBXFileSystemSynchronizedRootGroup; path = Sources; sourceTree = "<group>"; };
+ 000000000000000000000007 = { isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Valor.app; sourceTree = BUILT_PRODUCTS_DIR; };
+ 000000000000000000000008 = { isa = XCConfigurationList; buildConfigurations = (00000000000000000000000C,00000000000000000000000D,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+ 000000000000000000000009 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+ 00000000000000000000000E = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+ 00000000000000000000000F = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+ 00000000000000000000000A = { isa = XCBuildConfiguration; name = Debug; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; CLANG_ENABLE_MODULES = YES; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; };
+ 00000000000000000000000C = { isa = XCBuildConfiguration; name = Debug; buildSettings = {
+  CODE_SIGN_STYLE = Automatic;
+  PRODUCT_BUNDLE_IDENTIFIER = app.valor.mobile;
+  PRODUCT_NAME = Valor;
+  CURRENT_PROJECT_VERSION = 1;
+  MARKETING_VERSION = 0.1;
+  TARGETED_DEVICE_FAMILY = 1;
+  SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+  GENERATE_INFOPLIST_FILE = YES;
+  INFOPLIST_FILE = Info.plist;
+  INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+  INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+  INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+ }; };
+ 00000000000000000000000B = { isa = XCBuildConfiguration; name = Release; buildSettings = { SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; CLANG_ENABLE_MODULES = YES; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-O"; }; };
+ 00000000000000000000000D = { isa = XCBuildConfiguration; name = Release; buildSettings = {
+  CODE_SIGN_STYLE = Automatic;
+  PRODUCT_BUNDLE_IDENTIFIER = app.valor.mobile;
+  PRODUCT_NAME = Valor;
+  CURRENT_PROJECT_VERSION = 1;
+  MARKETING_VERSION = 0.1;
+  TARGETED_DEVICE_FAMILY = 1;
+  SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+  GENERATE_INFOPLIST_FILE = YES;
+  INFOPLIST_FILE = Info.plist;
+  INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+  INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+  INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+ }; };
+ };
+ rootObject = 000000000000000000000001;
+}
