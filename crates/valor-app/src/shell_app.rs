@@ -843,6 +843,8 @@ impl ValorShellApp {
         }
         app.rebuild_network_tiles();
         app.restore_archives();
+        app.restore_link_stats();
+        app.sound.series_tracks.load(&app.db);
         let watched: std::collections::HashSet<_> = app.sessions.iter().map(|s|s.fingerprint.clone()).collect();
         for fp in watched {
             if let Ok(Some(raw))=app.db.get_kv(&format!("history-media/{fp}")) {
@@ -852,7 +854,13 @@ impl ValorShellApp {
         app.link_library_episodes();
         app.state.discovered_media = arrivals::pending(&app.db, &app.items);
         app.last_token_setting = app.state.settings.tmdb_api_key.clone();
-        app.refresh_matches(app.state.network_tiles.values().cloned().chain(app.items.iter().cloned()).collect());
+        app.state.ensure_library_models(&app.items, &app.positions);
+        let match_items: Vec<_> = if app.state.library_cache.active_items.is_empty() {
+            app.state.network_tiles.values().cloned().chain(app.items.iter().cloned()).collect()
+        } else {
+            app.state.library_cache.active_items.iter().cloned().collect()
+        };
+        app.refresh_matches(match_items);
         app.player.set_network_cache(app.state.settings.network_cache);
         app.sound.restore(&app.player, &mut app.player_ui, &app.state.settings);
         app
@@ -1135,7 +1143,14 @@ impl ValorShellApp {
     }
 
     fn leave_video(&mut self, ctx: &egui::Context, snapshot: &valor_player::PlayerSnapshot) {
-        self.network.stream = None;
+        if self.state.settings.network_cache.retention_minutes == 0 {
+            self.network.stream = None;
+            self.network.stream_idle_since = None;
+        } else if self.network.stream.is_some() {
+            // Keep the local ZIP proxy and its in-RAM pages warm across Library
+            // visits until `network_cache.retention_minutes` expires or another stream opens.
+            self.network.stream_idle_since = Some(std::time::Instant::now());
+        }
         let waiting = matches!(
             snapshot.state,
             PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking | PlaybackState::Error
@@ -3072,7 +3087,12 @@ impl eframe::App for ValorShellApp {
             self.state.tmdb_attempted_at.clear();
             self.state.bump_data_revision();
             if !self.tmdb_token.is_empty() {
-                self.refresh_matches(self.state.network_tiles.values().cloned().chain(self.items.iter().cloned()).collect());
+                let match_items: Vec<_> = if self.state.library_cache.active_items.is_empty() {
+                    self.state.network_tiles.values().cloned().chain(self.items.iter().cloned()).collect()
+                } else {
+                    self.state.library_cache.active_items.iter().cloned().collect()
+                };
+                self.refresh_matches(match_items);
             }
         }
 
@@ -3092,7 +3112,12 @@ impl eframe::App for ValorShellApp {
                 // here) still need a pass; the resolver re-classifies
                 // and skips true clips/captures on its own via
                 // classify_media_item_with_overrides.
-                let missing = self.items.iter().filter(|item| {
+                let backfill_source: &[valor_core::models::MediaItem] = if self.state.library_cache.active_items.is_empty() {
+                    &self.items
+                } else {
+                    self.state.library_cache.active_items.as_slice()
+                };
+                let missing = backfill_source.iter().filter(|item| {
                     if item.is_missing { return false; }
                     if self.has_cached_match(&item.fingerprint) {
                         return false;
@@ -3109,13 +3134,15 @@ impl eframe::App for ValorShellApp {
                 if !missing.is_empty() { self.refresh_matches(missing); }
             }
             let now_unix = chrono::Utc::now().timestamp();
-            let tmdb_sig = (self.state.data_revision, self.items.len(), self.state.selected_series.clone(), self.state.selected_series_season, now_unix / 60);
+            let tmdb_sig = (self.state.data_revision, self.items.len() + self.state.all_remote_items.len() + self.state.network_tiles.len(), self.state.selected_series.clone(), self.state.selected_series_season, now_unix / 60);
             let tmdb_sig_id = egui::Id::new("valor_tmdb_series_scan_sig");
             let should_scan = ctx.data(|d| d.get_temp::<(u64, usize, Option<String>, Option<u32>, i64)>(tmdb_sig_id)) != Some(tmdb_sig.clone());
             if should_scan {
                 ctx.data_mut(|d| d.insert_temp(tmdb_sig_id, tmdb_sig));
+                let catalog = &self.state.library_cache.active_items;
+                let source_items: &[valor_core::models::MediaItem] = if catalog.is_empty() { &self.items } else { catalog.as_slice() };
                 let mut series_cards = valor_ui::view_models::build_series_card_view_models(
-                    &self.items,
+                    source_items,
                     &self.positions,
                     &self.state.tmdb_overrides,
                 );
@@ -3270,9 +3297,9 @@ impl eframe::App for ValorShellApp {
             self.state.settings_reduce_motion);
         self.music.tick(&ctx, snapshot.state != PlaybackState::Idle || self.opening_media.is_some());
         self.playback_power.update(watching || self.music.playing(), watching);
-        if let (Some(stream),Some(url))=(&self.network.stream,snapshot.path.as_ref().and_then(|p|p.to_str())){
-            snapshot.ram_ranges.extend(stream.buffered(url,snapshot.duration_secs));
-        }
+        // Do not append remote_zip::Stream::buffered (linear byte->time estimate) into
+        // snapshot.ram_ranges: mpv's demuxer-cache-state.seekable-ranges already provides
+        // exact PTS-aligned RAM ranges for /valor-zip/ streams without VBR offset gaps.
         let peer_index = snapshot.path.as_deref().and_then(|p| p.to_str())
             .filter(|url| url.contains("/api/valor/stream/") || url.contains("/valor-zip/"))
             .and_then(|url| self.state.all_remote_items.iter().position(|r| r.matches_stream(url)));
@@ -3288,6 +3315,37 @@ impl eframe::App for ValorShellApp {
         self.player_ui.auto_skip_intro = self.state.settings.auto_skip_intro;
         self.player_ui.auto_skip_outro = self.state.settings.auto_skip_outro;
         self.player_ui.trakt_connected = !self.state.settings.trakt_access_token.trim().is_empty();
+        self.player_ui.stats_meta = snapshot.path.as_deref().and_then(|p| p.to_str()).map(|p_str| {
+            let resolved_fp = peer_index
+                .and_then(|i| self.state.all_remote_items.get(i))
+                .map(|r| r.fingerprint.clone())
+                .or_else(|| self.fingerprint_for_path(std::path::Path::new(p_str)))
+                .unwrap_or_default();
+            let orig_url = if p_str.contains("/valor-zip/") {
+                self.network
+                    .saved
+                    .get(&resolved_fp)
+                    .map(|s| s.as_ref().split_whitespace().next().unwrap_or(p_str).to_owned())
+                    .unwrap_or_else(|| p_str.to_owned())
+            } else {
+                p_str.to_owned()
+            };
+            let url = valor_ui::media_stats::inspect_url(&orig_url);
+            let archive_info = self.archive_part_label(p_str);
+            let source_count = self.state.sources_for_path(p_str).len()
+                .max(self.state.sources_for_fingerprint(&resolved_fp).len());
+            let file_size_bytes = peer_index
+                .and_then(|i| self.state.all_remote_items.get(i))
+                .map_or(snapshot.file_size_bytes, |r| r.size_bytes.max(snapshot.file_size_bytes));
+            valor_ui::media_stats::PlayerStatsMeta {
+                url,
+                original_url: orig_url,
+                archive_info,
+                source_count,
+                file_size_bytes,
+                bitrate_hint_kbps: snapshot.measured_bw_kbps,
+            }
+        });
         if snapshot.state == PlaybackState::Finished {
             let fp = snapshot.path.as_deref().and_then(|path| self.fingerprint_for_path(path));
             let trakt = &self.state.history_ui.trakt;
@@ -3316,7 +3374,21 @@ impl eframe::App for ValorShellApp {
                 })
                 .ok();
         }
-        if snapshot.state != PlaybackState::Idle {
+        if snapshot.state == PlaybackState::Playing {
+            if let Some(p_str) = snapshot.path.as_deref().and_then(|p| p.to_str()) {
+                let fp = peer_index
+                    .and_then(|i| self.state.all_remote_items.get(i))
+                    .map(|r| r.fingerprint.clone())
+                    .or_else(|| self.fingerprint_for_path(std::path::Path::new(p_str)))
+                    .unwrap_or_default();
+                self.record_link_stat(p_str, &fp, &snapshot, true, false);
+            }
+        }
+        let mini_video_active = self.player_ui.mini_player
+            && !self.is_pip
+            && !self.is_fullscreen
+            && snapshot.state != PlaybackState::Idle;
+        if snapshot.state != PlaybackState::Idle && !mini_video_active {
             let fullscreen = self.is_fullscreen || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             let pinned = pin_video_window(self.state.settings.always_on_top, fullscreen);
             self.set_window_pinned(&ctx, pinned);
@@ -3660,8 +3732,33 @@ impl eframe::App for ValorShellApp {
             let player_error = &mut self.player_error;
             self.player_ui.scrub_preview_texture = None;
             let mut audio_changes = Vec::new();
+            let active_series_key = self
+                .player_ui
+                .series_data
+                .as_ref()
+                .map(|s| s.series_title.clone())
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    snapshot.path.as_deref().and_then(|p| {
+                        let ps = p.to_string_lossy();
+                        self.state.library_cache.active_items.iter()
+                            .find(|m| m.file_path == ps.as_ref())
+                            .and_then(|m| m.series_id.clone())
+                    })
+                });
+            if let Some(ref sk) = active_series_key {
+                self.sound.series_tracks.reset_for_new_token(snapshot.token);
+                self.sound.series_tracks.maybe_apply(sk, snapshot.token, &snapshot.tracks, &self.player);
+            }
+            let mut track_changes: Vec<PlayerCommand> = Vec::new();
             let mut send = |command: PlayerCommand| {
                 let audio = sound::preference_change(&command);
+                if matches!(
+                    &command,
+                    PlayerCommand::SelectTrack { .. } | PlayerCommand::DisableSubtitles { .. }
+                ) {
+                    track_changes.push(command.clone());
+                }
                 if let Err(error) = player.send(command) {
                     tracing::error!("Player command failed: {error}");
                     *player_error = Some(error);
@@ -3821,19 +3918,10 @@ impl eframe::App for ValorShellApp {
                 &mut send,
                 Some(&mut artwork),
             );
-            if let Some((label,busy))=player.track_feedback(snapshot.token,waiting) {
-                egui::Area::new(egui::Id::unique("track_change_feedback"))
-                    .order(egui::Order::Tooltip).interactable(false)
-                    .anchor(egui::Align2::CENTER_TOP,[0.,54.]).show(&ctx,|ui|{
-                        egui::Frame::new().fill(egui::Color32::from_black_alpha(218))
-                            .corner_radius(18).inner_margin(12).show(ui,|ui|{
-                            ui.horizontal(|ui|{
-                                if busy {ui.add(egui::Spinner::new().size(18.).color(egui::Color32::WHITE));}
-                                ui.label(egui::RichText::new(label).color(egui::Color32::WHITE));
-                            });
-                        });
-                    });
-                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            if let Some(ref sk) = active_series_key {
+                for tc in track_changes {
+                    self.sound.series_tracks.record_command(sk, &snapshot.tracks, &tc, &self.db);
+                }
             }
             for change in audio_changes {
                 self.sound.remember(change, &self.player_ui, &mut self.state.settings);
@@ -4077,8 +4165,13 @@ impl eframe::App for ValorShellApp {
             return;
         }
 
-        // Ensure PiP / always-on-top is exited whenever playback returns to Idle
-        self.exit_pip(&ctx);
+        // Ensure PiP / always-on-top / mini player are exited whenever playback returns to Idle
+        if snapshot.state == PlaybackState::Idle {
+            self.player_ui.mini_player = false;
+        }
+        if !mini_video_active {
+            self.exit_pip(&ctx);
+        }
 
         // Magnet resolve results (worker thread → UI thread). The
         // loading overlay stays up across the resolve; it only retires
@@ -4184,34 +4277,26 @@ impl eframe::App for ValorShellApp {
                             egui::Color32::from_white_alpha(alpha),
                         );
                     }
-                    egui::Area::new(ui.scope_id().with("opening_media_overlay"))
-                        .order(egui::Order::Foreground)
-                        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                        .show(&ctx, |ui| {
-                            egui::Frame::new()
-                                .fill(egui::Color32::from_rgba_unmultiplied(18, 18, 22, alpha))
-                                .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha((28.0 * fade) as u8)))
-                                .corner_radius(egui::CornerRadius::same(10))
-                                .inner_margin(egui::Margin::symmetric(24, 16))
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        if show_spinner {
-                                            if self.tokens.skin.shell_layout.loading_spinner == valor_ui::skin::LoadingSpinnerStyle::RedArc {
-                                                let (spin_rect, _) = ui.allocate_exact_size(egui::vec2(34.0, 34.0), egui::Sense::hover());
-                                                let t = ui.input(|i| i.time);
-                                                valor_ui::spinner::render_red_arc_spinner(ui, spin_rect.center(), 13.0, t);
-                                            } else {
-                                                ui.add(egui::Spinner::new().size(24.0).color(egui::Color32::from_rgb(56, 152, 255)));
-                                            }
-                                            ui.add_space(12.0);
-                                        }
-                                        ui.vertical(|ui| {
-                                            ui.label(egui::RichText::new(status_line.as_str()).size(14.0).strong().color(egui::Color32::WHITE));
-                                            ui.label(egui::RichText::new(media_name).size(12.0).color(egui::Color32::from_gray(160)));
-                                        });
-                                    });
-                                });
-                        });
+                    // Same clean centered red circular arc spinner used by the cinema player.
+                    if show_spinner {
+                        let center = rect.center();
+                        let scale = (rect.height() / 1080.0).clamp(0.55, 1.5);
+                        let r = 36.0 * scale;
+                        let t = ctx.input(|i| i.time) as f32
+                            * if self.state.settings.prefers_reduced_motion { 0.25 } else { 1.0 };
+                        let start = t * 5.0;
+                        let pts: Vec<egui::Pos2> = (0..=24)
+                            .map(|i| {
+                                let a = start + (i as f32 / 24.0) * std::f32::consts::PI * 1.4;
+                                egui::pos2(center.x + r * a.cos(), center.y + r * a.sin())
+                            })
+                            .collect();
+                        ui.painter().add(egui::Shape::line(
+                            pts,
+                            egui::Stroke::new(5.0 * scale, egui::Color32::from_rgb(229, 9, 20)),
+                        ));
+                    }
+                    let _ = (media_name, status_line);
                 });
             if self.state.settings.prefers_reduced_motion {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -4511,79 +4596,111 @@ impl eframe::App for ValorShellApp {
         }
         if let Some(mut picker) = self.matcher.take() {
             let mut close = false;
-            let modal = egui::Modal::new(egui::Id::unique("tmdb_picker")).frame(egui::Frame::new().fill(self.tokens.chrome_bg).stroke(egui::Stroke::new(1., self.tokens.divider)).inner_margin(20).corner_radius(14)).show(&ctx, |ui| {
-                ui.visuals_mut().override_text_color = Some(self.tokens.text_primary);
-                ui.visuals_mut().widgets.inactive.bg_fill = self.tokens.field_fill;
-                ui.visuals_mut().widgets.inactive.weak_bg_fill = self.tokens.field_fill;
-                ui.visuals_mut().extreme_bg_color = self.tokens.field_fill;
-                ui.visuals_mut().selection.bg_fill = self.tokens.accent;
-                ui.spacing_mut().item_spacing = egui::vec2(10., 10.);
-                if let Some(id) = picker.show(ui, &self.tmdb_token, &mut close) {
-                    if let Err(err) = self.db.set_tmdb_matches(&picker.files, id) {
-                        picker.status = format!("Could not save match — {err}");
-                        return;
-                    }
-                    if self.player_ui.bookmark_fingerprint.as_ref().is_some_and(|fp| picker.files.contains(fp)) {
-                        // Discard in-flight results for the previous identity, even on an immediate replay.
-                        (self.bookmark_sync_tx, self.bookmark_sync_rx) = mpsc::channel();
-                        self.player_ui.bookmark_fingerprint = None;
-                        self.player_ui.bookmarks.clear();
-                        self.player_ui.series_data = None;
-                        self.player_ui.active_skip_prompt_started = None;
-                    }
-                    for fp in &picker.files {
-                        let entry = self.state.media_telemetry.entry(fp.clone()).or_default();
-                        entry.fingerprint = fp.clone();
-                        entry.tmdb_id = Some(id);
-                        entry.genres.clear();
-                        entry.vote_average = 0.0;
-                        self.state.tmdb_library_details.remove(fp);
-                        // Persist + adopt the match locally right now
-                        // (previously only media_telemetry was written,
-                        // so tab placement waited for a rescan rewrite).
-                        let is_series_match = picker.series.is_some();
-                        if let Some(item) = self.items.iter_mut().find(|it| it.fingerprint == *fp) {
+            let modal = egui::Modal::new(egui::Id::unique("tmdb_picker"))
+                .backdrop_color(egui::Color32::from_black_alpha(170))
+                .frame(
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_rgb(20, 20, 20))
+                        .stroke(egui::Stroke::new(1., egui::Color32::from_rgb(48, 48, 48)))
+                        .inner_margin(egui::Margin::same(24))
+                        .corner_radius(egui::CornerRadius::same(4)),
+                )
+                .show(&ctx, |ui| {
+                    ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+                    if let Some(hit) = picker.show(ui, &self.tmdb_token, &mut close) {
+                        let id = hit.id;
+                        if let Err(err) = self.db.set_tmdb_matches(&picker.files, id) {
+                            picker.status = format!("Could not save match — {err}");
+                            return;
+                        }
+                        if self.player_ui.bookmark_fingerprint.as_ref().is_some_and(|fp| picker.files.contains(fp)) {
+                            // Discard in-flight results for the previous identity, even on an immediate replay.
+                            (self.bookmark_sync_tx, self.bookmark_sync_rx) = mpsc::channel();
+                            self.player_ui.bookmark_fingerprint = None;
+                            self.player_ui.bookmarks.clear();
+                            self.player_ui.series_data = None;
+                            self.player_ui.active_skip_prompt_started = None;
+                        }
+                        let is_series_match = hit.media_type == "tv";
+                        let old_series_key = picker.series.clone();
+                        let new_year = hit.year.parse::<u32>().ok();
+                        for fp in &picker.files {
+                            let entry = self.state.media_telemetry.entry(fp.clone()).or_default();
+                            entry.fingerprint = fp.clone();
+                            entry.tmdb_id = Some(id);
+                            entry.genres.clear();
+                            entry.vote_average = hit.rating;
+                            self.state.tmdb_library_details.remove(fp);
+
+                            let local_item = self.items.iter_mut().find(|it| it.fingerprint == *fp);
+                            let remote_item = self.state.library_cache.active_items.iter().find(|it| it.fingerprint == *fp);
+                            let (season_num, ep_num) = if is_series_match {
+                                if let Some(ref it) = local_item {
+                                    (it.season_number, it.episode_number)
+                                } else if let Some(it) = remote_item {
+                                    (it.season_number, it.episode_number)
+                                } else {
+                                    (None, None)
+                                }
+                            } else {
+                                (None, None)
+                            };
                             let ov = valor_core::models::MetadataOverride {
                                 fingerprint: fp.clone(),
-                                title: Some(if is_series_match {
-                                    picker.series.clone().unwrap_or_else(|| item.title.clone())
-                                } else {
-                                    item.title.clone()
-                                }),
-                                year: None,
-                                series_title: if is_series_match {
-                                    picker.series.clone()
-                                } else {
-                                    None
-                                },
-                                season_number: if is_series_match { item.season_number } else { None },
-                                episode_number: if is_series_match { item.episode_number } else { None },
+                                title: Some(hit.title.clone()),
+                                year: new_year,
+                                series_title: is_series_match.then(|| hit.title.clone()),
+                                season_number: season_num,
+                                episode_number: ep_num,
                                 updated_at: chrono::Utc::now(),
                             };
                             let _ = self.db.save_metadata_override(&ov);
-                            valor_ui::view_models::accept_override_locally(item, &ov);
-                            if !is_series_match {
-                                item.series_id = None;
-                                item.season_number = None;
-                                item.episode_number = None;
+                            self.state.tmdb_overrides.insert(fp.clone(), ov.clone());
+                            if let Some(item) = local_item {
+                                valor_ui::view_models::accept_override_locally(item, &ov);
+                                if !is_series_match {
+                                    item.series_id = None;
+                                    item.season_number = None;
+                                    item.episode_number = None;
+                                }
+                                let _ = self.db.upsert_item(item);
                             }
-                            self.state.tmdb_overrides.insert(fp.clone(), ov);
-                            let _ = self.db.upsert_item(item);
                         }
+                        self.state.tmdb_overrides = self
+                            .db
+                            .get_all_metadata_overrides()
+                            .unwrap_or_else(|_| self.state.tmdb_overrides.clone());
+                        if let Some(key) = &old_series_key {
+                            let canon = valor_ui::shell_state::ShellState::tmdb_cache_key(key);
+                            self.state.tmdb_series_cache.remove(&canon);
+                            self.state.tmdb_attempted_at.remove(key);
+                            if !is_series_match {
+                                self.confirmed_series.remove(&canon);
+                            }
+                        }
+                        if is_series_match {
+                            let new_canon = valor_ui::shell_state::ShellState::tmdb_cache_key(&hit.title);
+                            self.state.tmdb_series_cache.remove(&new_canon);
+                            self.state.tmdb_attempted_at.remove(&hit.title.to_lowercase());
+                            self.confirmed_series.insert(new_canon, id);
+                        }
+                        self.last_detail_request = None;
+                        self.state.bump_data_revision();
+                        self.state.ensure_library_models(&self.items, &self.positions);
+                        let matched_items: Vec<_> = self
+                            .items
+                            .iter()
+                            .chain(self.state.library_cache.active_items.iter())
+                            .filter(|it| picker.files.contains(&it.fingerprint))
+                            .cloned()
+                            .collect();
+                        self.refresh_matches(matched_items);
+                        close = true;
                     }
-                    self.state.tmdb_overrides = self.db.get_all_metadata_overrides().unwrap_or_else(|_| self.state.tmdb_overrides.clone());
-                    if let Some(key) = &picker.series {
-                        let canon = valor_ui::shell_state::ShellState::tmdb_cache_key(key);
-                        self.state.tmdb_series_cache.remove(&canon);
-                        self.confirmed_series.insert(canon, id);
-                        self.state.tmdb_attempted_at.remove(key);
-                    }
-                    self.state.bump_data_revision();
-                    self.refresh_matches(self.items.iter().filter(|it| picker.files.contains(&it.fingerprint)).cloned().collect());
-                    close = true;
-                }
-            });
-            if !close && !modal.should_close() { self.matcher = Some(picker); }
+                });
+            if !close && !modal.should_close() {
+                self.matcher = Some(picker);
+            }
         }
         // The player and opening screens return before this shell-only point.
         let action = if action == ShellAction::None && snapshot.state == PlaybackState::Idle
@@ -4600,9 +4717,15 @@ impl eframe::App for ValorShellApp {
         } else { action };
         match action {
             ShellAction::ChangeTmdb(fp) => {
-                if let Some(item) = self.items.iter().find(|it| it.fingerprint == fp) {
+                let catalog = &self.state.library_cache.active_items;
+                let source_items: Vec<_> = if catalog.is_empty() {
+                    self.items.clone()
+                } else {
+                    catalog.iter().cloned().collect()
+                };
+                if let Some(item) = self.items.iter().chain(source_items.iter()).find(|it| it.fingerprint == fp) {
                     let mut picker = TmdbPicker { query: item.title.clone(), files: vec![fp.clone()], ..Default::default() };
-                    if let Some(card) = valor_ui::view_models::build_series_card_view_models(&self.items, &self.positions, &Default::default())
+                    if let Some(card) = valor_ui::view_models::build_series_card_view_models(&source_items, &self.positions, &Default::default())
                         .into_iter().find(|c| c.episodes.iter().any(|ep| ep.fingerprint == fp)) {
                         picker.series = Some(card.series_key);
                         picker.query = card.title;
@@ -4705,6 +4828,9 @@ impl eframe::App for ValorShellApp {
                         return;
                     }
                 }
+                if self.maybe_open_source_picker(&path, 0.0, false) {
+                    return;
+                }
                 let p_str = path.to_string_lossy().to_string();
                 if p_str.starts_with("http://") || p_str.starts_with("https://") {
                     let matched = self
@@ -4742,6 +4868,9 @@ impl eframe::App for ValorShellApp {
                 start_secs,
                 audio_only,
             } => {
+                if self.maybe_open_source_picker(&path, start_secs, audio_only) {
+                    return;
+                }
                 if self.resume_archive(&path,start_secs){return;}
                 self.hero_preview.stop();
                 self.hero_autoplay = Default::default();
@@ -5823,6 +5952,193 @@ impl eframe::App for ValorShellApp {
             } else if !cancel && !modal.should_close() {
                 self.file_dialog = Some((kind, input_val));
             }
+        }
+        self.render_in_app_mini_video(&ctx);
+    }
+}
+
+impl ValorShellApp {
+    fn render_in_app_mini_video(&mut self, ctx: &egui::Context) {
+        if !self.player_ui.mini_player || self.is_pip || self.is_fullscreen {
+            return;
+        }
+        let snapshot = self.player.snapshot().read().clone();
+        if snapshot.state == PlaybackState::Idle {
+            self.player_ui.mini_player = false;
+            return;
+        }
+        // Keep autosaving progress while minimized in-app.
+        if matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Paused)
+            && self.resume_save_state.last_saved_at.elapsed() >= std::time::Duration::from_secs(20)
+        {
+            if let Some(path) = snapshot.path.clone() {
+                self.save_playback_session(&path, snapshot.position_secs, snapshot.duration_secs);
+            }
+        }
+        let win = ctx.viewport_rect();
+        let size = egui::vec2(336.0, 189.0);
+        let offset_id = egui::Id::unique("valor_in_app_mini_video_offset");
+        let mut offset = ctx
+            .data(|d| d.get_temp::<egui::Vec2>(offset_id))
+            .unwrap_or(egui::Vec2::ZERO);
+        let default_pos = egui::pos2(
+            (win.right() - size.x - 20.0).max(win.left() + 12.0),
+            (win.bottom() - size.y - 20.0).max(win.top() + 12.0),
+        );
+        let pos = egui::pos2(
+            (default_pos.x + offset.x).clamp(win.left() + 12.0, (win.right() - size.x - 12.0).max(win.left() + 12.0)),
+            (default_pos.y + offset.y).clamp(win.top() + 12.0, (win.bottom() - size.y - 12.0).max(win.top() + 12.0)),
+        );
+        let mut expand = false;
+        let mut close_player = false;
+        let mut toggle_play = false;
+        let is_playing = matches!(snapshot.state, PlaybackState::Playing);
+        let title = self
+            .player_ui
+            .remote_title
+            .clone()
+            .or_else(|| snapshot.title.clone())
+            .unwrap_or_else(|| "Now Playing".into());
+        let bridge = self.player.render_bridge();
+        let callback_error = std::sync::Arc::clone(&self.player_render_error);
+
+        egui::Area::new(egui::Id::unique("valor_in_app_mini_video"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                let (rect, drag_resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+                if drag_resp.dragged() {
+                    offset += drag_resp.drag_delta();
+                    ctx.data_mut(|d| d.insert_temp(offset_id, offset));
+                }
+                let p = ui.painter().clone();
+                let rad = egui::CornerRadius::same(12);
+                p.rect_filled(rect.translate(egui::vec2(0.0, 6.0)), rad, egui::Color32::from_black_alpha(120));
+                p.rect_filled(rect, rad, egui::Color32::BLACK);
+                let video_shape = video_surface(
+                    rect.shrink(1.0),
+                    callback_error,
+                    Some(snapshot.token),
+                    11.0,
+                    false,
+                    move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached),
+                );
+                p.add(video_shape);
+
+                let hovered = ui.rect_contains_pointer(rect);
+                if hovered {
+                    p.rect_filled(
+                        egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 42.0)),
+                        egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 },
+                        egui::Color32::from_black_alpha(145),
+                    );
+                    p.rect_filled(
+                        egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 46.0), rect.max),
+                        egui::CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 },
+                        egui::Color32::from_black_alpha(150),
+                    );
+                    p.text(
+                        egui::pos2(rect.left() + 12.0, rect.top() + 20.0),
+                        egui::Align2::LEFT_CENTER,
+                        valor_ui::ui_helpers::truncate_text_exact(
+                            &p,
+                            &title,
+                            egui::FontId::proportional(12.5),
+                            size.x - 96.0,
+                        ),
+                        egui::FontId::proportional(12.5),
+                        egui::Color32::WHITE,
+                    );
+                }
+
+                // Always-easy corner pill buttons: Expand (back to full) & Close (stop)
+                let btn = |ui: &mut egui::Ui, id_s: &str, r: egui::Rect, glyph: &str, tip: &str| -> bool {
+                    let resp = ui
+                        .interact(r, ui.scope_id().with(id_s), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(tip);
+                    ui.painter().circle_filled(
+                        r.center(),
+                        13.0,
+                        egui::Color32::from_black_alpha(if resp.hovered() { 220 } else { 145 }),
+                    );
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        glyph,
+                        egui::FontId::proportional(13.0),
+                        egui::Color32::WHITE,
+                    );
+                    resp.clicked()
+                };
+                if hovered {
+                    let close_r = egui::Rect::from_center_size(
+                        egui::pos2(rect.right() - 20.0, rect.top() + 20.0),
+                        egui::Vec2::splat(26.0),
+                    );
+                    let exp_r = egui::Rect::from_center_size(
+                        egui::pos2(rect.right() - 52.0, rect.top() + 20.0),
+                        egui::Vec2::splat(26.0),
+                    );
+                    let play_r = egui::Rect::from_center_size(
+                        egui::pos2(rect.left() + 22.0, rect.bottom() - 22.0),
+                        egui::Vec2::splat(28.0),
+                    );
+                    if btn(ui, "mini_close", close_r, "✕", "Close player") {
+                        close_player = true;
+                    }
+                    if btn(ui, "mini_expand", exp_r, "⤢", "Return to full player") {
+                        expand = true;
+                    }
+                    if btn(
+                        ui,
+                        "mini_play_pause",
+                        play_r,
+                        if is_playing { "❚❚" } else { "▶" },
+                        if is_playing { "Pause" } else { "Play" },
+                    ) {
+                        toggle_play = true;
+                    }
+                }
+
+                // Thin red progress bar along bottom edge
+                if snapshot.duration_secs > 0.0 {
+                    let frac = (snapshot.position_secs / snapshot.duration_secs).clamp(0.0, 1.0) as f32;
+                    let bar = egui::Rect::from_min_max(
+                        egui::pos2(rect.left() + 2.0, rect.bottom() - 4.0),
+                        egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
+                    );
+                    p.rect_filled(bar, 2.0, egui::Color32::from_white_alpha(45));
+                    let fill = egui::Rect::from_min_max(
+                        bar.min,
+                        egui::pos2(bar.left() + bar.width() * frac, bar.max.y),
+                    );
+                    p.rect_filled(fill, 2.0, egui::Color32::from_rgb(229, 9, 20));
+                }
+
+                p.rect_stroke(
+                    rect,
+                    rad,
+                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(if hovered { 95 } else { 42 })),
+                    egui::StrokeKind::Inside,
+                );
+
+                if drag_resp.clicked() && !expand && !close_player && !toggle_play {
+                    expand = true;
+                }
+            });
+
+        if close_player {
+            self.player_ui.mini_player = false;
+            self.leave_video(&ctx, &snapshot);
+        } else if expand {
+            self.player_ui.mini_player = false;
+        } else if toggle_play {
+            let _ = self.player.send(PlayerCommand::Toggle { token: snapshot.token });
+        }
+
+        if matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Loading | PlaybackState::Buffering) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
         }
     }
 }
@@ -7104,7 +7420,7 @@ impl ValorShellApp {
         let Some(fp) = ctx.data(|d| d.get_temp::<String>(egui::Id::new("library_movie"))) else { return };
         if self.last_detail_request.as_ref().is_some_and(|(last, at)| last == &fp && at.elapsed().as_secs() < 60) { return; }
         if self.detail_worker.load(Ordering::Acquire) { return; }
-        let Some(item) = self.items.iter().find(|i| i.fingerprint == fp).cloned() else { return };
+        let Some(item) = self.items.iter().chain(self.state.library_cache.active_items.iter()).find(|i| i.fingerprint == fp).cloned() else { return };
         if self.state.tmdb_library_details.get(&fp).is_some_and(|i|
             !i.name.is_empty() && self.has_cached_match(&fp) && chrono::Utc::now().timestamp() - i.fetched_at < 3600 && (i.cast.is_empty() || i.cast.iter().any(|p| p.profile_url.is_some()))) {
             self.last_detail_request = Some((fp,std::time::Instant::now()));
@@ -7168,120 +7484,455 @@ impl ValorShellApp {
     }
 }
 
-type TmdbHits = Vec<(u64, String, String)>;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TmdbSearchKind {
+    #[default]
+    All,
+    Movie,
+    Tv,
+}
+
+#[derive(Clone, Debug)]
+struct TmdbHit {
+    id: u64,
+    media_type: String,
+    title: String,
+    year: String,
+    rating: f32,
+    overview: String,
+}
+
+type TmdbHits = Vec<TmdbHit>;
 
 #[derive(Default)]
 struct TmdbPicker {
     query: String,
+    search_kind: TmdbSearchKind,
     series: Option<String>,
     files: Vec<String>,
     results: TmdbHits,
     pending: Option<Receiver<Option<TmdbHits>>>,
-    selected: Option<u64>,
+    selected: Option<usize>,
+    focused: bool,
+    auto_searched: bool,
     status: String,
 }
 
 impl TmdbPicker {
-    fn show(&mut self, ui: &mut egui::Ui, token: &str, close: &mut bool) -> Option<u64> {
-        ui.set_width((ui.ctx().content_rect().width() - 64.).clamp(220., 480.));
-        ui.spacing_mut().interact_size.y = 36.;
-        ui.spacing_mut().button_padding = egui::vec2(14., 8.);
-        ui.heading("Change TMDB ID");
-        let kind = if self.series.is_some() { "tv" } else { "movie" };
-        ui.label(if kind == "tv" { "Series title or TMDB ID" } else { "Movie title or TMDB ID" });
+    fn trigger_search(&mut self, ctx: &egui::Context, token: &str) {
+        if self.query.trim().is_empty() {
+            return;
+        }
+        if token.is_empty() {
+            self.status = "Configure TMDB in Settings first.".into();
+            return;
+        }
+        self.selected = None;
+        self.results.clear();
+        self.status.clear();
+        let (tx, rx) = mpsc::channel();
+        self.pending = Some(rx);
+        let token = token.to_owned();
+        let q = self.query.trim().to_owned();
+        let kind = self.search_kind;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(tmdb_candidates(&token, kind, &q));
+            ctx.request_repaint();
+        });
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, token: &str, close: &mut bool) -> Option<TmdbHit> {
+        use egui::{vec2, Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke, TextEdit};
+        let accent = Color32::from_rgb(229, 9, 20);
+        let surface = Color32::from_rgb(12, 12, 12);
+        let border = Color32::from_rgb(48, 48, 48);
+        let width = (ui.ctx().content_rect().width() - 72.).clamp(300., 620.);
+        ui.set_width(width);
+        ui.spacing_mut().item_spacing = vec2(8., 10.);
+
         if let Some(rx) = &self.pending {
             if let Ok(result) = rx.try_recv() {
                 self.status = match &result {
-                    None => "Search failed. Check the TMDB connection.",
-                    Some(v) if v.is_empty() => "No matches. Try another title.",
+                    None => "Search failed. Check your TMDB API key and connection.",
+                    Some(v) if v.is_empty() => "No matches found. Try another title, year, or numeric TMDB ID.",
                     _ => "",
-                }.into();
+                }
+                .into();
                 self.results = result.unwrap_or_default();
                 self.pending = None;
             }
         }
+
+        // Auto-search once when opened with a prefilled title.
+        if !self.auto_searched && !self.query.trim().is_empty() && !token.is_empty() {
+            self.auto_searched = true;
+            self.trigger_search(ui.ctx(), token);
+        }
+
+        // Header
         ui.horizontal(|ui| {
-            let input = ui.add(egui::TextEdit::singleline(&mut self.query)
-                .desired_width((ui.available_width() - 120.).max(60.))
-                .margin(egui::Margin::symmetric(12, 10))
-                .hint_text("Enter a title or numeric ID"));
-            if input.changed() {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.;
+                ui.label(RichText::new("TMDB METADATA").size(10.5).strong().color(accent));
+                ui.label(RichText::new("Change TMDB match").size(20.).strong().color(Color32::WHITE));
+                let scope = if self.files.len() == 1 {
+                    "Applies to 1 item".to_owned()
+                } else {
+                    format!("Applies to {} items", self.files.len())
+                };
+                ui.label(RichText::new(scope).size(12.5).color(Color32::from_gray(165)));
+            });
+            ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                let (rect, resp) = ui.allocate_exact_size(vec2(32., 32.), egui::Sense::click());
+                let c = rect.center();
+                ui.painter().circle_filled(
+                    c,
+                    15.,
+                    Color32::from_white_alpha(if resp.hovered() { 42 } else { 18 }),
+                );
+                for y in [-5., 5.] {
+                    ui.painter().line_segment(
+                        [c + vec2(-5., -y), c + vec2(5., y)],
+                        Stroke::new(1.7, Color32::from_gray(225)),
+                    );
+                }
+                if resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Close (Esc)")
+                    .clicked()
+                {
+                    *close = true;
+                }
+            });
+        });
+
+        // Search scope pills: All / Movies / TV Shows (never locked to old type!)
+        let mut kind_changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            for (kind, label) in [
+                (TmdbSearchKind::All, "All"),
+                (TmdbSearchKind::Movie, "Movies"),
+                (TmdbSearchKind::Tv, "TV Shows"),
+            ] {
+                let active = self.search_kind == kind;
+                let btn = Button::new(
+                    RichText::new(label)
+                        .size(12.5)
+                        .strong()
+                        .color(if active { Color32::WHITE } else { Color32::from_gray(190) }),
+                )
+                .fill(if active {
+                    Color32::from_rgb(229, 9, 20)
+                } else {
+                    Color32::from_rgb(38, 38, 38)
+                })
+                .stroke(Stroke::NONE)
+                .corner_radius(CornerRadius::same(4))
+                .min_size(vec2(84., 32.));
+                if ui
+                    .add(btn)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                    && !active
+                {
+                    self.search_kind = kind;
+                    kind_changed = true;
+                }
+            }
+        });
+        if kind_changed && !self.query.trim().is_empty() {
+            self.trigger_search(ui.ctx(), token);
+        }
+
+        // Search input + Search button
+        let mut submit_search = false;
+        ui.horizontal(|ui| {
+            let input_w = (ui.available_width() - 96.).max(120.);
+            let resp = Frame::new()
+                .fill(surface)
+                .stroke(Stroke::new(1., border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width((input_w - 24.).max(80.));
+                    ui.add(
+                        TextEdit::singleline(&mut self.query)
+                            .desired_width(f32::INFINITY)
+                            .frame(Frame::NONE)
+                            .hint_text("Search movie, show title, or TMDB ID…"),
+                    )
+                })
+                .inner;
+            if !self.focused {
+                resp.request_focus();
+                self.focused = true;
+            }
+            if resp.changed() {
                 self.pending = None;
                 self.results.clear();
                 self.selected = None;
                 self.status.clear();
             }
-            let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter = (resp.has_focus() || resp.lost_focus())
+                && ui.input(|i| i.key_pressed(Key::Enter));
             let ready = self.pending.is_none() && !self.query.trim().is_empty();
-            let search = ui.add_enabled(ready, egui::Button::new("Search").min_size(egui::vec2(84., 38.)));
-            if ready && (search.clicked() || enter) {
-                if token.is_empty() {
-                    self.status = "Configure TMDB in Settings first.".into();
-                    return;
-                }
-                self.selected = None;
-                self.results.clear();
-                self.status.clear();
-                let (tx, rx) = mpsc::channel();
-                self.pending = Some(rx);
-                let token = token.to_owned();
-                let q = self.query.trim().to_owned();
-                let ctx = ui.ctx().clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(tmdb_candidates(&token, kind, &q));
-                    ctx.request_repaint();
-                });
-            }
+            let search_btn = ui
+                .add_enabled(
+                    ready,
+                    Button::new(RichText::new("Search").size(13.).strong().color(Color32::BLACK))
+                        .fill(Color32::WHITE)
+                        .corner_radius(CornerRadius::same(10))
+                        .min_size(vec2(84., 36.)),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            submit_search = ready && (search_btn.clicked() || enter);
         });
+        if submit_search {
+            self.trigger_search(ui.ctx(), token);
+        }
+
         if self.pending.is_some() {
-            ui.horizontal(|ui| { ui.spinner(); ui.label("Searching TMDB…"); });
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(16.).color(accent));
+                ui.label(RichText::new("Searching TMDB…").size(12.5).color(Color32::from_gray(180)));
+            });
         }
-        if !self.status.is_empty() { ui.label(&self.status); }
-        let height = (ui.ctx().content_rect().height() - 300.).clamp(80., 320.);
-        egui::ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(ui, |ui| {
-            for (id, title, overview) in &self.results {
-                if ui.add_sized([ui.available_width(), 40.],
-                    egui::Button::selectable(self.selected == Some(*id), title).wrap()).clicked() {
-                    self.selected = Some(*id);
+        if !self.status.is_empty() {
+            ui.label(RichText::new(&self.status).size(12.5).color(Color32::from_rgb(255, 165, 156)));
+        }
+
+        // Result cards
+        let height = (ui.ctx().content_rect().height() - 320.).clamp(120., 360.);
+        egui::ScrollArea::vertical()
+            .max_height(height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.;
+                for (idx, hit) in self.results.iter().enumerate() {
+                    let is_sel = self.selected == Some(idx);
+                    let is_tv = hit.media_type == "tv";
+                    let fill = if is_sel {
+                        Color32::from_rgb(38, 20, 22)
+                    } else {
+                        Color32::from_rgb(28, 28, 28)
+                    };
+                    let stroke = Stroke::new(
+                        if is_sel { 1.4 } else { 1.0 },
+                        if is_sel { accent } else { Color32::from_rgb(44, 44, 44) },
+                    );
+                    let inner = Frame::new()
+                        .fill(fill)
+                        .stroke(stroke)
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(14, 11))
+                        .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 4.).max(140.));
+                            ui.horizontal(|ui| {
+                                let badge_bg = if is_tv {
+                                    Color32::from_rgba_unmultiplied(244, 48, 64, 42)
+                                } else {
+                                    Color32::from_rgba_unmultiplied(70, 145, 255, 42)
+                                };
+                                let badge_fg = if is_tv {
+                                    Color32::from_rgb(255, 130, 142)
+                                } else {
+                                    Color32::from_rgb(142, 195, 255)
+                                };
+                                Frame::new()
+                                    .fill(badge_bg)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .inner_margin(Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(if is_tv { "TV" } else { "MOVIE" })
+                                                .size(10.)
+                                                .strong()
+                                                .color(badge_fg),
+                                        );
+                                    });
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&hit.title)
+                                            .size(14.5)
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if is_sel {
+                                        ui.label(RichText::new("✓").size(14.).strong().color(accent));
+                                    }
+                                    ui.label(
+                                        RichText::new(format!("#{}", hit.id))
+                                            .size(11.5)
+                                            .color(Color32::from_gray(145)),
+                                    );
+                                    if hit.rating > 0.0 {
+                                        ui.label(
+                                            RichText::new(format!("★ {:.1}", hit.rating))
+                                                .size(11.5)
+                                                .color(Color32::from_rgb(255, 206, 115)),
+                                        );
+                                    }
+                                    if !hit.year.is_empty() {
+                                        ui.label(
+                                            RichText::new(&hit.year)
+                                                .size(12.)
+                                                .color(Color32::from_gray(175)),
+                                        );
+                                    }
+                                });
+                            });
+                            if !hit.overview.trim().is_empty() {
+                                ui.add_space(4.);
+                                let mut job = egui::text::LayoutJob::simple(
+                                    hit.overview.clone(),
+                                    egui::FontId::proportional(12.0),
+                                    Color32::from_gray(178),
+                                    ui.available_width(),
+                                );
+                                job.wrap.max_rows = if is_sel { 4 } else { 2 };
+                                ui.label(job);
+                            }
+                        });
+                    let click = ui
+                        .interact(inner.response.rect, ui.scope_id().with(("tmdb_hit", idx)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if click.clicked() {
+                        self.selected = Some(idx);
+                    }
                 }
-                if self.selected == Some(*id) { ui.label(overview); }
-            }
-        });
-        if let Some(id) = self.selected {
-            ui.label(format!("Apply TMDB #{id} to {} file(s)?", self.files.len()));
-        }
+            });
+
+        // Footer
+        ui.add_space(4.);
+        let picked = self.selected.and_then(|i| self.results.get(i)).cloned();
         ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui.add_enabled(self.selected.is_some(), egui::Button::new("Confirm match").fill(ui.visuals().selection.bg_fill)).clicked() {
-                return self.selected;
+            if let Some(ref h) = picked {
+                let kind_lbl = if h.media_type == "tv" { "TV" } else { "Movie" };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("{} · {} · #{}", h.title, kind_lbl, h.id))
+                            .size(12.5)
+                            .color(Color32::from_gray(205)),
+                    )
+                    .truncate(),
+                );
             }
-            if ui.button("Cancel").clicked() { *close = true; }
-            None
-            }).inner
-        }).inner
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let confirm = ui
+                    .add_enabled(
+                        picked.is_some(),
+                        Button::new(RichText::new("Apply Match").size(13.).strong().color(Color32::WHITE))
+                            .fill(accent)
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(vec2(114., 36.)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if ui
+                    .add(
+                        Button::new(RichText::new("Cancel").size(13.).color(Color32::from_gray(215)))
+                            .fill(Color32::from_white_alpha(14))
+                            .stroke(Stroke::new(1., Color32::from_white_alpha(22)))
+                            .corner_radius(CornerRadius::same(10))
+                            .min_size(vec2(78., 36.)),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    *close = true;
+                }
+                if confirm.clicked() {
+                    return picked;
+                }
+                None
+            })
+            .inner
+        })
+        .inner
     }
 }
 
-fn tmdb_candidates(token: &str, kind: &str, query: &str) -> Option<TmdbHits> {
+fn tmdb_candidates(token: &str, kind: TmdbSearchKind, query: &str) -> Option<TmdbHits> {
     let base = "https://api.themoviedb.org/3";
-    let url = format!("{base}/search/{kind}?query={}", url_encode_query(query));
-    let mut hits = Vec::new();
+    let mut hits: Vec<(String, serde_json::Value)> = Vec::new();
+    let encoded = url_encode_query(query);
+
     if let Ok(id) = query.parse::<u32>() {
-        if let Some(hit) = tmdb_get_json(token, &format!("{base}/{kind}/{id}")) {
-            hits.push(hit);
+        let try_kinds: &[&str] = match kind {
+            TmdbSearchKind::All => &["movie", "tv"],
+            TmdbSearchKind::Movie => &["movie"],
+            TmdbSearchKind::Tv => &["tv"],
+        };
+        for k in try_kinds {
+            if let Some(hit) = tmdb_get_json(token, &format!("{base}/{k}/{id}")) {
+                if hit["id"].as_u64().is_some() {
+                    hits.push(((*k).to_owned(), hit));
+                }
+            }
         }
     }
+
+    let endpoint = match kind {
+        TmdbSearchKind::All => "multi",
+        TmdbSearchKind::Movie => "movie",
+        TmdbSearchKind::Tv => "tv",
+    };
+    let url = format!("{base}/search/{endpoint}?query={encoded}");
     if let Some(json) = tmdb_get_json(token, &url) {
-        hits.extend(json["results"].as_array()?.iter().cloned());
-    } else if hits.is_empty() { return None; }
+        if let Some(arr) = json["results"].as_array() {
+            for item in arr {
+                let mt = match kind {
+                    TmdbSearchKind::All => {
+                        let m = item["media_type"].as_str().unwrap_or_default();
+                        if !matches!(m, "movie" | "tv") {
+                            continue;
+                        }
+                        m.to_owned()
+                    }
+                    TmdbSearchKind::Movie => "movie".to_owned(),
+                    TmdbSearchKind::Tv => "tv".to_owned(),
+                };
+                hits.push((mt, item.clone()));
+            }
+        }
+    } else if hits.is_empty() {
+        return None;
+    }
+
     let mut seen = std::collections::HashSet::new();
-    Some(hits.iter().filter_map(|hit| {
-        let id = hit["id"].as_u64()?;
-        if !seen.insert(id) { return None; }
-        let title = hit["name"].as_str().or_else(|| hit["title"].as_str())?;
-        let date = hit["first_air_date"].as_str().or_else(|| hit["release_date"].as_str()).unwrap_or_default();
-        Some((id, format!("{title}  {date}  ·  #{id}"), hit["overview"].as_str().unwrap_or_default().to_owned()))
-    }).collect())
+    Some(
+        hits.into_iter()
+            .filter_map(|(media_type, hit)| {
+                let id = hit["id"].as_u64()?;
+                if !seen.insert((media_type.clone(), id)) {
+                    return None;
+                }
+                let title = hit["name"]
+                    .as_str()
+                    .or_else(|| hit["title"].as_str())?
+                    .to_owned();
+                let date = hit["first_air_date"]
+                    .as_str()
+                    .or_else(|| hit["release_date"].as_str())
+                    .unwrap_or_default();
+                let year = date.split('-').next().unwrap_or_default().to_owned();
+                let rating = hit["vote_average"].as_f64().unwrap_or_default() as f32;
+                let overview = hit["overview"].as_str().unwrap_or_default().to_owned();
+                Some(TmdbHit {
+                    id,
+                    media_type,
+                    title,
+                    year,
+                    rating,
+                    overview,
+                })
+            })
+            .collect(),
+    )
 }
 
 type TitleSender = Sender<(String, u64, Vec<String>, f32, valor_ui::shell_state::TmdbSeriesInfo)>;

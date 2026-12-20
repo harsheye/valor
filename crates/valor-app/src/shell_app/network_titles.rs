@@ -76,18 +76,40 @@ impl ValorShellApp {
             let Some(file_path) = live_url else {
                 continue;
             };
+            let raw_title = self
+                .remote_name_cache
+                .get(file_path)
+                .and_then(|v| v.as_deref())
+                .or_else(|| self.remote_name_cache.get(fp).and_then(|v| v.as_deref()))
+                .and_then(|n| title(file_path, Some(n)))
+                .or_else(|| title(file_path, None))
+                .or_else(|| title(fp, Some(&session.item_title)));
+            let raw_parsed = raw_title.as_deref().map(parse);
             let resolved = self
                 .resolved_network_title(fp, Some(file_path))
-                .or_else(|| title(fp, Some(&session.item_title)))
+                .or_else(|| raw_title.clone())
                 .unwrap_or_else(|| "Network media".into());
             let parsed = parse(&resolved);
+            let season = parsed.season.or_else(|| raw_parsed.as_ref().and_then(|r| r.season));
+            let episode = parsed.episode.or_else(|| raw_parsed.as_ref().and_then(|r| r.episode));
+            let tmdb_is_tv = self
+                .state
+                .tmdb_library_details
+                .get(fp)
+                .is_some_and(|d| d.media_type == "tv");
+            let is_series = episode.is_some() || season.is_some() || tmdb_is_tv;
+            let series_title = if parsed.title.trim().is_empty() || parsed.title == "Network media" {
+                raw_parsed.as_ref().map(|r| r.title.clone()).unwrap_or_else(|| parsed.title.clone())
+            } else {
+                parsed.title.clone()
+            };
             built.push((
                 fp.clone(),
                 valor_core::models::MediaItem {
                     id: session.id.clone(),
                     fingerprint: fp.clone(),
                     file_path: file_path.to_owned(),
-                    title: parsed.title.clone(),
+                    title: series_title.clone(),
                     duration: p.duration_secs,
                     size_bytes: 0,
                     width: None,
@@ -95,9 +117,9 @@ impl ValorShellApp {
                     is_hdr: false,
                     video_codec: None,
                     audio_codec: None,
-                    series_id: parsed.episode.map(|_|parsed.title.clone()),
-                    season_number: parsed.season,
-                    episode_number: parsed.episode,
+                    series_id: is_series.then_some(series_title),
+                    season_number: season,
+                    episode_number: episode,
                     is_missing: false,
                     created_at: p.updated_at,
                     updated_at: p.updated_at,
@@ -125,6 +147,19 @@ fn extracts_episode_without_url_parameters() {
     assert_eq!((parsed.season, parsed.episode), (Some(1), Some(2)));
     assert!(!parsed.title.contains("quality"));
     assert!(title("https://example.org/", None).is_none());
+}
+
+#[test]
+fn preserves_episode_when_tmdb_name_strips_episode_tag() {
+    let parsed_raw = parse(&title(
+        "https://example.org/Our.Sticky.Love.S01E02.2160p.WEB-DL.mkv",
+        None,
+    ).unwrap());
+    let parsed_tmdb = parse("Our Sticky Love");
+    let season = parsed_tmdb.season.or(parsed_raw.season);
+    let episode = parsed_tmdb.episode.or(parsed_raw.episode);
+    assert_eq!((season, episode), (Some(1), Some(2)));
+    assert_eq!(parsed_tmdb.title, "Our Sticky Love");
 }
 
 #[test]

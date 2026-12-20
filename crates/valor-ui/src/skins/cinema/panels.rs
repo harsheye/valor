@@ -15,6 +15,7 @@ pub enum CinemaPanel {
     Episodes,
     AudioSubtitles,
     PlaybackSpeed,
+    Stats,
 }
 
 #[derive(Debug, Clone)]
@@ -404,17 +405,30 @@ pub fn draw_now_playing_bars(
     anim: f32,
 ) {
     let lane_factors = [0.55f32, 1.0f32, 0.75f32];
-    let max_h = tk.px(20.0);
-    let min_h = tk.px(3.0);
-    let target_global = if active { peak.clamp(0.0, 1.0) } else { 0.0 };
+    let lane_phases = [0.0f64, 1.9f64, 3.6f64];
+    let max_h = tk.px(22.0);
+    let min_h = tk.px(3.5);
+    let raw_peak = peak.clamp(0.0, 1.0);
+    let time = painter.ctx().input(|i| i.time);
     for b in 0..3 {
-        let target = (min_h + (max_h - min_h) * target_global * lane_factors[b]).max(tk.px(2.0));
+        let level = if !active {
+            0.0
+        } else if raw_peak > 0.03 {
+            raw_peak
+        } else if prefers_reduced {
+            0.55
+        } else {
+            // Smooth fallback wave when the platform audio meter reports silence/0.
+            let s = (time * (4.2 + b as f64 * 0.9) + lane_phases[b]).sin() as f32;
+            0.28 + 0.52 * (s * 0.5 + 0.5)
+        };
+        let target = (min_h + (max_h - min_h) * level * lane_factors[b]).max(min_h);
         let cur = peaks[b];
         // Fast attack so loud hits register, gentle release so bars fall naturally.
         let next = if prefers_reduced || target > cur {
             if prefers_reduced { target } else { cur + (target - cur) * 0.65 }
         } else {
-            cur + (target - cur) * 0.18
+            cur + (target - cur) * 0.22
         };
         peaks[b] = next;
         let bar_h = next.max(min_h);
@@ -424,7 +438,7 @@ pub fn draw_now_playing_bars(
             Pos2::new(x, center.y - bar_h * 0.5),
             Vec2::new(bar_w, bar_h),
         );
-        painter.rect_filled(bar, 0.0, fade_color(tk.accent, anim));
+        painter.rect_filled(bar, 1.0, fade_color(tk.accent, anim));
     }
 }
 
@@ -1200,6 +1214,349 @@ pub fn render_audio_subtitles_panel(
             mesh.add_triangle(i0, i0 + 1, i0 + 2);
             mesh.add_triangle(i0, i0 + 2, i0 + 3);
             ui.painter().add(Shape::mesh(mesh));
+        });
+
+    panel_rect
+}
+
+pub fn render_stats_panel(
+    ctx: &egui::Context,
+    win_rect: Rect,
+    tk: &CinemaTokens,
+    anchor_rect: Rect,
+    controller: &PlayerController<'_>,
+    state: &mut CinemaState,
+    anim: f32,
+) -> Rect {
+    let panel_w = tk.px(500.0).min(win_rect.width() - tk.px(32.0));
+    let max_h = (win_rect.height() - (anchor_rect.bottom() - win_rect.top()) - tk.px(110.0)).max(tk.px(280.0));
+    let panel_h = tk.px(590.0).min(max_h);
+    let left = (anchor_rect.right() - panel_w)
+        .clamp(win_rect.left() + tk.px(16.0), (win_rect.right() - panel_w - tk.px(16.0)).max(win_rect.left()));
+    let top = (anchor_rect.bottom() + tk.px(14.0))
+        .min((win_rect.bottom() - panel_h - tk.px(16.0)).max(win_rect.top() + tk.px(12.0)));
+    let base_rect = Rect::from_min_size(Pos2::new(left, top), Vec2::new(panel_w, panel_h));
+    // Slide down subtly from the top-right `?` button while fading (mirroring bottom panels).
+    let slide = if anim < 0.999 { (1.0 - anim) * tk.px(14.0) } else { 0.0 };
+    let panel_rect = base_rect.translate(Vec2::new(0.0, -slide));
+
+    let snapshot = controller.snapshot();
+    let meta = controller.ui_state().stats_meta.as_ref();
+
+    let short_codec = |raw: &str| -> String {
+        let l = raw.to_ascii_lowercase();
+        if l.contains("hevc") || l.contains("h.265") || l.contains("h265") || l.contains("x265") {
+            "HEVC".into()
+        } else if l.contains("avc") || l.contains("h.264") || l.contains("h264") || l.contains("x264") {
+            "H.264".into()
+        } else if l.contains("av1") || l.contains("av01") {
+            "AV1".into()
+        } else if l.contains("vp9") {
+            "VP9".into()
+        } else if l.contains("eac3") || l.contains("ec-3") {
+            "EAC3".into()
+        } else if l.contains("ac3") {
+            "AC3".into()
+        } else if l.contains("truehd") {
+            "TrueHD".into()
+        } else if l.contains("opus") {
+            "Opus".into()
+        } else if l.contains("aac") {
+            "AAC".into()
+        } else {
+            raw.split('(').next().unwrap_or(raw).trim().to_ascii_uppercase()
+        }
+    };
+
+    egui::Area::new(Id::new("cinema_panel_stats"))
+        .fade_in(false)
+        .order(Order::Foreground)
+        .fixed_pos(panel_rect.min)
+        .show(ctx, |ui| {
+            ui.set_clip_rect(panel_rect);
+            apply_dark_scrollbar_style(ui, tk);
+            let fg = fade_color(tk.text_primary, anim);
+            let fg2 = fade_color(tk.text_secondary, anim);
+            let accent = fade_color(tk.accent, anim);
+            let div = fade_color(tk.divider, anim);
+            let hov = fade_color(tk.hover_bg, anim);
+
+            ui.painter().rect_filled(panel_rect, tk.panel_radius, fade_color(tk.panel_bg, anim));
+
+            let pad_x = tk.px(32.0);
+            let pad_top = tk.px(26.0);
+            ui.painter().text(
+                Pos2::new(panel_rect.left() + pad_x, panel_rect.top() + pad_top),
+                Align2::LEFT_TOP,
+                "Stream Stats",
+                FontId::proportional(tk.px(34.0)),
+                fg,
+            );
+            let close_rect = Rect::from_min_size(
+                Pos2::new(panel_rect.right() - tk.px(54.0), panel_rect.top() + tk.px(16.0)),
+                Vec2::splat(tk.px(40.0)),
+            );
+            let close_resp = accessible_button(ui, close_rect, Id::new("cinema_stats_close"), "Close stream stats", tk);
+            draw_icon(
+                ui.painter(),
+                close_rect.center(),
+                tk.px(22.0),
+                tk.px(2.8),
+                if close_resp.hovered() { fg } else { fg2 },
+                CinemaIcon::Close,
+            );
+            if close_resp.clicked() {
+                begin_panel_close(state);
+            }
+
+            let body_rect = Rect::from_min_max(
+                Pos2::new(panel_rect.left() + pad_x, panel_rect.top() + pad_top + tk.px(54.0)),
+                Pos2::new(panel_rect.right() - pad_x + tk.px(10.0), panel_rect.bottom() - tk.px(18.0)),
+            );
+            let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
+            body_ui.set_clip_rect(body_rect);
+            apply_dark_scrollbar_style(&mut body_ui, tk);
+
+            let content_est_h = tk.px(760.0);
+            panel_wheel_scroll(
+                &mut body_ui,
+                Id::new("cinema_stats_wheel"),
+                body_rect,
+                content_est_h,
+                body_rect.height(),
+                || {
+                    ScrollArea::vertical()
+                        .id_salt("cinema_stats_scroll")
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
+                        .auto_shrink([false, false])
+                        .max_height(body_rect.height())
+                },
+                |ui| {
+                    let row_w = (body_rect.width() - tk.px(18.0)).max(160.0);
+                    let row_h = tk.px(38.0);
+                    let font = FontId::proportional(tk.px(21.0));
+                    let head_font = FontId::proportional(tk.px(16.5));
+
+                    let heading = |ui: &mut Ui, title: &str, top_gap: f32| {
+                        if top_gap > 0.0 {
+                            ui.add_space(top_gap);
+                            let (dr, _) = ui.allocate_exact_size(Vec2::new(row_w, tk.px(10.0)), Sense::hover());
+                            ui.painter().line_segment(
+                                [Pos2::new(dr.left(), dr.center().y), Pos2::new(dr.right(), dr.center().y)],
+                                Stroke::new(1.0, div),
+                            );
+                            ui.add_space(tk.px(4.0));
+                        }
+                        let (hr, _) = ui.allocate_exact_size(Vec2::new(row_w, tk.px(24.0)), Sense::hover());
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(Pos2::new(hr.left(), hr.center().y - tk.px(6.0)), Vec2::new(tk.px(3.0), tk.px(12.0))),
+                            0.0,
+                            accent,
+                        );
+                        ui.painter().text(
+                            Pos2::new(hr.left() + tk.px(10.0), hr.center().y),
+                            Align2::LEFT_CENTER,
+                            title,
+                            head_font.clone(),
+                            fg2,
+                        );
+                    };
+
+                    let kv = |ui: &mut Ui, k: &str, v: String, col: Option<Color32>| {
+                        let (rr, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(rr.expand2(Vec2::new(tk.px(6.0), 0.0)), tk.panel_radius, hov);
+                        }
+                        ui.painter().text(
+                            Pos2::new(rr.left(), rr.center().y),
+                            Align2::LEFT_CENTER,
+                            k,
+                            font.clone(),
+                            fg2,
+                        );
+                        let max_vw = (row_w * 0.62).max(80.0);
+                        let txt = crate::ui_helpers::truncate_text_exact(ui.painter(), &v, font.clone(), max_vw);
+                        ui.painter().text(
+                            Pos2::new(rr.right(), rr.center().y),
+                            Align2::RIGHT_CENTER,
+                            txt,
+                            font.clone(),
+                            col.map(|c| fade_color(c, anim)).unwrap_or(fg),
+                        );
+                    };
+
+                    heading(ui, "Video & Quality", 0.0);
+                    let res = if snapshot.video_width > 0 && snapshot.video_height > 0 {
+                        format!("{} × {}", snapshot.video_width, snapshot.video_height)
+                    } else if !snapshot.active_quality.is_empty() {
+                        snapshot.active_quality.clone()
+                    } else {
+                        "—".into()
+                    };
+                    kv(ui, "Resolution", res, None);
+                    kv(
+                        ui,
+                        "Frame rate",
+                        if snapshot.video_fps > 0.0 { format!("{:.3} fps", snapshot.video_fps) } else { "—".into() },
+                        None,
+                    );
+                    let mut flags = Vec::new();
+                    if let Some(c) = snapshot.video_codec.as_deref().filter(|s| !s.is_empty()) {
+                        flags.push(short_codec(c));
+                    }
+                    if snapshot.is_dolby_vision {
+                        flags.push("DV".into());
+                    }
+                    if snapshot.is_hdr {
+                        flags.push("HDR".into());
+                    } else if snapshot.is_10bit {
+                        flags.push("10-bit".into());
+                    }
+                    if let Some(hw) = snapshot.hwdec_current.as_deref().filter(|s| !s.is_empty() && *s != "no") {
+                        let short_hw = if hw.to_ascii_lowercase().contains("videotoolbox") {
+                            "VT"
+                        } else if hw.to_ascii_lowercase().contains("vaapi") {
+                            "VAAPI"
+                        } else if hw.to_ascii_lowercase().contains("nvdec") {
+                            "NVDEC"
+                        } else if hw.to_ascii_lowercase().contains("d3d11") {
+                            "D3D11"
+                        } else {
+                            hw
+                        };
+                        flags.push(short_hw.to_owned());
+                    }
+                    kv(ui, "Format", if flags.is_empty() { "—".into() } else { flags.join(" · ") }, None);
+                    let audio = snapshot
+                        .tracks
+                        .iter()
+                        .find(|t| t.kind == "audio" && t.selected)
+                        .map(|t| {
+                            let mut parts = Vec::new();
+                            if let Some(l) = t.language.as_deref().filter(|s| !s.is_empty()) {
+                                parts.push(l.to_ascii_uppercase());
+                            }
+                            if let Some(c) = t.codec.as_deref().filter(|s| !s.is_empty()) {
+                                parts.push(short_codec(c));
+                            }
+                            if let Some(ch) = t.channels.as_deref().filter(|s| !s.is_empty()) {
+                                parts.push(ch.to_owned());
+                            }
+                            if parts.is_empty() {
+                                t.title.clone().unwrap_or_else(|| format!("Track {}", t.id))
+                            } else {
+                                parts.join(" · ")
+                            }
+                        })
+                        .unwrap_or_else(|| "—".into());
+                    kv(ui, "Audio", audio, None);
+                    let size_bytes = snapshot.file_size_bytes.max(meta.map_or(0, |m| m.file_size_bytes));
+                    if size_bytes > 0 {
+                        kv(ui, "File size", crate::media_stats::fmt_bytes(size_bytes), None);
+                    }
+
+                    heading(ui, "Network & Buffer", tk.px(8.0));
+                    let bw = snapshot.measured_bw_kbps.max(meta.map_or(0, |m| m.bitrate_hint_kbps));
+                    kv(
+                        ui,
+                        "Throughput",
+                        crate::media_stats::fmt_speed_kbps(bw),
+                        snapshot.remote_starving.then_some(Color32::from_rgb(255, 130, 120)),
+                    );
+                    let buffered_ahead = snapshot
+                        .ram_ranges
+                        .iter()
+                        .chain(snapshot.disk_ranges.iter())
+                        .filter(|(s, e)| *s <= snapshot.position_secs + 1.0 && *e >= snapshot.position_secs)
+                        .map(|(_, e)| (e - snapshot.position_secs).max(0.0))
+                        .fold(0.0_f64, f64::max);
+                    kv(
+                        ui,
+                        "Buffer ahead",
+                        if buffered_ahead > 0.0 {
+                            format!("{buffered_ahead:.1}s")
+                        } else if snapshot.remote_starving {
+                            "Starving".into()
+                        } else {
+                            "—".into()
+                        },
+                        snapshot.remote_starving.then_some(Color32::from_rgb(255, 130, 120)),
+                    );
+                    kv(ui, "Speed", format!("{:.2}×", snapshot.speed), None);
+                    kv(
+                        ui,
+                        "Seeking",
+                        if snapshot.seek_blocked {
+                            "Sequential only".into()
+                        } else if snapshot.buffered_seek.is_some() {
+                            "Buffered range".into()
+                        } else {
+                            "Full seek".into()
+                        },
+                        None,
+                    );
+
+                    let url_meta = meta
+                        .map(|m| m.url.clone())
+                        .or_else(|| snapshot.path.as_deref().and_then(|p| p.to_str()).map(crate::media_stats::inspect_url));
+                    if let Some(u) = url_meta {
+                        heading(ui, if u.is_remote { "Link Info" } else { "Source" }, tk.px(8.0));
+                        kv(ui, "Type", u.link_kind.clone(), None);
+                        kv(ui, "Host", u.host.clone(), None);
+                        if let Some(arch) = meta.and_then(|m| m.archive_info.as_deref()) {
+                            kv(ui, "Archive", arch.to_owned(), None);
+                        }
+                        if u.is_remote {
+                            let auth = if u.is_tokenized {
+                                if u.token_keys.is_empty() {
+                                    "Tokenized (path)".into()
+                                } else {
+                                    format!("Tokenized ({})", u.token_keys.join(", "))
+                                }
+                            } else {
+                                "Direct".into()
+                            };
+                            kv(
+                                ui,
+                                "Auth",
+                                auth,
+                                u.is_tokenized.then_some(Color32::from_rgb(255, 206, 115)),
+                            );
+                            if let Some((lbl, warn)) = u.expiry_label(chrono::Utc::now().timestamp()) {
+                                kv(
+                                    ui,
+                                    "Expiry",
+                                    lbl,
+                                    Some(if warn {
+                                        Color32::from_rgb(255, 130, 120)
+                                    } else {
+                                        Color32::from_rgb(138, 224, 162)
+                                    }),
+                                );
+                            }
+                            if let Some(m) = meta.filter(|m| m.source_count > 1) {
+                                kv(ui, "Sources", format!("{} saved links", m.source_count), None);
+                            }
+                            ui.add_space(tk.px(8.0));
+                            egui::Frame::new()
+                                .fill(fade_color(Color32::from_rgb(0x10, 0x10, 0x10), anim))
+                                .corner_radius(tk.panel_radius)
+                                .inner_margin(egui::Margin::symmetric(tk.px(12.0) as i8, tk.px(10.0) as i8))
+                                .show(ui, |ui| {
+                                    ui.set_width((row_w - tk.px(24.0)).max(120.0));
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&u.sanitized_url)
+                                                .size(tk.px(15.0))
+                                                .color(fg2),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+                    }
+                },
+            );
         });
 
     panel_rect

@@ -9139,6 +9139,9 @@ impl<'a> ShellRenderer<'a> {
             }
         }
         for (url, item) in &state.network_tiles {
+            if crate::view_models::classify_media_item_with_overrides(item, &state.tmdb_overrides) == crate::view_models::MediaCategory::Series {
+                continue;
+            }
             let Some(pos) = positions.get(url) else { continue };
             if !pos.completed && pos.position_secs > 0. && seen_cw_fp.insert(url.clone()) {
                 continue_items.push(HomeContinueCard::Movie {
@@ -9250,7 +9253,17 @@ impl<'a> ShellRenderer<'a> {
         }).or_else(|| active_items.iter().find(|item| !item.is_missing).cloned());
         let hero_series_key: Option<String> = match hero_card {
             Some(HomeContinueCard::Series { card, .. }) => Some(card.series_key.clone()),
-            _ => None,
+            _ => hero_item.as_ref().and_then(|item| {
+                series_cards
+                    .iter()
+                    .find(|sc| sc.episodes.iter().any(|e| e.fingerprint == item.fingerprint))
+                    .map(|sc| sc.series_key.clone())
+                    .or_else(|| item.series_id.as_ref().map(|s| s.to_lowercase().trim().to_string()))
+                    .or_else(|| {
+                        let k = crate::view_models::normalize_series_key(&item.title, &item.file_path);
+                        state.tmdb_info_for(&k).map(|_| k)
+                    })
+            }),
         };
         let hero_left_secs: f64 = match hero_card {
             Some(HomeContinueCard::Movie { pos_secs, dur_secs, .. }) => (*dur_secs - *pos_secs).max(0.0),

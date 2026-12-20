@@ -793,6 +793,9 @@ pub struct LibraryViewCache {
     pub other_videos: Arc<Vec<crate::view_models::MovieCardViewModel>>,
     pub series_index: HashMap<String, usize>,
     pub path_index: HashMap<String, usize>,
+    pub media_sources: HashMap<String, Vec<crate::media_stats::MediaSourceOption>>,
+    pub source_key_by_path: HashMap<String, String>,
+    pub source_key_by_fp: HashMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -1441,6 +1444,23 @@ impl ShellState {
         }
     }
 
+    pub fn sources_for_path(&self, path: &str) -> Vec<crate::media_stats::MediaSourceOption> {
+        let key = self.library_cache.source_key_by_path.get(path)
+            .or_else(|| self.library_cache.source_key_by_fp.get(path));
+        key.and_then(|k| self.library_cache.media_sources.get(k))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn sources_for_fingerprint(&self, fp: &str) -> Vec<crate::media_stats::MediaSourceOption> {
+        self.library_cache
+            .source_key_by_fp
+            .get(fp)
+            .and_then(|k| self.library_cache.media_sources.get(k))
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub fn ensure_library_models(
         &mut self,
         items: &[valor_core::models::MediaItem],
@@ -1506,7 +1526,10 @@ impl ShellState {
             }
         }
         let mut known:HashSet<_>=active.iter().map(|m|m.fingerprint.clone()).collect();
-        active.extend(self.network_tiles.values().filter(|m|!m.file_path.contains("/valor-zip/") && known.insert(m.fingerprint.clone())).cloned());
+        // Keep alternate network_tiles URLs in `active` until canonical grouping runs
+        // below so every played link for the same movie/episode is preserved in
+        // `media_sources` instead of being discarded.
+        active.extend(self.network_tiles.values().filter(|m| !m.file_path.contains("/valor-zip/") && known.insert(m.fingerprint.clone())).cloned());
         // Manual TMDB matches are ground truth for tab placement: fold
         // them into the items first (so grouping/titles are right even
         // before the next rescan persists them), then pass the real map
@@ -1524,6 +1547,71 @@ impl ShellState {
                 crate::view_models::accept_override_locally(it, ov);
             }
         }
+        // Consolidate identical movies / episodes available from multiple links
+        // into one representative item (single card & single TMDB metadata entry)
+        // while keeping every distinct link available in `media_sources`.
+        let mut media_sources: HashMap<String, Vec<crate::media_stats::MediaSourceOption>> = HashMap::new();
+        let mut source_key_by_path: HashMap<String, String> = HashMap::new();
+        let mut source_key_by_fp: HashMap<String, String> = HashMap::new();
+        let mut grouped_indices: HashMap<String, Vec<usize>> = HashMap::new();
+        for (idx, it) in active.iter().enumerate() {
+            let tmdb_id = it
+                .peer_metadata
+                .and_then(|p| p.tmdb_id)
+                .or_else(|| self.media_telemetry.get(&it.fingerprint).and_then(|t| t.tmdb_id))
+                .or_else(|| self.tmdb_library_details.get(&it.fingerprint).map(|d| d.tmdb_id));
+            let cat = crate::view_models::classify_media_item_with_overrides(it, &overrides);
+            if cat == crate::view_models::MediaCategory::OtherMedia && tmdb_id.is_none() {
+                continue;
+            }
+            let key = crate::media_stats::canonical_media_key(it, tmdb_id);
+            grouped_indices.entry(key).or_default().push(idx);
+        }
+        let mut keep = vec![true; active.len()];
+        for (key, idxs) in grouped_indices {
+            if idxs.len() < 2 {
+                if let Some(&idx) = idxs.first() {
+                    let opt = crate::media_stats::MediaSourceOption::from_media_item(&active[idx]);
+                    source_key_by_path.insert(active[idx].file_path.clone(), key.clone());
+                    source_key_by_fp.insert(active[idx].fingerprint.clone(), key.clone());
+                    media_sources.insert(key, vec![opt]);
+                }
+                continue;
+            }
+            // Prefer: has TMDB details > local file > live URL (not `:0/`) > higher resolution > larger size.
+            let best_idx = *idxs
+                .iter()
+                .max_by_key(|&&i| {
+                    let m = &active[i];
+                    let has_tmdb = self.tmdb_library_details.contains_key(&m.fingerprint) as u8;
+                    let is_local = (!valor_core::network_history::is_network(&m.file_path)) as u8;
+                    let is_live = (!m.file_path.contains("127.0.0.1:0/")) as u8;
+                    (has_tmdb, is_live, is_local, m.height.unwrap_or(0), m.size_bytes)
+                })
+                .unwrap();
+            let mut opts: Vec<crate::media_stats::MediaSourceOption> = Vec::new();
+            let mut seen_urls = HashSet::new();
+            for &i in &idxs {
+                let m = &active[i];
+                source_key_by_path.insert(m.file_path.clone(), key.clone());
+                source_key_by_fp.insert(m.fingerprint.clone(), key.clone());
+                if seen_urls.insert(m.file_path.clone()) {
+                    opts.push(crate::media_stats::MediaSourceOption::from_media_item(m));
+                }
+                if i != best_idx {
+                    keep[i] = false;
+                }
+            }
+            opts.sort_by(|a, b| {
+                b.is_local
+                    .cmp(&a.is_local)
+                    .then_with(|| b.height.cmp(&a.height))
+                    .then_with(|| b.size_bytes.cmp(&a.size_bytes))
+            });
+            media_sources.insert(key, opts);
+        }
+        let mut keep_it = keep.into_iter();
+        active.retain(|_| keep_it.next().unwrap_or(true));
         let movies = crate::view_models::build_movie_card_view_models(&active, positions, &overrides);
         let series = crate::view_models::build_series_card_view_models(&active, positions, &overrides);
         let other_videos =
@@ -1540,6 +1628,9 @@ impl ShellState {
             series: Arc::new(series),
             other_videos: Arc::new(other_videos),
             series_index,
+            media_sources,
+            source_key_by_path,
+            source_key_by_fp,
         };
     }
 

@@ -6,7 +6,7 @@ use self::icons::{draw_icon, CinemaIcon};
 use self::panels::{
     accessible_button, begin_panel_close, panel_is_finished_closing, panel_open_amount,
     render_audio_subtitles_panel, render_episodes_panel, render_next_episode_panel,
-    render_speed_panel, CinemaPanel, CinemaState,
+    render_speed_panel, render_stats_panel, CinemaPanel, CinemaState,
 };
 use self::tokens::CinemaTokens;
 use crate::player_controller::{PlayerController, PlayerEvent};
@@ -721,6 +721,86 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 controller.toggle_zoom_to_fill();
             }
 
+            let stats_top_rect = Rect::from_center_size(
+                Pos2::new(
+                    zoom_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
+                    cast_top_rect.center().y,
+                ),
+                Vec2::splat(tk.top_back_glyph),
+            );
+            let stats_open = state.active_panel == Some(CinemaPanel::Stats);
+            let stats_resp = accessible_button(ui, stats_top_rect, Id::new("cinema_top_stats"), "Stream stats", &tk);
+            if stats_resp.hovered() {
+                hover_trigger_rect = Some(stats_top_rect);
+                if !stats_open && dwell_elapsed(CinemaPanel::Stats) {
+                    state.active_panel = Some(CinemaPanel::Stats);
+                    state.next_preview_clicked = false;
+                    state.panel_hover_leave_at = None;
+                }
+            }
+            let stats_col = if stats_open {
+                tk.accent
+            } else if stats_resp.hovered() {
+                tk.text_primary
+            } else {
+                Color32::from_rgb(0xe8, 0xe8, 0xe8)
+            };
+            let sc = stats_top_rect.center();
+            let sr = tk.top_back_glyph * 0.42;
+            ui.painter().circle_stroke(sc, sr, Stroke::new(tk.icon_stroke.max(1.4), stats_col));
+            ui.painter().text(
+                sc + Vec2::new(0.0, 0.5),
+                Align2::CENTER_CENTER,
+                "?",
+                FontId::proportional((tk.top_back_glyph * 0.58).max(12.0)),
+                stats_col,
+            );
+            if stats_resp.clicked() {
+                if state.active_panel == Some(CinemaPanel::Stats) {
+                    begin_panel_close(&mut state);
+                } else {
+                    state.active_panel = Some(CinemaPanel::Stats);
+                }
+            }
+            controller.ui_state_mut().stats_open = state.active_panel == Some(CinemaPanel::Stats);
+
+            let mini_top_rect = Rect::from_center_size(
+                Pos2::new(
+                    stats_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
+                    cast_top_rect.center().y,
+                ),
+                Vec2::splat(tk.top_back_glyph),
+            );
+            let mini_resp = accessible_button(
+                ui,
+                mini_top_rect,
+                Id::new("cinema_top_mini_player"),
+                "Minimize player to corner",
+                &tk,
+            )
+            .on_hover_text("Mini player (browse app)");
+            let mini_col = if mini_resp.hovered() {
+                tk.text_primary
+            } else {
+                Color32::from_rgb(0xe8, 0xe8, 0xe8)
+            };
+            let outer = Rect::from_center_size(
+                mini_top_rect.center(),
+                Vec2::new(tk.top_back_glyph * 0.88, tk.top_back_glyph * 0.66),
+            );
+            ui.painter()
+                .rect_stroke(outer, 3.0, Stroke::new(tk.icon_stroke.max(1.4), mini_col), egui::StrokeKind::Inside);
+            let inset = Rect::from_min_max(
+                Pos2::new(outer.center().x - 1.0, outer.center().y - 1.0),
+                outer.max - Vec2::splat(2.5),
+            );
+            ui.painter().rect_filled(inset, 2.0, mini_col);
+            if mini_resp.clicked() {
+                begin_panel_close(&mut state);
+                controller.ui_state_mut().stats_open = false;
+                controller.ui_state_mut().mini_player = true;
+            }
+
             let glyph = crate::cast_ui::cast_toggle(ui, cast_top_rect, tk.top_back_glyph, cast_t);
             let cast_top_resp = accessible_button(ui, cast_top_rect, Id::new("cinema_top_cast"), "Cast to device", &tk);
             draw_icon(
@@ -1023,15 +1103,18 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                         ..Default::default()
                     },
                 );
-                job.append(
-                    &ser.current_episode_title,
-                    0.0,
-                    egui::TextFormat {
-                        font_id: FontId::proportional(tk.title_font),
-                        color: tk.text_secondary,
-                        ..Default::default()
-                    },
-                );
+                let ep_title = ser.current_episode_title.trim();
+                if !ep_title.is_empty() && !ep_title.eq_ignore_ascii_case(ser.series_title.trim()) {
+                    job.append(
+                        ep_title,
+                        0.0,
+                        egui::TextFormat {
+                            font_id: FontId::proportional(tk.title_font),
+                            color: tk.text_secondary,
+                            ..Default::default()
+                        },
+                    );
+                }
                 job.wrap.max_width = title_max_w;
                 job.wrap.max_rows = 1;
                 let galley = ui.painter().layout_job(job);
@@ -1142,6 +1225,38 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                     win_rect,
                     &tk,
                     speed_x,
+                    controller,
+                    &mut state,
+                    anim,
+                ));
+            }
+            CinemaPanel::Stats => {
+                let cast_top_rect = Rect::from_center_size(
+                    Pos2::new(
+                        win_rect.right() - tk.top_back_left - tk.top_back_glyph * 0.5,
+                        tk.top_back_top + tk.top_back_glyph * 0.5,
+                    ),
+                    Vec2::splat(tk.top_back_glyph),
+                );
+                let zoom_top_rect = Rect::from_center_size(
+                    Pos2::new(
+                        cast_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
+                        cast_top_rect.center().y,
+                    ),
+                    Vec2::splat(tk.top_back_glyph),
+                );
+                let stats_top_rect = Rect::from_center_size(
+                    Pos2::new(
+                        zoom_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
+                        cast_top_rect.center().y,
+                    ),
+                    Vec2::splat(tk.top_back_glyph),
+                );
+                active_panel_rect = Some(render_stats_panel(
+                    &ctx,
+                    win_rect,
+                    &tk,
+                    stats_top_rect,
                     controller,
                     &mut state,
                     anim,

@@ -617,9 +617,9 @@ fn media_menu(
                         target_path: file_path.into(),
                     });
                 }
-                if !fingerprint.is_empty() && entry(ui, "pencil-simple", "Change TMDB ID…") {
-                    selected = Some(ShellAction::ChangeTmdb(fingerprint.into()));
-                }
+            }
+            if !fingerprint.is_empty() && entry(ui, "pencil-simple", "Change TMDB ID…") {
+                selected = Some(ShellAction::ChangeTmdb(fingerprint.into()));
             }
             separator(ui);
             if entry(ui, "info", "File information") {
@@ -2237,6 +2237,13 @@ pub fn render_library(
     {
         let id = egui::Id::new("library_movie");
         if let Some(movie) = ui.ctx().data(|d|d.get_temp::<String>(id)).and_then(|fp|active_items.iter().find(|m|m.fingerprint==fp)) {
+            if let Some(sc) = series.iter().find(|s| s.episodes.iter().any(|e| e.fingerprint == movie.fingerprint)
+                || movie.series_id.as_deref().is_some_and(|sid| s.series_key == sid.to_lowercase().trim()))
+            {
+                ui.ctx().data_mut(|d| d.remove::<String>(id));
+                state.selected_series = Some(sc.series_key.clone());
+                return render_series_detail_page(ui, sc, state, positions, textures);
+            }
             let start = positions.get(&movie.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
             crate::ui_helpers::slim_vscroll(ui,"movie_feature",|ui|{
                 let info = state.tmdb_library_details.get(&movie.fingerprint);
@@ -2252,7 +2259,12 @@ pub fn render_library(
                     ui.add_space(18.);
                     ui.vertical(|ui| {
                         ui.set_width((width-poster-36.).max(120.));
-                        if detail_back(ui,"← All movies") || (!state.settings_modal_open && !ui.ctx().egui_wants_keyboard_input()
+                        let back_label = match state.library_tab {
+                            LibraryTab::Videos => "← All videos",
+                            LibraryTab::Series => "← All series",
+                            _ => "← All movies",
+                        };
+                        if detail_back(ui, back_label) || (!state.settings_modal_open && !ui.ctx().egui_wants_keyboard_input()
                             && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                             ui.ctx().data_mut(|d| d.remove::<String>(id));
                         }
@@ -2365,6 +2377,7 @@ pub fn render_library(
                         state.library_tab = tab;
                         state.library_tab_user_picked = true;
                         state.selected_series = None;
+                        ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new("library_movie")));
                     }
                 }
             });
@@ -2443,8 +2456,10 @@ pub fn render_library(
             }
             if response.clicked() {
                 state.library_tab = tab;
+                state.library_tab_user_picked = true;
                 state.library_subview = crate::shell_state::LibrarySubView::Category;
                 state.selected_series = None;
+                ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new("library_movie")));
             }
         }
         let popup = crate::shell_state::ActivePopupMenu::Filter;
@@ -4721,5 +4736,90 @@ mod series_detail_tests {
             out.textures_delta.clear();
             state.favourites.insert("fp_m1".into());
         }
+    }
+
+    #[test]
+    fn netflix_library_tab_selection_persists_with_movies_present() {
+        use egui::{vec2, Event, PointerButton, RawInput, Rect};
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let mut state = crate::shell_state::ShellState::new();
+        state.selected_nav = crate::shell_state::NavItem::Library;
+        state.library_subview = crate::shell_state::LibrarySubView::Category;
+        state.settings.skin_id = "netflix".into();
+        let tokens = crate::shell_tokens::ShellTokens::from_accent_and_mode("orchid", "dark", false);
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let positions = std::collections::HashMap::new();
+        let now = chrono::Utc::now();
+        let items = vec![
+            valor_core::models::MediaItem {
+                peer_metadata: None,
+                id: "m1".into(),
+                file_path: "F:/Movies/TestMovie.2024.1080p.mkv".into(),
+                title: "Test Movie (2024)".into(),
+                size_bytes: 2_000_000_000,
+                duration: 6000.0,
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: None,
+                audio_codec: None,
+                is_hdr: false,
+                fingerprint: "fp_m1".into(),
+                series_id: None,
+                season_number: None,
+                episode_number: None,
+                is_missing: false,
+                created_at: now,
+                updated_at: now,
+            },
+            valor_core::models::MediaItem {
+                peer_metadata: None,
+                id: "s1".into(),
+                file_path: "F:/Shows/Our.Sticky.Love.S01E01.mkv".into(),
+                title: "Our Sticky Love".into(),
+                size_bytes: 1_000_000_000,
+                duration: 3600.0,
+                width: Some(1920),
+                height: Some(1080),
+                video_codec: None,
+                audio_codec: None,
+                is_hdr: false,
+                fingerprint: "fp_s1".into(),
+                series_id: Some("Our Sticky Love".into()),
+                season_number: Some(1),
+                episode_number: Some(1),
+                is_missing: false,
+                created_at: now,
+                updated_at: now,
+            },
+        ];
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 760.));
+        let mut frame = |state: &mut crate::shell_state::ShellState, events| {
+            let mut out = ctx.run_ui(RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                super::render_library(ui, state, &items, &positions, &tokens, &mut textures);
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let shapes = frame(&mut state, vec![]);
+        assert_eq!(state.library_tab, crate::view_models::LibraryTab::Movies);
+        let shows_pos = shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Shows" => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).expect("Shows tab label should render");
+        frame(&mut state, vec![
+            Event::PointerMoved(shows_pos),
+            Event::PointerButton { pos: shows_pos, button: PointerButton::Primary, pressed: true, modifiers: Default::default() },
+        ]);
+        frame(&mut state, vec![
+            Event::PointerMoved(shows_pos),
+            Event::PointerButton { pos: shows_pos, button: PointerButton::Primary, pressed: false, modifiers: Default::default() },
+        ]);
+        assert_eq!(state.library_tab, crate::view_models::LibraryTab::Series);
+        assert!(state.library_tab_user_picked);
+        // Subsequent frames must NOT snap back to Movies.
+        frame(&mut state, vec![]);
+        frame(&mut state, vec![]);
+        assert_eq!(state.library_tab, crate::view_models::LibraryTab::Series);
     }
 }

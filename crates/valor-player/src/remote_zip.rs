@@ -207,6 +207,46 @@ fn episode(name: &str) -> Option<(u32, u32)> {
     }
     None
 }
+pub fn probe_speed(url: &str) -> Result<(u32, u32)> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .build(),
+        )
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .into();
+    let started = std::time::Instant::now();
+    let mut resp = agent
+        .get(url)
+        .header("Range", "bytes=0-131071")
+        .header("Accept-Encoding", "identity")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::StatusCode(401 | 403) => "Expired / denied",
+            ureq::Error::StatusCode(404) => "Not found",
+            _ => "Unreachable",
+        })?;
+    let latency_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+    let dl_start = std::time::Instant::now();
+    let mut buf = [0u8; 16384];
+    let mut total: u64 = 0;
+    let mut reader = resp.body_mut().as_reader();
+    while total < 131072 {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => total += n as u64,
+            Err(_) => break,
+        }
+    }
+    let elapsed_s = dl_start.elapsed().as_secs_f64().max(0.005);
+    let kbps = ((total as f64 * 8.0) / 1000.0 / elapsed_s) as u32;
+    Ok((kbps.max(1), latency_ms))
+}
+
 pub fn detect(input: String) -> Result<Source> {
     let links: Vec<_> = input.split_whitespace().collect();
     if links.len() <= 1 {
@@ -334,24 +374,35 @@ fn single(input: String) -> Result<Source> {
     }))
 }
 const PAGE: u64 = 2 * 1024 * 1024;
+const MAX_PAGES: usize = 96;
 type Page = Arc<std::sync::OnceLock<Result<Vec<u8>>>>;
 struct Media {
     cache: parking_lot::Mutex<std::collections::VecDeque<(u64, Page)>>,
+    active_pos: std::sync::atomic::AtomicU64,
     archive: Arc<Archive>,
     start: u64,
     e: Entry,
 }
 impl Media {
     // Share in-flight reads across demuxer probes, seeks and playback.
+    // Evict the page farthest from the active playhead instead of FIFO so
+    // distant probes/prefetches never punch holes near the current position.
     fn page(&self, base: u64) -> Result<Page> {
+        let focus = self.active_pos.load(Ordering::Relaxed);
         let page = {
             let mut cache = self.cache.lock();
             if let Some((_, p)) = cache.iter().find(|(b, _)| *b == base) {
                 p.clone()
             } else {
                 let p = Page::default();
-                if cache.len() >= 48 {
-                    cache.pop_front();
+                if cache.len() >= MAX_PAGES {
+                    if let Some((drop_idx, _)) = cache
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, (b, _))| b.abs_diff(focus))
+                    {
+                        cache.remove(drop_idx);
+                    }
                 }
                 cache.push_back((base, p.clone()));
                 p
@@ -411,8 +462,27 @@ pub struct Stream {
     stop: Arc<AtomicBool>,
     playlist: Arc<Playlist>,
 }
+fn merge_byte_pages(offsets: &[u64], page_size: u64, total_size: u64) -> Vec<(u64, u64)> {
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &b in offsets {
+        if b >= total_size {
+            continue;
+        }
+        let end = b.saturating_add(page_size).min(total_size);
+        if let Some(last) = ranges.last_mut().filter(|last| last.1 >= b) {
+            last.1 = last.1.max(end);
+        } else {
+            ranges.push((b, end));
+        }
+    }
+    ranges
+}
+
 impl Stream {
-    // Approximate time spans for verified ZIP pages. Never use these for seek permissions.
+    // Approximate byte-offset time spans for verified ZIP pages. Linear byte->time
+    // scaling drifts from real PTS on VBR media, so do not mix these into mpv's
+    // PTS-aligned seekbar ram_ranges. Merge contiguous byte ranges in integer math
+    // first so IEEE 754 rounding cannot introduce phantom gaps.
     pub fn buffered(&self, url: &str, duration: f64) -> Vec<(f64, f64)> {
         let Some(current) = self.playlist.current.try_lock() else {
             return vec![];
@@ -421,7 +491,10 @@ impl Stream {
             return vec![];
         }
         let media = &current.1;
-        let scale = duration / media.e.size as f64;
+        let size = media.e.size;
+        if size == 0 {
+            return vec![];
+        }
         let mut offsets: Vec<_> = media
             .cache
             .lock()
@@ -429,16 +502,11 @@ impl Stream {
             .filter_map(|(base, p)| matches!(p.get(), Some(Ok(_))).then_some(*base))
             .collect();
         offsets.sort_unstable();
-        let mut ranges: Vec<(f64, f64)> = vec![];
-        for b in offsets {
-            let end = ((b + PAGE).min(media.e.size)) as f64 * scale;
-            if let Some(last) = ranges.last_mut().filter(|last| last.1 == b as f64 * scale) {
-                last.1 = end
-            } else {
-                ranges.push((b as f64 * scale, end))
-            }
-        }
-        ranges
+        let scale = duration / size as f64;
+        merge_byte_pages(&offsets, PAGE, size)
+            .into_iter()
+            .map(|(a, b)| (a as f64 * scale, b as f64 * scale))
+            .collect()
     }
 }
 impl Drop for Stream {
@@ -465,6 +533,7 @@ impl Archive {
         let media = Arc::new(Media {
             archive: self,
             cache: Default::default(),
+            active_pos: std::sync::atomic::AtomicU64::new(0),
             start,
             e,
         });
@@ -630,12 +699,23 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
     let mut ahead = pos / PAGE * PAGE;
     while pos <= end && !stop.load(Ordering::Relaxed) {
         let base = pos / PAGE * PAGE;
-        // Start the next requests before waiting on a cold page. Keep probes small.
+        m.active_pos.store(base, Ordering::Relaxed);
+        let page = m.page(base).map_err(std::io::Error::other)?;
+        let data = page.get().unwrap().as_ref().unwrap();
+        let a = (pos - base) as usize;
+        let b = ((end - base + 1) as usize).min(data.len());
+        socket.write_all(&data[a..b])?;
+        pos = base + b as u64;
+        if pos > end || stop.load(Ordering::Relaxed) {
+            break;
+        }
+        // Only start read-ahead after the active page is served so speculative
+        // requests never race ahead of or starve the playhead page.
         ahead = ahead.max(base + PAGE);
-        let depth = if base == 0 { 2 } else { 10 };
+        let depth = if base == 0 { 1 } else { 3 };
         while ahead <= end
             && ahead <= base.saturating_add(depth * PAGE)
-            && Arc::strong_count(m) < 15
+            && Arc::strong_count(m) < 8
         {
             let at = ahead;
             ahead += PAGE;
@@ -647,18 +727,129 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
                 let _ = media.page(at);
             });
         }
-        let page = m.page(base).map_err(std::io::Error::other)?;
-        let data = page.get().unwrap().as_ref().unwrap();
-        let a = (pos - base) as usize;
-        let b = ((end - base + 1) as usize).min(data.len());
-        socket.write_all(&data[a..b])?;
-        pos = base + b as u64;
     }
     Ok(())
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn byte_page_merging_leaves_no_phantom_gaps() {
+        let merged = merge_byte_pages(&[0, PAGE, 2 * PAGE, 5 * PAGE], PAGE, 10 * PAGE);
+        assert_eq!(merged, vec![(0, 3 * PAGE), (5 * PAGE, 6 * PAGE)]);
+    }
+
+    #[test]
+    fn serve_fetches_active_page_before_prefetch_and_skips_ahead_for_short_range() {
+        let total = 3 * PAGE;
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
+        let seen_srv = seen.clone();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = srv_stop.clone();
+        upstream.set_nonblocking(true).unwrap();
+        let srv = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = upstream.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let seen_conn = seen_srv.clone();
+                thread::spawn(move || {
+                    let mut req = String::new();
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    let range = req
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Range: bytes=").or_else(|| l.strip_prefix("range: bytes=")))
+                        .unwrap();
+                    let (a, b) = range.trim().split_once('-').unwrap();
+                    let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
+                    seen_conn.lock().push(a);
+                    let len = b - a + 1;
+                    let body = vec![0u8; len as usize];
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(&body);
+                });
+            }
+        });
+
+        let archive = Arc::new(Archive {
+            agent: ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(5)))
+                .build()
+                .into(),
+            url: format!("http://{addr}/test.zip"),
+            len: total,
+            tag: None,
+            entries: vec![],
+        });
+        let entry = Entry {
+            part: 0,
+            name: "test.mkv".into(),
+            size: total,
+            offset: 0,
+            packed: total,
+            method: 0,
+            supported: true,
+        };
+        let media = Arc::new(Media {
+            cache: Default::default(),
+            active_pos: std::sync::atomic::AtomicU64::new(0),
+            archive: archive.clone(),
+            start: 0,
+            e: entry.clone(),
+        });
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/ep".to_owned(), (archive, entry));
+        let playlist = Playlist {
+            routes,
+            current: parking_lot::Mutex::new(("/ep".to_owned(), media.clone())),
+        };
+        let stop = AtomicBool::new(false);
+
+        // 1) Short single-page range must NOT spawn any ahead prefetch.
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let paddr = proxy.local_addr().unwrap();
+        let client = TcpStream::connect(paddr).unwrap();
+        let (server_sock, _) = proxy.accept().unwrap();
+        let mut c = client;
+        write!(c, "GET /ep HTTP/1.1\r\nRange: bytes=0-63\r\n\r\n").unwrap();
+        serve(server_sock, &playlist, &stop).unwrap();
+        let mut sink = Vec::new();
+        c.read_to_end(&mut sink).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(*seen.lock(), vec![0]);
+
+        // 2) Full multi-page range starting at PAGE must fetch PAGE before 2*PAGE.
+        seen.lock().clear();
+        let client = TcpStream::connect(paddr).unwrap();
+        let (server_sock, _) = proxy.accept().unwrap();
+        let mut c = client;
+        write!(c, "GET /ep HTTP/1.1\r\nRange: bytes={PAGE}-\r\n\r\n").unwrap();
+        let handle = thread::spawn(move || serve(server_sock, &playlist, &stop));
+        let mut sink = Vec::new();
+        c.read_to_end(&mut sink).unwrap();
+        handle.join().unwrap().unwrap();
+        let order = seen.lock().clone();
+        assert_eq!(order.first().copied(), Some(PAGE));
+        assert!(order.contains(&(2 * PAGE)));
+
+        srv_stop.store(true, Ordering::Relaxed);
+        let _ = srv.join();
+    }
+
     #[test]
     fn episode_numbers() {
         assert_eq!(episode("Series.S01E11.2160p.mkv"), Some((1, 11)));
