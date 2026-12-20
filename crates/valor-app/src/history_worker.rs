@@ -55,7 +55,7 @@ impl HistoryDbWorker {
                         HistoryWorkerRequest::LoadInitial => {
                             let heatmap = db.get_watch_sessions_heatmap().unwrap_or_default();
                             let total_count = db.get_watch_sessions_count().unwrap_or(0);
-                            let sessions = db.get_watch_sessions(50).unwrap_or_default();
+                            let sessions = db.get_watch_sessions(i64::MAX as usize).unwrap_or_default();
                             let resume_entries = db.get_history(10).unwrap_or_default();
                             let _ = res_tx.send(HistoryWorkerResponse::InitialLoaded {
                                 heatmap,

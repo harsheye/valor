@@ -1,3 +1,4 @@
+mod history_json;
 use crate::models::*;
 use chrono::Utc;
 use parking_lot::Mutex;
@@ -29,6 +30,7 @@ pub struct DemoDataRow {
 #[derive(Clone)]
 pub struct Database {
     conn: Arc<Mutex<Connection>>,
+    history_writer: Arc<Mutex<()>>,
     path: Option<std::path::PathBuf>,
 }
 
@@ -83,11 +85,14 @@ impl Database {
             removed += changed;
         }
         tx.commit()?;
+        drop(conn);
+        self.sync_history_json();
         Ok(removed)
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, DbError> {
         let path_buf = path.as_ref().to_path_buf();
+        let new_library = !path_buf.exists();
         let conn = Connection::open(&path_buf)?;
         let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
@@ -97,11 +102,13 @@ impl Database {
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            history_writer: Arc::default(),
             path: Some(path_buf),
         };
         db.run_migrations()?;
         let _ = db.purge_excluded_items();
         db.prune_orphan_overrides();
+        db.initialize_history_json(new_library);
         Ok(db)
     }
 
@@ -111,6 +118,7 @@ impl Database {
         let _ = conn.pragma_update(None, "foreign_keys", "ON");
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
+            history_writer: Arc::default(),
             path: None,
         };
         db.run_migrations()?;
@@ -560,6 +568,15 @@ impl Database {
                 genres_json TEXT NOT NULL DEFAULT '[]',
                 vote_average REAL NOT NULL DEFAULT 0.0
             );
+            CREATE TRIGGER IF NOT EXISTS prune_rematched_segments
+            AFTER UPDATE OF tmdb_id ON media_telemetry
+            WHEN NEW.tmdb_id IS NOT OLD.tmdb_id
+            BEGIN
+                DELETE FROM bookmarks WHERE fingerprint = NEW.fingerprint
+                    AND (id GLOB 'tidb-*' OR id GLOB 'introdb-*' OR
+                        (id GLOB 'web-*' AND lower(category) IN ('intro','recap','credits','outro','post_credits')));
+                DELETE FROM settings_kv WHERE key IN ('tvdb/' || NEW.fingerprint, 'tmdb-details/' || NEW.fingerprint);
+            END;
             CREATE TABLE IF NOT EXISTS series_metadata_cache (
                 series_key TEXT PRIMARY KEY,
                 json_data TEXT NOT NULL,
@@ -658,6 +675,15 @@ impl Database {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         for fp in files {
+            // A first manual match can replace an inferred ID that was never persisted.
+            tx.execute("INSERT OR IGNORE INTO media_telemetry (fingerprint) VALUES (?1)", params![fp])?;
+            tx.execute(
+                "INSERT INTO settings_kv (key, val, updated_at)
+                 SELECT 'rematched/' || fingerprint, ?2, datetime('now') FROM media_telemetry
+                 WHERE fingerprint = ?1 AND tmdb_id IS NOT ?2
+                 ON CONFLICT(key) DO UPDATE SET val = excluded.val, updated_at = excluded.updated_at",
+                params![fp, id],
+            )?;
             tx.execute(
                 "INSERT INTO media_telemetry (fingerprint, tmdb_id, genres_json, vote_average)
                  VALUES (?1, ?2, '[]', 0)
@@ -748,6 +774,8 @@ impl Database {
                 session.stopped_early as i32,
             ],
         )?;
+        drop(conn);
+        self.sync_history_json();
         Ok(())
     }
 
@@ -771,6 +799,8 @@ impl Database {
             params![session.id, session.fingerprint, session.collection_id, session.item_title, session.start_time.to_rfc3339(), session.end_time.to_rfc3339(), session.start_pos_secs, session.end_pos_secs, session.completed as i32, session.stopped_early as i32],
         )?;
         tx.commit()?;
+        drop(conn);
+        self.sync_history_json();
         Ok(())
     }
 
@@ -801,6 +831,8 @@ impl Database {
             }
         }
         tx.commit()?;
+        drop(conn);
+        self.sync_history_json();
         Ok(())
     }
 
@@ -811,7 +843,7 @@ impl Database {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT id, fingerprint, collection_id, item_title, start_time, end_time, start_pos_secs, end_pos_secs, completed, stopped_early
-             FROM watch_sessions ORDER BY start_time DESC LIMIT ?1;"
+             FROM watch_sessions ORDER BY start_time DESC, end_time DESC LIMIT ?1;"
         )?;
         let rows = stmt.query_map(params![limit as i64], |row| {
             let start_str: String = row.get(4)?;
@@ -843,6 +875,8 @@ impl Database {
     pub fn delete_watch_session(&self, id: &str) -> Result<(), DbError> {
         let conn = self.conn.lock();
         conn.execute("DELETE FROM watch_sessions WHERE id = ?1;", params![id])?;
+        drop(conn);
+        self.sync_history_json();
         Ok(())
     }
 
@@ -912,6 +946,8 @@ impl Database {
         if reset_positions {
             conn.execute("DELETE FROM playback_positions;", [])?;
         }
+        drop(conn);
+        self.sync_history_json();
         Ok(())
     }
 
@@ -2916,6 +2952,8 @@ impl Database {
         )?;
 
         tx.commit()?;
+        drop(conn);
+        self.sync_history_json();
         Ok(())
     }
 }
@@ -2981,6 +3019,30 @@ fn rebuild_folder_counts_in_conn(conn: &mut Connection) -> Result<(), rusqlite::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rematch_prunes_only_downloaded_skips_for_changed_files() {
+        let db = Database::in_memory().unwrap();
+        let files = vec!["a".to_string(), "b".to_string()];
+        db.set_tmdb_matches(&files, 10).unwrap();
+        for fp in &files {
+            for prefix in ["tidb", "introdb", "web", "personal"] {
+                db.save_bookmark(&Bookmark {
+                    id: format!("{prefix}-{fp}"), fingerprint: fp.clone(), title: "Intro".into(),
+                    category: "intro".into(), start_secs: 4., end_secs: Some(22.), created_at: Utc::now(),
+                }).unwrap();
+            }
+        }
+        db.set_kv("tvdb/a", "123").unwrap();
+        db.set_tmdb_matches(&files, 10).unwrap();
+        db.set_tmdb_matches(&files[..1], 11).unwrap();
+        let left = db.get_bookmarks("a").unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, "personal-a");
+        assert_eq!(db.get_bookmarks("b").unwrap().len(), 4);
+        assert!(db.get_kv("tvdb/a").unwrap().is_none());
+        assert_eq!(db.get_kv("rematched/a").unwrap().as_deref(), Some("11"));
+    }
 
     #[test]
     fn test_collections_and_history_one_entry_per_playlist() {

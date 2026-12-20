@@ -704,6 +704,7 @@ pub struct ShellState {
     pub server_libraries: Vec<ServerLibraryItem>,
     pub active_server_lib_id: Option<String>,
     pub server_items: Vec<ServerMediaItem>,
+    pub network_tiles: std::collections::HashMap<String, valor_core::models::MediaItem>,
     pub all_remote_items: Vec<ServerMediaItem>,
     // Never persist reachability. Cached catalogs need a successful sync this session.
     connected_server_ids: HashSet<String>,
@@ -1025,6 +1026,7 @@ impl ShellState {
             server_libraries: Vec::new(),
             active_server_lib_id: None,
             server_items: Vec::new(),
+            network_tiles: Default::default(),
             all_remote_items: Vec::new(),
             connected_server_ids: HashSet::new(),
             discovered_valor_peers: Vec::new(),

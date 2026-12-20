@@ -52,7 +52,9 @@ pub fn render_history_row(
     let btn_h = 32.0 * scale;
     let act_gap = 6.0 * scale;
     let cross_w = 32.0 * scale;
-    let resume_lbl = if item.progress < 0.90 { "Resume" } else { "Replay" };
+    let unavailable = item.playback_unavailable();
+    let replay = item.marked_done || item.progress >= 0.90;
+    let resume_lbl = unavailable.unwrap_or(if replay { "Replay" } else { "Resume" });
     let resume_btn = TextButton::accent_tint(resume_lbl);
     let resume_w = resume_btn.measure_width(ui.ctx(), 14.0, scale);
 
@@ -92,8 +94,11 @@ pub fn render_history_row(
     }
 
     let resume_rect = Rect::from_min_size(pos2(ax, act_y), vec2(resume_w, btn_h));
-    if resume_btn.show(ui, resume_rect, scale).clicked() {
-        let start_secs = if item.progress < 0.90 {
+    if unavailable.is_some() {
+        ui.painter().text(resume_rect.center(), egui::Align2::CENTER_CENTER, resume_lbl,
+            egui::FontId::proportional(13. * scale), ui.visuals().weak_text_color());
+    } else if resume_btn.show(ui, resume_rect, scale).clicked() {
+        let start_secs = if !replay {
             item.paused_at_secs as f64
         } else {
             0.0

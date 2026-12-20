@@ -29,82 +29,95 @@ pub fn origin(ctx: &Context, rect: Rect, art: Option<&TextureHandle>) {
 struct Player {
     active: bool,
     opening: Option<Origin>,
+    ready_at: Option<f64>,
+    done: bool,
 }
 
-pub fn player(ui: &Ui, active: bool, reduced: bool) -> Option<Rect> {
-    let mut destination = None;
+pub fn player(ui: &Ui, active: bool, ready: bool, reduced: bool) {
     let ctx = ui.ctx();
     let now = ctx.input(|i| i.time);
     let bounds = ui.max_rect();
     let id = Id::unique("player_transition");
     let mut state = ctx.data(|d| d.get_temp::<Player>(id)).unwrap_or_default();
-    if active && !state.active && !reduced {
-        let mut source = ctx
+    if !active {
+        if state.active {
+            ctx.data_mut(|d| d.remove::<Player>(id));
+        }
+        return;
+    }
+    if !state.active {
+        state.active = true;
+        state.opening = ctx
             .data_mut(|d| {
-                let id = Id::unique("play_origin");
-                let o = d.get_temp::<Origin>(id);
-                d.remove::<Origin>(id);
-                o
+                let key = Id::unique("play_origin");
+                let source = d.get_temp::<Origin>(key);
+                d.remove::<Origin>(key);
+                source
             })
-            .filter(|o| now - o.at < 1.)
-            .unwrap_or_else(|| Origin {
-                rect: Rect::from_center_size(bounds.center(), bounds.size() * 0.24),
-                art: None,
-                at: now,
-            });
-        source.at = now;
-        state.opening = Some(source);
-    }
-    state.active = active;
-    if !active || reduced {
-        state.opening = None;
-    }
-    if let Some(o) = &state.opening {
-        let t = ((now - o.at) / 0.32) as f32;
-        if t >= 1. {
-            state.opening = None;
-        } else {
-            let r = expand(o.rect, bounds, t);
-            destination = Some(r);
-            let p = ctx
-                .layer_painter(LayerId::new(Order::Tooltip, id))
-                .with_clip_rect(bounds);
-            let dim = Color32::from_black_alpha((255. * (1. - t * t)) as u8);
-            for strip in [
-                Rect::from_min_max(bounds.min, pos2(bounds.right(), r.top())),
-                Rect::from_min_max(pos2(bounds.left(), r.bottom()), bounds.max),
-                Rect::from_min_max(pos2(bounds.left(), r.top()), r.left_bottom()),
-                Rect::from_min_max(r.right_top(), pos2(bounds.right(), r.bottom())),
-            ] {
-                if strip.is_positive() {
-                    p.rect_filled(strip, 0, dim);
-                }
-            }
-            if let Some(tex) = &o.art {
-                let ratio = r.aspect_ratio() / tex.aspect_ratio();
-                let uv = Rect::from_center_size(
-                    pos2(0.5, 0.5),
-                    vec2(ratio.min(1.), ratio.recip().min(1.)),
-                );
-                p.image(
-                    tex.id(),
-                    r,
-                    uv,
-                    Color32::from_white_alpha((255. * (1. - ease((t - 0.48) / 0.52))) as u8),
-                );
-            } else {
-                p.rect_stroke(
-                    r,
-                    10. * (1. - t),
-                    Stroke::new(1.5, Color32::from_white_alpha((90. * (1. - t)) as u8)),
-                    StrokeKind::Inside,
-                );
-            }
-            ctx.request_repaint();
+            .filter(|o| now - o.at < 1. && o.rect.intersects(bounds));
+        if let Some(o) = &mut state.opening {
+            o.at = now;
         }
     }
+    if ready && state.ready_at.is_none() {
+        state.ready_at = Some(now);
+    }
+    if reduced {
+        state.done = true;
+    }
+    if !state.done {
+        let p = ctx
+            .layer_painter(LayerId::new(Order::Tooltip, id))
+            .with_clip_rect(bounds);
+        let elapsed = state.ready_at.map(|at| (now - at) as f32);
+        if let Some(o) = &state.opening {
+            // Artwork can expand while decoding. Without artwork, reveal the
+            // full-resolution video only once it is available.
+            let age = (now - o.at) as f32;
+            let t = if o.art.is_some() { Some(age) } else { elapsed };
+            if let Some(t) = t {
+                let r = expand(o.rect, bounds, t / 0.32);
+                let fade = elapsed.unwrap_or(0.).min(t - 0.16).max(t - 0.48);
+                let opacity = 1. - ease(fade / 0.18);
+                state.done = opacity <= 0.;
+                if !state.done {
+                    for strip in [
+                        Rect::from_min_max(bounds.min, pos2(bounds.right(), r.top())),
+                        Rect::from_min_max(pos2(bounds.left(), r.bottom()), bounds.max),
+                        Rect::from_min_max(pos2(bounds.left(), r.top()), r.left_bottom()),
+                        Rect::from_min_max(r.right_top(), pos2(bounds.right(), r.bottom())),
+                    ] {
+                        if strip.is_positive() {
+                            p.rect_filled(strip, 0, Color32::BLACK);
+                        }
+                    }
+                    if let Some(tex) = &o.art {
+                        let ratio = r.aspect_ratio() / tex.aspect_ratio();
+                        let uv = Rect::from_center_size(
+                            pos2(0.5, 0.5),
+                            vec2(ratio.min(1.), ratio.recip().min(1.)),
+                        );
+                        p.image(tex.id(), r, uv, Color32::WHITE.gamma_multiply(opacity));
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        } else if let Some(t) = elapsed {
+            state.done = t >= 0.18;
+            if !state.done {
+                p.rect_filled(
+                    bounds,
+                    0,
+                    Color32::BLACK.gamma_multiply(1. - ease(t / 0.18)),
+                );
+                ctx.request_repaint();
+            }
+        }
+    }
+    if state.done {
+        state.opening = None;
+    }
     ctx.data_mut(|d| d.insert_temp(id, state));
-    destination
 }
 fn expand(from: Rect, to: Rect, t: f32) -> Rect {
     let k = ease(t);
@@ -218,6 +231,35 @@ pub fn dropdown(ui: &mut Ui, size: Vec2, t: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_art_never_draws_an_empty_outline() {
+        let ctx = Context::default();
+        for (time, ready) in [
+            (0., false),
+            (0.2, false),
+            (0.4, true),
+            (0.5, true),
+            (0.7, true),
+        ] {
+            let mut out = ctx.run_ui(
+                RawInput {
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    player(ui, true, ready, false);
+                },
+            );
+            for shape in &out.shapes {
+                if let Shape::Rect(rect) = &shape.shape {
+                    assert!(rect.stroke.is_empty());
+                    assert!(ready && time < 0.7);
+                }
+            }
+            out.textures_delta.clear();
+        }
+    }
+
     #[test]
     fn expansion_reaches_bounds_at_different_frame_rates() {
         let bounds = Rect::from_min_size(Pos2::ZERO, vec2(1280., 720.));

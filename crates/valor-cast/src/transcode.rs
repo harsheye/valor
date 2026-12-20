@@ -215,10 +215,8 @@ pub struct CastPlan {
     pub nvdec: bool,
     /// HEVC hardware encode available (bandwidth ladder rung for TVs/apps).
     pub hevc_hw: bool,
-    /// Explicit bitrate cap was requested (remote/capped route): use capped
-    /// VBR (-b:v/-maxrate/-bufsize) and NOTHING else. When false, use pure
-    /// quality-based rate control (CQ/CRF). Stacking CQ+CBR made encoders
-    /// arbitrate unpredictably — quality tanked exactly on action scenes.
+    /// Limit peak rate and buffer size. Share uses constrained quality
+    /// for x264 and separate average and peak rates for hardware.
     pub capped: bool,
     /// Audio track count in the source (0 = unknown). The HLS/ABR builders
     /// map every audio track when this is > 1 so the client track menu is
@@ -296,9 +294,10 @@ pub fn plan_cast_route(
         selected_sub_info.is_some() && (prefs.always_burn_subtitles || sub_is_image);
 
     let caps = crate::color::ScreenCaps::for_protocol(protocol);
-    let fast_max_height = match prefs.max_height {
-        0 => 720,
-        h => h.min(1080),
+    let fast_max_height = match (protocol, prefs.max_height) {
+        (_, 0) => 720,
+        (CastProtocol::AirPlay, h) => h.min(2160),
+        (_, h) => h.min(1080),
     };
     let scale_plan = crate::color::decide_scale(
         v_height,
@@ -576,11 +575,6 @@ fn hls_args(
     } else {
         args.push("-c:v".into());
         args.push(plan.ffmpeg_encoder.to_string());
-        // ONE rate-control mode per route (see CastPlan::capped):
-        //  capped=true  -> pure capped VBR, NO -cq/-crf at all.
-        //  capped=false -> pure quality (CQ/CRF), NO -b:v/-maxrate/-bufsize.
-        // Stacking both (the old behaviour) made the encoder arbitrate
-        // unpredictably; quality cratered on action scenes.
         let cq = 23u32;
         match plan.ffmpeg_encoder {
             "libx264" => {
@@ -663,14 +657,13 @@ fn hls_args(
                 _ => 12,
             };
             let cap_mbps = if plan.max_bitrate_mbps > 0 { plan.max_bitrate_mbps.min(20) } else { auto_cap_mbps };
-            let mbps = format!("{cap_mbps}M");
-            let buf = format!("{}M", cap_mbps * 2);
-            args.push("-b:v".into());
-            args.push(mbps.clone());
-            args.push("-maxrate".into());
-            args.push(mbps);
-            args.push("-bufsize".into());
-            args.push(buf);
+            if cast_only {
+                args.extend(["-b:v".into(), format!("{cap_mbps}M"),
+                    "-maxrate".into(), format!("{cap_mbps}M"),
+                    "-bufsize".into(), format!("{}M", cap_mbps * 2)]);
+            } else {
+                args.extend(share_rate_args(plan.ffmpeg_encoder, cap_mbps * 1000, fps_hint, None));
+            }
         }
 
         // Native frame rate preserved (NO fps=30 force): forcing 30fps on a
@@ -830,6 +823,25 @@ pub fn build_ffmpeg_hls_args(
     build_ffmpeg_hls_args_with_cache(input_path, output_dir, start_secs, plan, &HlsCacheOptions::default())
 }
 
+/// Preserve headroom for motion without spending the peak rate on easy scenes.
+/// x264 uses CRF with a VBV ceiling, never a simultaneous average bitrate.
+/// Hardware uses a lower average target with the same two-second VBV window.
+pub fn share_rate_args(encoder: &str, peak_kbps: u32, fps: f64, variant: Option<usize>) -> Vec<String> {
+    let suffix = variant.map_or(String::new(), |i| format!(":v:{i}"));
+    let mut args = if encoder == "libx264" {
+        vec![format!("-crf{suffix}"), "20".into()]
+    } else {
+        let percent = if fps > 30.0 || peak_kbps <= 1000 { 90 } else { 80 };
+        let average = u64::from(peak_kbps) * percent / 100;
+        vec![format!("-b:v{}", variant.map_or(String::new(), |i| format!(":{i}"))), format!("{average}k")]
+    };
+    args.extend([
+        format!("-maxrate{suffix}"), format!("{peak_kbps}k"),
+        format!("-bufsize{suffix}"), format!("{}k", peak_kbps.saturating_mul(2)),
+    ]);
+    args
+}
+
 /// One rung of the ABR ladder.
 #[derive(Debug, Clone, Copy)]
 pub struct AbrRung {
@@ -946,10 +958,8 @@ fn build_ffmpeg_abr_args(
         let kbps = if plan.max_bitrate_mbps > 0 {
             rung.video_kbps.min(plan.max_bitrate_mbps.saturating_mul(1000))
         } else { rung.video_kbps };
+        args.extend(share_rate_args(enc, kbps, fps_hint, Some(i)));
         args.extend([
-            format!("-b:v:{i}"), format!("{kbps}k"),
-            format!("-maxrate:v:{i}"), format!("{kbps}k"),
-            format!("-bufsize:v:{i}"), format!("{}k", kbps * 2),
             format!("-g:{i}"), gop.to_string(),
             format!("-keyint_min:v:{i}"), gop.to_string(),
             format!("-sc_threshold:v:{i}"), "0".into(),
@@ -1659,15 +1669,20 @@ mod tests {
         let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
         assert_eq!(arg_after(&args, "-g"), Some("50"));
 
-        // Capped route: CBR caps present, CQ absent (one mode only).
+        // Share separates the hardware average bitrate from its ceiling.
         plan.capped = true;
         plan.max_bitrate_mbps = 6;
         let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
-        assert_eq!(arg_after(&args, "-b:v"), Some("6M"));
+        assert_eq!(arg_after(&args, "-b:v"), Some("4800k"));
+        assert_eq!(arg_after(&args, "-maxrate"), Some("6000k"));
         assert!(!args.iter().any(|a| a == "-cq"), "CQ must not stack on capped VBR");
 
         // Software fallback must not retain GPU flags or auto-size x264.
         plan.ffmpeg_encoder = "libx264";
+        let capped = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
+        assert_eq!(arg_after(&capped, "-crf"), Some("20"));
+        assert_eq!(arg_after(&capped, "-maxrate"), Some("6000k"));
+        assert!(!capped.iter().any(|a| a == "-b:v"));
         plan.capped = false;
         let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
         let expected = crate::cpu::CpuBudget::local().output_args(1080, None);
@@ -1743,6 +1758,8 @@ mod tests {
         assert!(args.iter().any(|a| a.contains("seg_%v_%05d.m4s")));
         assert!(args.last().unwrap().ends_with("%v.m3u8"));
         assert!(args.iter().all(|a| !a.contains("{}")));
+        assert_eq!(arg_after(&args, "-b:v:0"), Some("6400k"));
+        assert_eq!(arg_after(&args, "-maxrate:v:0"), Some("8000k"));
         assert_eq!(arg_after(&args, "-g:5"), Some("48"));
         assert!(arg_after(&args, "-var_stream_map").unwrap().contains("v:1,name:v720,agroup:audio"));
     }

@@ -459,7 +459,7 @@ pub struct PlayerUiState {
     pub timeline_peek: bool,
     pub ambiance_glow: bool,
     pub queue_thumbnails: std::collections::HashMap<PathBuf, (egui::TextureId, Option<f64>)>,
-    pub osd_island: Option<(String, String, Instant)>,
+    pub osd_message: Option<(String, Instant)>,
     pub active_skip_prompt_started: Option<(String, Instant)>,
     pub dismissed_segment_ids: std::collections::HashSet<String>,
     pub remote_resolutions: Vec<(String, String)>,
@@ -577,7 +577,7 @@ impl Default for PlayerUiState {
             timeline_peek: true,
             ambiance_glow: true,
             queue_thumbnails: std::collections::HashMap::new(),
-            osd_island: None,
+            osd_message: None,
             active_skip_prompt_started: None,
             dismissed_segment_ids: std::collections::HashSet::new(),
             remote_resolutions: Vec::new(),
@@ -647,6 +647,17 @@ pub fn poll_skip_transition(state: &mut PlayerUiState, seeking: bool) {
     }
 }
 
+pub(crate) fn player_notice(ui: &mut Ui, text: &str, accent: Color32) {
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(16, 18, 24, 230))
+        .stroke(Stroke::new(1.0, accent))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(egui::Margin::symmetric(14, 8))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).size(13.0).strong().color(Color32::WHITE));
+        });
+}
+
 pub fn issue_skip(
     state: &mut PlayerUiState,
     snapshot: &valor_player::PlayerSnapshot,
@@ -660,7 +671,7 @@ pub fn issue_skip(
     } else {
         f64::MAX
     };
-    let target = seconds.clamp(0.0, max_pos);
+    let target = snapshot.seek_target(seconds.clamp(0.0, max_pos));
     state.skip_transition = Some(SkipTransitionState::new(target));
     state.seek_hold = Some((target, Instant::now()));
     command_sender(PlayerCommand::Skip {
@@ -689,7 +700,7 @@ pub fn issue_skip_rel(
                 .map(|(pos, _)| pos)
         })
         .unwrap_or(snapshot.position_secs);
-    let target = base + delta;
+    let target = snapshot.seek_target(base + delta);
     if snapshot.seek_blocked { return; }
     let max_pos = if snapshot.duration_secs.is_finite() && snapshot.duration_secs > 0.0 {
         snapshot.duration_secs
@@ -906,20 +917,11 @@ pub fn show(
 
     if let Some((ref msg, ts)) = state.skip_toast {
         if ts.elapsed().as_secs_f32() < 2.6 {
-            egui::Area::new(ui.scope_id().with("skip_toast_pill"))
+            egui::Area::new(ui.scope_id().with("skip_toast"))
                 .order(egui::Order::Foreground)
                 .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
                 .interactable(false)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(16, 18, 24, 230))
-                        .stroke(Stroke::new(1.0, tokens.accent))
-                        .corner_radius(CornerRadius::same(16))
-                        .inner_margin(egui::Margin::symmetric(14, 6))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(msg).size(12.5).strong().color(Color32::WHITE));
-                        });
-                });
+                .show(ui.ctx(), |ui| player_notice(ui, msg, tokens.accent));
         } else {
             state.skip_toast = None;
         }
@@ -1425,7 +1427,7 @@ pub fn show(
         if can_seek && !any_popup_open && seek_response.clicked() && !state.is_seeking {
             if let Some(pointer) = seek_response.interact_pointer_pos().or(pointer_position) {
                 let fraction = ((pointer.x - seek_rect.left()) / seek_rect.width()).clamp(0.0, 1.0);
-                pos = fraction as f64 * snapshot.duration_secs;
+                pos = snapshot.seek_target(fraction as f64 * snapshot.duration_secs);
                 command_sender(PlayerCommand::Seek {
                     token: snapshot.token,
                     seconds: pos,
@@ -1440,7 +1442,7 @@ pub fn show(
             if ui.input(|i| i.pointer.primary_down()) {
                 if let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) {
                     let fraction = ((pointer.x - seek_rect.left()) / seek_rect.width()).clamp(0.0, 1.0);
-                    pos = fraction as f64 * snapshot.duration_secs;
+                    pos = snapshot.seek_target(fraction as f64 * snapshot.duration_secs);
                     state.position_preview = Some(pos);
                 }
             } else {
@@ -1472,9 +1474,21 @@ pub fn show(
             Color32::from_white_alpha((102.0 * overlay_alpha) as u8),
         );
 
-        if seek_near && !state.is_seeking {
+        if has_duration {
+            crate::cnx_player::paint_cache_ranges(
+                ui,
+                track,
+                snapshot,
+                overlay_alpha,
+                CornerRadius::ZERO,
+            );
+        }
+
+        if seek_near && has_duration && !state.is_seeking {
             if let Some(p) = pointer_position {
                 let hover_frac = ((p.x - seek_rect.left()) / seek_rect.width()).clamp(0.0, 1.0);
+                let hover_frac = (snapshot.seek_target(hover_frac as f64 * snapshot.duration_secs)
+                    / snapshot.duration_secs).clamp(0., 1.) as f32;
                 if hover_frac > 0.0 {
                     ui.painter().rect_filled(
                         Rect::from_min_size(
@@ -1507,6 +1521,11 @@ pub fn show(
                 CornerRadius::ZERO,
                 scrub_fill_col,
             );
+        }
+
+        if has_duration {
+            let played = track.left() + fraction * track.width();
+            crate::cnx_player::paint_cached_back_edge(ui, track, played, snapshot, overlay_alpha);
         }
 
         if has_duration {
@@ -1576,7 +1595,7 @@ pub fn show(
         if seek_near || state.is_seeking {
             if let Some(pos_pt) = pointer_position {
                 let hover_frac = ((pos_pt.x - seek_rect.left()) / seek_rect.width()).clamp(0.0, 1.0);
-                let hover_time = hover_frac as f64 * max_position;
+                let hover_time = snapshot.seek_target(hover_frac as f64 * max_position);
                 state.scrub_hover_time = Some(hover_time);
                 let hover_has_hours = snapshot.duration_secs >= 3600.0;
                 let hover_str = fmt_time_hms(hover_time, hover_has_hours);

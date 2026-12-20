@@ -14,6 +14,8 @@ pub enum CinemaIcon {
     VolumeZero,
     VolumeMuted,
     Cast,
+    ZoomFill,
+    ZoomFit,
     NextEpisode,
     Episodes,
     AudioSubs,
@@ -46,6 +48,8 @@ pub fn draw_icon(
         CinemaIcon::Play => "play",
         CinemaIcon::Pause => "pause",
         CinemaIcon::Cast => "screencast",
+        CinemaIcon::ZoomFill => "frame-corners",
+        CinemaIcon::ZoomFit => "arrows-in-simple",
         CinemaIcon::VolumeLow => "speaker-simple-low",
         CinemaIcon::VolumeZero => "speaker-simple-none",
         CinemaIcon::VolumeHigh => "speaker-simple-high",
@@ -253,7 +257,7 @@ pub fn draw_icon(
             painter.line_segment([hub, center + Vec2::new(r * 0.38, -r * 0.24)], stroke);
             painter.circle_filled(hub, stroke_w * 0.7, color);
         }
-        CinemaIcon::FullscreenEnter => {
+        CinemaIcon::FullscreenEnter | CinemaIcon::ZoomFill => {
             let d = r * 0.62;
             let arm = r * 0.30;
             painter.line_segment([center + Vec2::new(-d, -d + arm), center + Vec2::new(-d, -d)], stroke);
@@ -265,7 +269,7 @@ pub fn draw_icon(
             painter.line_segment([center + Vec2::new(d - arm, d), center + Vec2::new(d, d)], stroke);
             painter.line_segment([center + Vec2::new(d, d), center + Vec2::new(d, d - arm)], stroke);
         }
-        CinemaIcon::FullscreenExit => {
+        CinemaIcon::FullscreenExit | CinemaIcon::ZoomFit => {
             let d = r * 0.22;
             let arm = r * 0.38;
             painter.line_segment([center + Vec2::new(-d - arm, -d), center + Vec2::new(-d, -d)], stroke);

@@ -39,11 +39,13 @@ fn main() {
     let res_path = out_dir.join("valor_app.res");
 
     let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
+    let version = env!("CARGO_PKG_VERSION");
+    let numeric_version = format!("{},{},{},0", env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR"), env!("CARGO_PKG_VERSION_PATCH"));
     let rc_contents = format!(
         "1 ICON \"{ico_escaped}\"\n\
 1 VERSIONINFO\n\
-FILEVERSION 1,0,0,0\n\
-PRODUCTVERSION 1,0,0,0\n\
+FILEVERSION {numeric_version}\n\
+PRODUCTVERSION {numeric_version}\n\
 FILEFLAGSMASK 0x3fL\n\
 FILEFLAGS 0x0L\n\
 FILEOS 0x40004L\n\
@@ -56,11 +58,11 @@ BEGIN\n\
         BEGIN\n\
             VALUE \"CompanyName\", \"Valor\"\n\
             VALUE \"FileDescription\", \"Valor Media Player\"\n\
-            VALUE \"FileVersion\", \"1.0.0\"\n\
+            VALUE \"FileVersion\", \"{version}\"\n\
             VALUE \"InternalName\", \"Valor\"\n\
             VALUE \"OriginalFilename\", \"Valor.exe\"\n\
             VALUE \"ProductName\", \"Valor\"\n\
-            VALUE \"ProductVersion\", \"1.0.0\"\n\
+            VALUE \"ProductVersion\", \"{version}\"\n\
         END\n\
     END\n\
     BLOCK \"VarFileInfo\"\n\

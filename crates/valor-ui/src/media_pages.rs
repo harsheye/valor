@@ -843,11 +843,13 @@ pub(crate) fn render_unified_media_card(
     });
     let texture_key = artwork.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| card.fingerprint.to_owned());
     let thumb = artwork.or_else(|| thumbnail_path(card.fingerprint));
-    if let Some(tex) = thumb
+    let texture = thumb
         .as_ref()
-        .and_then(|p| textures.get_or_request(ui.ctx(), &texture_key, Some(p)))
-    {
-        if response.clicked() { crate::motion::origin(ui.ctx(), thumb_rect, Some(tex)); }
+        .and_then(|p| textures.get_or_request(ui.ctx(), &texture_key, Some(p)));
+    if response.clicked() && !state.select_mode {
+        crate::motion::origin(ui.ctx(), thumb_rect, texture.as_deref());
+    }
+    if let Some(tex) = texture {
         ui.painter().rect_filled(thumb_rect, tile_radius, tokens.content_surface);
         let turn = if gallery {
             state.video_metadata.read().get(card.file_path).map_or(0, |m| m.rotate)
@@ -4160,8 +4162,15 @@ fn render_series_detail_page(
                             }
                             if !item.episodes.is_empty() {
                                 let label = if item.is_completed { "Mark unwatched" } else { "Mark watched" };
-                                if crate::icons::round_action(ui, if item.is_completed { "check" } else { "eye" },
-                                    label, item.is_completed, colors::TEXT).clicked()
+                                let pal = crate::ui_kit::palette(ui.ctx());
+                                if crate::icons::round_trakt_action(
+                                    ui,
+                                    label,
+                                    item.is_completed,
+                                    pal.accent,
+                                    pal.accent_on_fill,
+                                )
+                                .clicked()
                                 {
                                     action = ShellAction::MarkSeriesWatched {
                                         series_key: item.series_key.clone(),
@@ -4407,11 +4416,6 @@ fn render_series_detail_page(
                                     if let Some(t)=path.as_ref().and_then(|p|textures.get_or_request(ui.ctx(),&p.to_string_lossy(),Some(p))) {
                                         if resp.clicked() { crate::motion::origin(ui.ctx(), r, Some(t)); }
                                         paint_cover_image(ui,t,crate::motion::reveal(ui,r),CornerRadius::same(12));
-                                        if netflix {
-                                            let still = t.clone();
-                                            let logo = crate::title_art::logo(ui.ctx(), state, textures, tmdb_info.as_ref());
-                                            crate::title_art::paint(ui.painter(), r, Some(&still), logo.as_ref(), "", 0.);
-                                        }
                                     } else {
                                         ui.painter().text(r.center(),Align2::CENTER_CENTER,format!("Episode {n}"),FontId::proportional(16.),colors::TEXT);
                                     }

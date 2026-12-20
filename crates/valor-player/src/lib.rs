@@ -4,6 +4,7 @@ pub const MAX_VOLUME: f64 = 200.0;
 pub mod audio_graph;
 mod auto_quality;
 mod remote;
+pub mod disk_cache;
 pub mod preview;
 pub mod queue;
 pub mod service;
@@ -77,6 +78,14 @@ pub struct PlayerSnapshot {
     /// Network input is opening or only permits sequential reads.
     #[serde(default)]
     pub seek_blocked: bool,
+    /// Sequential inputs can seek only within packets retained by mpv.
+    #[serde(default)]
+    pub buffered_seek: Option<(f64, f64)>,
+    /// Display only. Disk times are estimated from byte offsets.
+    #[serde(default)]
+    pub disk_ranges: Vec<(f64, f64)>,
+    #[serde(default)]
+    pub ram_ranges: Vec<(f64, f64)>,
     /// Bandwidth estimate for `auto` quality (kbps); 0 = unknown.
     pub measured_bw_kbps: u32,
     #[serde(default)]
@@ -103,6 +112,12 @@ pub struct PlayerSnapshot {
     pub next_retry_at_ms: u64,
     /// Keep the playhead at the requested destination while mpv seeks.
     pub seek_in_progress: bool,
+}
+
+impl PlayerSnapshot {
+    pub fn seek_target(&self, seconds: f64) -> f64 {
+        self.buffered_seek.map_or(seconds, |(start, end)| seconds.clamp(start, end))
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]

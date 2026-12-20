@@ -1,0 +1,1390 @@
+//! A rolling, byte-addressable cache for finite HTTP files. mpv's native disk
+//! cache is append-only and cannot be reused on reopen. Here the demuxer reads
+//! through a private loopback endpoint and only keeps a small packet queue.
+use parking_lot::{Condvar, Mutex};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Seek, SeekFrom, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+use valor_core::settings::{NetworkCache, Settings};
+
+const BLOCK: u64 = 4 * 1024 * 1024;
+#[derive(Clone, Copy)]
+struct Limits {
+    slots: usize,
+    ahead: u64,
+    ttl: Duration,
+}
+
+impl From<NetworkCache> for Limits {
+    fn from(config: NetworkCache) -> Self {
+        let c = config.normalized();
+        // Reserve one percent for filesystem metadata and round down to whole blocks.
+        let slots = c.disk_mb as u64 * 990_000 / BLOCK;
+        let forward = ((slots * c.disk_forward_pct as u64 + 50) / 100).clamp(1, slots - 1);
+        Self {
+            slots: slots as usize,
+            ahead: forward * BLOCK,
+            ttl: Duration::from_secs(c.retention_minutes as u64 * 60),
+        }
+    }
+}
+
+const TICK: Duration = Duration::from_secs(2);
+
+#[cfg(not(test))]
+fn root() -> PathBuf {
+    crate::service::valor_cache_root().join("playback-v1")
+}
+#[cfg(test)]
+fn root() -> PathBuf {
+    std::env::temp_dir().join(format!("valor-cache-test-{}", std::process::id()))
+}
+fn lock(dir: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(dir.join("lease"))?;
+    file.try_lock()?;
+    Ok(file)
+}
+
+fn lock_wait(dir: &Path, timeout: Duration) -> io::Result<File> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join("lease"))?;
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+fn blocks(dir: &Path) -> io::Result<Vec<(SystemTime, PathBuf)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.path().extension().is_some_and(|e| e == "part") && entry.file_type()?.is_file() {
+            files.push((entry.metadata()?.modified()?, entry.path()));
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Manifest {
+    size: u64,
+    ranges: bool,
+    key: String,
+    etag: String,
+    last_modified: String,
+}
+
+fn meta_path(dir: &Path, url_hash: &str) -> PathBuf {
+    dir.join(format!("{url_hash}.meta"))
+}
+
+fn valid_cache_key(key: &str) -> bool {
+    key.len() > 1
+        && key.ends_with('-')
+        && key[..key.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+}
+
+impl Manifest {
+    fn load(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        if meta.len() > 4096 {
+            return None;
+        }
+        let text = fs::read_to_string(path).ok()?;
+        let mut lines = text.split('\n');
+        if lines.next()? != "v1" {
+            return None;
+        }
+        let size = lines.next()?.parse::<u64>().ok().filter(|&n| n > 0)?;
+        let ranges = match lines.next()? {
+            "1" => true,
+            "0" => false,
+            _ => return None,
+        };
+        let key = lines.next()?.to_owned();
+        if !valid_cache_key(&key) {
+            return None;
+        }
+        let etag = lines.next().unwrap_or_default().to_owned();
+        let last_modified = lines.next().unwrap_or_default().to_owned();
+        if etag.chars().any(char::is_control) || last_modified.chars().any(char::is_control) {
+            return None;
+        }
+        Some(Self {
+            size,
+            ranges,
+            key,
+            etag,
+            last_modified,
+        })
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        if !valid_cache_key(&self.key)
+            || self.size == 0
+            || self.etag.chars().any(char::is_control)
+            || self.last_modified.chars().any(char::is_control)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let body = format!(
+            "v1\n{}\n{}\n{}\n{}\n{}",
+            self.size,
+            if self.ranges { "1" } else { "0" },
+            self.key,
+            self.etag,
+            self.last_modified
+        );
+        let tmp = path.with_extension("meta.tmp");
+        fs::write(&tmp, body)?;
+        fs::rename(tmp, path)
+    }
+}
+
+fn expire(dir: &Path, limits: Limits) -> io::Result<bool> {
+    let _guard = lock(dir)?;
+    let mut empty = true;
+    let mut live_keys = std::collections::HashSet::new();
+    for (i, (modified, path)) in blocks(dir)?.into_iter().rev().enumerate() {
+        if i >= limits.slots || modified.elapsed().unwrap_or_default() >= limits.ttl {
+            fs::remove_file(path)?;
+        } else {
+            empty = false;
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                if let Some((prefix, _)) = stem.rsplit_once('-') {
+                    live_keys.insert(format!("{prefix}-"));
+                }
+            }
+        }
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "meta") && entry.file_type()?.is_file() {
+            let expired = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().unwrap_or_default() >= limits.ttl);
+            let orphaned = Manifest::load(&path).is_none_or(|m| !live_keys.contains(&m.key));
+            if expired || orphaned {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+    Ok(empty)
+}
+
+/// A separate process can still observe the lease after the GUI crashes.
+/// It never receives a media URL or a caller-supplied directory.
+pub fn cleanup_worker() {
+    let dir = root();
+    if !dir.is_dir() {
+        return;
+    }
+    let Ok(single) = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("worker"))
+    else {
+        return;
+    };
+    if single.try_lock().is_err() {
+        return;
+    }
+    let mut limits = Limits::from(NetworkCache::default());
+    let mut loaded = None;
+    loop {
+        // The helper outlives the UI. Pick up timer and capacity edits even
+        // when no other video has been opened since the settings changed.
+        if let Ok(path) = Settings::config_path() {
+            let stamp = path.metadata().and_then(|m| m.modified()).ok();
+            if stamp != loaded && stamp.is_some() {
+                if let Ok(settings) = Settings::load_from_path(&path) {
+                    limits = settings.network_cache.into();
+                    loaded = stamp;
+                }
+            }
+        }
+        if !dir.exists() || matches!(expire(&dir, limits), Ok(true)) {
+            // Release the worker lock before the final check to avoid missing a
+            // concurrent session that started as the previous cache expired.
+            drop(single);
+            if dir.exists() && !matches!(expire(&dir, limits), Ok(true)) {
+                start_cleanup();
+            }
+            return;
+        }
+        thread::sleep(TICK);
+    }
+}
+
+/// Recover leftovers if both the app and the cleanup process were killed.
+pub fn recover_on_startup() {
+    if root().is_dir() {
+        start_cleanup();
+    }
+}
+
+fn start_cleanup() {
+    #[cfg(not(test))]
+    if let Ok(exe) = std::env::current_exe() {
+        use std::process::{Command, Stdio};
+        let mut cmd = Command::new(exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        if let Ok(mut child) = cmd
+            .arg("--valor-playback-cache-cleanup")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        } else {
+            thread::spawn(cleanup_worker);
+        }
+    }
+}
+
+struct Store {
+    _guard: File,
+    dir: PathBuf,
+    key: String,
+    meta_path: Option<PathBuf>,
+    sizes: BTreeMap<u64, u64>,
+    older: Vec<PathBuf>,
+    limits: Limits,
+    heartbeat: Instant,
+}
+
+impl Store {
+    fn open(dir: PathBuf, key: String, limits: Limits) -> io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let guard = lock_wait(&dir, Duration::from_secs(2))?;
+        let mut store = Self {
+            _guard: guard,
+            dir,
+            key,
+            meta_path: None,
+            sizes: BTreeMap::new(),
+            older: vec![],
+            limits,
+            heartbeat: Instant::now(),
+        };
+        for (i, (modified, path)) in blocks(&store.dir)?.into_iter().rev().enumerate() {
+            if i >= limits.slots || modified.elapsed().unwrap_or_default() >= limits.ttl {
+                fs::remove_file(path)?;
+                continue;
+            }
+            let index = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix(&store.key))
+                .and_then(|s| s.parse::<u64>().ok());
+            if let Some(index) = index {
+                store.sizes.insert(index, path.metadata()?.len());
+            } else {
+                store.older.push(path);
+            }
+        }
+        store.touch();
+        Ok(store)
+    }
+    fn path(&self, index: u64) -> PathBuf {
+        self.dir.join(format!("{}{index}.part", self.key))
+    }
+    fn touch(&mut self) {
+        let now = SystemTime::now();
+        for index in self.sizes.keys() {
+            let _ = OpenOptions::new()
+                .write(true)
+                .open(self.path(*index))
+                .and_then(|f| f.set_modified(now));
+        }
+        if let Some(meta) = &self.meta_path {
+            let _ = OpenOptions::new()
+                .write(true)
+                .open(meta)
+                .and_then(|f| f.set_modified(now));
+        }
+        self.older.retain(|path| {
+            if path
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().unwrap_or_default() >= self.limits.ttl)
+            {
+                return fs::remove_file(path).is_err();
+            }
+            path.exists()
+        });
+        self.heartbeat = Instant::now();
+    }
+    // An EOF index probe can put the reader inside a retained tail. Only a
+    // continuous prefix from byte zero proves the whole file is available.
+    fn initial_request(&self, offset: u64, size: u64, ranges: bool) -> u64 {
+        if !ranges || !self.sizes.contains_key(&0) {
+            return 0;
+        }
+        let gap = self.next_gap(offset);
+        if gap >= size { self.next_gap(0).min(size) } else { gap }
+    }
+
+    fn next_gap(&self, mut at: u64) -> u64 {
+        while let Some(&len) = self.sizes.get(&(at / BLOCK)) {
+            if len <= at % BLOCK {
+                break;
+            }
+            at = at / BLOCK * BLOCK + len;
+            if len < BLOCK {
+                break;
+            }
+        }
+        at
+    }
+    fn median_block(&self) -> Option<u64> {
+        let count = self.sizes.len();
+        (count > 0).then(|| *self.sizes.keys().nth(count / 2).unwrap())
+    }
+    #[cfg(test)]
+    fn append(&mut self, pos: u64, bytes: &[u8]) -> io::Result<()> {
+        self.append_near(pos, bytes, None)
+    }
+    fn append_near(&mut self, pos: u64, bytes: &[u8], anchor: Option<u64>) -> io::Result<()> {
+        let i = pos / BLOCK;
+        if !self.sizes.contains_key(&i) {
+            while self.sizes.len() + self.older.len() >= self.limits.slots {
+                if let Some(path) = self.older.pop() {
+                    fs::remove_file(path)?;
+                } else {
+                    let target = anchor.unwrap_or(i);
+                    let pin_header = self.limits.slots >= 8 && self.sizes.len() > 2;
+                    let victim = *self
+                        .sizes
+                        .keys()
+                        .filter(|&&k| k != i && (!pin_header || k != 0))
+                        .max_by_key(|k| k.abs_diff(target))
+                        .ok_or(io::ErrorKind::StorageFull)?;
+                    fs::remove_file(self.path(victim))?;
+                    self.sizes.remove(&victim);
+                }
+            }
+        }
+        let offset = pos % BLOCK;
+        if self.sizes.get(&i).copied().unwrap_or(0) != offset || bytes.len() as u64 > BLOCK - offset
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.path(i))?;
+        file.write_all(bytes)?;
+        self.sizes.insert(i, offset + bytes.len() as u64);
+        Ok(())
+    }
+    fn read(&self, pos: u64, buf: &mut [u8]) -> io::Result<usize> {
+        if !self
+            .sizes
+            .get(&(pos / BLOCK))
+            .is_some_and(|len| *len > pos % BLOCK)
+        {
+            return Ok(0);
+        }
+        let mut file = File::open(self.path(pos / BLOCK))?;
+        file.seek(SeekFrom::Start(pos % BLOCK))?;
+        file.read(buf)
+    }
+}
+impl Drop for Store {
+    fn drop(&mut self) {
+        if self.limits.ttl.is_zero() {
+            for index in self.sizes.keys() {
+                let _ = fs::remove_file(self.path(*index));
+            }
+            if let Some(meta) = &self.meta_path {
+                let _ = fs::remove_file(meta);
+            }
+        } else {
+            self.touch();
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    store: Option<Store>,
+    size: u64,
+    offset: u64,
+    ranges: bool,
+    resuming: bool,
+    resume_deadline: Option<Instant>,
+    failed: bool,
+    handshake_failed: bool,
+    warm_manifest: Option<Manifest>,
+    frontier: u64,
+}
+#[derive(Default)]
+struct Shared {
+    stopped: AtomicBool,
+    reader: AtomicU64,
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+pub(crate) struct Session {
+    shared: Arc<Shared>,
+    pub url: String,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shared.stopped.store(true, Ordering::Release);
+        self.shared.wake.notify_all();
+        let store = self.shared.state.lock().store.take();
+        drop(store);
+    }
+}
+
+impl Session {
+    #[cfg(test)]
+    pub fn start(url: &str, config: NetworkCache) -> Option<Self> {
+        Self::start_with_resume(url, config, false)
+    }
+
+    pub fn start_with_resume(url: &str, config: NetworkCache, resuming: bool) -> Option<Self> {
+        if !config.disk_enabled {
+            return None;
+        }
+        let limits = Limits::from(config);
+        let base = url.split('?').next()?.to_ascii_lowercase();
+        if !(base.starts_with("http://") || base.starts_with("https://"))
+            || base.ends_with(".m3u8")
+            || base.ends_with(".mpd")
+            || base.ends_with(".m3u")
+            || url.contains(['\r', '\n'])
+            || crate::service::valor_server_started(url)
+        {
+            return None;
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
+        listener.set_nonblocking(true).ok()?;
+        let mut secret = [0; 32];
+        getrandom::fill(&mut secret).ok()?;
+        let route = format!("/{}", blake3::hash(&secret).to_hex());
+        let local = format!("http://{}{route}", listener.local_addr().ok()?);
+        let shared = Arc::new(Shared::default());
+        let url_hash = blake3::hash(url.as_bytes()).to_hex().to_string();
+        let dir = root();
+        let meta = meta_path(&dir, &url_hash);
+        {
+            let mut s = shared.state.lock();
+            s.resuming = resuming;
+            // An index probe near EOF is not proof the resume seek succeeded.
+            // Bound the guard even when opening fails before FileLoaded.
+            if resuming {
+                s.resume_deadline = Some(Instant::now() + Duration::from_secs(70));
+            }
+            // Instant cache-first open: expose cached bytes to mpv immediately
+            // while the remote handshake validates in the background.
+            if let Some(manifest) = Manifest::load(&meta) {
+                if let Ok(mut store) = Store::open(dir.clone(), manifest.key.clone(), limits) {
+                    if !store.sizes.is_empty() {
+                        store.meta_path = Some(meta.clone());
+                        s.size = manifest.size;
+                        s.ranges = manifest.ranges;
+                        s.frontier = store.next_gap(0);
+                        s.store = Some(store);
+                        s.warm_manifest = Some(manifest);
+                        start_cleanup();
+                    }
+                }
+            }
+        }
+        let server = shared.clone();
+        let original = Arc::new(url.to_owned());
+        let fallback = original.clone();
+        thread::Builder::new()
+            .name("valor-cache-reader".into())
+            .spawn(move || {
+                while !server.stopped.load(Ordering::Acquire) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            if Arc::strong_count(&server) > 12 {
+                                continue;
+                            }
+                            let (s, route, url) = (server.clone(), route.clone(), fallback.clone());
+                            let _ = thread::Builder::new()
+                                .name("valor-cache-http".into())
+                                .spawn(move || {
+                                    let _ = serve(stream, &s, &route, &url);
+                                });
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(15))
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()?;
+        let session = Self {
+            shared: shared.clone(),
+            url: local,
+        };
+        thread::Builder::new()
+            .name("valor-cache-download".into())
+            .spawn(move || {
+                if download(&shared, &original, &dir, &meta, limits).is_err() {
+                    let mut s = shared.state.lock();
+                    if s.warm_manifest.is_some() || s.store.is_some() {
+                        s.handshake_failed = true;
+                    } else {
+                        s.failed = true;
+                    }
+                    shared.wake.notify_all();
+                }
+            })
+            .ok()?;
+        Some(session)
+    }
+
+    pub fn finish_resume(&self) {
+        let mut s = self.shared.state.lock();
+        if s.resuming {
+            s.resume_deadline = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    pub fn timeline(&self, duration: f64) -> Vec<(f64, f64)> {
+        let s = self.shared.state.lock();
+        if s.size == 0 || !duration.is_finite() || duration <= 0. { return Vec::new(); }
+        let Some(store) = &s.store else { return Vec::new() };
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for (&block, &len) in &store.sizes {
+            let start = block * BLOCK;
+            if len == 0 || start >= s.size { continue; }
+            let end = (start + len).min(s.size);
+            if let Some(last) = spans.last_mut().filter(|last| last.1 == start) {
+                last.1 = end;
+            } else {
+                spans.push((start, end));
+            }
+        }
+        let time = |byte| duration * byte as f64 / s.size as f64;
+        spans.into_iter().map(|(a,b)| (time(a), time(b))).collect()
+    }
+
+    pub fn sequential_window(&self, duration: f64) -> Option<(f64, f64)> {
+        let s = self.shared.state.lock();
+        if s.ranges || s.failed || s.size == 0 || duration <= 0. || !duration.is_finite() {
+            return None;
+        }
+        let store = s.store.as_ref()?;
+        // An interrupted download can leave a gap between the new prefix and
+        // an older retained tail. Expose only the contiguous window.
+        let mut first = s.frontier.saturating_sub(1) / BLOCK;
+        while first > 0 && store.sizes.get(&(first - 1)) == Some(&BLOCK) {
+            first -= 1;
+        }
+        let time = |b: u64| duration * b as f64 / s.size as f64;
+        Some((time(first * BLOCK), time(s.frontier)))
+    }
+}
+
+fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::Result<()> {
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    let mut request = Vec::new();
+    let mut buf = [0; 1024];
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = stream.read(&mut buf)?;
+        if n == 0 || request.len() > 16384 {
+            return Ok(());
+        }
+        request.extend_from_slice(&buf[..n]);
+    }
+    let text = String::from_utf8_lossy(&request);
+    let mut lines = text.lines();
+    let mut fields = lines.next().unwrap_or_default().split_whitespace();
+    let method = fields.next().unwrap_or_default();
+    if !matches!(method, "GET" | "HEAD") || fields.next() != Some(route) {
+        return Ok(());
+    }
+    let range = lines
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("Range"))
+        .and_then(|(_, v)| v.trim().strip_prefix("bytes=")?.split_once('-'));
+    let mut pos = range.and_then(|(a, _)| a.parse().ok()).unwrap_or(0u64);
+    let mut state = shared.state.lock();
+    while state.size == 0 && !state.failed && !shared.stopped.load(Ordering::Acquire) {
+        shared.wake.wait_for(&mut state, TICK);
+    }
+    if shared.stopped.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    if state.failed {
+        drop(state);
+        return write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    }
+    let size = state.size;
+    let end = range
+        .and_then(|(_, b)| b.parse::<u64>().ok())
+        .map_or(size, |n| n.saturating_add(1).min(size));
+    if pos >= end
+        || (!state.ranges
+            && pos > state.frontier
+            && state.store.as_ref().is_none_or(|s| s.next_gap(pos) == pos))
+    {
+        drop(state);
+        return write!(stream,"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n\r\n");
+    }
+    drop(state);
+    let status = if range.is_some() {
+        format!(
+            "206 Partial Content\r\nContent-Range: bytes {pos}-{}/{size}",
+            end - 1
+        )
+    } else {
+        "200 OK".into()
+    };
+    write!(stream,"HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",end-pos)?;
+    if method == "HEAD" {
+        return Ok(());
+    }
+    let generation = shared.reader.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut block = vec![0; 128 * 1024];
+    while pos < end
+        && !shared.stopped.load(Ordering::Acquire)
+        && shared.reader.load(Ordering::Acquire) == generation
+    {
+        let mut s = shared.state.lock();
+        s.offset = pos;
+        let Some(store) = &s.store else { break };
+        let len = (end - pos).min(block.len() as u64) as usize;
+        let n = store.read(pos, &mut block[..len])?;
+        if n == 0 {
+            if s.failed || s.handshake_failed || (!s.ranges && pos < s.frontier) {
+                break;
+            }
+            shared.wake.notify_all();
+            shared.wake.wait_for(&mut s, Duration::from_millis(100));
+            continue;
+        }
+        drop(s);
+        stream.write_all(&block[..n])?;
+        pos += n as u64;
+    }
+    Ok(())
+}
+
+fn parse_content_range_size(value: &str, expected_start: u64) -> Option<u64> {
+    let prefix = format!("bytes {expected_start}-");
+    value
+        .strip_prefix(&prefix)
+        .and_then(|s| s.split_once('/'))
+        .and_then(|(_, total)| total.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+}
+
+fn cache_key(url: &str, size: u64, etag: &str, last_modified: &str) -> String {
+    format!(
+        "{}-",
+        blake3::hash(format!("{url}\n{size}\n{etag}\n{last_modified}").as_bytes()).to_hex()
+    )
+}
+
+fn heartbeat_until_stopped(shared: &Shared) {
+    while !shared.stopped.load(Ordering::Acquire) {
+        let mut s = shared.state.lock();
+        if let Some(store) = s.store.as_mut() {
+            if store.heartbeat.elapsed() > Duration::from_secs(10) {
+                store.touch();
+            }
+        } else {
+            break;
+        }
+        shared.wake.wait_for(&mut s, Duration::from_secs(2));
+    }
+}
+
+fn validate_range_response(
+    response: &ureq::http::Response<ureq::Body>,
+    write_at: u64,
+    size: u64,
+    validator: &str,
+) -> bool {
+    let expected = format!("bytes {write_at}-");
+    response.status().as_u16() == 206
+        && (validator.is_empty()
+            || response.headers().get("etag").and_then(|v| v.to_str().ok()) == Some(validator))
+        && response
+            .headers()
+            .get("content-range")
+            .and_then(|s| s.to_str().ok())
+            .is_some_and(|s| s.starts_with(&expected) && s.ends_with(&format!("/{size}")))
+}
+
+fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits) -> io::Result<()> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .build(),
+        )
+        .timeout_connect(Some(Duration::from_secs(8)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
+        .timeout_per_read(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let open = |at: u64| {
+        agent
+            .get(url)
+            .header("Accept-Encoding", "identity")
+            .header("Range", format!("bytes={at}-"))
+            .call()
+            .map_err(|_| io::ErrorKind::ConnectionAborted)
+    };
+    let (warm, initial_at) = {
+        let s = shared.state.lock();
+        let warm = s.warm_manifest.clone();
+        let at = if let (Some(m), Some(store)) = (&warm, &s.store) {
+            store.initial_request(s.offset, m.size, m.ranges)
+        } else {
+            0
+        };
+        (warm, at)
+    };
+
+    // If the entire file is already cached on disk, skip fetching a body and
+    // run only a lightweight header check (keeping cached playback alive if HEAD fails).
+    let (mut response, mut at, mut size, mut ranges, mut validator) =
+        if let Some(ref m) = warm.as_ref().filter(|m| m.ranges && initial_at >= m.size) {
+            if let Ok(head) = agent.head(url).header("Accept-Encoding", "identity").call() {
+                let h = |name: &str| {
+                    head.headers()
+                        .get(name)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                };
+                let remote_len = h("content-length").parse::<u64>().ok().filter(|&n| n > 0);
+                let remote_etag = h("etag");
+                let remote_lm = h("last-modified");
+                let same = remote_len.is_none_or(|n| n == m.size)
+                    && (m.etag.is_empty() || remote_etag == m.etag)
+                    && (m.last_modified.is_empty() || remote_lm == m.last_modified);
+                if same {
+                    let mut s = shared.state.lock();
+                    s.warm_manifest = None;
+                    s.handshake_failed = false;
+                    shared.wake.notify_all();
+                    drop(s);
+                    heartbeat_until_stopped(shared);
+                    return Ok(());
+                } else {
+                    let resp = open(0)?;
+                    (resp, 0, 0, false, String::new())
+                }
+            } else {
+                shared.state.lock().warm_manifest = None;
+                heartbeat_until_stopped(shared);
+                return Ok(());
+            }
+        } else {
+            let resp = open(initial_at)?;
+            (resp, initial_at, 0, false, String::new())
+        };
+
+    if size == 0 {
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+        };
+        let kind = header("content-type").to_ascii_lowercase();
+        if kind.contains("mpegurl")
+            || kind.contains("dash+xml")
+            || kind.starts_with("text/")
+            || !matches!(header("content-encoding"), "" | "identity")
+        {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        ranges = response.status().as_u16() == 206;
+        if !ranges && response.status().as_u16() != 200 {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        let parsed_at = if ranges { at } else { 0 };
+        size = if ranges {
+            parse_content_range_size(header("content-range"), parsed_at)
+        } else {
+            header("content-length").parse::<u64>().ok().filter(|&n| n > 0)
+        }
+        .ok_or(io::ErrorKind::Unsupported)?;
+        at = parsed_at;
+        let etag = header("etag").to_owned();
+        let last_modified = header("last-modified").to_owned();
+        let key = cache_key(url, size, &etag, &last_modified);
+        let manifest = Manifest {
+            size,
+            ranges,
+            key: key.clone(),
+            etag: etag.clone(),
+            last_modified,
+        };
+        validator = etag;
+        if shared.stopped.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let matched_warm = warm.as_ref().is_some_and(|w| w == &manifest);
+        if matched_warm {
+            let mut s = shared.state.lock();
+            s.warm_manifest = None;
+            s.handshake_failed = false;
+            shared.wake.notify_all();
+        } else {
+            // Release any prior warm store lock before reopening under the new key.
+            if warm.is_some() {
+                let old = shared.state.lock().store.take();
+                drop(old);
+            }
+            let mut store = Store::open(dir.to_path_buf(), key, limits)?;
+            store.meta_path = Some(meta.to_path_buf());
+            let _ = manifest.save(meta);
+            start_cleanup();
+            let mut s = shared.state.lock();
+            if shared.stopped.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            s.size = size;
+            s.ranges = ranges;
+            s.frontier = store.next_gap(0);
+            s.store = Some(store);
+            s.warm_manifest = None;
+            s.handshake_failed = false;
+            shared.wake.notify_all();
+        }
+    }
+    let mut buf = vec![0; 128 * 1024];
+    let mut connected = true;
+    let mut failures: u32 = 0;
+    let mut retry_at: Option<Instant> = None;
+    let mut last_offset = u64::MAX;
+    let mut reader = response.body_mut().as_reader();
+    while !shared.stopped.load(Ordering::Acquire) {
+        let mut s = shared.state.lock();
+        if s.resuming && s.resume_deadline.is_some_and(|t| Instant::now() >= t) {
+            s.resuming = false;
+            s.resume_deadline = None;
+        }
+        let offset = s.offset;
+        if offset / BLOCK != last_offset / BLOCK {
+            failures = 0;
+            retry_at = None;
+            last_offset = offset;
+        }
+        let guard_resume = s.ranges && s.resuming;
+        let Some(store) = s.store.as_mut() else { break };
+        if store.heartbeat.elapsed() > Duration::from_secs(10) {
+            store.touch();
+        }
+        if let Some(deadline) = retry_at {
+            let now = Instant::now();
+            if now < deadline {
+                let wait = (deadline - now).min(Duration::from_millis(250));
+                shared.wake.wait_for(&mut s, wait);
+                continue;
+            }
+            retry_at = None;
+        }
+        let ahead = if guard_resume && !store.sizes.is_empty() {
+            limits.ahead.min(2 * BLOCK)
+        } else {
+            limits.ahead
+        };
+        let gap = store.next_gap(offset);
+        if gap >= size || gap >= offset.saturating_add(ahead) {
+            shared.wake.wait_for(&mut s, Duration::from_millis(250));
+            continue;
+        }
+        let write_at = if ranges {
+            let index = gap / BLOCK;
+            index * BLOCK + store.sizes.get(&index).copied().unwrap_or(0)
+        } else if connected {
+            at
+        } else {
+            0
+        };
+        let cached = store.next_gap(write_at);
+        drop(s);
+        if !connected || at != write_at {
+            match open(write_at) {
+                Ok(resp) => {
+                    if ranges {
+                        if !validate_range_response(&resp, write_at, size, &validator) {
+                            return Err(io::ErrorKind::InvalidData.into());
+                        }
+                    } else if resp.status().as_u16() != 200
+                        || (!validator.is_empty()
+                            && resp.headers().get("etag").and_then(|v| v.to_str().ok())
+                                != Some(validator.as_str()))
+                    {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    response = resp;
+                    reader = response.body_mut().as_reader();
+                    at = write_at;
+                    connected = true;
+                }
+                Err(_) => {
+                    connected = false;
+                    failures = failures.saturating_add(1);
+                    if !ranges && failures >= 3 {
+                        return Err(io::ErrorKind::ConnectionAborted.into());
+                    }
+                    let delay_ms = (250u64 << failures.min(3)).min(2000);
+                    retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                    let mut s = shared.state.lock();
+                    if let Some(store) = s.store.as_mut() {
+                        if store.heartbeat.elapsed() > Duration::from_secs(10) {
+                            store.touch();
+                        }
+                    }
+                    shared.wake.wait_for(&mut s, Duration::from_millis(delay_ms.min(250)));
+                    continue;
+                }
+            }
+        }
+        let mut len = (BLOCK - at % BLOCK).min(size - at).min(buf.len() as u64);
+        if cached > at {
+            len = len.min(cached - at);
+        }
+        if len == 0 {
+            connected = false;
+            failures = failures.saturating_add(1);
+            if !ranges && failures >= 3 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            continue;
+        }
+        let n = match reader.read(&mut buf[..len as usize]) {
+            Ok(0) => {
+                connected = false;
+                failures = failures.saturating_add(1);
+                if !ranges && failures >= 3 {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                let delay_ms = (250u64 << failures.min(3)).min(2000);
+                retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                let mut s = shared.state.lock();
+                shared.wake.wait_for(&mut s, Duration::from_millis(delay_ms.min(250)));
+                continue;
+            }
+            Ok(n) => n,
+            Err(_) => {
+                connected = false;
+                failures = failures.saturating_add(1);
+                if !ranges && failures >= 3 {
+                    return Err(io::ErrorKind::ConnectionReset.into());
+                }
+                let delay_ms = (250u64 << failures.min(3)).min(2000);
+                retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                let mut s = shared.state.lock();
+                if let Some(store) = s.store.as_mut() {
+                    if store.heartbeat.elapsed() > Duration::from_secs(10) {
+                        store.touch();
+                    }
+                }
+                shared.wake.wait_for(&mut s, Duration::from_millis(delay_ms.min(250)));
+                continue;
+            }
+        };
+        failures = 0;
+        let mut s = shared.state.lock();
+        let anchor = if s.ranges && s.resuming {
+            s.store.as_ref().and_then(Store::median_block)
+        } else {
+            None
+        };
+        let Some(store) = s.store.as_mut() else { break };
+        if cached == at {
+            store.append_near(at, &buf[..n], anchor)?;
+        }
+        at += n as u64;
+        s.frontier = s.frontier.max(at);
+        shared.wake.notify_all();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn limits(slots: usize) -> Limits {
+        Limits {
+            slots,
+            ..NetworkCache::default().into()
+        }
+    }
+
+    #[test]
+    fn disabled_bypasses_disk_and_zero_timer_unlinks_on_close() {
+        let mut config = NetworkCache {
+            disk_enabled: false,
+            ..Default::default()
+        };
+        assert!(Session::start("https://example.org/video", config).is_none());
+        config.disk_enabled = true;
+        config.disk_mb = 1000;
+        config.disk_forward_pct = 70;
+        config.retention_minutes = 0;
+        let limits = Limits::from(config);
+        assert!(limits.slots as u64 * BLOCK <= 1_000_000_000);
+        assert!((680_000_000..700_000_000).contains(&limits.ahead));
+        let dir = test_dir();
+        let mut disk = Store::open(dir.clone(), "sample-".into(), limits).unwrap();
+        disk.append(0, b"hello").unwrap();
+        assert_eq!(blocks(&dir).unwrap().len(), 1);
+        drop(disk);
+        assert!(blocks(&dir).unwrap().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_dir() -> PathBuf {
+        let mut id = [0; 8];
+        getrandom::fill(&mut id).unwrap();
+        std::env::temp_dir().join(format!("valor-disk-check-{}", u64::from_le_bytes(id)))
+    }
+
+    #[test]
+    fn timeline_preserves_holes_and_clips_partial_blocks() {
+        let dir = test_dir();
+        let mut disk = Store::open(dir.clone(), "sample-".into(), limits(6)).unwrap();
+        disk.sizes = [(0, BLOCK), (1, BLOCK), (3, BLOCK / 2)].into_iter().collect();
+        let session = Session { shared: Arc::default(), url: String::new() };
+        {
+            let mut state = session.shared.state.lock();
+            state.size = 4 * BLOCK;
+            state.ranges = true;
+            state.store = Some(disk);
+        }
+        assert_eq!(session.timeline(80.), vec![(0., 40.), (60., 70.)]);
+        assert!(session.sequential_window(80.).is_none());
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retained_chunks_reopen_and_expire_only_when_unlocked() {
+        let dir = test_dir();
+        let key = "a-".to_string();
+        let mut disk = Store::open(dir.clone(), key.clone(), limits(2)).unwrap();
+        disk.append(0, b"first").unwrap();
+        assert!(expire(&dir, limits(2)).is_err());
+        drop(disk);
+        assert!(!expire(&dir, limits(2)).unwrap());
+        let mut disk = Store::open(dir.clone(), key, limits(2)).unwrap();
+        assert_eq!(disk.next_gap(0), 5);
+        disk.append(5, b" second").unwrap();
+        let mut buf = [0; 12];
+        assert_eq!(disk.read(0, &mut buf).unwrap(), 12);
+        assert_eq!(&buf, b"first second");
+        drop(disk);
+        let path = blocks(&dir).unwrap().pop().unwrap().1;
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - limits(2).ttl)
+            .unwrap();
+        assert!(expire(&dir, limits(2)).unwrap());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cap_includes_older_media_and_keeps_nearby_blocks() {
+        let dir = test_dir();
+        let mut first = Store::open(dir.clone(), "a-".into(), limits(3)).unwrap();
+        first.append(0, b"old").unwrap();
+        drop(first);
+        let mut store = Store::open(dir.clone(), "b-".into(), limits(3)).unwrap();
+        for index in 0..6 {
+            store.append(index * BLOCK, b"bytes").unwrap();
+            assert!(blocks(&dir).unwrap().len() <= 3);
+        }
+        assert_eq!(
+            store.sizes.keys().copied().collect::<Vec<_>>(),
+            vec![3, 4, 5]
+        );
+        assert!(Limits::from(NetworkCache::default()).slots as u64 * BLOCK <= 3_000_000_000);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reopen_lock_waits_for_brief_cleanup_lease() {
+        let dir = test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let guard = lock(&dir).unwrap();
+        let dir_bg = dir.clone();
+        let t = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            drop(guard);
+        });
+        let opened = Store::open(dir_bg, "a-".into(), limits(3)).unwrap();
+        t.join().unwrap();
+        drop(opened);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_roundtrips_and_expires_when_orphaned() {
+        let dir = test_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let key = "abcd1234-".to_string();
+        let manifest = Manifest {
+            size: 1024,
+            ranges: true,
+            key: key.clone(),
+            etag: "\"v1\"".into(),
+            last_modified: "Mon, 01 Jan 2026 00:00:00 GMT".into(),
+        };
+        let meta = meta_path(&dir, "urlhash");
+        manifest.save(&meta).unwrap();
+        assert_eq!(Manifest::load(&meta), Some(manifest));
+        assert!(!valid_cache_key("../escape-"));
+        assert!(!valid_cache_key("no_dash"));
+        // Orphaned manifest (no matching .part files) is removed on expire().
+        assert!(expire(&dir, limits(4)).unwrap());
+        assert!(!meta.exists());
+        // Live manifest with a matching .part file is retained.
+        let mut store = Store::open(dir.clone(), key.clone(), limits(4)).unwrap();
+        store.meta_path = Some(meta.clone());
+        store.append(0, b"data").unwrap();
+        Manifest {
+            size: 4,
+            ranges: true,
+            key,
+            etag: String::new(),
+            last_modified: String::new(),
+        }
+        .save(&meta)
+        .unwrap();
+        drop(store);
+        assert!(!expire(&dir, limits(4)).unwrap());
+        assert!(meta.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn header_block_zero_is_pinned_when_window_is_full() {
+        let dir = test_dir();
+        let mut store = Store::open(dir.clone(), "p-".into(), limits(10)).unwrap();
+        for index in 0..20 {
+            store.append(index * BLOCK, b"chunk").unwrap();
+            assert!(blocks(&dir).unwrap().len() <= 10);
+        }
+        assert!(store.sizes.contains_key(&0), "header block 0 must stay pinned");
+        assert!(store.sizes.contains_key(&19), "newest block must be kept");
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn warm_cache_serves_bytes_immediately_before_remote_handshake() {
+        let _dir_guard = shared_root_lock();
+        // Bind a mock origin that deliberately stalls before replying.
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let url = format!("http://{origin_addr}/movie.mp4");
+        let url_hash = blake3::hash(url.as_bytes()).to_hex().to_string();
+        let payload = b"cached-header-bytes-for-instant-open";
+        let size = payload.len() as u64;
+        let key = cache_key(&url, size, "", "");
+        let dir = root();
+        let _ = fs::create_dir_all(&dir);
+        let meta = meta_path(&dir, &url_hash);
+        {
+            let mut store = Store::open(dir.clone(), key.clone(), limits(4)).unwrap();
+            store.meta_path = Some(meta.clone());
+            store.append(0, payload).unwrap();
+            Manifest {
+                size,
+                ranges: true,
+                key,
+                etag: String::new(),
+                last_modified: String::new(),
+            }
+            .save(&meta)
+            .unwrap();
+        }
+        let origin_thread = thread::spawn(move || {
+            if let Ok((mut s, _)) = origin.accept() {
+                thread::sleep(Duration::from_millis(450));
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
+                );
+            }
+        });
+
+        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        let local_url = session.url.clone();
+        let started = Instant::now();
+        let resp = ureq::get(&local_url).call().unwrap();
+        let body = resp.into_body().read_to_vec().unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(&body, payload);
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "expected instant cache hit before 450ms remote handshake, took {elapsed:?}"
+        );
+
+        drop(session);
+        let _ = origin_thread.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn shared_root_lock() -> parking_lot::MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock()
+    }
+
+    #[test]
+    fn download_reconnects_after_mid_stream_drop_and_finishes_caching() {
+        let _dir_guard = shared_root_lock();
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let url = format!("http://{origin_addr}/resilient.bin");
+        let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let total = payload.len() as u64;
+        let dir = root();
+        let _ = fs::remove_dir_all(&dir);
+
+        let server = thread::spawn(move || {
+            let mut req_num = 0;
+            while req_num < 3 {
+                let Ok((mut s, _)) = origin.accept() else { break };
+                req_num += 1;
+                let mut req = [0u8; 1024];
+                let n = s.read(&mut req).unwrap_or(0);
+                let text = String::from_utf8_lossy(&req[..n]);
+                let start = text
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("Range"))
+                    .and_then(|(_, v)| v.trim().strip_prefix("bytes=")?.split_once('-'))
+                    .and_then(|(a, _)| a.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let end = payload.len() - 1;
+                if req_num == 1 {
+                    // Send only the first 300 bytes and drop the connection abruptly.
+                    let slice = &payload[start..start + 300];
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len() - start
+                    );
+                    let _ = s.write_all(slice);
+                } else {
+                    let slice = &payload[start..];
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = s.write_all(slice);
+                    break;
+                }
+            }
+        });
+
+        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        let resp = ureq::get(&session.url).call().unwrap();
+        let got = resp.into_body().read_to_vec().unwrap();
+        assert_eq!(got, expected);
+        assert!(session.shared.state.lock().store.is_some());
+        drop(session);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_tail_does_not_hide_a_missing_middle() {
+        let dir = test_dir();
+        let mut store = Store::open(dir.clone(), "gap-".into(), limits(8)).unwrap();
+        store.sizes = [(0, BLOCK), (2, BLOCK)].into_iter().collect();
+        assert_eq!(store.initial_request(2 * BLOCK, 3 * BLOCK, true), BLOCK);
+        assert_eq!(store.initial_request(2 * BLOCK, 3 * BLOCK, false), 0);
+        store.sizes.insert(1, BLOCK);
+        assert_eq!(store.initial_request(2 * BLOCK, 3 * BLOCK, true), 3 * BLOCK);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn header_probe_during_resume_preserves_resume_cluster() {
+        let dir = test_dir();
+        let mut store = Store::open(dir.clone(), "a-".into(), limits(4)).unwrap();
+        for index in 10..14 {
+            store.append(index * BLOCK, b"cached").unwrap();
+        }
+        let anchor = store.median_block();
+        store.append_near(0, b"header", anchor).unwrap();
+        // Only one edge block should be evicted to fit the header probe.
+        assert_eq!(blocks(&dir).unwrap().len(), 4);
+        assert!(store.sizes.contains_key(&0));
+        assert!(store.sizes.contains_key(&11));
+        assert!(store.sizes.contains_key(&12));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -236,6 +236,16 @@ mod tests {
     }
 
     #[test]
+    fn advance_plays_the_remaining_queue_once_then_finishes() {
+        let mut q = PlaybackQueue::default();
+        q.replace(vec![item("one"), item("two"), item("three")], 1);
+        assert_eq!(q.advance_next(), Some(item("three").path));
+        assert_eq!(q.advance_next(), None);
+        q.replace(vec![item("only")], 0);
+        assert_eq!(q.advance_next(), None);
+    }
+
+    #[test]
     fn shuffle_keeps_current_first_and_is_a_permutation() {
         let mut q = PlaybackQueue::default();
         q.replace((0..8).map(|i| item(&format!("i{i}"))).collect(), 3);

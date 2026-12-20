@@ -64,7 +64,11 @@ pub struct ValorRemoteItemDto {
     #[serde(default)]
     pub imdb_id: Option<String>,
     #[serde(default)]
+    pub tvdb_id: Option<u64>,
+    #[serde(default)]
     pub is_hdr: Option<bool>,
+    #[serde(default)]
+    pub bit_depth: Option<u8>,
     #[serde(default)]
     pub audio_languages: Vec<String>,
     #[serde(default)]
@@ -787,8 +791,16 @@ fn start_share_server(
     std::thread::spawn(move || {
         let mut ticks = 0;
         while !stopping.load(Ordering::Acquire) {
-            std::thread::sleep(Duration::from_secs(1));
-            if stopping.load(Ordering::Acquire) { break; }
+            // Fast hosts can encode more than a minute between maintenance
+            // ticks. Check the playback lead more often while serving HLS.
+            let checks = if sessions.lock().is_empty() { 1 } else { 4 };
+            for _ in 0..checks {
+                std::thread::sleep(Duration::from_millis(1000 / checks));
+                if stopping.load(Ordering::Acquire) { return; }
+                for session in sessions.lock().values() {
+                    session.handle.apply_throttle();
+                }
+            }
             ticks += 1;
             if ticks % 60 == 0 && !cleanup.read().sessions.is_empty() {
                 expire_peer_catalogs(&mut cleanup.write(), chrono::Utc::now().timestamp());
@@ -798,7 +810,6 @@ fn start_share_server(
                 let mut map = sessions.lock();
                 let now = std::time::Instant::now();
                 for session in map.values_mut() {
-                    session.handle.apply_throttle();
                     let p = session.handle.progress.lock();
                     session.pace.sample(now, p.encoded_upto_secs - session.begin_secs, p.finished || p.throttled);
                 }
@@ -887,6 +898,54 @@ fn start_share_server(
                 }
             })
             .ok();
+        #[cfg(target_os = "macos")]
+        {
+            let flag_mdns = Arc::clone(&shutdown);
+            let snap_mdns = Arc::clone(&snapshot);
+            std::thread::Builder::new()
+                .name("valor-share-bonjour".into())
+                .spawn(move || {
+                    let mut child: Option<std::process::Child> = None;
+                    let mut active_key: Option<(String, String, u16)> = None;
+                    while !flag_mdns.load(Ordering::Relaxed) {
+                        let desired = {
+                            let snap = snap_mdns.read();
+                            if snap.settings.enabled && !snap.settings.private_sharing {
+                                Some((
+                                    snap.settings.server_name.clone(),
+                                    snap.settings.instance_id.clone(),
+                                    snap.settings.port,
+                                ))
+                            } else {
+                                None
+                            }
+                        };
+                        if desired != active_key {
+                            if let Some(mut proc) = child.take() {
+                                let _ = proc.kill();
+                                let _ = proc.wait();
+                            }
+                            active_key = desired.clone();
+                            if let Some((name, id, port)) = desired {
+                                let args = bonjour_register_args(&name, &id, port);
+                                child = std::process::Command::new("/usr/bin/dns-sd")
+                                    .args(args)
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .spawn()
+                                    .ok();
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    if let Some(mut proc) = child.take() {
+                        let _ = proc.kill();
+                        let _ = proc.wait();
+                    }
+                })
+                .ok();
+        }
     }
 
     Ok(shutdown)
@@ -1025,6 +1084,89 @@ fn shared_folder(file: &str, rule: &ValorShareRule, roots: &[PathBuf]) -> String
         std::path::Component::Normal(name) => Some(name),
         _ => None,
     })).map(|n| n.to_string_lossy()).collect::<Vec<_>>().join("/")
+}
+
+// Parse [imdb-tt...] / {imdb-tt...} and [tvdb-...] / {tvdb-...} tags from a filename or folder.
+fn parse_external_ids(text: &str) -> (Option<String>, Option<u64>) {
+    let mut imdb = None;
+    let mut tvdb = None;
+    for tag in text
+        .split(['{', '['])
+        .skip(1)
+        .filter_map(|s| s.split_once(['}', ']']).map(|p| p.0))
+    {
+        let Some((kind, id)) = tag.split_once(['-', '=']) else {
+            continue;
+        };
+        let id = id.trim();
+        match kind.to_ascii_lowercase().as_str() {
+            "imdb"
+                if imdb.is_none()
+                    && id
+                        .strip_prefix("tt")
+                        .is_some_and(|d| (7..=12).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                imdb = Some(id.to_owned());
+            }
+            "tvdb" if tvdb.is_none() => {
+                tvdb = id.parse::<u64>().ok().filter(|n| *n > 0);
+            }
+            _ => {}
+        }
+    }
+    (imdb, tvdb)
+}
+
+/// Build `/usr/bin/dns-sd` registration arguments for `_valor._tcp` Bonjour discovery.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn bonjour_register_args(server_name: &str, instance_id: &str, port: u16) -> Vec<String> {
+    let clean_name: String = server_name
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(60)
+        .collect();
+    let name = if clean_name.is_empty() {
+        "Valor Share".to_string()
+    } else {
+        clean_name
+    };
+    let clean_id: String = instance_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    vec![
+        "-R".to_string(),
+        name,
+        "_valor._tcp".to_string(),
+        "local".to_string(),
+        port.to_string(),
+        format!("instance_id={clean_id}"),
+        "v=1".to_string(),
+    ]
+}
+
+#[test]
+fn bonjour_register_args_sanitizes_name_and_includes_instance_id() {
+    let args = bonjour_register_args("Studio\nMac", "abc-123!@#", 9472);
+    assert_eq!(
+        args,
+        vec!["-R", "StudioMac", "_valor._tcp", "local", "9472", "instance_id=abc-123", "v=1"]
+    );
+    let fallback = bonjour_register_args("   ", "id1", 9472);
+    assert_eq!(fallback[1], "Valor Share");
+}
+
+#[test]
+fn parse_external_ids_reads_imdb_and_tvdb_tags() {
+    assert_eq!(
+        parse_external_ids("/Shows/Breaking Bad [imdb-tt0903747] {tvdb-81189}/S01E01.mkv"),
+        (Some("tt0903747".into()), Some(81189))
+    );
+    assert_eq!(parse_external_ids("/Movies/NoTags.mp4"), (None, None));
 }
 
 #[test]
@@ -1774,6 +1916,14 @@ fn handle_http_client(
                 };
                 let tele = snap.telemetry.get(&it.fingerprint);
                 let tmdb_id = info.metadata.tmdb_id;
+                let (imdb_id, tvdb_id) = parse_external_ids(&format!("{} {}", it.file_path, info.title));
+                let bit_depth = if it.is_hdr
+                    || it.video_codec.as_deref().is_some_and(|c| c.contains("10"))
+                {
+                    Some(10)
+                } else {
+                    Some(8)
+                };
                 let audio = valor_core::path_utils::audio_mime(Path::new(&it.file_path)).is_some();
                 let ladder = if audio { audio_qualities(limit > 0) } else { share_quality_ladder(it.height, limit) };
                 let limit = if audio { 0 } else { limit };
@@ -1806,8 +1956,10 @@ fn handle_http_client(
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string()),
                     tmdb_id,
-                    imdb_id: None,
+                    imdb_id,
+                    tvdb_id,
                     is_hdr: Some(it.is_hdr),
+                    bit_depth,
                     audio_languages: Vec::new(),
                     subtitle_languages: Vec::new(),
                     bitrate_kbps: if it.duration > 0.0 && it.size_bytes > 0 {
@@ -1907,10 +2059,10 @@ fn handle_http_client(
                 let expiry = parsed_auth.stream_st.as_deref().and_then(|t|t.split_once('.')?.0.parse::<i64>().ok())
                     .or_else(||snap.sessions.get(parsed_auth.session_token.as_ref()?).map(|s|s.expires_at))
                     .unwrap_or(i64::MAX);
-                (PathBuf::from(&it.file_path), it.title.clone(), it.height, snap.settings.clone(), rule.clone(),expiry)
+                (PathBuf::from(&it.file_path), it.title.clone(), it.height, it.size_bytes, it.duration, snap.settings.clone(), rule.clone(),expiry)
             })
         };
-        let Some((file_path, media_title, src_height, share_cfg, rule,access_until)) = target_info else {
+        let Some((file_path, media_title, src_height, src_bytes, src_duration, share_cfg, rule,access_until)) = target_info else {
             write_simple(&mut stream, "403 Forbidden", "text/plain", b"Unauthorized or expired share");
             return;
         };
@@ -1978,12 +2130,17 @@ fn handle_http_client(
                 valor_cast::probe_media(&file_path, 0.0, &[]).video.map(|v| v.height).filter(|h| *h > 0)
             });
             let explicit = query.get("rung").filter(|_| quality.eq_ignore_ascii_case("auto"))
-                .and_then(|s| s.parse::<u32>().ok()).filter(|h| matches!(h, 360 | 480 | 720 | 1080) || Some(*h) == src_height);
+                .and_then(|s| s.parse::<u32>().ok()).filter(|h| matches!(h, 360 | 480 | 720 | 1080 | 2160) || Some(*h) == src_height);
+            let client_hdr = query.get("client").is_some_and(|c| c == "avplayer")
+                && query.get("hdr").is_some_and(|v| v == "1");
             let target = explicit.or_else(|| resolve_transcode_height(quality, None, bw_kbps))
                 .map(|h| if share_cfg.max_stream_height > 0 { h.min(share_cfg.max_stream_height) } else { h })
                 // AVPlayer may need a codec change even without downscaling.
                 .and_then(|h| share_rendition(h, src_height,
-                    quality == "auto" && query.get("client").is_some_and(|c| c == "avplayer")));
+                    quality.eq_ignore_ascii_case("auto") && (
+                        query.get("client").is_some_and(|c| c == "avplayer")
+                        || exceeds_auto_budget(src_bytes, src_duration, src_height.unwrap_or(h), share_cfg.max_stream_bitrate_mbps)
+                    )));
             if let Some(target_h) = target {
                 let mut share_cfg = share_cfg;
                 if quality.eq_ignore_ascii_case("auto") {
@@ -2012,7 +2169,7 @@ fn handle_http_client(
                         want_audio,
                         want_sub,
                         quality.eq_ignore_ascii_case("auto") && !query.contains_key("desktop"),
-                        viewer, &rule, access_until, preparing,
+                        viewer, &rule, access_until, preparing, client_hdr,
                     );
                     if start_hls(&mut stream, &share_cfg) { return; }
                     if preparing {
@@ -2266,30 +2423,8 @@ fn write_json_gz<T: Serialize>(stream: &mut TcpStream, status: &str, payload: &T
     }
 }
 
-/// Whether the client accepts gzip (Accept-Encoding contains gzip / *).
 pub(crate) fn accepts_gzip(headers: &HashMap<String, String>) -> bool {
-    headers
-        .get("accept-encoding")
-        .map(|v| {
-            let v = v.to_ascii_lowercase();
-            v.split(',').any(|tok| {
-                let tok = tok.trim().split(';').next().unwrap_or("").trim();
-                tok == "gzip" || tok == "*"
-            })
-        })
-        .unwrap_or(false)
-}
-
-/// Compressible content types for gzip: text-like payloads only.
-/// Video/audio segments and images are already compressed — gzipping
-/// them wastes CPU and can even grow the payload.
-fn is_compressible_type(content_type: &str) -> bool {
-    let ct = content_type.to_ascii_lowercase();
-    ct.starts_with("text/")
-        || ct.contains("json")
-        || ct.contains("mpegurl")
-        || ct.contains("xml")
-        || ct.contains("javascript")
+    headers.get("accept-encoding").is_some_and(|v| valor_cast::http_gzip::accepts_gzip(v))
 }
 
 /// Gzip `body` when the client accepts it and the payload is worth it
@@ -2299,7 +2434,7 @@ pub(crate) fn maybe_gzip(
     content_type: &str,
     accept_gzip: bool,
 ) -> (Vec<u8>, bool) {
-    if accept_gzip && body.len() >= 256 && is_compressible_type(content_type) {
+    if accept_gzip && body.len() >= 256 && valor_cast::http_gzip::compressible(content_type) {
         use flate2::write::GzEncoder;
         use flate2::Compression;
         use std::io::Write as _;
@@ -2329,20 +2464,10 @@ fn write_simple_gz(
     body: &[u8],
     accept_gzip: bool,
 ) {
-    let (payload, gzipped) = maybe_gzip(body, content_type, accept_gzip);
-    let cache = "Cache-Control: no-store\r\n";
-    let encoding = if gzipped { "Content-Encoding: gzip\r\n" } else { "" };
-    let vary = if accept_gzip && is_compressible_type(content_type) {
-        "Vary: Accept-Encoding\r\n"
-    } else {
-        ""
-    };
-    let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\n{cache}{encoding}{vary}Content-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
+    let headers = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n"
     );
-    let _ = stream.write_all(hdr.as_bytes());
-    let _ = stream.write_all(&payload);
+    let _ = valor_cast::http_gzip::write_response(&mut *stream, headers, content_type, body, accept_gzip);
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
@@ -2388,6 +2513,11 @@ fn mime_for_path(path: &Path) -> &'static str {
 fn transcode_limit(cfg: &ValorShareSettings) -> u32 {
     if !cfg.allow_transcoding || valor_cast::find_binary("ffmpeg").is_none() { 0 }
     else if cfg.max_stream_height == 0 { 1080 } else { cfg.max_stream_height.min(1080) }
+}
+
+// Same-resolution Auto requests can still need a bitrate reduction.
+fn exceeds_auto_budget(bytes: u64, seconds: f64, height: u32, configured: u32) -> bool {
+    seconds > 0.0 && bytes as f64 * 8.0 > seconds * 1_000_000.0 * auto_video_cap(height, configured) as f64
 }
 
 fn auto_video_cap(height: u32, configured: u32) -> u32 {
@@ -2540,9 +2670,9 @@ pub fn stamp_hls_start_offset(playlist: &[u8], begin_secs: f64) -> String {
     body
 }
 
-fn share_rendition(request: u32, source: Option<u32>, avplayer: bool) -> Option<u32> {
+fn share_rendition(request: u32, source: Option<u32>, allow_native_height: bool) -> Option<u32> {
     match source.filter(|&h| h > 0) {
-        Some(h) if request >= h => avplayer.then_some(h),
+        Some(h) if request >= h => allow_native_height.then_some(h),
         _ => Some(request),
     }
 }
@@ -2801,7 +2931,8 @@ fn serve_hls_transcoded(
     viewer: Option<u128>,
     rule: &ValorShareRule,
     access_until: i64,
-    preparing:bool,
+    preparing: bool,
+    hdr_capable: bool,
 ) -> bool {
     if !file_path.is_file() {
         return false;
@@ -2814,10 +2945,16 @@ fn serve_hls_transcoded(
         .filter(|&a| a < probe.audio_tracks.len())
         .unwrap_or(0);
     let sel_sub = want_sub.filter(|&si| si < probe.subtitle_tracks.len());
-    // Browser/share clients: SDR H.264 only for the base plan.
+    // Use AirPlay profile (HDR + up to 4K) for HDR-capable AVPlayer clients
+    // when the server hasn't forced SDR; keep WebReceiver for browsers.
+    let target_protocol = if hdr_capable && !cfg.stream_force_sdr {
+        valor_cast::CastProtocol::AirPlay
+    } else {
+        valor_cast::CastProtocol::WebReceiver
+    };
     let mut plan = valor_cast::plan_cast_route(
         &probe,
-        valor_cast::CastProtocol::WebReceiver,
+        target_protocol,
         sel_audio,
         sel_sub,
         &prefs,
@@ -2833,6 +2970,11 @@ fn serve_hls_transcoded(
         && (matches!(plan.ffmpeg_encoder, "h264_nvenc" | "h264_qsv" | "h264_amf" | "h264_videotoolbox")
             || (cpu && !plan.force_sdr && budget.can_run_ladder(target_height, plan.source_fps)))
         && !plan.burn_subtitles && plan.subtitle_track_count == 0;
+    // A native-height bitrate conversion has no scale filter in the base
+    // plan. Give the ladder its actual top instead of defaulting to 1080p.
+    if use_abr && plan.scale_height.is_none() {
+        plan.scale_height = Some(target_height);
+    }
     let root = share_segment_cache_root(snapshot);
     // Profile excludes the seek time. A single writer owns each output
     // directory and all clients in its encoded range may share the files.
@@ -2840,7 +2982,7 @@ fn serve_hls_transcoded(
     // not change the encoded format, so it must not split a live session.
     let mut profile_plan = plan.clone();
     profile_plan.nvdec = false;
-    let policy = format!("v3/{sel_audio}/{sel_sub:?}/{profile_plan:?}/{use_abr}/{target_height}/{}/{:?}", probe.size_bytes, cfg.stream_encoder);
+    let policy = format!("v4/{target_protocol:?}/{sel_audio}/{sel_sub:?}/{profile_plan:?}/{use_abr}/{target_height}/{}/{:?}", probe.size_bytes, cfg.stream_encoder);
     let hash = runtime::key(file_path, fingerprint, &policy);
     let profile = hash.clone().unwrap_or(policy);
     let archives = snapshot.read().archives.clone();
@@ -3244,7 +3386,7 @@ fn serve_transcoded_stream(
     if vcodec == "h264_nvenc" { cmd.args(["-preset", "p4", "-rc", "vbr"]); }
     if cfg.max_stream_bitrate_mbps > 0 {
         let cap = cfg.max_stream_bitrate_mbps.min(100);
-        cmd.args(["-b:v", &format!("{cap}M"), "-maxrate", &format!("{cap}M"), "-bufsize", &format!("{}M", 2 * cap)]);
+        cmd.args(valor_cast::transcode::share_rate_args(vcodec, cap * 1000, src_fps, None));
     } else if vcodec == "libx264" {
         cmd.args(["-crf", "23"]);
     } else if vcodec == "h264_nvenc" {
@@ -3684,6 +3826,10 @@ pub(crate) mod tests {
 
     #[test]
     fn auto_caps_respect_server_and_source() {
+        assert!(!exceeds_auto_budget(50_000_000, 100.0, 720, 0));
+        assert!(exceeds_auto_budget(50_000_000, 100.0, 720, 3));
+        assert!(exceeds_auto_budget(150_000_000, 100.0, 1080, 0));
+        assert!(!exceeds_auto_budget(150_000_000, 0.0, 1080, 0));
         assert_eq!(auto_video_cap(360, 0), 1);
         assert_eq!(auto_video_cap(1080, 3), 3);
         assert_eq!(auto_video_cap(720, 25), 4);

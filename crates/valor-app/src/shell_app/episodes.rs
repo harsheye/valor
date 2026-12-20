@@ -28,12 +28,16 @@ impl ValorShellApp {
         link(&mut self.items, &mut self.state, &self.db);
     }
     pub(super) fn episode_queue(&self, path: &Path) -> Option<Vec<PathBuf>> {
-        queue(
+        let mut episodes = queue(
             path,
             &self.items,
             &self.state.all_remote_items,
             &self.state.media_telemetry,
-        )
+        )?;
+        if !self.state.settings.auto_next {
+            episodes.truncate(1);
+        }
+        Some(episodes)
     }
     pub(super) fn expand_single(&self, paths: Vec<PathBuf>) -> Vec<PathBuf> {
         if let [path] = paths.as_slice() {

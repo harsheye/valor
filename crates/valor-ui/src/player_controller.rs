@@ -256,6 +256,7 @@ impl<'a> PlayerController<'a> {
         } else {
             t.max(0.0)
         };
+        let clamped = self.snapshot.seek_target(clamped);
         self.ui_state.skip_transition =
             Some(crate::player_ui::SkipTransitionState::new(clamped));
         self.ui_state.seek_hold = Some((clamped, std::time::Instant::now()));
@@ -369,6 +370,16 @@ impl<'a> PlayerController<'a> {
         self.fullscreen = target;
         self.ui_state.is_fullscreen = target;
         self.action.toggle_fullscreen = Some(target);
+    }
+
+    pub fn toggle_zoom_to_fill(&mut self) {
+        let next = !self.snapshot.zoom_to_fill;
+        self.ui_state.zoom_to_fill = next;
+        self.ui_state.picture_fit_mode = if next { "fill" } else { "fit" }.to_string();
+        (self.command_sender)(PlayerCommand::SetZoomToFill {
+            token: self.snapshot.token,
+            enabled: next,
+        });
     }
 
     pub fn exit(&mut self) {

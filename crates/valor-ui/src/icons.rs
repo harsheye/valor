@@ -726,6 +726,18 @@ pub(crate) fn paint_asset(painter: &egui::Painter, rect: Rect, name: &'static st
     let texture = ctx.data(|d| d.get_temp::<TextureHandle>(key)).or_else(|| {
         let image = if let Some(bytes) = seek_png(name) {
             png_mask(bytes, size, size)?
+        } else if name == "trakt-glyph" {
+            let svg = include_str!("../../../assets/icons/trakt.svg")
+                .replace(
+                    r#"<rect width="48" height="48" rx="10.8" fill="oklch(49% .217 289)"/>"#,
+                    "",
+                )
+                .replace(
+                    r#"transform="translate(9.600000000000001 9.600000000000001) scale(0.47213)""#,
+                    r#"transform="translate(4 3) scale(0.68)""#,
+                )
+                .replace("#fff", "white");
+            render_svg_to_image(&svg, size, size).ok()?
         } else if matches!(name, "trakt" | "trakt-watched") {
             // resvg does not parse the supplied OKLCH fill.
             let svg = include_str!("../../../assets/icons/trakt.svg").replace(
@@ -772,6 +784,25 @@ fn seek_icons_are_distinct_tintable_masks() {
     assert_ne!(masks[0], masks[1]);
 }
 
+#[test]
+fn trakt_glyph_renders_as_transparent_tintable_mark() {
+    let svg = include_str!("../../../assets/icons/trakt.svg")
+        .replace(
+            r#"<rect width="48" height="48" rx="10.8" fill="oklch(49% .217 289)"/>"#,
+            "",
+        )
+        .replace(
+            r#"transform="translate(9.600000000000001 9.600000000000001) scale(0.47213)""#,
+            r#"transform="translate(4 3) scale(0.68)""#,
+        )
+        .replace("#fff", "white");
+    let img = render_svg_to_image(&svg, 48, 48).unwrap();
+    // Corners must be transparent (no square background rect left behind).
+    assert_eq!(img[(0, 0)].a(), 0);
+    assert_eq!(img[(47, 47)].a(), 0);
+    assert!(img.pixels.iter().any(|p| p.a() > 200));
+}
+
 pub(crate) fn love_icon(saved: bool, hovered: bool, pressed: bool) -> &'static str {
     match (saved, hovered, pressed) {
         (true, true, true) => "heart-break-fill",
@@ -779,6 +810,37 @@ pub(crate) fn love_icon(saved: bool, hovered: bool, pressed: bool) -> &'static s
         (true, _, _) | (false, true, _) => "heart-fill",
         _ => "heart",
     }
+}
+
+pub(crate) fn round_trakt_action(
+    ui: &mut Ui,
+    label: &str,
+    watched: bool,
+    accent: Color32,
+    on_accent: Color32,
+) -> egui::Response {
+    let (r, response) = ui.allocate_exact_size(egui::Vec2::splat(42.), egui::Sense::click());
+    let hover = response.hovered();
+    let fg = if watched { on_accent } else { accent };
+    let fill = if watched {
+        accent
+    } else if hover {
+        accent.gamma_multiply(0.22)
+    } else {
+        Color32::from_black_alpha(85)
+    };
+    let stroke = if watched || hover {
+        accent
+    } else {
+        accent.gamma_multiply(0.65)
+    };
+    ui.painter().circle_filled(r.center(), 20., fill);
+    ui.painter().circle_stroke(r.center(), 20., egui::Stroke::new(1., stroke));
+    paint_asset(ui.painter(), r.shrink(10.), "trakt-glyph", fg);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(label)
 }
 
 pub(crate) fn round_action(

@@ -1,0 +1,138 @@
+use super::*;
+
+pub(super) fn title(url: &str, resolved: Option<&str>) -> Option<String> {
+    if !url.contains("://") {
+        let name = resolved.filter(|s| {
+            !s.trim().is_empty()
+                && !s.contains("://")
+                && !s.contains('?')
+                && s.len() <= 240
+                && !matches!(s.trim(), "Temporary stream" | "Network media" | "Remote media")
+                && !valor_player::is_generic_or_opaque_remote_title(s)
+        })?;
+        let clean = valor_player::clean_remote_media_title(name);
+        return (!valor_player::is_generic_or_opaque_remote_title(&clean)).then_some(clean);
+    }
+    let name = valor_player::display_name_from_url(url);
+    let name = resolved
+        .filter(|s| {
+            !matches!(s.trim(), "Temporary stream" | "Network media" | "Remote media")
+                && !valor_player::is_generic_or_opaque_remote_title(s)
+        })
+        .unwrap_or(&name);
+    let host = url.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    if name == host
+        || name.contains("://")
+        || name.contains('?')
+        || name.len() > 240
+        || valor_player::is_generic_or_opaque_remote_title(name)
+    {
+        return None;
+    }
+    let clean = valor_player::clean_remote_media_title(name);
+    (!valor_player::is_generic_or_opaque_remote_title(&clean)).then_some(clean)
+}
+
+pub(super) fn parse(name: &str) -> valor_library::parser::ParsedFilename {
+    valor_library::parser::parse_media_filename(&format!("{}.mkv", name.replace(" · ", " ")))
+}
+
+impl ValorShellApp {
+    pub(super) fn resolved_network_title(&self, fp: &str, actual_url: Option<&str>) -> Option<String> {
+        let tmdb_name = self
+            .state
+            .tmdb_library_details
+            .get(fp)
+            .map(|d| d.name.as_str())
+            .filter(|s| !s.trim().is_empty());
+        let cached = actual_url
+            .and_then(|u| self.remote_name_cache.get(u).and_then(|v| v.as_deref()))
+            .or_else(|| self.remote_name_cache.get(fp).and_then(|v| v.as_deref()));
+        let source = actual_url.unwrap_or(fp);
+        title(source, tmdb_name).or_else(|| title(source, cached))
+    }
+
+    // Keep direct links out of filesystem scans, sharing and local episode queues.
+    pub(super) fn rebuild_network_tiles(&mut self) {
+        let mut built = Vec::new();
+        for session in &self.sessions {
+            let fp = &session.fingerprint;
+            if !valor_core::network_history::is_network(fp) {
+                continue;
+            }
+            let Some(p) = self.positions.get(fp) else {
+                continue;
+            };
+            if p.completed || p.position_secs <= 0. {
+                continue;
+            }
+            let reusable = valor_core::network_history::reusable(fp);
+            // Temporary stream credentials stay in memory only (never written to SQLite).
+            let live_url = if reusable {
+                Some(fp.as_str())
+            } else {
+                self.remote_stream_urls.get(fp).map(String::as_str)
+            };
+            let Some(file_path) = live_url else {
+                continue;
+            };
+            let resolved = self
+                .resolved_network_title(fp, Some(file_path))
+                .or_else(|| title(fp, Some(&session.item_title)))
+                .unwrap_or_else(|| "Network media".into());
+            let parsed = parse(&resolved);
+            built.push((
+                fp.clone(),
+                valor_core::models::MediaItem {
+                    id: session.id.clone(),
+                    fingerprint: fp.clone(),
+                    file_path: file_path.to_owned(),
+                    title: resolved,
+                    duration: p.duration_secs,
+                    size_bytes: 0,
+                    width: None,
+                    height: None,
+                    is_hdr: false,
+                    video_codec: None,
+                    audio_codec: None,
+                    series_id: None,
+                    season_number: parsed.season,
+                    episode_number: parsed.episode,
+                    is_missing: false,
+                    created_at: p.updated_at,
+                    updated_at: p.updated_at,
+                    peer_metadata: None,
+                },
+            ));
+        }
+        let tiles = &mut self.state.network_tiles;
+        tiles.clear();
+        for (fp, item) in built {
+            tiles.entry(fp).or_insert(item);
+        }
+    }
+}
+
+#[test]
+fn extracts_episode_without_url_parameters() {
+    let name = title(
+        "https://example.org/Severance.S01E02.1080p.mkv?quality=hd",
+        None,
+    )
+    .unwrap();
+    let parsed = parse(&name);
+    assert_eq!((parsed.season, parsed.episode), (Some(1), Some(2)));
+    assert!(!parsed.title.contains("quality"));
+    assert!(title("https://example.org/", None).is_none());
+}
+
+#[test]
+fn preserves_resolved_title_for_temporary_stream_key() {
+    let key = "temporary-stream:deadbeef";
+    assert!(title(key, None).is_none());
+    assert!(title(key, Some("Temporary stream")).is_none());
+    assert_eq!(
+        title(key, Some("Dune.Part.Two.2024.1080p")).as_deref(),
+        Some("Dune Part Two (2024)")
+    );
+}

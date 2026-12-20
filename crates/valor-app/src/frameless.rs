@@ -43,6 +43,10 @@ pub fn install(context: &eframe::CreationContext<'_>) {
     }
 }
 
+// Undocumented Windows theme messages that can bypass WM_NCPAINT during a drag.
+const WM_NCUAHDRAWCAPTION: u32 = 0x00AE;
+const WM_NCUAHDRAWFRAME: u32 = 0x00AF;
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     msg: u32,
@@ -55,9 +59,15 @@ unsafe extern "system" fn window_proc(
         if msg == WM_NCDESTROY {
             let _ = RemoveWindowSubclass(hwnd, Some(window_proc), id);
         }
-        // WM_STYLECHANGING is sent before Windows applies the style. Mutate it
-        // before chaining so winit and Windows both see the frameless style.
         match msg {
+            // Valor draws the entire window. Don't let the native caption or
+            // frame paint over it between frames of the modal move loop.
+            WM_NCPAINT | WM_NCUAHDRAWCAPTION | WM_NCUAHDRAWFRAME => return LRESULT(0),
+            // Keep winit's focus events while suppressing DefWindowProc's repaint.
+            WM_NCACTIVATE if !IsIconic(hwnd).as_bool() => {
+                return DefSubclassProc(hwnd, msg, wp, LPARAM(-1));
+            }
+            // Strip the caption before winit and Windows apply the new style.
             WM_STYLECHANGING if wp.0 as i32 == GWL_STYLE.0 => {
                 (*(lp.0 as *mut STYLESTRUCT)).styleNew &= !WS_CAPTION.0;
             }

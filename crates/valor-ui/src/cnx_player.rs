@@ -358,6 +358,172 @@ fn exit_lock_mode(state: &mut PlayerUiState) {
     state.pending_canvas_click = None;
 }
 
+pub(crate) fn paint_buffered_seek(ui: &Ui, track: Rect, snapshot: &PlayerSnapshot) {
+    paint_cache_ranges(ui, track, snapshot, 1.0, CornerRadius::ZERO);
+}
+
+pub(crate) fn paint_cache_ranges(
+    ui: &Ui,
+    track: Rect,
+    snapshot: &PlayerSnapshot,
+    overlay_alpha: f32,
+    radius: CornerRadius,
+) {
+    if snapshot.duration_secs <= 0.0 || !snapshot.duration_secs.is_finite() {
+        return;
+    }
+    let has_disk = !snapshot.disk_ranges.is_empty();
+    let has_ram = !snapshot.ram_ranges.is_empty();
+    let fallback = (!has_disk && !has_ram).then_some(snapshot.buffered_seek).flatten();
+    if !has_disk && !has_ram && fallback.is_none() {
+        return;
+    }
+    let painter = ui.painter();
+    // Darken the uncached base slightly so disk (soft white) and RAM (bright white)
+    // ranges stand out clearly against uncached segments on every skin.
+    painter.rect_filled(
+        track,
+        radius,
+        Color32::from_rgba_unmultiplied(44, 44, 48, (220.0 * overlay_alpha) as u8),
+    );
+    let x = |t: f64| {
+        track.left() + track.width() * (t / snapshot.duration_secs).clamp(0.0, 1.0) as f32
+    };
+    let draw_span = |start: f64, end: f64, color: Color32| {
+        if !start.is_finite() || !end.is_finite() || end <= start {
+            return;
+        }
+        let left = x(start);
+        let right = x(end).max(left + 1.5).min(track.right());
+        if right <= left {
+            return;
+        }
+        painter.rect_filled(
+            Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom())),
+            radius,
+            color,
+        );
+    };
+    let disk_col = Color32::from_rgba_unmultiplied(176, 176, 176, (232.0 * overlay_alpha) as u8);
+    let ram_col = Color32::from_rgba_unmultiplied(248, 248, 248, (250.0 * overlay_alpha) as u8);
+    let seq_col = Color32::from_rgba_unmultiplied(228, 228, 228, (240.0 * overlay_alpha) as u8);
+    for &(start, end) in &snapshot.disk_ranges {
+        draw_span(start, end, disk_col);
+    }
+    for &(start, end) in &snapshot.ram_ranges {
+        draw_span(start, end, ram_col);
+    }
+    if let Some((start, end)) = fallback {
+        draw_span(start, end, seq_col);
+    }
+}
+
+pub(crate) fn paint_cached_back_edge(
+    ui: &Ui,
+    track: Rect,
+    played_x: f32,
+    snapshot: &PlayerSnapshot,
+    overlay_alpha: f32,
+) {
+    if snapshot.duration_secs <= 0.0 || !snapshot.duration_secs.is_finite() || played_x <= track.left() {
+        return;
+    }
+    let has_disk = !snapshot.disk_ranges.is_empty();
+    let has_ram = !snapshot.ram_ranges.is_empty();
+    let x = |t: f64| {
+        track.left() + track.width() * (t / snapshot.duration_secs).clamp(0.0, 1.0) as f32
+    };
+    let painter = ui.painter();
+    let draw_edge = |ranges: &[(f64, f64)], shade: u8, y_off: f32| {
+        let color = Color32::from_rgba_unmultiplied(shade, shade, shade, (235.0 * overlay_alpha) as u8);
+        for &(start, end) in ranges {
+            if !start.is_finite() || !end.is_finite() || end <= start {
+                continue;
+            }
+            let left = x(start);
+            if left >= played_x {
+                continue;
+            }
+            let right = x(end).min(played_x);
+            if right > left {
+                painter.hline(left..=right, track.bottom() + y_off, Stroke::new(1.5, color));
+            }
+        }
+    };
+    if has_disk {
+        draw_edge(&snapshot.disk_ranges, 176, 1.5);
+    }
+    if has_ram {
+        draw_edge(&snapshot.ram_ranges, 248, if has_disk { 3.0 } else { 1.5 });
+    }
+    if !has_disk && !has_ram {
+        if let Some((start, end)) = snapshot.buffered_seek {
+            draw_edge(&[(start, end)], 228, 1.5);
+        }
+    }
+}
+
+fn darken_rgb(color: Color32, factor: f32, alpha: f32) -> Color32 {
+    let ch = |v: u8| (f32::from(v) * factor).round().clamp(0.0, 255.0) as u8;
+    Color32::from_rgba_unmultiplied(
+        ch(color.r()),
+        ch(color.g()),
+        ch(color.b()),
+        (255.0 * alpha).round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Paint backward-cached portions directly onto the played bar as darker shades
+/// of `accent`, keeping the timeline a clean single row with nothing underneath.
+pub(crate) fn paint_cached_back_tint(
+    ui: &Ui,
+    track: Rect,
+    played_x: f32,
+    snapshot: &PlayerSnapshot,
+    accent: Color32,
+    overlay_alpha: f32,
+) {
+    if snapshot.duration_secs <= 0.0 || !snapshot.duration_secs.is_finite() || played_x <= track.left() {
+        return;
+    }
+    let has_disk = !snapshot.disk_ranges.is_empty();
+    let has_ram = !snapshot.ram_ranges.is_empty();
+    let x = |t: f64| {
+        track.left() + track.width() * (t / snapshot.duration_secs).clamp(0.0, 1.0) as f32
+    };
+    let painter = ui.painter();
+    let draw_tint = |ranges: &[(f64, f64)], color: Color32| {
+        for &(start, end) in ranges {
+            if !start.is_finite() || !end.is_finite() || end <= start {
+                continue;
+            }
+            let left = x(start).max(track.left());
+            if left >= played_x {
+                continue;
+            }
+            let right = x(end).min(played_x);
+            if right > left {
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(left, track.top()), pos2(right, track.bottom())),
+                    CornerRadius::ZERO,
+                    color,
+                );
+            }
+        }
+    };
+    if has_disk {
+        draw_tint(&snapshot.disk_ranges, darken_rgb(accent, 0.56, overlay_alpha));
+    }
+    if has_ram {
+        draw_tint(&snapshot.ram_ranges, darken_rgb(accent, 0.40, overlay_alpha));
+    }
+    if !has_disk && !has_ram {
+        if let Some((start, end)) = snapshot.buffered_seek {
+            draw_tint(&[(start, end)], darken_rgb(accent, 0.52, overlay_alpha));
+        }
+    }
+}
+
 fn issue_smooth_seek(
     state: &mut PlayerUiState,
     snapshot: &PlayerSnapshot,
@@ -370,7 +536,7 @@ fn issue_smooth_seek(
     } else {
         f64::MAX
     };
-    let target = seconds.clamp(0.0, max_pos);
+    let target = snapshot.seek_target(seconds.clamp(0.0, max_pos));
     state.seek_hold = Some((target, Instant::now()));
     command_sender(PlayerCommand::Seek {
         token: snapshot.token,
@@ -439,7 +605,7 @@ pub fn show_cnx_player(
         state.skipped_segment_ids.clear();
         state.dismissed_segment_ids.clear();
         state.active_skip_prompt_started = None;
-        state.osd_island = None;
+        state.osd_message = None;
         state.skip_toast = None;
     }
 
@@ -649,49 +815,48 @@ pub fn show_cnx_player(
                     let delta = state.skip_secs.max(1.0);
                     crate::player_ui::issue_skip_rel(state, snapshot, -delta, command_sender);
                     let new_pos = (snapshot.position_secs - delta).max(0.0);
-                    push_osd_island(state, "info", &fmt_time_hms(new_pos, false));
+                    push_osd(state, &fmt_time_hms(new_pos, false));
                 }
             }
             if i.key_pressed(Key::ArrowRight) {
                 let delta = state.skip_secs.max(1.0);
                 crate::player_ui::issue_skip_rel(state, snapshot, delta, command_sender);
                 let new_pos = (snapshot.position_secs + delta).min(snapshot.duration_secs.max(0.0));
-                push_osd_island(state, "info", &fmt_time_hms(new_pos, false));
+                push_osd(state, &fmt_time_hms(new_pos, false));
             }
             if i.key_pressed(Key::ArrowUp) {
                 let vol = (snapshot.volume + 5.0).clamp(0.0, valor_player::MAX_VOLUME);
                 command_sender(PlayerCommand::SetVolume { token: snapshot.token, volume: vol });
-                push_osd_island(state, "vol", &format!("Volume {:.0}%", vol));
+                push_osd(state, &format!("Volume {:.0}%", vol));
             }
             if i.key_pressed(Key::ArrowDown) {
                 let vol = (snapshot.volume - 5.0).clamp(0.0, valor_player::MAX_VOLUME);
                 command_sender(PlayerCommand::SetVolume { token: snapshot.token, volume: vol });
-                push_osd_island(state, "vol", &format!("Volume {:.0}%", vol));
+                push_osd(state, &format!("Volume {:.0}%", vol));
             }
             if i.key_pressed(Key::F) {
                 state.is_fullscreen = !state.is_fullscreen;
                 action.toggle_fullscreen = Some(state.is_fullscreen);
-                push_osd_island(state, "info", if state.is_fullscreen { "Fullscreen" } else { "Windowed" });
             }
             if i.key_pressed(Key::M) {
                 let next_mute = !snapshot.muted;
                 command_sender(PlayerCommand::SetMute { token: snapshot.token, muted: next_mute });
-                push_osd_island(state, "vol", if next_mute { "Muted" } else { "Audio Unmuted" });
+                push_osd(state, if next_mute { "Muted" } else { "Audio Unmuted" });
             }
             if i.key_pressed(Key::W) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
                 just_locked = true;
             }
             if i.key_pressed(Key::V) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
                 let label = cycle_subtitle_track(snapshot, command_sender);
-                push_osd_island(state, "sub", &label);
+                push_osd(state, &label);
             }
             if i.key_pressed(Key::B) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
                 let label = cycle_audio_track(snapshot, command_sender);
-                push_osd_island(state, "audio", &label);
+                push_osd(state, &label);
             }
             if i.key_pressed(Key::C) && !i.modifiers.ctrl && !i.modifiers.alt && !i.modifiers.command {
                 let label = cycle_picture_fit_mode(state, snapshot, command_sender);
-                push_osd_island(state, "crop", &label);
+                push_osd(state, &label);
             }
             if i.key_pressed(Key::K) || (i.key_pressed(Key::B) && i.modifiers.ctrl) {
                 state.panel = if state.panel == Some(PlayerPanel::Bookmarks) { None } else { Some(PlayerPanel::Bookmarks) };
@@ -702,12 +867,12 @@ pub fn show_cnx_player(
             if i.key_pressed(Key::OpenBracket) {
                 let sp = (snapshot.speed - 0.25).clamp(0.5, 2.0);
                 command_sender(PlayerCommand::SetSpeed { token: snapshot.token, speed: sp });
-                push_osd_island(state, "speed", &format!("Speed {:.2}×", sp));
+                push_osd(state, &format!("Speed {:.2}×", sp));
             }
             if i.key_pressed(Key::CloseBracket) {
                 let sp = (snapshot.speed + 0.25).clamp(0.5, 2.0);
                 command_sender(PlayerCommand::SetSpeed { token: snapshot.token, speed: sp });
-                push_osd_island(state, "speed", &format!("Speed {:.2}×", sp));
+                push_osd(state, &format!("Speed {:.2}×", sp));
             }
             if i.key_pressed(Key::Backspace) || i.pointer.button_clicked(PointerButton::Extra1) {
                 action.leave = true;
@@ -871,18 +1036,18 @@ pub fn show_cnx_player(
             }
             if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
                 let frac = ((p.x - seek_left) / (seek_right - seek_left).max(1.0)).clamp(0.0, 1.0);
-                let target = f64::from(frac) * max_pos;
+                let target = snapshot.seek_target(f64::from(frac) * max_pos);
                 state.position_preview = Some(target);
-                push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(target, false), dur_str));
+                push_osd(state, &format!("{} / {}", fmt_time_hms(target, false), dur_str));
             }
         } else if seek_resp.clicked() {
             if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
                 let frac = ((p.x - seek_left) / (seek_right - seek_left).max(1.0)).clamp(0.0, 1.0);
-                let target = f64::from(frac) * max_pos;
+                let target = snapshot.seek_target(f64::from(frac) * max_pos);
                 state.is_seeking = false;
                 state.position_preview = None;
                 issue_smooth_seek(state, snapshot, target, command_sender);
-                push_osd_island(state, "info", &format!("{} / {}", fmt_time_hms(target, false), dur_str));
+                push_osd(state, &format!("{} / {}", fmt_time_hms(target, false), dur_str));
             }
         }
         if state.is_seeking && (seek_resp.drag_stopped() || !seek_resp.dragged()) {
@@ -894,10 +1059,12 @@ pub fn show_cnx_player(
         let frac = (cur_pos / max_pos).clamp(0.0, 1.0) as f32;
         let track_r = Rect::from_min_max(pos2(seek_left, seek_y - 2.0), pos2(seek_right, seek_y + 2.0));
         ui.painter().rect_filled(track_r, CornerRadius::same(2), TRACK_INACTIVE);
+        paint_cache_ranges(ui, track_r, snapshot, 1.0, CornerRadius::same(2));
         let thumb_x = (track_r.left() + track_r.width() * frac).clamp(track_r.left() + 4.0, track_r.right() - 4.0);
         if frac > 0.001 {
             ui.painter().rect_filled(Rect::from_min_max(track_r.min, pos2(thumb_x, track_r.bottom())), CornerRadius::same(2), theme_accent);
         }
+        paint_cached_back_edge(ui, track_r, thumb_x, snapshot, 1.0);
         if has_dur {
             for bm in &state.bookmarks {
                 let cat_l = bm.category.to_ascii_lowercase();
@@ -948,6 +1115,11 @@ pub fn show_cnx_player(
                     .map(|p| f64::from(((p.x - seek_left) / (seek_right - seek_left).max(1.0)).clamp(0.0, 1.0)) * max_pos)
                     .unwrap_or(cur_pos)
             };
+            if snapshot.seek_target(peek_pos) != peek_pos {
+                ui.painter().text(pos2(track_r.center().x, seek_y - 48.), Align2::CENTER_CENTER,
+                    "Seeking is limited to buffered video", font_outfit_medium(13.), TEXT_PRIMARY);
+            }
+            let peek_pos = snapshot.seek_target(peek_pos);
             let px = (track_r.left() + track_r.width() * (peek_pos / max_pos).clamp(0.0, 1.0) as f32)
                 .clamp(track_r.left() + 34.0, (track_r.right() - 34.0).max(track_r.left() + 34.0));
             let active_ch = snapshot
@@ -1036,13 +1208,13 @@ pub fn show_cnx_player(
                         let d = state.skip_secs.max(1.0);
                         crate::player_ui::issue_skip_rel(state, snapshot, -d, command_sender);
                         let new_pos = (snapshot.position_secs - d).max(0.0);
-                        push_osd_island(state, "info", &format!("-{:.0}s  ·  {} / {}", d, fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
+                        push_osd(state, &format!("-{:.0}s  ·  {} / {}", d, fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
                     }
                     2 => {
                         let d = state.skip_secs.max(1.0);
                         crate::player_ui::issue_skip_rel(state, snapshot, d, command_sender);
                         let new_pos = (snapshot.position_secs + d).min(snapshot.duration_secs.max(0.0));
-                        push_osd_island(state, "info", &format!("+{:.0}s  ·  {} / {}", d, fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
+                        push_osd(state, &format!("+{:.0}s  ·  {} / {}", d, fmt_time_hms(new_pos, false), fmt_time_hms(snapshot.duration_secs, false)));
                     }
                     3 => command_sender(PlayerCommand::Next { token: snapshot.token }),
                     4 => {
@@ -2595,10 +2767,8 @@ fn segment_marker_color(cat_lower: &str, theme_accent: Color32) -> Color32 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn push_osd_island(state: &mut PlayerUiState, kind: &str, text: &str) {
-    state.osd_island = Some((
-        kind.to_string(),
+fn push_osd(state: &mut PlayerUiState, text: &str) {
+    state.osd_message = Some((
         text.to_string(),
         Instant::now() + Duration::from_secs_f32(2.6),
     ));
@@ -2800,7 +2970,6 @@ fn handle_cnx_segment_skip(
                 action.skips_delta = action.skips_delta.saturating_add(1);
                 if terminal && snapshot.queue_index + 1 < snapshot.queue.len() {
                     command_sender(PlayerCommand::Next { token: snapshot.token });
-                    push_osd_island(state, "next", "Playing next…");
                 } else {
                     crate::player_ui::issue_skip(state, snapshot, target, true, command_sender);
                 }
@@ -2859,56 +3028,17 @@ fn handle_cnx_segment_skip(
     }
 
     if !prompt_rendered {
-        let mut active_msg: Option<(CnxIcon, String)> = None;
-        if let Some((ref kind, ref msg, expires)) = state.osd_island {
-            if Instant::now() < expires {
-                let ico = match kind.as_str() {
-                    "play" => CnxIcon::PlayFilled,
-                    "pause" => CnxIcon::PauseFilled,
-                    "vol" => if snapshot.muted { CnxIcon::Mute } else { CnxIcon::Volume },
-                    "speed" => CnxIcon::SpeedGauge,
-                    "sub" => CnxIcon::Captions,
-                    "audio" => CnxIcon::Volume,
-                    "crop" => CnxIcon::VideoTab,
-                    "skip" | "next" => CnxIcon::Next,
-                    _ => CnxIcon::InfoTab,
-                };
-                active_msg = Some((ico, msg.clone()));
-                ui.ctx().request_repaint_after(Duration::from_millis(80));
-            } else {
-                state.osd_island = None;
-            }
-        } else if let Some((ref msg, ts)) = state.skip_toast {
-            if ts.elapsed().as_secs_f32() < 2.6 {
-                active_msg = Some((CnxIcon::Next, msg.clone()));
-            }
-        }
-
-        if let Some((ico, msg)) = active_msg {
-            let island_y = (win_rect.top() + 56.0).min(win_rect.bottom() - 40.0);
-            egui::Area::new(Id::new("cnx_dynamic_island_osd"))
+        let now = Instant::now();
+        state.osd_message.take_if(|(_, expires)| now >= *expires);
+        state.skip_toast.take_if(|(_, ts)| ts.elapsed().as_secs_f32() >= 2.6);
+        if let Some((msg, _)) = state.osd_message.as_ref().or(state.skip_toast.as_ref()) {
+            ui.ctx().request_repaint_after(Duration::from_millis(80));
+            let offset = 56.0_f32.min(win_rect.height() - 40.0).max(0.0);
+            egui::Area::new(Id::new("cnx_player_notice"))
                 .order(Order::Foreground)
-                .anchor(Align2::CENTER_TOP, vec2(0.0, island_y - win_rect.top()))
+                .anchor(Align2::CENTER_TOP, vec2(0.0, offset))
                 .interactable(false)
-                .show(ui.ctx(), |ui| {
-                    egui::Frame::new()
-                        .fill(PILL_BG_SOLID)
-                        .stroke(Stroke::new(1.0, theme_accent))
-                        .corner_radius(CornerRadius::same(20))
-                        .inner_margin(egui::Margin::symmetric(14, 7))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                let (ir, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                                draw_cnx_icon(ui.painter(), ir, ico, theme_accent, 1.6);
-                                ui.label(
-                                    RichText::new(msg)
-                                        .font(font_outfit_semibold(12.5))
-                                        .color(Color32::WHITE),
-                                );
-                            });
-                        });
-                });
+                .show(ui.ctx(), |ui| crate::player_ui::player_notice(ui, msg, theme_accent));
         }
     }
 }
@@ -3550,5 +3680,48 @@ mod tests {
         let q = l.panel.expect("queue rect");
         assert_eq!(q.height(), l.video.height());
         assert_eq!(q.top(), l.video.top());
+    }
+
+    #[test]
+    fn netflix_backward_cache_tints_track_dark_red_with_nothing_underneath() {
+        let ctx = egui::Context::default();
+        let accent = Color32::from_rgb(0xE5, 0x09, 0x14); // Netflix red
+        let track = Rect::from_min_size(pos2(0.0, 100.0), vec2(1000.0, 4.0));
+        let played_x = 400.0;
+        let snapshot = PlayerSnapshot {
+            duration_secs: 1000.0,
+            position_secs: 400.0,
+            disk_ranges: vec![(200.0, 600.0)],
+            ram_ranges: vec![(320.0, 420.0)],
+            ..PlayerSnapshot::default()
+        };
+
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_cached_back_tint(ui, track, played_x, &snapshot, accent, 1.0);
+        });
+        output.textures_delta.clear();
+        let rects: Vec<(Rect, Color32)> = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                Shape::Rect(r) => Some((r.rect, r.fill)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(rects.len(), 2, "expected disk + ram backward tint rects");
+        for (rect, fill) in &rects {
+            // Strictly inside the played segment and exact track height — nothing below track.bottom().
+            assert!(rect.top() >= track.top() && rect.bottom() <= track.bottom());
+            assert!(rect.left() >= track.left() && rect.right() <= played_x);
+            // Dark red tint (strictly darker than Netflix red, never white/grey).
+            assert!(fill.r() > 0 && fill.r() < accent.r());
+            assert!(fill.g() <= accent.g() && fill.b() <= accent.b());
+            assert!(fill.r() > fill.g() * 4 && fill.r() > fill.b() * 4);
+        }
+        assert_eq!(rects[0].0, Rect::from_min_max(pos2(200.0, 100.0), pos2(400.0, 104.0)));
+        assert_eq!(rects[0].1, Color32::from_rgb(128, 5, 11)); // #80050B disk dark red
+        assert_eq!(rects[1].0, Rect::from_min_max(pos2(320.0, 100.0), pos2(400.0, 104.0)));
+        assert_eq!(rects[1].1, Color32::from_rgb(92, 4, 8)); // #5C0408 RAM deeper dark red
     }
 }

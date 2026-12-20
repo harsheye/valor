@@ -72,6 +72,17 @@ pub struct HistoryItem {
     pub episode_title: Option<String>,
 }
 
+impl HistoryItem {
+    // Rows can outlive the library snapshot when a file is deleted externally.
+    pub fn playback_unavailable(&self) -> Option<&'static str> {
+        if valor_core::network_history::is_network(&self.fingerprint) {
+            self.file_path.as_os_str().is_empty().then_some("Temporary")
+        } else {
+            (!self.file_path.is_file()).then_some("Missing")
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DayGroup {
     pub date: NaiveDate,
@@ -446,11 +457,6 @@ pub fn build_history_snapshot(
 
     active_sessions.sort_by_key(|s| std::cmp::Reverse((s.end_time, s.start_time)));
 
-    let mut item_by_title: HashMap<String, &MediaItem> = HashMap::with_capacity(items.len());
-    for it in items {
-        item_by_title.entry(it.title.to_lowercase()).or_insert(it);
-    }
-
     let find_tmdb = |title: &str| -> Option<&TmdbSeriesInfo> {
         let key = crate::shell_state::ShellState::tmdb_cache_key(title);
         if let Some(info) = tmdb_cache.get(title) {
@@ -551,13 +557,9 @@ pub fn build_history_snapshot(
 
     for (idx, s) in active_sessions.iter().enumerate() {
         let day = s.start_time.with_timezone(&Local).date_naive();
-        let media = item_by_fp
-            .get(s.fingerprint.as_str())
-            .copied()
-            .or_else(|| {
-                let (t, _) = parse_title_and_episode(&s.item_title, None);
-                item_by_title.get(&t.to_lowercase()).copied()
-            });
+        let network = valor_core::network_history::is_network(&s.fingerprint);
+        // A title alone cannot identify a deleted episode or a replacement file.
+        let media = if network { None } else { item_by_fp.get(s.fingerprint.as_str()).copied() };
         let (title, episode) = parse_title_and_episode(&s.item_title, media);
         let watched = session_watch_secs(s);
 
@@ -607,10 +609,12 @@ pub fn build_history_snapshot(
             continue;
         }
 
-        let file_path = media
-            .map(|m| PathBuf::from(&m.file_path))
-            .unwrap_or_default();
-        let parent_folder_str = if file_path.as_os_str().is_empty() {
+        let file_path = if network && valor_core::network_history::reusable(&s.fingerprint) {
+            PathBuf::from(&s.fingerprint)
+        } else {
+            media.filter(|m| !m.is_missing).map(|m| PathBuf::from(&m.file_path)).unwrap_or_default()
+        };
+        let parent_folder_str = if network || file_path.as_os_str().is_empty() {
             String::new()
         } else {
             parent_folder(&file_path).to_string_lossy().to_string()
@@ -666,9 +670,11 @@ pub fn build_history_snapshot(
         let audio_codec = media
             .and_then(|m| m.audio_codec.clone())
             .filter(|c| !c.trim().is_empty());
-        let source_label = media
-            .map(|m| format_source_label(&m.file_path, width, height))
-            .unwrap_or_default();
+        let source_label = if network {
+            "Network".to_owned()
+        } else {
+            media.map(|m| format_source_label(&m.file_path, width, height)).unwrap_or_default()
+        };
         let has_series = series_key
             .as_deref()
             .map(|k| fingerprint_series.contains(k))
@@ -719,7 +725,7 @@ pub fn build_history_snapshot(
             None => classify_kind(&scratch, has_series, false, false),
         };
         let thumbnail_path = crate::media_pages::thumbnail_path(&s.fingerprint);
-        let marked_done = confirmed_marks.contains(&s.fingerprint) || progress >= 0.90;
+        let marked_done = (network && s.completed) || confirmed_marks.contains(&s.fingerprint) || progress >= 0.90;
         let matches_trakt = |id: &str| match season_number.zip(episode_number) {
             Some((season, episode)) => trakt_watched_keys.contains(&format!("episode:{id}:{season}:{episode}")),
             None => trakt_watched_keys.contains(id),
@@ -929,6 +935,33 @@ mod watch_time_tests {
             item_title: "Made in Korea S01E04".into(),
             start_time: now - Duration::seconds(elapsed), end_time: now,
             start_pos_secs: start, end_pos_secs: end, completed: false, stopped_early: true,
+        }
+    }
+
+    #[test]
+    fn deleted_file_keeps_history_but_disables_playback() {
+        let snapshot = build_history_snapshot(&[session(0., 45., 45)], &[], &HashMap::new(),
+            &HashSet::new(), &HashSet::new(), &HashSet::new(), Local::now().year(), false);
+        let mut item = snapshot.day_groups[0].items[0].clone();
+        assert_eq!(item.paused_at_secs, 45);
+        assert_eq!(item.playback_unavailable(), Some("Missing"));
+        item.file_path = std::env::current_exe().unwrap();
+        assert_eq!(item.playback_unavailable(), None);
+        item.file_path = item.file_path.join("missing.mkv");
+        assert_eq!(item.playback_unavailable(), Some("Missing"));
+    }
+
+    #[test]
+    fn network_history_restores_only_reusable_links() {
+        for url in ["https://example.org/video?id=42", "https://example.org/video?expires=20"] {
+            let mut stream = session(0., 45., 45);
+            stream.fingerprint = url.into();
+            let snapshot = build_history_snapshot(&[stream], &[], &HashMap::new(),
+                &HashSet::new(), &HashSet::new(), &HashSet::new(), Local::now().year(), false);
+            let item = &snapshot.day_groups[0].items[0];
+            assert_eq!(item.paused_at_secs, 45);
+            assert_eq!(item.file_path.to_str(), Some(if url.contains("expires") { "" } else { url }));
+            assert!(item.parent_folder_str.is_empty());
         }
     }
 

@@ -138,6 +138,8 @@ fn trigger_cinema_skip(
     } else {
         (base_pos + delta).max(0.0)
     };
+    if !controller.can_seek() { return; }
+    let target = controller.snapshot().seek_target(target);
     state.seek_hold = Some((target, Instant::now()));
     controller.skip_to(target, false);
 
@@ -261,22 +263,10 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 state.dismissed_next_ep_for_item = None;
                 state.dismissed_intro_for_item = None;
                 state.next_ep_countdown_started = None;
-                state.autoplay_triggered_for_item = None;
                 state.selected_episode = None;
                 state.selected_season = controller.series().map(|s| s.current_season);
             }
-            PlayerEvent::Ended => {
-                let dismissed = state.dismissed_next_ep_for_item.as_deref() == Some(&item_id_str);
-                let already = state.autoplay_triggered_for_item.as_deref() == Some(&item_id_str);
-                if !dismissed && !already {
-                    if let Some(next_ep) = controller.series().and_then(|s| s.next_episode.as_ref()) {
-                        let next_id = next_ep.id.clone();
-                        state.autoplay_triggered_for_item = Some(item_id_str.clone());
-                        begin_panel_close(&mut state);
-                        controller.play_item(&next_id);
-                    }
-                }
-            }
+            // The playback queue owns EOF, including repeat and exit behavior.
             _ => {}
         }
     }
@@ -384,7 +374,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             credits_trigger.is_some_and(|cs| controller.current_time >= cs)
         };
     let next_ep_dismissed = state.dismissed_next_ep_for_item.as_deref() == Some(&item_id_str);
-    let show_next_ep_auto = in_credits_window && next_ep_opt.is_some() && !next_ep_dismissed;
+    let show_next_ep_auto = controller.ui_state().auto_next && in_credits_window && next_ep_opt.is_some() && !next_ep_dismissed;
 
     let has_text_focus = ctx.egui_wants_keyboard_input();
     let mut jump_tenth: Option<f64> = None;
@@ -691,8 +681,8 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             controller.exit();
         }
 
-        // Cast lives at the top-right corner (mirroring Back at the
-        // top-left), not in the bottom control row.
+        // Cast and Zoom-to-fill live at the top-right corner (mirroring Back at
+        // the top-left), not in the bottom control row.
         {
             let cast_top_rect = Rect::from_center_size(
                 Pos2::new(
@@ -701,6 +691,36 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 ),
                 Vec2::splat(tk.top_back_glyph),
             );
+            let zoomed = controller.snapshot().zoom_to_fill;
+            let zoom_top_rect = Rect::from_center_size(
+                Pos2::new(
+                    cast_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
+                    cast_top_rect.center().y,
+                ),
+                Vec2::splat(tk.top_back_glyph),
+            );
+            let zoom_lbl = if zoomed { "Exit zoom to fill" } else { "Zoom to fill" };
+            let zoom_resp = accessible_button(ui, zoom_top_rect, Id::new("cinema_top_zoom_fill"), zoom_lbl, &tk)
+                .on_hover_text(zoom_lbl);
+            let zoom_col = if zoomed {
+                tk.accent
+            } else if zoom_resp.hovered() {
+                tk.text_primary
+            } else {
+                Color32::from_rgb(0xe8, 0xe8, 0xe8)
+            };
+            draw_icon(
+                ui.painter(),
+                zoom_top_rect.center(),
+                tk.top_back_glyph * 0.92,
+                tk.icon_stroke,
+                zoom_col,
+                if zoomed { CinemaIcon::ZoomFit } else { CinemaIcon::ZoomFill },
+            );
+            if zoom_resp.clicked() {
+                controller.toggle_zoom_to_fill();
+            }
+
             let glyph = crate::cast_ui::cast_toggle(ui, cast_top_rect, tk.top_back_glyph, cast_t);
             let cast_top_resp = accessible_button(ui, cast_top_rect, Id::new("cinema_top_cast"), "Cast to device", &tk);
             draw_icon(
@@ -1265,6 +1285,7 @@ fn render_seek_bar(
     );
     ui.painter().rect_filled(track_rect, CornerRadius::ZERO, tk.track_bg);
 
+    crate::cnx_player::paint_buffered_seek(ui, track_rect, controller.snapshot());
     let effective_time = state
         .seek_hold
         .filter(|(_, ts)| ts.elapsed() < Duration::from_millis(900))
@@ -1286,6 +1307,14 @@ fn render_seek_bar(
     }
 
     let handle_x = track_rect.left() + fill_w;
+    crate::cnx_player::paint_cached_back_tint(
+        ui,
+        track_rect,
+        handle_x,
+        controller.snapshot(),
+        tk.accent,
+        1.0,
+    );
     let dot_r = if hovering || state.is_dragging_seek {
         tk.seekbar_handle_r
     } else {
@@ -1308,7 +1337,12 @@ fn render_seek_bar(
 
     if let Some(pos) = resp.hover_pos() {
         let h_frac = ((pos.x - track_rect.left()) / track_rect.width().max(1.0)).clamp(0.0, 1.0) as f64;
-        let h_time = controller.duration * h_frac;
+        let requested = controller.duration * h_frac;
+        let h_time = controller.snapshot().seek_target(requested);
+        if h_time != requested {
+            ui.painter().text(Pos2::new(track_rect.center().x, bar_y - tk.px(66.)),
+                Align2::CENTER_CENTER, "Seeking is limited to buffered video", FontId::proportional(tk.px(20.)), tk.text_primary);
+        }
         state.seek_preview_time = Some(h_time);
         controller.ui_state_mut().scrub_hover_time = Some(h_time);
 
@@ -1352,7 +1386,7 @@ fn render_seek_bar(
                 state.is_dragging_seek = true;
             }
             if controller.duration > 0.0 {
-                let target = controller.duration * s_frac;
+                let target = controller.snapshot().seek_target(controller.duration * s_frac);
                 state.seek_hold = Some((target, Instant::now()));
                 if resp.clicked() {
                     controller.seek(target);

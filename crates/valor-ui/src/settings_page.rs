@@ -75,7 +75,7 @@ pub const SETTINGS_CATEGORIES: &[SettingsCategory] = &[
         id: "playback",
         title: "Playback",
         icon: "settings.playback",
-        description: "How videos start, continue and move to the next one.",
+        description: "Playback, automation, language and network media caching.",
     },
     SettingsCategory {
         id: "picture",
@@ -482,6 +482,7 @@ pub fn render_modal(
                                     stack_controls,
                                     icons,
                                     &mut shortcuts_open,
+                                    &mut slider_is_dragging,
                                 ),
                                 "picture" => render_picture_tab(
                                     ui,
@@ -1180,6 +1181,324 @@ fn playback_select(
     flat_select_row(ui, tokens, Id::new(("playback", label)), label, current, options)
 }
 
+fn cache_split_slider(
+    ui: &mut Ui,
+    tokens: &ShellTokens,
+    forward: &mut i32,
+    total: i32,
+    unit: &str,
+) -> bool {
+    let mut dragging = false;
+    let width = ui.available_width();
+    let (area, response) = ui.allocate_exact_size(vec2(width, 94.), Sense::hover());
+    let track = Rect::from_min_max(area.min + vec2(8., 32.), area.right_top() + vec2(-8., 66.));
+    let mut handle = ui
+        .interact(
+            track.expand2(vec2(8., 0.)),
+            response.id.with("split"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+    let initial = *forward;
+    if handle.clicked() || handle.dragged() {
+        if let Some(pos) = handle.interact_pointer_pos() {
+            let left = ((pos.x - track.left()) / track.width().max(1.) * 100.).round() as i32;
+            *forward = 100 - left.clamp(10, 90);
+            handle.request_focus();
+        }
+    }
+    if handle.has_focus() {
+        let step = ui.input(|i| if i.modifiers.shift { 5 } else { 1 });
+        let direction = ui.input(|i| {
+            i.key_pressed(Key::ArrowLeft) as i32 - i.key_pressed(Key::ArrowRight) as i32
+        });
+        *forward = (*forward + step * direction).clamp(10, 90);
+    }
+    dragging |= handle.dragged();
+    let mut backward = 100 - *forward;
+    let mut labels = ui.new_child(
+        egui::UiBuilder::new().max_rect(Rect::from_min_size(area.min, vec2(width, 30.))),
+    );
+    labels.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        ui.label(
+            RichText::new("Backward")
+                .size(13.)
+                .color(tokens.text_primary),
+        );
+        let left = ui.add(
+            egui::DragValue::new(&mut backward)
+                .range(10..=90)
+                .suffix("%"),
+        );
+        if left.changed() {
+            *forward = 100 - backward;
+        }
+        dragging |= left.dragged();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new("Forward")
+                    .size(13.)
+                    .color(tokens.text_primary),
+            );
+            dragging |= ui
+                .add(egui::DragValue::new(forward).range(10..=90).suffix("%"))
+                .dragged();
+        });
+    });
+    let backward = 100 - *forward;
+    if *forward != initial {
+        handle.mark_changed();
+    }
+    handle.widget_info(|| {
+        egui::WidgetInfo::slider(
+            ui.is_enabled(),
+            backward as f64,
+            "Backward cache percentage",
+        )
+    });
+    let p = ui.painter();
+    let y = track.center().y;
+    let x = track.left() + track.width() * backward as f32 / 100.;
+    let line = Stroke::new(7., tokens.text_secondary);
+    p.line_segment([pos2(track.left(), y), pos2(x, y)], line);
+    p.line_segment(
+        [pos2(x, y), pos2(track.right(), y)],
+        Stroke::new(7., tokens.accent),
+    );
+    p.circle_filled(
+        pos2(x, y),
+        if handle.hovered() || handle.dragged() {
+            9.
+        } else {
+            8.
+        },
+        Color32::WHITE,
+    );
+    p.circle_stroke(
+        pos2(x, y),
+        8.,
+        Stroke::new(if handle.has_focus() { 2. } else { 1. }, tokens.accent),
+    );
+    let ahead = (total * *forward + 50) / 100;
+    for (edge, align, amount) in [
+        (area.left(), Align2::LEFT_TOP, total - ahead),
+        (area.right(), Align2::RIGHT_TOP, ahead),
+    ] {
+        p.text(
+            pos2(edge, track.bottom()),
+            align,
+            format!("{amount} {unit}"),
+            FontId::proportional(13.),
+            tokens.text_secondary,
+        );
+    }
+    dragging
+}
+
+fn cache_panel(ui: &mut Ui, tokens: &ShellTokens, content: impl FnOnce(&mut Ui)) {
+    egui::Frame::new()
+        .fill(tokens.card_fill)
+        .stroke(Stroke::new(1., tokens.card_border))
+        .corner_radius(14)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing = vec2(8., 6.);
+            ui.spacing_mut().interact_size.y = 24.;
+            ui.visuals_mut().selection.bg_fill = tokens.accent;
+            ui.visuals_mut().widgets.inactive.bg_fill = tokens.field_fill;
+            ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1., tokens.field_border);
+            content(ui);
+        });
+}
+
+fn cache_capacity(
+    ui: &mut Ui,
+    tokens: &ShellTokens,
+    label: &str,
+    value: &mut i32,
+    range: RangeInclusive<i32>,
+    suffix: &str,
+) -> bool {
+    let mut dragging = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(13.).color(tokens.text_secondary));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            dragging = ui
+                .add(
+                    egui::DragValue::new(value)
+                        .range(range.clone())
+                        .suffix(suffix),
+                )
+                .dragged();
+        });
+    });
+    ui.spacing_mut().slider_width = ui.available_width();
+    dragging
+        | ui.add(
+            egui::Slider::new(value, range)
+                .show_value(false)
+                .trailing_fill(true),
+        )
+        .dragged()
+}
+
+fn network_cache_controls(
+    ui: &mut Ui,
+    tokens: &ShellTokens,
+    cache: &mut valor_core::settings::NetworkCache,
+    dragging: &mut bool,
+) {
+    *cache = cache.normalized();
+    group_heading(ui, "Network Media Handler", tokens);
+    ui.label(RichText::new("Drag the divider to balance rewind and playback ahead. Changes apply to the next stream.")
+        .size(13.).color(tokens.text_secondary));
+    ui.add_space(12.);
+    let mut buffer = |ui: &mut Ui, disk: bool| {
+        cache_panel(ui, tokens, |ui| {
+            ui.horizontal(|ui| {
+                let (badge, _) = ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(badge, 9, tokens.accent.gamma_multiply(0.14));
+                let stroke = Stroke::new(1.6, tokens.accent);
+                let c = badge.center();
+                if disk {
+                    p.rect_stroke(
+                        Rect::from_center_size(c, vec2(19., 14.)),
+                        3,
+                        stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                    p.line_segment([c + vec2(-9., 0.), c + vec2(9., 0.)], stroke);
+                    p.circle_filled(c + vec2(5., 3.), 1.2, tokens.accent);
+                } else {
+                    p.rect_stroke(badge.shrink(9.), 3, stroke, egui::StrokeKind::Inside);
+                    p.rect_filled(badge.shrink(13.), 1, tokens.accent);
+                    for i in [-4., 0., 4.] {
+                        for sign in [-1., 1.] {
+                            p.line_segment(
+                                [c + vec2(i, 7. * sign), c + vec2(i, 9. * sign)],
+                                stroke,
+                            );
+                            p.line_segment(
+                                [c + vec2(7. * sign, i), c + vec2(9. * sign, i)],
+                                stroke,
+                            );
+                        }
+                    }
+                }
+                let title = if disk { "Disk cache" } else { "RAM buffer" };
+                ui.label(
+                    RichText::new(title)
+                        .font(crate::cnx_theme::font_outfit_semibold(17.))
+                        .color(tokens.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if disk {
+                        toggle(
+                            ui,
+                            Id::new("network_disk_cache"),
+                            &mut cache.disk_enabled,
+                            "Use disk cache for remote files",
+                            tokens,
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("Always on")
+                                .size(12.)
+                                .color(tokens.text_secondary),
+                        );
+                    }
+                });
+            });
+            ui.add_space(4.);
+            ui.add_enabled_ui(!disk || cache.disk_enabled, |ui| {
+                let (total, ahead, range, unit) = if disk {
+                    (
+                        &mut cache.disk_mb,
+                        &mut cache.disk_forward_pct,
+                        64..=3000,
+                        "MB",
+                    )
+                } else {
+                    (
+                        &mut cache.ram_mib,
+                        &mut cache.ram_forward_pct,
+                        16..=1024,
+                        "MiB",
+                    )
+                };
+                *dragging |=
+                    cache_capacity(ui, tokens, "Capacity", total, range, &format!(" {unit}"));
+                ui.add_space(3.);
+                hairline(ui, tokens);
+                ui.add_space(5.);
+                *dragging |= cache_split_slider(ui, tokens, ahead, *total, unit);
+            });
+        });
+    };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 16.;
+        if ui.available_width() >= 640. {
+            ui.columns(2, |cols| {
+                buffer(&mut cols[0], false);
+                buffer(&mut cols[1], true);
+            });
+        } else {
+            buffer(ui, false);
+            ui.add_space(10.);
+            buffer(ui, true);
+        }
+    });
+    ui.add_space(10.);
+    cache_panel(ui, tokens, |ui| {
+        let note = if cache.retention_minutes == 0 {
+            "Delete cached files as soon as the player closes."
+        } else {
+            "The timer starts when the player closes, even if disk caching is off."
+        };
+        let description = |ui: &mut Ui| {
+            ui.label(
+                RichText::new("Disk cleanup")
+                    .font(crate::cnx_theme::font_outfit_semibold(16.))
+                    .color(tokens.text_primary),
+            );
+            ui.label(RichText::new(note).size(13.).color(tokens.text_secondary));
+        };
+        let mut timer = |ui: &mut Ui| {
+            *dragging |= cache_capacity(
+                ui,
+                tokens,
+                "Clear after closing",
+                &mut cache.retention_minutes,
+                0..=60,
+                " min",
+            );
+        };
+        if ui.available_width() >= 600. {
+            ui.spacing_mut().item_spacing.x = 48.;
+            ui.columns(2, |cols| {
+                description(&mut cols[0]);
+                timer(&mut cols[1]);
+            });
+        } else {
+            description(ui);
+            timer(ui);
+        }
+    });
+    ui.add_space(10.);
+    ui.label(
+        RichText::new("Click a value to edit it. The RAM limit excludes decoding and rendering.")
+            .size(12.5)
+            .color(tokens.text_secondary),
+    );
+    ui.add_space(6.);
+    if outline_icon_button(ui, tokens, None, None, "Reset cache settings", 176.).clicked() {
+        *cache = Default::default();
+    }
+}
+
 fn render_playback_tab(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -1187,6 +1506,7 @@ fn render_playback_tab(
     _stack_controls: bool,
     icons: &IconRegistry,
     shortcuts_open: &mut bool,
+    slider_is_dragging: &mut bool,
 ) {
     let settings = &mut state.settings;
     two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
@@ -1238,7 +1558,6 @@ fn render_playback_tab(
                 &mut next_ep,
             ) {
                 settings.auto_next = next_ep;
-                settings.end_of_collection_action = if next_ep { "home" } else { "stay" }.into();
             }
             hairline(ui, tokens);
 
@@ -1305,12 +1624,12 @@ fn render_playback_tab(
             let w = ui.available_width();
             ui.allocate_ui_with_layout(vec2(w, 52.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.label(
-                    RichText::new("When a video ends")
+                    RichText::new("When the queue ends")
                         .size(14.5)
                         .color(tokens.text_primary),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let keys = ["home", "replay", "stay"];
+                    let keys = ["home", "replay", "stay_open"];
                     let mut idx = keys
                         .iter()
                         .position(|k| *k == settings.end_of_collection_action)
@@ -1318,12 +1637,11 @@ fn render_playback_tab(
                     if segmented_control(
                         ui,
                         Id::new("set_when_ends"),
-                        &["Play next", "Repeat", "Stop"],
+                        &["Exit player", "Repeat", "Stay"],
                         &mut idx,
                         tokens,
                     ) {
                         settings.end_of_collection_action = keys[idx].to_string();
-                        settings.auto_next = keys[idx] == "home";
                     }
                 });
             });
@@ -1360,6 +1678,10 @@ fn render_playback_tab(
             });
         }
     });
+    ui.add_space(14.);
+    hairline(ui, tokens);
+    ui.add_space(14.);
+    network_cache_controls(ui, tokens, &mut settings.network_cache, slider_is_dragging);
 }
 
 // ---------------------------------------------------------------------------
@@ -4833,6 +5155,40 @@ mod tests {
     }
 
     #[test]
+    fn dragging_cache_divider_splits_and_limits_both_sides() {
+        use egui::Event;
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("cnx");
+        let mut forward = 50;
+        let mut frame = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(416., 250.))),
+                events,
+                ..Default::default()
+            };
+            let mut dragging = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                dragging = cache_split_slider(ui, &tokens, &mut forward, 1000, "MB");
+            });
+            out.textures_delta.clear();
+            (forward, dragging)
+        };
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![]);
+        let start = pos2(208., 49.);
+        frame(vec![Event::PointerMoved(start), button(start, true)]);
+        for (x, expected) in [(108., 75), (308., 25), (8., 90), (408., 10)] {
+            assert_eq!(frame(vec![Event::PointerMoved(pos2(x, 49.))]), (expected, true));
+        }
+        assert_eq!(frame(vec![button(pos2(408., 49.), false)]), (10, false));
+    }
+
+    #[test]
     fn headless_settings_modal_renders_all_tabs_and_sizes() {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::from_skin_id("cnx");
@@ -4841,6 +5197,7 @@ mod tests {
         for (w, h, zoom, tab) in [
             (1280.0, 800.0, 1.0, 0),
             (560.0, 660.0, 1.0, 0),
+            (560.0, 660.0, 1.0, 1),
             (820.0, 700.0, 1.0, 1),
             (1280.0, 800.0, 1.2, 2),
             (1280.0, 800.0, 1.0, 3),

@@ -364,9 +364,51 @@ impl MusicEq {
     pub const HZ: [u32; 10] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkCache {
+    pub disk_enabled: bool,
+    pub disk_mb: i32,
+    pub disk_forward_pct: i32,
+    pub ram_mib: i32,
+    pub ram_forward_pct: i32,
+    pub retention_minutes: i32,
+}
+
+impl Default for NetworkCache {
+    fn default() -> Self {
+        Self {
+            disk_enabled: true,
+            disk_mb: 3000,
+            disk_forward_pct: 50,
+            ram_mib: 40,
+            ram_forward_pct: 80,
+            retention_minutes: 5,
+        }
+    }
+}
+
+impl NetworkCache {
+    pub fn normalized(mut self) -> Self {
+        self.disk_mb = self.disk_mb.clamp(64, 3000);
+        self.ram_mib = self.ram_mib.clamp(16, 1024);
+        self.disk_forward_pct = self.disk_forward_pct.clamp(10, 90);
+        self.ram_forward_pct = self.ram_forward_pct.clamp(10, 90);
+        self.retention_minutes = self.retention_minutes.clamp(0, 60);
+        self
+    }
+
+    pub fn ram_split(self) -> (i32, i32) {
+        let c = self.normalized();
+        let ahead = (c.ram_mib * c.ram_forward_pct + 50) / 100;
+        (ahead, c.ram_mib - ahead)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub network_cache: NetworkCache,
     pub music_eq: MusicEq,
     pub version: u32,
 
@@ -485,6 +527,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            network_cache: NetworkCache::default(),
             version: 1,
             volume: 1.0,
             is_muted: false,
@@ -606,6 +649,21 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::Settings;
+
+    #[test]
+    fn network_cache_defaults_limits_and_roundtrip() {
+        let mut s: Settings = toml::from_str("version = 1").unwrap();
+        assert_eq!(s.network_cache.ram_split(), (32, 8));
+        s.network_cache.disk_enabled = false;
+        s.network_cache.ram_mib = 256;
+        s.network_cache.ram_forward_pct = 25;
+        s.network_cache.retention_minutes = 0;
+        let loaded: Settings = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(loaded.network_cache, s.network_cache);
+        assert_eq!(loaded.network_cache.ram_split(), (64, 192));
+        s.network_cache.disk_mb = i32::MAX;
+        assert_eq!(s.network_cache.normalized().disk_mb, 3000);
+    }
 
     #[test]
     fn integrations_settings_default_and_roundtrip_toml() {

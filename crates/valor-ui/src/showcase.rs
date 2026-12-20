@@ -353,7 +353,7 @@ pub fn lane(
     let (_, row) = ui.allocate_space(vec2(ui.available_width(), h + 18.));
     for (col, index) in range.enumerate() {
         let Entry(m, key, title, start, dur) = entries[index];
-        let start = if start > 0. && crate::video_grid::local_clip(m, state) { 0. } else { start };
+        let start = if start > 0. && !state.network_tiles.contains_key(&m.fingerprint) && crate::video_grid::local_clip(m, state) { 0. } else { start };
         let r = Rect::from_min_size(row.min + vec2(col as f32 * (w + 16.), 0.), vec2(w, h));
         let resp = ui
             .interact(r, id.with(("lane_tile",index)), Sense::click())
@@ -744,9 +744,11 @@ pub fn previews(
         let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(ratio.min(1.), ratio.recip().min(1.)));
         painter.add(shape.with_texture(tex.id(), uv));
     }
-    let logo = crate::title_art::logo(ui.ctx(), state, cache, info);
     let new = if episode_card { None } else { arrival(state, item, key) };
-    crate::title_art::paint(&painter, image, still.as_ref(), logo.as_ref(), "", if new.is_some() {image.height()*0.18} else {0.});
+    if !episode_card {
+        let logo = crate::title_art::logo(ui.ctx(), state, cache, info);
+        crate::title_art::paint(&painter, image, still.as_ref(), logo.as_ref(), "", if new.is_some() {image.height()*0.18} else {0.});
+    }
     if let Some(ep) = new {
         let badge = episode_badge(&painter,image,ep);
         if want && hit.clicked() && hit.interact_pointer_pos().is_some_and(|pos|badge.contains(pos)) {

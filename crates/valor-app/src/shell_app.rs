@@ -4,6 +4,7 @@ mod arrivals;
 mod file_ops;
 mod permissions;
 mod segments;
+mod network_titles;
 mod mounts;
 pub(crate) mod offline;
 mod clipboard;
@@ -185,6 +186,9 @@ pub struct ValorShellApp {
     remote_name_tx: Sender<(String, Option<String>)>,
     remote_name_rx: Receiver<(String, Option<String>)>,
     remote_name_cache: HashMap<String, Option<String>>,
+    /// In-memory map from `temporary-stream:<hash>` to its live URL for the
+    /// current session only (never persisted to SQLite).
+    remote_stream_urls: HashMap<String, String>,
     clipboard_check: Option<Receiver<clipboard::Result>>,
     clipboard_error: Option<&'static str>,
     /// Media name while a magnet is resolving (metadata + first pieces).
@@ -251,7 +255,7 @@ impl valor_ui::hero_preview::HeroPreviewSource for AppHeroPreviewSource<'_> {
         if !self.gate.update(ui, rect, path) { return None; }
         self.request = Some((path.to_owned(), start));
         let bridge = self.bridge.clone();
-        Some(video_surface(rect, self.error.clone(), None, self.radius, None, false,
+        Some(video_surface(rect, self.error.clone(), None, self.radius, false,
             move |fbo, w, h, _| bridge.render_frame(fbo, w, h)))
     }
 }
@@ -292,7 +296,6 @@ fn video_surface(
     callback_error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     token: Option<u64>,
     radius: f32,
-    destination: Option<egui::Rect>,
     fit_height: bool,
     render: impl Fn(i32, i32, i32, bool) -> Result<bool, String> + Send + Sync + 'static,
 ) -> egui::Shape {
@@ -448,14 +451,7 @@ fn video_surface(
                         gl.blit_framebuffer(x,y,w-x,end,left+x,bottom+y,left+w-x,bottom+end,
                             glow::COLOR_BUFFER_BIT,glow::NEAREST);
                     };
-                    // Keep the mpv FBO at its final resolution throughout the expansion.
-                    if let Some(target) = destination {
-                        let px = |v: f32| (v * info.pixels_per_point).round() as i32;
-                        gl.blit_framebuffer(0, 0, w, h,
-                            left + px(target.left() - rect.left()), bottom + px(rect.bottom() - target.bottom()),
-                            left + px(target.right() - rect.left()), bottom + px(rect.bottom() - target.top()),
-                            glow::COLOR_BUFFER_BIT, glow::LINEAR);
-                    } else if padding > 0 {
+                    if padding > 0 {
                         let side = (w as f64 * padding as f64 / h as f64).round() as i32;
                         gl.blit_framebuffer(side, padding, w-side, h-padding, left, bottom, left+w, bottom+h,
                             glow::COLOR_BUFFER_BIT, glow::LINEAR);
@@ -639,7 +635,7 @@ impl ValorShellApp {
         let mut items = db.get_all_items().unwrap_or_default();
         items.retain(|i| !i.is_missing && std::path::Path::new(&i.file_path).exists());
         let history = db.get_history(50).unwrap_or_default();
-        let sessions = db.get_watch_sessions(50).unwrap_or_default();
+        let sessions = db.get_watch_sessions(i64::MAX as usize).unwrap_or_default();
         let positions = db.get_all_playback_positions().unwrap_or_default();
         let folder_records = db.get_folders().unwrap_or_default();
         let folders: Vec<PathBuf> = folder_records
@@ -747,6 +743,7 @@ impl ValorShellApp {
             remote_name_tx,
             remote_name_rx,
             remote_name_cache: HashMap::new(),
+            remote_stream_urls: HashMap::new(),
             clipboard_check: None,
             clipboard_error: None,
             resolving_magnet: None,
@@ -803,18 +800,36 @@ impl ValorShellApp {
         app.sync_rx = sync_rx;
         let _ = app.player.ensure_render_context();
         spawn_background_thumbnailer(&app.items, &app.state.excluded_paths, app.state.video_metadata.clone());
-        for item in &app.items {
-            let key = format!("tmdb-details/{}", item.fingerprint);
+        app.rebuild_network_tiles();
+        let detail_keys: Vec<String> = app
+            .items
+            .iter()
+            .map(|i| i.fingerprint.clone())
+            .chain(app.state.network_tiles.keys().cloned())
+            .chain(
+                app.sessions
+                    .iter()
+                    .filter(|s| valor_core::network_history::is_network(&s.fingerprint))
+                    .map(|s| s.fingerprint.clone()),
+            )
+            .collect();
+        for fp in detail_keys {
+            if app.state.tmdb_library_details.contains_key(&fp) {
+                continue;
+            }
+            let key = format!("tmdb-details/{fp}");
             if let Ok(Some(raw)) = app.db.get_kv(&key) {
                 if let Ok(info) = serde_json::from_str(&raw) {
-                    app.state.tmdb_library_details.insert(item.fingerprint.clone(), info);
+                    app.state.tmdb_library_details.insert(fp, info);
                 }
             }
         }
+        app.rebuild_network_tiles();
         app.link_library_episodes();
         app.state.discovered_media = arrivals::pending(&app.db, &app.items);
         app.last_token_setting = app.state.settings.tmdb_api_key.clone();
-        app.refresh_matches(app.items.clone());
+        app.refresh_matches(app.state.network_tiles.values().cloned().chain(app.items.iter().cloned()).collect());
+        app.player.set_network_cache(app.state.settings.network_cache);
         app.sound.restore(&app.player, &mut app.player_ui, &app.state.settings);
         app
     }
@@ -833,9 +848,9 @@ impl ValorShellApp {
             app.state.selected_folder = None;
         } else if !launch_paths.is_empty() {
             let _ = app.player.send(PlayerCommand::Open {
+                start_position_secs: app.resume_secs_for(&launch_paths[0]),
                 paths: app.expand_single(launch_paths),
                 start_index: 0,
-                start_position_secs: 0.0,
                 origin: valor_player::OpenOrigin::default(),
                 server_started: false,
             });
@@ -873,7 +888,7 @@ impl ValorShellApp {
     /// (folder watcher + share server) when hiding to the tray.
     fn stop_foreground_activities(&mut self, ctx: &egui::Context) {
         let snap = self.player.snapshot().read().clone();
-        if let Some(path) = snap.path.as_deref() {
+        if let Some(path) = snap.path.as_deref().filter(|_| !matches!(snap.state, PlaybackState::Loading | PlaybackState::Error) && !snap.retry_in_progress) {
             self.save_playback_session(path, snap.position_secs, snap.duration_secs);
         }
         if snap.state != PlaybackState::Idle || snap.path.is_some() {
@@ -1071,9 +1086,9 @@ impl ValorShellApp {
                     .unwrap_or_else(|| "Media".to_string()),
             );
             if let Err(error) = self.player.send(PlayerCommand::Open {
+                start_position_secs: self.resume_secs_for(&paths[0]),
                 paths: self.expand_single(paths),
                 start_index: 0,
-                start_position_secs: 0.0,
                 origin: valor_player::OpenOrigin::default(),
                 server_started: false,
             }) {
@@ -1086,7 +1101,7 @@ impl ValorShellApp {
     fn leave_video(&mut self, ctx: &egui::Context, snapshot: &valor_player::PlayerSnapshot) {
         let waiting = matches!(
             snapshot.state,
-            PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking
+            PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking | PlaybackState::Error
         );
         self.opening_media = None;
         self.opening_token = self.opening_token.wrapping_add(1);
@@ -1318,7 +1333,7 @@ impl ValorShellApp {
                     .map(|sess| {
                         serde_json::json!({
                             "title": sess.item_title,
-                            "fingerprint": sess.fingerprint,
+                            "fingerprint": (!valor_core::network_history::is_network(&sess.fingerprint)).then_some(&sess.fingerprint),
                             "date": sess.start_time.with_timezone(&chrono::Local).format("%Y-%m-%dT%H:%M:%S").to_string(),
                             "watched_secs": (sess.end_pos_secs - sess.start_pos_secs).abs(),
                             "paused_at_secs": sess.end_pos_secs,
@@ -1383,9 +1398,9 @@ impl ValorShellApp {
             if !r.fingerprint.is_empty() {
                 return Some(r.fingerprint.clone());
             }
-            return Some(r.stream_url.clone());
+            return Some(valor_core::network_history::key(&r.stream_url));
         }
-        None
+        valor_player::is_network_source(path).then(|| valor_core::network_history::key(&path_str))
     }
 
     fn is_local_clip(&self, path: &std::path::Path) -> bool {
@@ -1681,10 +1696,12 @@ impl ValorShellApp {
         let fingerprint = self
             .fingerprint_for_path(path)
             .unwrap_or_else(|| path.to_string_lossy().to_string());
-        let is_remote = path
-            .to_string_lossy()
-            .starts_with("http://")
-            || path.to_string_lossy().starts_with("https://");
+        let is_remote = valor_player::is_network_source(path);
+        // A failed open has no timeline. Never replace the last real checkpoint
+        // with the loading snapshot when the window closes or Retry is pressed.
+        if is_remote && duration_secs <= 0. && position_secs <= 0. {
+            return;
+        }
         let mut title = path
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -1722,6 +1739,21 @@ impl ValorShellApp {
             .find(|r| !r.fingerprint.is_empty() && r.fingerprint == fingerprint)
         {
             title = r.title.clone();
+        } else {
+            let actual_url = path.to_string_lossy();
+            if is_remote && !valor_core::network_history::reusable(&fingerprint) {
+                self.remote_stream_urls
+                    .insert(fingerprint.clone(), actual_url.to_string());
+            }
+            title = self
+                .resolved_network_title(&fingerprint, Some(actual_url.as_ref()))
+                .unwrap_or_else(|| {
+                    if valor_core::network_history::reusable(&fingerprint) {
+                        "Network media".into()
+                    } else {
+                        "Temporary stream".into()
+                    }
+                });
         }
         // Raw stream URLs make terrible titles/history labels.
         if title.contains("/api/valor/stream/") {
@@ -1772,7 +1804,7 @@ impl ValorShellApp {
                 // Existing positions can change the series target without changing the map length.
                 self.state.bump_data_revision();
                 self.sessions.insert(0, session);
-                self.sessions.truncate(50);
+                if is_remote { self.rebuild_network_tiles(); }
                 self.history = self.db.get_history(50).unwrap_or_default();
             }
             Err(error) => tracing::error!("Could not save playback progress: {error}"),
@@ -1845,8 +1877,9 @@ impl ValorShellApp {
     fn refresh_library_data(&mut self) {
         self.refresh_scanned_items();
         self.history = self.db.get_history(50).unwrap_or_default();
-        self.sessions = self.db.get_watch_sessions(50).unwrap_or_default();
+        self.sessions = self.db.get_watch_sessions(i64::MAX as usize).unwrap_or_default();
         self.positions = self.db.get_all_playback_positions().unwrap_or_default();
+        self.rebuild_network_tiles();
         self.state.playlists = self.db.get_all_collections().unwrap_or_default();
     }
 
@@ -2032,7 +2065,8 @@ impl ValorShellApp {
                         continue;
                     }
                     let _ = self.player.send(PlayerCommand::Open {
-                        paths: self.expand_single(paths), start_index: 0, start_position_secs: 0.,
+                        start_position_secs: self.resume_secs_for(&paths[0]),
+                        paths: self.expand_single(paths), start_index: 0,
                         origin: valor_player::OpenOrigin::default(), server_started: false,
                     });
                 }
@@ -2536,6 +2570,7 @@ impl eframe::App for ValorShellApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.quit_requested { return; }
+        self.player.set_network_cache(self.state.settings.network_cache);
         self.sound.update(ui.ctx(), &self.player, &self.state.settings);
         self.handle_media_input(ui.ctx());
         ui.ctx().all_styles_mut(|s| {
@@ -2735,12 +2770,15 @@ impl eframe::App for ValorShellApp {
         while let Ok((fp, tmdb_id, genres, vote, details)) = self.telemetry_rx.try_recv() {
             if self.state.tmdb_library_details.get(&fp).is_some_and(|old| old.tmdb_id == tmdb_id && old.fetched_at > details.fetched_at) { continue; }
             if self.state.media_telemetry.get(&fp).and_then(|t| t.tmdb_id).is_some_and(|id| id != tmdb_id) { continue; }
+            let _ = self.db.update_media_tmdb(&fp, tmdb_id, &genres, vote);
             if let Ok(raw) = serde_json::to_string(&details) {
                 let _ = self.db.set_kv(&format!("tmdb-details/{fp}"), &raw);
             }
             self.state.tmdb_library_details.insert(fp.clone(), details.clone());
+            if valor_core::network_history::is_network(&fp) {
+                self.rebuild_network_tiles();
+            }
             self.state.bump_data_revision();
-            let _ = self.db.update_media_tmdb(&fp, tmdb_id, &genres, vote);
             let entry = self.state.media_telemetry.entry(fp.clone()).or_insert_with(|| valor_core::models::MediaTelemetry {
                 fingerprint: fp.clone(),
                 ..Default::default()
@@ -2969,7 +3007,7 @@ impl eframe::App for ValorShellApp {
             self.state.tmdb_attempted_at.clear();
             self.state.bump_data_revision();
             if !self.tmdb_token.is_empty() {
-                self.refresh_matches(self.items.clone());
+                self.refresh_matches(self.state.network_tiles.values().cloned().chain(self.items.iter().cloned()).collect());
             }
         }
 
@@ -3117,10 +3155,19 @@ impl eframe::App for ValorShellApp {
                 } => {
                     self.save_playback_session(&path, position_secs, duration_secs);
                 }
-                PlayerEvent::EndOfQueue { .. } => {
+                PlayerEvent::EndOfQueue { token } => {
+                    let ended = self.player.snapshot().read().clone();
+                    if ended.token != token || ended.state != PlaybackState::Finished {
+                        continue;
+                    }
                     if self.state.quit_at_end_of_playlist {
                         self.request_quit(&ctx);
+                    } else if self.state.settings.end_of_collection_action == "replay" && !ended.queue.is_empty() {
+                        let _ = self.player.send(PlayerCommand::JumpToQueue { token, index: 0 });
+                    } else if self.state.settings.end_of_collection_action != "stay_open" {
+                        self.leave_video(&ctx, &ended);
                     }
+                    ctx.request_repaint();
                 }
                 PlayerEvent::Position { .. } => {}
                 PlayerEvent::StateChanged {
@@ -3152,7 +3199,8 @@ impl eframe::App for ValorShellApp {
         let watching = snapshot.state == PlaybackState::Playing ||
             (matches!(snapshot.state, PlaybackState::Seeking | PlaybackState::Buffering) &&
              self.playback_power.mode() == crate::power::WakeMode::DisplayAndSystem);
-        let expansion = valor_ui::motion::player(ui, snapshot.state != PlaybackState::Idle || self.opening_media.is_some(),
+        valor_ui::motion::player(ui, snapshot.state != PlaybackState::Idle || self.opening_media.is_some(),
+            matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Paused),
             self.state.settings_reduce_motion);
         self.music.tick(&ctx, snapshot.state != PlaybackState::Idle || self.opening_media.is_some());
         self.playback_power.update(watching || self.music.playing(), watching);
@@ -3267,7 +3315,30 @@ impl eframe::App for ValorShellApp {
                     .or_else(|| peer.map(|r| r.fingerprint.clone()).filter(|fp| !fp.is_empty()))
                     .unwrap_or_else(|| path.to_string_lossy().to_string())
             });
-            if fingerprint != self.player_ui.bookmark_fingerprint {
+            // A stream can acquire its first useful name only after demuxing.
+            let direct = peer.is_none() && fingerprint.as_deref().is_some_and(valor_core::network_history::is_network);
+            let mut named = false;
+            if direct && snapshot.state != PlaybackState::Loading {
+                let fp = fingerprint.as_ref().unwrap().clone();
+                let actual_url = snapshot.path.as_ref().map(|p| p.to_string_lossy().to_string());
+                if let Some(ref u) = actual_url {
+                    if !valor_core::network_history::reusable(&fp) {
+                        self.remote_stream_urls.insert(fp.clone(), u.clone());
+                    }
+                }
+                let src = actual_url.as_deref().unwrap_or(fp.as_str());
+                if self.remote_name_cache.get(&fp).and_then(|n| n.as_ref()).is_none() {
+                    let candidate = actual_url
+                        .as_deref()
+                        .and_then(|u| self.remote_name_cache.get(u).and_then(|n| n.as_deref()))
+                        .or(snapshot.title.as_deref());
+                    if let Some(name) = network_titles::title(src, candidate) {
+                        self.remote_name_cache.insert(fp.clone(), Some(name));
+                        named = network_titles::title(src, None).is_none();
+                    }
+                }
+            }
+            if named || fingerprint != self.player_ui.bookmark_fingerprint {
                 if let Some(ref fp) = fingerprint {
                     let _ = self.db.record_media_play(fp);
                     let entry = self.state.media_telemetry.entry(fp.clone()).or_insert_with(|| valor_core::models::MediaTelemetry {
@@ -3281,6 +3352,8 @@ impl eframe::App for ValorShellApp {
                 self.player_ui.active_tidb_synced = false;
                 self.player_ui.no_outro = false;
                 self.player_ui.skipped_segment_ids.clear();
+                self.player_ui.dismissed_segment_ids.clear();
+                self.player_ui.active_skip_prompt_started = None;
                 self.player_ui.skip_toast = None;
                 self.player_ui.bookmarks = fingerprint
                     .as_deref()
@@ -3306,10 +3379,24 @@ impl eframe::App for ValorShellApp {
                         introdb: self.state.settings.introdb_enabled,
                         theintrodb: self.state.settings.theintrodb_enabled,
                     };
-                    let name = peer.and_then(|p|p.file_name.as_deref())
-                        .or_else(||snapshot.path.as_ref()?.file_name()?.to_str()).unwrap_or_default();
-                    lookup.tags(name);
-                    let parsed = valor_library::parser::parse_media_filename(name);
+                    let actual_url = snapshot.path.as_ref().map(|p| p.to_string_lossy().to_string());
+                    let stream_title = direct
+                        .then(|| self.resolved_network_title(&fp, actual_url.as_deref()))
+                        .flatten();
+                    let name = if direct {
+                        stream_title.as_deref().unwrap_or_default()
+                    } else {
+                        peer.and_then(|p| p.file_name.as_deref())
+                            .or_else(|| snapshot.path.as_ref()?.file_name()?.to_str()).unwrap_or_default()
+                    };
+                    let rematched = self.db.get_kv(&format!("rematched/{fp}")).ok().flatten().is_some();
+                    if !rematched {
+                        lookup.tags(name);
+                    } else if details.is_some_and(|d| Some(d.tmdb_id) != lookup.tmdb) {
+                        lookup.imdb = None;
+                        lookup.rating = None;
+                    }
+                    let parsed = if direct { network_titles::parse(name) } else { valor_library::parser::parse_media_filename(name) };
                     let allow = |id: &str| (!id.starts_with("tidb-") || lookup.theintrodb)
                         && (!id.starts_with("introdb-") || lookup.introdb);
                     self.player_ui.bookmarks.retain(|b| allow(&b.id));
@@ -3326,11 +3413,25 @@ impl eframe::App for ValorShellApp {
                     let episode = local.as_ref().and_then(|m|m.episode).or_else(||matched_item?.episode_number).or_else(|| peer?.episode_number).or(parsed.episode);
                     let duration_secs = if snapshot.duration_secs > 1. { snapshot.duration_secs }
                         else { matched_item.map(|i|i.duration).or_else(||peer.map(|p|p.duration_secs)).unwrap_or_default() };
-                    let search = peer.is_none() && !fp.contains("://");
+                    let title = if direct { parsed.title.clone() } else { title };
+                    let search = peer.is_none() && !direct;
+                    let art = self.telemetry_tx.clone();
+                    let cached = details.is_some_and(|d| d.poster_path.as_ref().is_some_and(|p| p.is_file()) && !d.overview.is_empty());
+                    if direct {
+                        lookup.tmdb = lookup.tmdb.or_else(|| details.map(|d| d.tmdb_id));
+                    }
                     std::thread::spawn(move || {
+                        let kind = if episode.is_some() || season.is_some() { "tv" } else { "movie" };
+                        if direct && stream_title.is_some() && lookup.tmdb.is_none() && !tmdb_token.is_empty() {
+                            lookup.tmdb = search_tmdb_id(&tmdb_token,kind,&parsed.title,parsed.year);
+                        }
+                        let artwork_id = lookup
+                            .tmdb
+                            .filter(|_| direct && !cached && !tmdb_token.is_empty());
+
                         let res = fetch_web_db_and_tidb_bookmarks(
                             &fp,
-                            lookup, search,
+                            lookup, search, rematched,
                             &title,
                             season,
                             episode,
@@ -3338,6 +3439,11 @@ impl eframe::App for ValorShellApp {
                             &tmdb_token,
                         );
                         let _ = tx.send(res);
+                        if let Some(id) = artwork_id {
+                            if let Some(info) = fetch_title_details(&tmdb_token, kind, id, None) {
+                                let _ = art.send((fp, id, info.genres.clone(), info.vote_average, info));
+                            }
+                        }
                     });
                 }
             }
@@ -3445,7 +3551,7 @@ impl eframe::App for ValorShellApp {
             if full_layout { player_ui.set_clip_rect(player_rect); }
             let bridge = self.player.render_bridge();
             let callback_error = std::sync::Arc::clone(&self.player_render_error);
-            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., expansion, full_layout && !snapshot.zoom_to_fill,
+            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., full_layout && !snapshot.zoom_to_fill,
                 move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached));
             let player = &self.player;
             // Prefer the player core's friendly message (set with retry
@@ -3504,16 +3610,23 @@ impl eframe::App for ValorShellApp {
             let matched_remote = peer_index.and_then(|i| self.state.all_remote_items.get(i))
                 .or_else(|| self.state.all_remote_items.iter().find(|r|
                     r.stream_url == cur_path_str || r.stream_url == base_stream_url));
+            let mut refresh_network_tiles = false;
             while let Ok((head_url, resolved)) = self.remote_name_rx.try_recv() {
                 if let Some(ref title) = resolved {
                     if cur_path_str == head_url && self.player_ui.remote_title.is_none() {
+                        self.player_ui.bookmark_fingerprint = None;
                         self.player_ui.remote_title = Some(title.clone());
                     }
                     if self.opening_media.as_deref() == Some("Remote Media") {
                         self.opening_media = Some(title.clone());
                     }
                 }
+                let resolved_fp = valor_core::network_history::key(&head_url);
+                if let Some(ref title) = resolved {
+                    self.remote_name_cache.insert(resolved_fp.clone(), Some(title.clone()));
+                }
                 self.remote_name_cache.insert(head_url, resolved);
+                refresh_network_tiles = true;
             }
             if matched_remote.is_none() && (cur_path_str.starts_with("http://") || cur_path_str.starts_with("https://")) {
                 maybe_queue_remote_head(&cur_path_str, &mut self.remote_name_cache, &self.remote_name_tx);
@@ -3641,6 +3754,9 @@ impl eframe::App for ValorShellApp {
                 self.state.cast_target_start_secs = snapshot.position_secs.max(0.0);
             }
             valor_ui::cast_ui::render_player_cast(&mut player_ui, player_rect, &mut self.state, tokens);
+            if refresh_network_tiles {
+                self.rebuild_network_tiles();
+            }
             if let Some(q_idx) = action.switch_remote_resolution {
                 if let Some((qlabel, next_url)) = self.player_ui.remote_resolutions.get(q_idx).cloned() {
                     self.player_ui.active_remote_resolution_idx = q_idx;
@@ -3788,7 +3904,7 @@ impl eframe::App for ValorShellApp {
                                 ("Authorization", &auth),
                                 ("trakt-api-version", "2"),
                                 ("trakt-api-key", &cid),
-                                ("User-Agent", "Valor/1.0.0"),
+                                ("User-Agent", VALOR_USER_AGENT),
                             ],
                         );
                     });
@@ -3973,7 +4089,7 @@ impl eframe::App for ValorShellApp {
                     if let Some(tex) = &poster {
                         ui.painter().image(
                             tex.id(),
-                            expansion.unwrap_or(rect),
+                            rect,
                             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
                             egui::Color32::from_white_alpha(alpha),
                         );
@@ -4316,6 +4432,14 @@ impl eframe::App for ValorShellApp {
                         picker.status = format!("Could not save match — {err}");
                         return;
                     }
+                    if self.player_ui.bookmark_fingerprint.as_ref().is_some_and(|fp| picker.files.contains(fp)) {
+                        // Discard in-flight results for the previous identity, even on an immediate replay.
+                        (self.bookmark_sync_tx, self.bookmark_sync_rx) = mpsc::channel();
+                        self.player_ui.bookmark_fingerprint = None;
+                        self.player_ui.bookmarks.clear();
+                        self.player_ui.series_data = None;
+                        self.player_ui.active_skip_prompt_started = None;
+                    }
                     for fp in &picker.files {
                         let entry = self.state.media_telemetry.entry(fp.clone()).or_default();
                         entry.fingerprint = fp.clone();
@@ -4503,12 +4627,7 @@ impl eframe::App for ValorShellApp {
                         })
                         .cloned();
                     let title = matched.as_ref().map(|r| r.playback_title()).unwrap_or_default();
-                    let resume_secs = matched
-                        .as_ref()
-                        .and_then(|r| self.positions.get(&r.fingerprint))
-                        .filter(|pos| !pos.completed && pos.position_secs > 0.5)
-                        .map(|pos| pos.position_secs)
-                        .unwrap_or(0.0);
+                    let resume_secs = self.resume_secs_for(&path);
                     self.begin_opening(if title.is_empty() { "Connecting to server…".to_string() } else { title.clone() });
                     self.open_remote_media(p_str, resume_secs, matched);
                 } else {
@@ -4520,16 +4639,7 @@ impl eframe::App for ValorShellApp {
                 if !paths.is_empty() {
                     let snap = self.player.snapshot().read().clone();
                     if snap.state == PlaybackState::Idle {
-                        if paths.len() > 1 && self.episode_queue(&paths[0]).is_some() {
-                            self.open_explicit_queue(paths);
-                            return;
-                        }
-                        self.start_playback(paths[0].clone());
-                        if paths.len() > 1 {
-                            let rest = paths[1..].to_vec();
-                            let token = self.player.snapshot().read().token;
-                            let _ = self.player.send(PlayerCommand::Enqueue { token, paths: rest });
-                        }
+                        self.open_explicit_queue(paths);
                     } else {
                         let _ = self.player.send(PlayerCommand::Enqueue {
                             token: snap.token,
@@ -4545,7 +4655,13 @@ impl eframe::App for ValorShellApp {
             } => {
                 self.hero_preview.stop();
                 self.hero_autoplay = Default::default();
-                let start_secs = if self.is_local_clip(&path) { 0.0 } else { start_secs };
+                let start_secs = if self.is_local_clip(&path) {
+                    0.0
+                } else if start_secs > 0.0 {
+                    start_secs
+                } else {
+                    self.resume_secs_for(&path)
+                };
                 self.player_ui.audio_only = audio_only;
                 self.opening_media = None;
                 self.playback_started_at = chrono::Utc::now();
@@ -4612,12 +4728,14 @@ impl eframe::App for ValorShellApp {
                         let _ = db.clear_watch_sessions(reset_positions);
                     });
                 self.sessions.clear();
+                self.state.network_tiles.clear();
                 self.history.clear();
             }
             ShellAction::DeleteHistorySession(id) => {
                 if let Some(pos) = self.sessions.iter().position(|s| s.id == id) {
                     let removed = self.sessions.remove(pos);
                     self.last_deleted_session = Some(removed);
+                    self.rebuild_network_tiles();
                 }
                 let db = self.db.clone();
                 let id_clone = id.clone();
@@ -4639,6 +4757,7 @@ impl eframe::App for ValorShellApp {
                             });
                         self.sessions.push(sess);
                         self.sessions.sort_by(|a, b| b.start_time.cmp(&a.start_time));
+                        self.rebuild_network_tiles();
                     }
                 }
             }
@@ -4742,7 +4861,7 @@ impl eframe::App for ValorShellApp {
                                     ("Authorization", &auth),
                                     ("trakt-api-version", "2"),
                                     ("trakt-api-key", &cid),
-                                    ("User-Agent", "Valor/1.0.0"),
+                                    ("User-Agent", VALOR_USER_AGENT),
                                 ],
                             )
                             .is_some_and(|response| {
@@ -5039,21 +5158,10 @@ impl eframe::App for ValorShellApp {
                         })
                         .collect();
                     self.music.separate(&mut paths,false);
-                    if let Some((first, rest)) = paths.split_first() {
+                    if !paths.is_empty() {
                         coll.last_played_at = Some(chrono::Utc::now());
                         let _ = self.db.save_collection(&coll);
-                        if self.episode_queue(first).is_some() {
-                            self.open_explicit_queue(paths);
-                            return;
-                        }
-                        self.start_playback(first.clone());
-                        if !rest.is_empty() {
-                            let token = self.player.snapshot().read().token;
-                            let _ = self.player.send(PlayerCommand::Enqueue {
-                                token,
-                                paths: rest.to_vec(),
-                            });
-                        }
+                        self.open_explicit_queue(paths);
                     }
                 }
             }
@@ -5221,12 +5329,7 @@ impl eframe::App for ValorShellApp {
                     .iter()
                     .find(|r| r.matches_stream(&url))
                     .cloned();
-                let resume_secs = matched_item
-                    .as_ref()
-                    .and_then(|r| self.positions.get(&r.fingerprint))
-                    .filter(|pos| !pos.completed && pos.position_secs > 0.5)
-                    .map(|pos| pos.position_secs)
-                    .unwrap_or(0.0);
+                let resume_secs = self.resume_secs_for(std::path::Path::new(&url));
                 self.open_remote_media(url, resume_secs, matched_item);
             }
             ShellAction::QuitApplication => {
@@ -5603,7 +5706,8 @@ impl eframe::App for ValorShellApp {
                     self.begin_opening(label);
                     self.maybe_resolve_remote_name(&url);
                     let _ = self.player.send(PlayerCommand::Open {
-                        paths: vec![PathBuf::from(url)], start_index: 0, start_position_secs: 0.,
+                        start_position_secs: self.resume_secs_for(std::path::Path::new(&url)),
+                        paths: vec![PathBuf::from(url)], start_index: 0,
                         origin: valor_player::OpenOrigin::default(), server_started: false,
                     });
                 }
@@ -5678,7 +5782,9 @@ impl eframe::App for ValorShellApp {
                 } else if !self.music.open_files(&[PathBuf::from(&target)]) {
                     self.player_error = None;
                     self.playback_started_at = chrono::Utc::now();
-                    if valor_player::is_network_source(std::path::Path::new(&target)) {
+                    let network = valor_player::is_network_source(std::path::Path::new(&target));
+                    let resume = if network { self.resume_secs_for(std::path::Path::new(&target)) } else { 0.0 };
+                    if network {
                         self.begin_opening(valor_player::clean_remote_media_title(
                             &valor_player::display_name_from_url(&target),
                         ));
@@ -5687,7 +5793,7 @@ impl eframe::App for ValorShellApp {
                     let _ = self.player.send(PlayerCommand::Open {
                         paths: self.expand_single(vec![PathBuf::from(target)]),
                         start_index: 0,
-                        start_position_secs: 0.0,
+                        start_position_secs: resume,
                         origin: valor_player::OpenOrigin::default(),
                         server_started: false,
                     });
@@ -6072,7 +6178,7 @@ fn check_api_connection(
                     ("Authorization", &auth),
                     ("trakt-api-version", "2"),
                     ("trakt-api-key", &cid),
-                    ("User-Agent", "Valor/1.0.0"),
+                    ("User-Agent", VALOR_USER_AGENT),
                 ],
             );
             if !reached || status == 0 {
@@ -6356,11 +6462,15 @@ fn parse_web_db_bookmarks(fingerprint: &str, json: &serde_json::Value) -> Vec<va
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(if is_intro { "Intro" } else if is_outro { "Outro" } else { "Bookmark" })
             .to_string();
-        let id = b
+        let mut id = b
             .get("id")
             .and_then(|v| v.as_str())
             .map(String::from)
             .unwrap_or_else(|| format!("web-{fingerprint}-{idx}-{}", (start_secs * 1000.0) as u64));
+        if (is_intro || is_outro || category == "recap") && !id.starts_with("web-")
+            && !id.starts_with("tidb-") && !id.starts_with("introdb-") {
+            id = format!("web-{fingerprint}-{id}");
+        }
         out.push(valor_core::models::Bookmark {
             id,
             fingerprint: fingerprint.to_string(),
@@ -6378,6 +6488,7 @@ fn fetch_web_db_and_tidb_bookmarks(
     fingerprint: &str,
     mut lookup: segments::Lookup,
     search: bool,
+    rematched: bool,
     title: &str,
     season: Option<u32>,
     episode: Option<u32>,
@@ -6429,7 +6540,14 @@ fn fetch_web_db_and_tidb_bookmarks(
             .get("inIntroDb")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        bookmarks.extend(parse_web_db_bookmarks(fingerprint, &web_json));
+        let web_id = web_json.get("tmdbId").or_else(|| web_json.get("tmdb_id"))
+            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()));
+        // The web cache is keyed by fingerprint and can outlive a corrected match.
+        let trusted = if rematched { web_id.is_some() && web_id == tmdb_id }
+            else { tmdb_id.is_none() || web_id.is_none() || web_id == tmdb_id };
+        tidb_synced &= trusted;
+        bookmarks.extend(parse_web_db_bookmarks(fingerprint, &web_json).into_iter()
+            .filter(|b| trusted || matches!(b.category.as_str(), "custom" | "scene")));
     }
 
     lookup.tmdb = tmdb_id;
@@ -6529,7 +6647,7 @@ fn maybe_queue_remote_head(
 
 fn resolve_remote_header_title(url: &str) -> Option<String> {
     let mut cmd = silent_curl();
-    cmd.args(["-sI", "-L", "--max-time", "3", "-A", "Valor/1.0.0", url]);
+    cmd.args(["-sI", "-L", "--max-time", "3", "-A", VALOR_USER_AGENT, url]);
     let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
@@ -6609,7 +6727,7 @@ fn request_trakt_device_code() -> Option<(String, String, String)> {
         http_post_json_resp(
             "https://api.trakt.tv/oauth/device/code",
             &serde_json::json!({ "client_id": cid }),
-            &[("trakt-api-version", "2"), ("trakt-api-key", &cid), ("User-Agent", "Valor/1.0.0")],
+            &[("trakt-api-version", "2"), ("trakt-api-key", &cid), ("User-Agent", VALOR_USER_AGENT)],
         )
     })?;
     let user_code = res.get("user_code")?.as_str()?.to_string();
@@ -6650,7 +6768,7 @@ fn poll_trakt_device_token(device_code: &str) -> Result<(String, String, String)
             &[
                 ("trakt-api-version", "2"),
                 ("trakt-api-key", &cid),
-                ("User-Agent", "Valor/1.0.0"),
+                ("User-Agent", VALOR_USER_AGENT),
             ],
         )
     };
@@ -6722,7 +6840,7 @@ fn poll_trakt_device_token(device_code: &str) -> Result<(String, String, String)
                 ("Authorization", &auth),
                 ("trakt-api-version", "2"),
                 ("trakt-api-key", &cid),
-                ("User-Agent", "Valor/1.0.0"),
+                ("User-Agent", VALOR_USER_AGENT),
             ],
         );
         if (200..300).contains(&ustatus) {
@@ -6798,7 +6916,7 @@ fn fetch_trakt_watched_keys(access_token: &str, username: &str) -> std::collecti
         ("Authorization".to_string(), auth),
         ("trakt-api-version".to_string(), "2".to_string()),
         ("trakt-api-key".to_string(), cid),
-        ("User-Agent".to_string(), "Valor/1.0.0".to_string()),
+        ("User-Agent".to_string(), VALOR_USER_AGENT.to_string()),
     ];
     let header_refs: Vec<(String, String)> = headers;
     let hrefs: Vec<(&str, &str)> = header_refs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
@@ -6825,7 +6943,7 @@ fn fetch_trakt_ratings(access_token: &str, username: &str) -> std::collections::
         ("Authorization".to_string(), auth),
         ("trakt-api-version".to_string(), "2".to_string()),
         ("trakt-api-key".to_string(), cid),
-        ("User-Agent".to_string(), "Valor/1.0.0".to_string()),
+        ("User-Agent".to_string(), VALOR_USER_AGENT.to_string()),
     ];
     let header_refs: Vec<(&str, &str)> = headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
 
@@ -7141,6 +7259,27 @@ fn tmdb_candidates(token: &str, kind: &str, query: &str) -> Option<TmdbHits> {
     }).collect())
 }
 
+type TitleSender = Sender<(String, u64, Vec<String>, f32, valor_ui::shell_state::TmdbSeriesInfo)>;
+
+fn fetch_title_details(token: &str, kind: &str, id: u64, preview: Option<(&str, &TitleSender)>)
+    -> Option<valor_ui::shell_state::TmdbSeriesInfo> {
+    let json = tmdb_get_json(token, &format!("https://api.themoviedb.org/3/{kind}/{id}?append_to_response=credits,release_dates,content_ratings"))?;
+    json["id"].as_u64()?;
+    let mut info = valor_ui::shell_state::TmdbSeriesInfo {
+        tmdb_id: id, media_type: kind.to_string(),
+        genres: json["genres"].as_array().into_iter().flatten().filter_map(|g| g["name"].as_str().map(String::from)).collect(),
+        vote_average: json["vote_average"].as_f64().unwrap_or_default() as f32,
+        ..Default::default()
+    };
+    info.fetched_at = chrono::Utc::now().timestamp();
+    parse_tmdb_details(&mut info, &json, kind);
+    if let Some((fp, tx)) = preview {
+        let _ = tx.send((fp.to_string(), id, info.genres.clone(), info.vote_average, info.clone()));
+    }
+    load_tmdb_art(&mut info, &json, kind);
+    Some(info)
+}
+
 fn resolve_library_tmdb_and_recommendations(
     items: &[valor_core::models::MediaItem],
     tele: &std::collections::HashMap<String, valor_core::models::MediaTelemetry>,
@@ -7153,7 +7292,12 @@ fn resolve_library_tmdb_and_recommendations(
     let mut details_cache = std::collections::HashMap::new();
     for item in items.iter().filter(|i| !i.is_missing) {
         use valor_ui::view_models::{classify_media_item, MediaCategory};
-        let kind = if FRESH_TMDB.get() { "movie" } else { match classify_media_item(item) {
+        let network = valor_core::network_history::is_network(&item.file_path);
+        if network && item.title == "Network media" { continue; }
+        let parsed_stream = network.then(|| network_titles::parse(&item.title));
+        let kind = if network {
+            if item.episode_number.is_some() { "tv" } else { "movie" }
+        } else if FRESH_TMDB.get() { "movie" } else { match classify_media_item(item) {
             MediaCategory::Series => "tv",
             MediaCategory::Movie => "movie",
             MediaCategory::OtherMedia => {
@@ -7170,30 +7314,19 @@ fn resolve_library_tmdb_and_recommendations(
                 }
             }
         }};
-        let title = if kind == "movie" { &item.title } else { item.series_id.as_deref().unwrap_or(&item.title) };
+        let title = if let Some(stream) = &parsed_stream { &stream.title }
+            else if kind == "movie" { &item.title } else { item.series_id.as_deref().unwrap_or(&item.title) };
         let known = tele.get(&item.fingerprint).and_then(|t| t.tmdb_id)
-            .or_else(|| valor_library::parser::parse_media_filename(&item.file_path).tmdb_id.map(u64::from));
-        let year = if kind == "movie" {
+            .or_else(|| parsed_stream.clone().unwrap_or_else(|| valor_library::parser::parse_media_filename(&item.file_path)).tmdb_id.map(u64::from));
+        let year = if let Some(stream) = &parsed_stream { stream.year } else if kind == "movie" {
             valor_library::parser::parse_media_filename(&item.file_path).year
         } else { None };
         let cache_key = (kind, title.to_owned(), known, year);
         let details = details_cache.entry(cache_key).or_insert_with(|| {
             let id = known.or_else(|| search_tmdb_id(token, kind, title, year.map(|y| y as u32)))?;
-            let json = tmdb_get_json(token, &format!("https://api.themoviedb.org/3/{kind}/{id}?append_to_response=credits,release_dates,content_ratings"))?;
-            json["id"].as_u64()?;
-            let mut info = valor_ui::shell_state::TmdbSeriesInfo {
-                tmdb_id: id, media_type: kind.to_string(),
-                genres: json["genres"].as_array().into_iter().flatten().filter_map(|g| g["name"].as_str().map(String::from)).collect(),
-                vote_average: json["vote_average"].as_f64().unwrap_or_default() as f32,
-                ..Default::default()
-            };
-            info.fetched_at = chrono::Utc::now().timestamp();
-            parse_tmdb_details(&mut info, &json, kind);
-            if FRESH_TMDB.get() {
-                let _ = tx.send((item.fingerprint.clone(), id, info.genres.clone(), info.vote_average, info.clone()));
-            }
-            load_tmdb_art(&mut info, &json, kind);
-            Some(info)
+            let preview = FRESH_TMDB.get().then_some((item.fingerprint.as_str(), tx));
+            fetch_title_details(token, kind, id, preview)
+
         });
         if let Some(info) = details {
             let _ = tx.send((item.fingerprint.clone(), info.tmdb_id, info.genres.clone(), info.vote_average, info.clone()));
@@ -7924,7 +8057,8 @@ fn catalog_items(srv: &valor_core::settings::MediaServerConfig, raw_items: Vec<c
     (libs, items)
 }
 
-const JELLYFIN_CLIENT: &str = "MediaBrowser Client=\"Valor\", Device=\"Desktop\", DeviceId=\"valor-desktop\", Version=\"1.0.0\"";
+const VALOR_USER_AGENT: &str = concat!("Valor/", env!("CARGO_PKG_VERSION"));
+const JELLYFIN_CLIENT: &str = concat!("MediaBrowser Client=\"Valor\", Device=\"Desktop\", DeviceId=\"valor-desktop\", Version=\"", env!("CARGO_PKG_VERSION"), "\"");
 
 fn jellyfin_response(bytes: &[u8], login: bool) -> Result<serde_json::Value, String> {
     let (body, status) = bytes.split_at(bytes.len().saturating_sub(3));
@@ -7998,7 +8132,7 @@ fn connect_and_browse_server(
             &sections_url,
             &[
                 ("X-Plex-Product", "Valor"),
-                ("X-Plex-Version", "1.0.0"),
+                ("X-Plex-Version", env!("CARGO_PKG_VERSION")),
                 ("X-Plex-Client-Identifier", "valor-desktop"),
                 ("X-Plex-Device", "Desktop"),
             ],
@@ -8112,7 +8246,7 @@ fn fetch_server_library_items(
             &url,
             &[
                 ("X-Plex-Product", "Valor"),
-                ("X-Plex-Version", "1.0.0"),
+                ("X-Plex-Version", env!("CARGO_PKG_VERSION")),
                 ("X-Plex-Client-Identifier", "valor-desktop"),
             ],
         )?;

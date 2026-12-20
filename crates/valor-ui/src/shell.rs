@@ -9130,6 +9130,15 @@ impl<'a> ShellRenderer<'a> {
                 }
             }
         }
+        for (url, item) in &state.network_tiles {
+            let Some(pos) = positions.get(url) else { continue };
+            if !pos.completed && pos.position_secs > 0. && seen_cw_fp.insert(url.clone()) {
+                continue_items.push(HomeContinueCard::Movie {
+                    item: item.clone(), pos_secs: pos.position_secs,
+                    dur_secs: pos.duration_secs.max(pos.position_secs), last_played: pos.updated_at,
+                });
+            }
+        }
         continue_items.sort_by(|a, b| b.last_played().cmp(&a.last_played()));
 
         let display_name_for_item = |item: &MediaItem| -> String {
@@ -9866,11 +9875,9 @@ impl<'a> ShellRenderer<'a> {
                                     }
                                 }
                                 HomeContinueCard::Movie { item, .. } => {
-                                    if let Some(tex) = crate::media_pages::thumbnail_path(&item.fingerprint)
-                                        .as_ref()
-                                        .and_then(|p| textures.get_or_request(ui.ctx(), &item.fingerprint, Some(p)))
+                                    if let Some(tex) = crate::showcase::art(ui, state, textures, &item.fingerprint, None, false)
                                     {
-                                        crate::design_tokens::paint_cover_image(ui, tex, thumb_r, tile_rad);
+                                        crate::design_tokens::paint_cover_image(ui, &tex, thumb_r, tile_rad);
                                     } else {
                                         ui.painter().rect_filled(thumb_r, tile_rad, self.tokens.chrome_bg);
                                         let initial = item.title.chars().next().unwrap_or('▶').to_string();
@@ -9891,6 +9898,11 @@ impl<'a> ShellRenderer<'a> {
                                 }
                             }
 
+                            if card_hovered && state.network_tiles.contains_key(&item_ref.fingerprint) {
+                                if let Some(details) = state.tmdb_library_details.get(&item_ref.fingerprint).filter(|d| !d.overview.is_empty()) {
+                                    resp.clone().on_hover_text(&details.overview);
+                                }
+                            }
                             if resp.has_focus() {
                                 ui.painter().rect_stroke(
                                     thumb_r.expand(1.5),
@@ -10995,7 +11007,7 @@ mod redesign_tests {
                 screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1440.,900.))),
                 ..Default::default()
             },|ui|{
-                crate::motion::player(ui, n%24!=0, false);
+                crate::motion::player(ui, n%24!=0, true, false);
                 renderer.show_with_data(ui,&mut state,items.len(),0,&items,&[],&[],&positions,&mut textures);
                 crate::motion::skeleton(ui,Rect::from_min_size(Pos2::ZERO,vec2(220.,125.)),false);
             });
@@ -11107,6 +11119,35 @@ mod redesign_tests {
         });
         assert!(!out.shapes.is_empty());
         out.textures_delta.clear();
+    }
+
+    #[test]
+    fn network_resume_is_visible_without_a_local_library() {
+        for skin in ["netflix", "cnx"] {
+            let ctx = egui::Context::default();
+            crate::cnx_theme::install_cnx_fonts(&ctx);
+            let tokens = ShellTokens::from_skin_id(skin);
+            let icons = IconRegistry::new();
+            let renderer = ShellRenderer::new(&tokens, &icons);
+            let mut state = ShellState::new();
+            state.settings.skin_id = skin.into();
+            let url = "https://example.org/Interstellar.mp4";
+            state.network_tiles.insert(url.into(), sample_item("stream", "Interstellar", url, url));
+            let positions = std::collections::HashMap::from([(url.to_owned(), PlaybackPosition {
+                fingerprint: url.into(), position_secs: 120., duration_secs: 3600.,
+                completed: false, updated_at: Utc::now(),
+            })]);
+            let mut textures = crate::texture_cache::LruTextureCache::new();
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1440., 1100.))),
+                ..Default::default()
+            }, |ui| {
+                renderer.show_with_data(ui, &mut state, 0, 0, &[], &[], &[], &positions, &mut textures);
+            });
+            output.textures_delta.clear();
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text().to_lowercase().contains("continue watching"))), "{skin}");
+        }
     }
 
     #[test]

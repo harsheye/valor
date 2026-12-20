@@ -374,46 +374,13 @@ fn write_simple(stream: &mut TcpStream, status: &str, mime: &str, body: &[u8]) {
     write_bytes_with_cache(stream, status, mime, body, true);
 }
 
-/// Whether the client accepts gzip (Accept-Encoding contains gzip / *).
 fn accepts_gzip(req_txt: &str) -> bool {
-    req_txt.lines().any(|l| {
-        let low = l.to_ascii_lowercase();
-        if !low.starts_with("accept-encoding:") {
-            return false;
-        }
-        low.split(',').any(|tok| {
-            let tok = tok.trim().split(';').next().unwrap_or("").trim();
-            tok == "gzip" || tok == "*"
-        })
-    })
-}
-
-fn is_compressible_type(mime: &str) -> bool {
-    let ct = mime.to_ascii_lowercase();
-    ct.starts_with("text/")
-        || ct.contains("json")
-        || ct.contains("mpegurl")
-        || ct.contains("xml")
-        || ct.contains("javascript")
-        || ct.contains("vnd.apple.mpegurl")
-}
-
-/// Gzip when worthwhile (>= 256B, compressible type, actually smaller).
-fn maybe_gzip(body: &[u8], mime: &str, accept_gzip: bool) -> (Vec<u8>, bool) {
-    if accept_gzip && body.len() >= 256 && is_compressible_type(mime) {
-        use flate2::write::GzEncoder;
-        use flate2::Compression;
-        use std::io::Write as _;
-        let mut enc = GzEncoder::new(Vec::with_capacity(body.len() / 3), Compression::best());
-        if enc.write_all(body).is_ok() {
-            if let Ok(out) = enc.finish() {
-                if out.len() < body.len() {
-                    return (out, true);
-                }
-            }
-        }
-    }
-    (body.to_vec(), false)
+    let values = req_txt.lines().take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_once(':'))
+        .filter(|(name, _)| name.eq_ignore_ascii_case("accept-encoding"))
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
+    crate::http_gzip::accepts_gzip(&values.join(","))
 }
 
 fn write_bytes_with_cache(
@@ -434,7 +401,6 @@ fn write_bytes_with_cache_gz(
     no_cache: bool,
     accept_gzip: bool,
 ) {
-    let (payload, gzipped) = maybe_gzip(body, mime, accept_gzip);
     // Playlists advance as encoding proceeds: short public cache.
     // Live playlists must not be cached.
     let cache = if mime.contains("mpegurl") {
@@ -444,23 +410,21 @@ fn write_bytes_with_cache_gz(
     } else {
         "Cache-Control: no-store, no-cache\r\n"
     };
-    let encoding = if gzipped { "Content-Encoding: gzip\r\n" } else { "" };
-    let vary = if accept_gzip && is_compressible_type(mime) {
-        "Vary: Accept-Encoding\r\n"
-    } else {
-        ""
-    };
-    let hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\n{cache}{encoding}{vary}Access-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        payload.len()
+    let headers = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\n{cache}Access-Control-Allow-Origin: *\r\n"
     );
-    let _ = stream.write_all(hdr.as_bytes());
-    let _ = stream.write_all(&payload);
+    let _ = crate::http_gzip::write_response(stream, headers, mime, body, accept_gzip);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gzip_first_coding_and_explicit_exclusion() {
+        assert!(accepts_gzip("GET / HTTP/1.1\r\nAccept-Encoding: gzip, br\r\n\r\n"));
+        assert!(!accepts_gzip("Accept-Encoding: *\r\nAccept-Encoding: gzip;q=0\r\n\r\n"));
+    }
 
     #[test]
     fn parses_http_ranges_and_converts_srt() {

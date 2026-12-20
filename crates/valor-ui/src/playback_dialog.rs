@@ -8,7 +8,10 @@ pub enum Choice {
 pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
     let s = raw.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|key| s.contains(key));
-    if has(&["render context", "render callback", "val-112"]) {
+    if has(&["val-113"]) {
+        ("VAL-113", "Couldn’t resume this stream",
+         "The server hasn’t supplied the saved section yet. Your position is saved. Retry to reconnect.")
+    } else if has(&["render context", "render callback", "val-112"]) {
         ("VAL-112", "Video output couldn’t start",
          "Valor couldn’t initialize the graphics renderer. Return to the library and restart Valor. Changing stream quality won’t fix this error.")
     } else if has(&["401", "403", "val-102", "handshake", "unauthorized"]) {

@@ -90,3 +90,4 @@ pub struct CastSnapshot {
     #[serde(default)]
     pub tone_mapped_sdr: bool,
 }
+pub mod http_gzip;

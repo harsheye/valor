@@ -854,8 +854,11 @@ pub fn render_history_row(
     paint_progress(ui, &painter, track, item.progress, s);
 
     // --- resume / replay (spec §10) ---
-    let play_resp = resume_button(ui, play_rect, play_label(item), s);
-    if play_resp.clicked() && !item.file_path.as_os_str().is_empty() {
+    let network = valor_core::network_history::is_network(&item.fingerprint);
+    let unavailable = item.playback_unavailable();
+    if let Some(reason) = unavailable {
+        ui.painter().text(play_rect.center(), Align2::CENTER_CENTER, reason, font_reg(13. * s), MUTED_DETAIL);
+    } else if resume_button(ui, play_rect, play_label(item), s).clicked() {
         outcome = RowOutcome::Resume {
             path: item.file_path.clone(),
             start_secs: resume_start(item),
@@ -869,7 +872,7 @@ pub fn render_history_row(
     super::netflix::history_menu(&dots_resp).show(|menu| {
         use super::netflix::menu_item;
         menu.set_min_width(195.0);
-        if !item.file_path.as_os_str().is_empty() && menu_item(menu, "play", "Resume playback", false) {
+        if unavailable.is_none() && menu_item(menu, "play", "Resume playback", false) {
             outcome = RowOutcome::Resume {
                 path: item.file_path.clone(),
                 start_secs: resume_start(item),
@@ -893,7 +896,7 @@ pub fn render_history_row(
             outcome = RowOutcome::ToggleBookmark(item.fingerprint.clone());
             menu.close();
         }
-        if !item.file_path.as_os_str().is_empty() && menu_item(menu, "folder-open", "Open file location", false) {
+        if !network && !item.file_path.as_os_str().is_empty() && menu_item(menu, "folder-open", "Open file location", false) {
             outcome = RowOutcome::OpenFolder {
                 file_path: item.file_path.clone(),
                 folder_str: item.parent_folder_str.clone(),

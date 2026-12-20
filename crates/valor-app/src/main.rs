@@ -10,6 +10,12 @@ use valor_app::{ipc, shell_app::ValorShellApp};
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    if args == ["--valor-playback-cache-cleanup"] {
+        valor_player::disk_cache::cleanup_worker();
+        return Ok(());
+    }
+
+    valor_player::disk_cache::recover_on_startup();
     let mut win_w = 1280.0;
     let mut win_h = 720.0;
     let mut custom_scale: Option<f32> = None;
