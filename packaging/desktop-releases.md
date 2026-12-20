@@ -18,6 +18,8 @@ Install before enabling startup or firewall rules. Both use the program path. Ch
 
 ## Verification
 
+On Windows, run `Valor-Setup.exe` with a fresh user profile and check that **Install** creates a desktop shortcut. Open a video, change a setting, and remove the shortcut. Run Setup again and check that **Update** appears. With Valor still open, cancel the locked-file prompt and verify the original files are unchanged. Quit from the tray, wait for background cleanup, and retry. Confirm the video history and setting survive and the shortcut stays removed. Repeat with a previous release installed in `%LOCALAPPDATA%\Valor`.
+
 Test folder recovery by adding a removable folder, disconnecting it and rescanning. Reconnect at the same path and check that scanning resumes. If access was denied, review system permissions, then retry the folder. For network checks, lack of device replies alone does not establish denial.
 
 After building both platforms, regenerate and check the hashes from `dist`.
