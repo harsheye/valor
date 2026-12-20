@@ -433,3 +433,4 @@ pub enum PlayerEvent {
 }
 
 pub type SharedSnapshot = Arc<parking_lot::RwLock<PlayerSnapshot>>;
+pub mod remote_zip;

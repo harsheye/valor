@@ -205,6 +205,7 @@ pub fn render_history_page(
             sessions,
             items,
             &state.tmdb_series_cache,
+            &state.tmdb_library_details,
             &state.history_ui.trakt.watched_keys,
             &state.history_ui.trakt.confirmed_marks,
             &state.history_ui.removed_session_ids,
@@ -959,6 +960,7 @@ pub fn render_history_page(
                                         is_fav,
                                         has_bm,
                                         trakt_connected,
+                                        state.history_ui.trakt.pending.contains(&item.fingerprint),
                                         1.0,
                                     );
                                     let was_expand = matches!(out, RowOutcome::ToggleExpand);

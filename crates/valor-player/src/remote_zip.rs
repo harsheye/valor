@@ -1,0 +1,776 @@
+use std::{
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
+};
+type Result<T> = std::result::Result<T, &'static str>;
+const BAD: &str = "Invalid or incomplete ZIP directory.";
+const RANGE: &str = "The server must support byte ranges and return a consistent archive.";
+const LAYOUT: &str = "This episode uses variable compression. Direct seeking is unavailable.";
+const BLOCK: u64 = 32768;
+fn take<'a>(s: &mut &'a [u8], n: usize) -> Result<&'a [u8]> {
+    let (a, b) = s.split_at_checked(n).ok_or(BAD)?;
+    *s = b;
+    Ok(a)
+}
+fn word(s: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes(s[i..i + 2].try_into().unwrap())
+}
+fn long(s: &[u8], i: usize) -> u64 {
+    u32::from_le_bytes(s[i..i + 4].try_into().unwrap()) as u64
+}
+fn wide(s: &[u8], i: usize) -> u64 {
+    u64::from_le_bytes(s[i..i + 8].try_into().unwrap())
+}
+pub struct Archive {
+    agent: ureq::Agent,
+    url: String,
+    len: u64,
+    tag: Option<String>,
+    pub entries: Vec<Entry>,
+}
+#[derive(Clone)]
+pub struct Entry {
+    pub part: usize,
+    pub name: String,
+    pub size: u64,
+    offset: u64,
+    packed: u64,
+    method: u16,
+    pub supported: bool,
+}
+impl Archive {
+    fn fetch(&self, start: u64, n: u64) -> Result<Vec<u8>> {
+        let end = start
+            .checked_add(n)
+            .filter(|&x| x <= self.len && n > 0 && n <= 8388608)
+            .ok_or(BAD)?
+            - 1;
+        let mut req = self
+            .agent
+            .get(&self.url)
+            .header("Accept-Encoding", "identity")
+            .header("Range", format!("bytes={start}-{end}"));
+        if let Some(tag) = &self.tag {
+            req = req.header("If-Match", tag);
+        }
+        let mut r = req.call().map_err(|_| RANGE)?;
+        if r.status() != 206
+            || r.headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                != Some(format!("bytes {start}-{end}/{}", self.len).as_str())
+        {
+            return Err(RANGE);
+        }
+        let mut data = vec![0; n as usize];
+        r.body_mut()
+            .as_reader()
+            .read_exact(&mut data)
+            .map_err(|_| RANGE)?;
+        #[cfg(test)]
+        eprintln!("received {n}");
+        Ok(data)
+    }
+    fn list(&mut self) -> Result<()> {
+        let n = self.len.min(65633);
+        let tail = self.fetch(self.len - n, n)?;
+        let i = tail
+            .windows(22)
+            .enumerate()
+            .rev()
+            .find(|(i, w)| long(w, 0) == 0x06054b50 && i + 22 + word(w, 20) as usize == tail.len())
+            .ok_or(BAD)?
+            .0;
+        let e = &tail[i..];
+        if long(e, 4) != 0 {
+            return Err("Multi-disk archives are unsupported.");
+        }
+        let (mut count, mut bytes, mut pos) = (word(e, 10) as u64, long(e, 12), long(e, 16));
+        if i >= 20 && long(&tail, i - 20) == 0x07064b50 {
+            let z = self.fetch(wide(&tail, i - 12), 56)?;
+            if long(&z, 0) != 0x06064b50 || wide(&z, 16) != 0 || long(&tail, i - 4) != 1 {
+                return Err(BAD);
+            }
+            (count, bytes, pos) = (wide(&z, 32), wide(&z, 40), wide(&z, 48));
+        }
+        if count > 20000 {
+            return Err(BAD);
+        }
+        let cd = self.fetch(pos, bytes)?;
+        let mut s = cd.as_slice();
+        for _ in 0..count {
+            let h = take(&mut s, 46)?;
+            if long(h, 0) != 0x02014b50 || word(h, 34) != 0 {
+                return Err(BAD);
+            }
+            let name = String::from_utf8_lossy(take(&mut s, word(h, 28) as usize)?).into_owned();
+            let mut extra = take(&mut s, word(h, 30) as usize)?;
+            take(&mut s, word(h, 32) as usize)?;
+            let (mut size, mut packed, mut offset) = (long(h, 24), long(h, 20), long(h, 42));
+            while !extra.is_empty() {
+                let field = take(&mut extra, 4)?;
+                let mut raw = take(&mut extra, word(field, 2) as usize)?;
+                if word(field, 0) == 1 {
+                    for v in [&mut size, &mut packed, &mut offset] {
+                        if *v == 0xffffffff {
+                            *v = wide(take(&mut raw, 8)?, 0)
+                        }
+                    }
+                    break;
+                }
+            }
+            if offset.checked_add(packed).is_none_or(|end| end > pos) {
+                return Err(BAD);
+            }
+            if !video(&name) {
+                continue;
+            }
+            let method = word(h, 10);
+            let supported = size > 0
+                && word(h, 8) & 1 == 0
+                && match method {
+                    0 => size == packed,
+                    8 => size.checked_add(size.div_ceil(BLOCK) * 5) == Some(packed),
+                    _ => false,
+                };
+            self.entries.push(Entry {
+                part: 0,
+                name,
+                size,
+                packed,
+                offset,
+                method,
+                supported,
+            });
+        }
+        self.entries
+            .sort_by(|a, b| valor_core::path_utils::natural_cmp(&a.name, &b.name));
+        if self.entries.is_empty() {
+            return Err("No video files found in this ZIP.");
+        }
+        Ok(())
+    }
+}
+fn video(name: &str) -> bool {
+    matches!(
+        name.rsplit('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "mkv"
+            | "mp4"
+            | "mov"
+            | "avi"
+            | "webm"
+            | "m4v"
+            | "ts"
+            | "m2ts"
+            | "wmv"
+            | "flv"
+            | "mpg"
+            | "mpeg"
+    )
+}
+pub enum Source {
+    Direct(String),
+    List(Collection),
+    Play(Stream),
+}
+#[derive(Clone)]
+pub struct Collection {
+    archives: Vec<Arc<Archive>>,
+    pub entries: Vec<Entry>,
+}
+fn episode(name: &str) -> Option<(u32, u32)> {
+    let b = name.as_bytes();
+    for (i, c) in b.iter().enumerate() {
+        if !matches!(c, b's' | b'S') {
+            continue;
+        }
+        let tail = &name[i + 1..];
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || !matches!(tail.as_bytes().get(digits), Some(b'e' | b'E')) {
+            continue;
+        }
+        let rest = &tail[digits + 1..];
+        let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if let (Ok(s), Ok(e)) = (tail[..digits].parse(), rest[..end].parse()) {
+            return Some((s, e));
+        }
+    }
+    None
+}
+pub fn detect(input: String) -> Result<Source> {
+    let links: Vec<_> = input.split_whitespace().collect();
+    if links.len() <= 1 {
+        return single(input);
+    }
+    if links.len() > 16 {
+        return Err("Open up to 16 archives at a time.");
+    }
+    let mut combined = Collection {
+        archives: vec![],
+        entries: vec![],
+    };
+    for link in links {
+        let Source::List(list) = single(link.to_owned())? else {
+            return Err("All links must point to ZIP archives.");
+        };
+        for archive in list.archives {
+            if combined.archives.iter().any(|a| a.url == archive.url) {
+                continue;
+            }
+            let part = combined.archives.len();
+            combined
+                .entries
+                .extend(archive.entries.iter().cloned().map(|mut e| {
+                    e.part = part;
+                    e
+                }));
+            combined.archives.push(archive);
+        }
+    }
+    combined.entries.sort_by_cached_key(|e| {
+        episode(e.name.rsplit(['/', '\\']).next().unwrap()).unwrap_or((u32::MAX, u32::MAX))
+    });
+    Ok(Source::List(combined))
+}
+fn single(input: String) -> Result<Source> {
+    let Ok(mut u) = url::Url::parse(&input) else {
+        return Ok(Source::Direct(input));
+    };
+    let wrapper = matches!(
+        u.host_str(),
+        Some("onlinezipviewer.com" | "www.onlinezipviewer.com")
+    );
+    if wrapper {
+        let target = u
+            .query_pairs()
+            .find(|(k, _)| k == "url")
+            .ok_or(BAD)?
+            .1
+            .into_owned();
+        u = url::Url::parse(&target).map_err(|_| BAD)?;
+        if !matches!(u.scheme(), "http" | "https")
+            || !u.username().is_empty()
+            || u.password().is_some()
+        {
+            return Err(BAD);
+        }
+    }
+    let path = u.path().to_ascii_lowercase();
+    let known = wrapper || path.ends_with(".zip");
+    if !known
+        && (!matches!(u.scheme(), "http" | "https")
+            || video(&path)
+            || path.ends_with(".m3u8")
+            || path.ends_with(".mpd")
+            || u.domain().is_some_and(|s| s.ends_with("gofile.io")))
+    {
+        return Ok(Source::Direct(input));
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .unversioned_rustls_crypto_provider(Arc::new(
+                    rustls::crypto::ring::default_provider(),
+                ))
+                .build(),
+        )
+        .timeout_global(Some(Duration::from_secs(15)))
+        .build()
+        .into();
+    let mut r = match agent
+        .get(u.as_str())
+        .header("Range", "bytes=0-3")
+        .header("Accept-Encoding", "identity")
+        .call()
+    {
+        Ok(r) => r,
+        Err(_) if !known => return Ok(Source::Direct(input)),
+        Err(ureq::Error::StatusCode(401 | 403)) => {
+            return Err("Access denied. Sign in or obtain a fresh ZIP link.")
+        }
+        Err(_) => return Err(RANGE),
+    };
+    if !known {
+        let mut magic = [0; 4];
+        if r.body_mut().as_reader().read_exact(&mut magic).is_err() || &magic != b"PK\x03\x04" {
+            return Ok(Source::Direct(input));
+        }
+    }
+    if r.status() != 206 {
+        return Err(RANGE);
+    }
+    let len = r
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok()?.strip_prefix("bytes 0-3/")?.parse().ok())
+        .ok_or(RANGE)?;
+    let tag = r
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| s.starts_with('"'))
+        .map(String::from);
+    let mut archive = Archive {
+        agent,
+        url: u.into(),
+        len,
+        tag,
+        entries: vec![],
+    };
+    archive.list()?;
+    Ok(Source::List(Collection {
+        entries: archive.entries.clone(),
+        archives: vec![Arc::new(archive)],
+    }))
+}
+const PAGE: u64 = 2 * 1024 * 1024;
+type Page = Arc<std::sync::OnceLock<Result<Vec<u8>>>>;
+struct Media {
+    cache: parking_lot::Mutex<std::collections::VecDeque<(u64, Page)>>,
+    archive: Arc<Archive>,
+    start: u64,
+    e: Entry,
+}
+impl Media {
+    // Share in-flight reads across demuxer probes, seeks and playback.
+    fn page(&self, base: u64) -> Result<Page> {
+        let page = {
+            let mut cache = self.cache.lock();
+            if let Some((_, p)) = cache.iter().find(|(b, _)| *b == base) {
+                p.clone()
+            } else {
+                let p = Page::default();
+                if cache.len() >= 48 {
+                    cache.pop_front();
+                }
+                cache.push_back((base, p.clone()));
+                p
+            }
+        };
+        let result = page.get_or_init(|| {
+            let n = PAGE.min(self.e.size - base);
+            for _ in 0..2 {
+                match self.read(base, n) {
+                    Err(RANGE) => continue,
+                    r => return r,
+                }
+            }
+            self.read(base, n)
+        });
+        if let Err(e) = result {
+            self.cache.lock().retain(|(_, p)| !Arc::ptr_eq(p, &page));
+            return Err(*e);
+        }
+        Ok(page)
+    }
+
+    fn read(&self, pos: u64, n: u64) -> Result<Vec<u8>> {
+        if self.e.method == 0 {
+            return self.archive.fetch(self.start + pos, n);
+        }
+        // Only accept a regular sequence of byte-aligned stored DEFLATE blocks.
+        let first = pos / BLOCK;
+        let last = (pos + n - 1) / BLOCK;
+        let from = first * (BLOCK + 5);
+        let to = ((last + 1) * (BLOCK + 5)).min(self.e.packed);
+        let buf = self.archive.fetch(self.start + from, to - from)?;
+        let mut raw = buf.as_slice();
+        let mut data = Vec::with_capacity(n as usize);
+        for j in first..=last {
+            let base = j * BLOCK;
+            let len = (self.e.size - base).min(BLOCK);
+            let header = take(&mut raw, 5)?;
+            if header[0] != u8::from(base + len == self.e.size)
+                || word(header, 1) != len as u16
+                || word(header, 3) != !(len as u16)
+            {
+                return Err(LAYOUT);
+            }
+            let bytes = take(&mut raw, len as usize)?;
+            data.extend_from_slice(
+                &bytes[pos.saturating_sub(base) as usize..(pos + n - base).min(len) as usize],
+            );
+        }
+        Ok(data)
+    }
+}
+pub struct Stream {
+    pub url: String,
+    pub urls: Vec<String>,
+    pub index: usize,
+    stop: Arc<AtomicBool>,
+    playlist: Arc<Playlist>,
+}
+impl Stream {
+    // Approximate time spans for verified ZIP pages. Never use these for seek permissions.
+    pub fn buffered(&self, url: &str, duration: f64) -> Vec<(f64, f64)> {
+        let Some(current) = self.playlist.current.try_lock() else {
+            return vec![];
+        };
+        if duration <= 0. || !url.ends_with(&current.0) {
+            return vec![];
+        }
+        let media = &current.1;
+        let scale = duration / media.e.size as f64;
+        let mut offsets: Vec<_> = media
+            .cache
+            .lock()
+            .iter()
+            .filter_map(|(base, p)| matches!(p.get(), Some(Ok(_))).then_some(*base))
+            .collect();
+        offsets.sort_unstable();
+        let mut ranges: Vec<(f64, f64)> = vec![];
+        for b in offsets {
+            let end = ((b + PAGE).min(media.e.size)) as f64 * scale;
+            if let Some(last) = ranges.last_mut().filter(|last| last.1 == b as f64 * scale) {
+                last.1 = end
+            } else {
+                ranges.push((b as f64 * scale, end))
+            }
+        }
+        ranges
+    }
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+impl Archive {
+    fn open(self: Arc<Self>, e: Entry) -> Result<Arc<Media>> {
+        let h = self.fetch(e.offset, 30)?;
+        if long(&h, 0) != 0x04034b50 || word(&h, 8) != e.method || word(&h, 6) & 1 != 0 {
+            return Err(BAD);
+        }
+        let start = e.offset + 30 + word(&h, 26) as u64 + word(&h, 28) as u64;
+        if start.checked_add(e.packed).is_none_or(|end| {
+            end > self.len
+                || self
+                    .entries
+                    .iter()
+                    .any(|other| other.offset > e.offset && other.offset < end)
+        }) {
+            return Err(BAD);
+        }
+        let media = Arc::new(Media {
+            archive: self,
+            cache: Default::default(),
+            start,
+            e,
+        });
+        if media.e.method == 8 {
+            for pos in [0, media.e.size / 2, media.e.size - 1] {
+                media.read(pos, 1)?;
+            }
+        }
+        Ok(media)
+    }
+}
+struct Playlist {
+    routes: std::collections::HashMap<String, (Arc<Archive>, Entry)>,
+    current: parking_lot::Mutex<(String, Arc<Media>)>,
+}
+impl Collection {
+    pub fn select(self, index: usize) -> Result<Source> {
+        if !self.entries.get(index).is_some_and(|e| e.supported) {
+            return Err(LAYOUT);
+        }
+        let index = self.entries[..index].iter().filter(|e| e.supported).count();
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| RANGE)?;
+        listener.set_nonblocking(true).map_err(|_| RANGE)?;
+        let mut key = [0; 24];
+        getrandom::fill(&mut key).map_err(|_| RANGE)?;
+        let mut routes = std::collections::HashMap::new();
+        let mut urls = vec![];
+        let addr = listener.local_addr().map_err(|_| RANGE)?;
+        let mut selected = None;
+        for e in self.entries.into_iter().filter(|e| e.supported) {
+            let name = e
+                .name
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect::<String>();
+            let route = format!(
+                "/valor-zip/{}/{}/{name}",
+                blake3::hash(&key).to_hex(),
+                urls.len()
+            );
+            let archive = self.archives[e.part].clone();
+            if urls.len() == index {
+                selected = Some((route.clone(), archive.clone().open(e.clone())?));
+            }
+            urls.push(format!("http://{addr}{route}"));
+            routes.insert(route, (archive, e));
+        }
+        let media = Arc::new(Playlist {
+            routes,
+            current: parking_lot::Mutex::new(selected.ok_or(BAD)?),
+        });
+        let url = urls[index].clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stream = Stream {
+            playlist: media.clone(),
+            urls,
+            index,
+            url,
+            stop: stop.clone(),
+        };
+        thread::spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if Arc::strong_count(&media) < 18 {
+                    if let Ok((socket, _)) = listener.accept() {
+                        let (m, s) = (media.clone(), stop.clone());
+                        thread::spawn(move || {
+                            if let Err(_err) = serve(socket, &m, &s) {
+                                #[cfg(test)]
+                                eprintln!("serve {_err}");
+                            }
+                        });
+                        continue;
+                    }
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        });
+        Ok(Source::Play(stream))
+    }
+}
+fn bounds(value: &str, size: u64) -> Option<(u64, u64)> {
+    let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
+    let start = if a.is_empty() {
+        size.saturating_sub(b.parse().ok()?)
+    } else {
+        a.parse().ok()?
+    };
+    let end = if a.is_empty() || b.is_empty() {
+        size - 1
+    } else {
+        b.parse::<u64>().ok()?.min(size - 1)
+    };
+    (start <= end).then_some((start, end))
+}
+fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::io::Result<()> {
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(15)))?;
+    let mut lines = BufReader::new((&socket).take(16384)).lines();
+    let Some(Ok(line)) = lines.next() else {
+        return Ok(());
+    };
+    let mut fields = line.split_whitespace();
+    let verb = fields.next().unwrap_or("");
+    if !matches!(verb, "HEAD" | "GET") {
+        return Ok(());
+    }
+    let route = fields.next().unwrap_or_default();
+    let Some((archive, entry)) = playlist.routes.get(route) else {
+        return Ok(());
+    };
+    // Keep only the active episode's cache. Other entries cost no media requests.
+    let media = {
+        let mut current = playlist.current.lock();
+        if current.0 != route {
+            let next = archive
+                .clone()
+                .open(entry.clone())
+                .map_err(std::io::Error::other)?;
+            *current = (route.to_owned(), next);
+        }
+        current.1.clone()
+    };
+    let m = &media;
+    let size = m.e.size;
+    let mut range = None;
+    for line in lines {
+        let line = line?;
+        if line.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.eq_ignore_ascii_case("range") {
+                range = Some(v.trim().to_owned())
+            }
+        }
+    }
+    let (mut pos, end, status) = if let Some(r) = range {
+        let Some((a, b)) = bounds(&r, size) else {
+            return write!(socket,"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{size}\r\nContent-Length: 0\r\n\r\n");
+        };
+        (
+            a,
+            b,
+            format!("206 Partial Content\r\nContent-Range: bytes {a}-{b}/{size}"),
+        )
+    } else {
+        (0, size - 1, "200 OK".into())
+    };
+    write!(socket,"HTTP/1.1 {status}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",end-pos+1)?;
+    if verb == "HEAD" {
+        return Ok(());
+    }
+    let mut ahead = pos / PAGE * PAGE;
+    while pos <= end && !stop.load(Ordering::Relaxed) {
+        let base = pos / PAGE * PAGE;
+        // Start the next requests before waiting on a cold page. Keep probes small.
+        ahead = ahead.max(base + PAGE);
+        let depth = if base == 0 { 2 } else { 10 };
+        while ahead <= end
+            && ahead <= base.saturating_add(depth * PAGE)
+            && Arc::strong_count(m) < 15
+        {
+            let at = ahead;
+            ahead += PAGE;
+            if m.cache.lock().iter().any(|(b, _)| *b == at) {
+                continue;
+            }
+            let media = m.clone();
+            thread::spawn(move || {
+                let _ = media.page(at);
+            });
+        }
+        let page = m.page(base).map_err(std::io::Error::other)?;
+        let data = page.get().unwrap().as_ref().unwrap();
+        let a = (pos - base) as usize;
+        let b = ((end - base + 1) as usize).min(data.len());
+        socket.write_all(&data[a..b])?;
+        pos = base + b as u64;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn episode_numbers() {
+        assert_eq!(episode("Series.S01E11.2160p.mkv"), Some((1, 11)));
+        assert_eq!(episode("Show.s2e3.mp4"), Some((2, 3)));
+        assert_eq!(episode("Film.mkv"), None);
+    }
+    #[test]
+    fn ranges() {
+        assert_eq!(bounds("bytes=-3", 10), Some((7, 9)));
+        assert_eq!(bounds("bytes=4-", 10), Some((4, 9)));
+        assert_eq!(bounds("bytes=10-", 10), None);
+    }
+    #[test]
+    #[ignore = "requires ZIP_TEST and ffmpeg"]
+    fn live_pair() {
+        let input = format!(
+            "{}\n{}",
+            std::env::var("ZIP_TEST").unwrap(),
+            std::env::var("SECOND").unwrap()
+        );
+        let Source::List(a) = detect(input).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.entries.len(), 12);
+        for (i, e) in a.entries.iter().enumerate() {
+            assert_eq!(episode(&e.name), Some((1, i as u32 + 1)));
+            assert!(e.supported);
+            println!("episode {} archive {}", i + 1, e.part + 1);
+        }
+        let Source::Play(s) = a.select(4).unwrap() else {
+            panic!()
+        };
+        assert_eq!(s.index, 4);
+        assert_eq!(s.urls.len(), 12);
+        for i in [4, 5, 10] {
+            let output = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-ss",
+                    "15",
+                    "-i",
+                    &s.urls[i],
+                    "-map",
+                    "0:v:0",
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "framehash",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|l| l.starts_with("0,")),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            println!("decoded episode {}", i + 1);
+        }
+    }
+    #[test]
+    #[ignore = "requires ZIP_TEST and ffmpeg"]
+    fn live_seek() {
+        let mut wrapper =
+            url::Url::parse("https://onlinezipviewer.com/?utm_source=chatgpt.com").unwrap();
+        wrapper
+            .query_pairs_mut()
+            .append_pair("url", &std::env::var("ZIP_TEST").unwrap());
+        let Source::List(a) = detect(wrapper.into()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(a.entries.len(), 6);
+        let index = a
+            .entries
+            .iter()
+            .position(|e| e.name.contains("S01E09"))
+            .unwrap();
+        let Source::Play(s) = a.select(index).unwrap() else {
+            panic!()
+        };
+        for time in ["0", "1200", "120"] {
+            let out = std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-ss",
+                    time,
+                    "-i",
+                    &s.url,
+                    "-map",
+                    "0:v:0",
+                    "-frames:v",
+                    "1",
+                    "-f",
+                    "framehash",
+                    "-",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success()
+                    && String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .any(|l| l.starts_with("0,")),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            println!("decoded at {time}");
+        }
+    }
+}

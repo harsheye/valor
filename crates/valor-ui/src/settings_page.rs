@@ -1534,6 +1534,20 @@ fn render_playback_tab(
             }
             hairline(ui, tokens);
 
+            flat_toggle_row(
+                ui,
+                tokens,
+                Id::unique(("playback", "always_on_top")),
+                "Always on top",
+                &mut settings.always_on_top,
+            );
+            ui.label(
+                RichText::new("Keep the video player above other apps at any window size.")
+                    .size(12.0)
+                    .color(tokens.text_secondary),
+            );
+            hairline(ui, tokens);
+
             let step = format!("{} seconds", settings.skip_secs);
             if let Some(i) = playback_select(
                 ui,

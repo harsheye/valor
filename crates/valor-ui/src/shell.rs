@@ -3669,7 +3669,15 @@ impl<'a> ShellRenderer<'a> {
 
         if state.selected_folder.is_none() && state.selected_nav == NavItem::History {
             let catalog = state.library_cache.active_items.clone();
-            let items = if state.all_remote_items.is_empty() { items } else { catalog.as_slice() };
+            let live = if state.all_remote_items.is_empty() && state.network_tiles.is_empty() { items } else { catalog.as_slice() };
+            let mut history_items = std::borrow::Cow::Borrowed(live);
+            if !state.history_metadata.is_empty() {
+                let present: std::collections::HashSet<_> = live.iter().map(|m| &m.fingerprint).collect();
+                for (fp, saved) in &state.history_metadata {
+                    if !present.contains(fp) { history_items.to_mut().push(saved.clone()); }
+                }
+            }
+            let items = history_items.as_ref();
             // Two History designs, one per theme family: the Netflix
             // skin gets the heatmap/analytics redesign; every other
             // theme keeps the classic day-grouped page.
@@ -10372,7 +10380,7 @@ mod redesign_tests {
             clip.episode_number = Some(8);
             let items = [clip];
             state.history_ui.cached_snapshot = Some(crate::history::data::build_history_snapshot(
-                std::slice::from_ref(&session), &items, &Default::default(), &Default::default(),
+                std::slice::from_ref(&session), &items, &Default::default(), &Default::default(), &Default::default(),
                 &Default::default(), &Default::default(), chrono::Local::now().year(), false));
             let mut labels = Vec::new();
             for _ in 0..3 {

@@ -14,7 +14,7 @@ use std::{
     path::PathBuf,
     ptr::NonNull,
     sync::{Arc, Condvar, Mutex as StdMutex, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy)]
@@ -59,7 +59,16 @@ struct SeekCoalesceSlot {
 
 use valor_core::settings::NetworkCache;
 
+struct TrackChange {
+    token:u64,
+    started:Instant,
+    label:&'static str,
+    finished:Option<(Instant,bool)>,
+}
+
 pub struct PlayerService {
+    track_tx: std::sync::mpsc::Sender<(PlayerCommand, Arc<Mutex<TrackChange>>)>,
+    track_status: Mutex<Option<Arc<Mutex<TrackChange>>>>,
     network_cache: Arc<RwLock<NetworkCache>>,
     open_generation: Arc<AtomicU64>,
     core: Arc<Mutex<PlayerCore>>,
@@ -394,7 +403,22 @@ impl PlayerService {
                     }
                 }
             });
+        // Serialize mpv track operations away from the render thread. A slow
+        // demuxer must not block the UI while it changes its selected streams.
+        let (track_tx, track_rx) = std::sync::mpsc::channel::<(PlayerCommand, Arc<Mutex<TrackChange>>)>();
+        let decoder = Arc::downgrade(&core);
+        let _ = std::thread::Builder::new().name("valor-tracks".into()).spawn(move || {
+            while let Ok((cmd, state)) = track_rx.recv() {
+                let Some(core) = decoder.upgrade() else {break};
+                let mut core = core.lock();
+                if state.lock().token != core.token {state.lock().finished=Some((Instant::now(),false));continue}
+                let result = core.handle_command(cmd);
+                core.last_tracks = Instant::now() - Duration::from_millis(260);
+                state.lock().finished = Some((Instant::now(), result.is_ok()));
+            }
+        });
         Self {
+            track_tx, track_status:Mutex::new(None),
             network_cache,
             open_generation: Arc::new(AtomicU64::new(0)),
             core,
@@ -410,6 +434,22 @@ impl PlayerService {
         if *self.network_cache.read() != config {
             *self.network_cache.write() = config;
         }
+    }
+
+    pub fn track_feedback(&self,token:u64,waiting:bool)->Option<(&'static str,bool)> {
+        let mut slot=self.track_status.lock();
+        let status=slot.as_ref()?.lock();
+        if status.token==token {
+            match status.finished {
+                None => return Some((status.label,true)),
+                Some((at,false)) if at.elapsed()<Duration::from_secs(3)=>return Some(("Track unavailable",false)),
+                Some((_,true)) if waiting || status.started.elapsed()<Duration::from_millis(350)=>return Some((status.label,true)),
+                _=>{}
+            }
+        }
+        drop(status);
+        *slot=None;
+        None
     }
 
     pub fn send(&self, command: PlayerCommand) -> Result<(), String> {
@@ -612,6 +652,18 @@ impl PlayerService {
                     return Ok(());
                 }
                 self.core.lock().handle_command(command)
+            }
+            cmd @ (PlayerCommand::SelectTrack {..} | PlayerCommand::DisableSubtitles {..} | PlayerCommand::LoadSubtitle {..}) => {
+                let (token,label)=match &cmd {
+                    PlayerCommand::SelectTrack{token,kind,..} if kind=="audio" => (*token,"Switching audio…"),
+                    PlayerCommand::SelectTrack{token,..}|PlayerCommand::DisableSubtitles{token}|PlayerCommand::LoadSubtitle{token,..} => (*token,"Updating subtitles…"),
+                    _=>unreachable!()
+                };
+                if self.snapshot.read().token!=token {return Ok(())}
+                let state=Arc::new(Mutex::new(TrackChange{token,started:Instant::now(),label,finished:None}));
+                self.track_tx.send((cmd,state.clone())).map_err(|_|"Track service unavailable".to_owned())?;
+                *self.track_status.lock()=Some(state);
+                Ok(())
             }
             other => self.core.lock().handle_command(other),
         }
@@ -1097,6 +1149,13 @@ impl PlayerCore {
                     "sub" => "sid",
                     _ => return Ok(()),
                 };
+                if self.snapshot.read().tracks.iter().any(|t|t.kind==kind && t.id==id && t.selected) {
+                    return Ok(());
+                }
+                let mpv = self.mpv()?;
+                mpv.set_property(property, id as i64)
+                    .or_else(|_| mpv.set_property(property, id.to_string()))
+                    .map_err(|e|e.to_string())?;
                 if property == "sid" {
                     self.auto_sub_resolved_path = self.active_path.clone();
                     self.user_sub_track_id = Some(id);
@@ -1114,9 +1173,6 @@ impl PlayerCore {
                 if property == "sid" {
                     let _ = mpv.set_property("sub-visibility", true);
                 }
-                let _ = mpv
-                    .set_property(property, id as i64)
-                    .or_else(|_| mpv.set_property(property, id.to_string()));
                 let mut snap = self.snapshot.write();
                 for t in &mut snap.tracks {
                     if t.kind == kind {
@@ -1757,7 +1813,7 @@ impl PlayerCore {
                     target_secs > 0.0,
                 );
             }
-            configure_remote_buffer(mpv, config, self.remote.disk.is_some());
+            configure_remote_buffer(mpv, config, config.disk_enabled && self.remote.disk.is_some());
             let original = path.to_string_lossy();
             let source = self.remote.disk.as_ref().map_or(original.as_ref(), |cache| cache.url.as_str());
             let _ = mpv.command("loadfile", &[source, "replace"]);
@@ -1890,11 +1946,12 @@ impl PlayerCore {
         if self.next_retry_at.is_some() {
             return;
         }
-        let friendly = friendly_load_error(mpv_code, detail);
+        let issue = self.remote.disk.as_ref().and_then(|cache| cache.issue());
+        let friendly = issue.map(str::to_owned).unwrap_or_else(|| friendly_load_error(mpv_code, detail));
         let is_remote = is_remote_stream_path(&path);
         // Format/codec problems won't fix themselves; surface them at
         // once instead of burning retries (manual Retry still works).
-        let retryable = is_retryable_load_error(mpv_code);
+        let retryable = issue.is_none() && is_retryable_load_error(mpv_code);
         // Resume point for a possible retry of a server-started stream.
         if self.server_started_stream {
             self.retry_resume_secs = self
@@ -2295,6 +2352,17 @@ impl PlayerCore {
                 }
                 _ => {}
             }
+        }
+        // The origin can return a web page before mpv finishes probing the socket.
+        // Publish that result immediately, even if mpv has not sent EndFile yet.
+        if !self.ever_loaded && self.active_path.is_some()
+            && self.remote.disk.as_ref().is_some_and(|cache| cache.issue().is_some())
+        {
+            if self.snapshot.read().state != PlaybackState::Error {
+                self.next_retry_at = None;
+                self.handle_load_failure(-13, "");
+            }
+            return;
         }
         // Scheduled automatic retries (backoff) fire here; pump() runs
         // every UI frame, so no extra thread/timer is needed.
@@ -4074,7 +4142,7 @@ fn load_path(
             config,
             resume_secs > 0.0,
         );
-        configure_remote_buffer(mpv, config, remote.disk.is_some());
+        configure_remote_buffer(mpv, config, config.disk_enabled && remote.disk.is_some());
     } else {
         let _ = mpv.set_property("cache-pause-wait", 0.1_f64);
         let _ = mpv.set_property("cache-secs", 30.0_f64);
@@ -4192,6 +4260,54 @@ fn native_gl_proc(_: &(), _: &str) -> *mut c_void {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn web_response_ends_loading_without_retries() {
+        use super::*;
+        use std::io::{Read, Write};
+        for (status, expected) in [
+            ("200 OK", "VAL-114"),
+            ("401 Unauthorized", "VAL-102"),
+            ("403 Forbidden", "VAL-102"),
+            ("404 Not Found", "VAL-104"),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let path = PathBuf::from(format!(
+                "http://{}/movie.mkv",
+                listener.local_addr().unwrap()
+            ));
+            std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0; 2048];
+                let _ = conn.read(&mut buf).unwrap();
+                write!(conn, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 4\r\n\r\npage").unwrap();
+            });
+            let player = PlayerService::spawn(None);
+            player
+                .send(PlayerCommand::Open {
+                    paths: vec![path.clone()],
+                    start_index: 0,
+                    start_position_secs: 0.,
+                    origin: crate::OpenOrigin::default(),
+                    server_started: false,
+                })
+                .unwrap();
+            let start = Instant::now();
+            loop {
+                player.pump();
+                let snapshot = player.snapshot().read().clone();
+                if snapshot.state == PlaybackState::Error {
+                    assert_eq!(snapshot.error_message.as_deref(), Some(expected));
+                    assert_eq!(snapshot.path, Some(path));
+                    assert!(!snapshot.retry_in_progress);
+                    assert_eq!(snapshot.retry_count, 0);
+                    break;
+                }
+                assert!(start.elapsed().as_secs() < 5, "{:?}", snapshot.state);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+    }
+
     #[test]
     fn network_cache_allocation_reaches_mpv_and_survives_skips() {
         use super::*;

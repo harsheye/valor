@@ -16,7 +16,6 @@ use crate::shell::ShellAction;
 use crate::shell_state::ShellState;
 use crate::shell_tokens::{spacing, typography, ShellTokens};
 use crate::texture_cache::LruTextureCache;
-use crate::ui_helpers::sub_divider;
 use crate::view_models::{
     FilterPill, LibraryTab, MovieCardViewModel, SeriesCardViewModel,
 };
@@ -473,13 +472,11 @@ pub(crate) fn render_named_poster_card(
     }
 }
 
-fn file_actions(path: &str) -> [(&'static str, &'static str, ShellAction); 3] {
-    [
-        ("pencil-simple", "Rename…", ShellAction::RenameFile(path.into())),
-        ("folder-open", "Move to…", ShellAction::MoveFile(path.into())),
-        ("trash", "Delete…", ShellAction::DeleteFile(path.into())),
-    ]
-}
+pub const TRASH_LABEL: &str = if cfg!(windows) {
+    "Move to Recycle Bin"
+} else {
+    "Move to Trash"
+};
 
 pub(crate) fn attach_media_context_menu(
     resp: &egui::Response,
@@ -488,7 +485,14 @@ pub(crate) fn attach_media_context_menu(
     selected_media_info: &mut Option<String>,
     action: &mut ShellAction,
 ) {
-    attach_file_menu(resp, file_path, fingerprint, selected_media_info, action, false);
+    attach_file_menu(
+        resp,
+        file_path,
+        fingerprint,
+        selected_media_info,
+        action,
+        false,
+    );
 }
 
 pub(crate) fn attach_file_menu(
@@ -499,73 +503,251 @@ pub(crate) fn attach_file_menu(
     action: &mut ShellAction,
     this_pc: bool,
 ) {
+    media_menu(
+        resp,
+        file_path,
+        fingerprint,
+        selected_media_info,
+        action,
+        this_pc,
+        None,
+    );
+}
+
+struct CardHeading<'a> {
+    title: &'a str,
+    metadata: &'a str,
+    favourite: bool,
+}
+
+fn media_menu(
+    resp: &egui::Response,
+    file_path: &str,
+    fingerprint: &str,
+    selected_media_info: &mut Option<String>,
+    action: &mut ShellAction,
+    this_pc: bool,
+    heading: Option<CardHeading<'_>>,
+) {
     let palette = crate::ui_kit::palette(&resp.ctx);
-    let frame = egui::Frame::popup(&resp.ctx.global_style()).fill(palette.card)
-        .stroke(Stroke::new(1., palette.line)).corner_radius(11).inner_margin(5);
-    egui::Popup::context_menu(resp).frame(frame).show(|ui| {
-        let t = crate::motion::popup(ui, resp.id.with("menu_reveal"), crate::motion::reduced(ui.ctx()));
-        crate::motion::dropdown(ui, Vec2::new(300., 460.), t);
-        ui.set_width(192.);
+    let frame = Frame::popup(&resp.ctx.global_style())
+        .fill(palette.card)
+        .stroke(Stroke::new(1., palette.line))
+        .corner_radius(13)
+        .inner_margin(6);
+    let popup = if heading.is_some() {
+        egui::Popup::menu(resp)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(5.)
+    } else {
+        egui::Popup::context_menu(resp)
+    };
+    popup.width(220.).frame(frame).show(|ui| {
+        ui.set_width(220.);
         ui.spacing_mut().item_spacing.y = 2.;
-        let entry = |ui: &mut Ui, icon, label: &str| {
-            crate::ui_kit::menu_action(ui, icon, label, palette.text, palette.card_hover, None)
+        let local = !card_is_remote(file_path);
+        let manage = local && this_pc && std::path::Path::new(file_path).is_absolute();
+        let fav_label = match &heading {
+            Some(h) if h.favourite => "Remove from Favourites",
+            Some(_) => "Add to Favourites",
+            None => "Toggle Favourite",
         };
-        if entry(ui, "play", "Play in Valor") {
-            *action = ShellAction::PlayMedia(std::path::PathBuf::from(file_path));
-            ui.close();
-        }
-        if entry(ui, "screencast", "Cast to device...") {
-            *action = ShellAction::CastMedia(std::path::PathBuf::from(file_path));
-            ui.close();
-        }
-        if entry(ui, "queue", "Add to Queue") {
-            *action = ShellAction::EnqueueMedia(vec![std::path::PathBuf::from(file_path)]);
-            ui.close();
-        }
-        if entry(ui, "plus", "Add to Playlist...") {
-            *action = ShellAction::OpenAddToPlaylistModal(file_path.to_string());
-            ui.close();
-        }
-        if !fingerprint.is_empty() && entry(ui, "heart", "Toggle Favourite") {
-            *action = ShellAction::ToggleFavourite(fingerprint.to_string());
-            ui.close();
-        }
-    if !file_path.starts_with("http://") && !file_path.starts_with("https://") {
-        if !fingerprint.is_empty() && entry(ui, "pencil-simple", "Change TMDB ID…") {
-            *action = ShellAction::ChangeTmdb(fingerprint.to_string());
-            ui.close();
-        }
-        if entry(ui, "cloud", "Share to Network…") {
-                *action = ShellAction::QuickSharePath {
-                    scope_kind: "item".to_string(),
-                    target_path: file_path.to_string(),
-                };
-                ui.close();
+        let separator = |ui: &mut Ui| {
+            let (r, _) = ui.allocate_exact_size(Vec2::new(220., 9.), Sense::hover());
+            ui.painter().hline(
+                r.x_range().shrink(7.),
+                r.center().y,
+                Stroke::new(1., palette.line),
+            );
+        };
+        let max_height = (ui.ctx().content_rect().height() - 40.).max(120.);
+        let mut rows = |ui: &mut Ui| {
+            if let Some(h) = heading {
+                Frame::new()
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(200.);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(h.title)
+                                    .strong()
+                                    .size(14.)
+                                    .color(palette.text),
+                            )
+                            .truncate(),
+                        );
+                        if !h.metadata.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(h.metadata).size(11.5).color(palette.text_2),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                separator(ui);
             }
-        }
-        if entry(ui, "squares-four", "Open with...") {
-            *action = ShellAction::OpenWithApp(std::path::PathBuf::from(file_path));
-            ui.close();
-        }
-        if this_pc && std::path::Path::new(file_path).is_absolute() {
-            ui.separator();
-            for (icon, label, op) in file_actions(file_path) {
-                if entry(ui, icon, label) {
-                    *action = op;
-                    ui.close();
+            let entry = |ui: &mut Ui, icon, label: &str| {
+                crate::ui_kit::menu_action(ui, icon, label, palette.text, palette.card_hover, None)
+            };
+            let mut selected = None;
+            if entry(ui, "play", "Play in Valor") {
+                selected = Some(ShellAction::PlayMedia(file_path.into()));
+            }
+            if entry(ui, "queue", "Add to Queue") {
+                selected = Some(ShellAction::EnqueueMedia(vec![file_path.into()]));
+            }
+            if entry(ui, "screencast", "Cast to device…") {
+                selected = Some(ShellAction::CastMedia(file_path.into()));
+            }
+            if entry(ui, "squares-four", "Open with…") {
+                selected = Some(ShellAction::OpenWithApp(file_path.into()));
+            }
+            separator(ui);
+            if !fingerprint.is_empty() && entry(ui, "heart", fav_label) {
+                selected = Some(ShellAction::ToggleFavourite(fingerprint.into()));
+            }
+            if entry(ui, "plus", "Add to Playlist…") {
+                selected = Some(ShellAction::OpenAddToPlaylistModal(file_path.into()));
+            }
+            if local {
+                if entry(ui, "cloud", "Share to Network…") {
+                    selected = Some(ShellAction::QuickSharePath {
+                        scope_kind: "item".into(),
+                        target_path: file_path.into(),
+                    });
+                }
+                if !fingerprint.is_empty() && entry(ui, "pencil-simple", "Change TMDB ID…") {
+                    selected = Some(ShellAction::ChangeTmdb(fingerprint.into()));
                 }
             }
-        }
-        if entry(ui, "folder-open", "Show in Explorer") {
-            *action = ShellAction::OpenInExplorer(std::path::PathBuf::from(file_path));
-            ui.close();
-        }
-        ui.separator();
-        if entry(ui, "info", "File information") {
-            *selected_media_info = Some(fingerprint.to_string());
-            ui.close();
+            separator(ui);
+            if entry(ui, "info", "File information") {
+                *selected_media_info = Some(fingerprint.into());
+                ui.close();
+            }
+            let reveal = if cfg!(target_os = "macos") {
+                "Show in Finder"
+            } else if cfg!(windows) {
+                "Show in Explorer"
+            } else {
+                "Show in folder"
+            };
+            if local && entry(ui, "folder-open", reveal) {
+                selected = Some(ShellAction::OpenInExplorer(file_path.into()));
+            }
+            if manage {
+                if entry(ui, "pencil-simple", "Rename…") {
+                    selected = Some(ShellAction::RenameFile(file_path.into()));
+                }
+                if entry(ui, "folder-open", "Move to…") {
+                    selected = Some(ShellAction::MoveFile(file_path.into()));
+                }
+                separator(ui);
+                let danger = Color32::from_rgb(255, 112, 116);
+                if crate::ui_kit::menu_action(
+                    ui,
+                    "trash",
+                    TRASH_LABEL,
+                    danger,
+                    danger.gamma_multiply(0.14),
+                    None,
+                ) {
+                    selected = Some(ShellAction::DeleteFile(file_path.into()));
+                }
+            }
+            if let Some(op) = selected {
+                *action = op;
+                ui.close();
+            }
+        };
+        // A scroll area limits the popup sizing pass. Let full-size menus measure
+        // all rows so egui can place them above a low anchor without clipping.
+        if max_height < 530. {
+            egui::ScrollArea::vertical()
+                .max_height(max_height)
+                .show(ui, rows);
+        } else {
+            rows(ui);
         }
     });
+}
+
+#[test]
+fn dots_menu_fits_and_requests_trash_confirmation() {
+    use egui::{pos2, vec2, Event, PointerButton, RawInput};
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 600.));
+    let path = std::env::temp_dir().join("Example.mp4");
+    let mut frame = |click: Option<(Pos2, bool)>| {
+        let mut action = ShellAction::None;
+        let events = click
+            .map(|(pos, pressed)| {
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        pressed,
+                        button: PointerButton::Primary,
+                        modifiers: Default::default(),
+                    },
+                ]
+            })
+            .unwrap_or_default();
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let dots = ui.interact(
+                    Rect::from_center_size(pos2(930., 565.), vec2(26., 20.)),
+                    egui::Id::unique("test_more"),
+                    Sense::click(),
+                );
+                media_menu(
+                    &dots,
+                    &path.to_string_lossy(),
+                    "fp",
+                    &mut None,
+                    &mut action,
+                    true,
+                    Some(CardHeading {
+                        title: "Example",
+                        metadata: "MP4",
+                        favourite: false,
+                    }),
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let labels = out
+            .shapes
+            .into_iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(t) = shape.shape {
+                    Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+                } else {
+                    None
+                }
+            })
+            .collect::<HashMap<_, _>>();
+        (action, labels)
+    };
+    frame(None);
+    frame(Some((pos2(930., 565.), true)));
+    frame(Some((pos2(930., 565.), false)));
+    frame(None);
+    let (_, labels) = frame(None);
+    let trash = labels[TRASH_LABEL];
+    assert!(
+        screen.contains(trash) && screen.contains(labels["Example"]),
+        "{labels:?}"
+    );
+    assert!(labels["Play in Valor"].y < labels["Rename…"].y && labels["Rename…"].y < trash.y);
+    frame(Some((trash, true)));
+    assert!(matches!(frame(Some((trash, false))).0, ShellAction::DeleteFile(p) if p == path));
 }
 
 /// True when a card's file path is a remote stream URL (polled
@@ -588,200 +770,6 @@ pub(crate) struct UnifiedMediaCard<'a> {
     pub is_watched: bool,
     pub tooltip: Option<String>,
     pub is_remote: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_card_options_popover(
-    ui: &mut Ui,
-    menu_id: egui::Id,
-    anchor_id: egui::Id,
-    dots_rect: Rect,
-    dots_clicked: bool,
-    this_pc: bool,
-    key: &str,
-    title: &str,
-    meta_line: &str,
-    file_path: &str,
-    fingerprint: &str,
-    state: &mut ShellState,
-    tokens: &ShellTokens,
-    action: &mut ShellAction,
-) {
-    let open_fp: Option<String> = ui.data(|d| d.get_temp(menu_id)).flatten();
-    if open_fp.as_deref() != Some(key) {
-        return;
-    }
-    let menu_t = crate::motion::popup(ui, menu_id.with(key), state.settings_reduce_motion);
-    let a_rect: Rect = ui.data(|d| d.get_temp(anchor_id)).unwrap_or(dots_rect);
-    let pop_w = 276.0;
-    let screen = ui.ctx().content_rect();
-    let pop_x = (a_rect.right() - pop_w).clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0));
-    let is_remote = file_path.starts_with("http://") || file_path.starts_with("https://");
-    let manage = this_pc && std::path::Path::new(file_path).is_absolute();
-    let pop_y = (a_rect.bottom() + 6.0).min((screen.bottom() - if is_remote { 290.0 } else if manage { 410.0 } else { 320.0 }).max(8.0));
-    let pop_pos = egui::pos2(pop_x, pop_y);
-    let pop_area = egui::Area::new(ui.scope_id().with(("card_more_area", key)))
-        .order(egui::Order::Foreground)
-        .fixed_pos(pop_pos)
-        .show(ui.ctx(), |ui| {
-            crate::motion::dropdown(ui, Vec2::new(pop_w,410.), menu_t);
-            Frame::new()
-                .fill(tokens.window_bg)
-                .stroke(Stroke::new(1.0, tokens.divider))
-                .corner_radius(CornerRadius::same(14))
-                .inner_margin(14.0)
-                .show(ui, |ui| {
-                    ui.set_width(pop_w - 28.0);
-                    ui.label(RichText::new(title).size(13.0).strong().color(tokens.text_primary));
-                    if !meta_line.is_empty() {
-                        ui.label(RichText::new(meta_line).size(11.0).color(tokens.text_secondary));
-                    }
-                    ui.add_space(12.0);
-                    ui.columns(4, |cols| {
-                        let quick = [
-                            (0, "Play", true),
-                            (1, "Queue", false),
-                            (2, "Open with", false),
-                            (3, "File info", false),
-                        ];
-                        for (qi, (kind, lbl, is_accent)) in quick.into_iter().enumerate() {
-                            cols[qi].vertical_centered(|ui| {
-                                let (cr, c_resp) = ui.allocate_exact_size(Vec2::splat(36.0), Sense::click());
-                                if c_resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                ui.painter().circle_filled(
-                                    cr.center(),
-                                    18.0,
-                                    if is_accent {
-                                        tokens.accent
-                                    } else if c_resp.hovered() {
-                                        tokens.hover_fill
-                                    } else {
-                                        tokens.field_fill
-                                    },
-                                );
-                                match kind {
-                                    0 => paint_play_triangle(
-                                        ui.painter(),
-                                        cr.center(),
-                                        6.0,
-                                        crate::ui_kit::contrast_on_accent(tokens.accent),
-                                    ),
-                                    1 => {
-                                        ui.painter().text(
-                                            cr.center(),
-                                            Align2::CENTER_CENTER,
-                                            "+",
-                                            FontId::proportional(16.0),
-                                            tokens.text_primary,
-                                        );
-                                    }
-                                    2 => {
-                                        let c = cr.center();
-                                        let st = Stroke::new(1.4, tokens.text_primary);
-                                        let bx = Rect::from_center_size(c + Vec2::new(-1.0, 1.0), Vec2::splat(9.0));
-                                        ui.painter().line_segment([bx.left_top(), bx.left_bottom()], st);
-                                        ui.painter().line_segment([bx.left_bottom(), bx.right_bottom()], st);
-                                        ui.painter().line_segment([bx.left_top(), egui::pos2(c.x - 1.0, bx.top())], st);
-                                        ui.painter().line_segment([egui::pos2(bx.right(), c.y + 1.0), bx.right_bottom()], st);
-                                        let tip = egui::pos2(c.x + 5.0, c.y - 5.0);
-                                        ui.painter().line_segment([c + Vec2::new(-1.0, 1.0), tip], st);
-                                        ui.painter().line_segment([tip, tip + Vec2::new(-4.5, 0.0)], st);
-                                        ui.painter().line_segment([tip, tip + Vec2::new(0.0, 4.5)], st);
-                                    }
-                                    _ => {
-                                        ui.painter().text(
-                                            cr.center(),
-                                            Align2::CENTER_CENTER,
-                                            "i",
-                                            FontId::proportional(14.0),
-                                            tokens.text_primary,
-                                        );
-                                    }
-                                }
-                                ui.add_space(4.0);
-                                let label = ui.add(egui::Label::new(RichText::new(lbl).size(11.0).color(tokens.text_secondary)).sense(Sense::click())).on_hover_cursor(egui::CursorIcon::PointingHand);
-                                if label.clicked() || c_resp.clicked() {
-                                    match kind {
-                                        0 => *action = ShellAction::PlayMedia(std::path::PathBuf::from(file_path)),
-                                        1 => *action = ShellAction::EnqueueMedia(vec![std::path::PathBuf::from(file_path)]),
-                                        2 => *action = ShellAction::OpenWithApp(std::path::PathBuf::from(file_path)),
-                                        _ => state.selected_media_info = Some(fingerprint.to_string()),
-                                    }
-                                    ui.data_mut(|d| d.insert_temp::<Option<String>>(menu_id, None));
-                                }
-                            });
-                        }
-                    });
-                    ui.add_space(10.0);
-                    sub_divider(ui, tokens);
-                    ui.add_space(6.0);
-                    let is_fav = !fingerprint.is_empty() && state.favourites.contains(fingerprint);
-                    let fav_label = if is_fav {
-                        "Remove from Favourites"
-                    } else {
-                        "Add to Favourites"
-                    };
-                    let mut rows: Vec<(u8, &str)> = vec![
-                        (1, "Cast to device..."),
-                        (3, "Add to Playlist..."),
-                        (4, fav_label),
-                    ];
-                    if !is_remote {
-                    rows.push((9, "Change TMDB ID…"));
-                    rows.push((8, "Share to Network…"));
-                    }
-        if !is_remote { rows.push((6, "Show in Explorer")); }
-                    if manage {
-                        for (idx, (_, label, _)) in file_actions(file_path).into_iter().enumerate() {
-                            rows.push((10 + idx as u8, label));
-                        }
-                    }
-                    for (act_id, lbl) in rows {
-                        let (rr, r_resp) = ui.allocate_exact_size(Vec2::new(pop_w - 28.0, 28.0), Sense::click());
-                        if r_resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                            ui.painter().rect_filled(rr, CornerRadius::same(7), tokens.hover_fill);
-                        }
-                        ui.painter().text(
-                            egui::pos2(rr.left() + 8.0, rr.center().y),
-                            Align2::LEFT_CENTER,
-                            lbl,
-                            FontId::proportional(12.5),
-                            tokens.text_primary,
-                        );
-                        if r_resp.clicked() {
-                            match act_id {
-                                10..=12 => *action = file_actions(file_path).into_iter().nth((act_id - 10) as usize).unwrap().2,
-                                0 => *action = ShellAction::PlayMedia(std::path::PathBuf::from(file_path)),
-                                1 => *action = ShellAction::CastMedia(std::path::PathBuf::from(file_path)),
-                                2 => *action = ShellAction::EnqueueMedia(vec![std::path::PathBuf::from(file_path)]),
-                                3 => *action = ShellAction::OpenAddToPlaylistModal(file_path.to_string()),
-                                4 => {
-                                    if !fingerprint.is_empty() {
-                                        *action = ShellAction::ToggleFavourite(fingerprint.to_string());
-                                    }
-                                }
-                                8 => {
-                                    *action = ShellAction::QuickSharePath {
-                                        scope_kind: "item".to_string(),
-                                        target_path: file_path.to_string(),
-                                    };
-                                }
-                            9 => *action = ShellAction::ChangeTmdb(fingerprint.to_string()),
-                            5 => *action = ShellAction::OpenWithApp(std::path::PathBuf::from(file_path)),
-                                6 => *action = ShellAction::OpenInExplorer(std::path::PathBuf::from(file_path)),
-                                _ => state.selected_media_info = Some(fingerprint.to_string()),
-                            }
-                            ui.data_mut(|d| d.insert_temp::<Option<String>>(menu_id, None));
-                        }
-                    }
-                });
-        });
-    if ui.input(|i| i.pointer.any_click()) && !pop_area.response.contains_pointer() && !dots_clicked {
-        ui.data_mut(|d| d.insert_temp::<Option<String>>(menu_id, None));
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1061,14 +1049,18 @@ pub(crate) fn render_unified_media_card(
             Sense::click(),
         )
         .on_hover_text("More options");
+    d_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More options"));
+    let active = d_resp.hovered() || d_resp.has_focus() || egui::Popup::menu(&d_resp).is_open();
+    if active {
+        ui.painter().rect_filled(dots_rect, 8, tokens.hover_fill);
+    }
     if d_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    for dx in [-4.5_f32, 0.0, 4.5] {
+    for dx in [-5., 0., 5.] {
         ui.painter().circle_filled(
-            egui::pos2(dots_rect.center().x + dx, dots_rect.center().y),
-            1.4,
-            tokens.accent,
+            dots_rect.center() + Vec2::new(dx, 0.), 1.5,
+            if active { tokens.text_primary } else { tokens.text_secondary },
         );
     }
 
@@ -1087,36 +1079,10 @@ pub(crate) fn render_unified_media_card(
         if response.hovered() { tokens.accent } else { tokens.text_primary },
     );
 
-    let menu_id = egui::Id::new("global_media_card_more_fp");
-    let anchor_id = egui::Id::new("global_media_card_more_pos");
-    let dots_clicked = d_resp.clicked();
-    if dots_clicked {
-        let cur: Option<String> = ui.data(|d| d.get_temp(menu_id)).flatten();
-        if cur.as_deref() == Some(key) {
-            ui.data_mut(|d| d.insert_temp::<Option<String>>(menu_id, None));
-        } else {
-            ui.data_mut(|d| {
-                d.insert_temp(menu_id, Some(key.to_string()));
-                d.insert_temp(anchor_id, dots_rect);
-            });
-        }
-    }
-    render_card_options_popover(
-        ui,
-        menu_id,
-        anchor_id,
-        dots_rect,
-        dots_clicked,
-        scope_salt == "this_pc",
-        key,
-        card.title,
-        &metadata,
-        card.file_path,
-        card.fingerprint,
-        state,
-        tokens,
-        action,
-    );
+    media_menu(&d_resp, card.file_path, card.fingerprint, &mut state.selected_media_info,
+        action, scope_salt == "this_pc", Some(CardHeading {
+            title: card.title, metadata: &metadata, favourite: is_fav,
+        }));
 
     let meta_y = title_y + 22.0;
     if !metadata.is_empty() {

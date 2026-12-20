@@ -125,15 +125,11 @@ impl Database {
         Ok(db)
     }
 
-    /// Drop metadata_overrides whose fingerprint no longer exists in
-    /// items (files deleted from disk / folders removed). Manual
-    /// matches are keyed by fingerprint, which changes when a file is
-    /// replaced — without this, orphans accumulate forever and keep
-    /// the COALESCE upsert guard matching stale rows.
+    /// A removed file may still have a manual match needed by History.
     pub fn prune_orphan_overrides(&self) {
         let conn = self.conn.lock();
         let _ = conn.execute(
-            "DELETE FROM metadata_overrides WHERE fingerprint NOT IN (SELECT fingerprint FROM items)",
+            "DELETE FROM metadata_overrides WHERE fingerprint NOT IN (SELECT fingerprint FROM items UNION SELECT fingerprint FROM watch_sessions)",
             [],
         );
     }
@@ -1827,10 +1823,8 @@ impl Database {
             "DELETE FROM items WHERE series_id = ?1 OR title = ?1;",
             params![series_key],
         )?;
-        conn.execute(
-            "DELETE FROM series WHERE id = ?1 OR title = ?1;",
-            params![series_key],
-        )?;
+        // Series artwork and descriptions remain available to watch history.
+        // Library membership is determined by items, not by this metadata row.
         Ok(())
     }
 

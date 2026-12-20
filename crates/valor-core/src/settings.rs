@@ -423,6 +423,8 @@ pub struct Settings {
     pub default_sub_lang: String,
     #[serde(default = "default_audio_device")]
     pub audio_device: String,
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
     pub auto_next: bool,
     pub auto_next_countdown_secs: u32,
     pub auto_skip_intro: bool,
@@ -539,6 +541,7 @@ impl Default for Settings {
             default_audio_lang: "eng".to_string(),
             default_sub_lang: "eng".to_string(),
             audio_device: default_audio_device(),
+            always_on_top: true,
             auto_next: true,
             auto_next_countdown_secs: 5,
             auto_skip_intro: true,
@@ -649,6 +652,15 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::Settings;
+
+    #[test]
+    fn always_on_top_preserves_pip_default_and_saves_opt_out() {
+        let mut settings: Settings = toml::from_str("version = 1").unwrap();
+        assert!(settings.always_on_top && Settings::default().always_on_top);
+        settings.always_on_top = false;
+        let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+        assert!(!loaded.always_on_top);
+    }
 
     #[test]
     fn network_cache_defaults_limits_and_roundtrip() {

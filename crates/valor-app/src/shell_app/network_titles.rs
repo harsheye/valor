@@ -63,7 +63,7 @@ impl ValorShellApp {
             let Some(p) = self.positions.get(fp) else {
                 continue;
             };
-            if p.completed || p.position_secs <= 0. {
+            if p.position_secs <= 0. {
                 continue;
             }
             let reusable = valor_core::network_history::reusable(fp);
@@ -87,7 +87,7 @@ impl ValorShellApp {
                     id: session.id.clone(),
                     fingerprint: fp.clone(),
                     file_path: file_path.to_owned(),
-                    title: resolved,
+                    title: parsed.title.clone(),
                     duration: p.duration_secs,
                     size_bytes: 0,
                     width: None,
@@ -95,7 +95,7 @@ impl ValorShellApp {
                     is_hdr: false,
                     video_codec: None,
                     audio_codec: None,
-                    series_id: None,
+                    series_id: parsed.episode.map(|_|parsed.title.clone()),
                     season_number: parsed.season,
                     episode_number: parsed.episode,
                     is_missing: false,
@@ -105,6 +105,7 @@ impl ValorShellApp {
                 },
             ));
         }
+        self.state.bump_data_revision();
         let tiles = &mut self.state.network_tiles;
         tiles.clear();
         for (fp, item) in built {

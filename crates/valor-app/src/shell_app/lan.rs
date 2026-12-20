@@ -316,7 +316,7 @@ impl Scheduler {
     }
 
     pub fn cache(&self, items: &[ServerMediaItem]) {
-        let snapshot = items.to_vec();
+        let snapshot = items.iter().filter(|r|r.server_kind!="network-zip").cloned().collect();
         let previous = self.pending_cache.lock().unwrap().replace(snapshot);
         drop(previous);
         let _ = self.cache_tx.try_send(());

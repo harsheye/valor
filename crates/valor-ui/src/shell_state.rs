@@ -13,7 +13,7 @@ pub struct ServerLibraryItem {
     pub kind: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServerMediaItem {
     pub id: String,
     pub server_id: String,
@@ -80,7 +80,7 @@ pub struct ServerMediaItem {
 impl ServerMediaItem {
     pub fn peer_metadata(&self) -> Option<valor_core::models::PeerMetadata> {
         use valor_core::models::{MediaCategory, PeerMetadata};
-        if self.server_kind != "valor" { return None; }
+        if !matches!(self.server_kind.as_str(),"valor"|"network-zip") { return None; }
         let category = match self.media_kind.as_deref().unwrap_or(&self.kind).trim().to_ascii_lowercase().as_str() {
             "movie" => MediaCategory::Movie,
             "series" | "episode" => MediaCategory::Series,
@@ -704,6 +704,7 @@ pub struct ShellState {
     pub server_libraries: Vec<ServerLibraryItem>,
     pub active_server_lib_id: Option<String>,
     pub server_items: Vec<ServerMediaItem>,
+    pub history_metadata: HashMap<String, valor_core::models::MediaItem>,
     pub network_tiles: std::collections::HashMap<String, valor_core::models::MediaItem>,
     pub all_remote_items: Vec<ServerMediaItem>,
     // Never persist reachability. Cached catalogs need a successful sync this session.
@@ -1026,6 +1027,7 @@ impl ShellState {
             server_libraries: Vec::new(),
             active_server_lib_id: None,
             server_items: Vec::new(),
+            history_metadata: Default::default(),
             network_tiles: Default::default(),
             all_remote_items: Vec::new(),
             connected_server_ids: HashSet::new(),
@@ -1503,6 +1505,8 @@ impl ShellState {
                 });
             }
         }
+        let mut known:HashSet<_>=active.iter().map(|m|m.fingerprint.clone()).collect();
+        active.extend(self.network_tiles.values().filter(|m|!m.file_path.contains("/valor-zip/") && known.insert(m.fingerprint.clone())).cloned());
         // Manual TMDB matches are ground truth for tab placement: fold
         // them into the items first (so grouping/titles are right even
         // before the next rescan persists them), then pass the real map

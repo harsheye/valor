@@ -8,7 +8,10 @@ pub enum Choice {
 pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
     let s = raw.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|key| s.contains(key));
-    if has(&["val-113"]) {
+    if has(&["val-114"]) {
+        ("VAL-114", "This link opened a web page",
+         "The host returned a page instead of media. Open it in your browser, sign in if needed, then paste a direct media link into Valor.")
+    } else if has(&["val-113"]) {
         ("VAL-113", "Couldn’t resume this stream",
          "The server hasn’t supplied the saved section yet. Your position is saved. Retry to reconnect.")
     } else if has(&["render context", "render callback", "val-112"]) {
@@ -101,22 +104,31 @@ pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
 }
 
 pub fn show(ctx: &Context, raw: &str, clipboard: bool) -> Option<Choice> {
-    dialog(ctx, raw, clipboard, true, false)
+    dialog(ctx, raw, clipboard, true, false, None)
 }
 
 pub fn themed(ctx: &Context, raw: &str, netflix: bool) -> Option<Choice> {
-    dialog(ctx, raw, false, true, netflix)
+    dialog(ctx, raw, false, true, netflix, None)
 }
 
 pub fn terminal(ctx: &Context, raw: &str, netflix: bool) -> Option<Choice> {
-    dialog(ctx, raw, false, false, netflix)
+    dialog(ctx, raw, false, false, netflix, None)
 }
 
-fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool) -> Option<Choice> {
+pub fn browser_issue(
+    ctx: &Context,
+    raw: &str,
+    netflix: bool,
+    open: &mut dyn FnMut(),
+) -> Option<Choice> {
+    dialog(ctx, raw, false, false, netflix, Some(open))
+}
+
+fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool, mut browser: Option<&mut dyn FnMut()>) -> Option<Choice> {
     let (code, title, help) = explain(raw);
     let mut choice = None;
     if netflix {
-        return cinema_error(ctx, code, title, help, retry);
+        return cinema_error(ctx, code, title, help, retry, browser);
     }
     let accent = Color32::from_rgb(250, 154, 82);
     let modal = Modal::new(Id::unique("valor_playback_issue"))
@@ -146,6 +158,12 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool)
             ui.label(RichText::new(help).size(14.).color(Color32::from_gray(205)));
             ui.add_space(6.);
             ui.horizontal_wrapped(|ui| {
+                if let Some(open) = browser.as_mut() {
+                    if ui.add(Button::new(RichText::new("Open in browser").strong().color(Color32::BLACK))
+                        .fill(accent).corner_radius(8).min_size(vec2(148., 34.))).clicked() {
+                        open();
+                    }
+                }
                 if retry
                     && ui
                         .add(
@@ -180,7 +198,7 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool)
     choice
 }
 
-fn cinema_error(ctx: &Context, code: &str, title: &str, help: &str, retry: bool) -> Option<Choice> {
+fn cinema_error(ctx: &Context, code: &str, title: &str, help: &str, retry: bool, mut browser: Option<&mut dyn FnMut()>) -> Option<Choice> {
     let mut choice = None;
     let modal = Modal::new(Id::unique("cinema_playback_error"))
         .backdrop_color(Color32::from_black_alpha(238))
@@ -211,7 +229,7 @@ fn cinema_error(ctx: &Context, code: &str, title: &str, help: &str, retry: bool)
                 ui.label(RichText::new(help).size(15.).color(Color32::from_gray(202)));
                 ui.add_space(8.);
                 let primary = Button::new(
-                    RichText::new(if retry { "Try again" } else { "Go back" })
+                    RichText::new(if browser.is_some() { "Open in browser" } else if retry { "Try again" } else { "Go back" })
                         .strong()
                         .color(Color32::BLACK),
                 )
@@ -224,9 +242,13 @@ fn cinema_error(ctx: &Context, code: &str, title: &str, help: &str, retry: bool)
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .clicked()
                 {
-                    choice = Some(if retry { Choice::Retry } else { Choice::Back });
+                    if let Some(open) = browser.as_mut() {
+                        open();
+                    } else {
+                        choice = Some(if retry { Choice::Retry } else { Choice::Back });
+                    }
                 }
-                if retry
+                if (retry || browser.is_some())
                     && ui
                         .add(
                             Button::new(RichText::new("Go back").color(Color32::WHITE))
@@ -257,7 +279,7 @@ fn cinema_timeout_only_offers_retry_when_supported() {
         let ctx = Context::default();
         for frame in 0..3 {
             let mut out = ctx.run_ui(RawInput::default(), |ui| {
-                dialog(ui.ctx(), "VAL-107", false, retry, true);
+                dialog(ui.ctx(), "VAL-107", false, retry, true, None);
             });
             out.textures_delta.clear();
             let shown = |label: &str| {
@@ -287,4 +309,32 @@ fn mpv_codes_have_actionable_messages() {
     assert_eq!(explain("HTTP 403").0, "VAL-102");
     assert_eq!(explain("Raw(-15)").0, "VAL-109");
     assert!(!explain("Raw(-99)").2.contains("Raw"));
+}
+
+#[test]
+fn browser_action_for_page_and_access_errors_in_both_layouts() {
+    for cinema in [true, false] {
+        for code in ["VAL-114", "VAL-102"] {
+            let ctx = Context::default();
+            let mut labels = Vec::new();
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                    browser_issue(ui.ctx(), code, cinema, &mut || {
+                        panic!("unexpected automatic launch")
+                    });
+                });
+                out.textures_delta.clear();
+                for shape in out.shapes {
+                    if let Shape::Text(t) = shape.shape {
+                        labels.push(t.galley.text().to_string());
+                    }
+                }
+            }
+            assert!(labels.iter().any(|s| s == "Open in browser"));
+            assert!(labels.iter().any(|s| s == explain(code).1));
+            assert!(labels
+                .iter()
+                .any(|s| s == if cinema { "Go back" } else { "Back" }));
+        }
+    }
 }

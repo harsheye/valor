@@ -25,6 +25,7 @@ pub fn render_history_row(
     row_rect: Rect,
     item: &HistoryItem,
     trakt_connected: bool,
+    pending: bool,
     show_progress_col: bool,
     show_trakt_label: bool,
     scale: f32,
@@ -75,9 +76,13 @@ pub fn render_history_row(
     let mut ax = actions_x;
     if trakt_connected {
         let trakt_rect = Rect::from_min_size(pos2(ax, act_y), vec2(trakt_w, btn_h));
-        crate::icons::paint_asset(ui.painter(), trakt_rect.shrink(4. * scale),
-            if item.trakt_watched { "trakt-watched" } else { "trakt" }, egui::Color32::WHITE);
-        if ui.interact(trakt_rect, ui.scope_id().with("trakt"), Sense::click())
+        if pending {
+            egui::Spinner::new().color(pal.text).paint_at(ui, trakt_rect.shrink(6. * scale));
+        } else {
+            crate::icons::paint_asset(ui.painter(), trakt_rect.shrink(4. * scale),
+                if item.trakt_watched { "trakt-watched" } else { "trakt" }, egui::Color32::WHITE);
+        }
+        if !pending && ui.interact(trakt_rect, ui.scope_id().with("trakt"), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(if item.trakt_watched { "Mark watched again on Trakt" } else { "Mark watched on Trakt" })
             .clicked() {

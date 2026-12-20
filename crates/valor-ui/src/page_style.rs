@@ -175,7 +175,8 @@ pub fn dialogs(
         .active_items
         .iter()
         .chain(items)
-        .find(|m| m.fingerprint == fp);
+        .find(|m| m.fingerprint == fp)
+        .or_else(|| state.history_metadata.get(fp));
     let history = state.history_ui.cached_snapshot.as_ref().and_then(|h| {
         h.day_groups
             .iter()

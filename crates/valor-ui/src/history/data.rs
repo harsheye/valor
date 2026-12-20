@@ -75,7 +75,7 @@ pub struct HistoryItem {
 impl HistoryItem {
     // Rows can outlive the library snapshot when a file is deleted externally.
     pub fn playback_unavailable(&self) -> Option<&'static str> {
-        if valor_core::network_history::is_network(&self.fingerprint) {
+        if valor_core::network_history::is_network(&self.fingerprint) || self.fingerprint.starts_with("zip-") {
             self.file_path.as_os_str().is_empty().then_some("Temporary")
         } else {
             (!self.file_path.is_file()).then_some("Missing")
@@ -428,6 +428,7 @@ pub fn build_history_snapshot(
     sessions: &[WatchSession],
     items: &[MediaItem],
     tmdb_cache: &HashMap<String, TmdbSeriesInfo>,
+    details: &HashMap<String, TmdbSeriesInfo>,
     trakt_watched_keys: &HashSet<String>,
     confirmed_marks: &HashSet<String>,
     removed_session_ids: &HashSet<String>,
@@ -557,9 +558,9 @@ pub fn build_history_snapshot(
 
     for (idx, s) in active_sessions.iter().enumerate() {
         let day = s.start_time.with_timezone(&Local).date_naive();
-        let network = valor_core::network_history::is_network(&s.fingerprint);
+        let network = valor_core::network_history::is_network(&s.fingerprint) || s.fingerprint.starts_with("zip-");
         // A title alone cannot identify a deleted episode or a replacement file.
-        let media = if network { None } else { item_by_fp.get(s.fingerprint.as_str()).copied() };
+        let media = item_by_fp.get(s.fingerprint.as_str()).copied();
         let (title, episode) = parse_title_and_episode(&s.item_title, media);
         let watched = session_watch_secs(s);
 
@@ -621,10 +622,10 @@ pub fn build_history_snapshot(
         };
 
         let title_key = crate::shell_state::ShellState::tmdb_cache_key(&title);
-        let info = tmdb_cache
+        let info = details.get(&s.fingerprint).or_else(|| tmdb_cache
             .iter()
             .find(|(k, _)| crate::shell_state::ShellState::tmdb_cache_key(k.as_str()) == title_key)
-            .map(|(_, info)| info);
+            .map(|(_, info)| info));
         let rating = info
             .map(|i| i.vote_average)
             .filter(|r| *r > 0.0)
@@ -632,10 +633,7 @@ pub fn build_history_snapshot(
         let series_key = media
             .map(|m| series_title_from_item(m))
             .filter(|k| !k.trim().is_empty());
-        let info_for_series = series_key
-            .as_deref()
-            .and_then(|k| find_tmdb(k))
-            .or(info);
+        let info_for_series = details.get(&s.fingerprint).or_else(|| series_key.as_deref().and_then(|k| find_tmdb(k))).or(info);
         let backdrop_path = info_for_series.and_then(|i| i.backdrop_path.clone());
         let poster_path = info_for_series.and_then(|i| i.poster_path.clone());
         let imdb_id = info_for_series.and_then(|i| i.imdb_id.clone());
@@ -939,8 +937,129 @@ mod watch_time_tests {
     }
 
     #[test]
+    fn trakt_panel_shows_pending_until_confirmed() {
+        use crate::history::{row, trakt::TraktSyncEvent, HistoryUiState};
+        use egui::{pos2, vec2, Event, PointerButton, Pos2, Rect};
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let mut textures = crate::texture_cache::LruTextureCache::new();
+        let mut history = HistoryUiState::default();
+        let session = session(0., 45., 45);
+        let mut frame = |state: &HistoryUiState, click: Option<(Pos2, bool)>| {
+            let snap = build_history_snapshot(
+                std::slice::from_ref(&session),
+                &[],
+                &HashMap::new(),
+                &HashMap::new(),
+                &state.trakt.watched_keys,
+                &state.trakt.confirmed_marks,
+                &HashSet::new(),
+                Local::now().year(),
+                true,
+            );
+            let item = &snap.day_groups[0].items[0];
+            let mut result = row::RowOutcome::None;
+            let events = click
+                .map(|(pos, pressed)| {
+                    vec![
+                        Event::PointerMoved(pos),
+                        Event::PointerButton {
+                            pos,
+                            pressed,
+                            button: PointerButton::Primary,
+                            modifiers: Default::default(),
+                        },
+                    ]
+                })
+                .unwrap_or_default();
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 700.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let rect = Rect::from_min_size(
+                        pos2(30., 30.),
+                        vec2(1100., row::measure_expanded_height(1.)),
+                    );
+                    result = row::render_expanded_panel(
+                        ui,
+                        &mut textures,
+                        rect,
+                        item,
+                        false,
+                        false,
+                        true,
+                        state.trakt.pending.contains(&item.fingerprint),
+                        1.,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            let labels = out
+                .shapes
+                .into_iter()
+                .filter_map(|shape| {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
+                    } else {
+                        None
+                    }
+                })
+                .collect::<HashMap<_, _>>();
+            (result, labels)
+        };
+        let pos = frame(&history, None).1["Mark watched"];
+        frame(&history, Some((pos, true)));
+        let row::RowOutcome::MarkTrakt(payload) = frame(&history, Some((pos, false))).0 else {
+            panic!("missing watch action")
+        };
+        let fp = payload.fingerprint.clone();
+        assert!(matches!(
+            history.request_watch(payload.clone(), false),
+            crate::shell::ShellAction::MarkTraktWatched(_)
+        ));
+        assert_eq!(
+            history.request_watch(payload, false),
+            crate::shell::ShellAction::None
+        );
+        let pending = frame(&history, None).1;
+        assert!(pending.contains_key("Syncing…") && !pending.contains_key("On Trakt"));
+        frame(&history, Some((pos, true)));
+        assert!(matches!(
+            frame(&history, Some((pos, false))).0,
+            row::RowOutcome::None
+        ));
+        history
+            .trakt
+            .apply_event(TraktSyncEvent::MarkSucceeded { fingerprint: fp });
+        assert!(frame(&history, None).1.contains_key("On Trakt"));
+    }
+
+    #[test]
+    fn history_retains_artwork_after_removal_and_accepts_archive_routes() {
+        let play = session(0., 45., 45);
+        let mut details = HashMap::new();
+        details.insert(play.fingerprint.clone(), TmdbSeriesInfo {
+            poster_path: Some("poster.jpg".into()),
+            overview: "Retained overview".into(),
+            ..Default::default()
+        });
+        let snap = build_history_snapshot(&[play], &[], &HashMap::new(), &details,
+            &HashSet::new(), &HashSet::new(), &HashSet::new(), Local::now().year(), false);
+        let mut row = snap.day_groups[0].items[0].clone();
+        assert_eq!(row.overview,"Retained overview");
+        assert_eq!(row.poster_path,Some("poster.jpg".into()));
+        assert_eq!(row.playback_unavailable(),Some("Missing"));
+        row.fingerprint="zip-episode".into();
+        row.file_path="http://127.0.0.1:0/valor-zip/zip-episode".into();
+        assert_eq!(row.playback_unavailable(),None);
+    }
+
+    #[test]
     fn deleted_file_keeps_history_but_disables_playback() {
-        let snapshot = build_history_snapshot(&[session(0., 45., 45)], &[], &HashMap::new(),
+        let snapshot = build_history_snapshot(&[session(0., 45., 45)], &[], &HashMap::new(), &HashMap::new(),
             &HashSet::new(), &HashSet::new(), &HashSet::new(), Local::now().year(), false);
         let mut item = snapshot.day_groups[0].items[0].clone();
         assert_eq!(item.paused_at_secs, 45);
@@ -956,7 +1075,7 @@ mod watch_time_tests {
         for url in ["https://example.org/video?id=42", "https://example.org/video?expires=20"] {
             let mut stream = session(0., 45., 45);
             stream.fingerprint = url.into();
-            let snapshot = build_history_snapshot(&[stream], &[], &HashMap::new(),
+            let snapshot = build_history_snapshot(&[stream], &[], &HashMap::new(), &HashMap::new(),
                 &HashSet::new(), &HashSet::new(), &HashSet::new(), Local::now().year(), false);
             let item = &snapshot.day_groups[0].items[0];
             assert_eq!(item.paused_at_secs, 45);
@@ -979,7 +1098,7 @@ mod watch_time_tests {
         earlier.start_time -= Duration::minutes(5);
         earlier.end_time -= Duration::minutes(5);
         let latest = session(0.0, 10.0, 10);
-        let snapshot = build_history_snapshot(&[earlier, latest], &[], &HashMap::new(),
+        let snapshot = build_history_snapshot(&[earlier, latest], &[], &HashMap::new(), &HashMap::new(),
             &HashSet::new(), &HashSet::new(), &HashSet::new(), Local::now().year(), false);
         let item = &snapshot.day_groups[0].items[0];
         assert_eq!(item.watched_secs, 70);

@@ -230,11 +230,13 @@ pub fn render_history_page(
             + state.history_ui.trakt.watched_keys.len(),
         state.tmdb_series_cache.len(),
     );
-    if state.history_ui.cached_snapshot.is_none() || state.history_ui.cached_key != cache_key {
+    if state.history_ui.cached_snapshot.is_none() || state.history_ui.cached_key != cache_key || state.history_ui.cached_revision != state.data_revision as u64 {
+        state.history_ui.cached_revision = state.data_revision as u64;
         let snap = build_history_snapshot(
             sessions,
             items,
             &state.tmdb_series_cache,
+            &state.tmdb_library_details,
             &state.history_ui.trakt.watched_keys,
             &state.history_ui.trakt.confirmed_marks,
             &state.history_ui.removed_session_ids,
@@ -435,6 +437,7 @@ pub fn render_history_page(
                                                 r,
                                                 item,
                                                 trakt_connected,
+                                                state.history_ui.trakt.pending.contains(&item.fingerprint),
                                                 layout.show_progress_col,
                                                 layout.show_trakt_label,
                                                 scale,

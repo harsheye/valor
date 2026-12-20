@@ -463,6 +463,8 @@ struct State {
     resuming: bool,
     resume_deadline: Option<Instant>,
     failed: bool,
+    issue: Option<&'static str>,
+    redirect: Option<String>,
     handshake_failed: bool,
     warm_manifest: Option<Manifest>,
     frontier: u64,
@@ -496,7 +498,9 @@ impl Session {
     }
 
     pub fn start_with_resume(url: &str, config: NetworkCache, resuming: bool) -> Option<Self> {
-        if !config.disk_enabled {
+        // ZIP streams already translate seeks and must never be prefetched to EOF.
+        if url.starts_with("http://127.0.0.1:") && url.contains("/valor-zip/") { return None; }
+        if !config.disk_enabled && !is_gofile(url) {
             return None;
         }
         let limits = Limits::from(config);
@@ -530,7 +534,7 @@ impl Session {
             }
             // Instant cache-first open: expose cached bytes to mpv immediately
             // while the remote handshake validates in the background.
-            if let Some(manifest) = Manifest::load(&meta) {
+            if let Some(manifest) = config.disk_enabled.then(|| Manifest::load(&meta)).flatten() {
                 if let Ok(mut store) = Store::open(dir.clone(), manifest.key.clone(), limits) {
                     if !store.sizes.is_empty() {
                         store.meta_path = Some(meta.clone());
@@ -578,7 +582,7 @@ impl Session {
         thread::Builder::new()
             .name("valor-cache-download".into())
             .spawn(move || {
-                if download(&shared, &original, &dir, &meta, limits).is_err() {
+                if download(&shared, &original, &dir, &meta, limits, config.disk_enabled).is_err() {
                     let mut s = shared.state.lock();
                     if s.warm_manifest.is_some() || s.store.is_some() {
                         s.handshake_failed = true;
@@ -590,6 +594,10 @@ impl Session {
             })
             .ok()?;
         Some(session)
+    }
+
+    pub fn issue(&self) -> Option<&'static str> {
+        self.shared.state.lock().issue
     }
 
     pub fn finish_resume(&self) {
@@ -667,6 +675,12 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
         return Ok(());
     }
     if state.failed {
+        if state.issue.is_some() {
+            drop(state);
+            return stream.write_all(b"HTTP/1.1 422 Unprocessable Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+        let target = state.redirect.clone();
+        let url = target.as_deref().unwrap_or(url);
         drop(state);
         return write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
@@ -768,7 +782,78 @@ fn validate_range_response(
             .is_some_and(|s| s.starts_with(&expected) && s.ends_with(&format!("/{size}")))
 }
 
-fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits) -> io::Result<()> {
+fn is_gofile(url: &str) -> bool {
+    let Ok(uri) = url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    uri.scheme_str() == Some("https")
+        && uri.authority().is_some_and(|a| {
+            let host = a.as_str().to_ascii_lowercase();
+            !host.contains('@') && (host == "gofile.io" || host.ends_with(".gofile.io"))
+        })
+}
+
+// Only try the public direct counterpart of a plain GoFile download URL.
+// Never rewrite a signed query, send cookies, or guess a file from a folder ID.
+fn direct_candidate(url: &str) -> Option<String> {
+    if !is_gofile(url) || url.contains(['?', '#']) {
+        return None;
+    }
+    let uri = url.parse::<ureq::http::Uri>().ok()?;
+    let (id, file) = uri.path().strip_prefix("/download/web/")?.split_once('/')?;
+    if id.is_empty()
+        || file.is_empty()
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return None;
+    }
+    Some(url.replacen("/download/web/", "/download/direct/", 1))
+}
+
+fn media_type(response: &ureq::http::Response<ureq::Body>) -> String {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn resolve_page(
+    history: &[ureq::http::Uri],
+    request: impl FnOnce(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<(String, ureq::http::Response<ureq::Body>), &'static str> {
+    // A referral may pass through the file host before landing on HTML.
+    let candidate = history
+        .iter()
+        .rev()
+        .find_map(|uri| direct_candidate(&uri.to_string()))
+        .ok_or("VAL-114")?;
+    let media = request(&candidate).map_err(|err| match err {
+        ureq::Error::StatusCode(401 | 403) => "VAL-102",
+        _ => "VAL-114",
+    })?;
+    let mime = media_type(&media);
+    if matches!(media.status().as_u16(), 200 | 206)
+        && (mime.starts_with("video/")
+            || mime.starts_with("audio/")
+            || matches!(
+                mime.as_str(),
+                "application/octet-stream" | "application/x-matroska"
+            ))
+    {
+        Ok((candidate, media))
+    } else {
+        Err("VAL-114")
+    }
+}
+
+fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits, disk: bool) -> io::Result<()> {
+    use ureq::ResponseExt;
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -782,13 +867,39 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits)
         .timeout_per_read(Some(Duration::from_secs(20)))
         .build()
         .into();
-    let open = |at: u64| {
-        agent
-            .get(url)
-            .header("Accept-Encoding", "identity")
-            .header("Range", format!("bytes={at}-"))
-            .call()
-            .map_err(|_| io::ErrorKind::ConnectionAborted)
+    let mut source = url.to_owned();
+    let mut open = |at: u64| {
+        let request = |target: &str| {
+            agent.get(target)
+                .config().save_redirect_history(true).build()
+                .header("Accept-Encoding", "identity")
+                .header("Range", format!("bytes={at}-"))
+                .call()
+        };
+        let reject = |code| {
+            let mut state = shared.state.lock();
+            if state.store.is_none() {
+                state.issue = Some(code);
+            }
+            io::Error::from(io::ErrorKind::Unsupported)
+        };
+        let mut response = match request(&source) {
+            Ok(r) => r,
+            Err(ureq::Error::StatusCode(401 | 403)) => return Err(reject("VAL-102")),
+            Err(ureq::Error::StatusCode(404 | 410)) => return Err(reject("VAL-104")),
+            Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+        };
+        if matches!(media_type(&response).as_str(), "text/html" | "application/xhtml+xml") {
+            let history = response.get_redirect_history().unwrap_or_default();
+            (source, response) = resolve_page(history, request).map_err(reject)?;
+            // Retain the selected URL if the disk store cannot open or length is unknown.
+            shared.state.lock().redirect = Some(source.clone());
+        }
+        if !disk {
+            // Pass the validated source to mpv without writing a cache file.
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        Ok(response)
     };
     let (warm, initial_at) = {
         let s = shared.state.lock();
@@ -1072,6 +1183,93 @@ mod tests {
             slots,
             ..NetworkCache::default().into()
         }
+    }
+
+    #[test]
+    fn gofile_only_tries_public_download_paths() {
+        let url = "https://file-eu-par-1.gofile.io/download/web/123-456/video.mkv";
+        assert_eq!(
+            direct_candidate(url),
+            Some(url.replace("/web/", "/direct/"))
+        );
+        for other in [
+            format!("{url}?token=private"),
+            url.replace("gofile.io", "gofile.io.example.org"),
+            url.replace("file-eu-par-1.", "foo@file-eu-par-1."),
+            url.replace("/web/", "/direct/"),
+            "https://gofile.io/d/folder".to_owned(),
+        ] {
+            assert_eq!(direct_candidate(&other), None);
+        }
+    }
+
+    #[test]
+    fn referral_uses_direct_candidate_only_for_media() {
+        let history = [
+            "https://example.org/ref".parse().unwrap(),
+            "https://file-eu-par-1.gofile.io/download/web/abc/video.mkv"
+                .parse()
+                .unwrap(),
+            "https://gofile.io/d/abc".parse().unwrap(),
+        ];
+        for kind in ["video/x-matroska", "text/html", "application/json"] {
+            let result = resolve_page(&history, |url| {
+                assert_eq!(
+                    url,
+                    "https://file-eu-par-1.gofile.io/download/direct/abc/video.mkv"
+                );
+                Ok(ureq::http::Response::builder()
+                    .status(206)
+                    .header("content-type", kind)
+                    .body(ureq::Body::builder().data(b"test"))
+                    .unwrap())
+            });
+            assert_eq!(result.is_ok(), kind == "video/x-matroska");
+        }
+        let denied = resolve_page(&history, |_| Err(ureq::Error::StatusCode(403)));
+        assert!(matches!(denied, Err("VAL-102")));
+    }
+
+    #[test]
+    fn referral_redirect_to_media_preserves_bytes() {
+        let _guard = shared_root_lock();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/referral", listener.local_addr().unwrap());
+        thread::spawn(move || {
+            for reply in [
+                "302 Found\r\nLocation: /video.mkv\r\nContent-Length: 0\r\n\r\n",
+                "206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Type: video/x-matroska\r\nContent-Length: 4\r\n\r\ntest",
+            ] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0; 2048];
+                let _ = conn.read(&mut buf).unwrap();
+                write!(conn, "HTTP/1.1 {reply}").unwrap();
+            }
+        });
+        let session = Session::start(&url, NetworkCache::default()).unwrap();
+        let response = ureq::get(&session.url).call().unwrap();
+        assert_eq!(response.into_body().read_to_vec().unwrap(), b"test");
+        assert_eq!(session.issue(), None);
+    }
+
+    #[test]
+    #[ignore = "set VALOR_TEST_STREAM to a GoFile web link returning HTML"]
+    fn gofile_browser_response() {
+        let url = std::env::var("VALOR_TEST_STREAM").unwrap();
+        let session = Session::start(
+            &url,
+            NetworkCache {
+                disk_enabled: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let start = Instant::now();
+        while !session.shared.state.lock().failed && start.elapsed() < Duration::from_secs(30) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.issue(), Some("VAL-114"));
+        assert!(session.shared.state.lock().store.is_none());
     }
 
     #[test]

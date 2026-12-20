@@ -425,6 +425,7 @@ pub struct PlayerUiState {
     pub picture_was_playing_before_drag: bool,
     pub trakt_connected: bool,
     pub trakt_synced_done: bool,
+    pub trakt_sync_pending: bool,
     pub pending_canvas_click: Option<Instant>,
     pub tracks_popover_tab: u8,
     pub audio_delay_secs: f64,
@@ -543,6 +544,7 @@ impl Default for PlayerUiState {
             picture_was_playing_before_drag: false,
             trakt_connected: false,
             trakt_synced_done: false,
+            trakt_sync_pending: false,
             pending_canvas_click: None,
             tracks_popover_tab: 1,
             audio_delay_secs: 0.0,
@@ -4015,7 +4017,10 @@ pub fn show(
                             token: snapshot.token,
                         });
                     }
-                    if state.trakt_connected {
+                    if state.trakt_connected && state.trakt_sync_pending {
+                        ui.spinner();
+                        ui.label("Syncing to Trakt…");
+                    } else if state.trakt_connected {
                         let lbl = if state.trakt_synced_done {
                             "✓ Synced to Trakt"
                         } else {
@@ -4037,7 +4042,6 @@ pub fn show(
                             .clicked()
                         {
                             action.sync_to_trakt = true;
-                            state.trakt_synced_done = true;
                         }
                     }
                 });

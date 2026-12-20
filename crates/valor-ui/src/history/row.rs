@@ -854,7 +854,7 @@ pub fn render_history_row(
     paint_progress(ui, &painter, track, item.progress, s);
 
     // --- resume / replay (spec §10) ---
-    let network = valor_core::network_history::is_network(&item.fingerprint);
+    let network = valor_core::network_history::is_network(&item.fingerprint) || item.fingerprint.starts_with("zip-");
     let unavailable = item.playback_unavailable();
     if let Some(reason) = unavailable {
         ui.painter().text(play_rect.center(), Align2::CENTER_CENTER, reason, font_reg(13. * s), MUTED_DETAIL);
@@ -866,9 +866,15 @@ pub fn render_history_row(
     }
 
     // --- overflow (spec §11): borderless, must not trigger expansion ---
+    let syncing = !expanded && state.history_ui.trakt.pending.contains(&item.fingerprint);
     let dots_resp = ghost_btn(ui, dots_rect, "More actions", |p, rect| {
-        crate::icons::paint_asset(p, Rect::from_center_size(rect.center(), vec2(20., 20.)), "dots-three-vertical", TEXT);
+        if !syncing {
+            crate::icons::paint_asset(p, Rect::from_center_size(rect.center(), vec2(20., 20.)), "dots-three-vertical", TEXT);
+        }
     });
+    if syncing {
+        egui::Spinner::new().color(TEXT).paint_at(ui, Rect::from_center_size(dots_rect.center(), vec2(18., 18.) * s));
+    }
     super::netflix::history_menu(&dots_resp).show(|menu| {
         use super::netflix::menu_item;
         menu.set_min_width(195.0);
@@ -903,7 +909,12 @@ pub fn render_history_row(
             };
             menu.close();
         }
-        if trakt_connected && menu_item(menu, "check", "Mark watched on Trakt", false) {
+        if trakt_connected && state.history_ui.trakt.pending.contains(&item.fingerprint) {
+            menu.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Syncing to Trakt…");
+            });
+        } else if trakt_connected && menu_item(menu, "check", "Mark watched on Trakt", false) {
             outcome = RowOutcome::MarkTrakt(crate::history::trakt::TraktMarkPayload {
                 fingerprint: item.fingerprint.clone(),
                 title: item.title.clone(),
@@ -955,6 +966,7 @@ pub fn render_expanded_panel(
     is_favourite: bool,
     has_bookmark: bool,
     trakt_connected: bool,
+    pending: bool,
     scale: f32,
 ) -> RowOutcome {
     let mut outcome = RowOutcome::None;
@@ -1166,7 +1178,7 @@ pub fn render_expanded_panel(
         let tw2 = if stacked { (rect.width() - 2. * pad - group_w - gap).clamp(32. * s, 142. * s) } else { group_w };
         let row2_y = if stacked { row1_y } else { row1_y + btn_h + gap };
         let trect = Rect::from_min_size(pos2(rect.right() - pad - tw2, row2_y), vec2(tw2, btn_h));
-        let tresp = ui.allocate_rect(trect, Sense::click());
+        let tresp = ui.allocate_rect(trect, if pending { Sense::hover() } else { Sense::click() });
         let p = ui.painter();
         let bg = if tresp.is_pointer_button_down_on() {
             Color32::from_rgb(0x18, 0x18, 0x1A)
@@ -1177,19 +1189,25 @@ pub fn render_expanded_panel(
         };
         p.rect_filled(trect, r(8.0 * s), bg);
         p.rect_stroke(trect, r(8.0 * s), Stroke::new(1.0, PILL_BORDER), StrokeKind::Inside);
-        let label = if item.trakt_watched { "On Trakt" } else { "Mark watched" };
+        let label = if pending { "Syncing…" } else if item.trakt_watched { "On Trakt" } else { "Mark watched" };
         let font = font_med(12. * s);
         let text_width = text_w(ui, label, font.clone());
         let show_label = tw2 >= text_width + 40. * s;
         let center = trect.center() - vec2(if show_label { (text_width + 7. * s) / 2. } else { 0. }, 0.);
-        crate::icons::paint_asset(p, Rect::from_center_size(center, vec2(23., 23.) * s),
-            if item.trakt_watched { "trakt-watched" } else { "trakt" }, Color32::WHITE);
+        if pending {
+            egui::Spinner::new().color(TEXT).paint_at(ui, Rect::from_center_size(center, egui::Vec2::splat(18. * s)));
+        } else {
+            crate::icons::paint_asset(p, Rect::from_center_size(center, vec2(23., 23.) * s),
+                if item.trakt_watched { "trakt-watched" } else { "trakt" }, Color32::WHITE);
+        }
         if show_label {
             p.text(center + vec2(18.5 * s, 0.), Align2::LEFT_CENTER, label, font, TEXT);
         }
-        if tresp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        if pending {
+            tresp.on_hover_text("Syncing to Trakt…");
+            return outcome;
         }
+        let tresp = tresp.on_hover_cursor(egui::CursorIcon::PointingHand);
         let _ = tresp.clone().on_hover_text(if item.trakt_watched {
             "Mark watched again on Trakt"
         } else {
