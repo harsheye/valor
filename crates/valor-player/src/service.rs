@@ -266,8 +266,10 @@ impl PlayerService {
             let _ = init.set_option("sub-font-provider", "auto");
             let _ = init.set_option("sub-ass-force-margins", "yes");
             let _ = init.set_option("sub-use-margins", "yes");
-            let _ = init.set_option("sub-margin-y", 106_i64);
-            let _ = init.set_option("sub-pos", 100_i64);
+            // Drive vertical lift with sub-pos (works for SRT, ASS, and bitmap/PGS
+            // subtitles) and keep sub-margin-y at 0 to avoid double-offsetting SRT.
+            let _ = init.set_option("sub-margin-y", 0_i64);
+            let _ = init.set_option("sub-pos", sub_pos_from_margin_y(106));
             let _ = init.set_option("stop-screensaver", "yes");
             let _ = init.set_option("video-sync", "audio");
             let _ = init.set_option("cache", "yes");
@@ -1495,7 +1497,8 @@ impl PlayerCore {
             }
             PlayerCommand::SetSubMarginY { token, margin_y } if token == active_token => {
                 if let Ok(mpv) = self.mpv() {
-                    let _ = mpv.set_property("sub-margin-y", margin_y.clamp(0, 300));
+                    let _ = mpv.set_property("sub-margin-y", 0_i64);
+                    let _ = mpv.set_property("sub-pos", sub_pos_from_margin_y(margin_y));
                 }
             }
             PlayerCommand::SetAudioDevice { token, device }
@@ -4145,6 +4148,14 @@ fn percent_decode_uri_component(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+/// Converts a 720-unit bottom margin into mpv's `sub-pos` percentage (0=top, 100=bottom).
+/// Using `sub-pos` ensures ASS and bitmap (PGS/VobSub) subtitles lift above the timeline
+/// just like SRT subtitles, which `sub-margin-y` alone does not move in mpv 0.42.
+fn sub_pos_from_margin_y(margin_y: i64) -> i64 {
+    let pct = margin_y.clamp(0, 300) as f64 * 100.0 / 720.0;
+    (100.0 - pct).round().clamp(50.0, 100.0) as i64
+}
+
 fn configure_local_buffer(mpv: &Mpv) {
     // Local files are seekable and already benefit from the OS file cache.
     let _ = mpv.set_property("cache-pause-wait", 0.1_f64);
@@ -4385,6 +4396,18 @@ mod tests {
         let mpv = core.mpv.as_ref().unwrap();
         assert!(!mpv.get_property::<bool>("opengl-pbo").unwrap());
         assert!(mpv.get_property::<bool>("force-rgba-osd-rendering").unwrap());
+    }
+
+    #[test]
+    fn subtitle_margin_maps_to_sub_pos_for_all_formats() {
+        assert_eq!(super::sub_pos_from_margin_y(106), 85);
+        assert_eq!(super::sub_pos_from_margin_y(82), 89);
+        assert_eq!(super::sub_pos_from_margin_y(0), 100);
+        let player = super::PlayerService::spawn(None);
+        let core = player.core.lock();
+        let mpv = core.mpv.as_ref().unwrap();
+        assert_eq!(mpv.get_property::<i64>("sub-margin-y").unwrap(), 0);
+        assert_eq!(mpv.get_property::<i64>("sub-pos").unwrap(), 85);
     }
 
     #[test]
