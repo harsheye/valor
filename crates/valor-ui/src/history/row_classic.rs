@@ -24,6 +24,8 @@ pub fn render_history_row(
     ui: &mut Ui,
     row_rect: Rect,
     item: &HistoryItem,
+    live_temp_links: &std::collections::HashMap<String, (String, Option<i64>)>,
+    saved_torrent_links: &std::collections::HashMap<String, String>,
     trakt_connected: bool,
     pending: bool,
     show_progress_col: bool,
@@ -53,7 +55,9 @@ pub fn render_history_row(
     let btn_h = 32.0 * scale;
     let act_gap = 6.0 * scale;
     let cross_w = 32.0 * scale;
-    let unavailable = item.playback_unavailable();
+    let now_unix = chrono::Utc::now().timestamp();
+    let resume_target = item.resolve_resume_target(live_temp_links, saved_torrent_links, now_unix);
+    let unavailable = resume_target.as_ref().err().copied();
     let replay = item.marked_done || item.progress >= 0.90;
     let resume_lbl = unavailable.unwrap_or(if replay { "Replay" } else { "Resume" });
     let resume_btn = TextButton::accent_tint(resume_lbl);
@@ -108,8 +112,9 @@ pub fn render_history_row(
         } else {
             0.0
         };
+        let target_path = resume_target.unwrap_or_else(|_| item.file_path.clone());
         outcome = RowOutcome::Resume {
-            path: item.file_path.clone(),
+            path: target_path,
             start_secs,
         };
     }

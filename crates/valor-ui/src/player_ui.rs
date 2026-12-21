@@ -375,6 +375,33 @@ impl EdgeButton {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CinemaZoom {
+    #[default]
+    Off,
+    Fit,
+    Fill,
+}
+
+impl CinemaZoom {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Fit,
+            Self::Fit => Self::Fill,
+            Self::Fill => Self::Off,
+        }
+    }
+}
+
+#[test]
+fn cinema_zoom_cycle() {
+    let mut zoom = CinemaZoom::default();
+    for expected in [CinemaZoom::Fit, CinemaZoom::Fill, CinemaZoom::Off] {
+        zoom = zoom.next();
+        assert_eq!(zoom, expected);
+    }
+}
+
 #[derive(Debug)]
 pub struct PlayerUiState {
     pub overlays_visible: bool,
@@ -392,9 +419,10 @@ pub struct PlayerUiState {
     pub volume_slider_leave_time: Option<Instant>,
     pub subtitles_popup_open: bool,
     pub more_options_open: bool,
+    pub cinema_zoom: CinemaZoom,
     pub zoom_to_fill: bool,
     pub audio_only: bool,
-    pub top_right_hover_start: Option<Instant>,
+    pub window_hover_start: Option<Instant>,
     pub scrub_preview_texture: Option<egui::TextureId>,
     pub scrub_hover_time: Option<f64>,
     pub skip_secs: f64,
@@ -514,9 +542,10 @@ impl Default for PlayerUiState {
             volume_slider_leave_time: None,
             subtitles_popup_open: false,
             more_options_open: false,
+            cinema_zoom: CinemaZoom::default(),
             zoom_to_fill: false,
             audio_only: false,
-            top_right_hover_start: None,
+            window_hover_start: None,
             scrub_preview_texture: None,
             scrub_hover_time: None,
             skip_secs: 10.0,
@@ -1107,44 +1136,31 @@ pub fn show(
         }
     }
 
-    let top_right_zone = Rect::from_min_max(
-        Pos2::new(rect.right() - 150.0, rect.top()),
-        Pos2::new(rect.right(), rect.top() + 45.0),
-    );
-    let pointer_in_top_right = pointer_position.is_some_and(|p| top_right_zone.contains(p));
-    if pointer_in_top_right {
-        if state.top_right_hover_start.is_none() {
-            state.top_right_hover_start = Some(Instant::now());
+    let left = cfg!(target_os = "macos");
+    let anchor = if left { egui::Align2::LEFT_TOP } else { egui::Align2::RIGHT_TOP };
+    let corner_zone = anchor.align_size_within_rect(Vec2::new(150., 45.), rect);
+    if pointer_position.is_some_and(|p| corner_zone.contains(p)) {
+        let start = state.window_hover_start.get_or_insert_with(Instant::now);
+        if let Some(delay) = Duration::from_millis(500).checked_sub(start.elapsed()) {
+            ui.ctx().request_repaint_after(delay);
         }
     } else {
-        state.top_right_hover_start = None;
+        state.window_hover_start = None;
     }
 
-    let show_window_controls = state
-        .top_right_hover_start
-        .is_some_and(|start| start.elapsed() >= Duration::from_millis(500));
-
-    if show_window_controls {
+    if state.window_hover_start.is_some_and(|start| start.elapsed() >= Duration::from_millis(500)) {
         let btn_w = 46.0;
         let btn_h = 32.0;
-        let total_w = btn_w * 3.0;
-        let cluster_rect = Rect::from_min_max(
-            Pos2::new(rect.right() - total_w, rect.top()),
-            Pos2::new(rect.right(), rect.top() + btn_h),
-        );
-        ui.painter().rect_filled(
-            cluster_rect,
-            CornerRadius { nw: 0, ne: 0, se: 0, sw: 6 },
-            Color32::from_black_alpha(220),
-        );
-        ui.painter().line_segment(
-            [Pos2::new(cluster_rect.left(), cluster_rect.top()), Pos2::new(cluster_rect.left(), cluster_rect.bottom() - 6.0)],
-            Stroke::new(1.0, Color32::from_white_alpha(35)),
-        );
-        ui.painter().line_segment(
-            [Pos2::new(cluster_rect.left() + 6.0, cluster_rect.bottom()), Pos2::new(cluster_rect.right(), cluster_rect.bottom())],
-            Stroke::new(1.0, Color32::from_white_alpha(35)),
-        );
+        let cluster_rect = anchor.align_size_within_rect(Vec2::new(btn_w * 3., btn_h), rect);
+        let radius = if left { CornerRadius { se: 6, ..Default::default() } }
+            else { CornerRadius { sw: 6, ..Default::default() } };
+        ui.painter().rect_filled(cluster_rect, radius, Color32::from_black_alpha(220));
+        let edge = if left { cluster_rect.right() } else { cluster_rect.left() };
+        let border = Stroke::new(1.0, Color32::from_white_alpha(35));
+        ui.painter().vline(edge, cluster_rect.top()..=cluster_rect.bottom() - 6., border);
+        let bottom = if left { cluster_rect.left()..=cluster_rect.right() - 6. }
+            else { cluster_rect.left() + 6. ..=cluster_rect.right() };
+        ui.painter().hline(bottom, cluster_rect.bottom(), border);
 
         let min_rect = Rect::from_min_size(cluster_rect.min, Vec2::new(btn_w, btn_h));
         let max_rect = Rect::from_min_size(
@@ -1162,7 +1178,7 @@ pub fn show(
         if min_resp.hovered() {
             ui.painter().rect_filled(
                 min_rect,
-                CornerRadius { nw: 0, ne: 0, se: 0, sw: 6 },
+                if left { CornerRadius::ZERO } else { radius },
                 Color32::from_white_alpha(30),
             );
         }
@@ -1213,7 +1229,7 @@ pub fn show(
         if close_resp.hovered() {
             ui.painter().rect_filled(
                 close_rect,
-                CornerRadius::ZERO,
+                if left { radius } else { CornerRadius::ZERO },
                 Color32::from_rgb(220, 45, 45),
             );
         }

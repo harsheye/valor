@@ -1,4 +1,5 @@
 pub mod icons;
+pub mod mini;
 pub mod panels;
 pub mod tokens;
 
@@ -225,18 +226,8 @@ fn draw_cinema_volume_osd(
     }
 }
 
-fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
-    let ctx = ui.ctx().clone();
-    let win_rect = ui.max_rect();
-    let colors = controller.tokens();
+pub(crate) fn panel_tokens(win_rect: Rect, colors: &crate::shell_tokens::ShellTokens) -> CinemaTokens {
     let mut tk = CinemaTokens::for_viewport(win_rect, colors.accent);
-    if crate::player_ui::fullscreen_layout(&ctx, controller.fullscreen) {
-        // Keep popovers and the timeline aligned with the lower fullscreen row.
-        let shift = tk.px(22.);
-        tk.control_row_bottom -= shift;
-        tk.seekbar_bottom -= shift;
-        tk.panel_bottom_anchor -= shift;
-    }
     if colors.skin.id == "netflix" {
         tk.panel_bg = colors.card_fill;
         tk.body_bg = colors.window_bg;
@@ -245,6 +236,44 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         tk.text_secondary = colors.text_secondary;
         tk.track_bg = colors.scrubber_track;
         tk.divider = colors.divider;
+    }
+    tk
+}
+
+pub(crate) fn utility_rects(win: Rect, tk: &CinemaTokens) -> [Rect; 4] {
+    let size = tk.top_back_glyph;
+    let right = win.right() - tk.top_back_left;
+    std::array::from_fn(|index| {
+        let x = right - size - (3 - index) as f32 * (size + tk.px(22.));
+        Rect::from_min_size(Pos2::new(x, win.top() + tk.top_back_top), Vec2::splat(size))
+    })
+}
+
+fn utility_button(
+    ui: &mut Ui, rect: Rect, id: Id, label: &str, active: bool,
+    tk: &CinemaTokens, reduced: bool,
+) -> (egui::Response, f32, Color32) {
+    let response = accessible_button(ui, rect, id, label, tk);
+    let hot = response.hovered() || response.has_focus();
+    let target = if response.is_pointer_button_down_on() { 0.94 } else if hot { 1.1 } else { 1. };
+    let scale = if reduced { target } else {
+        ui.ctx().animate_value_with_time(id.with("hover_scale"), target, 0.075)
+    };
+    let color = if active { tk.accent } else if hot { tk.text_primary } else { Color32::from_gray(232) };
+    (response, rect.width() * scale, color)
+}
+
+fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
+    let ctx = ui.ctx().clone();
+    let win_rect = ui.max_rect();
+    let colors = controller.tokens();
+    let mut tk = panel_tokens(win_rect, colors);
+    if crate::player_ui::fullscreen_layout(&ctx, controller.fullscreen) {
+        // Keep popovers and the timeline aligned with the lower fullscreen row.
+        let shift = tk.px(22.);
+        tk.control_row_bottom -= shift;
+        tk.seekbar_bottom -= shift;
+        tk.panel_bottom_anchor -= shift;
     }
     let prefers_reduced = controller.ui_state().prefers_reduced_motion;
 
@@ -522,9 +551,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             })
             .collect();
         ui.painter().add(Shape::line(pts, Stroke::new(tk.px(5.0), tk.accent)));
-        if !prefers_reduced {
-            ctx.request_repaint();
-        }
     }
 
     if controller.snapshot().state == PlaybackState::Finished && next_ep_opt.is_none() {
@@ -681,81 +707,40 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             controller.exit();
         }
 
-        // Cast and Zoom-to-fill live at the top-right corner (mirroring Back at
-        // the top-left), not in the bottom control row.
         {
-            let cast_top_rect = Rect::from_center_size(
-                Pos2::new(
-                    win_rect.right() - tk.top_back_left - tk.top_back_glyph * 0.5,
-                    tk.top_back_top + tk.top_back_glyph * 0.5,
-                ),
-                Vec2::splat(tk.top_back_glyph),
-            );
-            let zoomed = controller.snapshot().zoom_to_fill;
-            let zoom_top_rect = Rect::from_center_size(
-                Pos2::new(
-                    cast_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
-                    cast_top_rect.center().y,
-                ),
-                Vec2::splat(tk.top_back_glyph),
-            );
-            let zoom_lbl = if zoomed { "Exit zoom to fill" } else { "Zoom to fill" };
-            let zoom_resp = accessible_button(ui, zoom_top_rect, Id::new("cinema_top_zoom_fill"), zoom_lbl, &tk)
-                .on_hover_text(zoom_lbl);
-            let zoom_col = if zoomed {
-                tk.accent
-            } else if zoom_resp.hovered() {
-                tk.text_primary
-            } else {
-                Color32::from_rgb(0xe8, 0xe8, 0xe8)
+            use crate::player_ui::CinemaZoom;
+            let [mini, stats, zoom_rect, cast] = utility_rects(win_rect, &tk);
+            let zoom = controller.ui_state().cinema_zoom;
+            let zoom_lbl = match zoom {
+                CinemaZoom::Off => "No zoom → Fit",
+                CinemaZoom::Fit => "Fit → Zoom to fill",
+                CinemaZoom::Fill => "Zoom to fill → No zoom",
             };
-            draw_icon(
-                ui.painter(),
-                zoom_top_rect.center(),
-                tk.top_back_glyph * 0.92,
-                tk.icon_stroke,
-                zoom_col,
-                if zoomed { CinemaIcon::ZoomFit } else { CinemaIcon::ZoomFill },
-            );
-            if zoom_resp.clicked() {
-                controller.toggle_zoom_to_fill();
+            let (response, size, color) = utility_button(ui, zoom_rect, Id::new("cinema_top_zoom_fill"),
+                zoom_lbl, zoom != CinemaZoom::Off, &tk, prefers_reduced);
+            draw_icon(ui.painter(), zoom_rect.center(), size, tk.icon_stroke, color,
+                if zoom == CinemaZoom::Fill { CinemaIcon::ZoomFit } else { CinemaIcon::ZoomFill });
+            if response.on_hover_text(zoom_lbl).clicked() {
+                controller.ui_state_mut().cinema_zoom = zoom.next();
             }
 
-            let stats_top_rect = Rect::from_center_size(
-                Pos2::new(
-                    zoom_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
-                    cast_top_rect.center().y,
-                ),
-                Vec2::splat(tk.top_back_glyph),
-            );
             let stats_open = state.active_panel == Some(CinemaPanel::Stats);
-            let stats_resp = accessible_button(ui, stats_top_rect, Id::new("cinema_top_stats"), "Stream stats", &tk);
-            if stats_resp.hovered() {
-                hover_trigger_rect = Some(stats_top_rect);
+            let (response, size, color) = utility_button(ui, stats, Id::new("cinema_top_stats"),
+                "Stream stats", stats_open, &tk, prefers_reduced);
+            if response.hovered() {
+                hover_trigger_rect = Some(stats);
                 if !stats_open && dwell_elapsed(CinemaPanel::Stats) {
                     state.active_panel = Some(CinemaPanel::Stats);
                     state.next_preview_clicked = false;
                     state.panel_hover_leave_at = None;
                 }
             }
-            let stats_col = if stats_open {
-                tk.accent
-            } else if stats_resp.hovered() {
-                tk.text_primary
-            } else {
-                Color32::from_rgb(0xe8, 0xe8, 0xe8)
-            };
-            let sc = stats_top_rect.center();
-            let sr = tk.top_back_glyph * 0.42;
-            ui.painter().circle_stroke(sc, sr, Stroke::new(tk.icon_stroke.max(1.4), stats_col));
-            ui.painter().text(
-                sc + Vec2::new(0.0, 0.5),
-                Align2::CENTER_CENTER,
-                "?",
-                FontId::proportional((tk.top_back_glyph * 0.58).max(12.0)),
-                stats_col,
-            );
-            if stats_resp.clicked() {
+            // Match the visible bounds and stroke of the neighboring 256-unit SVGs.
+            let stroke = size / 16.;
+            ui.painter().circle_stroke(stats.center(), size * 0.34, Stroke::new(stroke, color));
+            ui.painter().text(stats.center(), Align2::CENTER_CENTER, "?",
+                FontId::proportional(size * 0.54), color);
+            if response.clicked() {
                 if state.active_panel == Some(CinemaPanel::Stats) {
                     begin_panel_close(&mut state);
                 } else {
@@ -764,55 +749,41 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             }
             controller.ui_state_mut().stats_open = state.active_panel == Some(CinemaPanel::Stats);
 
-            let mini_top_rect = Rect::from_center_size(
-                Pos2::new(
-                    stats_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
-                    cast_top_rect.center().y,
-                ),
-                Vec2::splat(tk.top_back_glyph),
-            );
-            let mini_resp = accessible_button(
-                ui,
-                mini_top_rect,
-                Id::new("cinema_top_mini_player"),
-                "Minimize player to corner",
-                &tk,
-            )
-            .on_hover_text("Mini player (browse app)");
-            let mini_col = if mini_resp.hovered() {
-                tk.text_primary
-            } else {
-                Color32::from_rgb(0xe8, 0xe8, 0xe8)
-            };
-            let outer = Rect::from_center_size(
-                mini_top_rect.center(),
-                Vec2::new(tk.top_back_glyph * 0.88, tk.top_back_glyph * 0.66),
-            );
-            ui.painter()
-                .rect_stroke(outer, 3.0, Stroke::new(tk.icon_stroke.max(1.4), mini_col), egui::StrokeKind::Inside);
-            let inset = Rect::from_min_max(
-                Pos2::new(outer.center().x - 1.0, outer.center().y - 1.0),
-                outer.max - Vec2::splat(2.5),
-            );
-            ui.painter().rect_filled(inset, 2.0, mini_col);
-            if mini_resp.clicked() {
+            let (response, size, color) = utility_button(ui, mini, Id::new("cinema_top_mini_player"),
+                "Minimize player to corner", false, &tk, prefers_reduced);
+            crate::icons::paint_asset(ui.painter(), Rect::from_center_size(mini.center(), Vec2::splat(size)),
+                "picture-in-picture", color);
+            if response.on_hover_text("Mini player (browse app)").clicked() {
                 begin_panel_close(&mut state);
                 controller.ui_state_mut().stats_open = false;
                 controller.ui_state_mut().mini_player = true;
             }
 
-            let glyph = crate::cast_ui::cast_toggle(ui, cast_top_rect, tk.top_back_glyph, cast_t);
-            let cast_top_resp = accessible_button(ui, cast_top_rect, Id::new("cinema_top_cast"), "Cast to device", &tk);
-            draw_icon(
-                ui.painter(),
-                cast_top_rect.center(),
-                glyph.height(),
-                tk.icon_stroke,
-                (if cast_top_resp.hovered() { tk.text_primary } else { Color32::from_rgb(0xe8, 0xe8, 0xe8) }).gamma_multiply(1. - cast_t),
-                CinemaIcon::Cast,
-            );
-            if cast_top_resp.clicked() {
-                controller.action_mut().open_cast_picker = true;
+            let (response, size, color) = utility_button(ui, cast, Id::new("cinema_top_cast"),
+                "Cast to device", cast_t > 0., &tk, prefers_reduced);
+            draw_icon(ui.painter(), cast.center(), size, tk.icon_stroke, color, CinemaIcon::Cast);
+            let over_cast = ctx.input(|i| i.pointer.hover_pos().is_some_and(|p| cast.contains(p)));
+            if !over_cast {
+                state.cast_hover_since = None;
+                state.cast_hover_handled = false;
+            }
+            if cast_t > 0. && over_cast {
+                state.cast_hover_handled = true;
+            }
+            if response.clicked() || (response.hovered() && cast_t == 0. && !state.cast_hover_handled) {
+                let now = ctx.input(|i| i.time);
+                let elapsed = now - *state.cast_hover_since.get_or_insert(now);
+                if response.clicked() || elapsed >= 0.09 {
+                    state.cast_hover_handled = true;
+                    if over_cast {
+                        crate::cast_ui::track_cast_hover(&ctx);
+                    }
+                    begin_panel_close(&mut state);
+                    state.volume_popup_open = false;
+                    controller.action_mut().open_cast_picker = true;
+                } else {
+                    ctx.request_repaint_after(Duration::from_secs_f64(0.09 - elapsed));
+                }
             }
         }
 
@@ -1153,12 +1124,19 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     controller.show_window_actions(ui, win_rect);
     let mut active_panel_rect: Option<Rect> = None;
     // Smooth open/close: panels fade + slide up on show and fade out on hide.
-    let closing_panel = if state.active_panel.is_none() {
+    let closing_panel = if state.active_panel.is_none() && state.panel_anim_closing_at.is_some() {
         state.panel_anim_last_shown.filter(|_| !prefers_reduced).filter(|_| !panel_is_finished_closing(&state))
     } else {
         None
     };
     let shown_panel = state.active_panel.or(closing_panel);
+    // Only the automatic credits card owns a countdown. Manual previews never advance.
+    let countdown_visible = show_next_ep_auto && shown_panel.is_none() && cast_t == 0.
+        && !state.is_dragging_seek && !controller.snapshot().seek_in_progress
+        && !controller.ui_state().is_seeking && !esc_req && !next_ep_req;
+    if !countdown_visible {
+        state.next_ep_countdown_started = None;
+    }
     if let Some(panel) = shown_panel {
         if state.active_panel.is_some() {
             state.panel_anim_closing_at = None;
@@ -1177,14 +1155,13 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                     })
                 };
                 if let Some(nep) = next_ep_opt.clone().or_else(queue_preview) {
-                    let frac = compute_countdown_frac(&mut state, &item_id_str, controller);
                     active_panel_rect = Some(render_next_episode_panel(
                         &ctx,
                         win_rect,
                         &tk,
                         &nep,
                         next_ep_opt.is_none(),
-                        frac,
+                        0.,
                         controller,
                         &mut state,
                         anim,
@@ -1231,27 +1208,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 ));
             }
             CinemaPanel::Stats => {
-                let cast_top_rect = Rect::from_center_size(
-                    Pos2::new(
-                        win_rect.right() - tk.top_back_left - tk.top_back_glyph * 0.5,
-                        tk.top_back_top + tk.top_back_glyph * 0.5,
-                    ),
-                    Vec2::splat(tk.top_back_glyph),
-                );
-                let zoom_top_rect = Rect::from_center_size(
-                    Pos2::new(
-                        cast_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
-                        cast_top_rect.center().y,
-                    ),
-                    Vec2::splat(tk.top_back_glyph),
-                );
-                let stats_top_rect = Rect::from_center_size(
-                    Pos2::new(
-                        zoom_top_rect.left() - tk.px(22.0) - tk.top_back_glyph * 0.5,
-                        cast_top_rect.center().y,
-                    ),
-                    Vec2::splat(tk.top_back_glyph),
-                );
+                let stats_top_rect = utility_rects(win_rect, &tk)[1];
                 active_panel_rect = Some(render_stats_panel(
                     &ctx,
                     win_rect,
@@ -1263,9 +1220,13 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 ));
             }
         }
-    } else if show_next_ep_auto {
+    } else if countdown_visible {
         if let Some(ref nep) = next_ep_opt {
-            let frac = compute_countdown_frac(&mut state, &item_id_str, controller);
+            // Playback time naturally stops while paused or buffering.
+            let start = state.next_ep_countdown_started.get_or_insert(controller.current_time);
+            *start = start.min(controller.current_time);
+            let elapsed = controller.current_time - *start;
+            let frac = (elapsed / 10.).clamp(0., 1.) as f32;
             let anim = panel_open_amount(&ctx, &mut state, CinemaPanel::NextEpisode, prefers_reduced);
             active_panel_rect = Some(render_next_episode_panel(
                 &ctx,
@@ -1278,6 +1239,15 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 &mut state,
                 anim,
             ));
+            if elapsed >= 10. && controller.playing && !controller.buffering
+                && state.dismissed_next_ep_for_item.as_deref() != Some(item_id_str.as_str())
+            {
+                state.dismissed_next_ep_for_item = Some(item_id_str.clone());
+                state.next_ep_countdown_started = None;
+                begin_panel_close(&mut state);
+                controller.play_item(&nep.id);
+                ctx.request_repaint();
+            }
         }
     }
     if panel_is_finished_closing(&state) || (prefers_reduced && state.active_panel.is_none()) {
@@ -1345,26 +1315,6 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     ctx.data_mut(|d| {
         d.insert_temp(Id::new("cinema_skin_state"), state);
     });
-}
-
-fn compute_countdown_frac(
-    state: &mut CinemaState,
-    item_id: &str,
-    controller: &PlayerController<'_>,
-) -> f32 {
-    if controller.duration > 0.0 && controller.current_time >= (controller.duration - 20.0).max(0.0) {
-        let rem = (controller.duration - controller.current_time).max(0.0);
-        return (1.0 - (rem / 20.0)).clamp(0.0, 1.0) as f32;
-    }
-    let started = match &state.next_ep_countdown_started {
-        Some((id, ts)) if id == item_id => *ts,
-        _ => {
-            let now = Instant::now();
-            state.next_ep_countdown_started = Some((item_id.to_string(), now));
-            now
-        }
-    };
-    (started.elapsed().as_secs_f32() / 10.0).clamp(0.0, 1.0)
 }
 
 fn render_seek_bar(
@@ -1724,6 +1674,103 @@ mod tests {
                 },
             ],
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cast_hover_crosses_gap_and_closes_without_disconnecting() {
+        use crate::cast_ui::{begin_player_cast, render_player_cast};
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let snap = sample_snapshot("movie.mp4");
+        let mut player = PlayerUiState::default();
+        let mut shell = crate::shell_state::ShellState::new();
+        shell.settings.skin_id = "netflix".into();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 900.));
+        let [mini, stats, zoom, cast] = utility_rects(screen, &panel_tokens(screen, &tokens));
+        assert_eq!(mini.center().y, cast.center().y);
+        assert_eq!(stats.center().x - mini.center().x, cast.center().x - zoom.center().x);
+        let mut requests = 0;
+        for (time, pos, open) in [
+            (0., cast.center(), false),
+            (0.02, cast.center(), false),
+            (0.13, cast.center(), true),
+            (0.20, cast.center(), true),
+            (0.40, cast.center_bottom() + Vec2::new(0., 6.), true),
+            (0.55, Pos2::new(1100., 210.), true),
+            (0.60, screen.center(), true),
+            (0.70, screen.center(), false),
+            (0.90, screen.center(), false),
+            (1.10, cast.center(), false),
+            (1.15, cast.center(), false),
+            (1.26, cast.center(), true),
+            (1.28, screen.center(), true),
+            (1.36, screen.center(), false),
+        ] {
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), time: Some(time),
+                events: vec![egui::Event::PointerMoved(pos)], ..Default::default()
+            }, |ui| {
+                begin_player_cast(&ctx, &mut shell);
+                let mut send = |_| {};
+                let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                render_cinema(ui, &mut ctrl);
+                if ctrl.action_mut().open_cast_picker {
+                    requests += 1;
+                    shell.cast_modal_open = !shell.cast_modal_open;
+                }
+                render_player_cast(ui, screen, &mut shell, &tokens);
+            });
+            output.textures_delta.clear();
+            assert_eq!(shell.cast_modal_open, open, "time {time}");
+        }
+        assert_eq!(requests, 2);
+        assert!(shell.cast_actions.is_empty());
+    }
+
+    #[test]
+    fn credits_advance_once_unless_dismissed_or_disabled() {
+        use crate::series_provider::{EpisodeInfo, SeriesData};
+        for (auto, dismiss) in [(true, false), (true, true), (false, false)] {
+            let ctx = egui::Context::default();
+            let tokens = ShellTokens::from_skin_id("netflix");
+            let mut snap = sample_snapshot("S01E04.mkv");
+            let mut player = PlayerUiState::default();
+            player.auto_next = auto;
+            player.series_data = Some(std::sync::Arc::new(SeriesData {
+                credits_start: Some(500.),
+                next_episode: Some(EpisodeInfo {
+                    id: "S01E05.mkv".into(), number: 5, is_available: true, ..Default::default()
+                }),
+                ..Default::default()
+            }));
+            let mut requests = Vec::new();
+            for (frame, position) in [500., 503., 510., 510., 511.].into_iter().enumerate() {
+                snap.position_secs = position;
+                snap.state = if frame == 2 { PlaybackState::Paused } else { PlaybackState::Playing };
+                let mut input = egui::RawInput::default();
+                if dismiss && frame == 1 {
+                    input.events.push(egui::Event::Key {
+                        key: Key::Escape, physical_key: None, pressed: true, repeat: false,
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut output = ctx.run_ui(input, |ui| {
+                    let mut send = |_| {};
+                    let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                    render_cinema(ui, &mut ctrl);
+                    if let Some(id) = ctrl.action_mut().play_item_id.take() {
+                        requests.push((frame, id));
+                    }
+                });
+                output.textures_delta.clear();
+            }
+            if auto && !dismiss {
+                assert_eq!(requests, [(3, "S01E05.mkv".to_owned())]);
+            } else {
+                assert!(requests.is_empty());
+            }
         }
     }
 

@@ -49,6 +49,7 @@ pub enum ShellAction {
     MinimizeWindow,
     ToggleMaximizeWindow,
     AddFolderPicker,
+    ClearTorrentCache,
     MountProfile(String),
     Download(String,String),
     ExcludeSubfolderInRoot(PathBuf),
@@ -6648,6 +6649,8 @@ impl<'a> ShellRenderer<'a> {
                     let was_advanced = advanced;
                     let screen = ui.ctx().content_rect();
                     let width = (screen.width()-40.).min(392.);
+                    let max_height = (screen.height() - 8.).max(1.);
+                    let compact = screen.height() < 690.;
                     let edge = Color32::from_rgb(53,50,61);
                     let surface = Color32::from_rgb(26,25,31);
                     let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
@@ -6664,7 +6667,10 @@ impl<'a> ShellRenderer<'a> {
                         .order(egui::Order::Foreground).movable(false)
                         .anchor(egui::Align2::RIGHT_TOP,vec2(-4.,4.))
                         .show(ui.ctx(), |ui| {
-                            crate::motion::dropdown(ui, vec2(width+32.,ui.available_height()), menu_t);
+                            // An Area otherwise starts at egui's 400-point default, which
+                            // constrains the scroll viewport even on a tall display.
+                            ui.set_max_height(max_height);
+                            crate::motion::dropdown(ui, vec2(width + 32., max_height), menu_t);
                         egui::Frame::new().fill(Color32::from_rgb(22,21,27)).inner_margin(15)
                             .corner_radius(18).stroke(Stroke::new(1.,edge)).show(ui,|ui| {
                             ui.set_width(width);
@@ -6673,7 +6679,7 @@ impl<'a> ShellRenderer<'a> {
                             ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::from_rgb(36,34,42);
                             ui.visuals_mut().widgets.inactive.corner_radius = CornerRadius::same(16);
                             ui.visuals_mut().window_fill = surface;
-                            ui.spacing_mut().item_spacing = vec2(5.,7.);
+                            ui.spacing_mut().item_spacing = vec2(5., if compact { 4. } else { 7. });
                             ui.visuals_mut().widgets.noninteractive.bg_stroke = Stroke::new(1.,edge);
                             ui.horizontal(|ui| {
                                 ui.set_height(38.);
@@ -6714,8 +6720,11 @@ impl<'a> ShellRenderer<'a> {
                                     if pill(ui,"Advanced",advanced,w) {advanced=true;}
                                 });
                             });
-                            egui::ScrollArea::vertical().auto_shrink([false, true]).max_height((screen.height()-158.).max(90.)).show(ui, |ui| {
-                                let card = egui::Frame::new().fill(surface).corner_radius(13).stroke(Stroke::new(1.,edge)).inner_margin(11);
+                            let remaining = ui.available_height();
+                            let _body = egui::ScrollArea::vertical().id_salt(("filter_body", advanced))
+                                .auto_shrink([false, true]).max_height(remaining).show(ui, |ui| {
+                                let card = egui::Frame::new().fill(surface).corner_radius(13).stroke(Stroke::new(1.,edge))
+                                    .inner_margin(egui::Margin::symmetric(11, if compact { 6 } else { 11 }));
                                 if advanced {
                                     use crate::view_models::ResolutionFilter::*;
                                     let choice = &mut state.filter_choice;
@@ -6744,7 +6753,7 @@ impl<'a> ShellRenderer<'a> {
                                 }
                                 ui.weak("DETAILS");
                                 card.show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 6.;
+                                ui.spacing_mut().item_spacing.y = if compact { 2. } else { 6. };
                                 let choice = &mut state.filter_choice;
                                 let f = &mut choice.facets;
                                 let details = &state.tmdb_library_details;
@@ -6812,6 +6821,9 @@ impl<'a> ShellRenderer<'a> {
                                     state.library_filter = crate::view_models::FilterPill::All;
                                 }
                             });
+                            #[cfg(test)]
+                            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("filter_overflow"),
+                                _body.content_size.y - _body.inner_rect.height()));
                         });
                     });
                     if was_advanced != advanced || previous.0 != state.filter_choice
@@ -10554,17 +10566,47 @@ mod redesign_tests {
     }
 
     #[test]
-    fn advanced_filters_are_visible_after_click() {
-        let ctx = egui::Context::default();
-        let tokens = ShellTokens::default();
+    fn library_filters_fit_without_scrolling() {
+        let tokens = ShellTokens::from_skin_id("netflix");
         let icons = IconRegistry::new();
         let renderer = ShellRenderer::new(&tokens, &icons);
         let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        state.selected_nav = NavItem::Library;
+        state.active_popup = Some(ActivePopupMenu::Filter);
+        for height in [600., 640., 690., 720., 900., 1080.] {
+            let ctx = egui::Context::default();
+            crate::cnx_theme::install_cnx_fonts(&ctx);
+            for advanced in [false, true] {
+                ctx.data_mut(|d| d.insert_temp(egui::Id::unique("library_filter_advanced"), advanced));
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., height))),
+                        ..Default::default()
+                    }, |ui| {
+                        renderer.render_popups_and_context(ui, &mut state, &[], &[], &mut ShellAction::None);
+                    });
+                    out.textures_delta.clear();
+                }
+                let overflow = ctx.data(|d| d.get_temp::<f32>(egui::Id::unique("filter_overflow"))).unwrap();
+                assert!(overflow <= 0.5, "height {height}, advanced {advanced}, overflow {overflow}");
+            }
+        }
+    }
+
+    #[test]
+    fn advanced_filters_are_visible_after_click() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
         state.selected_nav = NavItem::Library;
         state.active_popup = Some(ActivePopupMenu::Filter);
         let mut frame = |events| {
             let out = ctx.run_ui(egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 640.))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 600.))),
                 events,
                 ..Default::default()
             }, |ui| {
@@ -10585,6 +10627,7 @@ mod redesign_tests {
         frame(vec![]);
         let simple = frame(vec![]);
         assert!(!simple.contains_key("Resolution"));
+        assert!(simple.contains_key("Reset filters"), "{simple:?}");
         let pos = simple["Advanced"];
         for pressed in [true, false] {
             frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
@@ -10593,6 +10636,7 @@ mod redesign_tests {
         }
         let advanced = frame(vec![]);
         assert!(advanced.contains_key("Resolution"));
+        assert!(advanced.contains_key("Reset filters"), "{advanced:?}");
         for label in ["Region", "Status", "Trakt rating", "Decade", "Certification (US)"] {
             assert!(!advanced.contains_key(label));
         }
@@ -11221,20 +11265,22 @@ mod redesign_tests {
 
     #[test]
     fn netflix_corner_requires_half_second() {
+        let left = cfg!(target_os = "macos");
         let ctx = egui::Context::default();
         for time in [0.,0.49,0.51,0.7,0.8] {
             let mut out = ctx.run_ui(egui::RawInput {
                 time: Some(time),
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),
-                events: vec![egui::Event::PointerMoved(Pos2::new(890.,12.))],
+                events: vec![egui::Event::PointerMoved(Pos2::new(if left { 10. } else { 890. },12.))],
                 ..Default::default()
             }, |ui| crate::showcase::window_controls(ui,&mut ShellAction::None, false));
             let visible = out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::LineSegment{..}));
             if time >= 0.8 {
                 assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
-                    if r.rect.right_top() == Pos2::new(900., 0.)
+                    if r.rect.left_top() == Pos2::new(if left { 0. } else { 762. }, 0.)
                         && r.rect.size() == vec2(138., 42.)
-                        && r.corner_radius.ne == 12 && r.corner_radius.sw == 12)));
+                        && (if left { r.corner_radius.nw == 12 && r.corner_radius.se == 12 }
+                            else { r.corner_radius.ne == 12 && r.corner_radius.sw == 12 }))));
             }
             out.textures_delta.clear();
             if time < 0.5 || time >= 0.8 { assert_eq!(visible,time>=0.5); }

@@ -222,7 +222,7 @@ impl<'a> PlayerController<'a> {
     }
 
     pub fn can_seek(&self) -> bool {
-        !self.snapshot.seek_blocked
+        !self.snapshot.seek_blocked || self.snapshot.effective_seek_window().is_some()
     }
 
     pub fn seek(&mut self, t: f64) {
@@ -232,10 +232,11 @@ impl<'a> PlayerController<'a> {
         } else {
             t.max(0.0)
         };
+        let clamped = self.snapshot.seek_target(clamped);
         (self.command_sender)(PlayerCommand::Seek {
             token: self.snapshot.token,
             seconds: clamped,
-            exact: false,
+            exact: self.snapshot.effective_seek_window().is_some(),
         });
     }
 
@@ -370,16 +371,6 @@ impl<'a> PlayerController<'a> {
         self.fullscreen = target;
         self.ui_state.is_fullscreen = target;
         self.action.toggle_fullscreen = Some(target);
-    }
-
-    pub fn toggle_zoom_to_fill(&mut self) {
-        let next = !self.snapshot.zoom_to_fill;
-        self.ui_state.zoom_to_fill = next;
-        self.ui_state.picture_fit_mode = if next { "fill" } else { "fit" }.to_string();
-        (self.command_sender)(PlayerCommand::SetZoomToFill {
-            token: self.snapshot.token,
-            enabled: next,
-        });
     }
 
     pub fn exit(&mut self) {

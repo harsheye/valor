@@ -21,7 +21,7 @@ fn validate(value: &str) -> Result {
     if value.is_empty() || value.len() > 16384 || value.chars().any(char::is_control) {
         return Err("VAL-106");
     }
-    if value.starts_with("magnet:?") && value.contains("xt=urn:") {
+    if value.to_ascii_lowercase().starts_with("magnet:?") && value.to_ascii_lowercase().contains("xt=urn:") {
         return Ok(value.into());
     }
     if !value.contains("://") {
@@ -61,8 +61,13 @@ pub(super) enum StreamAction {
 
 pub(super) fn pasted_link(input: &str) -> Result {
     let value = input.trim().trim_matches('"');
-    if value.starts_with("magnet:?") {
+    if value.to_ascii_lowercase().starts_with("magnet:?") {
         validate(value)
+    } else if value.to_ascii_lowercase().ends_with(".torrent")
+        && !value.contains("://")
+        && Path::new(value).is_file()
+    {
+        Ok(value.to_owned())
     } else {
         stream_target(value)
     }
@@ -172,7 +177,7 @@ impl StreamBar {
                                 .strong()
                                 .color(accent),
                         );
-                        ui.label(RichText::new("Open stream or ZIP archive").size(22.).strong().color(Color32::WHITE));
+                        ui.label(RichText::new("Open stream, torrent, or ZIP archive").size(22.).strong().color(Color32::WHITE));
                     });
                     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                         let (rect, response) =
@@ -198,7 +203,7 @@ impl StreamBar {
                     RichText::new(if self.resume {
                         "The previous stream has closed. Paste fresh ZIP links to resume at your saved position."
                     } else {
-                        "Paste a direct video, HLS/DASH, RTSP/RTMP, or multi-part ZIP archive URL."
+                        "Paste a direct video, HLS/DASH, RTSP/RTMP, magnet, .torrent, or multi-part ZIP URL."
                     })
                     .size(13.)
                     .color(muted),
@@ -479,7 +484,7 @@ impl StreamBar {
                 .map(|v| v.trim())
                 .collect::<Vec<_>>()
                 .join("\n");
-            match stream_target(&links) {
+            match pasted_link(&links) {
                 Ok(url) => return StreamAction::Play(url),
                 Err(code) => {
                     self.error = Some(code);

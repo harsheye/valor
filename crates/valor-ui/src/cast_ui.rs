@@ -100,7 +100,10 @@ pub fn begin_player_cast(ctx: &egui::Context, state: &mut ShellState) {
             state.cast_actions.push(CastUiAction::Disconnect);
         }
     }
-    let t = ctx.animate_bool_with_time(Id::new("player_cast_motion"), state.cast_modal_open, 0.26);
+    let duration = if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+        if state.settings.prefers_reduced_motion { 0. } else { 0.14 }
+    } else { 0.26 };
+    let t = ctx.animate_bool_with_time(Id::new("player_cast_motion"), state.cast_modal_open, duration);
     ctx.data_mut(|d| d.insert_temp(Id::new("player_cast_progress"), t * t * (3. - 2. * t)));
 }
 
@@ -113,6 +116,11 @@ pub(crate) fn cast_toggle(ui: &Ui, rect: Rect, size: f32, t: f32) -> Rect {
     let squash = 4. * t * (1. - t);
     let glyph = Rect::from_center_size(rect.center(), size * vec2(1. + 0.12 * squash, 1. - 0.42 * squash));
     glyph
+}
+
+// Arm hover dismissal on the trigger frame, before the panel starts animating.
+pub(crate) fn track_cast_hover(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(Id::unique("cinema_cast_hover"), None::<f64>));
 }
 
 pub fn render_player_cast(ui: &mut Ui, bounds: Rect, state: &mut ShellState, tokens: &ShellTokens) {
@@ -136,7 +144,8 @@ pub fn render_cast_picker_modal(
 fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens: &ShellTokens, motion: Option<f32>) {
     let was_open = state.cast_modal_open;
     let cinema = state.settings.skin_id.eq_ignore_ascii_case("netflix");
-    let themed = cinema.then(|| netflix_cast::palette(tokens));
+    let panel = (cinema && motion.is_some()).then(|| crate::skins::cinema::panel_tokens(window_rect, tokens));
+    let themed = (cinema && panel.is_none()).then(|| netflix_cast::palette(tokens));
     let tokens = themed.as_ref().unwrap_or(tokens);
     let pending = !matches!(state.cast_snapshot.stage,
         CastPrepStage::Idle | CastPrepStage::Playing | CastPrepStage::Paused | CastPrepStage::Error);
@@ -180,7 +189,9 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
     let anchor = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(Id::new("player_cast_origin")))
         .unwrap_or(window_rect.right_top() + vec2(-36., 36.));
     let inset = vec2(-26., 26.);
-    let modal_w = if motion.is_some() {
+    let modal_w = if let Some(tk) = panel {
+        tk.tracks_w.clamp(516., 760.).min((window_rect.width() - 32.).max(1.))
+    } else if motion.is_some() {
         (anchor.x - inset.x - window_rect.left() - 8.).clamp(300., 680.)
     } else {
         (window_rect.width() - 48.).clamp(300., 680.)
@@ -197,7 +208,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
         0.0
     };
     let options_h = if state.cast_options_expanded {
-        if modal_w < 528. { 480. } else { 278. }
+        if panel.is_some() { 244. } else if modal_w < 528. { 480. } else { 278. }
     } else {
         0.0
     };
@@ -217,7 +228,13 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
     let modal_rect = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
 
     let open_t = motion.unwrap_or_else(|| ui.ctx().animate_bool_with_time(Id::new("valor_cast_picker_open"), true, 0.18));
-    let modal_rect = if motion.is_some() {
+    let modal_rect = if let Some(tk) = panel {
+        let top = window_rect.top() + tk.top_back_top + tk.top_back_glyph + tk.px(16.);
+        let right = window_rect.right() - 16.;
+        let size = vec2(modal_w, modal_h.min((window_rect.bottom() - top - 12.).max(1.)));
+        let rect = Rect::from_min_size(pos2(right - modal_w, top), size);
+        crate::skins::cinema::panels::panel_rect_with_anim(rect, open_t, &tk)
+    } else if motion.is_some() {
         // Keep the close button over the original Cast button as the list grows.
         let corner = anchor - inset;
         let left = (corner.x - modal_w).max(window_rect.left() + 8.);
@@ -256,12 +273,21 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             if !cinema { paint_modal_card(ui, modal_rect, 20, tokens); }
 
             // Accent wash along the top edge of the card (dark mode only).
-            netflix_cast::surface(ui, modal_rect, tokens, cinema);
+            if let Some(tk) = panel {
+                ui.painter().rect_filled(modal_rect, tk.panel_radius, tk.panel_bg);
+                crate::skins::cinema::panels::apply_dark_scrollbar_style(ui, &tk);
+            } else {
+                netflix_cast::surface(ui, modal_rect, tokens, cinema);
+            }
 
             let inner = modal_rect.shrink(if modal_h < desired_h { 14. } else { 24. });
             let mut body = ui.new_child(egui::UiBuilder::new().max_rect(inner));
             body.set_clip_rect(inner);
-            netflix_cast::header(&mut body, state, tokens, is_casting, motion.is_some());
+            if let Some(tk) = panel {
+                netflix_cast::player_header(&mut body, state, &tk, is_casting);
+            } else {
+                netflix_cast::header(&mut body, state, tokens, is_casting, motion.is_some());
+            }
             let scroll_key = ("cast_body",state.cast_filter_proto,state.cast_options_expanded);
             let content = |mut cui: &mut Ui| {
             // Keep custom-painted controls inside the scrolling viewport.
@@ -362,7 +388,9 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                     seg_r.center(),
                     Align2::CENTER_CENTER,
                     txt,
-                    if active {
+                    if panel.is_some() {
+                        egui::FontId::proportional((seg_w / 6.).clamp(11., 16.))
+                    } else if active {
                         font_outfit_semibold(12.0)
                     } else {
                         font_outfit_medium(12.0)
@@ -406,7 +434,14 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             let max_list_h = list_h;
             if filtered_devices.is_empty() {
 
-                if cinema {netflix_cast::empty(cui,state,tokens,max_list_h);}
+                if let Some(tk) = panel {
+                    let (r, _) = cui.allocate_exact_size(vec2(cui.available_width(), max_list_h), Sense::hover());
+                    let message = if state.cast_snapshot.scanning { "Looking for screens…" }
+                        else if state.cast_devices.is_empty() { "No screens found" }
+                        else { "No matching devices" };
+                    cui.painter().text(r.center(), Align2::CENTER_CENTER, message,
+                        egui::FontId::proportional(18.), tk.text_secondary);
+                } else if cinema {netflix_cast::empty(cui,state,tokens,max_list_h);}
                 else {netflix_cast::discovery(&mut cui, state, tokens, max_list_h);}
 
             } else {
@@ -417,6 +452,10 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                         let (row_r, row_resp) = ui.allocate_exact_size(vec2(row_w, 62.), Sense::click());
                         let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
 
+                        let inner_r = row_r.shrink2(vec2(14.0, 10.0));
+                        if let Some(tk) = panel {
+                            netflix_cast::player_device(ui, &row_resp, dev, is_connected, &tk);
+                        } else {
                             // Connected rows get a solid accent rail + tint; others lift on hover.
                             ui.painter().rect(
                                 row_r,
@@ -447,7 +486,6 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                                     .rect_filled(rail, CornerRadius::same(2), tokens.accent);
                             }
 
-                            let inner_r = row_r.shrink2(vec2(14.0, 10.0));
                             let mut rui = ui.new_child(egui::UiBuilder::new().max_rect(inner_r));
                             if cinema {
                                 let center=pos2(inner_r.left()+20.,inner_r.center().y);
@@ -541,14 +579,20 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
 
                             });
                             }
-                            let switch = is_casting && state.cast_target_path.is_none();
-                let label = if is_connected { "Disconnect" } else if switch { "Switch" }
-                                else if target_path.is_some() { "Cast here" } else { "Choose video" };
-                            let btn = Rect::from_center_size(pos2(inner_r.right()-55.,inner_r.center().y),vec2(110.,32.));
-                if !preparing {
-                    ui.painter().rect_filled(btn,if cinema {16} else {8},if cinema && is_connected {tokens.control_track} else {tokens.accent});
-                    ui.painter().text(btn.center(),Align2::CENTER_CENTER,label,font_outfit_semibold(13.),if cinema {Color32::WHITE} else {tokens.window_bg});
-                }
+                        }
+                        let switch = is_casting && state.cast_target_path.is_none();
+                        let label = if is_connected { "Disconnect" } else if switch { "Switch" }
+                            else if target_path.is_some() { "Cast here" } else { "Choose video" };
+                        if panel.is_some() {
+                            row_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,
+                                !preparing, format!("{label} · {}", dev.name)));
+                        } else if !preparing {
+                            let btn = Rect::from_center_size(inner_r.right_center() - vec2(55., 0.), vec2(110., 32.));
+                            ui.painter().rect_filled(btn, if cinema {16} else {8},
+                                if cinema && is_connected {tokens.control_track} else {tokens.accent});
+                            ui.painter().text(btn.center(), Align2::CENTER_CENTER, label,
+                                font_outfit_semibold(13.), if cinema {Color32::WHITE} else {tokens.window_bg});
+                        }
                             if row_resp.clicked() && !preparing {
                                 let device_id = dev.id.clone();
                                 state.cast_actions.push(if is_connected {CastUiAction::Disconnect}
@@ -572,45 +616,54 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             if tog_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            ui.painter().rect(
-                tog_r,
-                CornerRadius::same(12),
+            if let Some(tk) = panel {
                 if tog_resp.hovered() {
-                    tokens.hover_fill
-                } else {
-                    tokens.field_fill
-                },
-                Stroke::new(
-                    1.0,
-                    if state.cast_options_expanded {
-                        tokens.accent.gamma_multiply(0.45)
+                    ui.painter().rect_filled(tog_r, tk.panel_radius, tk.hover_bg);
+                }
+                ui.painter().hline(tog_r.x_range(), tog_r.top(), Stroke::new(1., tk.divider));
+                ui.painter().text(tog_r.left_center() + vec2(10., 0.), Align2::LEFT_CENTER,
+                    "Playback options", egui::FontId::proportional(17.), tk.text_primary);
+            } else {
+                ui.painter().rect(
+                    tog_r,
+                    CornerRadius::same(12),
+                    if tog_resp.hovered() {
+                        tokens.hover_fill
                     } else {
-                        tokens.card_border
+                        tokens.field_fill
                     },
-                ),
-                StrokeKind::Inside,
-            );
-            let tile_r = Rect::from_center_size(
-                pos2(tog_r.left() + 22.0, tog_r.center().y),
-                vec2(28.0, 28.0),
-            );
-            ui.painter()
-                .rect_filled(tile_r, CornerRadius::same(8), tokens.soft_accent);
-            draw_cnx_icon(
-                ui.painter(),
-                Rect::from_center_size(tile_r.center(), vec2(15.0, 15.0)),
-                CnxIcon::Sliders,
-                tokens.accent,
-                1.7,
-            );
-            ui.painter().text(
-                pos2(tog_r.left() + 42.0, tog_r.center().y),
-                Align2::LEFT_CENTER,
-                "Playback options",
-                font_outfit_semibold(13.0),
-                tokens.text_primary,
-            );
+                    Stroke::new(
+                        1.0,
+                        if state.cast_options_expanded {
+                            tokens.accent.gamma_multiply(0.45)
+                        } else {
+                            tokens.card_border
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                let tile_r = Rect::from_center_size(
+                    pos2(tog_r.left() + 22.0, tog_r.center().y),
+                    vec2(28.0, 28.0),
+                );
+                ui.painter()
+                    .rect_filled(tile_r, CornerRadius::same(8), tokens.soft_accent);
+                draw_cnx_icon(
+                    ui.painter(),
+                    Rect::from_center_size(tile_r.center(), vec2(15.0, 15.0)),
+                    CnxIcon::Sliders,
+                    tokens.accent,
+                    1.7,
+                );
+                ui.painter().text(
+                    pos2(tog_r.left() + 42.0, tog_r.center().y),
+                    Align2::LEFT_CENTER,
+                    "Playback options",
+                    font_outfit_semibold(13.0),
+                    tokens.text_primary,
+                );
 
+            }
             let res_summary = match state.settings.cast.max_height {
                 2160 => "4K",
                 1080 => "1080p",
@@ -629,24 +682,29 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             };
             let summary_txt = format!("{res_summary} · {enc_summary}");
             // Active-preset chip on the right, then the disclosure chevron.
-            let sfont = font_mono(11.0);
-            let sg = ui
-                .painter()
-                .layout_no_wrap(summary_txt.clone(), sfont.clone(), tokens.accent);
-            if tog_r.width() > 312. {
-            let chip_r = Rect::from_min_size(
-                pos2(tog_r.right() - 30.0 - (sg.size().x + 16.0), tog_r.center().y - 11.0),
-                vec2(sg.size().x + 16.0, 22.0),
-            );
-            ui.painter()
-                .rect_filled(chip_r, CornerRadius::same(11), tokens.soft_accent);
-            ui.painter().text(
-                chip_r.center(),
-                Align2::CENTER_CENTER,
-                summary_txt,
-                sfont,
-                tokens.accent,
-            );
+            if let Some(tk) = panel {
+                if tog_r.width() > 320. {
+                    ui.painter().text(tog_r.right_center() - vec2(32., 0.), Align2::RIGHT_CENTER,
+                        summary_txt, egui::FontId::proportional(15.), tk.text_secondary);
+                }
+            } else if tog_r.width() > 312. {
+                let sfont = font_mono(11.0);
+                let sg = ui
+                    .painter()
+                    .layout_no_wrap(summary_txt.clone(), sfont.clone(), tokens.accent);
+                let chip_r = Rect::from_min_size(
+                    pos2(tog_r.right() - 30.0 - (sg.size().x + 16.0), tog_r.center().y - 11.0),
+                    vec2(sg.size().x + 16.0, 22.0),
+                );
+                ui.painter()
+                    .rect_filled(chip_r, CornerRadius::same(11), tokens.soft_accent);
+                ui.painter().text(
+                    chip_r.center(),
+                    Align2::CENTER_CENTER,
+                    summary_txt,
+                    sfont,
+                    tokens.accent,
+                );
             }
             let chev_r =
                 Rect::from_center_size(pos2(tog_r.right() - 15.0, tog_r.center().y), vec2(13.0, 13.0));
@@ -668,11 +726,15 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             if state.cast_options_expanded {
                 cui.add_space(8.0);
                 let prev = state.settings.cast.clone();
-                egui::Frame::new()
-                    .fill(tokens.field_fill)
-                    .stroke(Stroke::new(1.0, tokens.card_border))
-                    .corner_radius(CornerRadius::same(14))
-                    .inner_margin(egui::Margin::symmetric(16, 14))
+                let frame = if panel.is_some() {
+                    egui::Frame::new()
+                } else {
+                    egui::Frame::new().fill(tokens.field_fill)
+                        .stroke(Stroke::new(1.0, tokens.card_border))
+                        .corner_radius(CornerRadius::same(14))
+                        .inner_margin(egui::Margin::symmetric(16, 14))
+                };
+                frame
                     .show(&mut cui, |ui| {
                         netflix_cast::options(ui, &mut state.settings.cast, tokens);
                     });
@@ -683,12 +745,14 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             }
             };
             let _body = egui::ScrollArea::vertical().id_salt(scroll_key)
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .scroll_bar_visibility(if panel.is_some() {
+                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
+                } else { egui::scroll_area::ScrollBarVisibility::AlwaysHidden })
                 .auto_shrink([false,false]).show(&mut body,content);
             #[cfg(test)]
             ui.ctx().data_mut(|d| d.insert_temp(Id::new("cast_overflow"), _body.content_size.y - _body.inner_rect.height()));
 
-            if let Some(t) = motion {
+            if let Some(t) = motion.filter(|_| panel.is_none()) {
                 let pivot = modal_rect.right_top() + inset;
                 let scale = 0.05 + 0.95 * t;
                 let center = anchor.lerp(pivot, t);
@@ -713,6 +777,33 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
     if was_open != state.cast_modal_open { ui.ctx().request_repaint(); }
     if pending && was_open && !state.cast_modal_open {
         state.cast_actions.push(CastUiAction::Disconnect);
+    }
+    if let Some(tk) = panel {
+        let trigger = crate::skins::cinema::utility_rects(window_rect, &tk)[3];
+        let bridge = Rect::from_min_max(trigger.min, pos2(trigger.right(), modal_rect.top()));
+        let (now, pointer) = ui.input(|i| (i.time, i.pointer.hover_pos()));
+        let inside = pointer.is_some_and(|p| {
+            modal_rect.expand(tk.px(12.)).contains(p) || bridge.expand(tk.px(6.)).contains(p)
+        });
+        // Keyboard-opened panels stay open until a pointer enters the panel or trigger.
+        let key = Id::unique("cinema_cast_hover");
+        if !state.cast_modal_open {
+            ui.ctx().data_mut(|d| d.remove::<Option<f64>>(key));
+        } else if inside || (state.cast_options_expanded && egui::Popup::is_any_open(ui.ctx())) {
+            track_cast_hover(ui.ctx());
+        } else if let Some(leave_time) = ui.ctx().data(|d| d.get_temp::<Option<f64>>(key)) {
+            let left = leave_time.unwrap_or(now);
+            ui.ctx().data_mut(|d| d.insert_temp(key, Some(left)));
+            let remaining = 0.065 - (now - left);
+            if remaining <= 0. {
+                // Moving away hides the picker without cancelling a cast in progress.
+                state.cast_modal_open = false;
+                ui.ctx().data_mut(|d| d.remove::<Option<f64>>(key));
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(remaining));
+            }
+        }
     }
     if !state.cast_actions.is_empty() { ui.ctx().request_repaint(); }
 }
@@ -1041,6 +1132,68 @@ mod tests {
             );
           }
         }
+    }
+
+    #[test]
+    fn cinema_player_cast_uses_panel_and_starts_from_device_row() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        state.cast_modal_open = true;
+        let path = PathBuf::from("Episode.mkv");
+        state.cast_target_path = Some(path.clone());
+        state.cast_target_start_secs = 42.;
+        state.cast_devices = vec![valor_cast::manual_device(
+            "192.0.2.1", Some("Living Room"), CastProtocol::AirPlay,
+        )];
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1440., 900.));
+        let mut pos = egui::Pos2::ZERO;
+        for frame in 0..6 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(frame as f64 * 0.3),
+                ..Default::default()
+            };
+            if frame >= 3 {
+                input.events.push(egui::Event::PointerMoved(pos));
+                if frame >= 4 {
+                    input.events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: frame == 4,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                begin_player_cast(ui.ctx(), &mut state);
+                render_player_cast(ui, screen, &mut state, &tokens);
+            });
+            out.textures_delta.clear();
+            if frame == 2 {
+                let mut panel = false;
+                for shape in out.shapes {
+                    match shape.shape {
+                        egui::Shape::Text(t) => {
+                            assert_ne!(t.galley.text(), "Cast here");
+                            if t.galley.text() == "Living Room" {
+                                pos = t.pos + t.galley.size() * 0.5;
+                            }
+                        }
+                        egui::Shape::Rect(r) if r.fill == tokens.card_fill && r.rect.width() > 400. => {
+                            assert_eq!(r.corner_radius, CornerRadius::ZERO);
+                            assert!(r.rect.top() > 70.);
+                            panel = true;
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(panel && pos != egui::Pos2::ZERO);
+            }
+        }
+        assert_eq!(state.cast_actions, vec![CastUiAction::StartCast {
+            device_id: state.cast_devices[0].id.clone(), path, start_secs: 42.,
+        }]);
     }
 
     #[test]

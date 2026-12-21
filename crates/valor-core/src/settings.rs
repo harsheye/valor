@@ -373,6 +373,8 @@ pub struct NetworkCache {
     pub ram_mib: i32,
     pub ram_forward_pct: i32,
     pub retention_minutes: i32,
+    /// Maximum disk quota in GB for streamed torrent cache (0 = unlimited).
+    pub torrent_cache_gb: i32,
 }
 
 impl Default for NetworkCache {
@@ -384,6 +386,7 @@ impl Default for NetworkCache {
             ram_mib: 40,
             ram_forward_pct: 80,
             retention_minutes: 5,
+            torrent_cache_gb: 10,
         }
     }
 }
@@ -395,6 +398,7 @@ impl NetworkCache {
         self.disk_forward_pct = self.disk_forward_pct.clamp(10, 90);
         self.ram_forward_pct = self.ram_forward_pct.clamp(10, 90);
         self.retention_minutes = self.retention_minutes.clamp(0, 60);
+        self.torrent_cache_gb = self.torrent_cache_gb.clamp(0, 100);
         self
     }
 

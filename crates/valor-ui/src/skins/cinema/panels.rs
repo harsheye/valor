@@ -23,6 +23,8 @@ pub struct CinemaState {
     pub active_panel: Option<CinemaPanel>,
     pub next_preview_clicked: bool,
     pub suppress_next_hover: bool,
+    pub cast_hover_since: Option<f64>,
+    pub cast_hover_handled: bool,
     pub panel_hover_leave_at: Option<Instant>,
     pub season_picker_open: bool,
     pub selected_episode: Option<String>,
@@ -35,7 +37,7 @@ pub struct CinemaState {
     pub pending_click_at: Option<Instant>,
     pub dismissed_next_ep_for_item: Option<String>,
     pub dismissed_intro_for_item: Option<String>,
-    pub next_ep_countdown_started: Option<(String, Instant)>,
+    pub next_ep_countdown_started: Option<f64>,
     pub is_dragging_seek: bool,
     pub seek_preview_time: Option<f64>,
     pub seek_hold: Option<(f64, Instant)>,
@@ -59,6 +61,8 @@ impl Default for CinemaState {
             active_panel: None,
             next_preview_clicked: false,
             suppress_next_hover: false,
+            cast_hover_since: None,
+            cast_hover_handled: false,
             panel_hover_leave_at: None,
             season_picker_open: false,
             selected_episode: None,
@@ -287,9 +291,10 @@ pub fn render_next_episode_panel(
             let close_resp = accessible_button(ui, close_rect, Id::new("cinema_next_ep_close"), "Dismiss next episode", tk);
             draw_icon(ui.painter(), close_rect.center(), tk.px(26.0), tk.px(3.0), fg, CinemaIcon::Close);
             if close_resp.clicked() {
-                let ep_id = next_ep.id.clone();
+                state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref()
+                    .map(|item| item.id.clone()).unwrap_or_default());
+                state.suppress_next_hover = true;
                 begin_panel_close(state);
-                let _ = ep_id;
                 state.next_ep_countdown_started = None;
                 return;
             }

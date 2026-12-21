@@ -436,6 +436,8 @@ pub fn render_history_page(
                                                 &mut item_ui,
                                                 r,
                                                 item,
+                                                &state.live_temp_links,
+                                                &state.saved_torrent_links,
                                                 trakt_connected,
                                                 state.history_ui.trakt.pending.contains(&item.fingerprint),
                                                 layout.show_progress_col,

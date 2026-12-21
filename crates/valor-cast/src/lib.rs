@@ -14,7 +14,10 @@ pub use manager::CastManager;
 pub use probe::{find_binary, probe_media, SourceProbe};
 pub use transcode::{plan_cast_route, probe_available_encoders, AvailableEncoders, CastPlan};
 pub use transcode::HlsTranscodeSession;
-pub use torrent::{classify_source, PlaySourceKind, TorrentProgress, TorrentStreamer};
+pub use torrent::{
+    classify_source, extract_magnet_display_name, parse_proxy_route, PlaySourceKind,
+    TorrentCollection, TorrentEntry, TorrentEntryKind, TorrentProgress, TorrentStreamer,
+};
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;

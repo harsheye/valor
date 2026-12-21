@@ -299,7 +299,7 @@ impl ValorShellApp {
     pub(super) fn record_link_stat(
         &mut self,
         url: &str,
-        fingerprint: &str,
+        peer_index: Option<usize>,
         snapshot: &valor_player::PlayerSnapshot,
         last_ok: bool,
         force: bool,
@@ -315,12 +315,23 @@ impl ValorShellApp {
         {
             return;
         }
-        // For ephemeral local ZIP proxy routes, key by the saved archive URL if available.
+        let resolved = peer_index.and_then(|i| self.state.all_remote_items.get(i))
+            .map(|peer| peer.fingerprint.clone())
+            .or_else(|| self.fingerprint_for_path(std::path::Path::new(url)))
+            .unwrap_or_default();
+        let fingerprint = resolved.as_str();
+        // For ephemeral local ZIP/torrent proxy routes, key by the saved source URL if available.
         let stable_url = if url.contains("/valor-zip/") {
             self.network
                 .saved
                 .get(fingerprint)
                 .map(|s| s.as_ref().split_whitespace().next().unwrap_or(url).to_owned())
+                .unwrap_or_else(|| url.to_owned())
+        } else if url.contains("/valor-torrent/") {
+            self.torrent_ui
+                .saved_sources
+                .get(fingerprint)
+                .cloned()
                 .unwrap_or_else(|| url.to_owned())
         } else {
             url.to_owned()
@@ -830,7 +841,9 @@ impl ValorShellApp {
         if let Some(since) = self.network.stream_idle_since {
             let mins = self.state.settings.network_cache.retention_minutes;
             if should_expire_zip_stream(mins, since.elapsed()) {
-                self.network.stream = None;
+                if let Some(stream) = self.network.stream.take() {
+                    stream.discard_disk_cache();
+                }
                 self.network.stream_idle_since = None;
             }
         }
@@ -885,7 +898,8 @@ impl ValorShellApp {
                 if let Some((i, _)) = matches.next().filter(|_| matches.next().is_none()) {
                     net.entries = a.entries.clone();
                     net.opening = true;
-                    net.run(move || a.select(i));
+                    let cache = self.state.settings.network_cache;
+                    net.run(move || a.select_with_cache(i, cache));
                     ctx.request_repaint();
                 } else {
                     net.resume = None;
@@ -1150,7 +1164,8 @@ impl ValorShellApp {
             if let Some(Ok(Source::List(a))) = net.result.take() {
                 net.entries = a.entries.clone();
                 net.opening = true;
-                net.run(move || a.select(i));
+                let cache = self.state.settings.network_cache;
+                net.run(move || a.select_with_cache(i, cache));
             }
         }
     }

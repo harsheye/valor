@@ -598,6 +598,15 @@ impl CastRuntime {
             &self.active_prefs,
             &caps,
         );
+        // Loopback proxy streams (/valor-torrent/, /valor-zip/) cannot be opened as
+        // local files or reached directly by a TV, so always transcode/relay via HLS.
+        let path_str = probe.path.to_string_lossy();
+        if path_str.starts_with("http://127.0.0.1:")
+            && (path_str.contains("/valor-torrent/") || path_str.contains("/valor-zip/"))
+        {
+            plan.mode = CastRouteMode::HlsTranscode;
+            plan.reason = "Relaying stream via HLS".into();
+        }
 
         let sub_spec = if !plan.burn_subtitles {
             self.active_sub_idx

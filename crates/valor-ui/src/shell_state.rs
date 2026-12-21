@@ -565,6 +565,13 @@ pub struct ShellState {
     pub root_folders: Vec<FolderTreeNode>,
     pub folder_counts: std::collections::HashMap<String, usize>,
     pub scan_status: std::collections::HashMap<PathBuf, String>,
+    pub torrent_cache_bytes: u64,
+    /// In-memory map from `temporary-stream:<hash>` to `(live_url, expires_at_unix)`
+    /// so unexpired temporary streams stay resumable in History without persisting credentials.
+    pub live_temp_links: std::collections::HashMap<String, (String, Option<i64>)>,
+    /// Persisted map from `torrent-<infohash>-<file_id>` to its original magnet / `.torrent` link
+    /// so torrent history rows stay resumable across restarts.
+    pub saved_torrent_links: std::collections::HashMap<String, String>,
     pub excluded_paths: Vec<PathBuf>,
     pub available_audio_devices: Vec<(String, String)>,
     pub cast_modal_open: bool,
@@ -912,6 +919,9 @@ impl ShellState {
             root_folders: Vec::new(),
             folder_counts: std::collections::HashMap::new(),
             scan_status: std::collections::HashMap::new(),
+            torrent_cache_bytes: 0,
+            live_temp_links: std::collections::HashMap::new(),
+            saved_torrent_links: std::collections::HashMap::new(),
             excluded_paths: Vec::new(),
             available_audio_devices: Vec::new(),
             cast_modal_open: false,

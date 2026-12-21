@@ -13,7 +13,7 @@ use crate::{
     icons::IconRegistry,
     settings_components::{
         action_button, paint_focus_ring, segmented_control, toggle, ButtonVariant, ThemeOption,
-        CONTROL_RADIUS, MIN_HIT_TARGET,
+        MIN_HIT_TARGET,
     },
     shell::ShellAction,
     shell_state::ShellState,
@@ -483,6 +483,7 @@ pub fn render_modal(
                                     icons,
                                     &mut shortcuts_open,
                                     &mut slider_is_dragging,
+                                    &mut action,
                                 ),
                                 "picture" => render_picture_tab(
                                     ui,
@@ -1260,25 +1261,35 @@ fn cache_split_slider(
     let p = ui.painter();
     let y = track.center().y;
     let x = track.left() + track.width() * backward as f32 / 100.;
-    let line = Stroke::new(7., tokens.text_secondary);
-    p.line_segment([pos2(track.left(), y), pos2(x, y)], line);
-    p.line_segment(
-        [pos2(x, y), pos2(track.right(), y)],
-        Stroke::new(7., tokens.accent),
+    let track_h = 4.4_f32;
+    let left_rect = Rect::from_min_max(
+        pos2(track.left(), y - track_h * 0.5),
+        pos2(x.max(track.left()), y + track_h * 0.5),
     );
-    p.circle_filled(
-        pos2(x, y),
-        if handle.hovered() || handle.dragged() {
-            9.
-        } else {
-            8.
-        },
-        Color32::WHITE,
+    let right_rect = Rect::from_min_max(
+        pos2(x.min(track.right()), y - track_h * 0.5),
+        pos2(track.right(), y + track_h * 0.5),
     );
+    p.rect_filled(left_rect, CornerRadius::same(2), tokens.control_track);
+    p.rect_filled(right_rect, CornerRadius::same(2), tokens.accent);
+    let thumb_r = if handle.hovered() || handle.dragged() {
+        8.5
+    } else {
+        7.5
+    };
+    let thumb_center = pos2(x, y);
+    if handle.has_focus() || handle.dragged() {
+        p.circle_stroke(
+            thumb_center,
+            thumb_r + 3.0,
+            Stroke::new(2.0, tokens.accent.gamma_multiply(0.85)),
+        );
+    }
+    p.circle_filled(thumb_center, thumb_r, Color32::WHITE);
     p.circle_stroke(
-        pos2(x, y),
-        8.,
-        Stroke::new(if handle.has_focus() { 2. } else { 1. }, tokens.accent),
+        thumb_center,
+        thumb_r,
+        Stroke::new(1.0, Color32::from_black_alpha(60)),
     );
     let ahead = (total * *forward + 50) / 100;
     for (edge, align, amount) in [
@@ -1334,21 +1345,112 @@ fn cache_capacity(
                 .dragged();
         });
     });
-    ui.spacing_mut().slider_width = ui.available_width();
-    dragging
-        | ui.add(
-            egui::Slider::new(value, range)
-                .show_value(false)
-                .trailing_fill(true),
-        )
-        .dragged()
+    // Match the clean Subtitles `slim_slider` visual design: thin track,
+    // accent fill, and solid white circular thumb (no default black capsule).
+    let min_v = *range.start();
+    let max_v = *range.end();
+    *value = (*value).clamp(min_v, max_v);
+    let track_w = ui.available_width().max(80.0);
+    let (hit_rect, mut resp) =
+        ui.allocate_exact_size(vec2(track_w, 26.0), Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let thumb_r = if resp.hovered() || resp.dragged() {
+        8.5_f32
+    } else {
+        7.5_f32
+    };
+    let usable_left = hit_rect.left() + thumb_r;
+    let usable_right = hit_rect.right() - thumb_r;
+    let usable_w = (usable_right - usable_left).max(1.0);
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - usable_left) / usable_w).clamp(0.0, 1.0);
+            let new_val = (min_v as f32 + t * (max_v - min_v) as f32).round() as i32;
+            if new_val != *value {
+                *value = new_val;
+                resp.mark_changed();
+            }
+        }
+        resp.request_focus();
+    }
+    if resp.has_focus() && !ui.ctx().egui_wants_keyboard_input() {
+        let step = ui.input(|i| if i.modifiers.shift { 5 } else { 1 });
+        let mut next = *value;
+        ui.input(|i| {
+            if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowUp) {
+                next = (*value + step).min(max_v);
+            } else if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown) {
+                next = (*value - step).max(min_v);
+            }
+        });
+        if next != *value {
+            *value = next;
+            resp.mark_changed();
+        }
+    }
+    if ui.is_rect_visible(hit_rect) {
+        let frac = if max_v > min_v {
+            (*value - min_v) as f32 / (max_v - min_v) as f32
+        } else {
+            0.0
+        }
+        .clamp(0.0, 1.0);
+        let thumb_x = usable_left + frac * usable_w;
+        let cy = hit_rect.center().y;
+        let track_rect = Rect::from_min_max(
+            pos2(hit_rect.left(), cy - 2.2),
+            pos2(hit_rect.right(), cy + 2.2),
+        );
+        ui.painter()
+            .rect_filled(track_rect, CornerRadius::same(2), tokens.control_track);
+        if frac > 0.0 {
+            let fill_rect = Rect::from_min_max(
+                pos2(hit_rect.left(), cy - 2.2),
+                pos2(thumb_x.max(hit_rect.left() + 4.0), cy + 2.2),
+            );
+            ui.painter()
+                .rect_filled(fill_rect, CornerRadius::same(2), tokens.accent);
+        }
+        let thumb_center = pos2(thumb_x, cy);
+        if resp.has_focus() || resp.dragged() {
+            ui.painter().circle_stroke(
+                thumb_center,
+                thumb_r + 3.0,
+                Stroke::new(2.0, tokens.accent.gamma_multiply(0.85)),
+            );
+        }
+        ui.painter()
+            .circle_filled(thumb_center, thumb_r, Color32::WHITE);
+        ui.painter().circle_stroke(
+            thumb_center,
+            thumb_r,
+            Stroke::new(1.0, Color32::from_black_alpha(60)),
+        );
+    }
+    dragging | resp.dragged()
+}
+
+fn format_cache_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.2} GB", bytes as f64 / 1_000_000_000.0)
+    } else if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else if bytes >= 1_000 {
+        format!("{:.0} KB", bytes as f64 / 1_000.0)
+    } else {
+        "0 B".into()
+    }
 }
 
 fn network_cache_controls(
     ui: &mut Ui,
     tokens: &ShellTokens,
     cache: &mut valor_core::settings::NetworkCache,
+    torrent_cache_bytes: u64,
     dragging: &mut bool,
+    action: &mut ShellAction,
 ) {
     *cache = cache.normalized();
     group_heading(ui, "Network Media Handler", tokens);
@@ -1488,6 +1590,67 @@ fn network_cache_controls(
         }
     });
     ui.add_space(10.);
+    cache_panel(ui, tokens, |ui| {
+        let used = format_cache_bytes(torrent_cache_bytes);
+        let limit_label = if cache.torrent_cache_gb == 0 {
+            "Unlimited".to_string()
+        } else {
+            format!("{} GB limit", cache.torrent_cache_gb)
+        };
+        let mut description = |ui: &mut Ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Torrent stream cache")
+                        .font(crate::cnx_theme::font_outfit_semibold(16.))
+                        .color(tokens.text_primary),
+                );
+                egui::Frame::new()
+                    .fill(tokens.field_fill)
+                    .stroke(Stroke::new(1., tokens.card_border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(8, 2))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("{used} used"))
+                                .size(11.5)
+                                .color(tokens.text_secondary),
+                        );
+                    });
+            });
+            ui.label(
+                RichText::new(format!(
+                    "Oldest inactive pieces are pruned when exceeding {limit_label}."
+                ))
+                .size(13.)
+                .color(tokens.text_secondary),
+            );
+            ui.add_space(4.);
+            if outline_icon_button(ui, tokens, None, None, "Clear torrent cache", 160.).clicked() {
+                *action = ShellAction::ClearTorrentCache;
+            }
+        };
+        let mut quota = |ui: &mut Ui| {
+            *dragging |= cache_capacity(
+                ui,
+                tokens,
+                "Cache quota (0 = unlimited)",
+                &mut cache.torrent_cache_gb,
+                0..=100,
+                " GB",
+            );
+        };
+        if ui.available_width() >= 600. {
+            ui.spacing_mut().item_spacing.x = 48.;
+            ui.columns(2, |cols| {
+                description(&mut cols[0]);
+                quota(&mut cols[1]);
+            });
+        } else {
+            description(ui);
+            quota(ui);
+        }
+    });
+    ui.add_space(10.);
     ui.label(
         RichText::new("Click a value to edit it. The RAM limit excludes decoding and rendering.")
             .size(12.5)
@@ -1507,6 +1670,7 @@ fn render_playback_tab(
     icons: &IconRegistry,
     shortcuts_open: &mut bool,
     slider_is_dragging: &mut bool,
+    action: &mut ShellAction,
 ) {
     let settings = &mut state.settings;
     two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
@@ -1695,7 +1859,14 @@ fn render_playback_tab(
     ui.add_space(14.);
     hairline(ui, tokens);
     ui.add_space(14.);
-    network_cache_controls(ui, tokens, &mut settings.network_cache, slider_is_dragging);
+    network_cache_controls(
+        ui,
+        tokens,
+        &mut settings.network_cache,
+        state.torrent_cache_bytes,
+        slider_is_dragging,
+        action,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -4297,21 +4468,99 @@ fn render_permissions_tab(
         });
         for root in &state.root_folders {
             ui.add_space(8.0);
-            hairline(ui, tokens);
-            let status = state.scan_status.get(&root.path).map(String::as_str)
-                .unwrap_or(if root.is_missing { "Folder unavailable" } else { "Access not checked" });
+            let status = state
+                .scan_status
+                .get(&root.path)
+                .map(String::as_str)
+                .unwrap_or(if root.is_missing {
+                    "Folder unavailable"
+                } else {
+                    "Access not checked"
+                });
             let failed = status.starts_with("Scan failed:") || status == "Folder unavailable";
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(&root.name).strong().color(tokens.text_primary));
-                if !status.starts_with("Scanning") && outline_icon_button(
-                    ui, tokens, Some(icons), None, if failed { "Retry" } else { "Scan" }, 76.0,
-                ).clicked() {
-                    *action = ShellAction::ScanFolder(root.path.clone());
-                }
+            let scanning = status.starts_with("Scanning");
+            let pill_label = if status.starts_with("Scan complete") {
+                "Scanned"
+            } else if scanning {
+                "Scanning…"
+            } else if failed {
+                "Unavailable"
+            } else {
+                "Ready"
+            };
+            let pill_color = if failed {
+                tokens.danger_text
+            } else if scanning {
+                tokens.accent
+            } else if status.starts_with("Scan complete") {
+                Color32::from_rgb(52, 211, 153)
+            } else {
+                tokens.text_secondary
+            };
+            cache_panel(ui, tokens, |ui| {
+                ui.horizontal(|ui| {
+                    let (icon_r, _) = ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
+                    ui.painter().rect_filled(
+                        icon_r,
+                        8,
+                        tokens.field_fill,
+                    );
+                    icons.paint_icon(ui, "folder", icon_r.shrink(7.), tokens.text_secondary);
+                    ui.add_space(6.0);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&root.name)
+                                    .font(crate::cnx_theme::font_outfit_semibold(14.5))
+                                    .color(tokens.text_primary),
+                            );
+                            egui::Frame::new()
+                                .fill(pill_color.gamma_multiply(0.14))
+                                .stroke(Stroke::new(1.0, pill_color.gamma_multiply(0.4)))
+                                .corner_radius(CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(7, 1))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(pill_label)
+                                            .size(11.0)
+                                            .strong()
+                                            .color(pill_color),
+                                    );
+                                });
+                        });
+                        ui.label(
+                            RichText::new(root.path.display().to_string())
+                                .size(12.0)
+                                .color(tokens.text_secondary),
+                        );
+                        ui.label(
+                            RichText::new(status)
+                                .size(12.0)
+                                .color(if failed {
+                                    tokens.danger_text
+                                } else {
+                                    tokens.text_secondary.gamma_multiply(0.85)
+                                }),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !scanning
+                            && outline_icon_button(
+                                ui,
+                                tokens,
+                                Some(icons),
+                                None,
+                                if failed { "Retry" } else { "Scan" },
+                                80.0,
+                            )
+                            .clicked()
+                        {
+                            *action = ShellAction::ScanFolder(root.path.clone());
+                        }
+                    });
+                });
             });
-            ui.label(RichText::new(root.path.display().to_string()).size(12.0).color(tokens.text_secondary));
-            ui.label(RichText::new(status).size(13.0)
-                .color(if failed { tokens.danger_text } else { tokens.text_secondary }));
         }
         return;
     }
@@ -5034,33 +5283,56 @@ fn shortcut_group(ui: &mut Ui, tokens: &ShellTokens, title: &str, rows: &[(&str,
 fn render_saved_toast(ui: &Ui, bounds: Rect, tokens: &ShellTokens, until: Instant) {
     let remaining = until.saturating_duration_since(Instant::now());
     ui.ctx()
-        .request_repaint_after(remaining.min(Duration::from_millis(120)));
+        .request_repaint_after(remaining.min(Duration::from_millis(32)));
 
-    let toast_w = 108.0_f32;
-    let toast_h = 38.0_f32;
+    // Smooth ease-out fade on the final 280 ms so the pill never pops off abruptly.
+    let alpha = (remaining.as_secs_f32() / 0.28).clamp(0.0, 1.0);
+    let slide = (1.0 - alpha) * 8.0;
+
+    let toast_w = 104.0_f32;
+    let toast_h = 36.0_f32;
     let pos = pos2(
-        bounds.max.x - toast_w - 24.0,
-        bounds.max.y - toast_h - 24.0,
+        bounds.max.x - toast_w - 22.0,
+        bounds.max.y - toast_h - 22.0 + slide,
     );
 
+    let emerald = Color32::from_rgb(52, 211, 153);
     egui::Area::new(Id::new("settings_saved_toast"))
         .order(egui::Order::Tooltip)
         .fixed_pos(pos)
         .show(ui.ctx(), |ui| {
             let (r, _) = ui.allocate_exact_size(vec2(toast_w, toast_h), Sense::hover());
-            ui.painter().rect(
+            let p = ui.painter();
+            // Subtle soft shadow behind elevated pill.
+            p.rect_filled(
+                r.translate(vec2(0.0, 4.0)),
+                CornerRadius::same(18),
+                Color32::from_black_alpha((120.0 * alpha) as u8),
+            );
+            p.rect(
                 r,
-                CornerRadius::same(CONTROL_RADIUS),
-                tokens.card_fill,
-                Stroke::new(1.0, tokens.card_border),
+                CornerRadius::same(18),
+                Color32::from_rgba_unmultiplied(22, 24, 28, (242.0 * alpha) as u8),
+                Stroke::new(1.0, emerald.gamma_multiply(0.45 * alpha)),
                 StrokeKind::Inside,
             );
-            ui.painter().text(
-                pos2(r.left() + 18.0, r.center().y),
+            // Crisp emerald checkmark badge.
+            let c = pos2(r.left() + 20.0, r.center().y);
+            p.circle_filled(c, 9.5, emerald.gamma_multiply(0.18 * alpha));
+            p.circle_stroke(
+                c,
+                9.5,
+                Stroke::new(1.2, emerald.gamma_multiply(0.65 * alpha)),
+            );
+            let check_stroke = Stroke::new(1.9, emerald.gamma_multiply(alpha));
+            p.line_segment([c + vec2(-3.8, 0.2), c + vec2(-1.0, 3.2)], check_stroke);
+            p.line_segment([c + vec2(-1.0, 3.2), c + vec2(4.2, -3.0)], check_stroke);
+            p.text(
+                pos2(r.left() + 38.0, r.center().y),
                 Align2::LEFT_CENTER,
                 "Saved",
-                FontId::new(13.0, FontFamily::Proportional),
-                tokens.text_primary,
+                crate::cnx_theme::font_outfit_semibold(13.5),
+                tokens.text_primary.gamma_multiply(alpha),
             );
         });
 }

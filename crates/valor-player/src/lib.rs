@@ -81,6 +81,10 @@ pub struct PlayerSnapshot {
     /// Sequential inputs can seek only within packets retained by mpv.
     #[serde(default)]
     pub buffered_seek: Option<(f64, f64)>,
+    /// True when the active remote HTTP stream has no byte-range support
+    /// and must download sequentially from byte 0 on a cold open.
+    #[serde(default)]
+    pub sequential_only: bool,
     /// Display only. Disk times are estimated from byte offsets.
     #[serde(default)]
     pub disk_ranges: Vec<(f64, f64)>,
@@ -115,8 +119,53 @@ pub struct PlayerSnapshot {
 }
 
 impl PlayerSnapshot {
+    pub fn effective_seek_window(&self) -> Option<(f64, f64)> {
+        if let Some(window) = self.buffered_seek {
+            return Some(window);
+        }
+        if !self.seek_blocked {
+            return None;
+        }
+        // Even while random seeking is blocked (e.g. sequential stream or
+        // warm cache awaiting server handshake), allow seeking within any
+        // cached RAM or disk span covering the current playhead.
+        let pos = self.position_secs;
+        let mut best: Option<(f64, f64)> = None;
+        for &(start, end) in self.ram_ranges.iter().chain(self.disk_ranges.iter()) {
+            if end > start && pos >= start - 1.0 && pos <= end + 1.0 {
+                best = Some(match best {
+                    Some((a, b)) => (a.min(start), b.max(end)),
+                    None => (start, end),
+                });
+            }
+        }
+        best
+    }
+
     pub fn seek_target(&self, seconds: f64) -> f64 {
-        self.buffered_seek.map_or(seconds, |(start, end)| seconds.clamp(start, end))
+        self.effective_seek_window()
+            .map_or(seconds, |(start, end)| seconds.clamp(start, end))
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn effective_seek_window_uses_cached_ranges_when_seek_blocked() {
+        let mut snap = PlayerSnapshot::default();
+        snap.seek_blocked = true;
+        snap.position_secs = 200.0;
+        snap.disk_ranges = vec![(190.0, 320.0), (500.0, 600.0)];
+        assert_eq!(snap.effective_seek_window(), Some((190.0, 320.0)));
+        assert_eq!(snap.seek_target(250.0), 250.0);
+        assert_eq!(snap.seek_target(400.0), 320.0);
+        assert_eq!(snap.seek_target(10.0), 190.0);
+        snap.position_secs = 400.0;
+        assert_eq!(snap.effective_seek_window(), None);
+        snap.seek_blocked = false;
+        assert_eq!(snap.effective_seek_window(), None);
     }
 }
 

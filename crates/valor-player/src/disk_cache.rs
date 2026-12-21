@@ -454,6 +454,219 @@ impl Drop for Store {
     }
 }
 
+pub(crate) struct PageCache {
+    _guard: File,
+    dir: PathBuf,
+    key: String,
+    meta_path: PathBuf,
+    page_size: u64,
+    total_size: u64,
+    pages: BTreeMap<u64, u64>,
+    older: Vec<PathBuf>,
+    limits: Limits,
+    heartbeat: Instant,
+    discard_on_drop: bool,
+}
+
+impl PageCache {
+    pub fn open(identity: &str, total_size: u64, etag: &str, page_size: u64, config: NetworkCache) -> Option<Self> {
+        if !config.disk_enabled || total_size == 0 || page_size == 0 {
+            return None;
+        }
+        let dir = root();
+        let url_hash = blake3::hash(identity.as_bytes()).to_hex().to_string();
+        let key = format!("{}-", blake3::hash(format!("{identity}\n{page_size}").as_bytes()).to_hex());
+        let meta = meta_path(&dir, &url_hash);
+        let limits = Limits::from(config);
+        let cache = Self::open_in(dir, meta, key, total_size, etag, page_size, limits).ok()?;
+        start_cleanup();
+        Some(cache)
+    }
+
+    fn open_in(
+        dir: PathBuf,
+        meta_path: PathBuf,
+        key: String,
+        total_size: u64,
+        etag: &str,
+        page_size: u64,
+        limits: Limits,
+    ) -> io::Result<Self> {
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let guard = lock_wait(&dir, Duration::from_secs(2))?;
+        let manifest_matches = Manifest::load(&meta_path)
+            .is_some_and(|m| m.key == key && m.size == total_size && m.ranges && m.etag == etag);
+        let mut cache = Self {
+            _guard: guard,
+            dir,
+            key,
+            meta_path,
+            page_size,
+            total_size,
+            pages: BTreeMap::new(),
+            older: Vec::new(),
+            limits,
+            heartbeat: Instant::now(),
+            discard_on_drop: false,
+        };
+        for (i, (modified, path)) in blocks(&cache.dir)?.into_iter().rev().enumerate() {
+            if i >= limits.slots || modified.elapsed().unwrap_or_default() >= limits.ttl {
+                let _ = fs::remove_file(path);
+                continue;
+            }
+            let index = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.strip_prefix(&cache.key))
+                .and_then(|s| s.parse::<u64>().ok());
+            if manifest_matches {
+                if let Some(index) = index {
+                    let base = index.saturating_mul(page_size);
+                    let expected = if base < total_size {
+                        Some(page_size.min(total_size - base))
+                    } else {
+                        None
+                    };
+                    if expected.is_some_and(|len| path.metadata().ok().is_some_and(|m| m.len() == len)) {
+                        cache.pages.insert(index, expected.unwrap());
+                        continue;
+                    }
+                    let _ = fs::remove_file(path);
+                    continue;
+                }
+            } else if index.is_some() {
+                let _ = fs::remove_file(path);
+                continue;
+            }
+            cache.older.push(path);
+        }
+        let manifest = Manifest {
+            size: total_size,
+            ranges: true,
+            key: cache.key.clone(),
+            etag: etag.chars().filter(|c| !c.is_control()).collect(),
+            last_modified: String::new(),
+        };
+        let _ = manifest.save(&cache.meta_path);
+        cache.touch();
+        Ok(cache)
+    }
+
+    fn path(&self, index: u64) -> PathBuf {
+        self.dir.join(format!("{}{index}.part", self.key))
+    }
+
+    fn touch(&mut self) {
+        let now = SystemTime::now();
+        for index in self.pages.keys() {
+            let _ = OpenOptions::new()
+                .write(true)
+                .open(self.path(*index))
+                .and_then(|f| f.set_modified(now));
+        }
+        let _ = OpenOptions::new()
+            .write(true)
+            .open(&self.meta_path)
+            .and_then(|f| f.set_modified(now));
+        self.older.retain(|path| {
+            if path
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().unwrap_or_default() >= self.limits.ttl)
+            {
+                return fs::remove_file(path).is_err();
+            }
+            path.exists()
+        });
+        self.heartbeat = Instant::now();
+    }
+
+    pub fn set_config(&mut self, config: NetworkCache) {
+        self.limits = Limits::from(config);
+    }
+
+    pub fn discard_on_drop(&mut self) {
+        self.discard_on_drop = true;
+    }
+
+    pub fn read(&mut self, base: u64) -> Option<Vec<u8>> {
+        if base % self.page_size != 0 || base >= self.total_size {
+            return None;
+        }
+        let index = base / self.page_size;
+        let expected = *self.pages.get(&index)?;
+        let data = fs::read(self.path(index)).ok()?;
+        if data.len() as u64 != expected {
+            self.pages.remove(&index);
+            return None;
+        }
+        if self.heartbeat.elapsed() > Duration::from_secs(10) {
+            self.touch();
+        }
+        Some(data)
+    }
+
+    pub fn write(&mut self, base: u64, data: &[u8]) {
+        if base % self.page_size != 0 || base >= self.total_size {
+            return;
+        }
+        let expected = self.page_size.min(self.total_size - base);
+        if data.len() as u64 != expected {
+            return;
+        }
+        let index = base / self.page_size;
+        if !self.pages.contains_key(&index) {
+            while self.pages.len() + self.older.len() >= self.limits.slots {
+                if let Some(path) = self.older.pop() {
+                    let _ = fs::remove_file(path);
+                } else if let Some(&victim) = self
+                    .pages
+                    .keys()
+                    .filter(|&&k| k != index)
+                    .max_by_key(|k| k.abs_diff(index))
+                {
+                    let _ = fs::remove_file(self.path(victim));
+                    self.pages.remove(&victim);
+                } else {
+                    return;
+                }
+            }
+        }
+        let dest = self.path(index);
+        let tmp = self.dir.join(format!("{}{index}.part.tmp", self.key));
+        if fs::write(&tmp, data).is_ok() && fs::rename(&tmp, &dest).is_ok() {
+            self.pages.insert(index, expected);
+            if self.heartbeat.elapsed() > Duration::from_secs(10) {
+                self.touch();
+            }
+        } else {
+            let _ = fs::remove_file(tmp);
+        }
+    }
+
+    pub fn offsets(&self) -> Vec<u64> {
+        self.pages.keys().map(|&i| i * self.page_size).collect()
+    }
+}
+
+impl Drop for PageCache {
+    fn drop(&mut self) {
+        if self.discard_on_drop || self.limits.ttl.is_zero() {
+            for index in self.pages.keys() {
+                let _ = fs::remove_file(self.path(*index));
+            }
+            let _ = fs::remove_file(&self.meta_path);
+        } else {
+            self.touch();
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     store: Option<Store>,
@@ -498,8 +711,12 @@ impl Session {
     }
 
     pub fn start_with_resume(url: &str, config: NetworkCache, resuming: bool) -> Option<Self> {
-        // ZIP streams already translate seeks and must never be prefetched to EOF.
-        if url.starts_with("http://127.0.0.1:") && url.contains("/valor-zip/") { return None; }
+        // ZIP and torrent proxies already translate seeks and must never be prefetched to EOF.
+        if url.starts_with("http://127.0.0.1:")
+            && (url.contains("/valor-zip/") || url.contains("/valor-torrent/"))
+        {
+            return None;
+        }
         if !config.disk_enabled && !is_gofile(url) {
             return None;
         }
@@ -626,6 +843,20 @@ impl Session {
         spans.into_iter().map(|(a,b)| (time(a), time(b))).collect()
     }
 
+    pub fn cached_span_at(&self, duration: f64, time_secs: f64) -> Option<(f64, f64)> {
+        if duration <= 0.0 || !duration.is_finite() || time_secs < 0.0 {
+            return None;
+        }
+        self.timeline(duration)
+            .into_iter()
+            .find(|&(start, end)| end > start && time_secs >= start - 1.0 && time_secs <= end)
+    }
+
+    pub fn is_sequential(&self) -> bool {
+        let s = self.shared.state.lock();
+        !s.ranges && s.size > 0 && !s.failed
+    }
+
     pub fn sequential_window(&self, duration: f64) -> Option<(f64, f64)> {
         let s = self.shared.state.lock();
         if s.ranges || s.failed || s.size == 0 || duration <= 0. || !duration.is_finite() {
@@ -645,7 +876,7 @@ impl Session {
 
 fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
     let mut request = Vec::new();
     let mut buf = [0; 1024];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -1315,7 +1546,39 @@ mod tests {
         }
         assert_eq!(session.timeline(80.), vec![(0., 40.), (60., 70.)]);
         assert!(session.sequential_window(80.).is_none());
+        assert_eq!(session.cached_span_at(80., 20.), Some((0., 40.)));
+        assert_eq!(session.cached_span_at(80., 65.), Some((60., 70.)));
+        assert_eq!(session.cached_span_at(80., 50.), None);
         drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zip_page_cache_persists_across_reopen_and_respects_ttl() {
+        let dir = test_dir();
+        let meta = meta_path(&dir, "zip-test");
+        let key = "abcd-".to_string();
+        let page_size = 8;
+        let total_size = 20;
+        let mut cache = PageCache::open_in(dir.clone(), meta.clone(), key.clone(), total_size, "\"e1\"", page_size, limits(4)).unwrap();
+        cache.write(0, b"01234567");
+        cache.write(16, b"6789");
+        assert!(expire(&dir, limits(4)).is_err());
+        drop(cache);
+        assert!(!expire(&dir, limits(4)).unwrap());
+
+        let mut reopened = PageCache::open_in(dir.clone(), meta.clone(), key.clone(), total_size, "\"e1\"", page_size, limits(4)).unwrap();
+        assert_eq!(reopened.read(0).as_deref(), Some(&b"01234567"[..]));
+        assert_eq!(reopened.read(16).as_deref(), Some(&b"6789"[..]));
+        assert!(reopened.read(8).is_none());
+        drop(reopened);
+
+        for (_, path) in blocks(&dir).unwrap() {
+            File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - limits(4).ttl).unwrap();
+        }
+        File::options().write(true).open(&meta).unwrap().set_modified(SystemTime::now() - limits(4).ttl).unwrap();
+        assert!(expire(&dir, limits(4)).unwrap());
+        assert!(!meta.exists());
         fs::remove_dir_all(dir).unwrap();
     }
 

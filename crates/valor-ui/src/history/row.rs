@@ -854,15 +854,27 @@ pub fn render_history_row(
     paint_progress(ui, &painter, track, item.progress, s);
 
     // --- resume / replay (spec §10) ---
-    let network = valor_core::network_history::is_network(&item.fingerprint) || item.fingerprint.starts_with("zip-");
-    let unavailable = item.playback_unavailable();
-    if let Some(reason) = unavailable {
-        ui.painter().text(play_rect.center(), Align2::CENTER_CENTER, reason, font_reg(13. * s), MUTED_DETAIL);
-    } else if resume_button(ui, play_rect, play_label(item), s).clicked() {
-        outcome = RowOutcome::Resume {
-            path: item.file_path.clone(),
-            start_secs: resume_start(item),
-        };
+    let network = valor_core::network_history::is_network(&item.fingerprint)
+        || item.fingerprint.starts_with("zip-")
+        || item.fingerprint.starts_with("torrent-");
+    let now_unix = chrono::Utc::now().timestamp();
+    let resume_target = item.resolve_resume_target(
+        &state.live_temp_links,
+        &state.saved_torrent_links,
+        now_unix,
+    );
+    match &resume_target {
+        Err(reason) => {
+            ui.painter().text(play_rect.center(), Align2::CENTER_CENTER, *reason, font_reg(13. * s), MUTED_DETAIL);
+        }
+        Ok(target_path) => {
+            if resume_button(ui, play_rect, play_label(item), s).clicked() {
+                outcome = RowOutcome::Resume {
+                    path: target_path.clone(),
+                    start_secs: resume_start(item),
+                };
+            }
+        }
     }
 
     // --- overflow (spec §11): borderless, must not trigger expansion ---
@@ -878,12 +890,14 @@ pub fn render_history_row(
     super::netflix::history_menu(&dots_resp).show(|menu| {
         use super::netflix::menu_item;
         menu.set_min_width(195.0);
-        if unavailable.is_none() && menu_item(menu, "play", "Resume playback", false) {
-            outcome = RowOutcome::Resume {
-                path: item.file_path.clone(),
-                start_secs: resume_start(item),
-            };
-            menu.close();
+        if let Ok(ref target_path) = resume_target {
+            if menu_item(menu, "play", "Resume playback", false) {
+                outcome = RowOutcome::Resume {
+                    path: target_path.clone(),
+                    start_secs: resume_start(item),
+                };
+                menu.close();
+            }
         }
         if !item.fingerprint.is_empty() && menu_item(menu, "info", "Open details", false) {
             outcome = RowOutcome::OpenDetails(item.fingerprint.clone());

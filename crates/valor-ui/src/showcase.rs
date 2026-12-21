@@ -939,7 +939,6 @@ pub fn previews(
 pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, background: bool) {
     let ctx = ui.ctx();
     let id = Id::new("netflix_window");
-    let corner = ui.max_rect().right_top();
     let (now, pointer, full) = ctx.input(|i| {
         (
             i.time,
@@ -947,6 +946,9 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
             i.viewport().fullscreen.unwrap_or(false),
         )
     });
+
+    let left = cfg!(target_os = "macos");
+    let anchor = if left { Align2::LEFT_TOP } else { Align2::RIGHT_TOP };
     let mut since = ctx.data(|d| d.get_temp::<f64>(id));
     let shown = since.is_some_and(|s| now - s >= 0.5);
     let hot = if shown {
@@ -954,7 +956,8 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
     } else {
         vec2(104., 42.)
     };
-    let inside = pointer.is_some_and(|p| p.x >= corner.x - hot.x && p.y <= corner.y + hot.y);
+    let zone = anchor.align_size_within_rect(hot, ui.max_rect());
+    let inside = pointer.is_some_and(|p| zone.contains(p));
     if inside {
         let start = *since.get_or_insert(now);
         ctx.data_mut(|d| d.insert_temp(id, start));
@@ -973,12 +976,16 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
     let radius = if full || ctx.input(|i| i.viewport().maximized.unwrap_or(false)) { 0 } else { 12 };
     Area::new(id.with("controls"))
         .order(Order::Foreground)
-        .anchor(egui::Align2::RIGHT_TOP, Vec2::ZERO)
+        .anchor(anchor, Vec2::ZERO)
         .movable(false)
         .show(ctx, |ui| {
             ui.set_opacity(opacity);
             Frame::new()
-                .corner_radius(CornerRadius { ne: radius, sw: 12, ..Default::default() })
+                .corner_radius(if left {
+                    CornerRadius { nw: radius, se: 12, ..Default::default() }
+                } else {
+                    CornerRadius { ne: radius, sw: 12, ..Default::default() }
+                })
                 .fill(Color32::from_black_alpha(228))
                 .inner_margin(0)
                 .show(ui, |ui| {
@@ -992,7 +999,13 @@ pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, backgrou
                             if resp.hovered() {
                                 ui.painter().rect_filled(
                                     rect,
-                                    CornerRadius { ne: if n == 2 { radius } else { 0 }, sw: if n == 0 { 12 } else { 0 }, ..Default::default() },
+                                    match (left, n) {
+                                        (true, 0) => CornerRadius { nw: radius, ..Default::default() },
+                                        (true, 2) => CornerRadius { se: 12, ..Default::default() },
+                                        (false, 0) => CornerRadius { sw: 12, ..Default::default() },
+                                        (false, 2) => CornerRadius { ne: radius, ..Default::default() },
+                                        _ => CornerRadius::ZERO,
+                                    },
                                     if n == 2 {
                                         Color32::from_rgb(232, 20, 32)
                                     } else {

@@ -2862,13 +2862,8 @@ impl Database {
 
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, DbError> {
         let conn = self.conn.lock();
-        let val = conn
-            .query_row(
-                "SELECT val FROM settings_kv WHERE key = ?1;",
-                params![key],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let mut query = conn.prepare_cached("SELECT val FROM settings_kv WHERE key = ?1;")?;
+        let val = query.query_row(params![key], |row| row.get(0)).optional()?;
         Ok(val)
     }
 

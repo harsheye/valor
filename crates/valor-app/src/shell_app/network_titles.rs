@@ -66,12 +66,24 @@ impl ValorShellApp {
             if p.position_secs <= 0. {
                 continue;
             }
+            let now_unix = chrono::Utc::now().timestamp();
             let reusable = valor_core::network_history::reusable(fp);
-            // Temporary stream credentials stay in memory only (never written to SQLite).
+            // Include unexpired temporary links (persisted in live_temp_links_v1
+            // and auto-pruned once expires_at_unix passes) so they appear as normal
+            // tiles in Home, Movies, and Shows until expiry.
             let live_url = if reusable {
                 Some(fp.as_str())
+            } else if let Some((url, exp)) = self.state.live_temp_links.get(fp) {
+                exp.is_none_or(|e| e > now_unix).then_some(url.as_str())
             } else {
-                self.remote_stream_urls.get(fp).map(String::as_str)
+                self.remote_stream_urls
+                    .get(fp)
+                    .map(String::as_str)
+                    .filter(|u| {
+                        valor_ui::media_stats::inspect_url(u)
+                            .expires_at_unix
+                            .is_none_or(|e| e > now_unix)
+                    })
             };
             let Some(file_path) = live_url else {
                 continue;

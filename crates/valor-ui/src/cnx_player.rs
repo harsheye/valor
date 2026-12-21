@@ -294,26 +294,30 @@ fn format_track_label(tr: &PlayerTrack, dup_idx: usize) -> String {
 
 pub(crate) fn show_window_actions(ui: &Ui, win_rect: Rect, state: &mut PlayerUiState, action: &mut PlayerUiAction) {
     if !state.is_fullscreen {
-        let corner_zone = Rect::from_min_max(pos2(win_rect.right() - 160.0, win_rect.top()), pos2(win_rect.right(), win_rect.top() + 56.0));
+        let left = cfg!(target_os = "macos");
+        let anchor = if left { Align2::LEFT_TOP } else { Align2::RIGHT_TOP };
+        let corner_zone = anchor.align_size_within_rect(vec2(160., if left { 34. } else { 56. }), win_rect);
         let in_corner = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| corner_zone.contains(p));
         if in_corner {
-            let start = state.top_right_hover_start.get_or_insert_with(Instant::now);
+            let start = state.window_hover_start.get_or_insert_with(Instant::now);
             if start.elapsed() < Duration::from_millis(500) {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             } else {
-                let bar_pos = pos2(win_rect.right() - 138.0, win_rect.top());
+                let bar_pos = anchor.align_size_within_rect(vec2(138., 34.), win_rect).min;
+                let radius = if left { CornerRadius { nw: R_WINDOW, se: 8, ..Default::default() } }
+                    else { CornerRadius { ne: R_WINDOW, sw: 8, ..Default::default() } };
                 egui::Area::new(Id::new("cnx_corner_win_btns"))
                     .order(Order::Tooltip)
                     .fixed_pos(bar_pos)
                     .show(ui.ctx(), |ui| {
                         let bar_r = Rect::from_min_size(bar_pos, vec2(138.0, 34.0));
-                        ui.painter().rect_filled(bar_r, CornerRadius { nw: 0, ne: R_WINDOW, sw: 8, se: 0 }, PILL_BG_SOLID);
+                        ui.painter().rect_filled(bar_r, radius, PILL_BG_SOLID);
                         let min_r = Rect::from_min_size(bar_pos, vec2(46.0, 34.0));
                         let max_r = Rect::from_min_size(pos2(bar_pos.x + 46.0, bar_pos.y), vec2(46.0, 34.0));
                         let close_r = Rect::from_min_size(pos2(bar_pos.x + 92.0, bar_pos.y), vec2(46.0, 34.0));
 
                         let min_resp = ui.allocate_rect(min_r, Sense::click());
-                        if min_resp.hovered() { ui.painter().rect_filled(min_r, CornerRadius::ZERO, SURFACE_HOVER); }
+                        if min_resp.hovered() { ui.painter().rect_filled(min_r, CornerRadius { nw: radius.nw, sw: radius.sw, ..Default::default() }, SURFACE_HOVER); }
                         ui.painter().line_segment([pos2(min_r.center().x - 5.0, min_r.center().y), pos2(min_r.center().x + 5.0, min_r.center().y)], Stroke::new(1.2, TEXT_PRIMARY));
                         if min_resp.clicked() { action.minimize_window = true; }
 
@@ -323,7 +327,7 @@ pub(crate) fn show_window_actions(ui: &Ui, win_rect: Rect, state: &mut PlayerUiS
                         if max_resp.clicked() { action.maximize_window = true; }
 
                         let close_resp = ui.allocate_rect(close_r, Sense::click());
-                        if close_resp.hovered() { ui.painter().rect_filled(close_r, CornerRadius { nw: 0, ne: R_WINDOW, sw: 0, se: 0 }, CLOSE_HOVER_BG); }
+                        if close_resp.hovered() { ui.painter().rect_filled(close_r, CornerRadius { ne: radius.ne, se: radius.se, ..Default::default() }, CLOSE_HOVER_BG); }
                         let cc = close_r.center();
                         ui.painter().line_segment([pos2(cc.x - 5.0, cc.y - 5.0), pos2(cc.x + 5.0, cc.y + 5.0)], Stroke::new(1.2, TEXT_PRIMARY));
                         ui.painter().line_segment([pos2(cc.x + 5.0, cc.y - 5.0), pos2(cc.x - 5.0, cc.y + 5.0)], Stroke::new(1.2, TEXT_PRIMARY));
@@ -331,7 +335,7 @@ pub(crate) fn show_window_actions(ui: &Ui, win_rect: Rect, state: &mut PlayerUiS
                     });
             }
         } else {
-            state.top_right_hover_start = None;
+            state.window_hover_start = None;
         }
     }
 }

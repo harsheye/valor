@@ -8,6 +8,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(crate) const STALL_PAUSE_WAIT_SECS: [f64; 3] = [2.0, 10.0, 15.0];
+
+pub(crate) fn pause_wait_for_stalls(stalls: u8, remaining: f64) -> f64 {
+    let base = STALL_PAUSE_WAIT_SECS[(stalls as usize).min(STALL_PAUSE_WAIT_SECS.len() - 1)];
+    if remaining > 0.0 && remaining.is_finite() {
+        base.min((remaining - 0.5).max(1.0))
+    } else {
+        base
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Remote {
     pub switch: Option<Switch>,
@@ -81,10 +92,11 @@ impl Remote {
             let int = |name: &str| m.get_property::<i64>(name).unwrap_or(-1);
             eprintln!("remote open={id} ms={} buffer_s={buf:.2} forward_bytes={} bytes_s={} stalled={stalled} dropped={} avsync_s={:.3}",start.elapsed().as_millis(),forward_bytes(m).unwrap_or(-1),int("cache-speed"),int("decoder-frame-drop-count"),m.get_property::<f64>("avsync").unwrap_or_default());
         }
-        // Adjust only the recovery threshold. Scrubbing must not shrink the cache.
-        if self.last_profile != Some(self.stalls) {
+        // When a remote stream starves, require 10-15s of cushion before resuming
+        // so slow connections buffer cleanly instead of oscillating into timeouts.
+        if self.last_profile != Some(self.stalls) || (stalled && remaining > 0.0 && remaining < 16.0) {
             self.last_profile = Some(self.stalls);
-            let _ = m.set_property("cache-pause-wait", [0.5, 1., 2.][self.stalls as usize]);
+            let _ = m.set_property("cache-pause-wait", pause_wait_for_stalls(self.stalls, remaining));
         }
         Some(draining)
     }
@@ -229,6 +241,16 @@ fn cache_state<T>(m: &Mpv, read: impl FnOnce(&sys::mpv_node) -> Option<T>) -> Op
         sys::mpv_free_node_contents(&mut node);
         result
     }
+}
+
+#[test]
+fn remote_stall_recovery_waits_ten_to_fifteen_seconds() {
+    assert_eq!(pause_wait_for_stalls(0, 120.0), 2.0);
+    assert_eq!(pause_wait_for_stalls(1, 120.0), 10.0);
+    assert_eq!(pause_wait_for_stalls(2, 120.0), 15.0);
+    assert_eq!(pause_wait_for_stalls(5, 120.0), 15.0);
+    assert_eq!(pause_wait_for_stalls(2, 6.0), 5.5);
+    assert_eq!(pause_wait_for_stalls(1, 0.0), 10.0);
 }
 
 #[test]

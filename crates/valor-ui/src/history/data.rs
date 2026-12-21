@@ -75,11 +75,39 @@ pub struct HistoryItem {
 impl HistoryItem {
     // Rows can outlive the library snapshot when a file is deleted externally.
     pub fn playback_unavailable(&self) -> Option<&'static str> {
-        if valor_core::network_history::is_network(&self.fingerprint) || self.fingerprint.starts_with("zip-") {
+        if self.fingerprint.starts_with("torrent-") {
+            self.file_path.as_os_str().is_empty().then_some("Torrent")
+        } else if valor_core::network_history::is_network(&self.fingerprint)
+            || self.fingerprint.starts_with("zip-")
+        {
             self.file_path.as_os_str().is_empty().then_some("Temporary")
         } else {
             (!self.file_path.is_file()).then_some("Missing")
         }
+    }
+
+    /// Resolves the playable target for Resume/Replay, keeping in-memory
+    /// temporary stream links resumable until expiry and persisted torrent
+    /// magnets/`.torrent` links resumable across restarts.
+    pub fn resolve_resume_target(
+        &self,
+        live_temp_links: &HashMap<String, (String, Option<i64>)>,
+        saved_torrent_links: &HashMap<String, String>,
+        now_unix: i64,
+    ) -> Result<PathBuf, &'static str> {
+        if self.playback_unavailable().is_none() {
+            return Ok(self.file_path.clone());
+        }
+        if let Some(src) = saved_torrent_links.get(&self.fingerprint) {
+            return Ok(PathBuf::from(src));
+        }
+        if let Some((url, expires_at)) = live_temp_links.get(&self.fingerprint) {
+            if expires_at.is_none_or(|exp| exp > now_unix) {
+                return Ok(PathBuf::from(url));
+            }
+            return Err("Expired");
+        }
+        Err(self.playback_unavailable().unwrap_or("Missing"))
     }
 }
 
@@ -558,7 +586,9 @@ pub fn build_history_snapshot(
 
     for (idx, s) in active_sessions.iter().enumerate() {
         let day = s.start_time.with_timezone(&Local).date_naive();
-        let network = valor_core::network_history::is_network(&s.fingerprint) || s.fingerprint.starts_with("zip-");
+        let network = valor_core::network_history::is_network(&s.fingerprint)
+            || s.fingerprint.starts_with("zip-")
+            || s.fingerprint.starts_with("torrent-");
         // A title alone cannot identify a deleted episode or a replacement file.
         let media = item_by_fp.get(s.fingerprint.as_str()).copied();
         let (title, episode) = parse_title_and_episode(&s.item_title, media);
@@ -1080,8 +1110,70 @@ mod watch_time_tests {
             let item = &snapshot.day_groups[0].items[0];
             assert_eq!(item.paused_at_secs, 45);
             assert_eq!(item.file_path.to_str(), Some(if url.contains("expires") { "" } else { url }));
-            assert!(item.parent_folder_str.is_empty());
+        assert!(item.parent_folder_str.is_empty());
         }
+    }
+
+    #[test]
+    fn temporary_link_remains_resumable_until_expiry() {
+        let mut stream = session(0., 45., 45);
+        stream.fingerprint = "temporary-stream:abc123".into();
+        let snapshot = build_history_snapshot(
+            &[stream],
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            Local::now().year(),
+            false,
+        );
+        let item = &snapshot.day_groups[0].items[0];
+        let mut live = HashMap::new();
+        let mut torrents = HashMap::new();
+        assert_eq!(item.resolve_resume_target(&live, &torrents, 1_000), Err("Temporary"));
+        live.insert(
+            "temporary-stream:abc123".into(),
+            ("https://example.org/v.mp4?exp=2000".into(), Some(2_000)),
+        );
+        assert_eq!(
+            item.resolve_resume_target(&live, &torrents, 1_500),
+            Ok(PathBuf::from("https://example.org/v.mp4?exp=2000"))
+        );
+        assert_eq!(item.resolve_resume_target(&live, &torrents, 2_000), Err("Expired"));
+        live.insert(
+            "temporary-stream:abc123".into(),
+            ("https://example.org/v.mp4?token=abc".into(), None),
+        );
+        assert_eq!(
+            item.resolve_resume_target(&live, &torrents, 9_999),
+            Ok(PathBuf::from("https://example.org/v.mp4?token=abc"))
+        );
+
+        let mut t = session(0., 120., 120);
+        t.fingerprint = "torrent-deadbeef-0".into();
+        let tsnap = build_history_snapshot(
+            &[t],
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            Local::now().year(),
+            false,
+        );
+        let titem = &tsnap.day_groups[0].items[0];
+        assert_eq!(titem.playback_unavailable(), Some("Torrent"));
+        torrents.insert(
+            "torrent-deadbeef-0".into(),
+            "magnet:?xt=urn:btih:deadbeef".into(),
+        );
+        assert_eq!(
+            titem.resolve_resume_target(&live, &torrents, 1_000),
+            Ok(PathBuf::from("magnet:?xt=urn:btih:deadbeef"))
+        );
     }
 
     #[test]

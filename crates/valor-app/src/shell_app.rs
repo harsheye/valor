@@ -7,6 +7,7 @@ mod segments;
 mod network_titles;
 mod trakt_watch;
 mod network;
+mod torrent_ui;
 mod mounts;
 pub(crate) mod offline;
 mod clipboard;
@@ -36,7 +37,7 @@ use valor_core::{
 use valor_library::scanner::{scan_directory, ScanProgress};
 use valor_player::{PlaybackState, PlayerCommand};
 use valor_player::{PlayerEvent, PlayerService};
-use valor_ui::player_ui::PlayerUiState;
+use valor_ui::player_ui::{CinemaZoom, PlayerUiState};
 use valor_ui::view_models::LibraryTab;
 use valor_ui::{
     icons::IconRegistry,
@@ -107,13 +108,17 @@ enum ScanUiEvent {
     Finished(PathBuf, Result<ScanProgress, String>),
 }
 
-/// Background result from the remote-source resolver worker: a magnet
-/// either became a playable local stream URL or failed with a friendly
-/// reason. Direct/HLS/local sources never take this path (they open
-/// synchronously, warmed by preflight).
+/// Legacy unused channel marker kept for fast cancellation resets.
+#[allow(dead_code)]
 enum RemoteResolveMsg {
     Ready { url: String, title: String },
     Failed { reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingLeave {
+    Back,
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +154,7 @@ pub struct ValorShellApp {
     icons: IconRegistry,
     items: Vec<MediaItem>,
     playback_item_lookup: Option<(PathBuf, Option<usize>)>,
+    stats_refresh: Option<(u64, PathBuf, std::time::Instant)>,
     history: Vec<HistoryEntry>,
     sessions: Vec<WatchSession>,
     positions: HashMap<String, PlaybackPosition>,
@@ -217,7 +223,9 @@ pub struct ValorShellApp {
     hero_autoplay: valor_ui::hero_preview::HeroAutoplay,
     pre_pip_inner_size: Option<egui::Vec2>,
     file_dialog: Option<(FileDialogKind, String)>,
+    pending_leave_confirm: Option<PendingLeave>,
     network: network::Network,
+    torrent_ui: torrent_ui::TorrentUi,
     stream_bar: Option<clipboard::StreamBar>,
     tmdb_tx: Sender<(String, bool, Option<valor_ui::shell_state::TmdbSeriesInfo>)>,
     tmdb_rx: Receiver<(String, bool, Option<valor_ui::shell_state::TmdbSeriesInfo>)>,
@@ -271,7 +279,7 @@ impl valor_ui::hero_preview::HeroPreviewSource for AppHeroPreviewSource<'_> {
         if !self.gate.update(ui, rect, path) { return None; }
         self.request = Some((path.to_owned(), start));
         let bridge = self.bridge.clone();
-        Some(video_surface(rect, self.error.clone(), None, self.radius, false,
+        Some(video_surface(rect, self.error.clone(), None, self.radius, SurfaceFit::Original,
             move |fbo, w, h, _| bridge.render_frame(fbo, w, h)))
     }
 }
@@ -305,6 +313,91 @@ fn fullscreen_padding_requires_matching_black_edges() {
     assert_eq!(vertical_padding(&pixels, 1440), None);
 }
 
+#[derive(Clone, Copy)]
+enum SurfaceFit {
+    Original,
+    TrimHeight,
+    Cinema(CinemaZoom, i64, i64),
+}
+
+// Framebuffer coordinates, with the origin at the bottom left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PictureBounds(i32, i32, i32, i32);
+
+impl PictureBounds {
+    // Fall back to the video dimensions while the frame is too dark to sample.
+    fn contained(w: i32, h: i32, vw: i64, vh: i64) -> Self {
+        if vw <= 0 || vh <= 0 {
+            return Self(0, 0, w, h);
+        }
+        let scale = (w as f64 / vw as f64).min(h as f64 / vh as f64);
+        let width = ((vw as f64 * scale).round() as i32).max(1);
+        let height = ((vh as f64 * scale).round() as i32).max(1);
+        let x = (w - width) / 2;
+        let y = (h - height) / 2;
+        Self(x, y, x + width, y + height)
+    }
+
+    fn destination(self, w: i32, h: i32, zoom: CinemaZoom) -> Self {
+        let Self(left, bottom, right, top) = self;
+        let sx = w as f64 / (right - left) as f64;
+        let sy = h as f64 / (top - bottom) as f64;
+        let scale = match zoom {
+            CinemaZoom::Fit => sx.min(sy),
+            CinemaZoom::Fill => sx.max(sy),
+            CinemaZoom::Off => return Self(0, 0, w, h),
+        };
+        let dx = ((w as f64 - (right - left) as f64 * scale) / 2.0).round() as i32;
+        let dy = ((h as f64 - (top - bottom) as f64 * scale) / 2.0).round() as i32;
+        Self(dx, dy, w - dx, h - dy)
+    }
+}
+
+// Look for solid black bars, including borders encoded into the video.
+// Reject dark frames where we cannot identify a clear picture edge.
+fn picture_span(peaks: &[u8]) -> Option<(i32, i32)> {
+    let edge = |peak: &u8| *peak > 12;
+    let first = peaks.iter().position(edge)?;
+    let last = peaks.iter().rposition(edge)?;
+    if peaks[first] < 20 || peaks[last] < 20 || last + 1 - first < peaks.len() / 3 {
+        return None;
+    }
+    Some((first as i32, last as i32 + 1))
+}
+
+fn sample_picture(gl: &egui_glow::glow::Context, w: i32, h: i32) -> Option<PictureBounds> {
+    use egui_glow::glow::{self, HasContext};
+    let mut strip = vec![0; 32 * w.max(h) as usize * 4];
+    let mut sample = |width: i32, height: i32, vertical: bool| {
+        let mut peaks = vec![0u8; if vertical { height } else { width } as usize];
+        unsafe {
+            gl.read_pixels((w - width) / 2, (h - height) / 2, width, height,
+                glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut strip)));
+        }
+        for (i, pixel) in strip[..(width * height * 4) as usize].chunks_exact(4).enumerate() {
+            let n = if vertical { i / width as usize } else { i % width as usize };
+            peaks[n] = peaks[n].max(pixel[0]).max(pixel[1]).max(pixel[2]);
+        }
+        picture_span(&peaks)
+    };
+    let (left, right) = sample(w, 32, false)?;
+    let (bottom, top) = sample(32, h, true)?;
+    Some(PictureBounds(left, bottom, right, top))
+}
+
+#[test]
+fn cinema_zoom_preserves_picture_or_covers_viewport() {
+    let picture = PictureBounds(69, 80, 2629, 1360);
+    assert_eq!(picture.destination(2940, 1440, CinemaZoom::Fit), PictureBounds(30, 0, 2910, 1440));
+    assert_eq!(picture.destination(2940, 1440, CinemaZoom::Fill), PictureBounds(0, -15, 2940, 1455));
+    let wide = PictureBounds::contained(1920, 1080, 2400, 1000);
+    assert_eq!(wide, PictureBounds(0, 140, 1920, 940));
+    assert_eq!(wide.destination(1920, 1080, CinemaZoom::Fit), PictureBounds(0, 140, 1920, 940));
+    assert_eq!(wide.destination(1920, 1080, CinemaZoom::Fill), PictureBounds(-336, 0, 2256, 1080));
+    assert_eq!(picture_span(&[0, 55, 60, 70, 0, 0]), Some((1, 4)));
+    assert_eq!(picture_span(&[0; 16]), None);
+}
+
 /// Render into a persistent GPU surface. If the video thread is busy seeking,
 /// blit the last frame of this item instead of the freshly cleared window.
 fn video_surface(
@@ -312,7 +405,7 @@ fn video_surface(
     callback_error: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
     token: Option<u64>,
     radius: f32,
-    fit_height: bool,
+    fit: SurfaceFit,
     render: impl Fn(i32, i32, i32, bool) -> Result<bool, String> + Send + Sync + 'static,
 ) -> egui::Shape {
         let video_callback = egui_glow::CallbackFn::new(move |info, painter| {
@@ -344,6 +437,8 @@ fn video_surface(
             // and ignores the caller's scissor/viewport.
             struct VideoSurface {
                 last_frame: Option<u64>,
+                picture: Option<PictureBounds>,
+                attempts: u32,
                 padding: Option<i32>,
                 samples: u32,
                 fbo: egui_glow::glow::NativeFramebuffer,
@@ -384,7 +479,7 @@ fn video_surface(
                             );
                             gl.bind_renderbuffer(glow::RENDERBUFFER, None);
                             gl.bind_framebuffer(glow::FRAMEBUFFER, std::num::NonZeroU32::new(fbo as u32).map(glow::NativeFramebuffer));
-                            *slot = Some(VideoSurface { last_frame: None, padding: None, samples: 0, fbo: new_fbo, rbo: new_rbo, w, h });
+                            *slot = Some(VideoSurface { picture: None, attempts: 0, last_frame: None, padding: None, samples: 0, fbo: new_fbo, rbo: new_rbo, w, h });
                         }
                     }
                 }
@@ -418,6 +513,8 @@ fn video_surface(
                 SURFACES.with(|cell| {
                     if let Some(s) = &mut cell.borrow_mut()[index] {
                         if s.last_frame != token {
+                            s.picture = None;
+                            s.attempts = 0;
                             s.padding = None;
                             s.samples = 0;
                         }
@@ -437,7 +534,7 @@ fn video_surface(
                         glow::DRAW_FRAMEBUFFER,
                         std::num::NonZeroU32::new(fbo as u32).map(glow::NativeFramebuffer),
                     );
-                    let padding = if fit_height && w > h && h >= 100 {
+                    let padding = if matches!(fit, SurfaceFit::TrimHeight) && w > h && h >= 100 {
                         SURFACES.with(|cell| {
                             let mut surfaces = cell.borrow_mut();
                             let s = surfaces[index].as_mut().unwrap();
@@ -467,7 +564,45 @@ fn video_surface(
                         gl.blit_framebuffer(x,y,w-x,end,left+x,bottom+y,left+w-x,bottom+end,
                             glow::COLOR_BUFFER_BIT,glow::NEAREST);
                     };
-                    if padding > 0 {
+                    if let SurfaceFit::Cinema(zoom, vw, vh) = fit {
+                        let picture = SURFACES.with(|cell| {
+                            let mut surfaces = cell.borrow_mut();
+                            let s = surfaces[index].as_mut().unwrap();
+                            // Sample cached paused frames too, but bound GPU readbacks on dark scenes.
+                            if w >= 32 && h >= 32 && s.attempts < 180
+                                && (fresh || s.attempts == 0)
+                            {
+                                if s.attempts % 15 == 0 {
+                                    if let Some(frame) = sample_picture(gl, w, h) {
+                                        // Keep the widest picture seen across opening fades.
+                                        s.picture = Some(match s.picture {
+                                            Some(PictureBounds(l, b, r, t)) => PictureBounds(
+                                                l.min(frame.0), b.min(frame.1), r.max(frame.2), t.max(frame.3),
+                                            ),
+                                            None => frame,
+                                        });
+                                        if s.picture == Some(PictureBounds(0, 0, w, h)) {
+                                            s.attempts = 180;
+                                        }
+                                    }
+                                }
+                                s.attempts += 1;
+                            }
+                            s.picture
+                        });
+                        let bounds = picture.unwrap_or_else(|| PictureBounds::contained(w, h, vw, vh));
+                        let PictureBounds(x, y, x2, y2) = bounds;
+                        if bounds != PictureBounds(0, 0, w, h) {
+                            let PictureBounds(dx, dy, dx2, dy2) = bounds.destination(w, h, zoom);
+                            if dx > 0 || dy > 0 {
+                                gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0., 0., 0., 1.]);
+                            }
+                            gl.blit_framebuffer(x, y, x2, y2, left+dx, bottom+dy, left+dx2, bottom+dy2,
+                                glow::COLOR_BUFFER_BIT, glow::LINEAR);
+                        } else {
+                            copy(0, 0, h);
+                        }
+                    } else if padding > 0 {
                         let side = (w as f64 * padding as f64 / h as f64).round() as i32;
                         gl.blit_framebuffer(side, padding, w-side, h-padding, left, bottom, left+w, bottom+h,
                             glow::COLOR_BUFFER_BIT, glow::LINEAR);
@@ -712,6 +847,7 @@ impl ValorShellApp {
             icons: IconRegistry::new(),
             items,
             playback_item_lookup: None,
+            stats_refresh: None,
             history,
             sessions,
             positions,
@@ -773,7 +909,9 @@ impl ValorShellApp {
             hero_autoplay: Default::default(),
             pre_pip_inner_size: None,
             file_dialog: None,
+            pending_leave_confirm: None,
             network: Default::default(),
+            torrent_ui: Default::default(),
             stream_bar: None,
             tmdb_tx,
             tmdb_rx,
@@ -818,12 +956,12 @@ impl ValorShellApp {
         app.sync_rx = sync_rx;
         let _ = app.player.ensure_render_context();
         spawn_background_thumbnailer(&app.items, &app.state.excluded_paths, app.state.video_metadata.clone());
-        app.rebuild_network_tiles();
+        // Network tiles are derived from sessions. Build them once, after restoring
+        // metadata and live links, instead of parsing every session three times.
         let detail_keys: std::collections::HashSet<String> = app
             .items
             .iter()
             .map(|i| i.fingerprint.clone())
-            .chain(app.state.network_tiles.keys().cloned())
             .chain(
                 app.sessions
                     .iter()
@@ -841,9 +979,12 @@ impl ValorShellApp {
                 }
             }
         }
-        app.rebuild_network_tiles();
         app.restore_archives();
+        app.restore_torrents();
+        app.state.torrent_cache_bytes = app.torrent.cache_size_bytes();
         app.restore_link_stats();
+        app.restore_live_temp_links();
+        app.rebuild_network_tiles();
         app.sound.series_tracks.load(&app.db);
         let watched: std::collections::HashSet<_> = app.sessions.iter().map(|s|s.fingerprint.clone()).collect();
         for fp in watched {
@@ -864,6 +1005,63 @@ impl ValorShellApp {
         app.player.set_network_cache(app.state.settings.network_cache);
         app.sound.restore(&app.player, &mut app.player_ui, &app.state.settings);
         app
+    }
+
+    fn restore_live_temp_links(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        let mut map: HashMap<String, (String, Option<i64>)> = self
+            .db
+            .get_kv("live_temp_links_v1")
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let orig_len = map.len();
+        map.retain(|_, (_, exp)| exp.is_none_or(|e| e > now));
+        // Backfill unexpired temporary links already recorded in link_stats_v1
+        // (e.g. links played before this update) so they stay resumable and
+        // visible in Home / Movies / Shows until expiry.
+        let mut backfilled = false;
+        for stat in self.network.link_stats.values() {
+            if !stat.fingerprint.starts_with("temporary-stream:") || map.contains_key(&stat.fingerprint) {
+                continue;
+            }
+            if !stat.url.starts_with("http://")
+                && !stat.url.starts_with("https://")
+                && !stat.url.starts_with("rtsp://")
+                && !stat.url.starts_with("rtmp://")
+            {
+                continue;
+            }
+            if stat.url.contains("/valor-zip/") || stat.url.contains("/valor-torrent/") {
+                continue;
+            }
+            let exp = valor_ui::media_stats::inspect_url(&stat.url).expires_at_unix;
+            if exp.is_some_and(|e| e <= now) {
+                continue;
+            }
+            map.insert(stat.fingerprint.clone(), (stat.url.clone(), exp));
+            backfilled = true;
+        }
+        for (fp, (url, _)) in &map {
+            self.remote_stream_urls.insert(fp.clone(), url.clone());
+        }
+        self.state.live_temp_links = map;
+        if backfilled || self.state.live_temp_links.len() != orig_len {
+            self.save_live_temp_links();
+        }
+    }
+
+    fn save_live_temp_links(&mut self) {
+        let now = chrono::Utc::now().timestamp();
+        self.state
+            .live_temp_links
+            .retain(|_, (_, exp)| exp.is_none_or(|e| e > now));
+        self.remote_stream_urls
+            .retain(|fp, _| !fp.starts_with("temporary-stream:") || self.state.live_temp_links.contains_key(fp));
+        if let Ok(json) = serde_json::to_string(&self.state.live_temp_links) {
+            let _ = self.db.set_kv("live_temp_links_v1", &json);
+        }
     }
 
     pub fn new_with_launch(mut launch_paths: Vec<PathBuf>, ctx: egui::Context) -> Self {
@@ -930,11 +1128,14 @@ impl ValorShellApp {
         self.hero_preview.stop();
         self.hero_autoplay = Default::default();
         self.opening_media = None;
+        self.pending_leave_confirm = None;
         self.opening_poster = None;
         self.opening_token = self.opening_token.wrapping_add(1);
         self.resolving_magnet = None;
         self.clipboard_check = None;
         self.clipboard_error = None;
+        self.torrent_ui.pending = None;
+        self.torrent_ui.pending_resume = None;
         (self.remote_resolve_tx, self.remote_resolve_rx) = mpsc::channel();
         self.player_error = None;
         *self.player_render_error.lock() = None;
@@ -1038,39 +1239,8 @@ impl ValorShellApp {
         }
         use valor_cast::PlaySourceKind;
         match valor_cast::classify_source(trimmed) {
-            PlaySourceKind::Magnet => {
-                let title = magnet_display_name(trimmed)
-                    .unwrap_or_else(|| "Torrent stream".to_string());
-                self.player_error = None;
-                self.resolving_magnet = Some(title.clone());
-                self.begin_opening(title.clone());
-                let streamer = Arc::clone(&self.torrent);
-                let tx = self.remote_resolve_tx.clone();
-                let magnet = trimmed.to_string();
-                let thread_title = title.clone();
-                std::thread::Builder::new()
-                    .name("valor-magnet-resolve".into())
-                    .spawn(move || {
-                        match streamer.stream_magnet(&magnet) {
-                            Ok(url) if !url.is_empty() => {
-                                let _ = tx.send(RemoteResolveMsg::Ready {
-                                    url,
-                                    title: thread_title,
-                                });
-                            }
-                            Ok(_) => {
-                                let _ = tx.send(RemoteResolveMsg::Failed {
-                                    reason: "The torrent stream server could not start. \
-                                             Please try again."
-                                        .to_string(),
-                                });
-                            }
-                            Err(reason) => {
-                                let _ = tx.send(RemoteResolveMsg::Failed { reason });
-                            }
-                        }
-                    })
-                    .ok();
+            PlaySourceKind::Magnet | PlaySourceKind::TorrentFile => {
+                self.open_torrent_source(trimmed);
             }
             PlaySourceKind::DirectStream | PlaySourceKind::HlsPlaylist => {
                 self.player_error = None;
@@ -1137,6 +1307,7 @@ impl ValorShellApp {
                 server_started: false,
             }) {
                 self.opening_media = None;
+        self.pending_leave_confirm = None;
                 self.player_error = Some(error);
             }
         }
@@ -1156,6 +1327,7 @@ impl ValorShellApp {
             PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking | PlaybackState::Error
         );
         self.opening_media = None;
+        self.pending_leave_confirm = None;
         self.opening_token = self.opening_token.wrapping_add(1);
         self.resolving_magnet = None;
         *self.player_render_error.lock() = None;
@@ -1199,7 +1371,8 @@ impl ValorShellApp {
             });
             if let Some(link) = link {
                 self.player_error = None;
-                if link.starts_with("magnet:?") {
+                let low = link.to_ascii_lowercase();
+                if low.starts_with("magnet:?") || low.ends_with(".torrent") {
                     self.play_any_source(&link);
                 } else {
                     self.network.open(link);
@@ -1281,7 +1454,15 @@ impl ValorShellApp {
             self.state.library_subview = valor_ui::shell_state::LibrarySubView::Category;
             ctx.data_mut(|d| d.insert_temp(egui::Id::new("valor_this_pc_main_view"), false));
         } else if paths.len() == 1 {
-            self.start_playback(paths.into_iter().next().unwrap());
+            let p = paths.into_iter().next().unwrap();
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("torrent"))
+            {
+                self.open_torrent_source(&p.to_string_lossy());
+            } else {
+                self.start_playback(p);
+            }
         } else {
             self.open_media_paths(paths);
         }
@@ -1452,6 +1633,9 @@ impl ValorShellApp {
             }
             return Some(valor_core::network_history::key(&r.stream_url));
         }
+        if let Some((hash, file_id, _)) = valor_cast::parse_proxy_route(&path_str) {
+            return Some(format!("torrent-{hash}-{file_id}"));
+        }
         valor_player::is_network_source(path).then(|| valor_core::network_history::key(&path_str))
     }
 
@@ -1506,8 +1690,10 @@ impl ValorShellApp {
 
     fn open_remote_media(&mut self, url: String, resume_secs: f64, item: Option<valor_ui::shell_state::ServerMediaItem>) {
         if self.resume_archive(std::path::Path::new(&url),resume_secs){return;}
+        if self.resume_torrent(std::path::Path::new(&url),resume_secs){return;}
         if let Some(track) = item.as_ref().filter(|r| r.kind == "music") {
             self.opening_media = None;
+        self.pending_leave_confirm = None;
             self.music.open_remote(track);
             return;
         }
@@ -1620,6 +1806,7 @@ impl ValorShellApp {
     fn start_playback(&mut self, selected_path: PathBuf) {
         self.state.mini_bar_dismissed_fingerprint = None;
         self.opening_media = None;
+        self.pending_leave_confirm = None;
         if self.music.open_files(std::slice::from_ref(&selected_path)) { return; }
         let mut paths: Vec<PathBuf> = if let Some(episodes) = self.episode_queue(&selected_path) {
             episodes
@@ -1691,6 +1878,7 @@ impl ValorShellApp {
             server_started,
         }) {
             self.opening_media = None;
+        self.pending_leave_confirm = None;
             tracing::error!("Could not start playback: {error}");
         }
     }
@@ -1808,8 +1996,11 @@ impl ValorShellApp {
         } else {
             let actual_url = path.to_string_lossy();
             if is_remote && !valor_core::network_history::reusable(&fingerprint) {
-                self.remote_stream_urls
-                    .insert(fingerprint.clone(), actual_url.to_string());
+                let url_str = actual_url.to_string();
+                let exp = valor_ui::media_stats::inspect_url(&url_str).expires_at_unix;
+                self.remote_stream_urls.insert(fingerprint.clone(), url_str.clone());
+                self.state.live_temp_links.insert(fingerprint.clone(), (url_str, exp));
+                self.save_live_temp_links();
             }
             title = self
                 .resolved_network_title(&fingerprint, Some(actual_url.as_ref()))
@@ -2059,8 +2250,26 @@ fn close_requires_background_mode_and_a_working_tray() {
 }
 
 impl ValorShellApp {
+    fn needs_sequential_leave_warning(&self, snapshot: &valor_player::PlayerSnapshot) -> bool {
+        snapshot.sequential_only
+            && matches!(
+                snapshot.state,
+                PlaybackState::Playing | PlaybackState::Paused | PlaybackState::Buffering
+            )
+            && snapshot.position_secs > 1.0
+    }
+
     fn close_window(&mut self, ctx: &egui::Context, native: bool) {
         if self.quit_requested { return; }
+        let snapshot = self.player.snapshot().read().clone();
+        if self.needs_sequential_leave_warning(&snapshot) {
+            if native {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            self.pending_leave_confirm = Some(PendingLeave::Close);
+            ctx.request_repaint();
+            return;
+        }
         if !close_to_tray(
             self.state.settings.valor_share.run_in_background,
             self.server_running(),
@@ -2401,6 +2610,7 @@ impl ValorShellApp {
                 ServerWorkerMsg::DetailFailed { request, title, error } => {
                     if request != self.opening_token || self.opening_media.is_none() {continue;}
                     self.opening_media = None;
+        self.pending_leave_confirm = None;
                     self.player_error = Some(format!("VAL-101: Cannot play {title} — {error}"));
                     tracing::warn!("Server handshake/detail failed for {title}: {error}");
                 }
@@ -2647,6 +2857,9 @@ impl eframe::App for ValorShellApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.quit_requested { return; }
         self.player.set_network_cache(self.state.settings.network_cache);
+        if let Some(stream) = &self.network.stream {
+            stream.set_network_cache(self.state.settings.network_cache);
+        }
         self.sound.update(ui.ctx(), &self.player, &self.state.settings);
         self.handle_media_input(ui.ctx());
         ui.ctx().all_styles_mut(|s| {
@@ -2791,6 +3004,7 @@ impl eframe::App for ValorShellApp {
 
         self.poll_clipboard(&ctx);
         self.poll_network(&ctx);
+        self.poll_torrent_ui(&ctx);
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         if self.is_fullscreen && !self.was_focused && is_focused {
             let viewport_is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -3213,10 +3427,12 @@ impl eframe::App for ValorShellApp {
                     tracing::error!("Player backend unavailable: {message}");
                     self.player_error = Some(message);
                     self.opening_media = None;
+        self.pending_leave_confirm = None;
                 }
                 PlayerEvent::LoadFailed { reason, .. } => {
                     self.player_error = Some(reason);
                     self.opening_media = None;
+        self.pending_leave_confirm = None;
                 }
                 PlayerEvent::ItemChanged { path, .. } => {
                     self.playback_started_at = chrono::Utc::now();
@@ -3272,6 +3488,7 @@ impl eframe::App for ValorShellApp {
                     // may finally retire (it must never drop earlier —
                     // see the opening gate in update()).
                     self.opening_media = None;
+        self.pending_leave_confirm = None;
                     self.resolving_magnet = None;
                 }
                 PlayerEvent::StateChanged {
@@ -3301,7 +3518,7 @@ impl eframe::App for ValorShellApp {
         // snapshot.ram_ranges: mpv's demuxer-cache-state.seekable-ranges already provides
         // exact PTS-aligned RAM ranges for /valor-zip/ streams without VBR offset gaps.
         let peer_index = snapshot.path.as_deref().and_then(|p| p.to_str())
-            .filter(|url| url.contains("/api/valor/stream/") || url.contains("/valor-zip/"))
+            .filter(|url| url.contains("/api/valor/stream/") || url.contains("/valor-zip/") || url.contains("/valor-torrent/"))
             .and_then(|url| self.state.all_remote_items.iter().position(|r| r.matches_stream(url)));
         if let Some(item) = peer_index.and_then(|i| self.state.all_remote_items.get(i)) {
             snapshot.duration_secs = snapshot.duration_secs.max(item.duration_secs);
@@ -3315,37 +3532,57 @@ impl eframe::App for ValorShellApp {
         self.player_ui.auto_skip_intro = self.state.settings.auto_skip_intro;
         self.player_ui.auto_skip_outro = self.state.settings.auto_skip_outro;
         self.player_ui.trakt_connected = !self.state.settings.trakt_access_token.trim().is_empty();
-        self.player_ui.stats_meta = snapshot.path.as_deref().and_then(|p| p.to_str()).map(|p_str| {
-            let resolved_fp = peer_index
-                .and_then(|i| self.state.all_remote_items.get(i))
-                .map(|r| r.fingerprint.clone())
-                .or_else(|| self.fingerprint_for_path(std::path::Path::new(p_str)))
-                .unwrap_or_default();
-            let orig_url = if p_str.contains("/valor-zip/") {
-                self.network
-                    .saved
-                    .get(&resolved_fp)
-                    .map(|s| s.as_ref().split_whitespace().next().unwrap_or(p_str).to_owned())
-                    .unwrap_or_else(|| p_str.to_owned())
-            } else {
-                p_str.to_owned()
-            };
-            let url = valor_ui::media_stats::inspect_url(&orig_url);
-            let archive_info = self.archive_part_label(p_str);
-            let source_count = self.state.sources_for_path(p_str).len()
-                .max(self.state.sources_for_fingerprint(&resolved_fp).len());
-            let file_size_bytes = peer_index
-                .and_then(|i| self.state.all_remote_items.get(i))
-                .map_or(snapshot.file_size_bytes, |r| r.size_bytes.max(snapshot.file_size_bytes));
-            valor_ui::media_stats::PlayerStatsMeta {
-                url,
-                original_url: orig_url,
-                archive_info,
-                source_count,
-                file_size_bytes,
-                bitrate_hint_kbps: snapshot.measured_bw_kbps,
-            }
-        });
+        // The stats panel is the only consumer. URL inspection and library lookups
+        // need not run at video frame rate while the panel is closed.
+        if !self.player_ui.stats_open || snapshot.path.is_none() {
+            self.stats_refresh = None;
+            self.player_ui.stats_meta = None;
+        } else if let Some(path) = snapshot.path.as_ref().filter(|path| {
+            self.stats_refresh.as_ref().is_none_or(|(token, previous, at)| {
+                *token != snapshot.token || previous != *path || at.elapsed().as_secs() >= 1
+            })
+        }) {
+            self.stats_refresh = Some((snapshot.token, path.clone(), std::time::Instant::now()));
+            self.player_ui.stats_meta = snapshot.path.as_deref().and_then(|p| p.to_str()).map(|p_str| {
+                let resolved_fp = peer_index
+                    .and_then(|i| self.state.all_remote_items.get(i))
+                    .map(|r| r.fingerprint.clone())
+                    .or_else(|| self.fingerprint_for_path(std::path::Path::new(p_str)))
+                    .unwrap_or_default();
+                let orig_url = if p_str.contains("/valor-zip/") {
+                    self.network
+                        .saved
+                        .get(&resolved_fp)
+                        .map(|s| s.as_ref().split_whitespace().next().unwrap_or(p_str).to_owned())
+                        .unwrap_or_else(|| p_str.to_owned())
+                } else if p_str.contains("/valor-torrent/") {
+                    self.torrent_ui
+                        .saved_sources
+                        .get(&resolved_fp)
+                        .cloned()
+                        .unwrap_or_else(|| p_str.to_owned())
+                } else {
+                    p_str.to_owned()
+                };
+                let url = valor_ui::media_stats::inspect_url(&orig_url);
+                let archive_info = self
+                    .archive_part_label(p_str)
+                    .or_else(|| self.torrent_part_label(p_str));
+                let source_count = self.state.sources_for_path(p_str).len()
+                    .max(self.state.sources_for_fingerprint(&resolved_fp).len());
+                let file_size_bytes = peer_index
+                    .and_then(|i| self.state.all_remote_items.get(i))
+                    .map_or(snapshot.file_size_bytes, |r| r.size_bytes.max(snapshot.file_size_bytes));
+                valor_ui::media_stats::PlayerStatsMeta {
+                    url,
+                    original_url: orig_url,
+                    archive_info,
+                    source_count,
+                    file_size_bytes,
+                    bitrate_hint_kbps: snapshot.measured_bw_kbps,
+                }
+            });
+        }
         if snapshot.state == PlaybackState::Finished {
             let fp = snapshot.path.as_deref().and_then(|path| self.fingerprint_for_path(path));
             let trakt = &self.state.history_ui.trakt;
@@ -3376,12 +3613,7 @@ impl eframe::App for ValorShellApp {
         }
         if snapshot.state == PlaybackState::Playing {
             if let Some(p_str) = snapshot.path.as_deref().and_then(|p| p.to_str()) {
-                let fp = peer_index
-                    .and_then(|i| self.state.all_remote_items.get(i))
-                    .map(|r| r.fingerprint.clone())
-                    .or_else(|| self.fingerprint_for_path(std::path::Path::new(p_str)))
-                    .unwrap_or_default();
-                self.record_link_stat(p_str, &fp, &snapshot, true, false);
+                self.record_link_stat(p_str, peer_index, &snapshot, true, false);
             }
         }
         let mini_video_active = self.player_ui.mini_player
@@ -3426,10 +3658,32 @@ impl eframe::App for ValorShellApp {
             let render_error = self.player_render_error.lock().clone();
             let waiting = matches!(snapshot.state, PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking);
             let cancel_wait = waiting && !self.state.cast_modal_open && ctx.input(|i|i.key_pressed(egui::Key::Escape));
-            let wait_id = egui::Id::unique(("playback_wait",snapshot.token));
+            let wait_id = egui::Id::unique(("playback_wait", snapshot.token));
+            let is_remote = snapshot.path.as_deref().is_some_and(valor_player::is_network_source);
+            let buffered_ahead = snapshot
+                .ram_ranges
+                .iter()
+                .filter(|(start, end)| *start <= snapshot.position_secs + 1.0 && *end > snapshot.position_secs)
+                .map(|(_, end)| (end - snapshot.position_secs).max(0.0))
+                .fold(0.0_f64, f64::max);
             let timed_out = ctx.data_mut(|d| {
-                if !waiting { d.remove::<std::time::Instant>(wait_id); return false; }
-                d.get_temp_mut_or_insert_with(wait_id, std::time::Instant::now).elapsed().as_secs() >= 35
+                if !waiting {
+                    d.remove::<(std::time::Instant, f64)>(wait_id);
+                    return false;
+                }
+                let now = std::time::Instant::now();
+                let entry = d.get_temp_mut_or_insert_with(wait_id, || (now, buffered_ahead));
+                if snapshot.state == PlaybackState::Buffering && is_remote {
+                    // Keep waiting while a starving remote stream is actively refilling
+                    // its 10-15s cushion or executing automatic retries.
+                    if snapshot.retry_in_progress || buffered_ahead > entry.1 + 0.25 {
+                        *entry = (now, buffered_ahead);
+                    }
+                    entry.0.elapsed().as_secs() >= 90
+                } else {
+                    entry.1 = buffered_ahead;
+                    entry.0.elapsed().as_secs() >= if is_remote { 60 } else { 35 }
+                }
             });
             // Use the user-supplied URL, never an arbitrary Location header or
             // the local cache proxy address. Only launch after a button click.
@@ -3439,6 +3693,7 @@ impl eframe::App for ValorShellApp {
                 .filter(|(_, url)| clipboard::browser_target(url));
             if render_error.is_some() || timed_out || web_issue.is_some() {
                 self.opening_media = None;
+        self.pending_leave_confirm = None;
                 let message=render_error.as_deref().unwrap_or("VAL-107");
                 let cinema = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
                 let choice = if let Some((code, url)) = web_issue {
@@ -3492,7 +3747,23 @@ impl eframe::App for ValorShellApp {
                 let actual_url = snapshot.path.as_ref().map(|p| p.to_string_lossy().to_string());
                 if let Some(ref u) = actual_url {
                     if !valor_core::network_history::reusable(&fp) {
-                        self.remote_stream_urls.insert(fp.clone(), u.clone());
+                        let changed = self
+                            .state
+                            .live_temp_links
+                            .get(&fp)
+                            .is_none_or(|(old_u, _)| old_u != u);
+                        if changed {
+                            let exp = valor_ui::media_stats::inspect_url(u).expires_at_unix;
+                            self.remote_stream_urls.insert(fp.clone(), u.clone());
+                            self.state.live_temp_links.insert(fp.clone(), (u.clone(), exp));
+                            let now = chrono::Utc::now().timestamp();
+                            self.state
+                                .live_temp_links
+                                .retain(|_, (_, e)| e.is_none_or(|ts| ts > now));
+                            if let Ok(json) = serde_json::to_string(&self.state.live_temp_links) {
+                                let _ = self.db.set_kv("live_temp_links_v1", &json);
+                            }
+                        }
                     }
                 }
                 let src = actual_url.as_deref().unwrap_or(fp.as_str());
@@ -3720,7 +3991,17 @@ impl eframe::App for ValorShellApp {
             if full_layout { player_ui.set_clip_rect(player_rect); }
             let bridge = self.player.render_bridge();
             let callback_error = std::sync::Arc::clone(&self.player_render_error);
-            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., full_layout && !snapshot.zoom_to_fill,
+            let fit = if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                match self.player_ui.cinema_zoom {
+                    CinemaZoom::Off => SurfaceFit::Original,
+                    zoom => SurfaceFit::Cinema(zoom, snapshot.video_width, snapshot.video_height),
+                }
+            } else if full_layout && !snapshot.zoom_to_fill {
+                SurfaceFit::TrimHeight
+            } else {
+                SurfaceFit::Original
+            };
+            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., fit,
                 move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached));
             let player = &self.player;
             // Prefer the player core's friendly message (set with retry
@@ -4005,11 +4286,12 @@ impl eframe::App for ValorShellApp {
                 } else {
                     0.0
                 };
-                if let Some(index)=snapshot.queue.iter().position(|q|q.path.to_str()==Some(&item_id) && item_id.contains("/valor-zip/")){
+                if let Some(index)=snapshot.queue.iter().position(|q|q.path.to_str()==Some(&item_id) && (item_id.contains("/valor-zip/") || item_id.contains("/valor-torrent/"))){
                     let _=self.player.send(PlayerCommand::JumpToQueue{token:snapshot.token,index});
                     return;
                 }
                 if self.resume_archive(std::path::Path::new(&item_id),resume_pos){return;}
+                if self.resume_torrent(std::path::Path::new(&item_id),resume_pos){return;}
                 let (open_path, server_started) = self.valor_open_url(&PathBuf::from(item_id.clone()), resume_pos, None);
                 let _ = self.player.send(PlayerCommand::Open {
                     paths: self.playback_paths(std::path::Path::new(&item_id), open_path),
@@ -4156,11 +4438,33 @@ impl eframe::App for ValorShellApp {
                     }
                 }
             }
+            // mpv wakes the UI for each video frame. Keep a watchdog for audio-only
+            // playback, stalled streams and missed notifications.
             if matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Loading | PlaybackState::Buffering) {
-                ctx.request_repaint_after(std::time::Duration::from_millis(33));
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
             }
             if action.leave {
-                self.leave_video(&ctx, &snapshot);
+                if self.needs_sequential_leave_warning(&snapshot) {
+                    self.pending_leave_confirm = Some(PendingLeave::Back);
+                } else {
+                    self.leave_video(&ctx, &snapshot);
+                }
+            }
+            if let Some(pending) = self.pending_leave_confirm {
+                let cinema = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
+                if let Some(choice) = valor_ui::playback_dialog::confirm_sequential_leave(
+                    &ctx,
+                    cinema,
+                    matches!(pending, PendingLeave::Close),
+                ) {
+                    self.pending_leave_confirm = None;
+                    if matches!(choice, valor_ui::playback_dialog::LeaveChoice::Leave) {
+                        match pending {
+                            PendingLeave::Back => self.leave_video(&ctx, &snapshot),
+                            PendingLeave::Close => self.request_quit(&ctx),
+                        }
+                    }
+                }
             }
             return;
         }
@@ -4182,6 +4486,7 @@ impl eframe::App for ValorShellApp {
                     self.resolving_magnet = None;
                     if url.is_empty() {
                         self.opening_media = None;
+        self.pending_leave_confirm = None;
                         self.player_error = Some(
                             "The torrent stream could not start. Please try again."
                                 .to_string(),
@@ -4194,6 +4499,7 @@ impl eframe::App for ValorShellApp {
                 RemoteResolveMsg::Failed { reason } => {
                     self.resolving_magnet = None;
                     self.opening_media = None;
+        self.pending_leave_confirm = None;
                     self.player_error = Some(reason);
                 }
             }
@@ -4225,6 +4531,8 @@ impl eframe::App for ValorShellApp {
                 self.opening_token=self.opening_token.wrapping_add(1);
                     self.opening_media=None;
                 self.resolving_magnet=None;
+                self.torrent_ui.pending = None;
+                self.torrent_ui.pending_resume = None;
                 (self.remote_resolve_tx,self.remote_resolve_rx)=mpsc::channel();
                 ctx.request_repaint();
                 return;
@@ -4237,6 +4545,7 @@ impl eframe::App for ValorShellApp {
             let show_spinner = elapsed > 0.12;
             let status_line = if self.resolving_magnet.is_some() {
                 match self.torrent.progress() {
+                    Some(p) if !p.status_text.is_empty() => p.status_text,
                     Some(p) if p.ready && p.total_bytes > 0 => {
                         let pct = p.progress_pct as u32;
                         let mbps = if p.download_speed_bps > 0 {
@@ -4872,6 +5181,23 @@ impl eframe::App for ValorShellApp {
                     return;
                 }
                 if self.resume_archive(&path,start_secs){return;}
+                if self.resume_torrent(&path,start_secs){return;}
+                let p_str = path.to_string_lossy();
+                if matches!(
+                    valor_cast::classify_source(&p_str),
+                    valor_cast::PlaySourceKind::Magnet | valor_cast::PlaySourceKind::TorrentFile
+                ) {
+                    if let Some((fp, _)) = self
+                        .state
+                        .saved_torrent_links
+                        .iter()
+                        .find(|(_, src)| src.as_str() == p_str.as_ref())
+                    {
+                        self.torrent_ui.pending_resume = Some((fp.clone(), start_secs));
+                    }
+                    self.open_torrent_source(&p_str);
+                    return;
+                }
                 self.hero_preview.stop();
                 self.hero_autoplay = Default::default();
                 let start_secs = if self.is_local_clip(&path) {
@@ -4883,6 +5209,7 @@ impl eframe::App for ValorShellApp {
                 };
                 self.player_ui.audio_only = audio_only;
                 self.opening_media = None;
+        self.pending_leave_confirm = None;
                 self.playback_started_at = chrono::Utc::now();
                 let _ = self.player.send(PlayerCommand::Open {
                     paths: if audio_only { vec![path] } else { self.expand_single(vec![path]) },
@@ -4902,6 +5229,14 @@ impl eframe::App for ValorShellApp {
             ShellAction::Permission(id) => self.permission_action(id,&ctx),
             ShellAction::Download(server,fp) => self.start_download(server,fp),
             ShellAction::AddFolderPicker => self.choose_folder(),
+            ShellAction::ClearTorrentCache => {
+                if let Err(err) = self.torrent.clear_cache() {
+                    tracing::warn!("{err}");
+                }
+                self.torrent_ui.collection = None;
+                self.torrent_ui.picker_open = false;
+                self.state.torrent_cache_bytes = 0;
+            }
             ShellAction::MountProfile(source) => self.mount_source(source, &ctx),
             ShellAction::LoadSkinPicker => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -5861,7 +6196,7 @@ impl eframe::App for ValorShellApp {
             match bar.show(&ctx) {
                 clipboard::StreamAction::Keep => self.stream_bar = Some(bar),
                 clipboard::StreamAction::Close => self.network.cancel_resume(),
-                clipboard::StreamAction::Play(url) => self.network.submit(url),
+                clipboard::StreamAction::Play(url) => self.play_any_source(&url),
             }
         }
         if let Some((kind, mut input_val)) = self.file_dialog.take() {
@@ -5976,7 +6311,14 @@ impl ValorShellApp {
             }
         }
         let win = ctx.viewport_rect();
-        let size = egui::vec2(336.0, 189.0);
+        let width_id = egui::Id::unique("valor_in_app_mini_video_width");
+        let min_w = 192.0_f32;
+        let max_w = (win.width() - 32.0).clamp(min_w, 820.0);
+        let mut w = ctx
+            .data(|d| d.get_temp::<f32>(width_id))
+            .unwrap_or(336.0)
+            .clamp(min_w, max_w);
+        let mut size = egui::vec2(w, w * 9.0 / 16.0);
         let offset_id = egui::Id::unique("valor_in_app_mini_video_offset");
         let mut offset = ctx
             .data(|d| d.get_temp::<egui::Vec2>(offset_id))
@@ -5992,6 +6334,7 @@ impl ValorShellApp {
         let mut expand = false;
         let mut close_player = false;
         let mut toggle_play = false;
+        let mut resized = false;
         let is_playing = matches!(snapshot.state, PlaybackState::Playing);
         let title = self
             .player_ui
@@ -5999,6 +6342,7 @@ impl ValorShellApp {
             .clone()
             .or_else(|| snapshot.title.clone())
             .unwrap_or_else(|| "Now Playing".into());
+        let cinema = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
         let bridge = self.player.render_bridge();
         let callback_error = std::sync::Arc::clone(&self.player_render_error);
 
@@ -6007,71 +6351,144 @@ impl ValorShellApp {
             .fixed_pos(pos)
             .show(ctx, |ui| {
                 let (rect, drag_resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-                if drag_resp.dragged() {
+                let hovered = ui.rect_contains_pointer(rect);
+
+                // Top-left & bottom-right resize handles (drag to shrink or enlarge freely).
+                let tl_resize = egui::Rect::from_min_size(rect.min, egui::Vec2::splat(18.0));
+                let br_resize = egui::Rect::from_min_size(
+                    egui::pos2(rect.max.x - 18.0, rect.max.y - 18.0),
+                    egui::Vec2::splat(18.0),
+                );
+                let tl_resp = ui
+                    .interact(tl_resize, ui.scope_id().with("mini_resize_tl"), egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeNwSe)
+                    .on_hover_text("Drag to resize");
+                let br_resp = ui
+                    .interact(br_resize, ui.scope_id().with("mini_resize_br"), egui::Sense::drag())
+                    .on_hover_cursor(egui::CursorIcon::ResizeNwSe)
+                    .on_hover_text("Drag to resize");
+                if tl_resp.dragged() {
+                    let delta = tl_resp.drag_delta();
+                    w = (w - delta.x).clamp(min_w, max_w);
+                    size = egui::vec2(w, w * 9.0 / 16.0);
+                    ctx.data_mut(|d| d.insert_temp(width_id, w));
+                    resized = true;
+                } else if br_resp.dragged() {
+                    let delta = br_resp.drag_delta();
+                    w = (w + delta.x).clamp(min_w, max_w);
+                    size = egui::vec2(w, w * 9.0 / 16.0);
+                    ctx.data_mut(|d| d.insert_temp(width_id, w));
+                    resized = true;
+                } else if hovered {
+                    // Subtle Cmd/Ctrl + scroll or pinch to resize too.
+                    let scroll = ctx.input(|i| {
+                        if i.modifiers.command || i.modifiers.ctrl {
+                            i.smooth_scroll_delta.y
+                        } else {
+                            0.0
+                        }
+                    });
+                    if scroll.abs() > 0.1 {
+                        w = (w + scroll * 1.6).clamp(min_w, max_w);
+                        ctx.data_mut(|d| d.insert_temp(width_id, w));
+                        resized = true;
+                    }
+                }
+
+                if drag_resp.dragged() && !resized {
                     offset += drag_resp.drag_delta();
                     ctx.data_mut(|d| d.insert_temp(offset_id, offset));
                 }
+
                 let p = ui.painter().clone();
-                let rad = egui::CornerRadius::same(12);
+                let rad = if cinema { egui::CornerRadius::ZERO } else { egui::CornerRadius::same(12) };
                 p.rect_filled(rect.translate(egui::vec2(0.0, 6.0)), rad, egui::Color32::from_black_alpha(120));
                 p.rect_filled(rect, rad, egui::Color32::BLACK);
                 let video_shape = video_surface(
-                    rect.shrink(1.0),
+                    if cinema { rect } else { rect.shrink(1.0) },
                     callback_error,
                     Some(snapshot.token),
-                    11.0,
-                    false,
-                    move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached),
+                    if cinema { 0. } else { 11. },
+                    SurfaceFit::Original,
+                    move |fbo, vw, vh, cached| bridge.render_frame(fbo, vw, vh, cached),
                 );
                 p.add(video_shape);
 
-                let hovered = ui.rect_contains_pointer(rect);
-                if hovered {
-                    p.rect_filled(
+                if cinema {
+                    let actions = valor_ui::skins::cinema::mini::controls(
+                        ui, rect, &title, is_playing, snapshot.position_secs, snapshot.duration_secs,
+                        hovered || resized || drag_resp.dragged(),
+                    );
+                    toggle_play = actions.toggle;
+                    close_player = actions.close;
+                    expand = actions.expand || (drag_resp.clicked() && !close_player && !toggle_play && !resized);
+                    return;
+                }
+
+                // Vector icons painted over a separate foreground painter so they are
+                // always crisp and legible over the OpenGL video surface on every OS.
+                let fg = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::unique("valor_in_app_mini_video_fg"),
+                ));
+
+                if hovered || resized {
+                    fg.rect_filled(
                         egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, rect.min.y + 42.0)),
                         egui::CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 },
-                        egui::Color32::from_black_alpha(145),
+                        egui::Color32::from_black_alpha(125),
                     );
-                    p.rect_filled(
+                    fg.rect_filled(
                         egui::Rect::from_min_max(egui::pos2(rect.min.x, rect.max.y - 46.0), rect.max),
                         egui::CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 },
-                        egui::Color32::from_black_alpha(150),
+                        egui::Color32::from_black_alpha(125),
                     );
-                    p.text(
-                        egui::pos2(rect.left() + 12.0, rect.top() + 20.0),
+                    fg.text(
+                        egui::pos2(rect.left() + 20.0, rect.top() + 20.0),
                         egui::Align2::LEFT_CENTER,
                         valor_ui::ui_helpers::truncate_text_exact(
-                            &p,
+                            &fg,
                             &title,
                             egui::FontId::proportional(12.5),
-                            size.x - 96.0,
+                            (size.x - 108.0).max(40.0),
                         ),
                         egui::FontId::proportional(12.5),
                         egui::Color32::WHITE,
                     );
+
+                    // Subtle diagonal resize grip in bottom-right corner.
+                    let grip_stroke = egui::Stroke::new(1.5, egui::Color32::from_white_alpha(165));
+                    for off in [5.0_f32, 9.5_f32] {
+                        fg.line_segment(
+                            [
+                                egui::pos2(rect.right() - off - 4.0, rect.bottom() - 4.0),
+                                egui::pos2(rect.right() - 4.0, rect.bottom() - off - 4.0),
+                            ],
+                            grip_stroke,
+                        );
+                    }
                 }
 
-                // Always-easy corner pill buttons: Expand (back to full) & Close (stop)
-                let btn = |ui: &mut egui::Ui, id_s: &str, r: egui::Rect, glyph: &str, tip: &str| -> bool {
+                // Crisp vector corner controls (never depend on missing Unicode glyphs).
+                let circle_btn = |ui: &mut egui::Ui, id_s: &str, r: egui::Rect, tip: &str, draw: &dyn Fn(&egui::Painter, egui::Pos2)| -> bool {
                     let resp = ui
                         .interact(r, ui.scope_id().with(id_s), egui::Sense::click())
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(tip);
-                    ui.painter().circle_filled(
+                    fg.circle_filled(
                         r.center(),
                         13.0,
-                        egui::Color32::from_black_alpha(if resp.hovered() { 220 } else { 145 }),
+                        egui::Color32::from_rgba_unmultiplied(28, 28, 32, if resp.hovered() { 235 } else { 195 }),
                     );
-                    ui.painter().text(
+                    fg.circle_stroke(
                         r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        glyph,
-                        egui::FontId::proportional(13.0),
-                        egui::Color32::WHITE,
+                        13.0,
+                        egui::Stroke::new(0.9, egui::Color32::from_white_alpha(if resp.hovered() { 110 } else { 48 })),
                     );
+                    draw(&fg, r.center());
                     resp.clicked()
                 };
-                if hovered {
+                if hovered || resized {
                     let close_r = egui::Rect::from_center_size(
                         egui::pos2(rect.right() - 20.0, rect.top() + 20.0),
                         egui::Vec2::splat(26.0),
@@ -6084,18 +6501,51 @@ impl ValorShellApp {
                         egui::pos2(rect.left() + 22.0, rect.bottom() - 22.0),
                         egui::Vec2::splat(28.0),
                     );
-                    if btn(ui, "mini_close", close_r, "✕", "Close player") {
+                    let s_white = egui::Stroke::new(1.7, egui::Color32::WHITE);
+                    if circle_btn(ui, "mini_close", close_r, "Close player", &|fp, c| {
+                        fp.line_segment([c + egui::vec2(-4.2, -4.2), c + egui::vec2(4.2, 4.2)], s_white);
+                        fp.line_segment([c + egui::vec2(-4.2, 4.2), c + egui::vec2(4.2, -4.2)], s_white);
+                    }) {
                         close_player = true;
                     }
-                    if btn(ui, "mini_expand", exp_r, "⤢", "Return to full player") {
+                    if circle_btn(ui, "mini_expand", exp_r, "Return to full player", &|fp, c| {
+                        fp.line_segment([c + egui::vec2(-4.2, 4.2), c + egui::vec2(4.2, -4.2)], s_white);
+                        fp.line_segment([c + egui::vec2(-4.2, 4.2), c + egui::vec2(-4.2, 0.4)], s_white);
+                        fp.line_segment([c + egui::vec2(-4.2, 4.2), c + egui::vec2(-0.4, 4.2)], s_white);
+                        fp.line_segment([c + egui::vec2(4.2, -4.2), c + egui::vec2(4.2, -0.4)], s_white);
+                        fp.line_segment([c + egui::vec2(4.2, -4.2), c + egui::vec2(0.4, -4.2)], s_white);
+                    }) {
                         expand = true;
                     }
-                    if btn(
+                    if circle_btn(
                         ui,
                         "mini_play_pause",
                         play_r,
-                        if is_playing { "❚❚" } else { "▶" },
                         if is_playing { "Pause" } else { "Play" },
+                        &|fp, c| {
+                            if is_playing {
+                                fp.rect_filled(
+                                    egui::Rect::from_center_size(c + egui::vec2(-3.0, 0.0), egui::vec2(3.0, 10.0)),
+                                    1.0,
+                                    egui::Color32::WHITE,
+                                );
+                                fp.rect_filled(
+                                    egui::Rect::from_center_size(c + egui::vec2(3.0, 0.0), egui::vec2(3.0, 10.0)),
+                                    1.0,
+                                    egui::Color32::WHITE,
+                                );
+                            } else {
+                                fp.add(egui::Shape::convex_polygon(
+                                    vec![
+                                        c + egui::vec2(-3.2, -5.2),
+                                        c + egui::vec2(-3.2, 5.2),
+                                        c + egui::vec2(5.2, 0.0),
+                                    ],
+                                    egui::Color32::WHITE,
+                                    egui::Stroke::NONE,
+                                ));
+                            }
+                        },
                     ) {
                         toggle_play = true;
                     }
@@ -6108,22 +6558,22 @@ impl ValorShellApp {
                         egui::pos2(rect.left() + 2.0, rect.bottom() - 4.0),
                         egui::pos2(rect.right() - 2.0, rect.bottom() - 1.0),
                     );
-                    p.rect_filled(bar, 2.0, egui::Color32::from_white_alpha(45));
+                    fg.rect_filled(bar, 2.0, egui::Color32::from_white_alpha(45));
                     let fill = egui::Rect::from_min_max(
                         bar.min,
                         egui::pos2(bar.left() + bar.width() * frac, bar.max.y),
                     );
-                    p.rect_filled(fill, 2.0, egui::Color32::from_rgb(229, 9, 20));
+                    fg.rect_filled(fill, 2.0, egui::Color32::from_rgb(229, 9, 20));
                 }
 
-                p.rect_stroke(
+                fg.rect_stroke(
                     rect,
                     rad,
-                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(if hovered { 95 } else { 42 })),
+                    egui::Stroke::new(1.0, egui::Color32::from_white_alpha(if hovered || resized { 95 } else { 42 })),
                     egui::StrokeKind::Inside,
                 );
 
-                if drag_resp.clicked() && !expand && !close_player && !toggle_play {
+                if drag_resp.clicked() && !expand && !close_player && !toggle_play && !resized {
                     expand = true;
                 }
             });
@@ -8048,45 +8498,6 @@ fn resolve_library_tmdb_and_recommendations(
             }
         }
     }
-}
-
-/// Friendly display name for a magnet link: the `dn=` (display name)
-/// parameter if present, else a generic label. Never shows the hash.
-fn magnet_display_name(magnet: &str) -> Option<String> {
-    for part in magnet.split('&') {
-        let part = part.trim_start_matches("magnet:?").trim_start_matches('?');
-        if let Some(rest) = part.strip_prefix("dn=") {
-            let decoded = percent_decode_simple(rest);
-            let name = decoded.trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn percent_decode_simple(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v as char);
-                i += 3;
-                continue;
-            }
-        }
-        if bytes[i] == b'+' {
-            out.push(' ');
-        } else {
-            out.push(bytes[i] as char);
-        }
-        i += 1;
-    }
-    out
 }
 
 

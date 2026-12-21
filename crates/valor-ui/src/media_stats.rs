@@ -260,6 +260,8 @@ pub fn inspect_url(raw: &str) -> UrlMeta {
     let lower_path = path_part.to_ascii_lowercase();
     let link_kind = if lower_path.contains("valor-zip/") || lower_path.ends_with(".zip") {
         "Remote ZIP".to_owned()
+    } else if lower_path.contains("valor-torrent/") || lower_path.ends_with(".torrent") {
+        "Torrent stream".to_owned()
     } else if lower_path.ends_with(".m3u8") {
         "HLS stream".to_owned()
     } else if lower_path.ends_with(".mpd") {

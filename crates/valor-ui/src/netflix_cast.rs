@@ -139,6 +139,16 @@ pub(super) fn surface(ui: &Ui, r: Rect, t: &ShellTokens, cinema: bool) {
     );
 }
 
+fn media_title(state: &ShellState) -> String {
+    let title = state
+        .cast_target_path
+        .as_ref()
+        .and_then(|path| path.file_stem())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| state.cast_snapshot.media_title.clone());
+    display_title(&title)
+}
+
 pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live: bool, player: bool) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::hover());
     let p = ui.painter();
@@ -172,13 +182,7 @@ pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live:
         font_outfit_semibold(22.),
         t.text_primary,
     );
-    let title = state
-        .cast_target_path
-        .as_ref()
-        .and_then(|path| path.file_stem())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| state.cast_snapshot.media_title.clone());
-    let title = display_title(&title);
+    let title = media_title(state);
     let subtitle = if title.is_empty() {
         "Choose a device on your network"
     } else {
@@ -400,6 +404,125 @@ fn netflix_cast_states() {
         }
     }
 }
+fn cinema_select<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    name: &str,
+    text: &str,
+    value: &mut T,
+    items: &[(T, &str)],
+    t: &ShellTokens,
+) {
+    ui.label(
+        RichText::new(name)
+            .font(FontId::proportional(13.))
+            .color(t.text_secondary),
+    );
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}, {text}"))
+    });
+    let popup = egui::Popup::from_toggle_button_response(&response);
+    let expanded = popup.is_open();
+    let hot = expanded || response.hovered() || response.has_focus();
+    let painter = ui.painter();
+    painter.rect_filled(
+        r,
+        0,
+        if hot {
+            t.hover_fill
+        } else {
+            Color32::from_gray(48)
+        },
+    );
+    let selected = layout_single_line_ellipsis(
+        ui.ctx(),
+        text,
+        FontId::proportional(15.),
+        t.text_primary,
+        (r.width() - 40.).max(1.),
+    );
+    painter.galley(
+        r.left_center() + vec2(10., -selected.size().y / 2.),
+        selected,
+        t.text_primary,
+    );
+    let c = r.right_center() - vec2(16., 0.);
+    let dy = if expanded { -2.5 } else { 2.5 };
+    painter.add(egui::Shape::line(
+        vec![c + vec2(-5., -dy), c + vec2(0., dy), c + vec2(5., -dy)],
+        Stroke::new(1.6, t.text_primary),
+    ));
+    popup
+        .frame(egui::Frame::new().fill(Color32::from_gray(37)))
+        .gap(2.)
+        .width(r.width())
+        .show(|ui| {
+            ui.set_width(r.width());
+            ui.spacing_mut().item_spacing.y = 0.;
+            egui::ScrollArea::vertical()
+                .max_height(288.)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (key, label) in items {
+                        let checked = key == value;
+                        let (row, hit) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+                        let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
+                        hit.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::RadioButton,
+                                true,
+                                checked,
+                                *label,
+                            )
+                        });
+                        let p = ui.painter();
+                        let hot = hit.hovered() || hit.has_focus();
+                        if hot {
+                            p.rect_filled(row, 0, t.hover_fill);
+                        }
+                        if checked {
+                            p.rect_filled(
+                                Rect::from_min_size(row.min, vec2(3., row.height())),
+                                0,
+                                t.accent,
+                            );
+                            draw_icon(
+                                p,
+                                row.left_center() + vec2(17., 0.),
+                                16.,
+                                1.6,
+                                t.text_primary,
+                                CinemaIcon::Check,
+                            );
+                        }
+                        let color = if hot || checked {
+                            t.text_primary
+                        } else {
+                            t.text_secondary
+                        };
+                        let line = layout_single_line_ellipsis(
+                            ui.ctx(),
+                            label,
+                            FontId::proportional(15.),
+                            color,
+                            (row.width() - 40.).max(1.),
+                        );
+                        p.galley(
+                            row.left_center() + vec2(31., -line.size().y / 2.),
+                            line,
+                            color,
+                        );
+                        if hit.clicked() {
+                            value.clone_from(key);
+                            ui.close();
+                        }
+                    }
+                });
+        });
+}
+
 fn select<T: PartialEq + Clone>(
     ui: &mut Ui,
     name: &str,
@@ -411,6 +534,9 @@ fn select<T: PartialEq + Clone>(
         .iter()
         .find(|(k, _)| k == value)
         .map_or("Auto", |(_, s)| *s);
+    if t.skin.id == "netflix" {
+        return cinema_select(ui, name, text, value, items, t);
+    }
     ui.label(
         RichText::new(name)
             .font(font_outfit_medium(12.))
@@ -438,7 +564,20 @@ fn setting_switch(ui: &mut Ui, name: &str, on: &mut bool, t: &ShellTokens) {
         resp.mark_changed();
     }
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *on, name));
-    resp.on_hover_cursor(CursorIcon::PointingHand);
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if t.skin.id == "netflix" {
+        let p = ui.painter();
+        if resp.hovered() || resp.has_focus() {
+            p.rect_filled(r, 0, t.hover_fill);
+        }
+        if *on {
+            p.rect_filled(Rect::from_min_size(r.min, vec2(3., r.height())), 0, t.accent);
+            draw_icon(p, r.left_center() + vec2(17., 0.), 16., 1.6, t.text_primary, CinemaIcon::Check);
+        }
+        p.text(r.left_center() + vec2(31., 0.), Align2::LEFT_CENTER, name,
+            FontId::proportional(14.), if *on { t.text_primary } else { t.text_secondary });
+        return;
+    }
     let center = pos2(r.right() - 17., r.center().y);
     let color = if *on { t.accent } else { t.control_track };
     ui.painter()
@@ -659,4 +798,175 @@ pub(super) fn controls(
         actions.push(CastUiAction::ContinueHere);
         ui.close();
     }
+}
+
+use crate::skins::cinema::{
+    icons::{draw_icon, CinemaIcon},
+    panels::accessible_button,
+    tokens::CinemaTokens,
+};
+use egui::FontId;
+
+pub(super) fn player_header(ui: &mut Ui, state: &mut ShellState, tk: &CinemaTokens, live: bool) {
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::hover());
+    let close = Rect::from_center_size(r.right_top() + vec2(-10., 12.), vec2(32., 32.));
+    if accessible_button(
+        ui,
+        close,
+        Id::unique("player_cast_close"),
+        "Close casting",
+        tk,
+    )
+    .clicked()
+    {
+        state.cast_modal_open = false;
+    }
+    draw_icon(
+        ui.painter(),
+        close.center(),
+        tk.px(24.).clamp(16., 24.),
+        2.,
+        tk.text_secondary,
+        CinemaIcon::Close,
+    );
+    let scan = Rect::from_center_size(close.center() - vec2(66., 0.), vec2(90., 32.));
+    let scanning = state.cast_snapshot.scanning;
+    let resp = accessible_button(ui, scan, Id::unique("player_cast_rescan"), "Rescan", tk);
+    if resp.clicked() && !scanning {
+        state.cast_actions.push(CastUiAction::Rescan);
+    }
+    let p = ui.painter();
+    p.text(
+        scan.center(),
+        Align2::CENTER_CENTER,
+        if scanning { "Scanning…" } else { "Rescan" },
+        FontId::proportional(16.),
+        if resp.hovered() {
+            tk.text_primary
+        } else {
+            tk.text_secondary
+        },
+    );
+    let title = if live {
+        "Casting now"
+    } else if r.width() < 330. {
+        "Cast"
+    } else {
+        "Cast to device"
+    };
+    p.text(
+        r.left_top() + vec2(0., 12.),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(tk.px(34.).clamp(20., 29.)),
+        tk.text_primary,
+    );
+    let line = layout_single_line_ellipsis(
+        ui.ctx(),
+        &media_title(state),
+        FontId::proportional(15.),
+        tk.text_secondary,
+        r.width(),
+    );
+    p.galley(r.left_top() + vec2(0., 34.), line, tk.text_secondary);
+}
+
+pub(super) fn player_device(
+    ui: &Ui,
+    row: &egui::Response,
+    dev: &valor_cast::CastDevice,
+    connected: bool,
+    tk: &CinemaTokens,
+) {
+    let r = row.rect;
+    let p = ui.painter();
+    let active = row.hovered() || row.has_focus();
+    if active {
+        p.rect_filled(r, tk.panel_radius, tk.hover_bg);
+    }
+    if connected {
+        p.rect_filled(
+            Rect::from_min_size(r.min, vec2(3., r.height())),
+            tk.panel_radius,
+            tk.accent,
+        );
+        draw_icon(
+            p,
+            r.left_center() + vec2(22., 0.),
+            20.,
+            2.,
+            tk.text_primary,
+            CinemaIcon::Check,
+        );
+    }
+    let detail = format!("{}  ·  {}", dev.protocol.label(), dev.ip);
+    let fg = if active || connected {
+        tk.text_primary
+    } else {
+        tk.text_secondary
+    };
+    let reserve = if connected && r.width() >= 360. {
+        p.text(
+            r.right_center() - vec2(12., 0.),
+            Align2::RIGHT_CENTER,
+            "Disconnect",
+            FontId::proportional(15.),
+            fg,
+        );
+        100.
+    } else {
+        0.
+    };
+    for (text, y, size, color) in [
+        (&dev.name, -24., tk.px(26.).clamp(17., 23.), fg),
+        (&detail, 5., 14., tk.text_secondary),
+    ] {
+        let line = layout_single_line_ellipsis(
+            ui.ctx(),
+            text,
+            FontId::proportional(size),
+            color,
+            (r.width() - 52. - reserve).max(1.),
+        );
+        p.galley(r.left_center() + vec2(40., y), line, color);
+    }
+}
+
+#[test]
+fn cinema_resolution_list_selects_full_width_rows() {
+    let ctx = egui::Context::default();
+    let tokens = ShellTokens::from_skin_id("netflix");
+    let mut quality = 0;
+    let mut frame = |events| {
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(580., 480.))),
+            events, ..Default::default()
+        }, |ui| {
+            ui.set_width(240.);
+            select(ui, "Resolution", &mut quality, &[(0, "Original"), (2160, "4K"), (1080, "1080p")], &tokens);
+        });
+        out.textures_delta.clear();
+        out.shapes
+    };
+    let click = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+    }];
+    let field = pos2(90., 35.);
+    frame(vec![]);
+    frame(click(field, true));
+    frame(click(field, false));
+    frame(vec![]);
+    for _ in 0..12 { frame(vec![]); }
+    let shapes = frame(vec![]);
+    assert!(shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Rect(r)
+        if r.fill == tokens.accent && r.rect.size() == vec2(3., 36.))));
+    let row = shapes.iter().find_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.text() == "1080p" =>
+            Some(pos2(218., text.pos.y + text.galley.size().y / 2.)),
+        _ => None,
+    }).unwrap();
+    frame(click(row, true));
+    frame(click(row, false));
+    assert_eq!(quality, 1080);
+    assert!(!egui::Popup::is_any_open(&ctx));
 }

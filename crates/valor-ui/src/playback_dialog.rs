@@ -198,6 +198,98 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool,
     choice
 }
 
+pub enum LeaveChoice {
+    Stay,
+    Leave,
+}
+
+/// Netflix-style warning shown when the user tries to leave or close a
+/// sequential-only remote stream that cannot resume from a byte-range offset.
+pub fn confirm_sequential_leave(ctx: &Context, netflix: bool, quitting: bool) -> Option<LeaveChoice> {
+    let title = "This link doesn’t support resume";
+    let body = if quitting {
+        "This URL streams sequentially and can’t pause or resume from the server. If you close Valor and reopen after the cache expires, it will download from the start again."
+    } else {
+        "This URL streams sequentially and can’t pause or resume from the server. If you leave and reopen after the cache expires, it will download from the start again."
+    };
+    let leave_label = if quitting { "Close anyway" } else { "Leave anyway" };
+    let mut choice = None;
+    let backdrop = if netflix { Color32::from_black_alpha(232) } else { Color32::from_black_alpha(180) };
+    let frame = if netflix {
+        Frame::NONE
+    } else {
+        Frame::new()
+            .fill(Color32::from_rgb(24, 24, 30))
+            .corner_radius(18)
+            .stroke(Stroke::new(1., Color32::from_gray(62)))
+            .inner_margin(24)
+    };
+    let modal = Modal::new(Id::unique("valor_sequential_leave_warn"))
+        .backdrop_color(backdrop)
+        .frame(frame)
+        .show(ctx, |ui| {
+            let width = (ctx.content_rect().width() - 48.).clamp(200., 460.);
+            ui.set_width(width);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing = vec2(12., 12.);
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(46.), Sense::hover());
+                let c = r.center();
+                let accent = if netflix {
+                    Color32::from_rgb(229, 9, 20)
+                } else {
+                    Color32::from_rgb(250, 154, 82)
+                };
+                ui.painter().circle_stroke(c, 20., Stroke::new(2.5, accent));
+                ui.painter()
+                    .line_segment([c - vec2(0., 9.), c + vec2(0., 2.)], Stroke::new(3., accent));
+                ui.painter().circle_filled(c + vec2(0., 9.), 2., accent);
+                ui.label(
+                    RichText::new(title)
+                        .size(26.)
+                        .strong()
+                        .color(Color32::WHITE),
+                );
+                ui.label(RichText::new(body).size(15.).color(Color32::from_gray(202)));
+                ui.add_space(6.);
+                let stay = Button::new(
+                    RichText::new("Stay")
+                        .strong()
+                        .size(15.)
+                        .color(Color32::BLACK),
+                )
+                .stroke(Stroke::NONE)
+                .fill(Color32::WHITE)
+                .corner_radius(20)
+                .min_size(vec2(160., 40.));
+                if ui
+                    .add(stay)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    choice = Some(LeaveChoice::Stay);
+                }
+                let leave = Button::new(
+                    RichText::new(leave_label)
+                        .size(14.)
+                        .color(Color32::from_gray(225)),
+                )
+                .frame(false)
+                .min_size(vec2(130., 30.));
+                if ui
+                    .add(leave)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    choice = Some(LeaveChoice::Leave);
+                }
+            });
+        });
+    if modal.should_close() && choice.is_none() {
+        choice = Some(LeaveChoice::Stay);
+    }
+    choice
+}
+
 fn cinema_error(ctx: &Context, code: &str, title: &str, help: &str, retry: bool, mut browser: Option<&mut dyn FnMut()>) -> Option<Choice> {
     let mut choice = None;
     let modal = Modal::new(Id::unique("cinema_playback_error"))
@@ -271,6 +363,32 @@ fn cinema_error(ctx: &Context, code: &str, title: &str, help: &str, retry: bool,
         choice = Some(Choice::Back);
     }
     choice
+}
+
+#[test]
+fn sequential_leave_warning_shows_stay_and_leave_labels() {
+    for quitting in [false, true] {
+        let ctx = Context::default();
+        let expected = if quitting { "Close anyway" } else { "Leave anyway" };
+        for frame in 0..3 {
+            let mut out = ctx.run_ui(RawInput::default(), |ui| {
+                assert!(confirm_sequential_leave(ui.ctx(), true, quitting).is_none());
+            });
+            out.textures_delta.clear();
+            let shown = |label: &str| {
+                out.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+            };
+            if shown("This link doesn’t support resume") {
+                assert!(shown("Stay") && shown(expected));
+                break;
+            }
+            if frame == 2 {
+                panic!("missing sequential leave warning");
+            }
+        }
+    }
 }
 
 #[test]
