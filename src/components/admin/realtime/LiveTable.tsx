@@ -162,18 +162,8 @@ export function LiveTable<T extends Record<string, any>>({
         gap: 'var(--space-2, 8px)'
       }}>
         {/* Search Input */}
-        <div style={{
-          display: 'flex',
-          alignItems: 'center',
-          gap: '8px',
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-sm, 8px)',
-          padding: '6px 12px',
-          flex: '1 1 240px',
-          maxWidth: '400px'
-        }}>
-          <Search size={15} color="var(--text-3, #8F99AA)" />
+        <div className="va-panel" style={{display: 'flex', alignItems: 'center', gap: '8px', padding: '6px 12px', flex: '1 1 240px', maxWidth: '400px'}}>
+          <Search size={15} color="var(--text-3)" />
           <input
             type="text"
             placeholder={searchPlaceholder}
@@ -183,15 +173,15 @@ export function LiveTable<T extends Record<string, any>>({
               background: 'transparent',
               border: 'none',
               outline: 'none',
-              color: 'var(--text-1, #E4E8EE)',
+              color: 'var(--text-1)',
               fontSize: '0.82rem',
               width: '100%'
             }}
           />
           {searchTerm && (
-            <button
+            <button aria-label="Close" title="Close"
               onClick={() => setSearchTerm('')}
-              style={{ background: 'transparent', border: 'none', color: 'var(--text-3, #8F99AA)', cursor: 'pointer' }}
+              style={{ background: 'transparent', border: 'none', color: 'var(--text-3)', cursor: 'pointer' }}
             >
               <X size={14} />
             </button>
@@ -202,23 +192,10 @@ export function LiveTable<T extends Record<string, any>>({
         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
           {/* Buffered Events Pill */}
           {bufferedCount > 0 && (
-            <button
+            <button data-variant="primary"
               onClick={onApplyBuffer}
               title="Click to apply buffered live updates"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                background: 'var(--accent, #8CA9EE)',
-                color: 'var(--on-accent, #0C1424)',
-                border: 'none',
-                padding: '5px 12px',
-                borderRadius: '999px',
-                fontSize: '0.78rem',
-                fontWeight: 700,
-                cursor: 'pointer',
-                boxShadow: '0 0 12px rgba(140, 169, 238, 0.4)'
-              }}
+              className="va-btn"
             >
               <span>⚡ {bufferedCount} new events — Apply now</span>
             </button>
@@ -233,11 +210,11 @@ export function LiveTable<T extends Record<string, any>>({
                 display: 'inline-flex',
                 alignItems: 'center',
                 gap: '6px',
-                background: isPaused ? 'rgba(227, 189, 122, 0.15)' : 'var(--surface-2, #1B212A)',
-                color: isPaused ? 'var(--warning, #E3BD7A)' : 'var(--text-2, #A9B2C0)',
-                border: `1px solid ${isPaused ? 'var(--warning, #E3BD7A)' : 'var(--border, #262D39)'}`,
+                background: isPaused ? 'rgba(227, 189, 122, 0.15)' : 'var(--surface-2)',
+                color: isPaused ? 'var(--warning)' : 'var(--text-2)',
+                border: `1px solid ${isPaused ? 'var(--warning)' : 'var(--border)'}`,
                 padding: '6px 12px',
-                borderRadius: 'var(--radius-sm, 8px)',
+                borderRadius: 'var(--radius-sm)',
                 fontSize: '0.78rem',
                 fontWeight: 600,
                 cursor: 'pointer'
@@ -249,42 +226,20 @@ export function LiveTable<T extends Record<string, any>>({
           )}
 
           {/* Column Visibility Picker Toggle */}
-          <button
+          <button data-variant="outline"
             onClick={() => setShowColPicker(prev => !prev)}
             title="Toggle column visibility"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              background: 'var(--surface-2, #1B212A)',
-              color: 'var(--text-2, #A9B2C0)',
-              border: '1px solid var(--border, #262D39)',
-              padding: '6px 10px',
-              borderRadius: 'var(--radius-sm, 8px)',
-              fontSize: '0.78rem',
-              cursor: 'pointer'
-            }}
+            className="va-btn"
           >
             <SlidersHorizontal size={14} />
             <span>Columns</span>
           </button>
 
           {/* CSV Export */}
-          <button
+          <button data-variant="outline"
             onClick={handleExportCsv}
             title="Export filtered table to CSV"
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              background: 'var(--surface-2, #1B212A)',
-              color: 'var(--text-2, #A9B2C0)',
-              border: '1px solid var(--border, #262D39)',
-              padding: '6px 10px',
-              borderRadius: 'var(--radius-sm, 8px)',
-              fontSize: '0.78rem',
-              cursor: 'pointer'
-            }}
+            className="va-btn"
           >
             <Download size={14} />
             <span>Export</span>
@@ -299,12 +254,12 @@ export function LiveTable<T extends Record<string, any>>({
           flexWrap: 'wrap',
           gap: '8px',
           padding: '10px 14px',
-          background: 'var(--surface-2, #1B212A)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-sm, 8px)',
+          background: 'var(--surface-2)',
+          border: '1px solid var(--border)',
+          borderRadius: 'var(--radius-sm)',
           fontSize: '0.76rem'
         }}>
-          <span style={{ color: 'var(--text-3, #8F99AA)', fontWeight: 600, alignSelf: 'center', marginRight: '6px' }}>
+          <span style={{ color: 'var(--text-3)', fontWeight: 600, alignSelf: 'center', marginRight: '6px' }}>
             Toggle Columns:
           </span>
           {columns.map(col => {
@@ -317,9 +272,9 @@ export function LiveTable<T extends Record<string, any>>({
                   display: 'inline-flex',
                   alignItems: 'center',
                   gap: '4px',
-                  background: isVis ? 'var(--accent-soft, rgba(140, 169, 238, 0.14))' : 'transparent',
-                  color: isVis ? 'var(--accent, #8CA9EE)' : 'var(--text-3, #8F99AA)',
-                  border: `1px solid ${isVis ? 'var(--accent, #8CA9EE)' : 'var(--border, #262D39)'}`,
+                  background: isVis ? 'var(--accent-soft)' : 'transparent',
+                  color: isVis ? 'var(--accent)' : 'var(--text-3)',
+                  border: `1px solid ${isVis ? 'var(--accent)' : 'var(--border)'}`,
                   padding: '3px 8px',
                   borderRadius: '4px',
                   cursor: 'pointer'
@@ -334,22 +289,14 @@ export function LiveTable<T extends Record<string, any>>({
       )}
 
       {/* Table Container with Sticky Header */}
-      <div style={{
-        position: 'relative',
-        overflowX: 'auto',
-        overflowY: 'auto',
-        maxHeight: '640px',
-        border: '1px solid var(--border, #262D39)',
-        borderRadius: 'var(--radius-md, 12px)',
-        background: 'var(--surface-1, #151A21)'
-      }}>
+      <div className="va-panel va-flush" style={{position: 'relative', overflowX: 'auto', overflowY: 'auto', maxHeight: '640px'}}>
         <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
           <thead style={{
             position: 'sticky',
             top: 0,
             zIndex: 10,
-            background: 'var(--surface-2, #1B212A)',
-            boxShadow: '0 1px 0 var(--border, #262D39)'
+            background: 'var(--surface-2)',
+            boxShadow: '0 1px 0 var(--border)'
           }}>
             <tr>
               {columns.filter(c => visibleColumns[c.key] !== false).map(col => (
@@ -357,7 +304,7 @@ export function LiveTable<T extends Record<string, any>>({
                   key={col.key}
                   style={{
                     padding: '10px 14px',
-                    color: 'var(--text-2, #A9B2C0)',
+                    color: 'var(--text-2)',
                     fontWeight: 600,
                     width: col.width || 'auto',
                     userSelect: 'none',
@@ -368,7 +315,7 @@ export function LiveTable<T extends Record<string, any>>({
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <span>{col.header}</span>
                     {col.sortable !== false && (
-                      <span style={{ color: sortKey === col.key ? 'var(--accent, #8CA9EE)' : 'var(--text-3, #8F99AA)' }}>
+                      <span style={{ color: sortKey === col.key ? 'var(--accent)' : 'var(--text-3)' }}>
                         {sortKey === col.key ? (
                           sortDirection === 'asc' ? <ArrowUp size={13} /> : <ArrowDown size={13} />
                         ) : (
@@ -390,7 +337,7 @@ export function LiveTable<T extends Record<string, any>>({
                   style={{
                     padding: '36px 14px',
                     textAlign: 'center',
-                    color: 'var(--text-3, #8F99AA)'
+                    color: 'var(--text-3)'
                   }}
                 >
                   {emptyMessage}
@@ -408,11 +355,11 @@ export function LiveTable<T extends Record<string, any>>({
                       if (renderRowDetail) setSelectedRow(row);
                     }}
                     style={{
-                      borderBottom: '1px solid var(--border, #262D39)',
+                      borderBottom: '1px solid var(--border)',
                       cursor: (onRowClick || renderRowDetail) ? 'pointer' : 'default',
                       transition: 'background-color 1.2s ease',
                       backgroundColor: isRecentlyAdded
-                        ? 'var(--accent-soft, rgba(140, 169, 238, 0.22))'
+                        ? 'var(--accent-soft)'
                         : 'transparent'
                     }}
                   >
@@ -421,7 +368,7 @@ export function LiveTable<T extends Record<string, any>>({
                         key={col.key}
                         style={{
                           padding: '10px 14px',
-                          color: 'var(--text-1, #E4E8EE)',
+                          color: 'var(--text-1)',
                           whiteSpace: 'nowrap',
                           maxWidth: '280px',
                           overflow: 'hidden',
@@ -433,7 +380,7 @@ export function LiveTable<T extends Record<string, any>>({
                     ))}
                     {renderRowDetail && (
                       <td style={{ padding: '10px 14px', textAlign: 'right' }}>
-                        <ChevronRight size={15} color="var(--text-3, #8F99AA)" />
+                        <ChevronRight size={15} color="var(--text-3)" />
                       </td>
                     )}
                   </tr>
@@ -450,23 +397,14 @@ export function LiveTable<T extends Record<string, any>>({
         alignItems: 'center',
         justifyContent: 'space-between',
         fontSize: '0.78rem',
-        color: 'var(--text-3, #8F99AA)',
+        color: 'var(--text-3)',
         padding: '0 4px'
       }}>
         <span>Showing {processedData.length} of {data.length} records in memory</span>
         {hasMore && onLoadMore && (
-          <button
+          <button data-variant="outline"
             onClick={onLoadMore}
-            style={{
-              background: 'var(--surface-2, #1B212A)',
-              color: 'var(--accent, #8CA9EE)',
-              border: '1px solid var(--border, #262D39)',
-              borderRadius: 'var(--radius-sm, 6px)',
-              padding: '4px 12px',
-              fontSize: '0.78rem',
-              fontWeight: 600,
-              cursor: 'pointer'
-            }}
+            className="va-btn"
           >
             Load older from database
           </button>
@@ -482,9 +420,9 @@ export function LiveTable<T extends Record<string, any>>({
           bottom: 0,
           width: '520px',
           maxWidth: '90vw',
-          backgroundColor: 'var(--surface-1, #151A21)',
-          borderLeft: '1px solid var(--border, #262D39)',
-          boxShadow: '-8px 0 32px rgba(0, 0, 0, 0.5)',
+          backgroundColor: 'var(--surface-1)',
+          borderLeft: '1px solid var(--border)',
+          boxShadow: 'var(--shadow)',
           zIndex: 999,
           display: 'flex',
           flexDirection: 'column',
@@ -496,15 +434,15 @@ export function LiveTable<T extends Record<string, any>>({
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '16px 20px',
-            borderBottom: '1px solid var(--border, #262D39)',
-            background: 'var(--surface-2, #1B212A)'
+            borderBottom: '1px solid var(--border)',
+            background: 'var(--surface-2)'
           }}>
-            <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+            <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
               Record Details
             </h3>
-            <button
+            <button aria-label="Close" title="Close"
               onClick={() => setSelectedRow(null)}
-              style={{ background: 'transparent', border: 'none', color: 'var(--text-2, #A9B2C0)', cursor: 'pointer' }}
+              style={{ background: 'transparent', border: 'none', color: 'var(--text-2)', cursor: 'pointer' }}
             >
               <X size={18} />
             </button>

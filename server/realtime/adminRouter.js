@@ -1,3 +1,15 @@
+// Development uses the local profile login, with its own cookie namespace.
+function getSession(store, token) {
+  const account = store.devProfiles?.get(token);
+  if (account && account.expiresAt > Date.now()) return account;
+  if (account) store.devProfiles.delete(token);
+  return null;
+}
+import { parseUserAgent } from '../../analyticsTracker.js';
+import { lookupIpIntelligence } from '../../geoLookup.js';
+import { audience, validateProxy } from './audience.js';
+import crypto from 'node:crypto';
+import { readInfra } from './infrastructure.js';
 import { globalEventBus } from './eventBus.js';
 import { inboundWebhooksManager } from './inboundWebhooks.js';
 import { outboundWebhookManager } from './outboundWebhooks.js';
@@ -12,8 +24,7 @@ import { generateDemoEventBatch } from './seedDemoEvents.js';
  */
 export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, cleanClientIp, getJsonBody, isValidAdminToken, dataStore) {
   // Wire DataStore references once
-  if (dataStore) {
-    outboundWebhookManager.setDataStore(dataStore);
+  if (dataStore && analyticsAndAdminManager.dataStore !== dataStore) {
     securityManager.setDataStore(dataStore);
     auditLogger.setDataStore(dataStore);
     analyticsAndAdminManager.setDataStore(dataStore);
@@ -24,8 +35,14 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
   // -------------------------------------------------------------
   if ((pathname === '/api/webhooks/inbound' || pathname === '/api/admin/webhooks/inbound') && req.method === 'POST') {
     let rawBody = '';
-    req.on('data', chunk => { rawBody += chunk; });
+    req.setEncoding('utf8');
+    req.on('data', chunk => {
+      if (res.writableEnded) return;
+      rawBody += chunk;
+      if (rawBody.length > 1048576) { res.writeHead(413); res.end(); }
+    });
     req.on('end', async () => {
+      if (res.writableEnded) return;
       try {
         const result = await inboundWebhooksManager.handleWebhookRequest(rawBody, req.headers, cleanClientIp);
         res.statusCode = result.status;
@@ -50,11 +67,47 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
     // Parse cookie
     let tokenFromCookie = '';
     const cookieHeader = req.headers['cookie'] || '';
-    const match = cookieHeader.match(/valor_admin_token=([^;]+)/);
+    const match = cookieHeader.match(/valor_dev_admin_token=([^;]+)/);
     if (match) tokenFromCookie = decodeURIComponent(match[1]);
 
     return tokenFromHeader || tokenFromAuth || tokenFromCookie || tokenFromQuery;
   };
+
+  if (pathname === '/api/system/notices' && ['GET','POST'].includes(req.method)) {
+    const { enabled, message, estimatedEndTime } = analyticsAndAdminManager.getMaintenanceConfig();
+    const now = Date.now();
+    let account = await getSession(dataStore, req.headers.cookie?.match(/(?:^|;\s*)valor_dev_(?:profile|session)=([^;]+)/)?.[1]);
+    let action;
+    if (req.method === 'POST') {
+      const player = await getJsonBody(req);
+      if (account && player?.profileId !== undefined && player.profileId !== account.userId) account=null;
+      if (/^[a-f0-9]{32}$/.test(player?.id)) {
+        const sessionId = crypto.createHash('sha256').update(player.id).digest('hex');
+        const geo = player.active ? await lookupIpIntelligence(cleanClientIp, dataStore.proxyConfig.location) : {};
+        const previous = analyticsAndAdminManager.playbackSessions.get(sessionId);
+        action = analyticsAndAdminManager.updateViewer(sessionId, account, player, {
+          ...parseUserAgent(req.headers['user-agent']), deviceId:req.viewer?.deviceId, ip:cleanClientIp,
+          country:geo.country, city:geo.city, countryCode:geo.countryCode
+        });
+        const current=analyticsAndAdminManager.playbackSessions.get(sessionId);
+        if (current?.deviceId && !action?.ended && (!previous ||
+            ['deviceId','ip','title','userId'].some(k=>previous[k]!==current[k]))) {
+          dataStore.sqliteDb.prepare(`INSERT INTO admin_media_access
+            (device_id,ip,user_id,profile_name,title,accessed_at) VALUES(?,?,?,?,?,?)`)
+            .run(current.deviceId,current.ip,current.userId,current.profileName,current.title,Date.now());
+        }
+      }
+    }
+    const audienceType = account ? 'logged_in':'guests';
+    const announcements = analyticsAndAdminManager.getAnnouncements()
+      .filter(a => !a.audience || a.audience === 'all' || a.audience === audienceType)
+      .filter(a => a.enabled && (!a.startsAt || Date.parse(a.startsAt) <= now)
+        && (!a.expiresAt || Date.parse(a.expiresAt) > now))
+      .map(({ id, title, message, audience, dismissible }) => ({ id, title, message, audience, dismissible }));
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.end(JSON.stringify({ action, audienceType, maintenance: { enabled, estimatedEndTime, message: enabled ? message : '' }, announcements }));
+    return true;
+  }
 
   // Public embed providers configuration lookup
   if (pathname === '/api/system/embed-providers' && req.method === 'GET') {
@@ -91,8 +144,7 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
       'Connection': 'keep-alive',
-      'X-Accel-Buffering': 'no',
-      'Access-Control-Allow-Origin': req.headers.origin || `http://${req.headers.host || '127.0.0.1'}`
+      'X-Accel-Buffering': 'no'
     });
 
     const clientId = `sub_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
@@ -139,28 +191,102 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
     }
 
     // -----------------------------------------------------------
+    if (pathname === '/api/admin/viewers' && ['GET','POST'].includes(req.method)) {
+      if (req.method === 'POST') {
+        const {limit} = await getJsonBody(req);
+        if (![1,2,4,999].includes(limit)) {
+          res.writeHead(400); res.end(JSON.stringify({error:'Invalid stream limit'})); return true;
+        }
+        analyticsAndAdminManager.streamLimit = limit;
+        analyticsAndAdminManager.saveSettings();
+        auditLogger.logAction({actor:'admin',action:'UPDATE_STREAM_LIMIT',subjectType:'system',subjectId:'streams',newValues:{limit},ip:cleanClientIp});
+      }
+      res.writeHead(200,{'Content-Type':'application/json'});
+      res.end(JSON.stringify({limit:analyticsAndAdminManager.streamLimit, viewers:analyticsAndAdminManager.getOpenSessions(),
+        playback:analyticsAndAdminManager.getPlaybackQualityMetrics()}));
+      return true;
+    }
+    if (pathname === '/api/admin/traffic-comparison' && req.method === 'GET') {
+      const today = new Date().toISOString().slice(0,10);
+      const yesterday = new Date(Date.now()-86400000).toISOString().slice(0,10);
+      const rows = dataStore.isPgConnected ? (await dataStore.pgPool.query(`
+        SELECT to_char(created_at AT TIME ZONE 'UTC','YYYY-MM-DD') AS day, count(*) AS requests,
+          percentile_disc(0.95) WITHIN GROUP (ORDER BY latency_ms) AS latency,
+          count(*) FILTER (WHERE status_code >= 400) AS errors
+        FROM analytics_traffic_logs WHERE created_at >= $1 GROUP BY 1`,[yesterday+'T00:00:00Z'])).rows
+        : dataStore.sqliteDb.prepare(`WITH ranked AS (
+          SELECT date(created_at) AS day, latency_ms, status_code,
+            row_number() OVER (PARTITION BY date(created_at) ORDER BY latency_ms) AS idx,
+            count(*) OVER (PARTITION BY date(created_at)) AS n
+          FROM analytics_traffic_logs WHERE created_at >= ?)
+          SELECT day, count(*) AS requests, min(CASE WHEN idx>=0.95*n THEN latency_ms END) AS latency,
+            sum(status_code>=400) AS errors FROM ranked GROUP BY day`).all(yesterday);
+      const result = [['requests','Requests'],['latency','P95 latency (ms)'],['errors','HTTP errors']].map(([key,label])=>({
+        label, today:Number(rows.find(r=>r.day===today)?.[key] || 0), yesterday:Number(rows.find(r=>r.day===yesterday)?.[key] || 0)
+      }));
+      res.writeHead(200,{'Content-Type':'application/json'}); res.end(JSON.stringify(result)); return true;
+    }
+    if (pathname === '/api/admin/audience' && req.method === 'GET') {
+      try {
+        const hours = [24,168,720].includes(+parsedUrl.searchParams.get('hours')) ? +parsedUrl.searchParams.get('hours') : 24;
+        const summary = await audience(dataStore, hours);
+        res.writeHead(200, { 'Content-Type':'application/json' });
+        res.end(JSON.stringify({ ...summary, proxy: dataStore.proxyConfig, clientIp: cleanClientIp }));
+      } catch (err) { res.writeHead(500); res.end(JSON.stringify({error:'Audience data unavailable'})); }
+      return true;
+    }
+    if (pathname === '/api/admin/system/proxy' && req.method === 'POST') {
+      const previous = analyticsAndAdminManager.proxyConfig;
+      try {
+        const config = validateProxy(await getJsonBody(req));
+        analyticsAndAdminManager.proxyConfig = config;
+        analyticsAndAdminManager.saveSettings();
+        dataStore.proxyConfig = config;
+        auditLogger.logAction({ actor:'admin', action:'UPDATE_PROXY', subjectType:'system', subjectId:'proxy', newValues:config, ip:cleanClientIp });
+        res.writeHead(200, { 'Content-Type':'application/json' });
+        res.end(JSON.stringify({config}));
+      } catch (err) {
+        analyticsAndAdminManager.proxyConfig = previous;
+        res.writeHead(400); res.end(JSON.stringify({error:err.message}));
+      }
+      return true;
+    }
+    if (pathname === '/api/admin/infra' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      const infra = await readInfra(dataStore);
+      const failures = ['postgres', 'redis'].filter(name => infra[name].status !== 'healthy');
+      if (failures.length) alertEngine.evaluateCondition('infra_down', {
+        message: 'Unhealthy services: ' + failures.join(', '), data: { failures }
+      });
+      res.end(JSON.stringify(infra));
+      return true;
+    }
+    if (pathname === '/api/admin/inbound-test' && req.method === 'POST') {
+      const timestamp = String(Date.now());
+      const raw = JSON.stringify({ event_id: crypto.randomUUID(), event_type: 'uptime.probe',
+        data: { service: 'Admin self-test', testOnly: true } });
+      const secret = process.env.INBOUND_WEBHOOK_SECRET;
+      const result = await inboundWebhooksManager.handleWebhookRequest(raw, {
+        'x-valor-timestamp': timestamp,
+        'x-valor-signature': secret && crypto.createHmac('sha256', secret).update(timestamp + '.' + raw).digest('hex')
+      }, cleanClientIp);
+      res.writeHead(result.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(result.body));
+      return true;
+    }
     // 3. ONE-SHOT SNAPSHOT ENDPOINT (/api/admin/snapshot)
     // -----------------------------------------------------------
     if (pathname === '/api/admin/snapshot' && req.method === 'GET') {
       try {
-        const [overview, devicesData, trafficLogs] = await Promise.all([
+        const compact = parsedUrl.searchParams.get('compact') === '1';
+        const [overview, devicesData, trafficLogs] = compact ? [{}, {}, []] : await Promise.all([
           dataStore.getAdminOverview().catch(() => ({})),
-          dataStore.getVisitorDevices({ limit: 50, adminIp: cleanClientIp }).catch(() => ({ devices: [] })),
+          dataStore.getVisitorDevices({ adminDeviceId:req.viewer?.deviceId, limit: 50, adminIp: cleanClientIp }).catch(() => ({ devices: [] })),
           dataStore.getTrafficLogs({ limit: 100 }).catch(() => [])
         ]);
 
         const adminIp = cleanClientIp;
-        const isLocalAdmin = !adminIp || ['127.0.0.1', '::1', 'localhost'].includes(adminIp);
-        const activeUsers = (overview.activeUsers || []).map(u => {
-          const userIp = (u.ip || '').replace(/^::ffff:/, '').trim();
-          const isMyDev = Boolean(
-            adminIp && (
-              userIp === adminIp ||
-              (isLocalAdmin && ['127.0.0.1', '::1', 'localhost'].includes(userIp))
-            )
-          );
-          return { ...u, isMyDevice: isMyDev };
-        });
+        const activeUsers = (overview.activeUsers || []).map(u => ({ ...u, isMyDevice: Boolean(u.deviceId && u.deviceId === req.viewer?.deviceId) }));
 
         const snapshot = {
           timestamp: Date.now(),
@@ -172,6 +298,7 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
           },
           trafficLogs: trafficLogs || [],
           devicesList: devicesData.devices || [],
+          streamLimit: analyticsAndAdminManager.streamLimit,
           openSessions: analyticsAndAdminManager.getOpenSessions(),
           webhooks: outboundWebhookManager.getEndpointsSummary(),
           webhookDeliveries: outboundWebhookManager.getRecentDeliveries(50),
@@ -185,9 +312,9 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
           auditLogs: auditLogger.getLogs({ limit: 50 }),
           playbackQuality: analyticsAndAdminManager.getPlaybackQualityMetrics(),
           contentInsights: analyticsAndAdminManager.getContentInsights(),
-          geoStats: analyticsAndAdminManager.getGeoStats(),
+          geoStats: await analyticsAndAdminManager.getGeoStats(),
           errorGroups: analyticsAndAdminManager.getErrorGroups(),
-          infra: analyticsAndAdminManager.getInfraStatus(),
+          infra: await readInfra(dataStore),
           maintenance: analyticsAndAdminManager.getMaintenanceConfig(),
           announcements: analyticsAndAdminManager.getAnnouncements(),
           dataRetention: analyticsAndAdminManager.getDataRetentionConfig()
@@ -320,6 +447,8 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
 
     if (pathname.startsWith('/api/admin/security/block-list/') && req.method === 'DELETE') {
       const id = decodeURIComponent(pathname.replace('/api/admin/security/block-list/', '').trim());
+      const entry = securityManager.blockList.get(id);
+      if (entry?.type === 'ip' && id.startsWith('blk_ip_')) await dataStore.unblockIp(entry.value);
       const success = securityManager.unblockTarget(id, 'admin', cleanClientIp);
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
@@ -351,6 +480,7 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
     }
 
     if (pathname === '/api/admin/security/sessions/sign-out-everywhere' && req.method === 'POST') {
+      await dataStore.revokeAdminSessions();
       const result = securityManager.signOutEverywhere('admin', cleanClientIp);
       res.statusCode = 200;
       res.setHeader('Content-Type', 'application/json');
@@ -365,6 +495,7 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
       const sessionId = decodeURIComponent(pathname.replace('/api/admin/sessions/', '').replace('/message', '').trim());
       const body = await getJsonBody(req);
       const result = analyticsAndAdminManager.sendMessageToSession(sessionId, body.message, 'admin');
+      if (!result.success) {res.writeHead(409);res.end(JSON.stringify(result));return true;}
       auditLogger.logAction({
         actor: 'admin',
         action: 'SEND_SESSION_MESSAGE',
@@ -531,6 +662,10 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
 
     if (pathname === '/api/admin/system/retention' && req.method === 'POST') {
       const body = await getJsonBody(req);
+      if (![body.rawLogsRetentionDays, body.aggregatesRetentionDays].every(n => Number.isInteger(n) && n > 0 && n <= 3650)
+        || typeof body.autoPruneEnabled !== 'boolean') {
+        res.writeHead(400); res.end(JSON.stringify({error:'Invalid retention period'})); return true;
+      }
       const updated = analyticsAndAdminManager.updateDataRetentionConfig(body, 'admin');
       auditLogger.logAction({
         actor: 'admin',
@@ -556,6 +691,10 @@ export async function handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, c
 
     if (pathname === '/api/admin/embed-providers' && req.method === 'POST') {
       const body = await getJsonBody(req);
+      if (!Array.isArray(body.providers) || !body.providers.some(p => p.enabled) ||
+        body.providers.some(p => !p.id || !p.name || !p.moviePattern || !p.tvPattern)) {
+        res.writeHead(400); res.end(JSON.stringify({error:'Complete the provider details and enable at least one provider.'})); return true;
+      }
       const updated = analyticsAndAdminManager.saveEmbedProviders(body.providers || body, 'admin');
       auditLogger.logAction({
         actor: 'admin',

@@ -1,3 +1,4 @@
+import { Dialog } from '../Controls';
 import React, { useState } from 'react';
 import { Wrench, Megaphone, Plus, Trash2, Clock, Check, X, ShieldAlert } from 'lucide-react';
 
@@ -23,9 +24,9 @@ interface Announcement {
 interface MaintenanceBroadcastProps {
   maintenance: MaintenanceConfig;
   announcements: Announcement[];
-  onUpdateMaintenance: (config: Partial<MaintenanceConfig>) => Promise<void>;
-  onSaveAnnouncement: (ann: Partial<Announcement>) => Promise<void>;
-  onDeleteAnnouncement: (id: string) => Promise<void>;
+  onUpdateMaintenance: (config: Partial<MaintenanceConfig>) => Promise<boolean>;
+  onSaveAnnouncement: (ann: Partial<Announcement>) => Promise<boolean>;
+  onDeleteAnnouncement: (id: string) => Promise<boolean>;
 }
 
 export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
@@ -37,7 +38,11 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
 }) => {
   const [mEnabled, setMEnabled] = useState(maintenance.enabled);
   const [mMessage, setMMessage] = useState(maintenance.message);
-  const [mEta, setMEta] = useState(maintenance.estimatedEndTime || '');
+  const [mEta, setMEta] = useState(() => {
+    if (!maintenance.estimatedEndTime) return '';
+    const date = new Date(maintenance.estimatedEndTime);
+    return new Date(date.getTime() - date.getTimezoneOffset()*60000).toISOString().slice(0,16);
+  });
   const [isSavingM, setIsSavingM] = useState(false);
 
   const [isAddAnnModalOpen, setIsAddAnnModalOpen] = useState(false);
@@ -53,7 +58,7 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
       await onUpdateMaintenance({
         enabled: mEnabled,
         message: mMessage,
-        estimatedEndTime: mEta || null
+        estimatedEndTime: mEta ? new Date(mEta).toISOString() : null
       });
     } finally {
       setIsSavingM(false);
@@ -63,7 +68,7 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
   const handleSaveNewAnnouncement = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!annTitle.trim() || !annMsg.trim()) return;
-    await onSaveAnnouncement({
+    const saved = await onSaveAnnouncement({
       title: annTitle.trim(),
       message: annMsg.trim(),
       audience: annAudience,
@@ -72,6 +77,7 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
       expiresAt: new Date(Date.now() + 7 * 86400000).toISOString(),
       enabled: true
     });
+    if (!saved) return;
     setAnnTitle('');
     setAnnMsg('');
     setIsAddAnnModalOpen(false);
@@ -80,23 +86,15 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
       {/* Maintenance Mode Panel */}
-      <div style={{
-        background: 'var(--surface-1, #151A21)',
-        border: '1px solid var(--border, #262D39)',
-        borderRadius: 'var(--radius-md, 12px)',
-        padding: '20px',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '16px'
-      }}>
+      <div className="va-panel" style={{display: 'flex', flexDirection: 'column', gap: '16px'}}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <Wrench size={20} color={mEnabled ? 'var(--warning, #E3BD7A)' : 'var(--accent, #8CA9EE)'} />
+            <Wrench size={20} color={mEnabled ? 'var(--warning)' : 'var(--accent)'} />
             <div>
-              <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+              <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
                 Platform Maintenance Mode
               </h3>
-              <span style={{ fontSize: '0.78rem', color: 'var(--text-3, #8F99AA)' }}>
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-3)' }}>
                 When active, non-admin visitors see a maintenance screen with custom message and ETA countdown.
               </span>
             </div>
@@ -107,12 +105,12 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
               type="checkbox"
               checked={mEnabled}
               onChange={e => setMEnabled(e.target.checked)}
-              style={{ width: '18px', height: '18px', accentColor: 'var(--warning, #E3BD7A)' }}
+              style={{ width: '18px', height: '18px', accentColor: 'var(--warning)' }}
             />
             <span style={{
               fontWeight: 700,
               fontSize: '0.84rem',
-              color: mEnabled ? 'var(--warning, #E3BD7A)' : 'var(--text-3, #8F99AA)'
+              color: mEnabled ? 'var(--warning)' : 'var(--text-3)'
             }}>
               {mEnabled ? 'MAINTENANCE ACTIVE' : 'Platform Online'}
             </span>
@@ -120,16 +118,16 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
         </div>
 
         <form onSubmit={handleSaveMaintenance} style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
-          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
             Maintenance Screen Message:
             <textarea
               rows={2}
               value={mMessage}
               onChange={e => setMMessage(e.target.value)}
               style={{
-                background: 'var(--surface-2, #1B212A)',
-                border: '1px solid var(--border, #262D39)',
-                color: 'var(--text-1, #E4E8EE)',
+                background: 'var(--surface-2)',
+                border: '1px solid var(--border)',
+                color: 'var(--text-1)',
                 padding: '8px 12px',
                 borderRadius: '6px',
                 fontSize: '0.84rem',
@@ -138,16 +136,16 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
             />
           </label>
 
-          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)', maxWidth: '280px' }}>
+          <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)', maxWidth: '280px' }}>
             Estimated Completion Time (Optional):
             <input
               type="datetime-local"
               value={mEta}
               onChange={e => setMEta(e.target.value)}
               style={{
-                background: 'var(--surface-2, #1B212A)',
-                border: '1px solid var(--border, #262D39)',
-                color: 'var(--text-1, #E4E8EE)',
+                background: 'var(--surface-2)',
+                border: '1px solid var(--border)',
+                color: 'var(--text-1)',
                 padding: '6px 10px',
                 borderRadius: '6px',
                 fontSize: '0.8rem'
@@ -156,19 +154,10 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
           </label>
 
           <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-            <button
+            <button data-variant="primary"
               type="submit"
               disabled={isSavingM}
-              style={{
-                background: 'var(--accent, #8CA9EE)',
-                color: 'var(--on-accent, #0C1424)',
-                border: 'none',
-                padding: '7px 18px',
-                borderRadius: '6px',
-                fontSize: '0.82rem',
-                fontWeight: 700,
-                cursor: 'pointer'
-              }}
+              className="va-btn"
             >
               {isSavingM ? 'Saving…' : 'Save Maintenance Settings'}
             </button>
@@ -177,43 +166,23 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
       </div>
 
       {/* Broadcast Announcements Panel */}
-      <div style={{
-        background: 'var(--surface-1, #151A21)',
-        border: '1px solid var(--border, #262D39)',
-        borderRadius: 'var(--radius-md, 12px)',
-        padding: '20px',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '16px'
-      }}>
+      <div className="va-panel" style={{display: 'flex', flexDirection: 'column', gap: '16px'}}>
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <Megaphone size={20} color="var(--accent, #8CA9EE)" />
+            <Megaphone size={20} color="var(--accent)" />
             <div>
-              <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+              <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
                 Announcement Banners
               </h3>
-              <span style={{ fontSize: '0.78rem', color: 'var(--text-3, #8F99AA)' }}>
+              <span style={{ fontSize: '0.78rem', color: 'var(--text-3)' }}>
                 Top-of-screen announcement banners targeted by audience with dismissal persistence rules.
               </span>
             </div>
           </div>
 
-          <button
+          <button data-variant="outline"
             onClick={() => setIsAddAnnModalOpen(true)}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              background: 'var(--surface-2, #1B212A)',
-              color: 'var(--text-1, #E4E8EE)',
-              border: '1px solid var(--border, #262D39)',
-              borderRadius: 'var(--radius-sm, 8px)',
-              padding: '6px 14px',
-              fontSize: '0.8rem',
-              fontWeight: 600,
-              cursor: 'pointer'
-            }}
+            className="va-btn"
           >
             <Plus size={14} />
             <span>New Announcement</span>
@@ -230,21 +199,21 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
                 alignItems: 'flex-start',
                 justifyContent: 'space-between',
                 padding: '12px 14px',
-                background: 'var(--surface-2, #1B212A)',
-                border: '1px solid var(--border, #262D39)',
-                borderRadius: 'var(--radius-sm, 6px)',
+                background: 'var(--surface-2)',
+                border: '1px solid var(--border)',
+                borderRadius: 'var(--radius-sm)',
                 gap: '12px'
               }}
             >
               <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <span style={{ fontWeight: 700, fontSize: '0.86rem', color: 'var(--text-1, #E4E8EE)' }}>
+                  <span style={{ fontWeight: 700, fontSize: '0.86rem', color: 'var(--text-1)' }}>
                     {a.title}
                   </span>
                   <span style={{
                     fontSize: '0.68rem',
-                    color: 'var(--accent, #8CA9EE)',
-                    background: 'var(--accent-soft, rgba(140, 169, 238, 0.14))',
+                    color: 'var(--accent)',
+                    background: 'var(--accent-soft)',
                     padding: '1px 6px',
                     borderRadius: '4px',
                     textTransform: 'uppercase',
@@ -252,18 +221,18 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
                   }}>
                     {a.audience}
                   </span>
-                  <span style={{ fontSize: '0.68rem', color: 'var(--text-3, #8F99AA)' }}>
+                  <span style={{ fontSize: '0.68rem', color: 'var(--text-3)' }}>
                     Dismissal: {a.dismissible}
                   </span>
                 </div>
-                <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-2, #A9B2C0)' }}>
+                <p style={{ margin: 0, fontSize: '0.78rem', color: 'var(--text-2)' }}>
                   {a.message}
                 </p>
               </div>
 
-              <button
+              <button aria-label="Delete" title="Delete"
                 onClick={() => onDeleteAnnouncement(a.id)}
-                style={{ background: 'transparent', border: 'none', color: 'var(--danger, #EC8F95)', cursor: 'pointer' }}
+                style={{ background: 'transparent', border: 'none', color: 'var(--danger)', cursor: 'pointer' }}
               >
                 <Trash2 size={15} />
               </button>
@@ -274,42 +243,23 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
 
       {/* Add Announcement Modal */}
       {isAddAnnModalOpen && (
-        <div style={{
-          position: 'fixed',
-          inset: 0,
-          background: 'var(--scrim, rgba(15, 18, 23, 0.75))',
-          backdropFilter: 'blur(4px)',
-          zIndex: 1500,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center'
-        }}>
+        <Dialog label="New announcement" onDismiss={() => setIsAddAnnModalOpen(false)}>
           <form
             onSubmit={handleSaveNewAnnouncement}
-            style={{
-              width: '460px',
-              maxWidth: '92vw',
-              background: 'var(--surface-1, #151A21)',
-              border: '1px solid var(--border, #262D39)',
-              borderRadius: 'var(--radius-md, 12px)',
-              padding: '20px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '14px'
-            }}
+            className="va-panel" style={{width: '460px', maxWidth: '92vw', display: 'flex', flexDirection: 'column', gap: '14px'}}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, color: 'var(--text-1, #E4E8EE)' }}>Create Announcement Banner</h3>
-              <button
+              <h3 style={{ margin: 0, color: 'var(--text-1)' }}>Create Announcement Banner</h3>
+              <button aria-label="Close" title="Close"
                 type="button"
                 onClick={() => setIsAddAnnModalOpen(false)}
-                style={{ background: 'transparent', border: 'none', color: 'var(--text-3, #8F99AA)', cursor: 'pointer' }}
+                style={{ background: 'transparent', border: 'none', color: 'var(--text-3)', cursor: 'pointer' }}
               >
                 <X size={18} />
               </button>
             </div>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
               Banner Title:
               <input
                 type="text"
@@ -318,16 +268,16 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
                 value={annTitle}
                 onChange={e => setAnnTitle(e.target.value)}
                 style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-1, #E4E8EE)',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--border)',
+                  color: 'var(--text-1)',
                   padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm, 6px)'
+                  borderRadius: 'var(--radius-sm)'
                 }}
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
               Message Content:
               <textarea
                 required
@@ -336,28 +286,28 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
                 value={annMsg}
                 onChange={e => setAnnMsg(e.target.value)}
                 style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-1, #E4E8EE)',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--border)',
+                  color: 'var(--text-1)',
                   padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm, 6px)',
+                  borderRadius: 'var(--radius-sm)',
                   resize: 'none'
                 }}
               />
             </label>
 
             <div style={{ display: 'flex', gap: '10px' }}>
-              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
                 Target Audience:
                 <select
                   value={annAudience}
                   onChange={e => setAnnAudience(e.target.value as any)}
                   style={{
-                    background: 'var(--surface-2, #1B212A)',
-                    border: '1px solid var(--border, #262D39)',
-                    color: 'var(--text-1, #E4E8EE)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--text-1)',
                     padding: '8px',
-                    borderRadius: 'var(--radius-sm, 6px)'
+                    borderRadius: 'var(--radius-sm)'
                   }}
                 >
                   <option value="all">All Visitors & Viewers</option>
@@ -366,17 +316,17 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
                 </select>
               </label>
 
-              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
                 Dismissal Rule:
                 <select
                   value={annDismiss}
                   onChange={e => setAnnDismiss(e.target.value as any)}
                   style={{
-                    background: 'var(--surface-2, #1B212A)',
-                    border: '1px solid var(--border, #262D39)',
-                    color: 'var(--text-1, #E4E8EE)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--text-1)',
                     padding: '8px',
-                    borderRadius: 'var(--radius-sm, 6px)'
+                    borderRadius: 'var(--radius-sm)'
                   }}
                 >
                   <option value="daily">Dismissible for 24 Hours</option>
@@ -387,37 +337,22 @@ export const MaintenanceBroadcast: React.FC<MaintenanceBroadcastProps> = ({
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '8px' }}>
-              <button
+              <button data-variant="outline"
                 type="button"
                 onClick={() => setIsAddAnnModalOpen(false)}
-                style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-2, #A9B2C0)',
-                  borderRadius: '6px',
-                  padding: '7px 14px',
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
               >
                 Cancel
               </button>
-              <button
+              <button data-variant="primary"
                 type="submit"
-                style={{
-                  background: 'var(--accent, #8CA9EE)',
-                  border: 'none',
-                  color: 'var(--on-accent, #0C1424)',
-                  borderRadius: '6px',
-                  padding: '7px 16px',
-                  fontWeight: 700,
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
               >
                 Publish Banner
               </button>
             </div>
           </form>
-        </div>
+        </Dialog>
       )}
     </div>
   );

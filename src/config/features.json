@@ -10,7 +10,7 @@
     "maintenanceMessage": "The Online Stream portal is temporarily under construction while we upgrade our catalog indexing and provider engines."
   },
   "localEngine": {
-    "enabled": true,
+    "enabled": false,
     "title": "Local Engine",
     "maintenanceMessage": "The Local Companion Engine service is currently undergoing routine maintenance and protocol optimizations."
   }

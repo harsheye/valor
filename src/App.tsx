@@ -1,3 +1,6 @@
+import { playerForTheme, defaultTheme } from './utils/playerTheme';
+import { classify, useCollections } from './components/collections/useCollections';
+import type { ActionModes } from './components/player/actionModes';
 import { useState, useEffect, useRef, Component, useCallback, useMemo, type ReactNode } from 'react';
 import { getVideoSourceType, type VideoItem, type CustomAudioTrack, type CustomSubtitleTrack } from './types/media';
 
@@ -53,7 +56,7 @@ import { ffmpegService } from './services/ffmpeg';
 import { LocalVideoPlayer, disposeActiveLocalPlayer } from './components/LocalVideoPlayer';
 import { RemoteVideoPlayer } from './components/RemoteVideoPlayer';
 import { StreamLoadingOverlay } from './components/StreamLoadingOverlay';
-import { OnlineSearchTab } from './components/OnlineSearchTab';
+import { Following } from './components/streaming/Following';
 import { OnlineEmbedPlayer } from './components/OnlineEmbedPlayer';
 import { OnlineDetailsPage } from './components/OnlineDetailsPage';
 import { EmbedPlayerPage } from './pages/EmbedPlayerPage';
@@ -102,8 +105,9 @@ import { HistoryPage } from './pages/HistoryPage';
 import { LibraryPage } from './pages/LibraryPage';
 import { OnlineStreamPage } from './pages/OnlineStreamPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { AdminDashboard } from './pages/AdminDashboard';
-import { LocalServicePage } from './pages/LocalServicePage';
+import {lazy,Suspense} from 'react';
+import {PlatformNotices} from './components/PlatformNotices';
+const AdminDashboard=lazy(()=>import('./pages/AdminDashboard').then(m=>({default:m.AdminDashboard})));
 import { UnderConstructionPage } from './pages/UnderConstructionPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { featureFlagService } from './services/featureFlags';
@@ -332,7 +336,7 @@ const defaultSettings = {
   defaultSub: 'ENG',
   historyLimit: 10 as number | 'Infinite',
   historySaveInterval: 5 as number,
-  theme: 'midnight-slate' as 'midnight-slate' | 'ember-night' | 'forest-mist' | 'valor-crimson' | 'soft-paper' | 'black-ops' | 'auto' | string,
+  theme: defaultTheme as 'midnight-slate' | 'ember-night' | 'forest-mist' | 'valor-crimson' | 'soft-paper' | 'black-ops' | 'auto' | string,
   hideUIOverlays: false,
   hideVideoName: false,
   uiHideTimeout: 1.5,
@@ -343,6 +347,7 @@ const defaultSettings = {
   focusOnClickNoPause: true,
   showPlayButton: true,
   showTimeDisplay: true,
+  playerType: 'netflix',
   showPlayBar: true,
   showVolumeControl: true,
   showFullscreen: true,
@@ -351,6 +356,7 @@ const defaultSettings = {
   autoSkipIntroOutro: true,
   autoSkipSexScenes: true,
   lockModeActive: false,
+  actionModes: {} as ActionModes,
   settingsOrder: [
     'hideUIOverlays', 'hideVideoName', 'showPlayButton', 'showTimeDisplay', 'showPlayBar', 'showVolumeControl',
     'showFullscreen', 'disableAnimations', 'pauseOnFocusChange', 'allowUiSkipping', 'blockSeekingCompletely', 'autoSkipIntroOutro', 'lockModeActive'
@@ -396,6 +402,7 @@ const defaultSettings = {
   customLoaderUrl: '' as string,
   customLoaderType: 'default' as 'default' | 'image' | 'video' | 'gif',
   spinnerPreset: 'fire-circle' as string,
+  accentColor: '' as string,
   radialMenuConfig: {
     console: true,
     audioSubs: true,
@@ -419,8 +426,10 @@ function App() {
       const saved = localStorage.getItem(settingsKey);
       
       const isLocal = activeUserId === 'local' || activeUserId.startsWith('local_');
+      const activeTheme = localStorage.getItem(`valor_active_theme_${activeUserId}`);
       const baseSettings = {
         ...defaultSettings,
+        theme: activeTheme || defaultSettings.theme,
         userId: activeUserId,
         storageMode: isLocal ? ('localstorage' as const) : ('file' as const)
       };
@@ -434,6 +443,7 @@ function App() {
           return {
             ...baseSettings,
             ...parsed,
+            theme: activeTheme || parsed.theme || defaultSettings.theme,
             userId: activeUserId,
             storageMode: isLocal ? ('localstorage' as const) : ('file' as const),
             keybinds: {
@@ -574,6 +584,7 @@ function App() {
     window.addEventListener('storage', handleStorage);
     return () => window.removeEventListener('storage', handleStorage);
   }, [settings.userId]);
+  const reloadCollection = useRef<VideoItem | null>(null);
   const [playingVideoState, rawSetPlayingVideo] = useState<VideoItem | null>(() => {
     try {
       // Clear legacy shared localStorage keys so other tabs/webpages are never hijacked
@@ -607,6 +618,11 @@ function App() {
       if (saved) {
         const item = JSON.parse(saved);
         if (item && item.id) {
+          if (item.id.startsWith('collection-')) {
+            reloadCollection.current = item;
+            sessionStorage.removeItem('valor_currently_playing');
+            return null;
+          }
           return item;
         }
       }
@@ -648,6 +664,18 @@ function App() {
     | { type: 'actor'; actor: { id: number; name: string; profilePath?: string } };
 
   const [detailsHistory, setDetailsHistory] = useState<DetailsHistoryItem[]>([]);
+  const collections = useCollections(item => {
+    setVideos(prev => mergeOrAddVideo(prev, item));
+    setPlayingVideo(item);
+  }, settings.userId);
+  useEffect(() => {
+    if (reloadCollection.current) {
+      const item = reloadCollection.current;
+      const timer = window.setTimeout(() => { reloadCollection.current = null; collections.restore(item); }, 0);
+      return () => clearTimeout(timer);
+    }
+  }, []);
+
   const [selectedDetailsMedia, setSelectedDetailsMedia] = useState<VideoItem | null>(null);
   const [selectedActor, setSelectedActor] = useState<{ id: number; name: string; profilePath?: string } | null>(null);
 
@@ -819,7 +847,9 @@ function App() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const fileParam = params.get('file');
-    if (fileParam) {
+    if (fileParam && /^(magnet:|https?:)/i.test(fileParam)) {
+      void processRemoteUrl(fileParam);
+    } else if (fileParam) {
       const localStreamUrl = `${BACKEND_ORIGIN}/local-video-stream?path=${encodeURIComponent(fileParam)}`;
       processRemoteUrl(localStreamUrl, true);
     }
@@ -833,10 +863,10 @@ function App() {
     if (detId && detType) {
       setSelectedDetailsMedia({
         id: detId,
-        tmdbId: detTmdbId || undefined,
+        tmdbId: Number(detTmdbId) || undefined,
         type: detType as any,
         title: detTitle || '',
-        poster_path: detPoster || '',
+        posterPath: detPoster || '',
         backdrop_path: ''
       } as any);
       setActiveTab('online');
@@ -1314,6 +1344,7 @@ function App() {
         source = getVideoSourceType(sourceHint);
       }
     } else if (itemOrTitle) {
+      if (itemOrTitle.id?.startsWith('collection-')) return itemOrTitle.id;
       title = itemOrTitle.title || '';
       if (typeof sourceHint === 'string') {
         source = sourceHint;
@@ -1847,18 +1878,43 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const urlTheme = new URLSearchParams(window.location.search).get('theme');
-    let savedTheme: string | null = null;
-    try {
-      savedTheme = localStorage.getItem(`valor_active_theme_${settings.userId || 'local'}`);
-    } catch {}
-    const theme = urlTheme || settings.theme || savedTheme || 'black-ops';
-    document.documentElement.setAttribute('data-theme', theme);
-    const metaTheme = document.querySelector('meta[name="theme-color"]');
-    if (metaTheme) {
-      metaTheme.setAttribute('content', (theme === 'black-ops' || theme === 'oled') ? '#000000' : (theme === 'soft-paper' ? '#ECE7DD' : '#0F1217'));
-    }
-  }, [settings.theme, settings.userId]);
+    const applyThemeAndAccent = () => {
+      const params = new URLSearchParams(window.location.search);
+      const urlTheme = params.get('theme');
+      const urlAccent = params.get('accent');
+      let savedTheme: string | null = null;
+      let savedAccent: string | null = null;
+      try {
+        savedTheme = localStorage.getItem(`valor_active_theme_${settings.userId || 'local'}`);
+        savedAccent = localStorage.getItem('valor_active_accent');
+      } catch {}
+      const theme = (urlTheme && !urlTheme.startsWith('{') ? urlTheme : null) || savedTheme || settings.theme || 'oled-black';
+      document.documentElement.setAttribute('data-theme', theme);
+      const metaTheme = document.querySelector('meta[name="theme-color"]');
+      if (metaTheme) {
+        metaTheme.setAttribute('content', (theme === 'black-ops' || theme === 'oled' || theme === 'oled-black') ? '#000000' : (theme === 'soft-paper' ? '#ECE7DD' : '#0F1217'));
+      }
+      const accent = [defaultTheme,'black-ops','oled','black','black-and-white'].includes(theme) ? '#e50914' : urlAccent || settings.accentColor || savedAccent || '';
+      const rootStyle = document.documentElement.style;
+      if (accent && /^#[0-9a-f]{3,8}$/i.test(accent.trim())) {
+        const hex = accent.trim();
+        rootStyle.setProperty('--ac', hex);
+        rootStyle.setProperty('--accent', hex);
+        rootStyle.setProperty('--accent-color', hex);
+        rootStyle.setProperty('--accent-fill', hex);
+        rootStyle.setProperty('--player-accent', hex);
+        rootStyle.setProperty('--focus-ring', hex);
+        rootStyle.setProperty('--btn-base-color', hex);
+        rootStyle.setProperty('--accent-soft', `${hex}26`);
+      } else {
+        ['--ac', '--accent', '--accent-color', '--accent-fill', '--player-accent', '--focus-ring', '--btn-base-color', '--accent-soft']
+          .forEach((prop) => rootStyle.removeProperty(prop));
+      }
+    };
+    applyThemeAndAccent();
+    window.addEventListener('valor-theme-changed', applyThemeAndAccent);
+    return () => window.removeEventListener('valor-theme-changed', applyThemeAndAccent);
+  }, [settings.theme, settings.accentColor, settings.userId]);
 
   const storageProvider = useMemo(() => {
     if (settings.storageMode === 'file' && settings.userId && settings.userId !== 'local' && !settings.userId.startsWith('local_')) {
@@ -1880,7 +1936,8 @@ function App() {
             let localTheme: string | undefined;
             try {
               const raw = localStorage.getItem(key);
-              if (raw) localTheme = JSON.parse(raw)?.theme;
+              localTheme = localStorage.getItem(`valor_active_theme_${prev.userId || 'local'}`) ||
+                (raw ? JSON.parse(raw)?.theme : undefined);
             } catch {}
             const merged = {
               ...prev,
@@ -2229,7 +2286,8 @@ function App() {
         }
 
         // Store all videos in the database and local storage without pruning
-        const targetVideos = videoList;
+        // Do not copy a live byte-range capability into synced profile history.
+        const targetVideos = videoList.map(v => v.id.startsWith('collection-') ? {...v, url:'valor:'+v.id} : v);
 
         await storageProvider.saveHistory(targetVideos, forceSync);
 
@@ -2557,6 +2615,7 @@ function App() {
     e.preventDefault();
     e.stopPropagation();
     setIsDragActive(false);
+    if (e.dataTransfer.files.length===1 && /\.torrent$/i.test(e.dataTransfer.files[0].name)) return collections.file(e.dataTransfer.files[0]);
 
     // If a single directory handle was dropped, load as folder playlist
     if (e.dataTransfer.items && e.dataTransfer.items.length === 1 && 'getAsFileSystemHandle' in e.dataTransfer.items[0]) {
@@ -2620,6 +2679,9 @@ function App() {
 
   const handleFileSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
+      if (e.target.files.length===1 && /\.torrent$/i.test(e.target.files[0].name)) {
+        collections.file(e.target.files[0]); e.target.value=''; return;
+      }
       if (e.target.files.length === 1) {
         const file = e.target.files[0];
         const fp = makeFingerprint(file);
@@ -3233,6 +3295,8 @@ function App() {
     const raw = typeof inputUrl === 'string' ? inputUrl : window.prompt('Enter media stream or video URL (HLS / MP4 / etc.):');
     if (raw && raw.trim()) {
       const url = raw.trim();
+      const input = classify(url);
+      if (input) { setPlayingVideo(null); return collections.open(input, () => void processRemoteUrl(url,false,undefined,true)); }
       const videoItem: VideoItem = {
         id: `url-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
         title: url.split('/').pop()?.split('?')[0] || 'Network Stream',
@@ -3378,6 +3442,11 @@ function App() {
   }, [playlist.items.length, playlist.name]);
 
   const handlePlayVideo = async (video: VideoItem) => {
+    if (video.id.startsWith('collection-')) return collections.restore(video);
+    if (video.type === 'url' && video.url && !video.localFilePath) {
+      const input = classify(video.url);
+      if (input && !input.sniff) return collections.open(input);
+    }
     isPickerOpenRef.current = false;
 
     // Deactivate playlist selection without deleting the stored playlist in IndexedDB
@@ -3675,7 +3744,9 @@ function App() {
     addToast(`Rated ${rating} star${rating > 1 ? 's' : ''}`, 'success');
   };
 
-  const processRemoteUrl = async (url: string, isLocalFile = false, titleHint?: string) => {
+  const processRemoteUrl = async (url: string, isLocalFile = false, titleHint?: string, skipCollection = false) => {
+    const input = !skipCollection && !isLocalFile && classify(url);
+    if (input) return collections.open(input, () => void processRemoteUrl(url,false,titleHint,true));
     setIsProcessing(true);
     setProcessingUrl(url);
     setProcessingTitle(titleHint || '');
@@ -3967,6 +4038,7 @@ function App() {
     e.preventDefault();
     if (!videoUrl) return;
     let url = videoUrl.trim();
+    if (/^magnet:/i.test(url)) { setVideoUrl(''); collections.open({torrent:url}); return; }
     
     // Check if it is a local path rather than a URL
     const isUrl = url.startsWith('http://') || url.startsWith('https://');
@@ -4196,10 +4268,12 @@ function App() {
     }
 
     const playerProps = {
+      playerType: playerForTheme(settings.theme, settings.playerType),
       video: playingVideo,
       userId: settings.userId,
       profileName: settings.profileName || 'Local Profile',
       onBack: () => {
+        collections.reset();
         setPlayingVideo(null);
         // Clear query parameter when returning to library
         window.history.replaceState({}, document.title, window.location.pathname);
@@ -4237,6 +4311,7 @@ function App() {
       autoSkipIntroOutro: settings.autoSkipIntroOutro,
       autoSkipSexScenes: settings.autoSkipSexScenes,
       lockModeActive: settings.lockModeActive,
+      actionModes: settings.actionModes,
       settingsOrder: settings.settingsOrder,
       radialMenuConfig: settings.radialMenuConfig,
       cacheSettings: settings.cacheSettings,
@@ -4295,10 +4370,16 @@ function App() {
 
     if (playingVideo.isRemote) {
       return (
-        <RemoteVideoPlayer 
+        <>
+        {collections.modal}
+        <RemoteVideoPlayer
+          onNetworkSource={url => { setPlayingVideo(null); collections.reset(); void processRemoteUrl(url); }}
+          collectionControls={collections.controls}
+          onCollectionNext={collections.next}
           key={playingVideo.id}
           {...playerProps}
         />
+        </>
       );
     } else {
       // ── Playlist-aware local player render ──────────────────────────────
@@ -4496,7 +4577,8 @@ function App() {
     );
   }
 
-  const isSidebarCollapsed = !!selectedActor || !!selectedDetailsMedia;
+  const actorProfile = localStorage.getItem('valor_active_user_id') || settings.userId || 'local';
+  const isSidebarCollapsed = activeTab !== 'online' && (!!selectedActor || !!selectedDetailsMedia);
 
   return (
     <div className={`app-layout ${settings.disableAnimations ? 'no-animations' : ''} ${activeTab === 'settings' ? 'settings-active' : ''} ${isSidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -4516,6 +4598,7 @@ function App() {
       <EsportsLiveOverlay />
 
       {/* Main Content Area */}
+      {collections.modal}
       <div className="main-layout-wrapper">
         {/* Mobile Top Bar (<= 768px) */}
         <MobileTopBar
@@ -4532,7 +4615,27 @@ function App() {
         />
 
         {/* Main Content Pane */}
+        <Following key={actorProfile} profile={actorProfile} apiKey={settings.tmdbApiKey}>
         <main className="main-content full-width-details animate-fade-in">
+              {activeTab === 'online' && (
+                !features.onlineStream.enabled ? (
+                  <UnderConstructionPage
+                    featureName="Online Stream"
+                    message={features.onlineStream.maintenanceMessage}
+                    onBackHome={() => setActiveTab('home')}
+                  />
+                ) : (
+                  <OnlineStreamPage
+                    onStream={url => void processRemoteUrl(url)}
+                    onSelectActor={handleOpenActorDetails}
+                    onSelectMedia={handleOpenMediaDetails}
+                    onPlayVideo={handlePlayVideo}
+                    tmdbApiKey={settings.tmdbApiKey}
+                    traktAccessToken={settings.traktAccessToken}
+                    videos={videos}
+                  />
+                )
+              )}
           {selectedActor ? (
             !features.onlineStream.enabled ? (
               <UnderConstructionPage
@@ -4544,7 +4647,9 @@ function App() {
               <ActorDetailsPage
                 actorId={selectedActor.id}
                 actorName={selectedActor.name}
-                onClose={handleCloseDetails}
+                key={selectedActor.id}
+                onBack={detailsHistory.length > 1 ? handleCloseDetails : undefined}
+                onClose={() => { setSelectedActor(null); setSelectedDetailsMedia(null); }}
                 onSelectMedia={(clickedMedia) => {
                   handleOpenMediaDetails(clickedMedia);
                 }}
@@ -4562,7 +4667,9 @@ function App() {
             ) : (
               <OnlineDetailsPage
                 video={selectedDetailsMedia}
-                onClose={handleCloseDetails}
+                key={selectedDetailsMedia.id}
+                onBack={detailsHistory.length > 1 ? handleCloseDetails : undefined}
+                onClose={() => { setSelectedActor(null); setSelectedDetailsMedia(null); }}
                 onPlay={(selectedVideo, season, episode) => {
                   const match = videos.find(v => {
                     if (selectedVideo.type === 'online_movie') {
@@ -4605,6 +4712,7 @@ function App() {
                   handleHistoryVideoSelect={handleHistoryVideoSelect}
                   videoUrl={videoUrl}
                   setVideoUrl={setVideoUrl}
+                  onCollections={collections.browse}
                   handleUrlSubmit={handleUrlSubmit}
                   handlePlayVideo={handlePlayVideo}
                   isInstantlyPlayable={isInstantlyPlayable}
@@ -4661,24 +4769,6 @@ function App() {
                 />
               )}
 
-              {activeTab === 'online' && (
-                !features.onlineStream.enabled ? (
-                  <UnderConstructionPage
-                    featureName="Online Stream"
-                    message={features.onlineStream.maintenanceMessage}
-                    onBackHome={() => setActiveTab('home')}
-                  />
-                ) : (
-                  <OnlineStreamPage
-                    onSelectMedia={handleOpenMediaDetails}
-                    onPlayVideo={handlePlayVideo}
-                    tmdbApiKey={settings.tmdbApiKey}
-                    traktAccessToken={settings.traktAccessToken}
-                    videos={videos}
-                  />
-                )
-              )}
-
               {activeTab === 'settings' && (
                 <SettingsPage
                   settingsTab={settingsTab}
@@ -4716,15 +4806,11 @@ function App() {
               )}
 
               {activeTab === 'companion' && (
-                !features.localEngine.enabled ? (
                   <NotFoundPage
                     requestedRoute="companion"
                     onBackHome={() => setActiveTab('home')}
                     onNavigate={(t) => setActiveTab(t)}
                   />
-                ) : (
-                  <LocalServicePage />
-                )
               )}
 
               {activeTab === 'under-construction' && (
@@ -4743,6 +4829,7 @@ function App() {
             </>
           )}
         </main>
+        </Following>
       </div>
 
       {/* Mobile Bottom Navigation */}
@@ -5724,7 +5811,7 @@ export default function AppWithErrorBoundary() {
   if (isEmbedRoute) {
     return (
       <ErrorBoundary>
-        <EmbedPlayerPage />
+        <PlatformNotices><EmbedPlayerPage /></PlatformNotices>
       </ErrorBoundary>
     );
   }
@@ -5739,20 +5826,7 @@ export default function AppWithErrorBoundary() {
     window.location.hash.startsWith('#/service');
 
   if (isServiceRoute) {
-    if (!featureFlagService.isFeatureEnabled('localEngine')) {
-      return (
-        <ErrorBoundary>
-          <NotFoundPage requestedRoute="service" onBackHome={() => { window.location.href = '/'; }} />
-        </ErrorBoundary>
-      );
-    }
-    return (
-      <ErrorBoundary>
-        <div style={{ minHeight: '100vh', backgroundColor: 'var(--bg-color, #0b0f19)' }}>
-          <LocalServicePage standalone={true} />
-        </div>
-      </ErrorBoundary>
-    );
+    return <NotFoundPage requestedRoute="service" onBackHome={() => { window.location.href = '/'; }} />;
   }
 
   // Hidden Admin Route - strictly accessed via /users/admin/usure
@@ -5765,7 +5839,7 @@ export default function AppWithErrorBoundary() {
     return (
       <ErrorBoundary>
         <div style={{ minHeight: '100vh', backgroundColor: 'var(--bg-color, #0b0f19)' }}>
-          <AdminDashboard />
+          <Suspense fallback={<div role="status">Loading dashboard…</div>}><AdminDashboard /></Suspense>
         </div>
       </ErrorBoundary>
     );
@@ -5773,7 +5847,7 @@ export default function AppWithErrorBoundary() {
 
   return (
     <ErrorBoundary>
-      <App />
+      <PlatformNotices><App /></PlatformNotices>
     </ErrorBoundary>
   );
 }

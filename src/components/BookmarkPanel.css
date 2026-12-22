@@ -1,16 +1,15 @@
-/* BookmarkPanel.css - Redesigned Bookmarks Panel */
-:root {
-  --bmp-bg: #12151c;
-  --bmp-card-bg: #181b24;
-  --bmp-card-hover: #1f232e;
-  --bmp-border: rgba(255, 255, 255, 0.08);
-  --bmp-border-subtle: rgba(255, 255, 255, 0.05);
-  --bmp-text: #ffffff;
-  --bmp-text-sec: #94a3b8;
-  --bmp-text-muted: #64748b;
-  --bmp-purple: #b490fc;
-  --bmp-purple-hover: #c4a5fd;
-  --bmp-purple-text: #111319;
+.bookmarks-popover, .bookmark-mobile-panel {
+  --bmp-bg: var(--surface-1, #12151c);
+  --bmp-card-bg: var(--surface-2, #181b24);
+  --bmp-card-hover: var(--surface-3, #1f232e);
+  --bmp-border: var(--border, rgba(255,255,255,.12));
+  --bmp-border-subtle: color-mix(in srgb, var(--bmp-text) 8%, transparent);
+  --bmp-text: var(--text-1, white);
+  --bmp-text-sec: var(--text-2, #aebaca);
+  --bmp-text-muted: var(--text-3, #94a3b8);
+  --bmp-accent: var(--accent);
+  --bmp-accent-hover: color-mix(in srgb, var(--accent) 86%, white);
+  --bmp-accent-text: var(--on-accent, #111319);
 }
 
 /* Mobile Fixed Backdrop */
@@ -110,8 +109,8 @@
   width: 44px;
   height: 44px;
   border-radius: 14px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -128,7 +127,7 @@
   margin: 0;
   font-size: 18px;
   font-weight: 700;
-  color: #ffffff;
+  color: var(--bmp-text);
   letter-spacing: -0.2px;
   line-height: 1.2;
 }
@@ -156,7 +155,7 @@
 }
 
 .bookmark-panel-close-btn:hover {
-  color: #ffffff;
+  color: var(--bmp-text);
   background: rgba(255, 255, 255, 0.08);
 }
 
@@ -165,9 +164,9 @@
   width: 100%;
   height: 46px;
   border-radius: 14px;
-  background: var(--bmp-purple);
+  background: var(--bmp-accent);
   border: none;
-  color: var(--bmp-purple-text);
+  color: var(--bmp-accent-text);
   font-size: 14.5px;
   font-weight: 700;
   display: flex;
@@ -178,14 +177,14 @@
   margin-bottom: 14px;
   flex-shrink: 0;
   transition: background 0.18s, transform 0.15s, box-shadow 0.18s;
-  box-shadow: 0 4px 14px rgba(180, 144, 252, 0.25);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 25%, transparent);
   font-family: inherit;
 }
 
 .bookmark-add-time-btn:hover {
-  background: var(--bmp-purple-hover);
+  background: var(--bmp-accent-hover);
   transform: translateY(-1px);
-  box-shadow: 0 6px 18px rgba(180, 144, 252, 0.35);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 .bookmark-add-time-btn:active {
@@ -265,8 +264,8 @@
 }
 
 .type-box-bookmark {
-  background: rgba(192, 132, 252, 0.12);
-  border: 1px solid rgba(192, 132, 252, 0.22);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
 }
 
 .type-box-hot {
@@ -293,7 +292,7 @@
 .bookmark-item-title {
   font-size: 15px;
   font-weight: 700;
-  color: #ffffff;
+  color: var(--bmp-text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -324,9 +323,9 @@
 }
 
 .badge-database {
-  background: rgba(147, 51, 234, 0.25);
-  color: #c084fc;
-  border: 1px solid rgba(192, 132, 252, 0.25);
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+  color: var(--accent);
+  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
 }
 
 .bookmark-info-bottom {
@@ -370,7 +369,7 @@
 }
 
 .bookmark-action-icon-btn:hover {
-  color: #ffffff;
+  color: var(--bmp-text);
   background: rgba(255, 255, 255, 0.08);
   transform: scale(1.05);
 }
@@ -385,7 +384,7 @@
   height: 38px;
   min-width: 38px;
   border-radius: 50%;
-  background: var(--bmp-purple);
+  background: var(--bmp-accent);
   border: none;
   display: flex;
   align-items: center;
@@ -393,13 +392,13 @@
   cursor: pointer;
   margin-left: 2px;
   transition: transform 0.15s, background 0.15s, box-shadow 0.15s;
-  box-shadow: 0 2px 10px rgba(180, 144, 252, 0.3);
+  box-shadow: 0 2px 10px color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .bookmark-play-btn:hover {
-  background: var(--bmp-purple-hover);
+  background: var(--bmp-accent-hover);
   transform: scale(1.08);
-  box-shadow: 0 4px 14px rgba(180, 144, 252, 0.45);
+  box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 45%, transparent);
 }
 
 .bookmark-play-btn:active {
@@ -422,8 +421,8 @@
   width: 52px;
   height: 52px;
   border-radius: 16px;
-  background: rgba(180, 144, 252, 0.12);
-  border: 1px solid rgba(180, 144, 252, 0.2);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -434,7 +433,7 @@
   margin: 0;
   font-size: 15px;
   font-weight: 700;
-  color: #ffffff;
+  color: var(--bmp-text);
 }
 
 .bookmark-empty-subtitle {

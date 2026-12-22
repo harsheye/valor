@@ -2,7 +2,8 @@
 // Valor GeoIP & Reverse DNS Intelligence Engine
 // ==============================================================================
 
-import dns from 'node:dns/promises';
+import geoip from 'geoip-lite';
+const regions = new Intl.DisplayNames(['en'], {type:'region'});
 
 // In-memory cache for fast, zero-latency lookups
 const ipCache = new Map();
@@ -35,7 +36,8 @@ export function isPrivateOrLocalIp(ip) {
  * @param {string} rawIp 
  * @returns {Promise<{ip: string, country: string, countryCode: string, flag: string, city: string, region: string, isp: string, org: string, lat: number, lon: number, reverseDns: string}>}
  */
-export async function lookupIpIntelligence(rawIp) {
+export async function lookupIpIntelligence(rawIp, enabled = true) {
+  if (!enabled) return { ip: rawIp, country: 'Disabled', countryCode: 'UN', city: '', region: '', isp: '', reverseDns: '', flag: '🌐' };
   if (!rawIp) {
     return {
       ip: '127.0.0.1',
@@ -79,64 +81,15 @@ export async function lookupIpIntelligence(rawIp) {
     return localData;
   }
 
-  // Perform reverse DNS lookup with timeout
-  let reverseDns = '';
-  try {
-    const hostnames = await Promise.race([
-      dns.reverse(ip),
-      new Promise((_, reject) => setTimeout(() => reject(new Error('DNS Timeout')), 1500))
-    ]);
-    if (hostnames && hostnames.length > 0) {
-      reverseDns = hostnames[0];
-    }
-  } catch (e) {
-    // Reverse DNS PTR not found is normal for many residential IPs
-  }
-
-  // Perform GeoIP resolution
-  let geo = {};
-  try {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 2500);
-    const res = await fetch(`http://ip-api.com/json/${encodeURIComponent(ip)}?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,query`, {
-      signal: controller.signal
-    });
-    clearTimeout(timeout);
-    if (res.ok) {
-      const data = await res.json();
-      if (data.status === 'success') {
-        geo = data;
-      }
-    }
-  } catch (e) {
-    // Network or timeout
-  }
-
-  const country = geo.country || 'Unknown';
-  const countryCode = geo.countryCode || 'UN';
-  const flag = getFlagEmoji(countryCode);
-  const city = geo.city || 'Unknown';
-  const region = geo.regionName || geo.region || 'Unknown';
-  const isp = geo.isp || 'Unknown ISP';
-  const org = geo.org || geo.as || 'Unknown Org';
-  const lat = typeof geo.lat === 'number' ? geo.lat : 0;
-  const lon = typeof geo.lon === 'number' ? geo.lon : 0;
-  const resolvedReverseDns = reverseDns || geo.org || geo.isp || ip;
-
+  const match = geoip.lookup(ip);
+  const countryCode = match?.country || 'UN';
   const result = {
-    ip,
-    country,
-    countryCode,
-    flag,
-    city,
-    region,
-    isp,
-    org,
-    lat,
-    lon,
-    reverseDns: resolvedReverseDns
+    ip, countryCode, country: countryCode === 'UN' ? 'Unknown' : regions.of(countryCode),
+    flag: getFlagEmoji(countryCode), city: match?.city || 'Unknown',
+    region: match?.region || '', lat: match?.ll?.[0] || 0, lon: match?.ll?.[1] || 0,
+    isp: '', org: '', reverseDns: ''
   };
-
+  if (ipCache.size >= 4096) ipCache.delete(ipCache.keys().next().value);
   ipCache.set(ip, { timestamp: Date.now(), data: result });
   return result;
 }

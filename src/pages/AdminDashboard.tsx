@@ -1,3 +1,7 @@
+import './AdminDashboard.css';
+import { Brand, Button, IconButton } from '../components/admin/Controls';
+import { Menu, Moon, Sun, PanelLeft, Webhook } from 'lucide-react';
+import { Audience } from '../components/admin/Audience';
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { 
   Activity, 
@@ -81,7 +85,7 @@ import { GeoAnalytics } from '../components/admin/realtime/GeoAnalytics';
 import { InfraHealth } from '../components/admin/realtime/InfraHealth';
 import { MaintenanceBroadcast } from '../components/admin/realtime/MaintenanceBroadcast';
 import { DataRetention } from '../components/admin/realtime/DataRetention';
-import { ThirdPartyMonitor } from '../components/admin/realtime/ThirdPartyMonitor';
+
 import { TrafficTools } from '../components/admin/realtime/TrafficTools';
 import { LiveChart } from '../components/admin/realtime/LiveChart';
 import { InboundWebhookModal } from '../components/admin/realtime/InboundWebhookModal';
@@ -339,18 +343,18 @@ function formatDuration(seconds: number): string {
 const ALL_METHODS = ['GET', 'POST', 'OPTIONS', 'PUT', 'DELETE', 'PATCH'] as const;
 
 const ALL_STATUS_GROUPS = [
-  { id: '2xx', label: '2xx Success', color: '#4ade80', bg: 'rgba(34, 197, 94, 0.15)' },
-  { id: '3xx', label: '3xx Redirect', color: '#60a5fa', bg: 'rgba(59, 130, 246, 0.15)' },
-  { id: '4xx', label: '4xx Client Err', color: '#f59e0b', bg: 'rgba(245, 158, 11, 0.15)' },
-  { id: '5xx', label: '5xx Server Err', color: '#f87171', bg: 'rgba(239, 68, 68, 0.15)' }
+  { id: '2xx', label: '2xx Success', color: 'var(--success)', bg: 'rgba(34, 197, 94, 0.15)' },
+  { id: '3xx', label: '3xx Redirect', color: 'var(--accent)', bg: 'rgba(59, 130, 246, 0.15)' },
+  { id: '4xx', label: '4xx Client Err', color: 'var(--warning)', bg: 'rgba(245, 158, 11, 0.15)' },
+  { id: '5xx', label: '5xx Server Err', color: 'var(--danger)', bg: 'rgba(239, 68, 68, 0.15)' }
 ] as const;
 
 const ALL_CATEGORIES = [
   { id: '3rdparty', label: '3rd Party APIs (VLR, Trakt, TMDB)', color: '#ec4899', bg: 'rgba(236, 72, 153, 0.15)' },
-  { id: 'api', label: 'Internal API (/api/*)', color: '#38bdf8', bg: 'rgba(56, 189, 248, 0.15)' },
-  { id: 'stream', label: 'Media / Stream', color: '#c084fc', bg: 'rgba(192, 132, 252, 0.15)' },
-  { id: 'static', label: 'Static Assets', color: '#94a3b8', bg: 'rgba(148, 163, 184, 0.15)' },
-  { id: 'other', label: 'Pages / Other', color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.15)' }
+  { id: 'api', label: 'Internal API (/api/*)', color: 'var(--accent)', bg: 'rgba(56, 189, 248, 0.15)' },
+  { id: 'stream', label: 'Media / Stream', color: 'var(--accent)', bg: 'rgba(192, 132, 252, 0.15)' },
+  { id: 'static', label: 'Static Assets', color: 'var(--text-3)', bg: 'rgba(148, 163, 184, 0.15)' },
+  { id: 'other', label: 'Pages / Other', color: 'var(--warning)', bg: 'rgba(251, 191, 36, 0.15)' }
 ] as const;
 
 export function isThirdPartyPath(path: string): boolean {
@@ -416,8 +420,12 @@ export const AdminDashboard: React.FC = () => {
   const [loginSubmitting, setLoginSubmitting] = useState<boolean>(false);
 
   // Tab & Data State
+  const [compact,setCompact] = useState(()=>localStorage.getItem('valor.admin.compact')==='1');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [viewers, setViewers] = useState<any[]>([]);
+  const [incoming, setIncoming] = useState<RealtimeEnvelope[]>([]);
   const [activeTab, setActiveTab] = useState<
-    'overview' | 'devices' | 'sessions' | 'traffic' | 'webhooks' | 'thirdparty' | 'embeds' | 'users' |
+    'overview' | 'reports' | 'proxy' | 'devices' | 'sessions' | 'traffic' | 'webhooks' | 'thirdparty' | 'embeds' | 'users' |
     'alerts' | 'security' | 'playback' | 'content' | 'geo' | 'errors' | 'infra' | 'audit' | 'system'
   >('overview');
   const [overview, setOverview] = useState<AdminOverview | null>(null);
@@ -447,7 +455,7 @@ export const AdminDashboard: React.FC = () => {
   const [infraStatus, setInfraStatus] = useState<any>({ postgres: {}, redis: {}, reverseProxy: {}, system: {} });
   const [maintenanceConfig, setMaintenanceConfig] = useState<any>({ enabled: false, message: 'Platform maintenance' });
   const [announcements, setAnnouncements] = useState<any[]>([]);
-  const [dataRetentionConfig, setDataRetentionConfig] = useState<any>({ rawLogsRetentionDays: 30, aggregatesRetentionDays: 365, autoPruneEnabled: true });
+  const [dataRetentionConfig, setDataRetentionConfig] = useState<any>({ rawLogsRetentionDays: 30, aggregatesRetentionDays: 365, autoPruneEnabled: false });
   
   // Real-Time UI Controls & Modals
   const [unreadAlertsCount, setUnreadAlertsCount] = useState<number>(0);
@@ -455,7 +463,19 @@ export const AdminDashboard: React.FC = () => {
   const [commandPaletteOpen, setCommandPaletteOpen] = useState<boolean>(false);
   const [inboundModalOpen, setInboundModalOpen] = useState<boolean>(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [themeMode, setThemeMode] = useState<'dark' | 'light'>('dark');
+  const menuTrigger = React.useRef<HTMLButtonElement>(null);
+  useEffect(()=>{
+    if (!menuOpen) return;
+    const close = (event:KeyboardEvent)=>{if(event.key==='Escape') setMenuOpen(false)};
+    document.addEventListener('keydown',close);
+    const trigger = menuTrigger.current;
+    const desktop = matchMedia('(min-width:1021px)');
+    const reset = () => setMenuOpen(false);
+    desktop.addEventListener('change',reset);
+    document.querySelector<HTMLButtonElement>('.va-open [aria-current]')?.focus();
+    return ()=>{desktop.removeEventListener('change',reset);document.removeEventListener('keydown',close);trigger?.focus()};
+  },[menuOpen]);
+  const [themeMode, setThemeMode] = useState<'dark' | 'light'>(() => localStorage.getItem('valor.admin.theme') === 'dark' ? 'dark' : 'light');
   const [bufferedTraffic, setBufferedTraffic] = useState<any[]>([]);
   const [adminRole, setAdminRole] = useState<'owner' | 'admin' | 'viewer'>('owner');
   const [trafficViewMode, setTrafficViewMode] = useState<'inspector' | 'classic'>('inspector');
@@ -480,6 +500,7 @@ export const AdminDashboard: React.FC = () => {
   const [isStreamPaused, setIsStreamPaused] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [terminatingSessionId, setTerminatingSessionId] = useState<string | null>(null);
+  const toastTimeout = React.useRef<number | undefined>(undefined);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   // User Accounts Search
@@ -524,27 +545,12 @@ export const AdminDashboard: React.FC = () => {
   const [trafficSearchQuery, setTrafficSearchQuery] = useState<string>('');
   const [selectedLogDetail, setSelectedLogDetail] = useState<TrafficLog | null>(null);
 
-  const normalizedTrafficRows = useMemo(() => {
-    return trafficLogs.map((l: any) => ({
-      id: String(l.id || `${l.timestamp}-${Math.random()}`),
-      method: l.method || 'GET',
-      path: l.path || '/',
-      status: l.statusCode || l.status || 200,
-      latencyMs: l.latencyMs || l.latency_ms || 0,
-      bytes: l.bytes || l.bytes_transferred || 0,
-      ip: l.ip || '127.0.0.1',
-      country: l.country || l.geo?.country,
-      city: l.city || l.geo?.city,
-      timestamp: typeof l.timestamp === 'number' ? new Date(l.timestamp).toISOString() : (l.timestamp || new Date().toISOString()),
-      userAgent: l.userAgent || `${l.browser || ''} ${l.os || ''}`.trim() || undefined,
-      headers: l.headers,
-      body: l.body
-    }));
-  }, [trafficLogs]);
+
 
   const showToast = (msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3500);
+    window.clearTimeout(toastTimeout.current);
+    toastTimeout.current = window.setTimeout(() => setToastMessage(null), 3500);
   };
 
   // Verify existing token on initial mount
@@ -626,6 +632,7 @@ export const AdminDashboard: React.FC = () => {
     sessionStorage.removeItem('valor_admin_token');
     setAdminToken(null);
     setIsAuthenticated(false);
+    setIncoming([]);
     showToast('Signed out of Admin Console');
   };
 
@@ -641,18 +648,9 @@ export const AdminDashboard: React.FC = () => {
 
       // 1. One-Shot Snapshot Endpoint (Loads all initial metrics, rows and tool states)
       try {
-        const snapRes = await fetch('/api/admin/snapshot', { headers: authHeaders });
+        const snapRes = await fetch('/api/admin/snapshot?compact=1', { headers: authHeaders });
         if (snapRes.ok) {
           const snap = await snapRes.json();
-          if (snap.overview) setOverview(snap.overview);
-          if (snap.adminIp) setAdminCallerIp(snap.adminIp);
-          if (Array.isArray(snap.trafficLogs)) setTrafficLogs(snap.trafficLogs);
-          if (Array.isArray(snap.devicesList)) {
-            setDevicesList(snap.devicesList);
-            setTotalDevicesCount(snap.devicesList.length);
-          }
-          if (Array.isArray(snap.webhooks)) setWebhooksList(snap.webhooks);
-          if (Array.isArray(snap.webhookDeliveries)) setWebhookDeliveries(snap.webhookDeliveries);
           if (Array.isArray(snap.alertRules)) setAlertRules(snap.alertRules);
           if (Array.isArray(snap.activeAlerts)) setActiveAlerts(snap.activeAlerts);
           if (typeof snap.unreadAlertsCount === 'number') setUnreadAlertsCount(snap.unreadAlertsCount);
@@ -665,13 +663,11 @@ export const AdminDashboard: React.FC = () => {
           if (snap.contentInsights) setContentInsights(snap.contentInsights);
           if (snap.geoStats) setGeoStats(snap.geoStats);
           if (Array.isArray(snap.errorGroups)) setErrorGroups(snap.errorGroups);
-          if (snap.infra) setInfraStatus(snap.infra);
+          if (snap.infra?.redis && snap.infra.postgres && snap.infra.system) setInfraStatus(snap.infra);
           if (snap.maintenance) setMaintenanceConfig(snap.maintenance);
           if (Array.isArray(snap.announcements)) setAnnouncements(snap.announcements);
           if (snap.dataRetention) setDataRetentionConfig(snap.dataRetention);
-          setLoading(false);
-          setRefreshing(false);
-          return;
+
         }
       } catch (e) {}
 
@@ -802,7 +798,7 @@ export const AdminDashboard: React.FC = () => {
       const data = await res.json();
       if (data && data.device) {
         setSelectedDeviceDetail(data.device);
-        setSelectedDeviceLogs(data.recentLogs || []);
+        setSelectedDeviceLogs(data.logs || data.recentLogs || []);
       }
     } catch (e: any) {
       console.error('Failed to load device details:', e);
@@ -856,6 +852,12 @@ export const AdminDashboard: React.FC = () => {
   // Real-Time Event Dispatcher (Zero polling, fully event-driven)
   const handleRealtimeEvent = useCallback((envelope: RealtimeEnvelope) => {
     const { type, data } = envelope;
+    if (data?.inboundEventId) setIncoming(prev => [envelope, ...prev.slice(0, 19)]);
+    if (type === 'admin.sessions_revoked') { handleLogout(); return; }
+    if (type === 'announcement.updated') setAnnouncements(prev => [data, ...prev.filter(a => a.id !== data.id)]);
+    if (type === 'announcement.deleted') setAnnouncements(prev => prev.filter(a => a.id !== data.id));
+    if (envelope.subject === 'config:alert_rules' && Array.isArray(data)) setAlertRules(data);
+    if (envelope.subject === 'config:data_retention') setDataRetentionConfig(data);
 
     if (type === 'request.logged' || type === 'traffic.logged' || type === 'traffic_log') {
       const logItem = data;
@@ -872,7 +874,7 @@ export const AdminDashboard: React.FC = () => {
         return {
           ...prev,
           totalRequests: (prev.totalRequests || 0) + 1,
-          totalBytes: (prev.totalBytes || 0) + (logItem.bytes || logItem.bytesTransferred || 2048)
+          totalBytes: (prev.totalBytes || 0) + (logItem.bytes || logItem.bytesTransferred || 0)
         };
       });
     } else if (type === 'visitor.seen' || type === 'device.updated' || type === 'device_update') {
@@ -904,6 +906,7 @@ export const AdminDashboard: React.FC = () => {
         return { ...prev, activeUsersCount: updated.length, activeUsers: updated };
       });
     } else if (type === 'session.closed') {
+      setViewers(prev=>prev.filter(v=>v.sessionId!==data.sessionId));
       setOverview(prev => {
         if (!prev) return prev;
         const updated = prev.activeUsers.filter(u => u.sessionId !== data.sessionId);
@@ -928,9 +931,13 @@ export const AdminDashboard: React.FC = () => {
     } else if (type === 'alert.snoozed') {
       setActiveAlerts(prev => prev.map(a => a.id === data.id ? { ...a, status: 'snoozed' } : a));
     } else if (type === 'webhook.delivery') {
-      setWebhookDeliveries(prev => [data, ...prev.slice(0, 99)]);
+      setWebhookDeliveries(prev => [data, ...prev.filter(d => d.id !== data.id).slice(0, 99)]);
+      setWebhooksList(prev => prev.map(w => w.id === data.webhookId ? {
+        ...w, lastTriggered: data.createdAt, totalDeliveries: Number(w.totalDeliveries || 0) + 1,
+        failedDeliveries: Number(w.failedDeliveries || 0) + Number(data.status === 'failed')
+      } : w));
     } else if (type === 'ip.blocked') {
-      setBlockList(prev => [data, ...prev]);
+      setBlockList(prev => [data, ...prev.filter(b=>b.id!==data.id)]);
     } else if (type === 'ip.unblocked') {
       setBlockList(prev => prev.filter(b => b.id !== data.id && b.value !== data.value));
     } else if (type === 'security.audit') {
@@ -948,7 +955,27 @@ export const AdminDashboard: React.FC = () => {
     } else if (type === 'maintenance.changed') {
       setMaintenanceConfig(data);
     }
-  }, [isStreamPaused]);
+  }, [isStreamPaused, adminToken]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !adminToken || !['overview', 'reports', 'infra'].includes(activeTab)) return;
+    const controller = new AbortController();
+    async function refreshInfra() {
+      if (document.hidden) return;
+      try {
+        const res = await fetch('/api/admin/infra', { signal: controller.signal, headers: { 'x-admin-token': String(adminToken) } });
+        if (!res.ok) throw new Error();
+        const next = await res.json();
+        if (!next?.redis || !next.postgres || !next.system) throw new Error('Incomplete infrastructure response');
+        setInfraStatus(next);
+      } catch {
+        if (!controller.signal.aborted) setInfraStatus({ redis: {}, postgres: {}, system: {} });
+      }
+    }
+    if (activeTab === 'infra') void refreshInfra();
+    const timer = window.setInterval(refreshInfra, 15000);
+    return () => { controller.abort(); clearInterval(timer); };
+  }, [activeTab, adminToken, isAuthenticated]);
 
   const flushBufferedEvents = useCallback(() => {
     if (bufferedTraffic.length === 0) return;
@@ -959,6 +986,23 @@ export const AdminDashboard: React.FC = () => {
     });
     setBufferedTraffic([]);
   }, [bufferedTraffic]);
+
+  useEffect(() => {
+    if (!isAuthenticated || !adminToken || !['sessions','playback'].includes(activeTab)) return;
+    const controller = new AbortController();
+    const load = async () => {
+      try {
+        const res = await fetch('/api/admin/viewers',{signal:controller.signal,headers:{'x-admin-token':adminToken}});
+        if(!res.ok) throw Error();
+        const data = await res.json();
+        setViewers(data.viewers);
+        setPlaybackQualityMetrics(data.playback);
+      } catch {if(!controller.signal.aborted) showToast('Could not refresh playback sessions.');}
+    };
+    void load();
+    const timer = setInterval(load,10000);
+    return () => {controller.abort();clearInterval(timer)};
+  },[activeTab,isAuthenticated,adminToken]);
 
   const realtimeTopics = useMemo(() => ['*'], []);
   const handleBatchRealtimeEvents = useCallback((batch: RealtimeEnvelope[]) => {
@@ -979,11 +1023,20 @@ export const AdminDashboard: React.FC = () => {
     onBatchEvents: handleBatchRealtimeEvents
   });
 
+  async function adminWrite(url: string, init: RequestInit) {
+    const response = await fetch(url, init);
+    if (!response.ok) {
+      const body = await response.json().catch(() => ({}));
+      throw new Error(body.error || 'Update failed (' + response.status + ')');
+    }
+    return response;
+  }
+
   // Handler: Save Alert Rule
   const handleSaveAlertRule = async (rule: Partial<AlertRule>) => {
-    if (!adminToken) return;
+    if (!adminToken) return false;
     try {
-      const res = await fetch('/api/admin/alerts/rules', {
+      const res = await adminWrite('/api/admin/alerts/rules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify(rule)
@@ -1000,17 +1053,19 @@ export const AdminDashboard: React.FC = () => {
           return [data.rule, ...prev];
         });
         showToast('Alert rule saved.');
+        return true;
       }
     } catch (e: any) {
       showToast(`Rule error: ${e.message}`);
     }
+    return false;
   };
 
   // Handler: Delete Alert Rule
   const handleDeleteAlertRule = async (id: string) => {
     if (!adminToken) return;
     try {
-      await fetch(`/api/admin/alerts/rules/${encodeURIComponent(id)}`, {
+      await adminWrite(`/api/admin/alerts/rules/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: { 'x-admin-token': adminToken }
       });
@@ -1025,56 +1080,56 @@ export const AdminDashboard: React.FC = () => {
   const handleAckAlert = async (id: string) => {
     if (!adminToken) return;
     try {
-      await fetch(`/api/admin/alerts/${encodeURIComponent(id)}/ack`, {
+      await adminWrite(`/api/admin/alerts/${encodeURIComponent(id)}/ack`, {
         method: 'POST',
         headers: { 'x-admin-token': adminToken }
       });
       setActiveAlerts(prev => prev.map(a => a.id === id ? { ...a, status: 'acknowledged' } : a));
       setUnreadAlertsCount(prev => Math.max(0, prev - 1));
       showToast('Alert acknowledged.');
-    } catch {}
+    } catch (error) { showToast(error instanceof Error ? error.message : 'Request failed'); }
   };
 
   // Handler: Snooze Alert
   const handleSnoozeAlert = async (id: string, minutes: number) => {
     if (!adminToken) return;
     try {
-      await fetch(`/api/admin/alerts/${encodeURIComponent(id)}/snooze`, {
+      await adminWrite(`/api/admin/alerts/${encodeURIComponent(id)}/snooze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify({ minutes })
       });
       setActiveAlerts(prev => prev.map(a => a.id === id ? { ...a, status: 'snoozed' } : a));
       showToast(`Alert snoozed for ${minutes} minutes.`);
-    } catch {}
+    } catch (error) { showToast(error instanceof Error ? error.message : 'Request failed'); }
   };
 
   // Handler: Mark all alerts as read
   const handleMarkAllAlertsRead = async () => {
     if (!adminToken) return;
     try {
-      await fetch('/api/admin/alerts/read-all', {
+      await adminWrite('/api/admin/alerts/read-all', {
         method: 'POST',
         headers: { 'x-admin-token': adminToken }
       });
       setActiveAlerts(prev => prev.map(a => ({ ...a, status: 'acknowledged' })));
       setUnreadAlertsCount(0);
       showToast('All alerts marked as read.');
-    } catch {}
+    } catch (error) { showToast(error instanceof Error ? error.message : 'Request failed'); }
   };
 
   // Handler: Block Target (IP, CIDR, Device, Country)
   const handleBlockTarget = async (item: { type: string; value: string; reason: string; durationHours?: number }) => {
     if (!adminToken) return;
     try {
-      const res = await fetch('/api/admin/security/block-list', {
+      const res = await adminWrite('/api/admin/security/block-list', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify(item)
       });
       const data = await res.json();
       if (res.ok && data.blocked) {
-        setBlockList(prev => [data.blocked, ...prev]);
+        setBlockList(prev => [data.blocked, ...prev.filter(b=>b.id!==data.blocked.id)]);
         setAutoBlockSuggestions(prev => prev.filter(s => s.ip !== item.value));
         showToast(`Target [${item.value}] added to security block list.`);
       }
@@ -1087,7 +1142,7 @@ export const AdminDashboard: React.FC = () => {
   const handleUnblockTarget = async (id: string) => {
     if (!adminToken) return;
     try {
-      await fetch(`/api/admin/security/block-list/${encodeURIComponent(id)}`, {
+      await adminWrite(`/api/admin/security/block-list/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: { 'x-admin-token': adminToken }
       });
@@ -1102,38 +1157,38 @@ export const AdminDashboard: React.FC = () => {
   const handleDismissAutoBlock = async (ip: string) => {
     if (!adminToken) return;
     try {
-      await fetch('/api/admin/security/suggestions/dismiss', {
+      await adminWrite('/api/admin/security/suggestions/dismiss', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify({ ip })
       });
       setAutoBlockSuggestions(prev => prev.filter(s => s.ip !== ip));
-    } catch {}
+    } catch (error) { showToast(error instanceof Error ? error.message : 'Request failed'); }
   };
 
   // Handler: Sign Out Everywhere
   const handleSignOutEverywhere = async () => {
     if (!adminToken) return;
     try {
-      await fetch('/api/admin/security/sessions/sign-out-everywhere', {
+      await adminWrite('/api/admin/security/sessions/sign-out-everywhere', {
         method: 'POST',
         headers: { 'x-admin-token': adminToken }
       });
       handleLogout();
-    } catch {}
+    } catch (error) { showToast(error instanceof Error ? error.message : 'Request failed'); }
   };
 
   // Handler: Send Message to Viewer Session
   const handleSendSessionMessage = async (sessionId: string, message: string) => {
     if (!adminToken) return;
     try {
-      const res = await fetch(`/api/admin/sessions/${encodeURIComponent(sessionId)}/message`, {
+      const res = await adminWrite(`/api/admin/sessions/${encodeURIComponent(sessionId)}/message`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify({ message })
       });
       if (res.ok) {
-        showToast('Message broadcast to viewer stream.');
+        showToast('Message queued for the next player update.');
       }
     } catch (e: any) {
       showToast(`Message error: ${e.message}`);
@@ -1144,7 +1199,7 @@ export const AdminDashboard: React.FC = () => {
   const handleTerminatePlaybackSession = async (sessionId: string, reason: string) => {
     if (!adminToken) return;
     try {
-      await fetch(`/api/admin/sessions/${encodeURIComponent(sessionId)}/terminate`, {
+      await adminWrite(`/api/admin/sessions/${encodeURIComponent(sessionId)}/terminate`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify({ reason })
@@ -1164,21 +1219,21 @@ export const AdminDashboard: React.FC = () => {
   const handleResolveError = async (fingerprint: string) => {
     if (!adminToken) return;
     try {
-      await fetch('/api/admin/errors/resolve', {
+      await adminWrite('/api/admin/errors/resolve', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify({ fingerprint })
       });
       setErrorGroups(prev => prev.map(e => e.fingerprint === fingerprint ? { ...e, status: 'resolved' } : e));
       showToast('Error fingerprint marked as resolved.');
-    } catch {}
+    } catch (error) { showToast(error instanceof Error ? error.message : 'Request failed'); }
   };
 
   // Handler: Update Maintenance
   const handleUpdateMaintenance = async (config: any) => {
-    if (!adminToken) return;
+    if (!adminToken) return false;
     try {
-      const res = await fetch('/api/admin/system/maintenance', {
+      const res = await adminWrite('/api/admin/system/maintenance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify(config)
@@ -1186,18 +1241,20 @@ export const AdminDashboard: React.FC = () => {
       const data = await res.json();
       if (res.ok && data.config) {
         setMaintenanceConfig(data.config);
-        showToast('Maintenance configuration updated.');
+        showToast('Maintenance settings saved.');
+        return true;
       }
     } catch (e: any) {
       showToast(`Maintenance error: ${e.message}`);
     }
+    return false;
   };
 
   // Handler: Save Announcement
   const handleSaveAnnouncement = async (ann: any) => {
-    if (!adminToken) return;
+    if (!adminToken) return false;
     try {
-      const res = await fetch('/api/admin/system/announcements', {
+      const res = await adminWrite('/api/admin/system/announcements', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify(ann)
@@ -1206,30 +1263,34 @@ export const AdminDashboard: React.FC = () => {
       if (res.ok && data.announcement) {
         setAnnouncements(prev => [data.announcement, ...prev.filter(a => a.id !== data.announcement.id)]);
         showToast('Announcement banner published.');
+        return true;
       }
     } catch (e: any) {
       showToast(`Announcement error: ${e.message}`);
     }
+    return false;
   };
 
   // Handler: Delete Announcement
   const handleDeleteAnnouncement = async (id: string) => {
-    if (!adminToken) return;
+    if (!adminToken) return false;
     try {
-      await fetch(`/api/admin/system/announcements/${encodeURIComponent(id)}`, {
+      await adminWrite(`/api/admin/system/announcements/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: { 'x-admin-token': adminToken }
       });
       setAnnouncements(prev => prev.filter(a => a.id !== id));
       showToast('Announcement removed.');
-    } catch {}
+      return true;
+    } catch (error) { showToast(error instanceof Error ? error.message : 'Request failed'); }
+    return false;
   };
 
   // Handler: Update Data Retention
   const handleUpdateDataRetention = async (config: any) => {
-    if (!adminToken) return;
+    if (!adminToken) return false;
     try {
-      const res = await fetch('/api/admin/system/retention', {
+      const res = await adminWrite('/api/admin/system/retention', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-admin-token': adminToken },
         body: JSON.stringify(config)
@@ -1238,10 +1299,12 @@ export const AdminDashboard: React.FC = () => {
       if (res.ok && data.config) {
         setDataRetentionConfig(data.config);
         showToast('Data retention policies saved.');
+        return true;
       }
     } catch (e: any) {
       showToast(`Retention error: ${e.message}`);
     }
+    return false;
   };
 
   // Handler: Trigger Demo Seeding Wave
@@ -1316,7 +1379,7 @@ export const AdminDashboard: React.FC = () => {
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        showToast(`🛡️ IP ${ip} blocked successfully.`);
+        showToast(`IP ${ip} blocked successfully.`);
       } else {
         showToast(`Failed to block IP: ${data.error || 'Server error'}`);
       }
@@ -1326,7 +1389,7 @@ export const AdminDashboard: React.FC = () => {
   };
 
   const handleCreateWebhook = async (data: { name: string; url: string; secret?: string; events: string[]; enabled: boolean }) => {
-    if (!adminToken) return;
+    if (!adminToken) return false;
     try {
       const res = await fetch('/api/admin/webhooks', {
         method: 'POST',
@@ -1340,16 +1403,18 @@ export const AdminDashboard: React.FC = () => {
       if (res.ok && resData.webhook) {
         setWebhooksList(prev => [resData.webhook, ...prev]);
         showToast(`Webhook "${resData.webhook.name}" registered successfully.`);
+        return true;
       } else {
         showToast(`Failed to create webhook: ${resData.error || 'Server error'}`);
       }
     } catch (e: any) {
       showToast(`Webhook creation error: ${e.message}`);
     }
+    return false;
   };
 
   const handleUpdateWebhook = async (id: string, data: any) => {
-    if (!adminToken) return;
+    if (!adminToken) return false;
     try {
       const res = await fetch(`/api/admin/webhooks/${encodeURIComponent(id)}`, {
         method: 'PUT',
@@ -1363,12 +1428,14 @@ export const AdminDashboard: React.FC = () => {
       if (res.ok && resData.webhook) {
         setWebhooksList(prev => prev.map(w => w.id === id ? resData.webhook : w));
         showToast('Webhook updated.');
+        return true;
       } else {
         showToast(`Failed to update webhook: ${resData.error || 'Server error'}`);
       }
     } catch (e: any) {
       showToast(`Update error: ${e.message}`);
     }
+    return false;
   };
 
   const handleDeleteWebhook = async (id: string) => {
@@ -1464,7 +1531,7 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  const handleResetFilters = () => {
+  const handleResetFilters = useCallback(() => {
     setHideHeartbeat(true);
     setHideLog(true);
     setErrorsOnly(false);
@@ -1484,9 +1551,9 @@ export const AdminDashboard: React.FC = () => {
     setSelectedStatusGroups(ALL_STATUS_GROUPS.map(s => s.id));
     setSelectedCategories(ALL_CATEGORIES.map(c => c.id));
     setTrafficSearchQuery('');
-  };
+  }, []);
 
-  const applyQuickPreset = (preset: 'all' | '3rdparty' | 'embed' | 'errors' | 'slow' | 'stream' | 'today') => {
+  const applyQuickPreset = useCallback((preset: 'all' | '3rdparty' | 'embed' | 'errors' | 'slow' | 'stream' | 'today') => {
     setActiveQuickPreset(preset);
     if (preset === 'all') {
       handleResetFilters();
@@ -1530,7 +1597,12 @@ export const AdminDashboard: React.FC = () => {
     } else if (preset === 'today') {
       setTrafficDateFilter('today');
     }
-  };
+  }, [handleResetFilters]);
+
+  const navigateAudience = useCallback((id:string) => {
+    if (id === 'errorsOnly') { applyQuickPreset('errors'); setActiveTab('traffic'); }
+    else setActiveTab(id as typeof activeTab);
+  }, [applyQuickPreset]);
 
   const isFiltersCustomized = useMemo(() => {
     if (!hideHeartbeat || !hideLog || errorsOnly || slowOnly || embedOnlyFilter || selectedDeviceIdFilter || trafficSearchQuery.trim()) return true;
@@ -1689,6 +1761,26 @@ export const AdminDashboard: React.FC = () => {
     trafficSearchQuery,
     trafficSortOrder
   ]);
+  const normalizedTrafficRows = useMemo(() => {
+    return filteredTraffic.map((l: any) => ({
+      id: String(l.id || `${l.timestamp}-${Math.random()}`),
+      method: l.method || 'GET',
+      path: l.path || '/',
+      status: l.statusCode || l.status || 200,
+      latencyMs: l.latencyMs || l.latency_ms || 0,
+      bytes: l.bytes || l.bytes_transferred || 0,
+      ip: l.ip || '127.0.0.1',
+      country: l.country || l.geo?.country,
+      source: l.isEmbed ? 'Embed' : l.path?.startsWith('/api/') ? 'API' : /\.[a-z0-9]{2,5}$/i.test(l.path) ? 'Asset' : 'Website',
+      referer: l.referer,
+      city: l.city || l.geo?.city,
+      timestamp: typeof l.timestamp === 'number' ? new Date(l.timestamp).toISOString() : (l.timestamp || new Date().toISOString()),
+      userAgent: l.userAgent || `${l.browser || ''} ${l.os || ''}`.trim() || undefined,
+      headers: l.headers,
+      body: l.body
+    }));
+  }, [filteredTraffic]);
+
 
   const filteredActiveUsers = useMemo(() => {
     if (!overview?.activeUsers) return [];
@@ -1741,8 +1833,8 @@ export const AdminDashboard: React.FC = () => {
   }, [activeTimelineData]);
 
   const trafficChartSeries = useMemo(() => [
-    { key: 'requests', label: 'HTTP Transactions', colorVar: '#38bdf8', unit: 'req' },
-    { key: 'bandwidthKb', label: 'Bandwidth Volume', colorVar: '#c084fc', unit: 'KB' },
+    { key: 'requests', label: 'HTTP Transactions', colorVar: 'var(--accent)', unit: 'req' },
+    { key: 'bandwidthKb', label: 'Bandwidth Volume', colorVar: 'var(--accent)', unit: 'KB' },
     { key: 'thirdParty', label: '3rd Party API Calls', colorVar: '#ec4899', unit: 'req' }
   ], []);
 
@@ -1778,25 +1870,25 @@ export const AdminDashboard: React.FC = () => {
   }, [trafficLogs]);
 
   const healthChartSeries = useMemo(() => [
-    { key: 'latency', label: 'Average Latency', colorVar: '#10b981', unit: 'ms' },
-    { key: 'p95Latency', label: 'P95 Latency', colorVar: '#f59e0b', unit: 'ms' },
-    { key: 'errorRate', label: 'Error Rate', colorVar: '#ef4444', unit: '%' }
+    { key: 'latency', label: 'Average Latency', colorVar: 'var(--success)', unit: 'ms' },
+    { key: 'p95Latency', label: 'P95 Latency', colorVar: 'var(--warning)', unit: 'ms' },
+    { key: 'errorRate', label: 'Error Rate', colorVar: 'var(--danger)', unit: '%' }
   ], []);
 
   // Loading state while checking token
   if (isAuthenticated === null) {
     return (
-      <div style={{
-        minHeight: '70vh',
+      <div className="va" data-mode={themeMode} role="status" style={{
+        minHeight: '100dvh',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
         flexDirection: 'column',
         gap: '12px',
-        color: 'var(--text-muted, #94a3b8)'
+        color: 'var(--text-muted)'
       }}>
-        <RefreshCw size={24} className="animate-spin" color="var(--accent-color, #38bdf8)" />
-        <span style={{ fontSize: '0.85rem' }}>Verifying Administrator Privileges...</span>
+        <RefreshCw size={24} className="animate-spin" color="var(--accent-color)" />
+        <span style={{ fontSize: '0.85rem' }}>Checking access…</span>
       </div>
     );
   }
@@ -1806,46 +1898,21 @@ export const AdminDashboard: React.FC = () => {
   // =========================================================================
   if (isAuthenticated === false) {
     return (
-      <div style={{
-        minHeight: '85vh',
+      <div className="va va-login" data-mode={themeMode} style={{
+        minHeight: '100dvh',
         display: 'flex',
         alignItems: 'center',
         justifyContent: 'center',
         padding: '1.5rem',
         color: 'var(--text-primary)'
       }}>
-        <div style={{
-          width: '100%',
-          maxWidth: '400px',
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '14px',
-          padding: '2.25rem 2rem',
-          boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.5)',
-          display: 'flex',
-          flexDirection: 'column',
-          alignItems: 'center'
-        }}>
-          {/* Minimal Icon */}
-          <div style={{
-            width: '52px',
-            height: '52px',
-            borderRadius: '12px',
-            backgroundColor: 'rgba(56, 189, 248, 0.1)',
-            border: '1px solid rgba(56, 189, 248, 0.25)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            marginBottom: '1.25rem'
-          }}>
-            <Shield size={26} color="var(--accent-color, #38bdf8)" />
-          </div>
-
+        <div className="va-panel" style={{width: '100%', maxWidth: '400px', padding: '2.25rem 2rem', display: 'flex', flexDirection: 'column', alignItems: 'center'}}>
+          <Brand/>
           <h2 style={{ margin: '0 0 6px', fontSize: '1.35rem', fontWeight: 700, letterSpacing: '-0.02em', textAlign: 'center' }}>
             Valor Admin
           </h2>
-          <p style={{ margin: '0 0 1.5rem', color: 'var(--text-muted, #94a3b8)', fontSize: '0.82rem', textAlign: 'center' }}>
-            System Telemetry & Session Controls
+          <p style={{ margin: '0 0 1.5rem', color: 'var(--text-muted)', fontSize: '0.82rem', textAlign: 'center' }}>
+            Sign in to manage your platform
           </p>
 
           {loginError && (
@@ -1855,7 +1922,7 @@ export const AdminDashboard: React.FC = () => {
               border: '1px solid rgba(239, 68, 68, 0.25)',
               borderRadius: '8px',
               padding: '10px 12px',
-              color: '#f87171',
+              color: 'var(--danger)',
               fontSize: '0.8rem',
               display: 'flex',
               alignItems: 'center',
@@ -1870,11 +1937,11 @@ export const AdminDashboard: React.FC = () => {
 
           <form onSubmit={handleLogin} style={{ width: '100%', display: 'flex', flexDirection: 'column', gap: '1rem' }}>
             <div>
-              <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-muted, #94a3b8)', marginBottom: '5px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              <label htmlFor="va-Username" style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-muted)', marginBottom: '5px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
                 Username
               </label>
               <div style={{ position: 'relative' }}>
-                <input
+                <input id="va-Username"
                   type="text"
                   value={loginUser}
                   onChange={(e) => setLoginUser(e.target.value)}
@@ -1884,24 +1951,24 @@ export const AdminDashboard: React.FC = () => {
                     width: '100%',
                     padding: '10px 14px 10px 38px',
                     borderRadius: '8px',
-                    border: '1px solid var(--border-color, rgba(255, 255, 255, 0.12))',
-                    backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                    border: '1px solid var(--border-color)',
+                    backgroundColor: 'var(--surface-2)',
                     color: 'var(--text-primary)',
                     fontSize: '0.88rem',
                     outline: 'none',
                     boxSizing: 'border-box'
                   }}
                 />
-                <Users size={15} color="var(--text-muted, #94a3b8)" style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)' }} />
+                <Users size={15} color="var(--text-muted)" style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)' }} />
               </div>
             </div>
 
             <div>
-              <label style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-muted, #94a3b8)', marginBottom: '5px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+              <label htmlFor="va-Password" style={{ display: 'block', fontSize: '0.72rem', fontWeight: 600, color: 'var(--text-muted)', marginBottom: '5px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
                 Password
               </label>
               <div style={{ position: 'relative' }}>
-                <input
+                <input id="va-Password"
                   type={showPassword ? 'text' : 'password'}
                   value={loginPass}
                   onChange={(e) => setLoginPass(e.target.value)}
@@ -1912,18 +1979,18 @@ export const AdminDashboard: React.FC = () => {
                     width: '100%',
                     padding: '10px 38px 10px 38px',
                     borderRadius: '8px',
-                    border: '1px solid var(--border-color, rgba(255, 255, 255, 0.12))',
-                    backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                    border: '1px solid var(--border-color)',
+                    backgroundColor: 'var(--surface-2)',
                     color: 'var(--text-primary)',
                     fontSize: '0.88rem',
                     outline: 'none',
                     boxSizing: 'border-box'
                   }}
                 />
-                <Lock size={15} color="var(--text-muted, #94a3b8)" style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)' }} />
+                <Lock size={15} color="var(--text-muted)" style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)' }} />
                 <button
                   type="button"
-                  onClick={() => setShowPassword(prev => !prev)}
+                  aria-label={showPassword ? "Hide password" : "Show password"} onClick={() => setShowPassword(prev => !prev)}
                   style={{
                     position: 'absolute',
                     right: '10px',
@@ -1931,7 +1998,7 @@ export const AdminDashboard: React.FC = () => {
                     transform: 'translateY(-50%)',
                     background: 'none',
                     border: 'none',
-                    color: 'var(--text-muted, #94a3b8)',
+                    color: 'var(--text-muted)',
                     cursor: 'pointer',
                     padding: '4px'
                   }}
@@ -1941,26 +2008,10 @@ export const AdminDashboard: React.FC = () => {
               </div>
             </div>
 
-            <button
+            <button data-variant="primary"
               type="submit"
               disabled={loginSubmitting}
-              style={{
-                width: '100%',
-                backgroundColor: 'var(--accent-color, #38bdf8)',
-                color: '#000',
-                border: 'none',
-                borderRadius: '8px',
-                padding: '11px',
-                fontSize: '0.88rem',
-                fontWeight: 600,
-                cursor: loginSubmitting ? 'not-allowed' : 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                gap: '8px',
-                marginTop: '0.5rem',
-                transition: 'all 0.15s ease'
-              }}
+              className="va-btn" style={{width: '100%', marginTop: '0.5rem'}}
             >
               {loginSubmitting ? (
                 <>
@@ -1980,7 +2031,7 @@ export const AdminDashboard: React.FC = () => {
             href="/"
             style={{
               marginTop: '1.5rem',
-              color: 'var(--text-muted, #94a3b8)',
+              color: 'var(--text-muted)',
               fontSize: '0.78rem',
               textDecoration: 'none',
               display: 'inline-flex',
@@ -2003,39 +2054,42 @@ export const AdminDashboard: React.FC = () => {
   const toggleTheme = () => {
     const next = themeMode === 'dark' ? 'light' : 'dark';
     setThemeMode(next);
-    document.documentElement.setAttribute('data-theme', next === 'light' ? 'soft-paper' : 'midnight-slate');
+    localStorage.setItem('valor.admin.theme', next);
   };
 
   const navTabs = [
     { id: 'overview', label: 'Overview', icon: BarChart3, group: 'CORE MONITORING' },
-    { id: 'traffic', label: 'Traffic Feed', icon: Radio, group: 'CORE MONITORING', badge: isStreamPaused ? 'Paused' : '● Live' },
-    { id: 'devices', label: 'Visitors & Devices', icon: Laptop, group: 'CORE MONITORING', badge: totalDevicesCount || devicesList.length ? `${totalDevicesCount || devicesList.length}` : undefined },
-    { id: 'sessions', label: 'Open Sessions', icon: Users, group: 'CORE MONITORING', badge: overview?.activeUsersCount ? `${overview.activeUsersCount} live` : undefined },
+    { id: 'reports', label: 'Activity reports', icon: Activity, group: 'CORE MONITORING' },
+    { id: 'traffic', label: 'Traffic feed', icon: Radio, group: 'CORE MONITORING', badge: isStreamPaused ? 'Paused' : connectionState === 'live' ? '● Live' : 'Offline' },
+    { id: 'devices', label: 'Visitors & devices', icon: Laptop, group: 'CORE MONITORING', badge: totalDevicesCount || devicesList.length ? `${totalDevicesCount || devicesList.length}` : undefined },
+    { id: 'sessions', label: 'Sessions', icon: Users, group: 'CORE MONITORING', badge: overview?.activeUsersCount ? `${overview.activeUsersCount} live` : undefined },
     
-    { id: 'alerts', label: 'Alert Rules & Center', icon: AlertTriangle, group: 'PLATFORM OPERATIONS', badge: unreadAlertsCount ? `${unreadAlertsCount} new` : undefined, badgeColor: 'var(--danger, #EC8F95)' },
-    { id: 'security', label: 'Security & Access Control', icon: Lock, group: 'PLATFORM OPERATIONS', badge: blockList.length ? `${blockList.length} blk` : undefined },
-    { id: 'playback', label: 'Playback Quality', icon: Film, group: 'PLATFORM OPERATIONS' },
-    { id: 'content', label: 'Content Insights', icon: TrendingUp, group: 'PLATFORM OPERATIONS' },
-    { id: 'geo', label: 'Geography & Traffic', icon: Globe, group: 'PLATFORM OPERATIONS' },
-    { id: 'errors', label: 'Error Tracking', icon: AlertCircle, group: 'PLATFORM OPERATIONS', badge: errorGroups.filter(e => e.status === 'active').length ? `${errorGroups.filter(e => e.status === 'active').length}` : undefined },
-    { id: 'infra', label: 'Infrastructure Health', icon: Server, group: 'PLATFORM OPERATIONS' },
+    { id: 'alerts', label: 'Alerts & rules', icon: AlertTriangle, group: 'PLATFORM OPERATIONS', badge: unreadAlertsCount ? `${unreadAlertsCount} new` : undefined, badgeColor: 'var(--danger)' },
+    { id: 'security', label: 'Access control', icon: Lock, group: 'PLATFORM OPERATIONS', badge: blockList.length ? `${blockList.length} blk` : undefined },
+    { id: 'playback', label: 'Playback quality', icon: Film, group: 'PLATFORM OPERATIONS' },
+    { id: 'content', label: 'Content insights', icon: TrendingUp, group: 'PLATFORM OPERATIONS' },
+    { id: 'geo', label: 'Audience & locations', icon: Globe, group: 'PLATFORM OPERATIONS' },
+    { id: 'errors', label: 'Error tracking', icon: AlertCircle, group: 'PLATFORM OPERATIONS', badge: errorGroups.filter(e => e.status === 'active').length ? `${errorGroups.filter(e => e.status === 'active').length}` : undefined },
+    { id: 'infra', label: 'Infrastructure', icon: Server, group: 'PLATFORM OPERATIONS' },
 
-    { id: 'thirdparty', label: '3rd Party APIs', icon: Zap, group: 'SYSTEM & INTEGRATIONS' },
-    { id: 'embeds', label: 'Online Streams & Embeds', icon: Film, group: 'SYSTEM & INTEGRATIONS' },
-    { id: 'webhooks', label: 'Webhooks & Outbound', icon: Send, group: 'SYSTEM & INTEGRATIONS' },
-    { id: 'users', label: 'Registered Accounts', icon: Database, group: 'SYSTEM & INTEGRATIONS' },
-    { id: 'audit', label: 'Audit Log Trail', icon: Shield, group: 'SYSTEM & INTEGRATIONS' },
-    { id: 'system', label: 'Maintenance & Policy', icon: SlidersHorizontal, group: 'SYSTEM & INTEGRATIONS' }
+    { id: 'proxy', label: 'Reverse proxy', icon: Server, group: 'SYSTEM & INTEGRATIONS' },
+    { id: 'thirdparty', label: 'External APIs', icon: Zap, group: 'SYSTEM & INTEGRATIONS' },
+    { id: 'embeds', label: 'Embed providers', icon: Film, group: 'SYSTEM & INTEGRATIONS' },
+    { id: 'webhooks', label: 'Webhooks', icon: Send, group: 'SYSTEM & INTEGRATIONS' },
+    { id: 'users', label: 'Registered accounts', icon: Database, group: 'SYSTEM & INTEGRATIONS' },
+    { id: 'audit', label: 'Audit log', icon: Shield, group: 'SYSTEM & INTEGRATIONS' },
+    { id: 'system', label: 'Platform settings', icon: SlidersHorizontal, group: 'SYSTEM & INTEGRATIONS' }
   ];
 
   return (
-    <div style={{
+    <div className="va va-app" data-compact={compact} data-mode={themeMode} style={{
       display: 'flex',
-      minHeight: '100vh',
-      background: 'var(--bg, #0F1217)',
-      color: 'var(--text-1, #E4E8EE)',
+      minHeight: '100dvh',
+      background: 'var(--bg)',
+      color: 'var(--text-1)',
       fontFamily: 'var(--font-ui, Inter, sans-serif)'
     }}>
+      {toastMessage && <div role="status" className="va-feedback">{toastMessage}</div>}
       {/* Toast Notification Container */}
       <EventToastContainer
         toasts={toasts}
@@ -2055,175 +2109,39 @@ export const AdminDashboard: React.FC = () => {
 
       {/* Inbound Webhook Info Modal */}
       <InboundWebhookModal
+        token={adminToken || ''}
         isOpen={inboundModalOpen}
         onClose={() => setInboundModalOpen(false)}
       />
 
-      {/* Left Sidebar Navigation */}
-      <aside style={{
-        width: '260px',
-        background: 'var(--surface-1, #151A21)',
-        borderRight: '1px solid var(--border, #262D39)',
-        display: 'flex',
-        flexDirection: 'column',
-        position: 'sticky',
-        top: 0,
-        height: '100vh',
-        overflowY: 'auto',
-        zIndex: 100,
-        flexShrink: 0
-      }}>
-        {/* Brand Header */}
-        <div style={{
-          padding: '20px',
-          borderBottom: '1px solid var(--border, #262D39)',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '10px'
-        }}>
-          <div style={{
-            width: '32px',
-            height: '32px',
-            borderRadius: '8px',
-            background: 'var(--accent, #8CA9EE)',
-            color: 'var(--on-accent, #0C1424)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontWeight: 800,
-            fontSize: '1.1rem'
-          }}>
-            V
-          </div>
-          <div>
-            <h2 style={{ margin: 0, fontSize: '1rem', fontWeight: 700, fontFamily: 'var(--font-display, Outfit)', color: 'var(--text-1, #E4E8EE)' }}>
-              Valor Portal
-            </h2>
-            <span style={{ fontSize: '0.7rem', color: 'var(--text-3, #8F99AA)', fontWeight: 600, letterSpacing: '0.04em' }}>
-              REAL-TIME ADMIN CONSOLE
-            </span>
-          </div>
+      {menuOpen && <button className="va-shade" aria-label="Close navigation" onClick={() => setMenuOpen(false)} />}
+      <aside id="va-sidebar" className={menuOpen ? 'va-open' : ''} aria-label="Administration">
+        <div className="va-brand"><Brand/><strong>Valor</strong><small>Admin</small>
+          <IconButton className="va-menu" title="Close navigation" onClick={()=>setMenuOpen(false)}><X/></IconButton>
         </div>
-
-        {/* Navigation Items Grouped */}
-        <div style={{ padding: '14px 10px', display: 'flex', flexDirection: 'column', gap: '14px', flex: 1 }}>
-          {['CORE MONITORING', 'PLATFORM OPERATIONS', 'SYSTEM & INTEGRATIONS'].map(groupName => {
-            const groupTabs = navTabs.filter(t => t.group === groupName);
-            return (
-              <div key={groupName} style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                <span style={{
-                  padding: '4px 10px',
-                  fontSize: '0.66rem',
-                  fontWeight: 700,
-                  color: 'var(--text-3, #8F99AA)',
-                  letterSpacing: '0.06em'
-                }}>
-                  {groupName}
-                </span>
-
-                {groupTabs.map(tab => {
-                  const Icon = tab.icon;
-                  const isActive = activeTab === tab.id;
-
-                  return (
-                    <button
-                      key={tab.id}
-                      onClick={() => setActiveTab(tab.id as any)}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        padding: '8px 12px',
-                        borderRadius: 'var(--radius-sm, 8px)',
-                        border: 'none',
-                        background: isActive ? 'var(--accent-soft, rgba(140, 169, 238, 0.14))' : 'transparent',
-                        color: isActive ? 'var(--accent, #8CA9EE)' : 'var(--text-2, #A9B2C0)',
-                        cursor: 'pointer',
-                        textAlign: 'left',
-                        fontSize: '0.82rem',
-                        fontWeight: isActive ? 700 : 500,
-                        transition: 'background-color 0.15s ease'
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '9px' }}>
-                        <Icon size={16} />
-                        <span>{tab.label}</span>
-                      </div>
-
-                      {tab.badge && (
-                        <span style={{
-                          fontSize: '0.68rem',
-                          fontWeight: 700,
-                          padding: '1px 6px',
-                          borderRadius: '999px',
-                          background: tab.badgeColor || (isActive ? 'var(--accent, #8CA9EE)' : 'var(--surface-3, #232B36)'),
-                          color: isActive ? 'var(--on-accent, #0C1424)' : 'var(--text-1, #E4E8EE)'
-                        }}>
-                          {tab.badge}
-                        </span>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            );
-          })}
-        </div>
-
-        {/* Sidebar Footer */}
-        <div style={{
-          padding: '14px',
-          borderTop: '1px solid var(--border, #262D39)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between'
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Shield size={14} color="var(--accent, #8CA9EE)" />
-            <span style={{ fontSize: '0.76rem', color: 'var(--text-2, #A9B2C0)' }}>Admin: <strong>{adminCallerIp || 'Local'}</strong></span>
-          </div>
-          <a
-            href="/"
-            title="Return to Player"
-            style={{ color: 'var(--text-3, #8F99AA)', display: 'flex', alignItems: 'center' }}
-          >
-            <ArrowLeft size={15} />
-          </a>
-        </div>
+        <nav aria-label="Workspace">
+          {Object.entries({'CORE MONITORING':'Monitoring','PLATFORM OPERATIONS':'Operations','SYSTEM & INTEGRATIONS':'Configuration'}).map(([group,label])=>
+            <section key={group} aria-label={label}>
+              <h2>{label}</h2>
+              {navTabs.filter(tab=>tab.group===group).map(({id,label,icon:Icon,badge})=>
+                <button key={id} aria-current={activeTab===id?'page':undefined} aria-label={label} title={label}
+                  onClick={()=>{setActiveTab(id as typeof activeTab);setMenuOpen(false)}}>
+                  <Icon size={16}/><span>{label}</span>{badge && <small>{badge}</small>}
+                </button>)}
+            </section>)}
+        </nav>
+        <a href="/" title="Return to player"><ArrowLeft size={16}/><span>Return to player</span></a>
       </aside>
-
-      {/* Main Content Area */}
-      <div style={{ flex: 1, display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-        {/* Top Bar */}
-        <header style={{
-          height: '60px',
-          background: 'var(--surface-1, #151A21)',
-          borderBottom: '1px solid var(--border, #262D39)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'space-between',
-          padding: '0 24px',
-          position: 'sticky',
-          top: 0,
-          zIndex: 90
-        }}>
-          {/* Active Tab Heading */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <h1 style={{
-              margin: 0,
-              fontSize: '1.05rem',
-              fontWeight: 700,
-              fontFamily: 'var(--font-display, Outfit)',
-              color: 'var(--text-1, #E4E8EE)',
-              textTransform: 'capitalize'
-            }}>
-              {navTabs.find(t => t.id === activeTab)?.label || activeTab}
-            </h1>
-          </div>
-
-          {/* Right Action Tools */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            {/* Real-Time Connection Indicator */}
+      <div className="va-body" inert={menuOpen}>
+        <header>
+          <IconButton className="va-collapse" title={compact?'Expand navigation':'Collapse navigation'}
+            aria-controls="va-sidebar" aria-expanded={!compact}
+            onClick={()=>{localStorage.setItem('valor.admin.compact',compact?'0':'1');setCompact(!compact)}}><PanelLeft/></IconButton>
+          <button ref={menuTrigger} className="va-menu va-btn" aria-label="Open navigation" aria-expanded={menuOpen} aria-controls="va-sidebar" onClick={()=>setMenuOpen(true)}><Menu/></button>
+          <Button className="va-search" title="Search commands" aria-label="Search commands" onClick={()=>setCommandPaletteOpen(true)}>
+            <Search/><span>Search workspace</span><kbd>⌘ K</kbd>
+          </Button>
+          <div className="va-tools">
             <ConnectionStatus
               status={connectionState}
               reconnectAttempt={reconnectAttempt}
@@ -2233,58 +2151,7 @@ export const AdminDashboard: React.FC = () => {
               onManualReconnect={manualReconnect}
             />
 
-            {/* Command Palette Trigger (Ctrl+K) */}
-            <button
-              onClick={() => setCommandPaletteOpen(true)}
-              title="Open Command Palette (Ctrl+K / Cmd+K)"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '6px',
-                background: 'var(--surface-2, #1B212A)',
-                border: '1px solid var(--border, #262D39)',
-                color: 'var(--text-2, #A9B2C0)',
-                padding: '5px 10px',
-                borderRadius: 'var(--radius-sm, 6px)',
-                fontSize: '0.76rem',
-                cursor: 'pointer'
-              }}
-            >
-              <Search size={13} />
-              <span>Search…</span>
-              <kbd style={{
-                background: 'var(--surface-3, #232B36)',
-                padding: '1px 4px',
-                borderRadius: '3px',
-                fontSize: '0.68rem',
-                color: 'var(--text-3, #8F99AA)'
-              }}>
-                Ctrl+K
-              </kbd>
-            </button>
-
-            {/* Inbound Webhooks API Modal Trigger */}
-            <button
-              onClick={() => setInboundModalOpen(true)}
-              title="View Inbound Webhooks HMAC-SHA256 documentation"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px',
-                background: 'var(--surface-2, #1B212A)',
-                border: '1px solid var(--border, #262D39)',
-                color: 'var(--text-2, #A9B2C0)',
-                padding: '5px 10px',
-                borderRadius: 'var(--radius-sm, 6px)',
-                fontSize: '0.76rem',
-                cursor: 'pointer'
-              }}
-            >
-              <Radio size={13} />
-              <span>Inbound API</span>
-            </button>
-
-            {/* Notification Center */}
+            <IconButton title="Inbound webhook documentation" onClick={()=>setInboundModalOpen(true)}><Webhook/></IconButton>
             <NotificationCenter
               alerts={activeAlerts}
               unreadCount={unreadAlertsCount}
@@ -2295,285 +2162,67 @@ export const AdminDashboard: React.FC = () => {
               onMarkAllAsRead={handleMarkAllAlertsRead}
             />
 
-            {/* Dark / Light Theme Toggle */}
-            <button
-              onClick={toggleTheme}
-              title={`Switch to ${themeMode === 'dark' ? 'Light' : 'Dark'} Theme`}
-              style={{
-                background: 'var(--surface-2, #1B212A)',
-                border: '1px solid var(--border, #262D39)',
-                color: 'var(--text-2, #A9B2C0)',
-                padding: '6px 9px',
-                borderRadius: 'var(--radius-sm, 6px)',
-                fontSize: '0.78rem',
-                cursor: 'pointer',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center'
-              }}
-            >
-              {themeMode === 'dark' ? '☀️' : '🌙'}
-            </button>
-
-            {/* Admin Logout */}
-            <button
-              onClick={handleLogout}
-              title="Sign Out"
-              style={{
-                background: 'rgba(236, 143, 149, 0.12)',
-                border: '1px solid var(--danger, #EC8F95)',
-                color: 'var(--danger, #EC8F95)',
-                padding: '5px 10px',
-                borderRadius: 'var(--radius-sm, 6px)',
-                fontSize: '0.76rem',
-                fontWeight: 600,
-                cursor: 'pointer',
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: '5px'
-              }}
-            >
-              <LogOut size={13} />
-              <span>Exit</span>
-            </button>
+            <IconButton title={themeMode==='dark'?'Switch to light mode':'Switch to dark mode'} onClick={toggleTheme}>
+              {themeMode==='dark'?<Sun/>:<Moon/>}
+            </IconButton>
+            <IconButton title="Sign out" onClick={handleLogout}><LogOut/></IconButton>
           </div>
         </header>
-
-        {/* Dashboard Main View Container */}
-        <main style={{ padding: '24px', flex: 1, overflowY: 'auto' }}>
-          {loading ? (
-            <AdminDashboardSkeleton />
-          ) : (
-            <>
+        <main key={activeTab}>
+          <div className="va-title">
+            <div><h1>{navTabs.find(t=>t.id===activeTab)?.label}</h1>
+            <small><Shield size={13}/> Administrator · {adminCallerIp || 'Local'}</small></div>
+            <Button disabled={refreshing} onClick={()=>fetchData(true)}><RefreshCw size={15}/>{refreshing?'Updating':'Refresh'}</Button>
+          </div>
+          {loading ? <AdminDashboardSkeleton/> : (<>
+      {(activeTab === 'webhooks' || (activeTab === 'overview' && incoming.length > 0)) &&
+        <section className="va-inbox">
+          <p>Live logs · Server-Sent Events · {connectionState} · {webhooksList.filter(w => w.enabled).length} outbound endpoints enabled</p>
+          <button onClick={() => setInboundModalOpen(true)}>Inbound API ↗</button>
+          <strong>Incoming webhooks</strong>
+          {!incoming.length && <p>No signed events in this session. Use Inbound API to run a local test.</p>}
+          {incoming.slice(0, activeTab === 'overview' ? 1 : 20).map(e =>
+            <p key={e.id}>{new Date(e.ts).toLocaleTimeString()} · {e.type} · {e.data.inboundEventId}</p>)}
+        </section>}
 
       {/* ========================================================================= */}
-      {/* TAB 1: OVERVIEW & INFRASTRUCTURE (ONLY IN THIS TAB) */}
-      {/* ========================================================================= */}
-      {activeTab === 'overview' && (
+      {['overview','geo','proxy'].includes(activeTab) && <Audience key={activeTab} mode={activeTab}
+        token={adminToken!} live={connectionState} refresh={refreshing}
+        navigate={navigateAudience} />}
+      {activeTab === 'overview' && <button className="va-health" style={{width:'100%'}} onClick={()=>setActiveTab('infra')}>
+        <Database size={18}/>Redis · {infraStatus.redis.status} <span>PostgreSQL · {infraStatus.postgres.status}</span><ArrowUpRight size={16}/>
+      </button>}
+      {activeTab === 'reports' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.75rem' }}>
           
-          {/* Top KPI Cards Grid */}
-          <div style={{
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
-            gap: '0.85rem'
-          }}>
-            {/* 1. Active Users */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '10px',
-              padding: '1.15rem'
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  Active Users
-                </span>
-                <Users size={16} color="var(--accent-color, #38bdf8)" />
-              </div>
-              <div style={{ fontSize: '1.85rem', fontWeight: 800, margin: '6px 0 2px', color: '#38bdf8' }}>
-                {overview?.activeUsersCount ?? 0}
-              </div>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
-                Past 3 minutes presence
-              </div>
-            </div>
-
-            {/* 2. Unique Visitors */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '10px',
-              padding: '1.15rem'
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  Unique Visitors
-                </span>
-                <Globe size={16} color="#4ade80" />
-              </div>
-              <div style={{ fontSize: '1.85rem', fontWeight: 800, margin: '6px 0 2px' }}>
-                {overview?.totalVisitors ?? 0}
-              </div>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
-                Tracked sessions & IPs
-              </div>
-            </div>
-
-            {/* 3. Bandwidth / Data */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '10px',
-              padding: '1.15rem'
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  Bandwidth
-                </span>
-                <HardDrive size={16} color="#a855f7" />
-              </div>
-              <div style={{ fontSize: '1.85rem', fontWeight: 800, margin: '6px 0 2px', color: '#c084fc' }}>
-                {formatBytes(overview?.totalBytes ?? 0)}
-              </div>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
-                Proxied payload volume
-              </div>
-            </div>
-
-            {/* 4. Total Proxied Requests */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '10px',
-              padding: '1.15rem'
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  Requests
-                </span>
-                <Activity size={16} color="#f59e0b" />
-              </div>
-              <div style={{ fontSize: '1.85rem', fontWeight: 800, margin: '6px 0 2px' }}>
-                {overview?.totalRequests?.toLocaleString() ?? 0}
-              </div>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
-                Total HTTP transactions
-              </div>
-            </div>
-
-            {/* 5. Avg Session Duration */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '10px',
-              padding: '1.15rem'
-            }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                  Avg Time Spent
-                </span>
-                <Clock size={16} color="#ec4899" />
-              </div>
-              <div style={{ fontSize: '1.85rem', fontWeight: 800, margin: '6px 0 2px' }}>
-                {formatDuration(overview?.avgDurationSeconds ?? 0)}
-              </div>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
-                Active session duration
-              </div>
-            </div>
+          <div className="va-metrics">
+            {[
+              { label: 'Active users', value: overview?.activeUsersCount, icon: Users, tab: 'sessions' },
+              { label: 'Unique visitors', value: overview?.totalVisitors, icon: Globe, tab: 'devices' },
+              { label: 'Bandwidth', value: overview && formatBytes(overview.totalBytes), icon: Zap, tab: 'traffic' },
+              { label: 'Requests', value: overview?.totalRequests, icon: Radio, tab: 'traffic' },
+              { label: 'Avg. session', value: overview && formatDuration(overview.avgDurationSeconds), icon: Activity, tab: 'sessions' }
+            ].map(({ label, value, icon: Icon, tab }) =>
+              <button key={label} onClick={() => setActiveTab(tab as typeof activeTab)}>
+                <Icon size={19}/><span>{label}</span><strong>{value?.toLocaleString() ?? '—'}</strong>
+              </button>)}
           </div>
-
-          {/* Infrastructure Health Strip (Redis, PostgreSQL, Reverse Proxy) */}
-          <div style={{
-            backgroundColor: 'var(--surface, #1e293b)',
-            border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-            borderRadius: '10px',
-            padding: '1rem 1.25rem',
-            display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
-            gap: '1rem',
-            alignItems: 'center'
-          }}>
-            {/* Redis Cache */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <div style={{
-                width: '36px',
-                height: '36px',
-                borderRadius: '8px',
-                backgroundColor: 'rgba(239, 68, 68, 0.1)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: '#ef4444'
-              }}>
-                <Zap size={18} />
-              </div>
-              <div>
-                <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>
-                  Redis Session Cache
-                </div>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
-                  {overview?.redis.connected ? (
-                    <span style={{ color: '#4ade80' }}>Connected (Port 6379)</span>
-                  ) : (
-                    <span style={{ color: '#facc15' }}>Fallback Local</span>
-                  )}
-                  {' • '}Hit ratio: {overview?.redis.hitRatio || '100%'}
-                </div>
-              </div>
-            </div>
-
-            {/* PostgreSQL Tier */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <div style={{
-                width: '36px',
-                height: '36px',
-                borderRadius: '8px',
-                backgroundColor: 'rgba(56, 189, 248, 0.1)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: '#38bdf8'
-              }}>
-                <Database size={18} />
-              </div>
-              <div>
-                <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>
-                  PostgreSQL Tier
-                </div>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
-                  {overview?.postgres.connected ? (
-                    <span style={{ color: '#4ade80' }}>Connected (Port 5432)</span>
-                  ) : (
-                    <span style={{ color: '#94a3b8' }}>SQLite Local</span>
-                  )}
-                  {' • '}Cloud Storage
-                </div>
-              </div>
-            </div>
-
-            {/* Reverse Proxy */}
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              <div style={{
-                width: '36px',
-                height: '36px',
-                borderRadius: '8px',
-                backgroundColor: 'rgba(168, 85, 247, 0.1)',
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                color: '#a855f7'
-              }}>
-                <Shield size={18} />
-              </div>
-              <div>
-                <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>
-                  Reverse Proxy
-                </div>
-                <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
-                  Port 80 (HTTP) <ArrowUpRight size={11} style={{ display: 'inline', verticalAlign: 'middle' }} /> Port 50001 (API)
-                </div>
-              </div>
-            </div>
-          </div>
+          <button className="va-health" onClick={() => setActiveTab('infra')}>
+            <Database size={19}/> Redis · {infraStatus.redis.status ?? 'Unknown'}
+            <span>{infraStatus.redis.totalKeys ?? '—'} keys</span>
+            <span>{infraStatus.redis.hitRatioPct ?? '—'}% hit rate</span>
+            <span>PostgreSQL · {infraStatus.postgres.status ?? 'Unknown'}</span>
+            <ArrowUpRight size={18}/>
+          </button>
 
           {/* Charts Row */}
           <div style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 460px), 1fr))',
             gap: '1.25rem'
           }}>
             {/* Chart 1: Multi-Timeframe Activity & Volume Chart */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '12px',
-              padding: '1.25rem',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '12px'
-            }}>
+            <div className="va-panel" style={{display: 'flex', flexDirection: 'column', gap: '12px'}}>
               {/* Header with Title and Timeframe Selector */}
               <div style={{
                 display: 'flex',
@@ -2589,7 +2238,7 @@ export const AdminDashboard: React.FC = () => {
                       padding: '2px 7px',
                       borderRadius: '10px',
                       backgroundColor: 'rgba(56, 189, 248, 0.1)',
-                      color: 'var(--accent-color, #38bdf8)',
+                      color: 'var(--accent-color)',
                       fontSize: '0.68rem',
                       fontWeight: 600
                     }}>
@@ -2599,7 +2248,7 @@ export const AdminDashboard: React.FC = () => {
                        activityTimeframe === 'month' ? 'Past 30 Days' : 'Past 12 Months'}
                     </span>
                   </div>
-                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
+                  <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                     HTTP request volume, bandwidth & 3rd party API calls over time
                   </span>
                 </div>
@@ -2607,10 +2256,10 @@ export const AdminDashboard: React.FC = () => {
                 {/* Timeframe Toggle Buttons */}
                 <div style={{
                   display: 'flex',
-                  backgroundColor: 'rgba(0, 0, 0, 0.3)',
+                  backgroundColor: 'var(--surface-2)',
                   padding: '3px',
                   borderRadius: '7px',
-                  border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
+                  border: '1px solid var(--border-color)',
                   gap: '2px'
                 }}>
                   {[
@@ -2618,7 +2267,7 @@ export const AdminDashboard: React.FC = () => {
                     { id: 'week', label: 'Week (7d)' },
                     { id: 'month', label: 'Month (30d)' },
                     { id: 'year', label: 'Months' },
-                    { id: 'custom_day', label: 'Any Day 📅' }
+                    { id: 'custom_day', label: 'Any Day ' }
                   ].map(tf => {
                     const isSelected = activityTimeframe === tf.id;
                     return (
@@ -2626,15 +2275,15 @@ export const AdminDashboard: React.FC = () => {
                         key={tf.id}
                         onClick={() => handleTimeframeChange(tf.id as any)}
                         style={{
-                          backgroundColor: isSelected ? 'var(--accent-color, #38bdf8)' : 'transparent',
-                          color: isSelected ? '#000' : 'var(--text-muted, #94a3b8)',
+                          backgroundColor: isSelected ? 'var(--accent-color)' : 'transparent',
+                          color: isSelected ? '#000' : 'var(--text-muted)',
                           border: 'none',
                           borderRadius: '5px',
                           padding: '4px 9px',
                           fontSize: '0.72rem',
                           fontWeight: isSelected ? 700 : 500,
                           cursor: 'pointer',
-                          transition: 'all 0.15s ease'
+                          transition: 'background-color var(--speed)'
                         }}
                       >
                         {tf.label}
@@ -2652,13 +2301,13 @@ export const AdminDashboard: React.FC = () => {
                 flexWrap: 'wrap',
                 gap: '8px',
                 padding: '7px 10px',
-                backgroundColor: 'rgba(255, 255, 255, 0.02)',
+                backgroundColor: 'var(--surface-2)',
                 borderRadius: '8px',
-                border: '1px solid rgba(255, 255, 255, 0.04)'
+                border: '1px solid var(--border)'
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', fontWeight: 600 }}>
-                    <Calendar size={13} color="#38bdf8" />
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '5px', fontSize: '0.72rem', color: 'var(--text-muted)', fontWeight: 600 }}>
+                    <Calendar size={13} color="var(--accent)" />
                     <span>Select Specific Day:</span>
                   </div>
                   <input
@@ -2669,8 +2318,8 @@ export const AdminDashboard: React.FC = () => {
                     style={{
                       padding: '3px 8px',
                       borderRadius: '5px',
-                      border: '1px solid var(--border-color, rgba(255, 255, 255, 0.12))',
-                      backgroundColor: 'rgba(0, 0, 0, 0.4)',
+                      border: '1px solid var(--border-color)',
+                      backgroundColor: 'var(--surface-2)',
                       color: 'var(--text-primary)',
                       fontSize: '0.72rem',
                       outline: 'none',
@@ -2679,7 +2328,7 @@ export const AdminDashboard: React.FC = () => {
                   />
                   {analytics?.availableDates && analytics.availableDates.length > 0 && (
                     <div style={{ display: 'flex', alignItems: 'center', gap: '4px', marginLeft: '4px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '0.68rem', color: 'var(--text-muted, #94a3b8)' }}>Active:</span>
+                      <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>Active:</span>
                       {analytics.availableDates.slice(0, 4).map(d => (
                         <button
                           key={d.day}
@@ -2689,7 +2338,7 @@ export const AdminDashboard: React.FC = () => {
                             borderRadius: '4px',
                             backgroundColor: selectedActivityDate === d.day && activityTimeframe === 'custom_day' ? 'rgba(56, 189, 248, 0.2)' : 'rgba(255, 255, 255, 0.04)',
                             border: selectedActivityDate === d.day && activityTimeframe === 'custom_day' ? '1px solid rgba(56, 189, 248, 0.4)' : '1px solid rgba(255, 255, 255, 0.06)',
-                            color: selectedActivityDate === d.day && activityTimeframe === 'custom_day' ? '#38bdf8' : 'var(--text-muted, #94a3b8)',
+                            color: selectedActivityDate === d.day && activityTimeframe === 'custom_day' ? 'var(--accent)' : 'var(--text-muted)',
                             fontSize: '0.67rem',
                             cursor: 'pointer',
                             fontWeight: 600
@@ -2706,8 +2355,8 @@ export const AdminDashboard: React.FC = () => {
                 {/* Legend */}
                 <div style={{ display: 'flex', alignItems: 'center', gap: '12px', fontSize: '0.7rem' }}>
                   <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <span style={{ width: '8px', height: '8px', backgroundColor: '#38bdf8', borderRadius: '2px' }} />
-                    <span style={{ color: 'var(--text-muted, #94a3b8)' }}>Total / Internal</span>
+                    <span style={{ width: '8px', height: '8px', backgroundColor: 'var(--accent)', borderRadius: '2px' }} />
+                    <span style={{ color: 'var(--text-muted)' }}>Total / Internal</span>
                   </span>
                   <span style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
                     <span style={{ width: '8px', height: '8px', backgroundColor: '#ec4899', borderRadius: '2px' }} />
@@ -2719,36 +2368,36 @@ export const AdminDashboard: React.FC = () => {
               {/* Period Summary KPI Strip */}
               <div style={{
                 display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 130px), 1fr))',
                 gap: '8px',
                 padding: '8px 10px',
-                backgroundColor: 'rgba(0, 0, 0, 0.2)',
+                backgroundColor: 'var(--surface-2)',
                 borderRadius: '8px'
               }}>
                 <div>
-                  <div style={{ fontSize: '0.65rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase' }}>Period Requests</div>
+                  <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Period Requests</div>
                   <div style={{ fontSize: '1.05rem', fontWeight: 700, color: 'var(--text-primary)' }}>
                     {analytics?.timeframeSummary?.totalRequests?.toLocaleString() ?? 0}
                   </div>
                 </div>
                 <div>
-                  <div style={{ fontSize: '0.65rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase' }}>3rd Party Calls</div>
+                  <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>3rd Party Calls</div>
                   <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#ec4899', display: 'flex', alignItems: 'center', gap: '4px' }}>
                     {analytics?.timeframeSummary?.thirdPartyRequests?.toLocaleString() ?? 0}
                     <span style={{ fontSize: '0.68rem', opacity: 0.8 }}>({analytics?.timeframeSummary?.thirdPartyRatio || '0%'})</span>
                   </div>
                 </div>
                 <div>
-                  <div style={{ fontSize: '0.65rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase' }}>Period Bandwidth</div>
-                  <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#c084fc' }}>
+                  <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Period Bandwidth</div>
+                  <div style={{ fontSize: '1.05rem', fontWeight: 700, color: 'var(--accent)' }}>
                     {formatBytes(analytics?.timeframeSummary?.totalBytes ?? 0)}
                   </div>
                 </div>
                 <div>
-                  <div style={{ fontSize: '0.65rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase' }}>Peak Activity</div>
-                  <div style={{ fontSize: '1.05rem', fontWeight: 700, color: '#f59e0b' }}>
+                  <div style={{ fontSize: '0.65rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Peak Activity</div>
+                  <div style={{ fontSize: '1.05rem', fontWeight: 700, color: 'var(--warning)' }}>
                     {analytics?.timeframeSummary?.peakActivity?.label || 'None'}
-                    <span style={{ fontSize: '0.68rem', color: 'var(--text-muted, #94a3b8)', marginLeft: '3px' }}>
+                    <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)', marginLeft: '3px' }}>
                       ({analytics?.timeframeSummary?.peakActivity?.requests || 0})
                     </span>
                   </div>
@@ -2808,7 +2457,7 @@ export const AdminDashboard: React.FC = () => {
                               <div style={{
                                 width: '100%',
                                 flex: 1,
-                                background: 'linear-gradient(180deg, #38bdf8 0%, rgba(56, 189, 248, 0.4) 100%)'
+                                background: 'var(--series)'
                               }} />
                             )}
 
@@ -2819,7 +2468,7 @@ export const AdminDashboard: React.FC = () => {
                                 left: '50%',
                                 transform: 'translateX(-50%)',
                                 fontSize: '0.62rem',
-                                color: 'var(--text-muted, #94a3b8)',
+                                color: 'var(--text-muted)',
                                 fontWeight: 700
                               }}>
                                 {totalReqs}
@@ -2831,7 +2480,7 @@ export const AdminDashboard: React.FC = () => {
                             width: '100%',
                             maxWidth: '12px',
                             height: '3px',
-                            backgroundColor: 'rgba(255, 255, 255, 0.05)',
+                            backgroundColor: 'var(--surface-2)',
                             borderRadius: '2px'
                           }} />
                         )}
@@ -2840,7 +2489,7 @@ export const AdminDashboard: React.FC = () => {
                           position: 'absolute',
                           bottom: '0',
                           fontSize: activeTimelineData.length > 20 ? '0.58rem' : '0.65rem',
-                          color: 'var(--text-muted, #94a3b8)',
+                          color: 'var(--text-muted)',
                           whiteSpace: 'nowrap'
                         }}>
                           {activeTimelineData.length > 24 && idx % 2 !== 0 ? '' : item.label}
@@ -2849,7 +2498,7 @@ export const AdminDashboard: React.FC = () => {
                     );
                   })
                 ) : (
-                  <div style={{ width: '100%', textAlign: 'center', alignSelf: 'center', color: 'var(--text-muted, #94a3b8)', fontSize: '0.8rem' }}>
+                  <div style={{ width: '100%', textAlign: 'center', alignSelf: 'center', color: 'var(--text-muted)', fontSize: '0.8rem' }}>
                     Collecting activity telemetry for selected timeframe...
                   </div>
                 )}
@@ -2857,33 +2506,26 @@ export const AdminDashboard: React.FC = () => {
             </div>
 
             {/* Chart 2: Time Spent Distribution */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '12px',
-              padding: '1.25rem',
-              display: 'flex',
-              flexDirection: 'column'
-            }}>
+            <div className="va-panel" style={{display: 'flex', flexDirection: 'column'}}>
               <div style={{ marginBottom: '1.25rem' }}>
                 <h3 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 600 }}>Time Spent Distribution</h3>
-                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>Session engagement duration buckets</span>
+                <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>Session engagement duration buckets</span>
               </div>
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '12px', flex: 1, justifyContent: 'center' }}>
                 {analytics?.timeSpentBuckets && analytics.timeSpentBuckets.map((bucket, i) => {
                   const widthPercent = Math.max(3, Math.min(100, Math.round((bucket.count / maxTimeBucketCount) * 100)));
-                  const colors = ['#38bdf8', '#818cf8', '#a855f7', '#ec4899', '#f43f5e', '#10b981'];
+                  const colors = ['var(--accent)', '#818cf8', 'var(--accent)', '#ec4899', '#f43f5e', 'var(--success)'];
                   const color = colors[i % colors.length];
                   return (
                     <div key={bucket.label} style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                       <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.75rem' }}>
                         <span style={{ fontWeight: 500 }}>{bucket.label} ({bucket.range})</span>
-                        <span style={{ color: 'var(--text-muted, #94a3b8)' }}>{bucket.count} user{bucket.count === 1 ? '' : 's'}</span>
+                        <span style={{ color: 'var(--text-muted)' }}>{bucket.count} user{bucket.count === 1 ? '' : 's'}</span>
                       </div>
                       <div style={{
                         height: '7px',
-                        backgroundColor: 'rgba(255, 255, 255, 0.05)',
+                        backgroundColor: 'var(--surface-2)',
                         borderRadius: '4px',
                         overflow: 'hidden'
                       }}>
@@ -2905,18 +2547,13 @@ export const AdminDashboard: React.FC = () => {
           {/* Client Breakdown Row (Browser & OS & Devices) */}
           <div style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))',
             gap: '1.25rem'
           }}>
             {/* Browsers */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '12px',
-              padding: '1.25rem'
-            }}>
+            <div className="va-panel">
               <h4 style={{ margin: '0 0 0.85rem', fontSize: '0.88rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Globe size={15} color="#38bdf8" />
+                <Globe size={15} color="var(--accent)" />
                 Browsers
               </h4>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -2925,30 +2562,25 @@ export const AdminDashboard: React.FC = () => {
                     <div key={item.name} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.78rem' }}>
                       <span style={{ fontWeight: 500 }}>{item.name}</span>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', width: '55%' }}>
-                        <div style={{ flex: 1, height: '5px', backgroundColor: 'rgba(255, 255, 255, 0.06)', borderRadius: '3px', overflow: 'hidden' }}>
-                          <div style={{ width: `${item.percentage}%`, height: '100%', backgroundColor: '#38bdf8' }} />
+                        <div style={{ flex: 1, height: '5px', backgroundColor: 'var(--surface-2)', borderRadius: '3px', overflow: 'hidden' }}>
+                          <div style={{ width: `${item.percentage}%`, height: '100%', backgroundColor: 'var(--accent)' }} />
                         </div>
-                        <span style={{ minWidth: '35px', textAlign: 'right', color: 'var(--text-muted, #94a3b8)', fontSize: '0.72rem' }}>
+                        <span style={{ minWidth: '35px', textAlign: 'right', color: 'var(--text-muted)', fontSize: '0.72rem' }}>
                           {item.percentage}%
                         </span>
                       </div>
                     </div>
                   ))
                 ) : (
-                  <div style={{ color: 'var(--text-muted, #94a3b8)', fontSize: '0.75rem' }}>No data</div>
+                  <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>No data</div>
                 )}
               </div>
             </div>
 
             {/* Operating Systems */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '12px',
-              padding: '1.25rem'
-            }}>
+            <div className="va-panel">
               <h4 style={{ margin: '0 0 0.85rem', fontSize: '0.88rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Cpu size={15} color="#a855f7" />
+                <Cpu size={15} color="var(--accent)" />
                 Operating Systems
               </h4>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -2957,30 +2589,25 @@ export const AdminDashboard: React.FC = () => {
                     <div key={item.name} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '0.78rem' }}>
                       <span style={{ fontWeight: 500 }}>{item.name}</span>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', width: '55%' }}>
-                        <div style={{ flex: 1, height: '5px', backgroundColor: 'rgba(255, 255, 255, 0.06)', borderRadius: '3px', overflow: 'hidden' }}>
-                          <div style={{ width: `${item.percentage}%`, height: '100%', backgroundColor: '#a855f7' }} />
+                        <div style={{ flex: 1, height: '5px', backgroundColor: 'var(--surface-2)', borderRadius: '3px', overflow: 'hidden' }}>
+                          <div style={{ width: `${item.percentage}%`, height: '100%', backgroundColor: 'var(--accent)' }} />
                         </div>
-                        <span style={{ minWidth: '35px', textAlign: 'right', color: 'var(--text-muted, #94a3b8)', fontSize: '0.72rem' }}>
+                        <span style={{ minWidth: '35px', textAlign: 'right', color: 'var(--text-muted)', fontSize: '0.72rem' }}>
                           {item.percentage}%
                         </span>
                       </div>
                     </div>
                   ))
                 ) : (
-                  <div style={{ color: 'var(--text-muted, #94a3b8)', fontSize: '0.75rem' }}>No data</div>
+                  <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>No data</div>
                 )}
               </div>
             </div>
 
             {/* Top Visited Routes */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '12px',
-              padding: '1.25rem'
-            }}>
+            <div className="va-panel">
               <h4 style={{ margin: '0 0 0.85rem', fontSize: '0.88rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Monitor size={15} color="#10b981" />
+                <Monitor size={15} color="var(--success)" />
                 Top Visited Paths
               </h4>
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
@@ -2990,31 +2617,24 @@ export const AdminDashboard: React.FC = () => {
                       <code style={{
                         padding: '2px 5px',
                         borderRadius: '4px',
-                        backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                        color: 'var(--accent-color, #38bdf8)',
+                        backgroundColor: 'var(--surface-2)',
+                        color: 'var(--accent-color)',
                         fontSize: '0.75rem'
                       }}>
                         {p.path}
                       </code>
-                      <span style={{ color: 'var(--text-muted, #94a3b8)', fontSize: '0.72rem', fontWeight: 600 }}>
+                      <span style={{ color: 'var(--text-muted)', fontSize: '0.72rem', fontWeight: 600 }}>
                         {p.count} hits
                       </span>
                     </div>
                   ))
                 ) : (
-                  <div style={{ color: 'var(--text-muted, #94a3b8)', fontSize: '0.75rem' }}>No records</div>
+                  <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem' }}>No records</div>
                 )}
               </div>
             </div>
             {/* 3rd Party APIs Breakdown */}
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '12px',
-              padding: '1.25rem',
-              display: 'flex',
-              flexDirection: 'column'
-            }}>
+            <div className="va-panel" style={{display: 'flex', flexDirection: 'column'}}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem' }}>
                 <h4 style={{ margin: 0, fontSize: '0.88rem', fontWeight: 600, display: 'flex', alignItems: 'center', gap: '8px', color: '#ec4899' }}>
                   <Zap size={15} color="#ec4899" />
@@ -3031,7 +2651,7 @@ export const AdminDashboard: React.FC = () => {
                     padding: '2px 8px',
                     cursor: 'pointer',
                     fontWeight: 600,
-                    transition: 'all 0.15s ease'
+                    transition: 'background-color var(--speed)'
                   }}
                 >
                   View Details &rarr;
@@ -3049,19 +2669,19 @@ export const AdminDashboard: React.FC = () => {
                         <span style={{ fontSize: '0.74rem', color: '#ec4899', fontWeight: 700 }}>
                           {svc.requests.toLocaleString()} reqs
                         </span>
-                        <span style={{ fontSize: '0.68rem', color: 'var(--text-muted, #94a3b8)' }}>
+                        <span style={{ fontSize: '0.68rem', color: 'var(--text-muted)' }}>
                           ({formatBytes(svc.bytes)})
                         </span>
                       </div>
                     </div>
                   ))
                 ) : (
-                  <div style={{ color: 'var(--text-muted, #94a3b8)', fontSize: '0.75rem', textAlign: 'center', padding: '8px 0' }}>
+                  <div style={{ color: 'var(--text-muted)', fontSize: '0.75rem', textAlign: 'center', padding: '8px 0' }}>
                     No 3rd party calls logged in this period
                   </div>
                 )}
                 {analytics?.thirdPartyStats?.totalRequests ? (
-                  <div style={{ marginTop: '4px', paddingTop: '6px', borderTop: '1px solid rgba(255, 255, 255, 0.05)', display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
+                  <div style={{ marginTop: '4px', paddingTop: '6px', borderTop: '1px solid rgba(255, 255, 255, 0.05)', display: 'flex', justifyContent: 'space-between', fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                     <span>Total 3rd party share:</span>
                     <span style={{ color: '#ec4899', fontWeight: 700 }}>{analytics?.timeframeSummary?.thirdPartyRatio || '0%'}</span>
                   </div>
@@ -3073,7 +2693,7 @@ export const AdminDashboard: React.FC = () => {
           {/* Live Telemetry & System Health Performance Graphs */}
           <div style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(460px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 460px), 1fr))',
             gap: '1.25rem'
           }}>
             <LiveChart
@@ -3142,19 +2762,9 @@ export const AdminDashboard: React.FC = () => {
       {/* ========================================================================= */}
       {activeTab === 'thirdparty' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>
-          <ThirdPartyMonitor />
+
           {/* Header Card */}
-          <div style={{
-            backgroundColor: 'var(--surface, #1e293b)',
-            border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-            borderRadius: '12px',
-            padding: '1.25rem 1.5rem',
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            flexWrap: 'wrap',
-            gap: '12px'
-          }}>
+          <div className="va-panel" style={{padding: '1.25rem 1.5rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px'}}>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <Zap size={20} color="#ec4899" />
@@ -3171,7 +2781,7 @@ export const AdminDashboard: React.FC = () => {
                   Upstream Telemetry
                 </span>
               </div>
-              <p style={{ margin: '4px 0 0', color: 'var(--text-muted, #94a3b8)', fontSize: '0.76rem' }}>
+              <p style={{ margin: '4px 0 0', color: 'var(--text-muted)', fontSize: '0.76rem' }}>
                 Performance tracking, latency metrics, and health tests for external services: VLR.gg (Esports Scraper), Trakt.tv, TheMovieDB, and OpenSubtitles.
               </p>
             </div>
@@ -3193,7 +2803,7 @@ export const AdminDashboard: React.FC = () => {
                   fontWeight: 600,
                   cursor: thirdPartyPingLoading ? 'not-allowed' : 'pointer',
                   opacity: thirdPartyPingLoading ? 0.7 : 1,
-                  transition: 'all 0.15s ease'
+                  transition: 'background-color var(--speed)'
                 }}
                 title="Test live connectivity and response times of upstream providers"
               >
@@ -3201,28 +2811,15 @@ export const AdminDashboard: React.FC = () => {
                 <span>{thirdPartyPingLoading ? 'Pinging Providers...' : 'Ping Providers Now'}</span>
               </button>
 
-              <button
+              <button data-variant="outline"
                 onClick={() => {
                   setSelectedCategories(['3rdparty']);
                   setSelectedProvider('all');
                   setActiveTab('traffic');
                 }}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '7px 14px',
-                  borderRadius: '6px',
-                  backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                  border: '1px solid var(--border-color, rgba(255, 255, 255, 0.1))',
-                  color: 'var(--text-primary)',
-                  fontSize: '0.78rem',
-                  fontWeight: 600,
-                  cursor: 'pointer',
-                  transition: 'all 0.15s ease'
-                }}
+                className="va-btn"
               >
-                <Radio size={13} color="#38bdf8" />
+                <Radio size={13} color="var(--accent)" />
                 <span>View in Traffic Feed</span>
               </button>
             </div>
@@ -3231,65 +2828,45 @@ export const AdminDashboard: React.FC = () => {
           {/* Top KPI Ribbon */}
           <div style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))',
             gap: '1rem'
           }}>
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '10px',
-              padding: '1rem 1.15rem'
-            }}>
-              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase', fontWeight: 600 }}>Total 3rd Party Calls</div>
+            <div className="va-panel" style={{padding: '1rem 1.15rem'}}>
+              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600 }}>Total 3rd Party Calls</div>
               <div style={{ fontSize: '1.4rem', fontWeight: 700, color: '#ec4899', marginTop: '4px' }}>
                 {analytics?.thirdPartyStats?.totalRequests?.toLocaleString() ?? 0}
               </div>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', marginTop: '2px' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
                 {analytics?.timeframeSummary?.thirdPartyRatio || '0%'} of all requests
               </div>
             </div>
 
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '10px',
-              padding: '1rem 1.15rem'
-            }}>
-              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase', fontWeight: 600 }}>Data Transferred</div>
-              <div style={{ fontSize: '1.4rem', fontWeight: 700, color: '#c084fc', marginTop: '4px' }}>
+            <div className="va-panel" style={{padding: '1rem 1.15rem'}}>
+              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600 }}>Data Transferred</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--accent)', marginTop: '4px' }}>
                 {formatBytes(analytics?.thirdPartyStats?.totalBytes ?? 0)}
               </div>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', marginTop: '2px' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
                 Upstream payload volume
               </div>
             </div>
 
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '10px',
-              padding: '1rem 1.15rem'
-            }}>
-              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase', fontWeight: 600 }}>Average Latency</div>
-              <div style={{ fontSize: '1.4rem', fontWeight: 700, color: '#fbbf24', marginTop: '4px' }}>
+            <div className="va-panel" style={{padding: '1rem 1.15rem'}}>
+              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600 }}>Average Latency</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--warning)', marginTop: '4px' }}>
                 {analytics?.thirdPartyStats?.avgLatencyMs ?? 0} <span style={{ fontSize: '0.9rem', fontWeight: 500 }}>ms</span>
               </div>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', marginTop: '2px' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
                 Scraping & proxy round-trip
               </div>
             </div>
 
-            <div style={{
-              backgroundColor: 'var(--surface, #1e293b)',
-              border: '1px solid var(--border-color, rgba(255, 255, 255, 0.07))',
-              borderRadius: '10px',
-              padding: '1rem 1.15rem'
-            }}>
-              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase', fontWeight: 600 }}>Active Endpoints</div>
-              <div style={{ fontSize: '1.4rem', fontWeight: 700, color: '#38bdf8', marginTop: '4px' }}>
+            <div className="va-panel" style={{padding: '1rem 1.15rem'}}>
+              <div style={{ fontSize: '0.7rem', color: 'var(--text-muted)', textTransform: 'uppercase', fontWeight: 600 }}>Active Endpoints</div>
+              <div style={{ fontSize: '1.4rem', fontWeight: 700, color: 'var(--accent)', marginTop: '4px' }}>
                 {analytics?.thirdPartyStats?.endpoints?.length ?? 0}
               </div>
-              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', marginTop: '2px' }}>
+              <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', marginTop: '2px' }}>
                 Unique proxied paths
               </div>
             </div>
@@ -3298,7 +2875,7 @@ export const AdminDashboard: React.FC = () => {
           {/* Upstream Providers Grid */}
           <div style={{
             display: 'grid',
-            gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
             gap: '1.25rem'
           }}>
             {[
@@ -3315,7 +2892,7 @@ export const AdminDashboard: React.FC = () => {
                 name: 'Trakt.tv',
                 tag: 'Cloud Sync & Scrobble',
                 desc: 'Synchronizes watch history, ratings, and playback scrobbling with Trakt cloud',
-                color: '#ef4444',
+                color: 'var(--danger)',
                 pingName: 'Trakt.tv (Scrobbler & Sync)'
               },
               {
@@ -3323,7 +2900,7 @@ export const AdminDashboard: React.FC = () => {
                 name: 'TheMovieDB',
                 tag: 'Metadata & Posters',
                 desc: 'Fetches high-resolution poster art, episode titles, cast bios, and metadata',
-                color: '#38bdf8',
+                color: 'var(--accent)',
                 pingName: 'TheMovieDB (Metadata & Posters)'
               },
               {
@@ -3331,7 +2908,7 @@ export const AdminDashboard: React.FC = () => {
                 name: 'OpenSubtitles',
                 tag: 'Subtitle Downloader',
                 desc: 'Multi-language subtitle search, synchronizations, and VTT / SRT downloads',
-                color: '#10b981',
+                color: 'var(--success)',
                 pingName: 'OpenSubtitles'
               }
             ].map((provider) => {
@@ -3343,15 +2920,7 @@ export const AdminDashboard: React.FC = () => {
               );
 
               return (
-                <div key={provider.id} style={{
-                  backgroundColor: 'var(--surface, #1e293b)',
-                  border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-                  borderRadius: '12px',
-                  padding: '1.25rem',
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: '12px'
-                }}>
+                <div key={provider.id} className="va-panel" style={{display: 'flex', flexDirection: 'column', gap: '12px'}}>
                   {/* Provider Header */}
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start' }}>
                     <div>
@@ -3369,7 +2938,7 @@ export const AdminDashboard: React.FC = () => {
                           {provider.tag}
                         </span>
                       </div>
-                      <p style={{ margin: '4px 0 0', fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)', lineHeight: '1.3' }}>
+                      <p style={{ margin: '4px 0 0', fontSize: '0.72rem', color: 'var(--text-muted)', lineHeight: '1.3' }}>
                         {provider.desc}
                       </p>
                     </div>
@@ -3385,10 +2954,10 @@ export const AdminDashboard: React.FC = () => {
                         fontSize: '0.68rem',
                         fontWeight: 600,
                         backgroundColor: pingResult.status === 'online' ? 'rgba(34, 197, 94, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                        color: pingResult.status === 'online' ? '#4ade80' : '#f87171',
+                        color: pingResult.status === 'online' ? 'var(--success)' : 'var(--danger)',
                         border: `1px solid ${pingResult.status === 'online' ? 'rgba(34, 197, 94, 0.3)' : 'rgba(239, 68, 68, 0.3)'}`
                       }}>
-                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: pingResult.status === 'online' ? '#22c55e' : '#ef4444' }} />
+                        <span style={{ width: '5px', height: '5px', borderRadius: '50%', backgroundColor: pingResult.status === 'online' ? 'var(--success)' : 'var(--danger)' }} />
                         {pingResult.status === 'online' ? `${pingResult.latencyMs}ms` : 'Error'}
                       </span>
                     )}
@@ -3400,25 +2969,25 @@ export const AdminDashboard: React.FC = () => {
                     gridTemplateColumns: 'repeat(3, 1fr)',
                     gap: '8px',
                     padding: '8px',
-                    backgroundColor: 'rgba(0, 0, 0, 0.2)',
+                    backgroundColor: 'var(--surface-2)',
                     borderRadius: '8px',
                     textAlign: 'center'
                   }}>
                     <div>
-                      <div style={{ fontSize: '0.64rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase' }}>Requests</div>
+                      <div style={{ fontSize: '0.64rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Requests</div>
                       <div style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--text-primary)', marginTop: '2px' }}>
                         {svcStats?.requests?.toLocaleString() ?? 0}
                       </div>
                     </div>
                     <div>
-                      <div style={{ fontSize: '0.64rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase' }}>Bandwidth</div>
-                      <div style={{ fontSize: '0.95rem', fontWeight: 700, color: '#c084fc', marginTop: '2px' }}>
+                      <div style={{ fontSize: '0.64rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Bandwidth</div>
+                      <div style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--accent)', marginTop: '2px' }}>
                         {formatBytes(svcStats?.bytes ?? 0)}
                       </div>
                     </div>
                     <div>
-                      <div style={{ fontSize: '0.64rem', color: 'var(--text-muted, #94a3b8)', textTransform: 'uppercase' }}>Avg Latency</div>
-                      <div style={{ fontSize: '0.95rem', fontWeight: 700, color: '#fbbf24', marginTop: '2px' }}>
+                      <div style={{ fontSize: '0.64rem', color: 'var(--text-muted)', textTransform: 'uppercase' }}>Avg Latency</div>
+                      <div style={{ fontSize: '0.95rem', fontWeight: 700, color: 'var(--warning)', marginTop: '2px' }}>
                         {svcStats?.avgLatencyMs ? `${svcStats.avgLatencyMs}ms` : '—'}
                       </div>
                     </div>
@@ -3444,7 +3013,7 @@ export const AdminDashboard: React.FC = () => {
                       fontSize: '0.74rem',
                       fontWeight: 600,
                       cursor: 'pointer',
-                      transition: 'all 0.15s ease'
+                      transition: 'background-color var(--speed)'
                     }}
                   >
                     <span>Filter {provider.name} in Traffic Feed</span>
@@ -3456,26 +3025,21 @@ export const AdminDashboard: React.FC = () => {
           </div>
 
           {/* Endpoints Detailed Table */}
-          <div style={{
-            backgroundColor: 'var(--surface, #1e293b)',
-            border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-            borderRadius: '12px',
-            overflow: 'hidden'
-          }}>
+          <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
             <div style={{
               padding: '1.15rem 1.5rem',
-              borderBottom: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
+              borderBottom: '1px solid var(--border-color)',
               display: 'flex',
               justifyContent: 'space-between',
               alignItems: 'center'
             }}>
               <div>
                 <h3 style={{ margin: 0, fontSize: '0.98rem', fontWeight: 600 }}>External Endpoint Invocations</h3>
-                <p style={{ margin: '2px 0 0', color: 'var(--text-muted, #94a3b8)', fontSize: '0.74rem' }}>
+                <p style={{ margin: '2px 0 0', color: 'var(--text-muted)', fontSize: '0.74rem' }}>
                   Granular performance per 3rd-party proxied route
                 </p>
               </div>
-              <span style={{ fontSize: '0.72rem', color: 'var(--text-muted, #94a3b8)' }}>
+              <span style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>
                 {analytics?.thirdPartyStats?.endpoints?.length ?? 0} endpoints tracked
               </span>
             </div>
@@ -3484,9 +3048,9 @@ export const AdminDashboard: React.FC = () => {
               <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.8rem' }}>
                 <thead>
                   <tr style={{
-                    backgroundColor: 'rgba(255, 255, 255, 0.02)',
-                    color: 'var(--text-muted, #94a3b8)',
-                    borderBottom: '1px solid var(--border-color, rgba(255, 255, 255, 0.06))',
+                    backgroundColor: 'var(--surface-2)',
+                    color: 'var(--text-muted)',
+                    borderBottom: '1px solid var(--border-color)',
                     fontSize: '0.7rem',
                     textTransform: 'uppercase',
                     letterSpacing: '0.04em'
@@ -3505,12 +3069,12 @@ export const AdminDashboard: React.FC = () => {
                   {analytics?.thirdPartyStats?.endpoints && analytics.thirdPartyStats.endpoints.length > 0 ? (
                     analytics.thirdPartyStats.endpoints.map((ep) => {
                       const isVlr = ep.service.toLowerCase().includes('vlr');
-                      const serviceColor = isVlr ? '#ec4899' : ep.service.toLowerCase().includes('trakt') ? '#ef4444' : '#38bdf8';
+                      const serviceColor = isVlr ? '#ec4899' : ep.service.toLowerCase().includes('trakt') ? 'var(--danger)' : 'var(--accent)';
                       const isHighLatency = (ep.avgLatencyMs || 0) > 1000;
 
                       return (
                         <tr key={ep.path} style={{
-                          borderBottom: '1px solid var(--border-color, rgba(255, 255, 255, 0.04))',
+                          borderBottom: '1px solid var(--border-color)',
                           transition: 'background-color 0.15s ease'
                         }}>
                           <td style={{ padding: '9px 14px' }}>
@@ -3532,12 +3096,12 @@ export const AdminDashboard: React.FC = () => {
                           <td style={{ padding: '9px 14px', fontWeight: 600 }}>
                             {ep.requests.toLocaleString()}
                           </td>
-                          <td style={{ padding: '9px 14px', color: '#c084fc' }}>
+                          <td style={{ padding: '9px 14px', color: 'var(--accent)' }}>
                             {formatBytes(ep.bytes)}
                           </td>
                           <td style={{ padding: '9px 14px' }}>
                             <span style={{
-                              color: isHighLatency ? '#f87171' : (ep.avgLatencyMs > 300 ? '#fbbf24' : '#4ade80'),
+                              color: isHighLatency ? 'var(--danger)' : (ep.avgLatencyMs > 300 ? 'var(--warning)' : 'var(--success)'),
                               fontWeight: 600
                             }}>
                               {ep.avgLatencyMs} ms
@@ -3545,12 +3109,12 @@ export const AdminDashboard: React.FC = () => {
                           </td>
                           <td style={{ padding: '9px 14px' }}>
                             {ep.errorCount > 0 ? (
-                              <span style={{ color: '#f87171', fontWeight: 600 }}>{ep.errorCount}</span>
+                              <span style={{ color: 'var(--danger)', fontWeight: 600 }}>{ep.errorCount}</span>
                             ) : (
-                              <span style={{ color: 'var(--text-muted, #94a3b8)' }}>0</span>
+                              <span style={{ color: 'var(--text-muted)' }}>0</span>
                             )}
                           </td>
-                          <td style={{ padding: '9px 14px', color: 'var(--text-muted, #94a3b8)', fontSize: '0.74rem' }}>
+                          <td style={{ padding: '9px 14px', color: 'var(--text-muted)', fontSize: '0.74rem' }}>
                             {ep.lastCalled ? String(ep.lastCalled).slice(0, 19).replace('T', ' ') : '—'}
                           </td>
                           <td style={{ padding: '9px 14px', textAlign: 'right' }}>
@@ -3565,7 +3129,7 @@ export const AdminDashboard: React.FC = () => {
                                 borderRadius: '4px',
                                 backgroundColor: 'rgba(56, 189, 248, 0.1)',
                                 border: '1px solid rgba(56, 189, 248, 0.25)',
-                                color: 'var(--accent-color, #38bdf8)',
+                                color: 'var(--accent-color)',
                                 fontSize: '0.7rem',
                                 fontWeight: 600,
                                 cursor: 'pointer'
@@ -3580,7 +3144,7 @@ export const AdminDashboard: React.FC = () => {
                     })
                   ) : (
                     <tr>
-                      <td colSpan={8} style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--text-muted, #94a3b8)' }}>
+                      <td colSpan={8} style={{ padding: '2rem 1rem', textAlign: 'center', color: 'var(--text-muted)' }}>
                         No third-party endpoint invocations captured for the current timeframe.
                       </td>
                     </tr>
@@ -3598,7 +3162,7 @@ export const AdminDashboard: React.FC = () => {
       {activeTab === 'sessions' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
           <SessionList
-            sessions={(overview?.activeUsers as any) || []}
+            token={adminToken!} sessions={viewers}
             onSendMessage={handleSendSessionMessage}
             onTerminateSession={handleTerminatePlaybackSession}
           />
@@ -3621,11 +3185,13 @@ export const AdminDashboard: React.FC = () => {
       {/* ========================================================================= */}
       {activeTab === 'traffic' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+          {(selectedDeviceIdFilter || selectedCategories.length < ALL_CATEGORIES.length || errorsOnly || selectedProvider !== 'all' || embedOnlyFilter || trafficSearchQuery) &&
+            <button className="va-filter-reset" onClick={handleResetFilters}>Clear applied filters ×</button>}
           <TrafficTools
-            logs={normalizedTrafficRows}
+            token={adminToken!} logs={normalizedTrafficRows}
             isPaused={isStreamPaused}
             bufferedCount={bufferedTraffic.length}
-            onTogglePause={() => setIsStreamPaused(p => !p)}
+            onTogglePause={() => { if (isStreamPaused) flushBufferedEvents(); setIsStreamPaused(p => !p); }}
             onApplyBuffer={flushBufferedEvents}
             onCopy={handleCopy}
           />
@@ -3636,26 +3202,21 @@ export const AdminDashboard: React.FC = () => {
       {/* TAB 4: REGISTERED ACCOUNTS (FOCUSED, NO CLUTTER) */}
       {/* ========================================================================= */}
       {activeTab === 'users' && (
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          overflow: 'hidden'
-        }}>
+        <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
           <div style={{
             padding: '1.15rem 1.5rem',
-            borderBottom: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
+            borderBottom: '1px solid var(--border-color)',
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center'
           }}>
             <div>
               <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600 }}>User Accounts</h3>
-              <p style={{ margin: '2px 0 0', color: 'var(--text-muted, #94a3b8)', fontSize: '0.75rem' }}>
+              <p style={{ margin: '2px 0 0', color: 'var(--text-muted)', fontSize: '0.75rem' }}>
                 Registered profiles and storage architectures
               </p>
             </div>
-            <span style={{ fontSize: '0.78rem', color: 'var(--text-muted, #94a3b8)' }}>
+            <span style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
               {usersList.length} Total Registered
             </span>
           </div>
@@ -3664,9 +3225,9 @@ export const AdminDashboard: React.FC = () => {
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
               <thead>
                 <tr style={{
-                  backgroundColor: 'rgba(255, 255, 255, 0.02)',
-                  color: 'var(--text-muted, #94a3b8)',
-                  borderBottom: '1px solid var(--border-color, rgba(255, 255, 255, 0.06))',
+                  backgroundColor: 'var(--surface-2)',
+                  color: 'var(--text-muted)',
+                  borderBottom: '1px solid var(--border-color)',
                   fontSize: '0.72rem',
                   textTransform: 'uppercase',
                   letterSpacing: '0.04em'
@@ -3685,15 +3246,15 @@ export const AdminDashboard: React.FC = () => {
                     const isCloud = account.storageMode.includes('PostgreSQL');
                     return (
                       <tr key={account.userId} style={{
-                        borderBottom: '1px solid var(--border-color, rgba(255, 255, 255, 0.04))'
+                        borderBottom: '1px solid var(--border-color)'
                       }}>
-                        <td style={{ padding: '10px 14px', fontFamily: 'monospace', color: 'var(--text-muted, #94a3b8)' }}>
+                        <td style={{ padding: '10px 14px', fontFamily: 'monospace', color: 'var(--text-muted)' }}>
                           {account.userId}
                         </td>
                         <td style={{ padding: '10px 14px' }}>
                           <div style={{ fontWeight: 600 }}>{account.name}</div>
                           {account.username && (
-                            <div style={{ fontSize: '0.72rem', color: 'var(--accent-color, #38bdf8)' }}>@{account.username}</div>
+                            <div style={{ fontSize: '0.72rem', color: 'var(--accent-color)' }}>@{account.username}</div>
                           )}
                         </td>
                         <td style={{ padding: '10px 14px' }}>
@@ -3706,13 +3267,13 @@ export const AdminDashboard: React.FC = () => {
                             fontSize: '0.72rem',
                             fontWeight: 600,
                             backgroundColor: isCloud ? 'rgba(56, 189, 248, 0.12)' : 'rgba(148, 163, 184, 0.12)',
-                            color: isCloud ? '#38bdf8' : '#cbd5e1'
+                            color: isCloud ? 'var(--accent)' : 'var(--text-2)'
                           }}>
                             {isCloud ? <Database size={11} /> : <HardDrive size={11} />}
                             {account.storageMode}
                           </span>
                         </td>
-                        <td style={{ padding: '10px 14px', color: 'var(--text-muted, #94a3b8)', fontSize: '0.78rem' }}>
+                        <td style={{ padding: '10px 14px', color: 'var(--text-muted)', fontSize: '0.78rem' }}>
                           {account.createdAt ? new Date(account.createdAt).toLocaleDateString() : 'N/A'}
                         </td>
                         <td style={{ padding: '10px 14px', fontWeight: 600 }}>
@@ -3726,7 +3287,7 @@ export const AdminDashboard: React.FC = () => {
                   })
                 ) : (
                   <tr>
-                    <td colSpan={6} style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-muted, #94a3b8)' }}>
+                    <td colSpan={6} style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-muted)' }}>
                       No registered user profiles found.
                     </td>
                   </tr>
@@ -3850,7 +3411,7 @@ export const AdminDashboard: React.FC = () => {
 
       {activeTab === 'system' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
-          <MaintenanceBroadcast
+          <MaintenanceBroadcast key={maintenanceConfig.updatedAt || "initial"}
             maintenance={maintenanceConfig}
             announcements={announcements}
             onUpdateMaintenance={handleUpdateMaintenance}

@@ -18,10 +18,11 @@ const fontOptions = [
   { value: 'monospace', label: 'Mono' }
 ];
 
-const PRESET_TEXT_COLORS = ['#ffffff', '#fef08a', '#67e8f9', '#86efac'];
-const PRESET_BG_COLORS = ['rgba(0, 0, 0, 0.75)', 'rgba(0, 0, 0, 0.4)', '#1e293b'];
+const PRESET_TEXT_COLORS = ['#ffffff', '#fef08a', '#67e8f9', '#86efac', '#fda4af', '#c4b5fd'];
+const PRESET_BG_COLORS = ['rgba(0, 0, 0, 0.75)', 'rgba(0, 0, 0, 0.4)', '#1e293b', '#000000'];
 
 export interface AudioSubPopoverProps {
+  defaultFolded?: boolean;
   audioStreams: MediaStream[];
   audioTracks: CustomAudioTrack[];
   selectedAudioTrack: CustomAudioTrack | null;
@@ -67,6 +68,7 @@ export interface AudioSubPopoverProps {
 }
 
 export const AudioSubPopover: React.FC<AudioSubPopoverProps> = ({
+  defaultFolded = false,
   audioStreams,
   audioTracks,
   selectedAudioTrack,
@@ -116,9 +118,8 @@ export const AudioSubPopover: React.FC<AudioSubPopoverProps> = ({
   const [showCustomSearch, setShowCustomSearch] = useState(false);
   const [customSearchText, setCustomSearchText] = useState('');
 
-  // Mobile segmented tab state (Audio | Subs | Transcript | Style)
+  // Mobile segmented tab state (Audio | Subs | Transcript | Style | Video)
   const [mobileTab, setMobileTab] = useState<'audio' | 'subs' | 'transcript' | 'style'>('subs');
-
   // Device & orientation detection for responsive presentation (mobile portrait/landscape vs desktop popover)
   const [deviceState, setDeviceState] = useState(() => {
     if (typeof window === 'undefined') {
@@ -186,8 +187,8 @@ export const AudioSubPopover: React.FC<AudioSubPopoverProps> = ({
     }
   };
 
-  // Unified rightTab state: 'transcript' | 'style', persisted in subSettings (keeps showViewColumn/showStyleColumn working)
-  const rightTab: 'transcript' | 'style' = subSettings?.rightTab || (subSettings?.showStyleColumn ? 'style' : 'transcript');
+  const rightTab = subSettings?.rightTab === 'style' ||
+    (!subSettings?.rightTab && subSettings?.showStyleColumn) ? 'style' : 'transcript';
 
   // Foldable state for desktop Transcript & Style pane
   const [isFolded, setIsFolded] = useState<boolean>(() => {
@@ -195,7 +196,7 @@ export const AudioSubPopover: React.FC<AudioSubPopoverProps> = ({
       const saved = localStorage.getItem('valor_sub_folded');
       if (saved !== null) return JSON.parse(saved);
     } catch {}
-    return subSettings?.isFolded ?? false;
+    return subSettings?.isFolded ?? defaultFolded;
   });
 
   const toggleFold = () => {
@@ -923,6 +924,7 @@ export const AudioSubPopover: React.FC<AudioSubPopoverProps> = ({
               >
                 Style
               </button>
+
             </div>
 
             <button
@@ -1001,6 +1003,7 @@ export const AudioSubPopover: React.FC<AudioSubPopoverProps> = ({
                 >
                   Style
                 </button>
+
               </div>
             </div>
 

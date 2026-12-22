@@ -3,18 +3,20 @@ import { SkipForward } from 'lucide-react';
 import type { Bookmark } from '../../types/media';
 
 export interface SkipIntroButtonProps {
+  actionProps?: React.ButtonHTMLAttributes<HTMLButtonElement>;
   bookmark?: Bookmark | null;
   onSkip: (endTimeOrEvent: any) => void;
   label?: string;
   shortcutHint?: string;
 }
 
-export const SkipIntroButton: React.FC<SkipIntroButtonProps> = ({ bookmark, onSkip, label, shortcutHint }) => {
+export const SkipIntroButton: React.FC<SkipIntroButtonProps> = ({ actionProps, bookmark, onSkip, label, shortcutHint }) => {
   const isOutro = label === 'Outro' || label === 'Watch Creds' || bookmark?.isOutro || bookmark?.category === 'Outro';
   const displayLabel = isOutro ? 'Watch Creds' : `Skip ${label || bookmark?.label || bookmark?.category || 'Intro'}`;
 
   return (
     <button
+      {...actionProps}
       onClick={(e) => {
         e.stopPropagation();
         onSkip(e);

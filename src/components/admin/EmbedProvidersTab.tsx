@@ -17,7 +17,7 @@ import {
   type EmbedProvider, 
   DEFAULT_EMBED_PROVIDERS, 
   getEmbedProviders, 
-  saveEmbedProviders, 
+  saveEmbedProviders, fetchEmbedProvidersFromServer,
   buildEmbedUrl, 
   parseIframeSnippet 
 } from '../../services/embedProviders';
@@ -38,7 +38,11 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
   const [isSaved, setIsSaved] = useState<boolean>(false);
 
   useEffect(() => {
-    setProviders(getEmbedProviders());
+    let active = true;
+    void fetchEmbedProvidersFromServer().then(list => {
+      if (active) { setProviders(list); setSelectedId(list[0].id); }
+    });
+    return () => { active = false; };
   }, []);
 
   const activeProvider = providers.find(p => p.id === selectedId) || providers[0];
@@ -99,14 +103,16 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
       setIsSaved(true);
       onNotify?.('Online stream & iframe provider settings updated successfully!', 'success');
     } catch (e) {
-      onNotify?.('Failed to save settings to server.', 'error');
+      onNotify?.(e instanceof Error ? e.message : 'Could not save settings', 'error');
     }
   };
 
-  const handleResetDefaults = () => {
+  const handleResetDefaults = async () => {
+    try { await saveEmbedProviders(DEFAULT_EMBED_PROVIDERS, token); }
+    catch { onNotify?.('Could not restore defaults.', 'error'); return; }
     setProviders(DEFAULT_EMBED_PROVIDERS);
     setSelectedId(DEFAULT_EMBED_PROVIDERS[0].id);
-    saveEmbedProviders(DEFAULT_EMBED_PROVIDERS, token);
+
     setIsSaved(true);
     onNotify?.('Reset all providers to default configuration.', 'info');
   };
@@ -121,7 +127,7 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
   };
 
   const generatedMovieUrl = activeProvider
-    ? buildEmbedUrl(activeProvider.id, testVideo, 0, testSeason, testEpisode)
+    ? buildEmbedUrl(activeProvider.id, testVideo, 0, testSeason, testEpisode, activeProvider)
     : '';
 
   const testTvVideo = {
@@ -130,83 +136,48 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
   };
 
   const generatedTvUrl = activeProvider
-    ? buildEmbedUrl(activeProvider.id, testTvVideo, 0, testSeason, testEpisode)
+    ? buildEmbedUrl(activeProvider.id, testTvVideo, 0, testSeason, testEpisode, activeProvider)
     : '';
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '24px' }}>
       {/* Top Banner */}
-      <div style={{
-        background: 'linear-gradient(135deg, rgba(30, 36, 51, 0.7) 0%, rgba(18, 22, 33, 0.9) 100%)',
-        border: '1px solid rgba(255, 255, 255, 0.08)',
-        borderRadius: '16px',
-        padding: '24px',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'space-between',
-        flexWrap: 'wrap',
-        gap: '16px'
-      }}>
+      <div className="va-panel" style={{display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '16px'}}>
         <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
           <div style={{
             width: '48px',
             height: '48px',
             borderRadius: '12px',
-            background: 'rgba(139, 92, 246, 0.15)',
-            border: '1px solid rgba(139, 92, 246, 0.35)',
+            background: 'var(--accent-soft)',
+            border: '1px solid var(--accent-soft)',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'center',
-            color: '#a78bfa'
+            color: 'var(--accent)'
           }}>
             <Film size={26} />
           </div>
           <div>
-            <h2 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 700, color: '#f3f4f6' }}>
+            <h2 style={{ margin: 0, fontSize: '1.25rem', fontWeight: 700, color: 'var(--text-1)' }}>
               Online Stream & Embed Providers
             </h2>
-            <p style={{ margin: '4px 0 0 0', fontSize: '0.875rem', color: '#9ca3af' }}>
+            <p style={{ margin: '4px 0 0 0', fontSize: '0.875rem', color: 'var(--text-3)' }}>
               Configure online stream server URLs, iframe templates, and parameters so provider domain changes update instantly across all players.
             </p>
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-          <button
+        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '12px' }}>
+          <button data-variant="outline"
             onClick={handleResetDefaults}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              padding: '9px 16px',
-              borderRadius: '8px',
-              background: 'rgba(255, 255, 255, 0.05)',
-              border: '1px solid rgba(255, 255, 255, 0.12)',
-              color: '#d1d5db',
-              fontSize: '0.85rem',
-              fontWeight: 500,
-              cursor: 'pointer'
-            }}
+            className="va-btn"
           >
             <RotateCcw size={15} />
             Reset Defaults
           </button>
-          <button
+          <button data-variant="primary"
             onClick={handleSave}
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              gap: '6px',
-              padding: '9px 20px',
-              borderRadius: '8px',
-              background: '#8B5CF6',
-              border: 'none',
-              color: '#ffffff',
-              fontSize: '0.875rem',
-              fontWeight: 600,
-              cursor: 'pointer',
-              boxShadow: '0 4px 14px rgba(139, 92, 246, 0.4)'
-            }}
+            className="va-btn"
           >
             <Save size={16} />
             Save Changes
@@ -215,19 +186,11 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
       </div>
 
       {/* Main Grid: Left sidebar (list of sources) + Right details */}
-      <div style={{ display: 'grid', gridTemplateColumns: '260px 1fr', gap: '24px' }}>
+      <div style={{ display: 'grid', gridTemplateColumns: '228px minmax(0,1fr)', gap: '24px' }}>
         {/* Source List Sidebar */}
-        <div style={{
-          background: 'rgba(18, 22, 33, 0.65)',
-          border: '1px solid rgba(255, 255, 255, 0.08)',
-          borderRadius: '14px',
-          padding: '16px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '8px'
-        }}>
+        <div className="va-panel" style={{padding: '16px', display: 'flex', flexDirection: 'column', gap: '8px'}}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '8px' }}>
-            <span style={{ fontSize: '0.8rem', fontWeight: 600, textTransform: 'uppercase', color: '#6b7280', letterSpacing: '0.05em' }}>
+            <span style={{ fontSize: '0.8rem', fontWeight: 600, textTransform: 'uppercase', color: 'var(--text-3)', letterSpacing: '0.05em' }}>
               Streaming Sources
             </span>
             <button
@@ -238,9 +201,9 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                 gap: '4px',
                 padding: '4px 8px',
                 borderRadius: '6px',
-                background: 'rgba(139, 92, 246, 0.2)',
-                border: '1px solid rgba(139, 92, 246, 0.4)',
-                color: '#c4b5fd',
+                background: 'var(--accent-soft)',
+                border: '1px solid var(--accent-soft)',
+                color: 'var(--accent)',
                 fontSize: '0.75rem',
                 cursor: 'pointer'
               }}
@@ -262,8 +225,8 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                   justifyContent: 'space-between',
                   padding: '12px 14px',
                   borderRadius: '10px',
-                  background: isSelected ? 'rgba(139, 92, 246, 0.18)' : 'rgba(255, 255, 255, 0.02)',
-                  border: isSelected ? '1px solid rgba(139, 92, 246, 0.45)' : '1px solid rgba(255, 255, 255, 0.05)',
+                  background: isSelected ? 'var(--accent-soft)' : 'var(--border)',
+                  border: isSelected ? '1px solid var(--accent-soft)' : '1px solid var(--border)',
                   cursor: 'pointer',
                   transition: 'all 0.2s ease'
                 }}
@@ -273,9 +236,9 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                     width: '8px',
                     height: '8px',
                     borderRadius: '50%',
-                    background: p.enabled ? '#10b981' : '#6b7280'
+                    background: p.enabled ? 'var(--success)' : 'var(--text-3)'
                   }} />
-                  <span style={{ fontSize: '0.88rem', fontWeight: isSelected ? 600 : 400, color: isSelected ? '#ffffff' : '#d1d5db' }}>
+                  <span style={{ fontSize: '0.88rem', fontWeight: isSelected ? 600 : 400, color: isSelected ? 'var(--text-1)' : 'var(--text-2)' }}>
                     {p.name}
                   </span>
                 </div>
@@ -288,7 +251,7 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                     style={{
                       background: 'none',
                       border: 'none',
-                      color: '#6b7280',
+                      color: 'var(--text-3)',
                       cursor: 'pointer',
                       padding: '4px',
                       borderRadius: '4px'
@@ -305,18 +268,10 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
 
         {/* Selected Provider Details Editor */}
         {activeProvider && (
-          <div style={{
-            background: 'rgba(18, 22, 33, 0.65)',
-            border: '1px solid rgba(255, 255, 255, 0.08)',
-            borderRadius: '14px',
-            padding: '24px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '20px'
-          }}>
+          <div className="va-panel" style={{display: 'flex', flexDirection: 'column', gap: '20px'}}>
             {/* Header with name and enable toggle */}
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid rgba(255, 255, 255, 0.07)', paddingBottom: '16px' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flex: 1, marginRight: '20px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', borderBottom: '1px solid var(--border)', paddingBottom: '16px' }}>
+              <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '12px', flex: 1, marginRight: '20px' }}>
                 <input
                   type="text"
                   value={activeProvider.name}
@@ -324,35 +279,35 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                   style={{
                     fontSize: '1.15rem',
                     fontWeight: 700,
-                    background: 'rgba(0, 0, 0, 0.3)',
-                    border: '1px solid rgba(255, 255, 255, 0.15)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
                     borderRadius: '8px',
-                    color: '#ffffff',
+                    color: 'var(--text-1)',
                     padding: '6px 12px',
                     width: '100%',
                     maxWidth: '320px'
                   }}
                 />
-                <span style={{ fontSize: '0.8rem', color: '#6b7280' }}>
+                <span style={{ fontSize: '0.8rem', color: 'var(--text-3)' }}>
                   (ID: <code>{activeProvider.id}</code>)
                 </span>
               </div>
 
               <label style={{ display: 'flex', alignItems: 'center', gap: '10px', cursor: 'pointer' }}>
-                <span style={{ fontSize: '0.85rem', color: '#9ca3af' }}>Active Source</span>
+                <span style={{ fontSize: '0.85rem', color: 'var(--text-3)' }}>Active Source</span>
                 <input
                   type="checkbox"
                   checked={activeProvider.enabled}
                   onChange={(e) => handleUpdateActive({ enabled: e.target.checked })}
-                  style={{ width: '18px', height: '18px', accentColor: '#8B5CF6' }}
+                  style={{ width: '18px', height: '18px', accentColor: 'var(--accent)' }}
                 />
               </label>
             </div>
 
             {/* Quick Iframe Code Importer Card */}
             <div style={{
-              background: 'rgba(23, 28, 42, 0.7)',
-              border: '1px dashed rgba(139, 92, 246, 0.35)',
+              background: 'var(--surface-2)',
+              border: '1px dashed var(--accent-soft)',
               borderRadius: '10px',
               padding: '16px',
               display: 'flex',
@@ -360,28 +315,28 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
               gap: '10px'
             }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <Code size={16} style={{ color: '#a78bfa' }} />
-                <span style={{ fontSize: '0.88rem', fontWeight: 600, color: '#e5e7eb' }}>
+                <Code size={16} style={{ color: 'var(--accent)' }} />
+                <span style={{ fontSize: '0.88rem', fontWeight: 600, color: 'var(--text-1)' }}>
                   Quick Iframe Snippet Importer
                 </span>
-                <span style={{ fontSize: '0.78rem', color: '#9ca3af' }}>
+                <span style={{ fontSize: '0.78rem', color: 'var(--text-3)' }}>
                   — Paste any <code>&lt;iframe src="..."&gt;</code> code to auto-extract the server URL & parameters
                 </span>
               </div>
               <div style={{ display: 'flex', gap: '10px' }}>
-                <input
+                <input aria-label='e.g. <iframe src="https://videasy.xyz/embed/movie/533535" width="100%" height="100%" frameborder="0" allowfullscreen></iframe>'
                   type="text"
                   placeholder='e.g. <iframe src="https://videasy.xyz/embed/movie/533535" width="100%" height="100%" frameborder="0" allowfullscreen></iframe>'
                   value={iframeSnippet}
                   onChange={(e) => setIframeSnippet(e.target.value)}
                   style={{
                     flex: 1,
-                    background: 'rgba(10, 13, 20, 0.7)',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
                     borderRadius: '8px',
                     padding: '8px 12px',
                     fontSize: '0.85rem',
-                    color: '#ffffff'
+                    color: 'var(--text-1)'
                   }}
                 />
                 <button
@@ -390,9 +345,9 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                   style={{
                     padding: '8px 16px',
                     borderRadius: '8px',
-                    background: 'rgba(139, 92, 246, 0.25)',
-                    border: '1px solid rgba(139, 92, 246, 0.45)',
-                    color: '#c4b5fd',
+                    background: 'var(--accent-soft)',
+                    border: '1px solid var(--accent-soft)',
+                    color: 'var(--accent)',
                     fontSize: '0.85rem',
                     fontWeight: 600,
                     cursor: 'pointer'
@@ -406,7 +361,7 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
             {/* Pattern Configuration Fields */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
               <div>
-                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: '#9ca3af', marginBottom: '6px' }}>
+                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-3)', marginBottom: '6px' }}>
                   Movie URL Template (Tokens: <code>{'{id}'}</code>, <code>{'{query}'}</code>)
                 </label>
                 <input
@@ -415,19 +370,19 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                   onChange={(e) => handleUpdateActive({ moviePattern: e.target.value })}
                   style={{
                     width: '100%',
-                    background: 'rgba(10, 13, 20, 0.7)',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
                     borderRadius: '8px',
                     padding: '8px 12px',
                     fontSize: '0.88rem',
-                    color: '#ffffff',
+                    color: 'var(--text-1)',
                     fontFamily: 'monospace'
                   }}
                 />
               </div>
 
               <div>
-                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: '#9ca3af', marginBottom: '6px' }}>
+                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-3)', marginBottom: '6px' }}>
                   TV Show URL Template (Tokens: <code>{'{id}'}</code>, <code>{'{season}'}</code>, <code>{'{episode}'}</code>, <code>{'{query}'}</code>)
                 </label>
                 <input
@@ -436,19 +391,19 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                   onChange={(e) => handleUpdateActive({ tvPattern: e.target.value })}
                   style={{
                     width: '100%',
-                    background: 'rgba(10, 13, 20, 0.7)',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
                     borderRadius: '8px',
                     padding: '8px 12px',
                     fontSize: '0.88rem',
-                    color: '#ffffff',
+                    color: 'var(--text-1)',
                     fontFamily: 'monospace'
                   }}
                 />
               </div>
 
               <div>
-                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: '#9ca3af', marginBottom: '6px' }}>
+                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-3)', marginBottom: '6px' }}>
                   Anime URL Template (Tokens: <code>{'{id}'}</code>, <code>{'{episode}'}</code>, <code>{'{query}'}</code>)
                 </label>
                 <input
@@ -457,19 +412,19 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                   onChange={(e) => handleUpdateActive({ animePattern: e.target.value })}
                   style={{
                     width: '100%',
-                    background: 'rgba(10, 13, 20, 0.7)',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
                     borderRadius: '8px',
                     padding: '8px 12px',
                     fontSize: '0.88rem',
-                    color: '#ffffff',
+                    color: 'var(--text-1)',
                     fontFamily: 'monospace'
                   }}
                 />
               </div>
 
               <div>
-                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: '#9ca3af', marginBottom: '6px' }}>
+                <label style={{ display: 'block', fontSize: '0.82rem', fontWeight: 600, color: 'var(--text-3)', marginBottom: '6px' }}>
                   Default Query Parameters (Appended automatically)
                 </label>
                 <input
@@ -478,12 +433,12 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                   onChange={(e) => handleUpdateActive({ defaultParams: e.target.value })}
                   style={{
                     width: '100%',
-                    background: 'rgba(10, 13, 20, 0.7)',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
                     borderRadius: '8px',
                     padding: '8px 12px',
                     fontSize: '0.88rem',
-                    color: '#ffffff',
+                    color: 'var(--text-1)',
                     fontFamily: 'monospace'
                   }}
                 />
@@ -492,8 +447,8 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
 
             {/* Live Testing & Verification Section */}
             <div style={{
-              background: 'rgba(12, 15, 24, 0.85)',
-              border: '1px solid rgba(255, 255, 255, 0.08)',
+              background: 'var(--surface-2)',
+              border: '1px solid var(--border)',
               borderRadius: '10px',
               padding: '16px',
               display: 'flex',
@@ -501,23 +456,23 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
               gap: '12px'
             }}>
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: '0.88rem', fontWeight: 600, color: '#e5e7eb' }}>
+                <span style={{ fontSize: '0.88rem', fontWeight: 600, color: 'var(--text-1)' }}>
                   Live URL Preview & Verification
                 </span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <label style={{ fontSize: '0.8rem', color: '#9ca3af' }}>Sample TMDB ID:</label>
+                  <label style={{ fontSize: '0.8rem', color: 'var(--text-3)' }}>Sample TMDB ID:</label>
                   <input
                     type="text"
                     value={testTmdbId}
                     onChange={(e) => setTestTmdbId(e.target.value)}
                     style={{
                       width: '90px',
-                      background: 'rgba(0, 0, 0, 0.4)',
-                      border: '1px solid rgba(255, 255, 255, 0.15)',
+                      background: 'var(--surface-2)',
+                      border: '1px solid var(--border)',
                       borderRadius: '6px',
                       padding: '4px 8px',
                       fontSize: '0.82rem',
-                      color: '#ffffff',
+                      color: 'var(--text-1)',
                       textAlign: 'center'
                     }}
                   />
@@ -526,9 +481,9 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
                     style={{
                       padding: '4px 10px',
                       borderRadius: '6px',
-                      background: showLivePreview ? 'rgba(139, 92, 246, 0.3)' : 'rgba(255, 255, 255, 0.05)',
-                      border: '1px solid rgba(255, 255, 255, 0.12)',
-                      color: '#d1d5db',
+                      background: showLivePreview ? 'var(--accent-soft)' : 'var(--border)',
+                      border: '1px solid var(--border)',
+                      color: 'var(--text-2)',
                       fontSize: '0.78rem',
                       cursor: 'pointer'
                     }}
@@ -540,31 +495,31 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
 
               {/* Generated URLs display */}
               <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(0, 0, 0, 0.35)', padding: '8px 12px', borderRadius: '6px' }}>
-                  <span style={{ fontSize: '0.8rem', color: '#a78bfa', fontWeight: 600 }}>Movie:</span>
-                  <code style={{ fontSize: '0.82rem', color: '#d1d5db', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '70%' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'var(--surface-2)', padding: '8px 12px', borderRadius: '6px' }}>
+                  <span style={{ fontSize: '0.8rem', color: 'var(--accent)', fontWeight: 600 }}>Movie:</span>
+                  <code style={{ fontSize: '0.82rem', color: 'var(--text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '70%' }}>
                     {generatedMovieUrl}
                   </code>
                   <a
                     href={generatedMovieUrl}
                     target="_blank"
                     rel="noreferrer"
-                    style={{ color: '#60a5fa', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.78rem', textDecoration: 'none' }}
+                    style={{ color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.78rem', textDecoration: 'none' }}
                   >
                     Test <ExternalLink size={12} />
                   </a>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'rgba(0, 0, 0, 0.35)', padding: '8px 12px', borderRadius: '6px' }}>
-                  <span style={{ fontSize: '0.8rem', color: '#a78bfa', fontWeight: 600 }}>TV (S{testSeason}E{testEpisode}):</span>
-                  <code style={{ fontSize: '0.82rem', color: '#d1d5db', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '70%' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', background: 'var(--surface-2)', padding: '8px 12px', borderRadius: '6px' }}>
+                  <span style={{ fontSize: '0.8rem', color: 'var(--accent)', fontWeight: 600 }}>TV (S{testSeason}E{testEpisode}):</span>
+                  <code style={{ fontSize: '0.82rem', color: 'var(--text-2)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '70%' }}>
                     {generatedTvUrl}
                   </code>
                   <a
                     href={generatedTvUrl}
                     target="_blank"
                     rel="noreferrer"
-                    style={{ color: '#60a5fa', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.78rem', textDecoration: 'none' }}
+                    style={{ color: 'var(--accent)', display: 'flex', alignItems: 'center', gap: '4px', fontSize: '0.78rem', textDecoration: 'none' }}
                   >
                     Test <ExternalLink size={12} />
                   </a>
@@ -572,7 +527,7 @@ export const EmbedProvidersTab: React.FC<EmbedProvidersTabProps> = ({ onNotify, 
               </div>
 
               {showLivePreview && (
-                <div style={{ marginTop: '8px', borderRadius: '8px', overflow: 'hidden', border: '1px solid rgba(255, 255, 255, 0.15)', height: '360px', background: '#000000' }}>
+                <div style={{ marginTop: '8px', borderRadius: '8px', overflow: 'hidden', border: '1px solid var(--border)', height: '360px', background: '#000000' }}>
                   <iframe
                     src={generatedMovieUrl}
                     title="Live Stream Preview"

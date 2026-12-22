@@ -57,7 +57,7 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
   devicesList.forEach(dev => {
     const c = dev.country || 'Unknown';
     if (!countryMap[c]) {
-      countryMap[c] = { count: 0, flag: dev.flag || '🌐', countryCode: dev.countryCode || 'UN' };
+      countryMap[c] = { count: 0, flag: dev.flag || '', countryCode: dev.countryCode || 'UN' };
     }
     countryMap[c].count++;
   });
@@ -126,15 +126,7 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       
       {/* 1. Main Interactive Traffic Area Chart */}
-      <div style={{
-        backgroundColor: 'var(--surface, #1e293b)',
-        border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-        borderRadius: '14px',
-        padding: '1.5rem',
-        display: 'flex',
-        flexDirection: 'column',
-        gap: '1rem'
-      }}>
+      <div className="va-panel" style={{display: 'flex', flexDirection: 'column', gap: '1rem'}}>
         {/* Header */}
         <div style={{
           display: 'flex',
@@ -145,12 +137,12 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
         }}>
           <div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <TrendingUp size={18} color="#38bdf8" />
-              <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: '#f8fafc' }}>
+              <TrendingUp size={18} color="var(--accent)" />
+              <h3 style={{ margin: 0, fontSize: '1rem', fontWeight: 600, color: 'var(--text-1)' }}>
                 Traffic Volume & Active Visitor Velocity
               </h3>
             </div>
-            <p style={{ margin: '3px 0 0', color: '#94a3b8', fontSize: '0.76rem' }}>
+            <p style={{ margin: '3px 0 0', color: 'var(--text-3)', fontSize: '0.76rem' }}>
               Interactive multi-series telemetry stream ({timeframe === 'day' ? 'Hourly Activity' : 'Daily Trend'}).
             </p>
           </div>
@@ -158,12 +150,12 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
           {/* Legend */}
           <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <span style={{ width: '10px', height: '10px', borderRadius: '3px', backgroundColor: '#38bdf8' }} />
-              <span style={{ fontSize: '0.76rem', color: '#cbd5e1', fontWeight: 500 }}>HTTP Requests</span>
+              <span style={{ width: '10px', height: '10px', borderRadius: '3px', backgroundColor: 'var(--accent)' }} />
+              <span style={{ fontSize: '0.76rem', color: 'var(--text-2)', fontWeight: 500 }}>HTTP Requests</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <span style={{ width: '10px', height: '10px', borderRadius: '3px', backgroundColor: '#4ade80' }} />
-              <span style={{ fontSize: '0.76rem', color: '#cbd5e1', fontWeight: 500 }}>Visitors</span>
+              <span style={{ width: '10px', height: '10px', borderRadius: '3px', backgroundColor: 'var(--success)' }} />
+              <span style={{ fontSize: '0.76rem', color: 'var(--text-2)', fontWeight: 500 }}>Visitors</span>
             </div>
           </div>
         </div>
@@ -176,8 +168,8 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
           >
             <defs>
               <linearGradient id="requestsGrad" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.35" />
-                <stop offset="100%" stopColor="#38bdf8" stopOpacity="0.0" />
+                <stop offset="0%" stopColor="var(--accent)" stopOpacity="0.35" />
+                <stop offset="100%" stopColor="var(--accent)" stopOpacity="0.0" />
               </linearGradient>
             </defs>
 
@@ -191,7 +183,7 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
                   y1={y}
                   x2={chartWidth - paddingX}
                   y2={y}
-                  stroke="rgba(255, 255, 255, 0.05)"
+                  stroke="var(--border)"
                   strokeDasharray="4 4"
                 />
               );
@@ -204,7 +196,7 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
             <polyline
               points={requestsPoints}
               fill="none"
-              stroke="#38bdf8"
+              stroke="var(--accent)"
               strokeWidth="2.5"
               strokeLinecap="round"
               strokeLinejoin="round"
@@ -214,7 +206,7 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
             <polyline
               points={visitorsPoints}
               fill="none"
-              stroke="#4ade80"
+              stroke="var(--success)"
               strokeWidth="2"
               strokeDasharray="4 2"
               strokeLinecap="round"
@@ -246,7 +238,7 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
                     cx={x}
                     cy={y}
                     r={isHovered ? 5 : 3}
-                    fill="#38bdf8"
+                    fill="var(--accent)"
                     stroke="#0f172a"
                     strokeWidth="2"
                     style={{ transition: 'r 0.15s ease' }}
@@ -279,7 +271,7 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
                   key={i}
                   x={x}
                   y={chartHeight - 6}
-                  fill="#64748b"
+                  fill="var(--text-3)"
                   fontSize="10"
                   textAnchor="middle"
                   fontFamily="sans-serif"
@@ -296,25 +288,25 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
               position: 'absolute',
               top: '10px',
               left: `${Math.min(Math.max(10, (hoveredIndex / (dataPoints.length - 1)) * 90), 80)}%`,
-              backgroundColor: '#0f172a',
+              backgroundColor: 'var(--surface-1)',
               border: '1px solid rgba(56, 189, 248, 0.3)',
               borderRadius: '8px',
               padding: '8px 12px',
-              boxShadow: '0 10px 25px -5px rgba(0, 0, 0, 0.5)',
+              boxShadow: 'var(--shadow)',
               pointerEvents: 'none',
               zIndex: 10,
               fontSize: '0.74rem'
             }}>
-              <div style={{ color: '#94a3b8', fontWeight: 600, marginBottom: '4px' }}>
+              <div style={{ color: 'var(--text-3)', fontWeight: 600, marginBottom: '4px' }}>
                 {dataPoints[hoveredIndex].sublabel ? `${dataPoints[hoveredIndex].sublabel} • ` : ''}
                 {dataPoints[hoveredIndex].label}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ color: '#38bdf8', fontWeight: 700 }}>
+                <span style={{ color: 'var(--accent)', fontWeight: 700 }}>
                   {dataPoints[hoveredIndex].requests} requests
                 </span>
-                <span style={{ color: '#64748b' }}>•</span>
-                <span style={{ color: '#4ade80', fontWeight: 700 }}>
+                <span style={{ color: 'var(--text-3)' }}>•</span>
+                <span style={{ color: 'var(--success)', fontWeight: 700 }}>
                   {dataPoints[hoveredIndex].activeUsers} visitors
                 </span>
               </div>
@@ -326,29 +318,21 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
       {/* 2. Three-Column SaaS Breakdown Widgets */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
         gap: '1.25rem'
       }}>
         
         {/* Top Geographies & Countries */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '14px',
-          padding: '1.25rem 1.5rem',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '12px'
-        }}>
+        <div className="va-panel" style={{padding: '1.25rem 1.5rem', display: 'flex', flexDirection: 'column', gap: '12px'}}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Globe size={16} color="#38bdf8" />
-            <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 600, color: '#f8fafc' }}>
+            <Globe size={16} color="var(--accent)" />
+            <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 600, color: 'var(--text-1)' }}>
               Top Visitor Geographies
             </h4>
           </div>
 
           {topCountries.length === 0 ? (
-            <div style={{ padding: '2rem', textAlign: 'center', color: '#64748b', fontSize: '0.8rem' }}>
+            <div style={{ padding: '2rem', textAlign: 'center', color: 'var(--text-3)', fontSize: '0.8rem' }}>
               Geographic telemetry recording...
             </div>
           ) : (
@@ -358,9 +342,9 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.78rem' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                       <span>{c.flag}</span>
-                      <span style={{ color: '#f1f5f9', fontWeight: 500 }}>{c.country}</span>
+                      <span style={{ color: 'var(--text-1)', fontWeight: 500 }}>{c.country}</span>
                     </div>
-                    <span style={{ color: '#94a3b8', fontWeight: 600 }}>
+                    <span style={{ color: 'var(--text-3)', fontWeight: 600 }}>
                       {c.count} ({c.percentage}%)
                     </span>
                   </div>
@@ -369,13 +353,13 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
                     width: '100%',
                     height: '5px',
                     borderRadius: '3px',
-                    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+                    backgroundColor: 'var(--surface-2)',
                     overflow: 'hidden'
                   }}>
                     <div style={{
                       width: `${c.percentage}%`,
                       height: '100%',
-                      backgroundColor: i === 0 ? '#38bdf8' : (i === 1 ? '#4ade80' : '#a855f7'),
+                      backgroundColor: i === 0 ? 'var(--accent)' : (i === 1 ? 'var(--success)' : 'var(--accent)'),
                       borderRadius: '3px'
                     }} />
                   </div>
@@ -386,18 +370,10 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
         </div>
 
         {/* Platform & Device Distribution */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '14px',
-          padding: '1.25rem 1.5rem',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '12px'
-        }}>
+        <div className="va-panel" style={{padding: '1.25rem 1.5rem', display: 'flex', flexDirection: 'column', gap: '12px'}}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Monitor size={16} color="#4ade80" />
-            <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 600, color: '#f8fafc' }}>
+            <Monitor size={16} color="var(--success)" />
+            <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 600, color: 'var(--text-1)' }}>
               Device Platforms & Browsers
             </h4>
           </div>
@@ -408,8 +384,8 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
             ]).map((d, i) => (
               <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.78rem' }}>
-                  <span style={{ color: '#f1f5f9' }}>{d.name}</span>
-                  <span style={{ color: '#94a3b8', fontWeight: 600 }}>
+                  <span style={{ color: 'var(--text-1)' }}>{d.name}</span>
+                  <span style={{ color: 'var(--text-3)', fontWeight: 600 }}>
                     {d.count} ({d.percentage}%)
                   </span>
                 </div>
@@ -417,13 +393,13 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
                   width: '100%',
                   height: '5px',
                   borderRadius: '3px',
-                  backgroundColor: 'rgba(255, 255, 255, 0.06)',
+                  backgroundColor: 'var(--surface-2)',
                   overflow: 'hidden'
                 }}>
                   <div style={{
                     width: `${d.percentage}%`,
                     height: '100%',
-                    backgroundColor: '#4ade80',
+                    backgroundColor: 'var(--success)',
                     borderRadius: '3px'
                   }} />
                 </div>
@@ -431,7 +407,7 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
             ))}
 
             <div style={{ borderTop: '1px solid rgba(255, 255, 255, 0.06)', paddingTop: '8px', marginTop: '4px' }}>
-              <div style={{ fontSize: '0.7rem', color: '#64748b', textTransform: 'uppercase', marginBottom: '6px' }}>
+              <div style={{ fontSize: '0.7rem', color: 'var(--text-3)', textTransform: 'uppercase', marginBottom: '6px' }}>
                 Top Browsers
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>
@@ -439,9 +415,9 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
                   <span key={i} style={{
                     padding: '2px 8px',
                     borderRadius: '6px',
-                    backgroundColor: 'rgba(255, 255, 255, 0.05)',
+                    backgroundColor: 'var(--surface-2)',
                     fontSize: '0.74rem',
-                    color: '#cbd5e1'
+                    color: 'var(--text-2)'
                   }}>
                     {b.name}: {b.percentage}%
                   </span>
@@ -452,36 +428,28 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
         </div>
 
         {/* HTTP Status Code Distribution */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '14px',
-          padding: '1.25rem 1.5rem',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '12px'
-        }}>
+        <div className="va-panel" style={{padding: '1.25rem 1.5rem', display: 'flex', flexDirection: 'column', gap: '12px'}}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Activity size={16} color="#facc15" />
-            <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 600, color: '#f8fafc' }}>
+            <Activity size={16} color="var(--warning)" />
+            <h4 style={{ margin: 0, fontSize: '0.92rem', fontWeight: 600, color: 'var(--text-1)' }}>
               Response Health & Status Codes
             </h4>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             {[
-              { label: '2xx Success', count: statusCounts['2xx'], color: '#4ade80', pct: Math.round((statusCounts['2xx'] / totalLogs) * 100) },
-              { label: '3xx Redirect', count: statusCounts['3xx'], color: '#60a5fa', pct: Math.round((statusCounts['3xx'] / totalLogs) * 100) },
-              { label: '4xx Client Error', count: statusCounts['4xx'], color: '#f59e0b', pct: Math.round((statusCounts['4xx'] / totalLogs) * 100) },
-              { label: '5xx Server Error', count: statusCounts['5xx'], color: '#f87171', pct: Math.round((statusCounts['5xx'] / totalLogs) * 100) },
+              { label: '2xx Success', count: statusCounts['2xx'], color: 'var(--success)', pct: Math.round((statusCounts['2xx'] / totalLogs) * 100) },
+              { label: '3xx Redirect', count: statusCounts['3xx'], color: 'var(--accent)', pct: Math.round((statusCounts['3xx'] / totalLogs) * 100) },
+              { label: '4xx Client Error', count: statusCounts['4xx'], color: 'var(--warning)', pct: Math.round((statusCounts['4xx'] / totalLogs) * 100) },
+              { label: '5xx Server Error', count: statusCounts['5xx'], color: 'var(--danger)', pct: Math.round((statusCounts['5xx'] / totalLogs) * 100) },
             ].map((st, i) => (
               <div key={i} style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.78rem' }}>
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <span style={{ width: '8px', height: '8px', borderRadius: '50%', backgroundColor: st.color }} />
-                    <span style={{ color: '#f1f5f9' }}>{st.label}</span>
+                    <span style={{ color: 'var(--text-1)' }}>{st.label}</span>
                   </div>
-                  <span style={{ color: '#94a3b8', fontWeight: 600 }}>
+                  <span style={{ color: 'var(--text-3)', fontWeight: 600 }}>
                     {st.count} ({st.pct}%)
                   </span>
                 </div>
@@ -489,7 +457,7 @@ export const SaaSTrendCharts: React.FC<SaaSTrendChartsProps> = ({
                   width: '100%',
                   height: '5px',
                   borderRadius: '3px',
-                  backgroundColor: 'rgba(255, 255, 255, 0.06)',
+                  backgroundColor: 'var(--surface-2)',
                   overflow: 'hidden'
                 }}>
                   <div style={{

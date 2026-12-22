@@ -1,3 +1,4 @@
+import { Dialog } from '../Controls';
 import React, { useState } from 'react';
 import { Plus, Trash2, Edit2, Check, X, AlertTriangle, Bell, Clock, Shield } from 'lucide-react';
 
@@ -18,7 +19,7 @@ export interface AlertRule {
 
 interface AlertRuleEditorProps {
   rules: AlertRule[];
-  onSaveRule: (rule: Partial<AlertRule>) => Promise<void>;
+  onSaveRule: (rule: Partial<AlertRule>) => Promise<boolean>;
   onDeleteRule: (id: string) => Promise<void>;
 }
 
@@ -64,7 +65,7 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingRule || !editingRule.name) return;
-    await onSaveRule(editingRule);
+    if (!await onSaveRule(editingRule)) return;
     setIsModalOpen(false);
     setEditingRule(null);
   };
@@ -73,28 +74,16 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: '1.1rem', color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+          <h2 style={{ margin: 0, fontSize: '1.1rem', color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
             Alert Rules Engine
           </h2>
-          <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--text-3, #8F99AA)' }}>
+          <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--text-3)' }}>
             Configure real-time monitoring thresholds, notification channels, cooldown periods, and quiet hours.
           </p>
         </div>
-        <button
+        <button data-variant="primary"
           onClick={handleOpenAdd}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '6px',
-            background: 'var(--accent, #8CA9EE)',
-            color: 'var(--on-accent, #0C1424)',
-            border: 'none',
-            borderRadius: 'var(--radius-sm, 8px)',
-            padding: '7px 14px',
-            fontSize: '0.82rem',
-            fontWeight: 700,
-            cursor: 'pointer'
-          }}
+          className="va-btn"
         >
           <Plus size={15} />
           <span>New Alert Rule</span>
@@ -102,15 +91,10 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
       </div>
 
       {/* Rules Table */}
-      <div style={{
-        background: 'var(--surface-1, #151A21)',
-        border: '1px solid var(--border, #262D39)',
-        borderRadius: 'var(--radius-md, 12px)',
-        overflow: 'hidden'
-      }}>
+      <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
         <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
           <thead>
-            <tr style={{ background: 'var(--surface-2, #1B212A)', borderBottom: '1px solid var(--border, #262D39)', color: 'var(--text-2, #A9B2C0)' }}>
+            <tr style={{ background: 'var(--surface-2)', borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
               <th style={{ padding: '10px 14px' }}>Rule Name</th>
               <th style={{ padding: '10px 14px' }}>Condition & Threshold</th>
               <th style={{ padding: '10px 14px' }}>Severity</th>
@@ -124,15 +108,15 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
             {rules.map(r => {
               const isCrit = r.severity === 'critical';
               const isWarn = r.severity === 'warning';
-              const sevColor = isCrit ? 'var(--danger, #EC8F95)' : (isWarn ? 'var(--warning, #E3BD7A)' : 'var(--accent, #8CA9EE)');
+              const sevColor = isCrit ? 'var(--danger)' : (isWarn ? 'var(--warning)' : 'var(--accent)');
 
               return (
-                <tr key={r.id} style={{ borderBottom: '1px solid var(--border, #262D39)' }}>
-                  <td style={{ padding: '12px 14px', fontWeight: 600, color: 'var(--text-1, #E4E8EE)' }}>
+                <tr key={r.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                  <td style={{ padding: '12px 14px', fontWeight: 600, color: 'var(--text-1)' }}>
                     {r.name}
                   </td>
-                  <td style={{ padding: '12px 14px', color: 'var(--text-2, #A9B2C0)' }}>
-                    <code style={{ background: 'var(--surface-2, #1B212A)', padding: '2px 6px', borderRadius: '4px' }}>
+                  <td style={{ padding: '12px 14px', color: 'var(--text-2)' }}>
+                    <code style={{ background: 'var(--surface-2)', padding: '2px 6px', borderRadius: '4px' }}>
                       {r.conditionType} {r.operator} {r.threshold}
                     </code>
                   </td>
@@ -150,10 +134,10 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
                       {r.severity}
                     </span>
                   </td>
-                  <td style={{ padding: '12px 14px', color: 'var(--text-2, #A9B2C0)' }}>
+                  <td style={{ padding: '12px 14px', color: 'var(--text-2)' }}>
                     <div>Cooldown: {r.cooldownMinutes}m</div>
                     {r.quietHoursStart && r.quietHoursEnd && (
-                      <div style={{ fontSize: '0.72rem', color: 'var(--text-3, #8F99AA)' }}>
+                      <div style={{ fontSize: '0.72rem', color: 'var(--text-3)' }}>
                         Quiet: {r.quietHoursStart} - {r.quietHoursEnd}
                       </div>
                     )}
@@ -162,8 +146,8 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
                     <div style={{ display: 'flex', gap: '4px', flexWrap: 'wrap' }}>
                       {(r.channels || []).map(ch => (
                         <span key={ch} style={{
-                          background: 'var(--surface-3, #232B36)',
-                          color: 'var(--text-2, #A9B2C0)',
+                          background: 'var(--surface-3)',
+                          color: 'var(--text-2)',
                           fontSize: '0.7rem',
                           padding: '1px 5px',
                           borderRadius: '3px'
@@ -175,7 +159,7 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
                   </td>
                   <td style={{ padding: '12px 14px' }}>
                     <span style={{
-                      color: r.enabled ? 'var(--success, #86CDA6)' : 'var(--text-3, #8F99AA)',
+                      color: r.enabled ? 'var(--success)' : 'var(--text-3)',
                       fontWeight: 600
                     }}>
                       {r.enabled ? 'Enabled' : 'Disabled'}
@@ -183,15 +167,15 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
                   </td>
                   <td style={{ padding: '12px 14px', textAlign: 'right' }}>
                     <div style={{ display: 'inline-flex', gap: '8px' }}>
-                      <button
+                      <button aria-label="Edit" title="Edit"
                         onClick={() => handleOpenEdit(r)}
-                        style={{ background: 'transparent', border: 'none', color: 'var(--text-2, #A9B2C0)', cursor: 'pointer' }}
+                        style={{ background: 'transparent', border: 'none', color: 'var(--text-2)', cursor: 'pointer' }}
                       >
                         <Edit2 size={14} />
                       </button>
-                      <button
+                      <button aria-label="Delete" title="Delete"
                         onClick={() => onDeleteRule(r.id)}
-                        style={{ background: 'transparent', border: 'none', color: 'var(--danger, #EC8F95)', cursor: 'pointer' }}
+                        style={{ background: 'transparent', border: 'none', color: 'var(--danger)', cursor: 'pointer' }}
                       >
                         <Trash2 size={14} />
                       </button>
@@ -206,44 +190,25 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
 
       {/* Add / Edit Modal */}
       {isModalOpen && editingRule && (
-        <div style={{
-          position: 'fixed',
-          inset: 0,
-          background: 'var(--scrim, rgba(15, 18, 23, 0.75))',
-          backdropFilter: 'blur(4px)',
-          zIndex: 1500,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center'
-        }}>
+        <Dialog label="Alert rule" onDismiss={() => setIsModalOpen(false)}>
           <form
             onSubmit={handleSave}
-            style={{
-              width: '480px',
-              maxWidth: '92vw',
-              background: 'var(--surface-1, #151A21)',
-              border: '1px solid var(--border, #262D39)',
-              borderRadius: 'var(--radius-md, 12px)',
-              padding: '20px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '14px'
-            }}
+            className="va-panel" style={{width: '480px', maxWidth: '92vw', display: 'flex', flexDirection: 'column', gap: '14px'}}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, color: 'var(--text-1, #E4E8EE)' }}>
+              <h3 style={{ margin: 0, color: 'var(--text-1)' }}>
                 {editingRule.id ? 'Edit Alert Rule' : 'Create New Alert Rule'}
               </h3>
-              <button
+              <button aria-label="Close" title="Close"
                 type="button"
                 onClick={() => setIsModalOpen(false)}
-                style={{ background: 'transparent', border: 'none', color: 'var(--text-3, #8F99AA)', cursor: 'pointer' }}
+                style={{ background: 'transparent', border: 'none', color: 'var(--text-3)', cursor: 'pointer' }}
               >
                 <X size={18} />
               </button>
             </div>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
               Rule Name:
               <input
                 type="text"
@@ -252,16 +217,16 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
                 onChange={e => setEditingRule({ ...editingRule, name: e.target.value })}
                 placeholder="e.g. High P95 Latency Spike"
                 style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-1, #E4E8EE)',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--border)',
+                  color: 'var(--text-1)',
                   padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm, 6px)'
+                  borderRadius: 'var(--radius-sm)'
                 }}
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
               Condition Type:
               <select
                 value={editingRule.conditionType || 'error_rate'}
@@ -275,11 +240,11 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
                   });
                 }}
                 style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-1, #E4E8EE)',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--border)',
+                  color: 'var(--text-1)',
                   padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm, 6px)'
+                  borderRadius: 'var(--radius-sm)'
                 }}
               >
                 {conditionOptions.map(o => (
@@ -289,33 +254,33 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
             </label>
 
             <div style={{ display: 'flex', gap: '10px' }}>
-              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
                 Threshold:
                 <input
                   type="number"
                   value={editingRule.threshold ?? 5}
                   onChange={e => setEditingRule({ ...editingRule, threshold: Number(e.target.value) })}
                   style={{
-                    background: 'var(--surface-2, #1B212A)',
-                    border: '1px solid var(--border, #262D39)',
-                    color: 'var(--text-1, #E4E8EE)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--text-1)',
                     padding: '8px 10px',
-                    borderRadius: 'var(--radius-sm, 6px)'
+                    borderRadius: 'var(--radius-sm)'
                   }}
                 />
               </label>
 
-              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
                 Severity:
                 <select
                   value={editingRule.severity || 'warning'}
                   onChange={e => setEditingRule({ ...editingRule, severity: e.target.value as any })}
                   style={{
-                    background: 'var(--surface-2, #1B212A)',
-                    border: '1px solid var(--border, #262D39)',
-                    color: 'var(--text-1, #E4E8EE)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--text-1)',
                     padding: '8px 10px',
-                    borderRadius: 'var(--radius-sm, 6px)'
+                    borderRadius: 'var(--radius-sm)'
                   }}
                 >
                   <option value="info">Info</option>
@@ -326,23 +291,23 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
             </div>
 
             <div style={{ display: 'flex', gap: '10px' }}>
-              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
                 Cooldown (Minutes):
                 <input
                   type="number"
                   value={editingRule.cooldownMinutes ?? 15}
                   onChange={e => setEditingRule({ ...editingRule, cooldownMinutes: Number(e.target.value) })}
                   style={{
-                    background: 'var(--surface-2, #1B212A)',
-                    border: '1px solid var(--border, #262D39)',
-                    color: 'var(--text-1, #E4E8EE)',
+                    background: 'var(--surface-2)',
+                    border: '1px solid var(--border)',
+                    color: 'var(--text-1)',
                     padding: '8px 10px',
-                    borderRadius: 'var(--radius-sm, 6px)'
+                    borderRadius: 'var(--radius-sm)'
                   }}
                 />
               </label>
 
-              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+              <label style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
                 Quiet Hours (Start - End):
                 <div style={{ display: 'flex', gap: '4px' }}>
                   <input
@@ -350,11 +315,11 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
                     value={editingRule.quietHoursStart || ''}
                     onChange={e => setEditingRule({ ...editingRule, quietHoursStart: e.target.value })}
                     style={{
-                      background: 'var(--surface-2, #1B212A)',
-                      border: '1px solid var(--border, #262D39)',
-                      color: 'var(--text-1, #E4E8EE)',
+                      background: 'var(--surface-2)',
+                      border: '1px solid var(--border)',
+                      color: 'var(--text-1)',
                       padding: '8px',
-                      borderRadius: 'var(--radius-sm, 6px)',
+                      borderRadius: 'var(--radius-sm)',
                       flex: 1
                     }}
                   />
@@ -363,11 +328,11 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
                     value={editingRule.quietHoursEnd || ''}
                     onChange={e => setEditingRule({ ...editingRule, quietHoursEnd: e.target.value })}
                     style={{
-                      background: 'var(--surface-2, #1B212A)',
-                      border: '1px solid var(--border, #262D39)',
-                      color: 'var(--text-1, #E4E8EE)',
+                      background: 'var(--surface-2)',
+                      border: '1px solid var(--border)',
+                      color: 'var(--text-1)',
                       padding: '8px',
-                      borderRadius: 'var(--radius-sm, 6px)',
+                      borderRadius: 'var(--radius-sm)',
                       flex: 1
                     }}
                   />
@@ -376,37 +341,24 @@ export const AlertRuleEditor: React.FC<AlertRuleEditorProps> = ({
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '10px' }}>
-              <button
+              <label><input type="checkbox" checked={!!editingRule.enabled} onChange={e=>setEditingRule({...editingRule,enabled:e.target.checked})}/> Enabled</label>
+              <label><input type="checkbox" checked={editingRule.channels?.includes('webhook') || false} onChange={e=>setEditingRule({...editingRule,channels:e.target.checked?['in_app','webhook']:['in_app']})}/> Webhook</label>
+              <button data-variant="outline"
                 type="button"
                 onClick={() => setIsModalOpen(false)}
-                style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-2, #A9B2C0)',
-                  borderRadius: 'var(--radius-sm, 6px)',
-                  padding: '8px 14px',
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
               >
                 Cancel
               </button>
-              <button
+              <button data-variant="primary"
                 type="submit"
-                style={{
-                  background: 'var(--accent, #8CA9EE)',
-                  border: 'none',
-                  color: 'var(--on-accent, #0C1424)',
-                  borderRadius: 'var(--radius-sm, 6px)',
-                  padding: '8px 16px',
-                  fontWeight: 700,
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
               >
                 Save Rule
               </button>
             </div>
           </form>
-        </div>
+        </Dialog>
       )}
     </div>
   );

@@ -1,3 +1,4 @@
+import { attribution, clientAddress } from './server/realtime/audience.js';
 // ==============================================================================
 // Valor Analytics & Reverse Proxy Telemetry Engine (Redis + PostgreSQL)
 // ==============================================================================
@@ -39,14 +40,14 @@ export function parseUserAgent(ua = '') {
 
   // 3. Operating System
   let os = 'Unknown';
-  if (/macintosh|mac os x/i.test(ua)) {
+  if (/iphone|ipad|ipod/i.test(ua)) {
+    os = 'iOS';
+  } else if (/macintosh|mac os x/i.test(ua)) {
     os = 'macOS';
   } else if (/windows nt/i.test(ua)) {
     os = 'Windows';
   } else if (/android/i.test(ua)) {
     os = 'Android';
-  } else if (/iphone|ipad|ipod/i.test(ua)) {
-    os = 'iOS';
   } else if (/linux/i.test(ua)) {
     os = 'Linux';
   }
@@ -57,28 +58,25 @@ export function parseUserAgent(ua = '') {
 /**
  * Normalizes IP address handling reverse proxies and local addresses
  */
-export function extractClientIp(req) {
-  const xForwardedFor = req.headers['x-forwarded-for'];
-  if (xForwardedFor) {
-    const list = Array.isArray(xForwardedFor) ? xForwardedFor[0] : xForwardedFor;
-    const ip = list.split(',')[0].trim();
-    if (ip) return normalizeIp(ip);
+export const extractClientIp = clientAddress;
+
+// A random browser installation separates otherwise identical clients behind NAT.
+// Keep version numbers and addresses out of the stable identifier.
+export function identifyBrowser(req,res,store) {
+  const cookies=req.headers.cookie || '';
+  let seed=cookies.match(/(?:^|;\s*)valor_dev_browser=([a-f0-9]{64})(?:;|$)/)?.[1];
+  if (!seed) {
+    seed=crypto.randomBytes(32).toString('hex');
+    res.setHeader('Set-Cookie', 'valor_dev_browser='+seed+'; Path=/; HttpOnly; SameSite=Lax; Max-Age=31536000');
   }
-
-  const headerIp = req.headers['x-real-ip'] || 
-                   req.headers['cf-connecting-ip'] || 
-                   req.headers['true-client-ip'] ||
-                   req.socket?.remoteAddress || 
-                   req.connection?.remoteAddress || '';
-
-  return normalizeIp(headerIp);
-}
-
-function normalizeIp(ip) {
-  if (!ip) return '127.0.0.1';
-  if (ip === '::1' || ip === '::ffff:127.0.0.1') return '127.0.0.1';
-  if (ip.startsWith('::ffff:')) return ip.replace('::ffff:', '');
-  return ip;
+  const {browser,os,device}=parseUserAgent(req.headers['user-agent']);
+  const hash=parts=>crypto.createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0,32);
+  const deviceId='dev_'+hash([seed,browser,os,device]);
+  const key=cookies.match(/(?:^|;\s*)valor_dev_(?:profile|session)=([^;]+)/)?.[1];
+  const profile=store.devProfiles?.get(key);
+  const account=profile?.expiresAt>Date.now()?profile:null;
+  const sessionId='sess_'+hash([deviceId,account?.userId || null,new Date().toISOString().slice(0,10)]);
+  return {deviceId,sessionId,account};
 }
 
 /**
@@ -113,7 +111,7 @@ export function formatDuration(seconds) {
 export function createReverseProxyTelemetry(dataStore) {
   return function analyticsMiddleware(req, res, next) {
     const startTime = Date.now();
-    const ip = extractClientIp(req);
+    const ip = req.valorIp || extractClientIp(req, dataStore.proxyConfig);
     const userAgent = req.headers['user-agent'] || 'Unknown';
     const { browser, os, device } = parseUserAgent(userAgent);
 
@@ -124,27 +122,8 @@ export function createReverseProxyTelemetry(dataStore) {
       return;
     }
 
-    // Parse or generate Session ID
-    let sessionId = req.headers['x-valor-session'];
-    const cookieHeader = req.headers.cookie || '';
-    if (!sessionId && cookieHeader) {
-      const match = cookieHeader.match(/valor_sid=([^;]+)/);
-      if (match) {
-        sessionId = match[1];
-      }
-    }
-
-    if (!sessionId) {
-      // Fallback fingerprint session ID: hash(ip + userAgent + day)
-      const dayHash = new Date().toISOString().slice(0, 10);
-      const hash = crypto.createHash('md5').update(`${ip}-${userAgent}-${dayHash}`).digest('hex').substring(0, 16);
-      sessionId = `sess_${hash}`;
-    }
-
-    // 1 IP = 1 Device: Canonical persistent Device ID anchored directly to client IP address
-    const cleanIp = normalizeIp(ip);
-    const deviceId = `dev_${crypto.createHash('md5').update(cleanIp).digest('hex').substring(0, 16)}`;
-
+    req.viewer=identifyBrowser(req,res,dataStore);
+    const {deviceId,sessionId,account}=req.viewer;
     let parsedUrl;
     try {
       parsedUrl = new URL(req.url, 'http://localhost');
@@ -155,18 +134,11 @@ export function createReverseProxyTelemetry(dataStore) {
     // Set response headers and cookie so browser maintains its device identity
     res.setHeader('X-Valor-Session', sessionId);
     res.setHeader('X-Device-Id', deviceId);
-    if (!cookieHeader.includes('valor_device_id=')) {
-      res.setHeader('Set-Cookie', `valor_device_id=${deviceId}; Path=/; Max-Age=315360000; SameSite=Lax`);
-    }
-
-    // Referer & Embed URL detection ("on what url it was called")
-    const referer = req.headers['x-embed-referrer'] || req.headers['referer'] || req.headers['referrer'] || req.headers['origin'] || '';
-    const path = parsedUrl.pathname || req.url || '/';
-    const isEmbed = path.startsWith('/embed') || 
-                    path.startsWith('/api/embed') || 
-                    Boolean(parsedUrl.searchParams?.get?.('embed')) ||
-                    req.headers['sec-fetch-dest'] === 'iframe' ||
-                    (referer && !referer.includes('localhost') && !referer.includes('127.0.0.1'));
+    const path = parsedUrl.pathname || '/';
+    const { page, host, isEmbed, referer } = attribution(req, parsedUrl, dataStore.proxyConfig);
+    if (path.startsWith('/api/admin/') || path.startsWith('/users/admin/') ||
+        path === '/admin/stream' || path === '/api/system/notices' || path === '/api/telemetry/heartbeat' ||
+        path === '/api/webhook' || path === '/api/webhook/visitor') return next?.();
 
     // Track response bytes
     let bytesSent = 0;
@@ -193,9 +165,7 @@ export function createReverseProxyTelemetry(dataStore) {
       const method = req.method;
       const statusCode = res.statusCode;
 
-      // Extract optional userId if attached
-      const userId = req.headers['x-valor-user-id'] || parsedUrl.searchParams?.get?.('userId') || null;
-      const profileName = req.headers['x-valor-profile-name'] ? decodeURIComponent(req.headers['x-valor-profile-name']) : null;
+      const {userId=null,profileName=null}=account || {};
 
       // Ignore telemetry self-polling requests to keep metrics clean
       if (path.startsWith('/api/admin/') || path.startsWith('/api/telemetry/heartbeat')) {
@@ -217,7 +187,7 @@ export function createReverseProxyTelemetry(dataStore) {
         latencyMs,
         userId,
         profileName,
-        referer,
+        page, host, referer,
         isEmbed
       }).catch(err => {
         // Non-blocking error handling

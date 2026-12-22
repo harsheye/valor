@@ -1,16 +1,16 @@
-name: valor-stack
+# Optional standalone service stack. The shared installation uses ../redis/docker-compose.yml.
+name: valor-standalone
 
 services:
   postgres:
-    container_name: valor_postgres
     image: postgres:16-alpine
     restart: unless-stopped
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-valor}
       POSTGRES_USER: ${POSTGRES_USER:-valor_user}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ValorPass2026!}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./init-db:/docker-entrypoint-initdb.d:ro
@@ -24,17 +24,24 @@ services:
       - valor-net
 
   redis:
-    container_name: valor_redis
-    image: redis:7-alpine
+    image: redis:7.4-alpine
     restart: unless-stopped
     ports:
-      - "${REDIS_PORT:-6379}:6379"
-    command: >
-      sh -c "redis-server --requirepass \"$${REDIS_PASSWORD:-AdminPass2026!}\" --user \"$${REDIS_USER:-admin}\" on \">$${REDIS_PASSWORD:-AdminPass2026!}\" ~* &* +@all"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+    command:
+      - sh
+      - -ec
+      - |
+        umask 077
+        printf 'requirepass "%s"\n' "$$REDISCLI_AUTH" > /run/redis.conf
+        chown redis:redis /run/redis.conf
+        exec docker-entrypoint.sh redis-server /run/redis.conf --appendonly yes
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-AdminPass2026!}", "ping"]
+      test: ["CMD-SHELL", "redis-cli ping | grep -q ^PONG"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -48,5 +55,4 @@ volumes:
 
 networks:
   valor-net:
-    name: valor-net
     driver: bridge

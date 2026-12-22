@@ -20,6 +20,7 @@ class FeatureFlagService {
 
   constructor() {
     this.init();
+    this.features.localEngine.enabled = false;
   }
 
   private init() {
@@ -75,11 +76,9 @@ class FeatureFlagService {
         if (enabled.includes('all')) {
           this.features.app.enabled = true;
           this.features.onlineStream.enabled = true;
-          this.features.localEngine.enabled = true;
         } else {
           if (enabled.includes('app')) this.features.app.enabled = true;
           if (enabled.includes('online')) this.features.onlineStream.enabled = true;
-          if (enabled.includes('engine')) this.features.localEngine.enabled = true;
         }
       } catch {}
     }
@@ -106,6 +105,7 @@ class FeatureFlagService {
   }
 
   public setFeatureState(feature: 'app' | 'onlineStream' | 'localEngine', enabled: boolean, saveToStorage: boolean = true) {
+    if (feature === 'localEngine') return;
     if (this.features[feature]) {
       this.features[feature].enabled = enabled;
       if (saveToStorage && typeof window !== 'undefined' && window.localStorage) {

@@ -1,0 +1,10 @@
+.action-prefs {color:var(--text-1);padding:16px 0;border-bottom:1px solid var(--border);margin-bottom:20px}
+.action-default,.action-list label {display:flex;align-items:center;justify-content:space-between;gap:12px}
+.action-default label {font-size:15px;font-weight:600}
+.action-prefs p {max-width:72ch;color:var(--text-2);font-size:13px;line-height:1.6;margin:8px 0 16px}
+.action-prefs details {border-top:1px solid var(--border);padding:12px 0}
+.action-prefs summary {cursor:pointer;font-weight:550;font-size:14px}
+.action-list {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,270px),1fr));gap:10px 24px;margin-top:16px}
+.action-list label {font-size:13px;color:var(--text-2)}
+.action-prefs .settings-select-wrapper {width:auto;flex:none}
+.action-prefs>button {font:inherit;font-size:13px;background:var(--accent-soft);color:var(--accent);padding:8px 12px;border-radius:8px;cursor:pointer;border:0}

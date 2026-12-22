@@ -1,3 +1,4 @@
+import { Dialog } from '../Controls';
 import React, { useState } from 'react';
 import { 
   Shield, 
@@ -92,10 +93,10 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
         <div style={{
           display: 'flex',
-          background: 'var(--surface-2, #1B212A)',
+          background: 'var(--surface-2)',
           padding: '3px',
-          borderRadius: 'var(--radius-sm, 8px)',
-          border: '1px solid var(--border, #262D39)'
+          borderRadius: 'var(--radius-sm)',
+          border: '1px solid var(--border)'
         }}>
           {[
             { id: 'blocklist', label: 'Security Block List' },
@@ -106,8 +107,8 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
               key={tab.id}
               onClick={() => setActiveSubTab(tab.id as any)}
               style={{
-                background: activeSubTab === tab.id ? 'var(--accent, #8CA9EE)' : 'transparent',
-                color: activeSubTab === tab.id ? 'var(--on-accent, #0C1424)' : 'var(--text-2, #A9B2C0)',
+                background: activeSubTab === tab.id ? 'var(--accent)' : 'transparent',
+                color: activeSubTab === tab.id ? 'var(--on-accent)' : 'var(--text-2)',
                 border: 'none',
                 padding: '6px 14px',
                 borderRadius: '6px',
@@ -122,21 +123,9 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
         </div>
 
         {activeSubTab === 'blocklist' && (
-          <button
+          <button data-variant="destructive"
             onClick={() => setIsAddModalOpen(true)}
-            style={{
-              display: 'inline-flex',
-              alignItems: 'center',
-              gap: '6px',
-              background: 'var(--danger, #EC8F95)',
-              color: '#000',
-              border: 'none',
-              borderRadius: 'var(--radius-sm, 8px)',
-              padding: '7px 14px',
-              fontSize: '0.82rem',
-              fontWeight: 700,
-              cursor: 'pointer'
-            }}
+            className="va-btn"
           >
             <Plus size={15} />
             <span>Block IP / CIDR / Device</span>
@@ -151,9 +140,9 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
               alignItems: 'center',
               gap: '6px',
               background: 'rgba(236, 143, 149, 0.15)',
-              border: '1px solid var(--danger, #EC8F95)',
-              color: 'var(--danger, #EC8F95)',
-              borderRadius: 'var(--radius-sm, 8px)',
+              border: '1px solid var(--danger)',
+              color: 'var(--danger)',
+              borderRadius: 'var(--radius-sm)',
               padding: '7px 14px',
               fontSize: '0.82rem',
               fontWeight: 700,
@@ -170,14 +159,14 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
       {suggestions.length > 0 && activeSubTab === 'blocklist' && (
         <div style={{
           background: 'rgba(227, 189, 122, 0.1)',
-          border: '1px solid var(--warning, #E3BD7A)',
-          borderRadius: 'var(--radius-md, 12px)',
+          border: '1px solid var(--warning)',
+          borderRadius: 'var(--radius-md)',
           padding: '14px 18px',
           display: 'flex',
           flexDirection: 'column',
           gap: '10px'
         }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--warning, #E3BD7A)', fontWeight: 700, fontSize: '0.88rem' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: 'var(--warning)', fontWeight: 700, fontSize: '0.88rem' }}>
             <AlertTriangle size={16} />
             <span>Automated Shield: Suspicious Traffic Detected ({suggestions.length} suggestions)</span>
           </div>
@@ -190,30 +179,21 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                   display: 'flex',
                   alignItems: 'center',
                   justifyContent: 'space-between',
-                  background: 'var(--surface-2, #1B212A)',
+                  background: 'var(--surface-2)',
                   padding: '8px 12px',
                   borderRadius: '6px',
                   fontSize: '0.8rem'
                 }}
               >
                 <div>
-                  <span style={{ fontWeight: 700, color: 'var(--text-1, #E4E8EE)' }}>{s.ip}</span>
-                  <span style={{ margin: '0 8px', color: 'var(--text-3, #8F99AA)' }}>•</span>
-                  <span style={{ color: 'var(--text-2, #A9B2C0)' }}>{s.reasons.join(', ')} ({s.count} events)</span>
+                  <span style={{ fontWeight: 700, color: 'var(--text-1)' }}>{s.ip}</span>
+                  <span style={{ margin: '0 8px', color: 'var(--text-3)' }}>•</span>
+                  <span style={{ color: 'var(--text-2)' }}>{s.reasons.join(', ')} ({s.count} events)</span>
                 </div>
                 <div style={{ display: 'flex', gap: '6px' }}>
-                  <button
+                  <button data-variant="destructive"
                     onClick={() => onBlock({ type: 'ip', value: s.ip, reason: `Auto-block: ${s.reasons.join(', ')}` })}
-                    style={{
-                      background: 'var(--danger, #EC8F95)',
-                      color: '#000',
-                      border: 'none',
-                      padding: '3px 10px',
-                      borderRadius: '4px',
-                      fontSize: '0.74rem',
-                      fontWeight: 700,
-                      cursor: 'pointer'
-                    }}
+                    className="va-btn"
                   >
                     Block IP
                   </button>
@@ -221,8 +201,8 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                     onClick={() => onDismissSuggestion(s.ip)}
                     style={{
                       background: 'transparent',
-                      color: 'var(--text-3, #8F99AA)',
-                      border: '1px solid var(--border, #262D39)',
+                      color: 'var(--text-3)',
+                      border: '1px solid var(--border)',
                       padding: '3px 8px',
                       borderRadius: '4px',
                       fontSize: '0.74rem',
@@ -240,15 +220,10 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
 
       {/* Sub Tab: Block List */}
       {activeSubTab === 'blocklist' && (
-        <div style={{
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          overflow: 'hidden'
-        }}>
+        <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
             <thead>
-              <tr style={{ background: 'var(--surface-2, #1B212A)', borderBottom: '1px solid var(--border, #262D39)', color: 'var(--text-2, #A9B2C0)' }}>
+              <tr style={{ background: 'var(--surface-2)', borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
                 <th style={{ padding: '10px 14px' }}>Target Type</th>
                 <th style={{ padding: '10px 14px' }}>Target Value</th>
                 <th style={{ padding: '10px 14px' }}>Reason</th>
@@ -260,17 +235,17 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
             <tbody>
               {blockList.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ padding: '32px 14px', textAlign: 'center', color: 'var(--text-3, #8F99AA)' }}>
+                  <td colSpan={6} style={{ padding: '32px 14px', textAlign: 'center', color: 'var(--text-3)' }}>
                     No entries in block list. All addresses and devices permitted.
                   </td>
                 </tr>
               ) : (
                 blockList.map(b => (
-                  <tr key={b.id} style={{ borderBottom: '1px solid var(--border, #262D39)' }}>
+                  <tr key={b.id} style={{ borderBottom: '1px solid var(--border)' }}>
                     <td style={{ padding: '12px 14px' }}>
                       <span style={{
-                        background: 'var(--surface-3, #232B36)',
-                        color: 'var(--text-2, #A9B2C0)',
+                        background: 'var(--surface-3)',
+                        color: 'var(--text-2)',
                         padding: '2px 6px',
                         borderRadius: '4px',
                         fontSize: '0.72rem',
@@ -280,16 +255,16 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                         {b.type}
                       </span>
                     </td>
-                    <td style={{ padding: '12px 14px', fontWeight: 600, color: 'var(--text-1, #E4E8EE)' }}>
+                    <td style={{ padding: '12px 14px', fontWeight: 600, color: 'var(--text-1)' }}>
                       <code>{b.value}</code>
                     </td>
-                    <td style={{ padding: '12px 14px', color: 'var(--text-2, #A9B2C0)' }}>
+                    <td style={{ padding: '12px 14px', color: 'var(--text-2)' }}>
                       {b.reason}
                     </td>
-                    <td style={{ padding: '12px 14px', color: 'var(--text-3, #8F99AA)' }}>
+                    <td style={{ padding: '12px 14px', color: 'var(--text-3)' }}>
                       {b.expiresAt ? new Date(b.expiresAt).toLocaleString() : 'Permanent'}
                     </td>
-                    <td style={{ padding: '12px 14px', color: 'var(--text-3, #8F99AA)' }}>
+                    <td style={{ padding: '12px 14px', color: 'var(--text-3)' }}>
                       {b.createdBy}
                     </td>
                     <td style={{ padding: '12px 14px', textAlign: 'right' }}>
@@ -301,8 +276,8 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                               setConfirmUnblockId(null);
                             }}
                             style={{
-                              background: 'var(--success, #86CDA6)',
-                              color: '#000',
+                              background: 'var(--success)',
+                              color: 'var(--on-accent)',
                               border: 'none',
                               padding: '2px 8px',
                               borderRadius: '4px',
@@ -317,8 +292,8 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                             onClick={() => setConfirmUnblockId(null)}
                             style={{
                               background: 'transparent',
-                              border: '1px solid var(--border, #262D39)',
-                              color: 'var(--text-3, #8F99AA)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--text-3)',
                               padding: '2px 6px',
                               borderRadius: '4px',
                               fontSize: '0.72rem',
@@ -333,8 +308,8 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                           onClick={() => setConfirmUnblockId(b.id)}
                           style={{
                             background: 'transparent',
-                            border: '1px solid var(--border, #262D39)',
-                            color: 'var(--text-2, #A9B2C0)',
+                            border: '1px solid var(--border)',
+                            color: 'var(--text-2)',
                             padding: '3px 8px',
                             borderRadius: '4px',
                             fontSize: '0.72rem',
@@ -355,15 +330,10 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
 
       {/* Sub Tab: Active Admin Sessions */}
       {activeSubTab === 'sessions' && (
-        <div style={{
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          overflow: 'hidden'
-        }}>
+        <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
           <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
             <thead>
-              <tr style={{ background: 'var(--surface-2, #1B212A)', borderBottom: '1px solid var(--border, #262D39)', color: 'var(--text-2, #A9B2C0)' }}>
+              <tr style={{ background: 'var(--surface-2)', borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
                 <th style={{ padding: '10px 14px' }}>Admin User</th>
                 <th style={{ padding: '10px 14px' }}>Role</th>
                 <th style={{ padding: '10px 14px' }}>IP Address</th>
@@ -374,14 +344,14 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
             </thead>
             <tbody>
               {adminSessions.map(s => (
-                <tr key={s.id} style={{ borderBottom: '1px solid var(--border, #262D39)' }}>
-                  <td style={{ padding: '12px 14px', fontWeight: 600, color: 'var(--text-1, #E4E8EE)' }}>
+                <tr key={s.id} style={{ borderBottom: '1px solid var(--border)' }}>
+                  <td style={{ padding: '12px 14px', fontWeight: 600, color: 'var(--text-1)' }}>
                     {s.username}
                   </td>
                   <td style={{ padding: '12px 14px' }}>
                     <span style={{
-                      background: 'var(--accent-soft, rgba(140, 169, 238, 0.14))',
-                      color: 'var(--accent, #8CA9EE)',
+                      background: 'var(--accent-soft)',
+                      color: 'var(--accent)',
                       padding: '2px 6px',
                       borderRadius: '4px',
                       fontSize: '0.72rem',
@@ -391,22 +361,22 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                       {s.role}
                     </span>
                   </td>
-                  <td style={{ padding: '12px 14px', color: 'var(--text-2, #A9B2C0)' }}>
+                  <td style={{ padding: '12px 14px', color: 'var(--text-2)' }}>
                     <code>{s.ip}</code>
                   </td>
-                  <td style={{ padding: '12px 14px', color: 'var(--text-3, #8F99AA)', maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <td style={{ padding: '12px 14px', color: 'var(--text-3)', maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                     {s.userAgent}
                   </td>
-                  <td style={{ padding: '12px 14px', color: 'var(--text-3, #8F99AA)' }}>
+                  <td style={{ padding: '12px 14px', color: 'var(--text-3)' }}>
                     {new Date(s.createdAt).toLocaleString()}
                   </td>
                   <td style={{ padding: '12px 14px' }}>
                     {s.isCurrent ? (
-                      <span style={{ color: 'var(--success, #86CDA6)', fontWeight: 700, fontSize: '0.74rem' }}>
+                      <span style={{ color: 'var(--success)', fontWeight: 700, fontSize: '0.74rem' }}>
                         ● This Session
                       </span>
                     ) : (
-                      <span style={{ color: 'var(--text-3, #8F99AA)', fontSize: '0.74rem' }}>Other Device</span>
+                      <span style={{ color: 'var(--text-3)', fontSize: '0.74rem' }}>Other Device</span>
                     )}
                   </td>
                 </tr>
@@ -420,103 +390,59 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
       {activeSubTab === 'rules' && (
         <div style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 280px), 1fr))',
           gap: '16px'
         }}>
           {/* Rate Limiting */}
-          <div style={{
-            background: 'var(--surface-1, #151A21)',
-            border: '1px solid var(--border, #262D39)',
-            borderRadius: 'var(--radius-md, 12px)',
-            padding: '18px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '12px'
-          }}>
-            <h3 style={{ margin: 0, fontSize: '0.95rem', color: 'var(--text-1, #E4E8EE)' }}>
+          <div className="va-panel" style={{padding: '18px', display: 'flex', flexDirection: 'column', gap: '12px'}}>
+            <h3 style={{ margin: 0, fontSize: '0.95rem', color: 'var(--text-1)' }}>
               Per-IP Rate Limiting
             </h3>
-            <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)', lineHeight: 1.4 }}>
+            <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-2)', lineHeight: 1.4 }}>
               Protects endpoints from scraping and DDoS attacks. IPs exceeding threshold are temporarily rate-limited with HTTP 429.
             </p>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
-              <span style={{ fontSize: '0.8rem', color: 'var(--text-1, #E4E8EE)', fontWeight: 600 }}>180 requests / minute</span>
-              <span style={{ fontSize: '0.72rem', color: 'var(--success, #86CDA6)', background: 'rgba(134, 205, 166, 0.1)', padding: '2px 6px', borderRadius: '4px' }}>Active</span>
+              <span style={{ fontSize: '0.8rem', color: 'var(--text-1)', fontWeight: 600 }}>180 requests / minute</span>
+              <span style={{ fontSize: '0.72rem', color: 'var(--success)', background: 'rgba(134, 205, 166, 0.1)', padding: '2px 6px', borderRadius: '4px' }}>Active</span>
             </div>
           </div>
 
-          {/* 2FA Status */}
-          <div style={{
-            background: 'var(--surface-1, #151A21)',
-            border: '1px solid var(--border, #262D39)',
-            borderRadius: 'var(--radius-md, 12px)',
-            padding: '18px',
-            display: 'flex',
-            flexDirection: 'column',
-            gap: '12px'
-          }}>
-            <h3 style={{ margin: 0, fontSize: '0.95rem', color: 'var(--text-1, #E4E8EE)' }}>
-              Two-Factor Authentication (2FA)
-            </h3>
-            <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)', lineHeight: 1.4 }}>
-              Requires time-based one-time password (TOTP) from an authenticator app for admin sign-in.
-            </p>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '6px' }}>
-              <span style={{ fontSize: '0.8rem', color: 'var(--text-1, #E4E8EE)', fontWeight: 600 }}>Enforced for Owner & Admins</span>
-              <span style={{ fontSize: '0.72rem', color: 'var(--accent, #8CA9EE)', background: 'rgba(140, 169, 238, 0.1)', padding: '2px 6px', borderRadius: '4px' }}>TOTP Enabled</span>
-            </div>
+          <div className="au-card" style={{padding:18}}>
+            <h3>Admin authentication</h3>
+            <p>Administrator access uses the configured username and password. Two-factor authentication is not configured.</p>
           </div>
         </div>
       )}
 
       {/* Add Block Modal */}
       {isAddModalOpen && (
-        <div style={{
-          position: 'fixed',
-          inset: 0,
-          background: 'var(--scrim, rgba(15, 18, 23, 0.75))',
-          backdropFilter: 'blur(4px)',
-          zIndex: 1500,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center'
-        }}>
+        <Dialog label="Add access rule" onDismiss={() => setIsAddModalOpen(false)}>
           <form
             onSubmit={handleAddSubmit}
-            style={{
-              width: '460px',
-              maxWidth: '92vw',
-              background: 'var(--surface-1, #151A21)',
-              border: '1px solid var(--border, #262D39)',
-              borderRadius: 'var(--radius-md, 12px)',
-              padding: '20px',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '14px'
-            }}
+            className="va-panel" style={{width: '460px', maxWidth: '92vw', display: 'flex', flexDirection: 'column', gap: '14px'}}
           >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, color: 'var(--text-1, #E4E8EE)' }}>Add to Block List</h3>
-              <button
+              <h3 style={{ margin: 0, color: 'var(--text-1)' }}>Add to Block List</h3>
+              <button aria-label="Close" title="Close"
                 type="button"
                 onClick={() => setIsAddModalOpen(false)}
-                style={{ background: 'transparent', border: 'none', color: 'var(--text-3, #8F99AA)', cursor: 'pointer' }}
+                style={{ background: 'transparent', border: 'none', color: 'var(--text-3)', cursor: 'pointer' }}
               >
                 <X size={18} />
               </button>
             </div>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
               Target Type:
               <select
                 value={newType}
                 onChange={e => setNewType(e.target.value as any)}
                 style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-1, #E4E8EE)',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--border)',
+                  color: 'var(--text-1)',
                   padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm, 6px)'
+                  borderRadius: 'var(--radius-sm)'
                 }}
               >
                 <option value="ip">Single IP Address</option>
@@ -526,7 +452,7 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
               </select>
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
               Value:
               <input
                 type="text"
@@ -535,16 +461,16 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                 value={newValue}
                 onChange={e => setNewValue(e.target.value)}
                 style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-1, #E4E8EE)',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--border)',
+                  color: 'var(--text-1)',
                   padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm, 6px)'
+                  borderRadius: 'var(--radius-sm)'
                 }}
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
               Reason for Block:
               <input
                 type="text"
@@ -553,16 +479,16 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                 value={newReason}
                 onChange={e => setNewReason(e.target.value)}
                 style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-1, #E4E8EE)',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--border)',
+                  color: 'var(--text-1)',
                   padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm, 6px)'
+                  borderRadius: 'var(--radius-sm)'
                 }}
               />
             </label>
 
-            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2, #A9B2C0)' }}>
+            <label style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '0.8rem', color: 'var(--text-2)' }}>
               Duration (Hours, leave blank for permanent):
               <input
                 type="number"
@@ -570,113 +496,74 @@ export const BlockListManager: React.FC<BlockListManagerProps> = ({
                 value={newDuration}
                 onChange={e => setNewDuration(e.target.value === '' ? '' : Number(e.target.value))}
                 style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-1, #E4E8EE)',
+                  background: 'var(--surface-2)',
+                  border: '1px solid var(--border)',
+                  color: 'var(--text-1)',
                   padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm, 6px)'
+                  borderRadius: 'var(--radius-sm)'
                 }}
               />
             </label>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '10px' }}>
-              <button
+              <button data-variant="outline"
                 type="button"
                 onClick={() => setIsAddModalOpen(false)}
-                style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-2, #A9B2C0)',
-                  borderRadius: 'var(--radius-sm, 6px)',
-                  padding: '8px 14px',
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
               >
                 Cancel
               </button>
-              <button
+              <button data-variant="destructive"
                 type="submit"
-                style={{
-                  background: 'var(--danger, #EC8F95)',
-                  border: 'none',
-                  color: '#000',
-                  borderRadius: 'var(--radius-sm, 6px)',
-                  padding: '8px 16px',
-                  fontWeight: 700,
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
               >
                 Block Target
               </button>
             </div>
           </form>
-        </div>
+        </Dialog>
       )}
 
       {/* Confirm Sign Out Everywhere Modal */}
       {confirmSignOutOpen && (
-        <div style={{
-          position: 'fixed',
-          inset: 0,
-          background: 'var(--scrim, rgba(15, 18, 23, 0.75))',
-          backdropFilter: 'blur(4px)',
-          zIndex: 1500,
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center'
-        }}>
+        <Dialog label="Sign out everywhere" onDismiss={() => setConfirmSignOutOpen(false)}>
           <div style={{
             width: '420px',
             maxWidth: '92vw',
-            background: 'var(--surface-1, #151A21)',
-            border: '1px solid var(--danger, #EC8F95)',
-            borderRadius: 'var(--radius-md, 12px)',
+            background: 'var(--surface-1)',
+            border: '1px solid var(--danger)',
+            borderRadius: 'var(--radius-md)',
             padding: '22px',
             display: 'flex',
             flexDirection: 'column',
             gap: '14px'
           }}>
-            <h3 style={{ margin: 0, color: 'var(--danger, #EC8F95)', display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <h3 style={{ margin: 0, color: 'var(--danger)', display: 'flex', alignItems: 'center', gap: '8px' }}>
               <AlertTriangle size={20} />
               Confirm Sign Out Everywhere
             </h3>
-            <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-2, #A9B2C0)', lineHeight: 1.4 }}>
+            <p style={{ margin: 0, fontSize: '0.84rem', color: 'var(--text-2)', lineHeight: 1.4 }}>
               This will revoke all active admin access tokens across all devices immediately. You will be required to log in again.
             </p>
             <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '8px', marginTop: '8px' }}>
-              <button
+              <button data-variant="outline"
                 onClick={() => setConfirmSignOutOpen(false)}
-                style={{
-                  background: 'var(--surface-2, #1B212A)',
-                  border: '1px solid var(--border, #262D39)',
-                  color: 'var(--text-2, #A9B2C0)',
-                  borderRadius: 'var(--radius-sm, 6px)',
-                  padding: '8px 14px',
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
               >
                 Cancel
               </button>
-              <button
+              <button data-variant="destructive"
                 onClick={async () => {
                   await onSignOutEverywhere();
                   setConfirmSignOutOpen(false);
                 }}
-                style={{
-                  background: 'var(--danger, #EC8F95)',
-                  border: 'none',
-                  color: '#000',
-                  borderRadius: 'var(--radius-sm, 6px)',
-                  padding: '8px 16px',
-                  fontWeight: 700,
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
               >
                 Sign Out Everywhere
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
     </div>
   );

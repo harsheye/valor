@@ -12,49 +12,18 @@
     <script>
       (function() {
         try {
-          var KEY = 'valor_device_id';
-          var devId = null;
-          try { devId = localStorage.getItem(KEY); } catch(e){}
-          if (!devId) {
-            var match = document.cookie.match(/valor_device_id=([^;]+)/);
-            if (match) devId = match[1];
-          }
-          if (!devId) {
-            devId = 'dev_' + (window.crypto && crypto.randomUUID ? crypto.randomUUID().replace(/-/g, '').slice(0, 16) : Math.random().toString(36).slice(2) + Date.now().toString(36));
-            try { localStorage.setItem(KEY, devId); } catch(e){}
-          }
-          document.cookie = 'valor_device_id=' + devId + '; Path=/; Max-Age=315360000; SameSite=Lax';
-          window.__VALOR_DEVICE_ID__ = devId;
-
-          var origFetch = window.fetch;
+          // Send application API requests through the current origin, including profile cookies.
+          const origFetch = window.fetch.bind(window);
           window.fetch = function(input, init) {
-            init = init || {};
-            try {
-              var urlStr = '';
-              if (typeof input === 'string') {
-                urlStr = input;
-              } else if (input && input.url) {
-                urlStr = input.url;
-              }
-              // Only attach device tracking headers to internal / same-origin API requests
-              var isInternal = !urlStr || 
-                urlStr.startsWith('/') || 
-                urlStr.startsWith(window.location.origin) || 
-                urlStr.indexOf('127.0.0.1') !== -1 || 
-                urlStr.indexOf('localhost') !== -1;
-
-              if (isInternal) {
-                var headers = new Headers(init.headers || (input && input.headers ? input.headers : {}));
-                if (!headers.has('x-device-id')) {
-                  headers.set('x-device-id', devId);
-                }
-                if (window.self !== window.top && !headers.has('x-embed-referrer')) {
-                  headers.set('x-embed-referrer', document.referrer || window.location.href);
-                }
-                init.headers = headers;
-              }
-            } catch(e) {}
-            return origFetch.call(window, input, init);
+            if (typeof input === 'string' && /^http:\/\/127\.0\.0\.1:50001\/(api|auth)\//.test(input)) {
+              input=input.slice('http://127.0.0.1:50001'.length);
+            }
+            if (typeof input === 'string' && input.startsWith('/api/') && window.self !== window.top) {
+              const headers=new Headers(init?.headers);
+              headers.set('x-embed-referrer',document.referrer || window.location.origin);
+              init={...init,headers};
+            }
+            return origFetch(input,init);
           };
         } catch(e) {}
       })();

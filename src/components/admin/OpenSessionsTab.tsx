@@ -156,18 +156,13 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
       {/* Live Metric Ribbon */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
         gap: '0.85rem'
       }}>
         {/* Active Open Sessions */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Live Open Sessions
             </span>
             <span style={{
@@ -178,93 +173,73 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
               borderRadius: '12px',
               backgroundColor: 'rgba(34, 197, 94, 0.15)',
               border: '1px solid rgba(34, 197, 94, 0.3)',
-              color: '#4ade80',
+              color: 'var(--success)',
               fontSize: '0.68rem',
               fontWeight: 700
             }}>
-              <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: '#22c55e' }} />
+              <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: 'var(--success)' }} />
               LIVE
             </span>
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#f8fafc', margin: '6px 0 2px' }}>
-            {sessions.length} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: '#94a3b8' }}>connections</span>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--text-1)', margin: '6px 0 2px' }}>
+            {sessions.length} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: 'var(--text-3)' }}>connections</span>
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             Real-time active client sockets & viewers
           </span>
         </div>
 
         {/* Streaming Now */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Streaming Media Now
             </span>
-            <Film size={16} color="#c084fc" />
+            <Film size={16} color="var(--accent)" />
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#c084fc', margin: '6px 0 2px' }}>
-            {streamingCount} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: '#94a3b8' }}>active streams</span>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--accent)', margin: '6px 0 2px' }}>
+            {streamingCount} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: 'var(--text-3)' }}>active streams</span>
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             Playing video chunks or embed players
           </span>
         </div>
 
         {/* Avg Session Duration */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Average Session Time
             </span>
-            <Clock size={16} color="#38bdf8" />
+            <Clock size={16} color="var(--accent)" />
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#38bdf8', margin: '6px 0 2px' }}>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--accent)', margin: '6px 0 2px' }}>
             {sessions.length ? formatDuration(Math.round(sessions.reduce((a, b) => a + (b.durationSeconds || 0), 0) / sessions.length)) : '0s'}
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             Current connected session length
           </span>
         </div>
 
         {/* Active Countries */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Connected Countries
             </span>
-            <Globe size={16} color="#facc15" />
+            <Globe size={16} color="var(--warning)" />
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#facc15', margin: '6px 0 2px' }}>
-            {new Set(sessions.map(s => s.country || 'Unknown')).size} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: '#94a3b8' }}>regions</span>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--warning)', margin: '6px 0 2px' }}>
+            {new Set(sessions.map(s => s.country || 'Unknown')).size} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: 'var(--text-3)' }}>regions</span>
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             Global distribution of live users
           </span>
         </div>
       </div>
 
       {/* Main SaaS Sessions Card */}
-      <div style={{
-        backgroundColor: 'var(--surface, #1e293b)',
-        border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-        borderRadius: '14px',
-        overflow: 'hidden'
-      }}>
+      <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
         
         {/* Card Header & Controls */}
         <div style={{
@@ -277,10 +252,10 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
           gap: '12px'
         }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: '#f8fafc' }}>
+            <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--text-1)' }}>
               Real-Time Connected Sessions & Streaming Monitor
             </h3>
-            <p style={{ margin: '3px 0 0', color: '#94a3b8', fontSize: '0.78rem' }}>
+            <p style={{ margin: '3px 0 0', color: 'var(--text-3)', fontSize: '0.78rem' }}>
               Inspect live visitors, current streaming URLs, geographic origin, IP intelligence, and revoke rogue sessions.
             </p>
           </div>
@@ -290,9 +265,9 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
             <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               {[
                 { id: 'all', label: `All Sessions (${sessions.length})` },
-                { id: 'external_only', label: `👥 Real Visitors (${sessions.filter(s => !s.isMyDevice).length})` },
-                { id: 'my_session', label: `👤 My Sessions (${sessions.filter(s => s.isMyDevice).length})` },
-                { id: 'streaming', label: `🎬 Streaming (${streamingCount})` },
+                { id: 'external_only', label: `Real Visitors (${sessions.filter(s => !s.isMyDevice).length})` },
+                { id: 'my_session', label: `My Sessions (${sessions.filter(s => s.isMyDevice).length})` },
+                { id: 'streaming', label: `Streaming (${streamingCount})` },
               ].map(f => (
                 <button
                   key={f.id}
@@ -301,17 +276,17 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                     padding: '5px 11px',
                     borderRadius: '20px',
                     border: '1px solid',
-                    borderColor: sessionFilter === f.id ? (f.id === 'my_session' ? '#c084fc' : '#38bdf8') : 'rgba(255, 255, 255, 0.1)',
+                    borderColor: sessionFilter === f.id ? (f.id === 'my_session' ? 'var(--accent)' : 'var(--accent)') : 'rgba(255, 255, 255, 0.1)',
                     backgroundColor: sessionFilter === f.id 
                       ? (f.id === 'my_session' ? 'rgba(192, 132, 252, 0.2)' : 'rgba(56, 189, 248, 0.15)') 
                       : 'rgba(255, 255, 255, 0.03)',
                     color: sessionFilter === f.id 
-                      ? (f.id === 'my_session' ? '#c084fc' : '#38bdf8') 
-                      : '#94a3b8',
+                      ? (f.id === 'my_session' ? 'var(--accent)' : 'var(--accent)')
+                      : 'var(--text-3)',
                     fontSize: '0.74rem',
                     fontWeight: sessionFilter === f.id ? 700 : 500,
                     cursor: 'pointer',
-                    transition: 'all 0.15s ease'
+                    transition: 'background-color var(--speed)'
                   }}
                 >
                   {f.label}
@@ -321,7 +296,7 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
 
             {/* Search Input */}
             <div style={{ position: 'relative', width: '220px' }}>
-              <input
+              <input aria-label="Search user, IP, path..."
                 type="text"
                 placeholder="Search user, IP, path..."
                 value={searchQuery}
@@ -330,15 +305,15 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                   width: '100%',
                   padding: '7px 10px 7px 32px',
                   borderRadius: '8px',
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
-                  backgroundColor: 'rgba(0, 0, 0, 0.25)',
-                  color: '#f8fafc',
+                  border: '1px solid var(--border)',
+                  backgroundColor: 'var(--surface-2)',
+                  color: 'var(--text-1)',
                   fontSize: '0.8rem',
                   outline: 'none',
                   boxSizing: 'border-box'
                 }}
               />
-              <Search size={14} color="#64748b" style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
+              <Search size={14} color="var(--text-3)" style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
             </div>
 
             <button
@@ -352,7 +327,7 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                 borderRadius: '8px',
                 border: '1px solid rgba(56, 189, 248, 0.25)',
                 backgroundColor: 'rgba(56, 189, 248, 0.1)',
-                color: '#38bdf8',
+                color: 'var(--accent)',
                 fontSize: '0.78rem',
                 fontWeight: 600,
                 cursor: 'pointer'
@@ -374,11 +349,11 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
             alignItems: 'center',
             gap: '12px'
           }}>
-            <Users size={44} color="#64748b" />
-            <h4 style={{ margin: 0, fontSize: '1rem', color: '#f8fafc' }}>
+            <Users size={44} color="var(--text-3)" />
+            <h4 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1)' }}>
               No Active Open Sessions
             </h4>
-            <p style={{ margin: 0, color: '#64748b', fontSize: '0.82rem', maxWidth: '360px' }}>
+            <p style={{ margin: 0, color: 'var(--text-3)', fontSize: '0.82rem', maxWidth: '360px' }}>
               {searchQuery ? `No sessions match "${searchQuery}".` : 'When users open the app or watch via embedded players, their active sessions appear here in real-time.'}
             </p>
           </div>
@@ -387,8 +362,8 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
               <thead>
                 <tr style={{
-                  backgroundColor: 'rgba(255, 255, 255, 0.02)',
-                  color: '#64748b',
+                  backgroundColor: 'var(--surface-2)',
+                  color: 'var(--text-3)',
                   borderBottom: '1px solid rgba(255, 255, 255, 0.06)',
                   fontSize: '0.72rem',
                   textTransform: 'uppercase',
@@ -432,17 +407,17 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                           fontSize: '0.7rem',
                           fontWeight: 600,
                           backgroundColor: isStreaming ? 'rgba(168, 85, 247, 0.15)' : (user.status === 'idle' ? 'rgba(234, 179, 8, 0.15)' : 'rgba(34, 197, 94, 0.15)'),
-                          color: isStreaming ? '#c084fc' : (user.status === 'idle' ? '#facc15' : '#4ade80'),
+                          color: isStreaming ? 'var(--accent)' : (user.status === 'idle' ? 'var(--warning)' : 'var(--success)'),
                           border: `1px solid ${isStreaming ? 'rgba(168, 85, 247, 0.3)' : (user.status === 'idle' ? 'rgba(234, 179, 8, 0.3)' : 'rgba(34, 197, 94, 0.3)')}`
                         }}>
                           {isStreaming ? (
                             <>
-                              <Play size={10} fill="#c084fc" />
+                              <Play size={10} fill="var(--accent)" />
                               STREAMING
                             </>
                           ) : (
                             <>
-                              <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: user.status === 'idle' ? '#facc15' : '#22c55e' }} />
+                              <span style={{ width: '6px', height: '6px', borderRadius: '50%', backgroundColor: user.status === 'idle' ? 'var(--warning)' : 'var(--success)' }} />
                               {user.status === 'idle' ? 'IDLE' : 'ONLINE'}
                             </>
                           )}
@@ -453,12 +428,12 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                       <td style={{ padding: '12px 14px' }}>
                         <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
                           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                            <span style={{ fontFamily: 'monospace', fontSize: '0.78rem', color: '#f8fafc', fontWeight: 600 }}>
+                            <span style={{ fontFamily: 'monospace', fontSize: '0.78rem', color: 'var(--text-1)', fontWeight: 600 }}>
                               {user.sessionId.slice(0, 16)}...
                             </span>
                             <button
                               onClick={() => onCopy(user.sessionId, `sess-${user.sessionId}`)}
-                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: copiedId === `sess-${user.sessionId}` ? '#4ade80' : '#64748b', padding: 0 }}
+                              style={{ background: 'none', border: 'none', cursor: 'pointer', color: copiedId === `sess-${user.sessionId}` ? 'var(--success)' : 'var(--text-3)', padding: 0 }}
                               title="Copy Session ID"
                             >
                               {copiedId === `sess-${user.sessionId}` ? <Check size={11} /> : <Copy size={11} />}
@@ -466,8 +441,8 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                           </div>
                           {user.deviceId && (
                             <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                              <span style={{ fontSize: '0.68rem', color: '#64748b' }}>Device:</span>
-                              <span style={{ fontFamily: 'monospace', fontSize: '0.68rem', color: '#94a3b8' }}>
+                              <span style={{ fontSize: '0.68rem', color: 'var(--text-3)' }}>Device:</span>
+                              <span style={{ fontFamily: 'monospace', fontSize: '0.68rem', color: 'var(--text-3)' }}>
                                 {user.deviceId.slice(0, 14)}...
                               </span>
                             </div>
@@ -478,7 +453,7 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                       {/* User / Profile */}
                       <td style={{ padding: '12px 14px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span style={{ fontWeight: 600, color: '#f1f5f9' }}>
+                          <span style={{ fontWeight: 600, color: 'var(--text-1)' }}>
                             {user.profileName || 'Guest Viewer'}
                           </span>
                           {user.isMyDevice ? (
@@ -490,11 +465,11 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                               borderRadius: '4px',
                               backgroundColor: 'rgba(192, 132, 252, 0.2)',
                               border: '1px solid rgba(192, 132, 252, 0.45)',
-                              color: '#c084fc',
+                              color: 'var(--accent)',
                               fontSize: '0.66rem',
                               fontWeight: 700
                             }}>
-                              👤 You (Admin)
+                              You (Admin)
                             </span>
                           ) : (
                             <span style={{
@@ -505,15 +480,15 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                               borderRadius: '4px',
                               backgroundColor: 'rgba(34, 197, 94, 0.1)',
                               border: '1px solid rgba(34, 197, 94, 0.25)',
-                              color: '#4ade80',
+                              color: 'var(--success)',
                               fontSize: '0.66rem',
                               fontWeight: 600
                             }}>
-                              🌐 Visitor
+                              Visitor
                             </span>
                           )}
                         </div>
-                        <div style={{ fontSize: '0.7rem', color: '#64748b' }}>
+                        <div style={{ fontSize: '0.7rem', color: 'var(--text-3)' }}>
                           {user.browser} on {user.os}
                         </div>
                       </td>
@@ -521,17 +496,17 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                       {/* Real IP & Hostname */}
                       <td style={{ padding: '12px 14px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span style={{ fontFamily: 'monospace', fontSize: '0.8rem', color: '#f8fafc', fontWeight: 600 }}>
+                          <span style={{ fontFamily: 'monospace', fontSize: '0.8rem', color: 'var(--text-1)', fontWeight: 600 }}>
                             {user.ip}
                           </span>
                           <button
                             onClick={() => onCopy(user.ip, `ip-sess-${user.ip}`)}
-                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: copiedId === `ip-sess-${user.ip}` ? '#4ade80' : '#64748b', padding: 0 }}
+                            style={{ background: 'none', border: 'none', cursor: 'pointer', color: copiedId === `ip-sess-${user.ip}` ? 'var(--success)' : 'var(--text-3)', padding: 0 }}
                           >
                             {copiedId === `ip-sess-${user.ip}` ? <Check size={11} /> : <Copy size={11} />}
                           </button>
                         </div>
-                        <div style={{ fontSize: '0.7rem', color: '#c084fc', maxWidth: '160px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={user.reverseDns}>
+                        <div style={{ fontSize: '0.7rem', color: 'var(--accent)', maxWidth: '160px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={user.reverseDns}>
                           {user.reverseDns || 'No PTR Host'}
                         </div>
                       </td>
@@ -539,8 +514,8 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                       {/* Location */}
                       <td style={{ padding: '12px 14px' }}>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <span style={{ fontSize: '1rem' }}>{user.flag || '🌐'}</span>
-                          <span style={{ fontSize: '0.8rem', color: '#f1f5f9' }}>
+                          <span style={{ fontSize: '1rem' }}>{user.flag || ''}</span>
+                          <span style={{ fontSize: '0.8rem', color: 'var(--text-1)' }}>
                             {user.city ? `${user.city}, ` : ''}{user.country || 'Unknown'}
                           </span>
                         </div>
@@ -554,7 +529,7 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                           padding: '3px 8px',
                           borderRadius: '6px',
                           backgroundColor: isStreaming ? 'rgba(168, 85, 247, 0.1)' : 'rgba(255, 255, 255, 0.05)',
-                          color: isStreaming ? '#c084fc' : '#cbd5e1',
+                          color: isStreaming ? 'var(--accent)' : 'var(--text-2)',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
                           whiteSpace: 'nowrap'
@@ -565,20 +540,20 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
 
                       {/* Duration */}
                       <td style={{ padding: '12px 14px' }}>
-                        <div style={{ fontWeight: 600, color: '#4ade80' }}>
+                        <div style={{ fontWeight: 600, color: 'var(--success)' }}>
                           {formatDuration(user.durationSeconds)}
                         </div>
-                        <div style={{ fontSize: '0.68rem', color: '#64748b' }}>
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-3)' }}>
                           Active {formatRelativeTime(user.lastSeen)}
                         </div>
                       </td>
 
                       {/* Requests */}
                       <td style={{ padding: '12px 14px' }}>
-                        <div style={{ fontWeight: 600, color: '#facc15' }}>
+                        <div style={{ fontWeight: 600, color: 'var(--warning)' }}>
                           {user.totalRequests}
                         </div>
-                        <div style={{ fontSize: '0.68rem', color: '#64748b' }}>
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-3)' }}>
                           {formatBytes(user.bytesTransferred)}
                         </div>
                       </td>
@@ -593,7 +568,7 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                               borderRadius: '6px',
                               border: '1px solid rgba(56, 189, 248, 0.25)',
                               backgroundColor: 'rgba(56, 189, 248, 0.1)',
-                              color: '#38bdf8',
+                              color: 'var(--accent)',
                               fontSize: '0.72rem',
                               cursor: 'pointer'
                             }}
@@ -609,7 +584,7 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                               borderRadius: '6px',
                               border: '1px solid rgba(239, 68, 68, 0.25)',
                               backgroundColor: 'rgba(239, 68, 68, 0.08)',
-                              color: '#f87171',
+                              color: 'var(--danger)',
                               fontSize: '0.72rem',
                               cursor: 'pointer'
                             }}
@@ -626,7 +601,7 @@ export const OpenSessionsTab: React.FC<OpenSessionsTabProps> = ({
                               borderRadius: '6px',
                               border: '1px solid rgba(239, 68, 68, 0.3)',
                               backgroundColor: 'rgba(239, 68, 68, 0.12)',
-                              color: '#f87171',
+                              color: 'var(--danger)',
                               fontSize: '0.72rem',
                               fontWeight: 600,
                               cursor: isTerminating ? 'not-allowed' : 'pointer',

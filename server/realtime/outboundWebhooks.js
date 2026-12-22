@@ -38,6 +38,8 @@ export class OutboundWebhookManager {
     try {
       const stored = await this.dataStore.getWebhooks();
       if (Array.isArray(stored)) {
+        const ids = new Set(stored.map(ep => ep.id));
+        for (const id of this.endpoints.keys()) if (!ids.has(id)) this.endpoints.delete(id);
         for (const ep of stored) {
           this.endpoints.set(ep.id, {
             ...ep,
@@ -230,6 +232,8 @@ export class OutboundWebhookManager {
    * Dispatch events matching endpoint filters
    */
   async dispatchForEvent(envelope) {
+    if (envelope.type === 'alert.triggered' && envelope.data?.channels && !envelope.data.channels.includes('webhook')) return;
+    if (envelope.type === 'webhook.delivery' || envelope.data?.testOnly) return;
     if (this.endpoints.size === 0) return;
     const eventTopics = globalEventBus.getTopicsForType(envelope.type);
 
@@ -291,9 +295,7 @@ export class OutboundWebhookManager {
     const payloadRaw = JSON.stringify(payloadObj);
 
     // Compute HMAC-SHA256 signature
-    const hmac = crypto.createHmac('sha256', ep.secret || 'valor_default_secret');
-    hmac.update(payloadRaw);
-    const signature = `sha256=${hmac.digest('hex')}`;
+    const signature = ep.secret && crypto.createHmac('sha256', ep.secret).update(payloadRaw).digest('hex');
 
     const headers = {
       'Content-Type': 'application/json',
@@ -302,7 +304,7 @@ export class OutboundWebhookManager {
       'X-Valor-Event-Id': envelope.id,
       'X-Valor-Delivery-Id': deliveryId,
       'X-Valor-Attempt': String(attempt),
-      'X-Valor-Signature': signature,
+      ...(signature ? { 'X-Valor-Signature': 'sha256=' + signature } : {}),
       'X-Valor-Timestamp': String(Date.now()),
       ...(ep.customHeaders || {})
     };

@@ -80,16 +80,7 @@ export const LiveChart: React.FC<LiveChartProps> = ({
   };
 
   return (
-    <div style={{
-      background: 'var(--surface-1, #151A21)',
-      border: '1px solid var(--border, #262D39)',
-      borderRadius: 'var(--radius-md, 12px)',
-      padding: 'var(--space-4, 16px)',
-      display: 'flex',
-      flexDirection: 'column',
-      gap: '12px',
-      position: 'relative'
-    }}>
+    <div className="va-panel" style={{padding: 'var(--space-4, 16px)', display: 'flex', flexDirection: 'column', gap: '12px', position: 'relative'}}>
       {/* Header Toolbar */}
       <div style={{
         display: 'flex',
@@ -103,7 +94,7 @@ export const LiveChart: React.FC<LiveChartProps> = ({
             margin: 0,
             fontSize: '0.92rem',
             fontWeight: 600,
-            color: 'var(--text-1, #E4E8EE)',
+            color: 'var(--text-1)',
             fontFamily: 'var(--font-display, Outfit)'
           }}>
             {title}
@@ -121,11 +112,11 @@ export const LiveChart: React.FC<LiveChartProps> = ({
               display: 'inline-flex',
               alignItems: 'center',
               gap: '4px',
-              background: showTableFallback ? 'var(--accent-soft, rgba(140, 169, 238, 0.14))' : 'var(--surface-2, #1B212A)',
-              color: showTableFallback ? 'var(--accent, #8CA9EE)' : 'var(--text-2, #A9B2C0)',
-              border: '1px solid var(--border, #262D39)',
+              background: showTableFallback ? 'var(--accent-soft)' : 'var(--surface-2)',
+              color: showTableFallback ? 'var(--accent)' : 'var(--text-2)',
+              border: '1px solid var(--border)',
               padding: '3px 8px',
-              borderRadius: 'var(--radius-sm, 6px)',
+              borderRadius: 'var(--radius-sm)',
               fontSize: '0.74rem',
               cursor: 'pointer'
             }}
@@ -139,9 +130,9 @@ export const LiveChart: React.FC<LiveChartProps> = ({
             <div style={{
               display: 'flex',
               alignItems: 'center',
-              background: 'var(--surface-2, #1B212A)',
-              border: '1px solid var(--border, #262D39)',
-              borderRadius: 'var(--radius-sm, 6px)',
+              background: 'var(--surface-2)',
+              border: '1px solid var(--border)',
+              borderRadius: 'var(--radius-sm)',
               padding: '2px',
               fontSize: '0.74rem'
             }}>
@@ -150,8 +141,8 @@ export const LiveChart: React.FC<LiveChartProps> = ({
                   key={r}
                   onClick={() => onRangeChange(r)}
                   style={{
-                    background: selectedRange === r ? 'var(--accent, #8CA9EE)' : 'transparent',
-                    color: selectedRange === r ? 'var(--on-accent, #0C1424)' : 'var(--text-2, #A9B2C0)',
+                    background: selectedRange === r ? 'var(--accent)' : 'transparent',
+                    color: selectedRange === r ? 'var(--on-accent)' : 'var(--text-2)',
                     border: 'none',
                     padding: '3px 8px',
                     borderRadius: '4px',
@@ -181,7 +172,7 @@ export const LiveChart: React.FC<LiveChartProps> = ({
                 gap: '6px',
                 background: 'transparent',
                 border: 'none',
-                color: isActive ? 'var(--text-1, #E4E8EE)' : 'var(--text-3, #8F99AA)',
+                color: isActive ? 'var(--text-1)' : 'var(--text-3)',
                 fontSize: '0.76rem',
                 cursor: 'pointer',
                 opacity: isActive ? 1 : 0.5
@@ -204,7 +195,7 @@ export const LiveChart: React.FC<LiveChartProps> = ({
         <div style={{ maxHeight: `${height}px`, overflowY: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem' }}>
             <thead>
-              <tr style={{ borderBottom: '1px solid var(--border, #262D39)', color: 'var(--text-2, #A9B2C0)' }}>
+              <tr style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
                 <th style={{ padding: '6px', textAlign: 'left' }}>Time / Label</th>
                 {series.filter(s => activeSeries[s.key]).map(s => (
                   <th key={s.key} style={{ padding: '6px', textAlign: 'right' }}>{s.label}</th>
@@ -213,8 +204,8 @@ export const LiveChart: React.FC<LiveChartProps> = ({
             </thead>
             <tbody>
               {data.map((d, i) => (
-                <tr key={i} style={{ borderBottom: '1px solid var(--border, #262D39)' }}>
-                  <td style={{ padding: '6px', color: 'var(--text-1, #E4E8EE)' }}>{d.label}</td>
+                <tr key={i} style={{ borderBottom: '1px solid var(--border)' }}>
+                  <td style={{ padding: '6px', color: 'var(--text-1)' }}>{d.label}</td>
                   {series.filter(s => activeSeries[s.key]).map(s => (
                     <td key={s.key} style={{ padding: '6px', textAlign: 'right', color: s.colorVar }}>
                       {d[s.key]} {s.unit || ''}
@@ -234,10 +225,10 @@ export const LiveChart: React.FC<LiveChartProps> = ({
             style={{ width: '100%', height: '100%', overflow: 'visible' }}
           >
             {/* Grid Lines */}
-            <line x1="0" y1="25" x2="100" y2="25" stroke="var(--border, #262D39)" strokeDasharray="2,2" strokeWidth="0.5" />
-            <line x1="0" y1="50" x2="100" y2="50" stroke="var(--border, #262D39)" strokeDasharray="2,2" strokeWidth="0.5" />
-            <line x1="0" y1="75" x2="100" y2="75" stroke="var(--border, #262D39)" strokeDasharray="2,2" strokeWidth="0.5" />
-            <line x1="0" y1="100" x2="100" y2="100" stroke="var(--border, #262D39)" strokeWidth="0.8" />
+            <line x1="0" y1="25" x2="100" y2="25" stroke="var(--border)" strokeDasharray="2,2" strokeWidth="0.5" />
+            <line x1="0" y1="50" x2="100" y2="50" stroke="var(--border)" strokeDasharray="2,2" strokeWidth="0.5" />
+            <line x1="0" y1="75" x2="100" y2="75" stroke="var(--border)" strokeDasharray="2,2" strokeWidth="0.5" />
+            <line x1="0" y1="100" x2="100" y2="100" stroke="var(--border)" strokeWidth="0.8" />
 
             {/* Series Paths */}
             {series.map(s => {
@@ -260,8 +251,8 @@ export const LiveChart: React.FC<LiveChartProps> = ({
             {/* "Now" Marker Line on Live Mode */}
             {showNowMarker && (
               <g>
-                <line x1="99.5" y1="0" x2="99.5" y2="100" stroke="var(--accent, #8CA9EE)" strokeWidth="1" strokeDasharray="2,2" vectorEffect="non-scaling-stroke" />
-                <circle cx="99.5" cy="10" r="2.5" fill="var(--accent, #8CA9EE)" />
+                <line x1="99.5" y1="0" x2="99.5" y2="100" stroke="var(--accent)" strokeWidth="1" strokeDasharray="2,2" vectorEffect="non-scaling-stroke" />
+                <circle cx="99.5" cy="10" r="2.5" fill="var(--accent)" />
               </g>
             )}
           </svg>
@@ -293,9 +284,9 @@ export const LiveChart: React.FC<LiveChartProps> = ({
               top: '10px',
               left: '50%',
               transform: 'translateX(-50%)',
-              background: 'var(--surface-3, #232B36)',
-              border: '1px solid var(--border, #262D39)',
-              borderRadius: 'var(--radius-sm, 6px)',
+              background: 'var(--surface-3)',
+              border: '1px solid var(--border)',
+              borderRadius: 'var(--radius-sm)',
               padding: '6px 12px',
               pointerEvents: 'none',
               zIndex: 20,
@@ -305,7 +296,7 @@ export const LiveChart: React.FC<LiveChartProps> = ({
               flexDirection: 'column',
               gap: '3px'
             }}>
-              <span style={{ color: 'var(--text-2, #A9B2C0)', fontWeight: 600 }}>{hoveredPoint.point.label}</span>
+              <span style={{ color: 'var(--text-2)', fontWeight: 600 }}>{hoveredPoint.point.label}</span>
               {series.filter(s => activeSeries[s.key]).map(s => (
                 <div key={s.key} style={{ display: 'flex', alignItems: 'center', gap: '6px', color: s.colorVar }}>
                   <span>{s.label}:</span>

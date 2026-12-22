@@ -267,16 +267,16 @@
   --text-2:         #b0b0b0;
   --text-3:         #9a9a9a;
 
-  --accent:         #e53950;
-  --accent-fill:    #b2404c;
+  --accent:         #e50914;
+  --accent-fill:    #e50914;
   --on-accent:      #ffffff;
-  --accent-soft:    rgba(229, 57, 80, 0.14);
+  --accent-soft:    rgba(229, 9, 20, 0.14);
 
   --success:        #3ddc84;
   --warning:        #f5b83d;
   --danger:         #ff5a5f;
 
-  --focus-ring:     #e53950;
+  --focus-ring:     #e50914;
   --scrim:          #000000;
 
   --tile-l:         22%;

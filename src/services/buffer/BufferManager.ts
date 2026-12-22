@@ -91,6 +91,7 @@ export class BufferManager {
     cacheKeyStartTime = startTime,
     packetReader = this.packetReader
   ): Promise<AudioPacket> {
+    signal?.throwIfAborted();
     // Critical validation
     if (streamIndex === null || streamIndex === undefined || streamIndex === -1 || isNaN(streamIndex)) {
       throw new Error(`Invalid audio stream selection streamIndex: ${streamIndex}`);
@@ -117,15 +118,17 @@ export class BufferManager {
       logger.buffer(`[BufferManager] [${new Date().toISOString()}] Launching single-flight audio request for: ${key}`);
       promise = packetReader.readAudioPacket(ff, streamIndex, startTime, duration, seekMap, signal)
         .then((packet) => {
+          signal?.throwIfAborted();
           logger.buffer("Cache Insert:", chunkKey, "packetStart:", packet.startTime, "duration:", packet.duration);
           this.packetCache.add(packet, chunkKey);
           return packet;
         })
         .catch((err) => {
-          this.markFailed(key);
+          if (!signal?.aborted) this.markFailed(key);
           throw err;
         })
         .finally(() => {
+          if (this.activeFills.get(key) !== promise) return;
           this.activeFills.delete(key);
           if (this.activeFills.size === 0) {
             this.setBuffering(false);

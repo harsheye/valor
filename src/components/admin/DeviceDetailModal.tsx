@@ -1,3 +1,4 @@
+import { Dialog } from './Controls';
 import React, { useState } from 'react';
 import { 
   X, 
@@ -23,6 +24,7 @@ import {
 
 interface VisitorDevice {
   deviceId: string;
+  mediaAccess?: {title:string;ip:string;profileName:string;userId:string|null;accessedAt:number}[];
   firstSeen: string;
   lastSeen: string;
   visitCount: number;
@@ -147,29 +149,16 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
     : (device.device?.toLowerCase() === 'tablet' ? Tablet : Monitor);
 
   return (
-    <div style={{
-      position: 'fixed',
-      top: 0,
-      left: 0,
-      right: 0,
-      bottom: 0,
-      backgroundColor: 'rgba(0, 0, 0, 0.75)',
-      backdropFilter: 'blur(6px)',
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      zIndex: 9999,
-      padding: '1rem'
-    }} onClick={onClose}>
+    <Dialog label="Device details" onDismiss={onClose} backdropClose>
       <div 
         style={{
           width: '100%',
           maxWidth: '850px',
           maxHeight: '90vh',
-          backgroundColor: '#0f172a',
-          border: '1px solid rgba(255, 255, 255, 0.12)',
+          backgroundColor: 'var(--surface-1)',
+          border: '1px solid var(--border)',
           borderRadius: '16px',
-          boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.7)',
+          boxShadow: 'var(--shadow)',
           display: 'flex',
           flexDirection: 'column',
           overflow: 'hidden'
@@ -180,7 +169,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
         <div style={{
           padding: '1.25rem 1.75rem',
           borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
-          backgroundColor: 'rgba(255, 255, 255, 0.02)',
+          backgroundColor: 'var(--surface-2)',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center'
@@ -195,13 +184,13 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              color: '#38bdf8'
+              color: 'var(--accent)'
             }}>
               <DeviceIcon size={22} />
             </div>
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: '#f8fafc' }}>
+                <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--text-1)' }}>
                   Device Intelligence Dossier
                 </h3>
                 <span style={{
@@ -210,14 +199,14 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                   borderRadius: '12px',
                   fontWeight: 600,
                   backgroundColor: isRecent ? 'rgba(34, 197, 94, 0.15)' : 'rgba(148, 163, 184, 0.15)',
-                  color: isRecent ? '#4ade80' : '#94a3b8',
+                  color: isRecent ? 'var(--success)' : 'var(--text-3)',
                   border: isRecent ? '1px solid rgba(34, 197, 94, 0.3)' : '1px solid rgba(148, 163, 184, 0.3)'
                 }}>
                   {isRecent ? '● Active Now' : 'Offline'}
                 </span>
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '3px' }}>
-                <span style={{ fontFamily: 'monospace', fontSize: '0.78rem', color: '#94a3b8' }}>
+                <span style={{ fontFamily: 'monospace', fontSize: '0.78rem', color: 'var(--text-3)' }}>
                   {device.deviceId}
                 </span>
                 <button
@@ -226,7 +215,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                     background: 'none',
                     border: 'none',
                     cursor: 'pointer',
-                    color: copiedId === `modal-id-${device.deviceId}` ? '#4ade80' : '#64748b',
+                    color: copiedId === `modal-id-${device.deviceId}` ? 'var(--success)' : 'var(--text-3)',
                     padding: 0
                   }}
                   title="Copy Device ID"
@@ -237,19 +226,19 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
             </div>
           </div>
 
-          <button
+          <button aria-label="Close" title="Close"
             onClick={onClose}
             style={{
               background: 'rgba(255, 255, 255, 0.05)',
-              border: '1px solid rgba(255, 255, 255, 0.1)',
+              border: '1px solid var(--border)',
               borderRadius: '8px',
               padding: '6px',
               cursor: 'pointer',
-              color: '#94a3b8',
+              color: 'var(--text-3)',
               display: 'flex',
               alignItems: 'center',
               justifyContent: 'center',
-              transition: 'all 0.15s ease'
+              transition: 'background-color var(--speed)'
             }}
           >
             <X size={18} />
@@ -260,8 +249,8 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
         <div style={{
           display: 'flex',
           borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
-          backgroundColor: 'rgba(0, 0, 0, 0.2)',
-          padding: '0 1.5rem'
+          backgroundColor: 'var(--surface-2)',
+          overflowX:'auto',padding: '0 1.5rem'
         }}>
           {[
             { id: 'profile', label: 'Device Profile & GeoIP' },
@@ -275,8 +264,8 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                 padding: '10px 16px',
                 background: 'none',
                 border: 'none',
-                borderBottom: activeSubTab === tab.id ? '2px solid #38bdf8' : '2px solid transparent',
-                color: activeSubTab === tab.id ? '#38bdf8' : '#94a3b8',
+                borderBottom: activeSubTab === tab.id ? '2px solid var(--accent)' : '2px solid transparent',
+                color: activeSubTab === tab.id ? 'var(--accent)' : 'var(--text-3)',
                 fontSize: '0.82rem',
                 fontWeight: activeSubTab === tab.id ? 600 : 500,
                 cursor: 'pointer'
@@ -292,37 +281,48 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
           {activeSubTab === 'profile' && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
               
+              <section className="va-panel">
+                <h3>Media access</h3>
+                <p>Latest 50 player starts or changes on this browser. Opening an embedded player does not confirm playback.</p>
+                {device.mediaAccess?.length ? <div><table>
+                  <thead><tr><th>Media</th><th>Profile</th><th>IP address</th><th>Time</th></tr></thead>
+                  <tbody>{device.mediaAccess.map((item,index)=><tr key={index}>
+                    <td>{item.title}</td><td>{item.userId ? item.profileName : 'Guest'}{item.userId && <div><small>{item.userId}</small></div>}</td>
+                    <td>{item.ip}</td><td>{new Date(item.accessedAt).toLocaleString()}</td>
+                  </tr>)}</tbody>
+                </table></div> : <p>No media access recorded for this browser.</p>}
+              </section>
               {/* Geolocation & Reverse DNS Card */}
               <div style={{
-                backgroundColor: 'rgba(255, 255, 255, 0.03)',
-                border: '1px solid rgba(255, 255, 255, 0.07)',
+                backgroundColor: 'var(--surface-2)',
+                border: '1px solid var(--border)',
                 borderRadius: '12px',
                 padding: '1.25rem'
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '1rem' }}>
-                  <Globe size={18} color="#38bdf8" />
-                  <h4 style={{ margin: 0, fontSize: '0.9rem', fontWeight: 600, color: '#f1f5f9' }}>
+                  <Globe size={18} color="var(--accent)" />
+                  <h4 style={{ margin: 0, fontSize: '0.9rem', fontWeight: 600, color: 'var(--text-1)' }}>
                     Network & Geolocation Intelligence
                   </h4>
                 </div>
 
                 <div style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))',
                   gap: '1rem'
                 }}>
                   {/* Real IP */}
                   <div>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>
                       Real Client IP
                     </span>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '3px' }}>
-                      <span style={{ fontFamily: 'monospace', fontSize: '0.88rem', color: '#f8fafc', fontWeight: 600 }}>
+                      <span style={{ fontFamily: 'monospace', fontSize: '0.88rem', color: 'var(--text-1)', fontWeight: 600 }}>
                         {device.lastIp || '127.0.0.1'}
                       </span>
                       <button
                         onClick={() => onCopy(device.lastIp, `modal-ip-${device.lastIp}`)}
-                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: copiedId === `modal-ip-${device.lastIp}` ? '#4ade80' : '#64748b', padding: 0 }}
+                        style={{ background: 'none', border: 'none', cursor: 'pointer', color: copiedId === `modal-ip-${device.lastIp}` ? 'var(--success)' : 'var(--text-3)', padding: 0 }}
                       >
                         {copiedId === `modal-ip-${device.lastIp}` ? <Check size={12} /> : <Copy size={12} />}
                       </button>
@@ -331,12 +331,12 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
 
                   {/* Reverse IP / Hostname */}
                   <div>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>
                       Reverse DNS / Hostname
                     </span>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '3px' }}>
-                      <Wifi size={13} color="#a855f7" />
-                      <span style={{ fontSize: '0.84rem', color: '#c084fc', wordBreak: 'break-all' }}>
+                      <Wifi size={13} color="var(--accent)" />
+                      <span style={{ fontSize: '0.84rem', color: 'var(--accent)', wordBreak: 'break-all' }}>
                         {device.reverseDns || device.org || 'No PTR Record'}
                       </span>
                     </div>
@@ -344,12 +344,12 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
 
                   {/* Location & Flag */}
                   <div>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>
                       Location
                     </span>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '3px' }}>
-                      <span style={{ fontSize: '1.1rem' }}>{device.flag || '🌐'}</span>
-                      <span style={{ fontSize: '0.86rem', color: '#f1f5f9' }}>
+                      <span style={{ fontSize: '1.1rem' }}>{device.flag || ''}</span>
+                      <span style={{ fontSize: '0.86rem', color: 'var(--text-1)' }}>
                         {device.city ? `${device.city}, ` : ''}{device.region ? `${device.region}, ` : ''}{device.country || 'Unknown'}
                       </span>
                     </div>
@@ -357,10 +357,10 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
 
                   {/* ISP & ASN */}
                   <div>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>
                       ISP / Network Organization
                     </span>
-                    <div style={{ fontSize: '0.84rem', color: '#cbd5e1', marginTop: '3px' }}>
+                    <div style={{ fontSize: '0.84rem', color: 'var(--text-2)', marginTop: '3px' }}>
                       {device.isp || device.org || 'Local Network'}
                     </div>
                   </div>
@@ -369,7 +369,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                 {/* Historical IPs */}
                 {device.ips && device.ips.length > 1 && (
                   <div style={{ marginTop: '1rem', paddingTop: '0.75rem', borderTop: '1px solid rgba(255, 255, 255, 0.06)' }}>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>
                       All Recorded IP Addresses for this Device ({device.ips.length})
                     </span>
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '6px' }}>
@@ -379,8 +379,8 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                           fontSize: '0.74rem',
                           padding: '2px 8px',
                           borderRadius: '6px',
-                          backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                          color: '#cbd5e1'
+                          backgroundColor: 'var(--surface-2)',
+                          color: 'var(--text-2)'
                         }}>
                           {ip}
                         </span>
@@ -392,32 +392,32 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
 
               {/* Engagement & Visit Statistics */}
               <div style={{
-                backgroundColor: 'rgba(255, 255, 255, 0.03)',
-                border: '1px solid rgba(255, 255, 255, 0.07)',
+                backgroundColor: 'var(--surface-2)',
+                border: '1px solid var(--border)',
                 borderRadius: '12px',
                 padding: '1.25rem'
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '1rem' }}>
-                  <Activity size={18} color="#22c55e" />
-                  <h4 style={{ margin: 0, fontSize: '0.9rem', fontWeight: 600, color: '#f1f5f9' }}>
+                  <Activity size={18} color="var(--success)" />
+                  <h4 style={{ margin: 0, fontSize: '0.9rem', fontWeight: 600, color: 'var(--text-1)' }}>
                     Engagement & Lifetime Telemetry
                   </h4>
                 </div>
 
                 <div style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 180px), 1fr))',
                   gap: '1rem'
                 }}>
                   {/* Visit Count */}
                   <div style={{
                     padding: '0.75rem 1rem',
-                    backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                    backgroundColor: 'var(--surface-2)',
                     borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.05)'
+                    border: '1px solid var(--border)'
                   }}>
-                    <span style={{ fontSize: '0.7rem', color: '#94a3b8', textTransform: 'uppercase' }}>Visit Count</span>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 700, color: '#38bdf8', marginTop: '2px' }}>
+                    <span style={{ fontSize: '0.7rem', color: 'var(--text-3)', textTransform: 'uppercase' }}>Visit Count</span>
+                    <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--accent)', marginTop: '2px' }}>
                       {device.visitCount} visits
                     </div>
                   </div>
@@ -425,12 +425,12 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                   {/* Total Duration */}
                   <div style={{
                     padding: '0.75rem 1rem',
-                    backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                    backgroundColor: 'var(--surface-2)',
                     borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.05)'
+                    border: '1px solid var(--border)'
                   }}>
-                    <span style={{ fontSize: '0.7rem', color: '#94a3b8', textTransform: 'uppercase' }}>Total Dwell Time</span>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 700, color: '#4ade80', marginTop: '2px' }}>
+                    <span style={{ fontSize: '0.7rem', color: 'var(--text-3)', textTransform: 'uppercase' }}>Total Dwell Time</span>
+                    <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--success)', marginTop: '2px' }}>
                       {formatDuration(device.totalDurationSeconds)}
                     </div>
                   </div>
@@ -438,12 +438,12 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                   {/* Total Requests */}
                   <div style={{
                     padding: '0.75rem 1rem',
-                    backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                    backgroundColor: 'var(--surface-2)',
                     borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.05)'
+                    border: '1px solid var(--border)'
                   }}>
-                    <span style={{ fontSize: '0.7rem', color: '#94a3b8', textTransform: 'uppercase' }}>HTTP Requests</span>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 700, color: '#facc15', marginTop: '2px' }}>
+                    <span style={{ fontSize: '0.7rem', color: 'var(--text-3)', textTransform: 'uppercase' }}>HTTP Requests</span>
+                    <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--warning)', marginTop: '2px' }}>
                       {device.totalRequests.toLocaleString()}
                     </div>
                   </div>
@@ -451,12 +451,12 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                   {/* Embed Calls */}
                   <div style={{
                     padding: '0.75rem 1rem',
-                    backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                    backgroundColor: 'var(--surface-2)',
                     borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.05)'
+                    border: '1px solid var(--border)'
                   }}>
-                    <span style={{ fontSize: '0.7rem', color: '#94a3b8', textTransform: 'uppercase' }}>Embed Video Calls</span>
-                    <div style={{ fontSize: '1.25rem', fontWeight: 700, color: '#c084fc', marginTop: '2px' }}>
+                    <span style={{ fontSize: '0.7rem', color: 'var(--text-3)', textTransform: 'uppercase' }}>Embed Video Calls</span>
+                    <div style={{ fontSize: '1.25rem', fontWeight: 700, color: 'var(--accent)', marginTop: '2px' }}>
                       {device.embedCallsCount} streams
                     </div>
                   </div>
@@ -465,27 +465,27 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                 {/* Timestamps */}
                 <div style={{
                   display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))',
                   gap: '1rem',
                   marginTop: '1rem',
                   paddingTop: '0.75rem',
                   borderTop: '1px solid rgba(255, 255, 255, 0.06)'
                 }}>
                   <div>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>First Visited</span>
-                    <div style={{ fontSize: '0.82rem', color: '#cbd5e1', marginTop: '2px' }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>First Visited</span>
+                    <div style={{ fontSize: '0.82rem', color: 'var(--text-2)', marginTop: '2px' }}>
                       {formatDate(device.firstSeen)}
                     </div>
                   </div>
                   <div>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>Last Visited</span>
-                    <div style={{ fontSize: '0.82rem', color: '#cbd5e1', marginTop: '2px' }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>Last Visited</span>
+                    <div style={{ fontSize: '0.82rem', color: 'var(--text-2)', marginTop: '2px' }}>
                       {formatDate(device.lastSeen)}
                     </div>
                   </div>
                   <div>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>Data Transferred</span>
-                    <div style={{ fontSize: '0.82rem', color: '#cbd5e1', marginTop: '2px' }}>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>Data Transferred</span>
+                    <div style={{ fontSize: '0.82rem', color: 'var(--text-2)', marginTop: '2px' }}>
                       {formatBytes(device.bytesTransferred)}
                     </div>
                   </div>
@@ -494,14 +494,14 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
 
               {/* Client & Browser Environment */}
               <div style={{
-                backgroundColor: 'rgba(255, 255, 255, 0.03)',
-                border: '1px solid rgba(255, 255, 255, 0.07)',
+                backgroundColor: 'var(--surface-2)',
+                border: '1px solid var(--border)',
                 borderRadius: '12px',
                 padding: '1.25rem'
               }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '1rem' }}>
-                  <Server size={18} color="#f59e0b" />
-                  <h4 style={{ margin: 0, fontSize: '0.9rem', fontWeight: 600, color: '#f1f5f9' }}>
+                  <Server size={18} color="var(--warning)" />
+                  <h4 style={{ margin: 0, fontSize: '0.9rem', fontWeight: 600, color: 'var(--text-1)' }}>
                     Hardware & Browser Environment
                   </h4>
                 </div>
@@ -512,7 +512,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                     borderRadius: '6px',
                     backgroundColor: 'rgba(56, 189, 248, 0.1)',
                     border: '1px solid rgba(56, 189, 248, 0.25)',
-                    color: '#38bdf8',
+                    color: 'var(--accent)',
                     fontSize: '0.78rem',
                     fontWeight: 600
                   }}>
@@ -523,7 +523,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                     borderRadius: '6px',
                     backgroundColor: 'rgba(168, 85, 247, 0.1)',
                     border: '1px solid rgba(168, 85, 247, 0.25)',
-                    color: '#c084fc',
+                    color: 'var(--accent)',
                     fontSize: '0.78rem',
                     fontWeight: 600
                   }}>
@@ -534,7 +534,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                     borderRadius: '6px',
                     backgroundColor: 'rgba(34, 197, 94, 0.1)',
                     border: '1px solid rgba(34, 197, 94, 0.25)',
-                    color: '#4ade80',
+                    color: 'var(--success)',
                     fontSize: '0.78rem',
                     fontWeight: 600
                   }}>
@@ -544,14 +544,14 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
 
                 {device.userAgent && (
                   <div>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>Raw User-Agent</span>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>Raw User-Agent</span>
                     <div style={{
-                      backgroundColor: 'rgba(0, 0, 0, 0.35)',
+                      backgroundColor: 'var(--surface-2)',
                       padding: '8px 12px',
                       borderRadius: '8px',
                       fontFamily: 'monospace',
                       fontSize: '0.72rem',
-                      color: '#94a3b8',
+                      color: 'var(--text-3)',
                       marginTop: '4px',
                       wordBreak: 'break-all'
                     }}>
@@ -567,11 +567,11 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
           {activeSubTab === 'logs' && (
             <div>
               {loading ? (
-                <div style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>
+                <div style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-3)' }}>
                   Loading recent device logs...
                 </div>
               ) : logs.length === 0 ? (
-                <div style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                <div style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-3)' }}>
                   No recent request logs recorded for this device.
                 </div>
               ) : (
@@ -579,7 +579,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                   <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '0.78rem', textAlign: 'left' }}>
                     <thead>
                       <tr style={{
-                        color: '#64748b',
+                        color: 'var(--text-3)',
                         borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
                         textTransform: 'uppercase',
                         fontSize: '0.7rem'
@@ -597,7 +597,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                         <tr key={idx} style={{
                           borderBottom: '1px solid rgba(255, 255, 255, 0.04)'
                         }}>
-                          <td style={{ padding: '8px 10px', color: '#94a3b8' }}>
+                          <td style={{ padding: '8px 10px', color: 'var(--text-3)' }}>
                             {formatDate(typeof log.timestamp === 'number' ? new Date(log.timestamp).toISOString() : log.timestamp)}
                           </td>
                           <td style={{ padding: '8px 10px' }}>
@@ -607,21 +607,21 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                               fontSize: '0.72rem',
                               fontWeight: 600,
                               backgroundColor: log.statusCode < 300 ? 'rgba(34, 197, 94, 0.15)' : (log.statusCode < 400 ? 'rgba(59, 130, 246, 0.15)' : 'rgba(239, 68, 68, 0.15)'),
-                              color: log.statusCode < 300 ? '#4ade80' : (log.statusCode < 400 ? '#60a5fa' : '#f87171')
+                              color: log.statusCode < 300 ? 'var(--success)' : (log.statusCode < 400 ? 'var(--accent)' : 'var(--danger)')
                             }}>
                               {log.statusCode}
                             </span>
                           </td>
-                          <td style={{ padding: '8px 10px', fontWeight: 600, color: '#f8fafc' }}>
+                          <td style={{ padding: '8px 10px', fontWeight: 600, color: 'var(--text-1)' }}>
                             {log.method}
                           </td>
-                          <td style={{ padding: '8px 10px', fontFamily: 'monospace', color: '#cbd5e1', maxWidth: '250px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={log.path}>
+                          <td style={{ padding: '8px 10px', fontFamily: 'monospace', color: 'var(--text-2)', maxWidth: '250px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={log.path}>
                             {log.path}
                           </td>
-                          <td style={{ padding: '8px 10px', color: '#94a3b8' }}>
+                          <td style={{ padding: '8px 10px', color: 'var(--text-3)' }}>
                             {log.latencyMs}ms
                           </td>
-                          <td style={{ padding: '8px 10px', color: '#94a3b8' }}>
+                          <td style={{ padding: '8px 10px', color: 'var(--text-3)' }}>
                             {formatBytes(log.bytes)}
                           </td>
                         </tr>
@@ -636,7 +636,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
           {activeSubTab === 'referrers' && (
             <div>
               {(!device.embedReferers || device.embedReferers.length === 0) ? (
-                <div style={{ textAlign: 'center', padding: '2rem', color: '#64748b' }}>
+                <div style={{ textAlign: 'center', padding: '2rem', color: 'var(--text-3)' }}>
                   No external embed referrers recorded for this device. (Direct platform viewer)
                 </div>
               ) : (
@@ -647,13 +647,13 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       padding: '10px 14px',
-                      backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                      backgroundColor: 'var(--surface-2)',
                       borderRadius: '8px',
-                      border: '1px solid rgba(255, 255, 255, 0.06)'
+                      border: '1px solid var(--border)'
                     }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', overflow: 'hidden' }}>
-                        <ExternalLink size={14} color="#38bdf8" />
-                        <span style={{ fontSize: '0.8rem', color: '#f1f5f9', wordBreak: 'break-all' }}>
+                        <ExternalLink size={14} color="var(--accent)" />
+                        <span style={{ fontSize: '0.8rem', color: 'var(--text-1)', wordBreak: 'break-all' }}>
                           {ref}
                         </span>
                       </div>
@@ -663,7 +663,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                         rel="noreferrer"
                         style={{
                           fontSize: '0.74rem',
-                          color: '#38bdf8',
+                          color: 'var(--accent)',
                           textDecoration: 'none',
                           padding: '4px 8px',
                           borderRadius: '6px',
@@ -685,7 +685,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
         <div style={{
           padding: '1rem 1.75rem',
           borderTop: '1px solid rgba(255, 255, 255, 0.08)',
-          backgroundColor: 'rgba(255, 255, 255, 0.02)',
+          backgroundColor: 'var(--surface-2)',
           display: 'flex',
           justifyContent: 'space-between',
           alignItems: 'center',
@@ -699,7 +699,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
               borderRadius: '8px',
               border: '1px solid rgba(239, 68, 68, 0.3)',
               backgroundColor: 'rgba(239, 68, 68, 0.1)',
-              color: '#f87171',
+              color: 'var(--danger)',
               fontSize: '0.8rem',
               fontWeight: 600,
               cursor: 'pointer',
@@ -723,7 +723,7 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
                 borderRadius: '8px',
                 border: '1px solid rgba(56, 189, 248, 0.3)',
                 backgroundColor: 'rgba(56, 189, 248, 0.12)',
-                color: '#38bdf8',
+                color: 'var(--accent)',
                 fontSize: '0.8rem',
                 fontWeight: 600,
                 cursor: 'pointer',
@@ -735,17 +735,9 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
               <Filter size={15} />
               Filter in Traffic Feed
             </button>
-            <button
+            <button data-variant="outline"
               onClick={onClose}
-              style={{
-                padding: '7px 16px',
-                borderRadius: '8px',
-                border: '1px solid rgba(255, 255, 255, 0.1)',
-                backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                color: '#f1f5f9',
-                fontSize: '0.8rem',
-                cursor: 'pointer'
-              }}
+              className="va-btn"
             >
               Close
             </button>
@@ -753,6 +745,6 @@ export const DeviceDetailModal: React.FC<DeviceDetailModalProps> = ({
         </div>
 
       </div>
-    </div>
+    </Dialog>
   );
 };

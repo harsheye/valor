@@ -1,0 +1,144 @@
+.va {
+  --bg:#101217; --surface-1:#181b22; --surface-2:#20242d; --surface-3:#2c323e;
+  --border:#303642; --text-1:#f5f7fa; --text-2:#c8cfdb; --text-3:#a2abba;
+  --accent:#97b5ff; --accent-soft:#243556; --on-accent:#101c36;
+  --success:#60d4b1; --danger:#ffa0a0; --warning:#f9be69; --series:#709dff; --series-alt:#54cbb3;
+  --scrim:#080f20a6; --shadow:0 12px 40px #060d201f;
+  --surface:var(--surface-1); --bg-color:var(--bg); --border-color:var(--border);
+  --text-primary:var(--text-1); --text-secondary:var(--text-2); --text-muted:var(--text-3);
+  --accent-color:var(--accent); --radius-md:12px; --radius-sm:7px;
+  --space-2:8px; --space-3:12px; --space-4:16px; --gutter:clamp(16px,3vw,48px);
+  --control:34px; --speed:150ms; --font-display:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; --font-ui:var(--font-display);
+  font: 14px/1.5 var(--font-ui); font-variant-numeric:tabular-nums; color-scheme:dark;
+  background:var(--bg); color:var(--text-1); isolation:isolate; accent-color:var(--accent)
+}
+.va[data-mode=light] {
+  color-scheme:light; --bg:#f7f8fa; --surface-1:#fff; --surface-2:#f3f5f8; --surface-3:#e6eaf1;
+  --border:#dfe3ea; --text-1:#161c27; --text-2:#394457; --text-3:#596579;
+  --accent:#2357cc; --accent-soft:#e9efff; --on-accent:white;
+  --success:#08745c; --warning:#93500a; --danger:#bc303e; --series:#386cef; --series-alt:#179782
+}
+.va * {box-sizing:border-box;scrollbar-width:thin;scrollbar-color:var(--surface-3) transparent}
+.va svg.lucide {flex:none;stroke-width:1.75}
+.va :focus-visible {outline:2px solid var(--accent)!important;outline-offset:2px}
+.va button,.va a {cursor:pointer;transition:background-color var(--speed),color var(--speed),border-color var(--speed),opacity var(--speed)}
+.va button:disabled {opacity:.55;cursor:default}
+.va button:enabled:active {opacity:.78}
+.va :is(button,input,textarea,select) {font-family:inherit;font-variant-numeric:inherit}
+.va button {font-weight:550}
+.va .va-btn,.va-inbox button,.va-filter-reset {display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 12px;min-height:var(--control);font-size:13px;border-radius:var(--radius-sm);background:var(--surface-1);color:var(--text-2);border:1px solid var(--border);white-space:nowrap}
+.va .va-btn svg {width:17px;height:17px}
+.va .va-btn:is([data-variant=icon],[data-variant=ghost]),.va .va-menu {background:transparent;border-color:transparent}
+.va .va-btn[data-variant=icon],.va .va-menu {padding:0;width:var(--control)}
+.va .va-btn[data-variant=secondary],.va .va-filter-reset {background:var(--accent-soft);color:var(--accent)}
+.va .va-btn[data-variant=danger] {color:var(--danger)}
+.va .va-btn:hover,.va-inbox button:hover,.va-filter-reset:hover {background:var(--surface-2);color:var(--text-1)}
+.va .va-btn[data-variant=primary],.va-login button[type=submit] {background:var(--accent);color:var(--on-accent);border-color:transparent}
+.va button[data-variant=primary]:hover,.va-login button[type=submit]:hover {opacity:.9}
+.va-login>div {box-shadow:var(--shadow)!important}
+.va-logo {display:grid;place-items:center;background:#325fdb;color:white;border-radius:9px;width:30px;height:30px;flex:none}
+.va-login .va-logo {width:44px;height:44px;margin-bottom:20px;border-radius:12px}
+.va-app {height:100dvh;overflow:hidden}
+.va-app>aside {display:flex;flex-direction:column;width:232px;flex:none;background:var(--surface-1);border-right:1px solid var(--border);z-index:101}
+.va-brand,.va nav button,.va aside a,.va header,.va-tools,.va-title,.va-title small,.va-health,.va-services p,.va-services h3 {display:flex;align-items:center;gap:10px}
+.va-brand {height:64px;flex:none;padding:0 20px;font-size:19px;letter-spacing:-.7px}
+.va-brand small,.va nav small,.va kbd {font:500 11px var(--font-ui);letter-spacing:0;background:var(--surface-2);color:var(--text-3);padding:3px 6px;border-radius:5px}
+.va nav {padding:4px 12px 16px;flex:1;overflow:auto}
+.va nav section+section {margin-top:16px}
+.va nav h2 {font:550 11px var(--font-ui);margin:0;padding:8px 10px;color:var(--text-3);letter-spacing:.02em}
+.va nav button,.va aside a {width:100%;background:none;border:none;color:var(--text-2);font-size:13px;font-weight:500;min-height:34px;padding:6px 10px;border-radius:var(--radius-sm);text-decoration:none}
+.va nav button:hover,.va aside a:hover {background:var(--surface-2)}
+.va nav [aria-current] {color:var(--accent);background:var(--accent-soft);font-weight:650}
+.va nav small {margin-left:auto;max-width:56px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.va aside a {padding:16px 22px;border-top:1px solid var(--border);border-radius:0}
+.va .va-menu,.va-shade {display:none}
+.va-body {flex:1;min-width:0;display:flex;flex-direction:column}
+.va header {height:60px;flex:none;background:var(--surface-1);border-bottom:1px solid var(--border);padding:0 var(--gutter);z-index:90}
+.va .va-search {width:min(26vw,320px);font-weight:400;color:var(--text-3);background:var(--bg)}
+.va kbd {margin-left:auto;border:1px solid var(--border);background:var(--surface-1)}
+.va-tools {margin-left:auto;gap:4px}
+.va-tools>div:first-child {margin-right:8px}
+.va main {flex:1;min-height:0;overflow:auto;container-type:inline-size;padding:24px var(--gutter) 48px;width:100%;max-width:1680px;margin:0 auto;overflow-wrap:anywhere}
+.va-title {justify-content:space-between;margin-bottom:24px}
+.va-title h1 {margin:0;font-size:clamp(22px,2vw,28px);font-weight:650;letter-spacing:-.04em;line-height:1.3}
+.va-title small {font-size:12px;color:var(--text-3);gap:6px;margin-top:4px}
+.va-metrics,.va-services {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(170px,100%),1fr));gap:12px}
+.va-services {grid-template-columns:repeat(auto-fit,minmax(min(265px,100%),1fr))}
+.va-metrics button,.va-health,.va-inbox,.va-services section,.va-panel {border:1px solid var(--border);background:var(--surface-1);color:var(--text-1);border-radius:var(--radius-md);padding:20px;text-align:left;min-width:0}
+.va-metrics button {display:grid;align-content:start;gap:8px}
+.va-metrics button:hover,.va-health:hover {border-color:var(--accent)}
+.va-metrics svg,.va-health svg,.va-services a,.va-services small {color:var(--accent)}
+.va-metrics span,.va-services p,.va-inbox p {font-size:13px;color:var(--text-2)}
+.va-metrics strong {font-size:clamp(18px,2cqw,26px);letter-spacing:-.035em}
+.va-health {flex-wrap:wrap;font-size:13px;padding:14px 20px;color:var(--text-2)}
+.va-health svg:last-child {margin-left:auto}
+.va-inbox {margin-bottom:20px;line-height:1.6}
+.va-inbox button {float:right}
+.va-services p {padding:10px 0;border-bottom:1px solid var(--border);justify-content:space-between}
+.va-services h3 {margin:0 0 20px;font-size:16px}
+.va-feedback {position:fixed;bottom:24px;left:50%;transform:translateX(-50%);max-width:min(90vw,540px);background:var(--text-1);color:var(--surface-1);padding:12px 16px;border-radius:10px;box-shadow:var(--shadow);z-index:20000;font-size:13px;pointer-events:none}
+.va-filter-reset {align-self:flex-start}
+.va :is(h2,h3,h4) {letter-spacing:-.02em;line-height:1.35}
+.va :is(input:not([type=checkbox],[type=radio],[type=range]),select,textarea) {max-width:100%;min-width:0;min-height:var(--control);border:1px solid var(--border);border-radius:var(--radius-sm);color:var(--text-1);background:var(--surface-1);padding:8px 12px;font-size:13px}
+.va :is(input,textarea)::placeholder {color:var(--text-3)}
+.va table {font-size:13px!important;width:100%;border-collapse:collapse;overflow-wrap:normal}
+.va :is(th,td) {padding:12px 16px!important;border-bottom:1px solid var(--border);vertical-align:middle}
+.va th {color:var(--text-3)!important;background:var(--surface-2);font-size:12px!important;font-weight:550!important;text-transform:none!important;letter-spacing:0!important;white-space:nowrap}
+.va tbody tr:hover {background-color:var(--surface-2)!important}
+.va td:last-child button {min-height:28px}
+.va div:has(>table) {max-width:100%;overflow:auto}
+.va [role=dialog] {max-height:90dvh;overflow:auto;box-shadow:var(--shadow)}
+@media(min-width:1021px){
+ .va[data-compact=true] aside {width:68px}
+ .va[data-compact=true] aside :is(strong,small,h2,span:not(.va-logo)) {display:none}
+ .va[data-compact=true] aside :is(button,a,.va-brand) {justify-content:center;padding-inline:0}
+}
+@media(max-width:1020px){
+ .va-app>aside,.va .va-collapse {display:none}
+ .va-app>aside.va-open {display:flex;position:fixed;inset:0 auto 0 0;width:min(290px,88vw)}
+ .va .va-menu {display:inline-flex}
+ .va-brand .va-menu {margin-left:auto}
+ .va-shade {display:block;position:fixed;inset:0;background:var(--scrim);border:none;z-index:100}
+ .va nav button {min-height:42px}
+}
+@media(max-width:760px){
+ .va {--control:38px}
+ .va header {padding:0 8px;gap:0}
+ .va .va-search {width:38px;background:none;border:0}
+ .va-search :is(span,kbd) {display:none}
+ .va-tools {gap:0}
+ .va-tools>div:first-child {margin-right:0}
+ .va main {padding-top:16px}
+ .va-title {margin-bottom:16px}
+ .va-tools>div:nth-of-type(2)>div {position:fixed!important;top:56px!important;right:8px!important;max-width:calc(100vw - 16px)}
+}
+@container(max-width:680px){
+ .va main div[style*="grid-template-columns: 228px"],.va main div[style*="grid-template-columns: 1fr 1fr"],.va main div[style*="grid-template-columns: repeat(3"] {grid-template-columns:minmax(0,1fr)!important}
+ .va main div[style*="justify-content: space-between"] {flex-wrap:wrap;gap:8px}
+ .va main div:not(td div) {min-width:0}
+}
+@media(prefers-reduced-motion:reduce){.va * {animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+.va .va-flush {padding:0}
+.va .va-btn[data-variant=destructive] {background:var(--danger);color:var(--on-accent)}
+.va .va-btn[data-variant=destructive]:hover {opacity:.88}
+.va .va-panel :is(input,textarea,select) {border-radius:var(--radius-sm);min-width:0}
+.va .va-panel button:not(.va-btn):hover {opacity:.83}
+.va main [style*="position: fixed"][style*="inset: 0"]> :is(div,form) {max-height:90dvh;overflow:auto;max-width:94vw}
+.va main [style*="position: fixed"] label {min-width:0}
+.va .va-panel img,.va .va-panel iframe {max-width:100%}
+@container(max-width:940px){
+ .va main div[style*="grid-template-columns: 228px"] {grid-template-columns:minmax(0,1fr)!important}
+}
+.va-dialog {border:0;padding:12px;margin:auto;background:transparent;color:inherit;width:100%;max-width:100%;max-height:100dvh;overflow:auto}
+.va-dialog[open] {display:grid;justify-items:center;grid-template-columns:minmax(0,1fr)}
+.va-dialog::backdrop {background:var(--scrim)}
+.va .va-dialog> :is(div,form) {max-width:min(100%,94vw);max-height:90dvh!important;overflow:auto!important;box-shadow:var(--shadow)}
+.va-dialog label {min-width:0}
+.va-dialog form>div {flex-wrap:wrap}
+.va-dialog form>div>label {min-width:min(100%,165px)}
+.va main .va-panel:has(>table) {overflow:auto!important}
+.va .au :is(.au-kpis,.au-groups) .au-card {box-shadow:none}
+.va .au :is(.au-kpis,.au-groups) {gap:1px;background:var(--border)}
+.va .au-kpis .au-card:hover {background:var(--surface-2)}
+.va .au p svg {display:inline}
+.va .va-panel button[aria-label=Close] {min-height:32px;min-width:32px}

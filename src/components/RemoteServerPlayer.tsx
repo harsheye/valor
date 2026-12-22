@@ -1,10 +1,15 @@
+import { toggleNativePiP } from './player/mediaControls';
+import { recordTransfer, useMediaTransfer } from './player/useMediaTransfer';
+import { CinemaIcon, CinemaZoom } from './player/CinemaControls';
+import { nextTrackIndex } from './player/trackCycle';
+import { usePlayerActions, type ActionModes } from './player/actionModes';
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import Hls from 'hls.js';
 import { 
   Play, Pause, RotateCcw, RotateCw, Cast, X, ArrowLeft, 
   MessageSquare, MessageSquareText, CircleGauge, Maximize, Minimize, MonitorPlay,
   Volume2, Volume1, VolumeX, AlertCircle, Lock, Unlock,
-  Layers, Type, Clock, Sliders, SkipForward, Ban, FastForward, Zap, Coffee, ChevronRight, ChevronLeft, Eye, Settings, Bookmark as BookmarkIcon, Activity, Terminal, Sun, Sparkles, Star
+  Layers, Type, Clock, Sliders, SkipForward, Ban, FastForward, Zap, Coffee, ChevronRight, ChevronLeft, Eye, Settings, Bookmark as BookmarkIcon, Activity, Terminal, Sun, Star
 } from 'lucide-react';
 import { Button } from './ui/button';
 import type { VideoItem, CustomAudioTrack, CustomSubtitleTrack, Bookmark, MediaChapter } from '../types/media';
@@ -18,7 +23,8 @@ import { AudioSubPopover } from './AudioSubPopover';
 import { BookmarkPanel } from './BookmarkPanel';
 import { BookmarkModal } from './BookmarkModal';
 import { OdometerClock, PauseDetailsOverlay, SkipIntroButton, AmbianceLighting, type MediaDetails } from './player';
-import { ToneMappingSvgDefs, isHdrOrX265Video, getToneMappingCssFilter, type ToneMappingMode } from './player/ToneMappingFilters';
+import { buildVideoCssFilter, useVideoColorSettings } from './player/ToneMappingFilters';
+import { ViewingOptionsPopover } from './player/ViewingOptionsPopover';
 import { AudioSyncEngine } from '../services/remote/audioSync';
 import { parseSubtitles, cleanSubtitleText } from '../utils/subtitleParser';
 import { parseMkv, parseMp4, extractMkvSubtitles } from '../utils/containerParser';
@@ -34,9 +40,7 @@ import { PlaybackController } from '../services/playback/PlaybackController';
 import { logger } from '../utils/logger';
 import { saveMediaTimestamp, getMediaTimestamp } from '../utils/mediaTimestampStorage';
 import { isWasmSupported } from '../utils/wasmCheck';
-import { sidecarService } from '../services/remote/sidecarService';
 import { createRemoteSession, switchRemoteAudio } from '../services/remote/remoteSessionClient';
-import { LocalServicePage } from '../pages/LocalServicePage';
 import { findPreferredStream, getSavedMediaPreferences, getPreferredAudioStreamIndex, getLanguageDisplayLabel } from '../utils/languageMatcher';
 import { getEffectiveCacheConfig, subscribeNetworkChanges, getNetworkProfile, detectMediaProfile, type CacheSettings, type NetworkProfile, type MediaProfile } from '../services/cache/cachePolicy';
 
@@ -112,6 +116,9 @@ import { trimSubtitleName, saveEmbedSubtitles, getEmbedSubtitlesSync, getEmbedSu
 import { mergeBookmarksList, isIntroBookmark, isOutroBookmark, deduplicateBookmarks } from '../utils/bookmarkUtils';
 
 export interface VideoPlayerProps {
+  onNetworkSource?: (url: string) => void;
+  collectionControls?: React.ReactNode;
+  onCollectionNext?: () => void;
   video: VideoItem;
   customLoaderUrl?: string;
   customLoaderType?: 'default' | 'image' | 'video' | 'gif';
@@ -130,6 +137,7 @@ export interface VideoPlayerProps {
   focusOnClickNoPause?: boolean;
   showPlayButton?: boolean;
   showTimeDisplay?: boolean;
+  playerType?: string;
   showPlayBar?: boolean;
   showVolumeControl?: boolean;
   showFullscreen?: boolean;
@@ -151,6 +159,7 @@ export interface VideoPlayerProps {
   autoSkipIntroOutro?: boolean;
   autoSkipSexScenes?: boolean;
   lockModeActive?: boolean;
+  actionModes?: ActionModes;
   settingsOrder?: string[];
   radialMenuConfig?: any;
   uiHideTimeout?: number;
@@ -195,6 +204,7 @@ const canPlayCodecNatively = (codec?: string): boolean => {
 export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({ 
   video: rawVideo, 
   videos,
+  collectionControls, onCollectionNext, onNetworkSource,
   onBack, 
   onUpdateVideo, 
   customLoaderUrl,
@@ -211,6 +221,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   focusOnClickNoPause = true,
   showPlayButton: propShowPlayButton = true,
   showTimeDisplay: propShowTimeDisplay = true,
+  playerType,
   showPlayBar: propShowPlayBar = true,
   showVolumeControl: propShowVolumeControl = true,
   showFullscreen: propShowFullscreen = true,
@@ -232,6 +243,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   autoSkipIntroOutro = true,
   autoSkipSexScenes = true,
   lockModeActive: propLockModeActive = false,
+  actionModes,
   settingsOrder,
   radialMenuConfig,
   uiHideTimeout = 1.5,
@@ -1879,6 +1891,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
         } : undefined,
       });
       hlsRef.current = hls;
+      hls.on(Hls.Events.FRAG_LOADED, (_, { frag }) => {
+        const { loaded, loading } = frag.stats;
+        recordTransfer(transfer, loaded, loading.start, loading.end);
+      });
       const sourceUrl = runtimeProxyUrl
         ? `${runtimeProxyUrl}${runtimeProxyUrl.includes('?') ? '&' : '?'}url=${encodeURIComponent(video.url)}${video.headers && Object.keys(video.headers).length ? `&headers=${encodeURIComponent(JSON.stringify(video.headers))}` : ''}`
         : video.url;
@@ -1914,42 +1930,9 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   const scrubTimeRef = useRef<number | null>(null);
   scrubTimeRef.current = scrubTime;
   const debouncedSeekTimeoutRef = useRef<any>(null);
-  const [isSidecarActive, setIsSidecarActive] = useState<boolean>(() => sidecarService.isEnabled());
-  const [showCompanionModal, setShowCompanionModal] = useState<boolean>(false);
 
-  const isX265OrHdr = useMemo(() => isHdrOrX265Video(video), [video]);
-  const [toneMappingMode, setToneMappingMode] = useState<ToneMappingMode>(() => {
-    try {
-      const saved = localStorage.getItem('valor_tone_mapping_mode');
-      if (saved && ['off', 'aces', 'vibrant', 'reinhard'].includes(saved)) {
-        return saved as ToneMappingMode;
-      }
-    } catch {}
-    return isHdrOrX265Video(video) ? 'aces' : 'off';
-  });
-
-  const handleSetToneMapping = useCallback((mode: ToneMappingMode) => {
-    setToneMappingMode(mode);
-    try { localStorage.setItem('valor_tone_mapping_mode', mode); } catch {}
-    triggerSwitchToast(`HDR Tone Mapping: ${mode === 'off' ? 'OFF' : mode.toUpperCase()}`);
-  }, [triggerSwitchToast]);
-
-  const cycleToneMapping = useCallback(() => {
-    setToneMappingMode(prev => {
-      const next: ToneMappingMode = prev === 'off' ? 'aces' : prev === 'aces' ? 'vibrant' : prev === 'vibrant' ? 'reinhard' : 'off';
-      try { localStorage.setItem('valor_tone_mapping_mode', next); } catch {}
-      triggerSwitchToast(`HDR Tone Mapping: ${next.toUpperCase()}`);
-      return next;
-    });
-  }, [triggerSwitchToast]);
-
-  useEffect(() => {
-    const unsub = sidecarService.subscribe((status) => {
-      setIsSidecarActive(status.isAvailable);
-    });
-    return () => unsub();
-  }, []);
-
+  const [videoColorSettings] = useVideoColorSettings();
+  const [showViewingOptions, setShowViewingOptions] = useState(false);
   const [systemTime, setSystemTime] = useState(new Date());
 
   useEffect(() => {
@@ -1985,9 +1968,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     const streams = video.streams || [];
     const audioStreams = streams.filter((s: any) => s.type === 'audio');
     if (audioStreams.length < 2) return null;
-    const preferredIdx = getPreferredAudioStreamIndex(streams, prefs.defaultAudio);
-    if (preferredIdx !== null) return preferredIdx;
-    return audioStreams[0].index;
+    return getPreferredAudioStreamIndex(streams, prefs.defaultAudio);
   });
   const [activeSubStreamIndex, setActiveSubStreamIndex] = useState<number | null>(null);
   const [playbackError, setPlaybackError] = useState<string | null>(null);
@@ -2086,6 +2067,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   });
 
   const getProxiedVideoUrl = useCallback((rawUrl: string): string => {
+    if (rawUrl?.startsWith('/api/collections/media/')) return rawUrl;
     if (!rawUrl) return '';
     if (runtimeProxyUrl && (rawUrl.startsWith('http://') || rawUrl.startsWith('https://')) && !rawUrl.startsWith(runtimeProxyUrl)) {
       const sep = runtimeProxyUrl.includes('?') ? '&' : '?';
@@ -2096,9 +2078,8 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       return out;
     }
     if (rawUrl.startsWith('http://127.0.0.1:45454/api/proxy-media') || rawUrl.startsWith('/api/proxy-media')) return rawUrl;
-    const apiBase = sidecarService.getRemoteApiBase();
     const creds = (video as any).auth || getSavedCredentials(rawUrl);
-    let proxyUrl = `${apiBase}/api/proxy-media?url=${encodeURIComponent(rawUrl)}&sessionId=${sessionIdRef.current}`;
+    let proxyUrl = `/api/proxy-media?url=${encodeURIComponent(rawUrl)}&sessionId=${sessionIdRef.current}`;
     if (video.duration) {
       proxyUrl += `&duration=${encodeURIComponent(video.duration.toString())}`;
     }
@@ -2110,10 +2091,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       proxyUrl += '&is4k=1';
     }
     return proxyUrl;
-  }, [video, isSidecarActive]);
+  }, [video]);
 
   const runRemoteProbe = useCallback(async (targetUrl: string, authOverride?: { username: string; password?: string }): Promise<boolean> => {
-    if (!targetUrl) return false;
+    if (!targetUrl || targetUrl.startsWith('/api/collections/media/')) return false;
 
     // 1. If this exact probe is currently in flight, return the existing in-flight promise
     if (inFlightRemoteProbes.has(targetUrl)) {
@@ -2124,19 +2105,6 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     const cached = remoteProbeCache.get(targetUrl);
     if (cached) {
       const allStreams = cached.allStreams || [];
-      const cachedAudioStreams = allStreams.filter((s: any) => s.type === 'audio');
-      if (cachedAudioStreams.length < 2) {
-        setActiveAudioStreamIndex(null);
-        setSelectedAudioTrack(null);
-        if (playbackControllerRef.current) {
-          playbackControllerRef.current.switchAudioTrack(null);
-        }
-        if (videoRef.current) {
-          videoRef.current.muted = isMuted;
-          videoRef.current.volume = volume;
-        }
-        logger.player(`Cached probe found ${cachedAudioStreams.length} audio track(s) (< 2). Audio parser suspended; using native HTML5 audio.`);
-      }
       if (cached.duration && !durationRef.current) {
         setDuration(cached.duration);
       }
@@ -2155,10 +2123,9 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     // 3. Dispatch network probe with in-flight deduping
     const probePromise = (async () => {
       try {
-        const apiBase = sidecarService.getRemoteApiBase();
         const currentVideo = currentVideoItemRef.current;
         const creds = authOverride || (currentVideo as any).auth || getSavedCredentials(targetUrl);
-        const res = await fetch(`${apiBase}/api/remote/probe`, {
+        const res = await fetch(`/api/remote/probe`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2201,31 +2168,8 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
             setDuration(probeData.duration);
           }
 
-          // Auto-select preferred audio stream ONLY if media has 2 or more audio tracks.
-          // If fewer than 2 audio tracks (0 or 1), suspend/halt audio parser and use HTML5 audio natively.
-          const audioTracksCount = probeData.audioStreams?.length || 0;
-          if (audioTracksCount >= 2) {
-            const prefs = getSavedMediaPreferences();
-            const preferredAudioStream = findPreferredStream(probeData.audioStreams, prefs.defaultAudio, 'audio') || probeData.audioStreams[0];
-            if (preferredAudioStream !== undefined && (activeAudioStreamIndex === null || activeAudioStreamIndex === undefined || activeAudioStreamIndex === 0)) {
-              setActiveAudioStreamIndex(preferredAudioStream.index);
-              if (playbackControllerRef.current) {
-                playbackControllerRef.current.switchAudioTrack(preferredAudioStream.index);
-              }
-            }
-          } else {
-            setActiveAudioStreamIndex(null);
-            setSelectedAudioTrack(null);
-            if (playbackControllerRef.current) {
-              playbackControllerRef.current.switchAudioTrack(null);
-            }
-            if (videoRef.current) {
-              videoRef.current.muted = isMuted;
-              videoRef.current.volume = volume;
-            }
-            logger.player(`Remote probe found ${audioTracksCount} audio track(s) (< 2). Audio parser suspended; using native HTML5 audio.`);
-          }
-
+          // The stream selection effect applies preferences once the probe is
+          // committed. A later probe must not overwrite a manual selection.
           const v = currentVideoItemRef.current;
           const currentStreams = (v as any)?.streams;
           const streamsChanged = !currentStreams || currentStreams.length !== allStreams.length;
@@ -2484,7 +2428,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       }
 
       const target = e.target as HTMLElement;
-      if (target.closest('.player-settings-panel') || target.closest('.bookmarks-popover') || target.closest('.audio-sub-popover') || target.closest('.speed-popover-container')) {
+      if (target.closest('.player-settings-panel') || target.closest('.bookmarks-popover') || target.closest('.audio-sub-popover') || target.closest('.vop-panel') || target.closest('.speed-popover-container')) {
         return;
       }
       e.preventDefault();
@@ -2498,7 +2442,6 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   const syncEngineRef = useRef<AudioSyncEngine | null>(null);
   const controlsTimeoutRef = useRef<any>(null);
   const audioSubTimeoutRef = useRef<any>(null);
-  const bookmarksTimeoutRef = useRef<any>(null);
   const customAudioInputRef = useRef<HTMLInputElement>(null);
   const customSubInputRef = useRef<HTMLInputElement>(null);
 
@@ -2516,6 +2459,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
 
   useEffect(() => {
     hasAutoSelectedRef.current = false;
+    userExplicitlyTurnedOffSubRef.current = false;
     const storedTime = getMediaTimestamp(video);
     const resolvedTime = (video.currentTime && video.currentTime > 0) ? video.currentTime : storedTime;
     const startFromTime = (video.resumeTime && video.resumeTime > 5 && !resolvedTime) ? 0 : resolvedTime;
@@ -2708,7 +2652,6 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   useEffect(() => {
     return () => {
       if (audioSubTimeoutRef.current) clearTimeout(audioSubTimeoutRef.current);
-      if (bookmarksTimeoutRef.current) clearTimeout(bookmarksTimeoutRef.current);
       logger.player('VideoPlayer resetting FFmpeg worker and lock queue due to unmount or video change');
       ffmpegService.reset();
       console.clear();
@@ -2877,7 +2820,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   const lastPrefetchAnchorTimeRef = useRef<number>(-1);
 
   const triggerPrefetch = useCallback(async (forced = false) => {
-    if (!video.isRemote || !video.url) return;
+    if (!video.isRemote || !video.url || video.url.startsWith('/api/collections/media/')) return;
     if (isPrefetchingRef.current) return;
 
     // Rule: only allow a request if the last request received a response
@@ -2929,8 +2872,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     lastPrefetchPlayheadRef.current = currentPlayhead;
 
     try {
-      const apiBase = sidecarService.getRemoteApiBase();
-      const creds = (video as any).auth || getSavedCredentials(video.url);
+      const creds = video.auth || getSavedCredentials(video.url);
 
       const params = new URLSearchParams({
         url: video.url,
@@ -2946,7 +2888,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
         params.set('is4k', '1');
       }
 
-      const prefetchUrl = `${apiBase}/api/proxy-media?prefetch=true&${params.toString()}`;
+      const prefetchUrl = `/api/proxy-media?prefetch=true&${params.toString()}`;
       const res = await fetch(prefetchUrl);
       
       // Response received from server
@@ -2993,10 +2935,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     } finally {
       isPrefetchingRef.current = false;
     }
-  }, [video.url, video.isRemote, (video as any).auth]);
+  }, [video.url, video.isRemote, video.auth]);
 
   const queuePrefetchOnSeek = useCallback((targetTime: number) => {
-    if (!video.isRemote || !video.url) return;
+    if (!video.isRemote || !video.url || video.url.startsWith('/api/collections/media/')) return;
     if (debouncedPrefetchRef.current) {
       clearTimeout(debouncedPrefetchRef.current);
     }
@@ -3013,7 +2955,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   queuePrefetchOnSeekRef.current = queuePrefetchOnSeek;
 
   useEffect(() => {
-    if (!video.isRemote || !video.url) return;
+    if (!video.isRemote || !video.url || video.url.startsWith('/api/collections/media/')) return;
 
     prefetchRequestCountRef.current = 0;
     lastPrefetchHadResponseRef.current = true;
@@ -3110,7 +3052,9 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
         const isVideoStarving = !isNearEnd && (bufferedAhead < 0.25 && videoRef.current.readyState < 3);
         const isAudioStarving = !isNearEnd && hasAltAudio && playbackControllerRef.current !== null && !playbackControllerRef.current.hasAudioCoverage(currentPlayhead, currentPlayhead + 0.25);
 
-        if (isPlayingRef.current) {
+        // A collection with native audio has a single browser-managed clock.
+        // Calling pause() before its first frame cancels the pending play().
+        if (isPlayingRef.current && (hasAltAudio || !video.id.startsWith('collection-'))) {
           if (!isWaitingForSyncRef.current) {
             if (isVideoStarving || isAudioStarving) {
               isWaitingForSyncRef.current = true;
@@ -3144,14 +3088,26 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
 
     frameId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frameId);
-  }, [duration, activeAudioStreamIndex, selectedAudioTrack]);
+  }, [duration, activeAudioStreamIndex, selectedAudioTrack, video.id]);
+
+  const actions = usePlayerActions(actionModes, {
+    viewing: [showViewingOptions, setShowViewingOptions],
+    bookmarks: [showBookmarksPopover, setShowBookmarksPopover],
+    audio: [showAudioSubMenu, setShowAudioSubMenu],
+    speed: [showSpeedMenu, setShowSpeedMenu],
+    volume: [isVolumeHovered, setIsVolumeHovered],
+    settings: [showSettingsPanel, setShowSettingsPanel],
+    quality: [showQualityMenu, setShowQualityMenu],
+    chapters: [showChapterMenu, setShowChapterMenu],
+  });
+  const menuOpen = Boolean(actions.active);
 
   const resetPauseOverlayTimer = useCallback(() => {
     if (pauseOverlayTimerRef.current) {
       clearTimeout(pauseOverlayTimerRef.current);
       pauseOverlayTimerRef.current = null;
     }
-    if (!isPlaying && !isBuffering && getOverlayDataFromTmdb !== false) {
+    if (!menuOpen && !isPlaying && !isBuffering && getOverlayDataFromTmdb !== false) {
       showPauseMetadataOverlayRef.current = false;
       setShowPauseMetadataOverlay(false);
       const delayMs = Math.max(0, (overlayActiveTime ?? 10) * 1000);
@@ -3161,10 +3117,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
         setShowControls(false);
       }, delayMs);
     }
-  }, [isPlaying, isBuffering, getOverlayDataFromTmdb, overlayActiveTime]);
+  }, [menuOpen, isPlaying, isBuffering, getOverlayDataFromTmdb, overlayActiveTime]);
 
   useEffect(() => {
-    if (!isPlaying && !isBuffering && getOverlayDataFromTmdb !== false) {
+    if (!menuOpen && !isPlaying && !isBuffering && getOverlayDataFromTmdb !== false) {
       showPauseMetadataOverlayRef.current = false;
       setShowPauseMetadataOverlay(false);
       const delayMs = Math.max(0, (overlayActiveTime ?? 10) * 1000);
@@ -3188,7 +3144,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
         pauseOverlayTimerRef.current = null;
       }
     };
-  }, [isPlaying, isBuffering, getOverlayDataFromTmdb, overlayActiveTime]);
+  }, [menuOpen, isPlaying, isBuffering, getOverlayDataFromTmdb, overlayActiveTime]);
 
   // Controls Auto-Hide
   const resetControlsTimeout = () => {
@@ -3199,7 +3155,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     }
     const hideDelay = (uiHideTimeout || 1.5) * 1000;
     controlsTimeoutRef.current = setTimeout(() => {
-      if (!showAudioSubMenu && !showSettingsPanel && !showBookmarksPopover && !showAddDialog) {
+      if (!menuOpen && !showAudioSubMenu && !showSettingsPanel && !showBookmarksPopover && !showAddDialog) {
         setShowControls(false);
       }
     }, hideDelay);
@@ -3224,7 +3180,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     return () => {
       if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
     };
-  }, [isPlaying, uiHideTimeout, showAudioSubMenu, showSettingsPanel, showBookmarksPopover, showAddDialog]);
+  }, [isPlaying, uiHideTimeout, menuOpen, showAudioSubMenu, showSettingsPanel, showBookmarksPopover, showAddDialog]);
 
   const parseDurationToSeconds = (dur: any): number => {
     if (!dur) return 0;
@@ -3300,8 +3256,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   const loadRemoteAudioStream = useCallback(async (streamIndex: number, time?: number) => {
     if (!video.isRemote && video.type !== 'url') return;
     try {
-      const apiBase = sidecarService.getRemoteApiBase();
-      const creds = (video as any).auth || getSavedCredentials(video.url);
+      const creds = video.auth || getSavedCredentials(video.url);
       const playhead = time !== undefined ? time : (videoRef.current ? videoRef.current.currentTime : currentTime);
       const startSec = Math.floor(playhead);
       lastAudioStartTimeRef.current = startSec;
@@ -3318,7 +3273,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
         }
       }
 
-      const audioUrl = `${apiBase}/api/remote/audio-stream?${params.toString()}`;
+      const audioUrl = `/api/remote/audio-stream?${params.toString()}`;
 
       if (syncEngineRef.current) {
         syncEngineRef.current.destroy();
@@ -3352,7 +3307,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     } catch (err) {
       console.error('[RemoteServerPlayer] Failed to load remote audio stream:', err);
     }
-  }, [video.url, video.isRemote, video.type, (video as any).auth, volume, isMuted, playbackRate, currentTime]);
+  }, [video.url, video.isRemote, video.type, video.auth, volume, isMuted, playbackRate, currentTime]);
 
   const seekRemoteAudio = useCallback((targetTime: number) => {
     if (activeAudioStreamIndex !== null && (video.isRemote || video.type === 'url')) {
@@ -3430,8 +3385,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
             }
           }
 
-          const apiBase = sidecarService.getRemoteApiBase();
-          const res = await fetch(`${apiBase}/api/remote/subtitle-packet?${params.toString()}`, { signal });
+          const res = await fetch(`/api/remote/subtitle-packet?${params.toString()}`, { signal });
           if (res.ok) {
             const isFullTrack = res.headers.get('x-full-track') === 'true';
             const vttText = await res.text();
@@ -3441,10 +3395,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
             const label = getLangLabel(subStream?.language, `Track #${streamIndex}`);
 
             setSelectedSubTrack(prev => {
-              const isSameTrack = prev && prev.streamIndex === streamIndex;
+              if (prev?.streamIndex !== streamIndex || signal.aborted) return prev;
               let merged: any[] = [];
 
-              if (isFullTrack || !isSameTrack) {
+              if (isFullTrack) {
                 merged = parsedCues;
               } else {
                 merged = [...(prev?.cues || [])];
@@ -3501,16 +3455,11 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           t.type === 'subtitle' && 
           !/dvd_subtitle|dvdsub|pgs|hdmv_pgs|xsub|vobsub/i.test(t.codec || '')
         );
-        const streamLang = subStream?.language?.toLowerCase().trim();
-        let targetTrack = mkvSubTracks.find(t => {
-          const trackLang = t.language?.toLowerCase().trim();
-          return trackLang && streamLang && (trackLang === streamLang || trackLang.startsWith(streamLang) || streamLang.startsWith(trackLang));
-        });
-        if (!targetTrack) {
-          const subStreamIdx = subtitleStreams.findIndex(s => s.index === streamIndex);
-          targetTrack = mkvSubTracks[subStreamIdx !== -1 ? subStreamIdx : 0];
-        }
-        
+        // Both lists exclude bitmap subtitles. Language alone cannot distinguish
+        // commentary, forced and full tracks in the same language.
+        const ordinal = subtitleStreams.findIndex(stream => stream.index === streamIndex);
+        const targetTrack = mkvSubTracks[ordinal];
+
         if (targetTrack) {
           const trackNumber = targetTrack.number;
           const scale = mkvInfo.timecodeScale || 1000000;
@@ -3552,7 +3501,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
               streamIndex,
               format: formatExt
             };
-            setSelectedSubTrack(newTrack);
+            setSelectedSubTrack(current => current?.streamIndex === streamIndex ? newTrack : current);
           };
 
           const finalCues = await extractMkvSubtitles(
@@ -3589,7 +3538,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
             streamIndex,
             format: formatExt
           };
-          setSelectedSubTrack(newTrack);
+          setSelectedSubTrack(current => current?.streamIndex === streamIndex ? newTrack : current);
           setExtractingStreamIndex(null);
           return;
         }
@@ -3684,7 +3633,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           streamIndex,
           format
         };
-        setSelectedSubTrack(newTrack);
+        setSelectedSubTrack(current => current?.streamIndex === streamIndex ? newTrack : current);
       }
     } catch (err: any) {
       if (err.name === 'AbortError') {
@@ -3709,10 +3658,31 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
+  const collectionRetries = useRef(0);
+  const retryTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(retryTimer.current), []);
   const handleVideoError = () => {
     if (!videoRef.current) return;
     if (authModalState.isOpen) return;
     const err = videoRef.current.error;
+    if (video.id.startsWith('collection-')) {
+      const delay = [800, 2000, 4000][collectionRetries.current];
+      if (err?.code === 2 && delay) {
+        collectionRetries.current++;
+        const element = videoRef.current;
+        const at = element.currentTime;
+        retryTimer.current = window.setTimeout(() => {
+          if (!element.isConnected) return;
+          element.load();
+          element.currentTime = at;
+          void element.play().catch(() => setIsPlaying(false));
+        }, delay);
+      } else if (err?.code !== 1) {
+        setPlaybackError(err?.code === 2 ? 'The source stopped responding. Reopen the collection to retry.' :
+          'Unable to play this file. Check source availability and browser codec support.');
+      }
+      return;
+    }
 
     if (video.type === 'local' && video.url && video.url.startsWith('blob:') && (err?.code === 4 || !video.file)) {
       if (onReassociate) {
@@ -3748,7 +3718,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       return;
     }
 
-    const triggerError = (msg?: string) => {
+    function triggerError(msg?: string) {
       let message = msg || 'An unknown playback error occurred.';
       if (!msg) {
         if (err) {
@@ -3778,7 +3748,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       }
       logger.error(`Playback error code: ${err?.code || 'unknown'} message: ${message}`);
       setPlaybackError(message);
-    };
+    }
 
     // If remote, verify if 401 or 403 authentication, or 404 is returned before displaying error overlay
     if (video.isRemote) {
@@ -3920,6 +3890,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     const label = getLangLabel(language, `Track #${streamIndex}`, title);
     setSelectedAudioTrack({
       id: `remote-aud-${streamIndex}`,
+      language,
       name: `Audio (${label})`,
       url: '',
       isExtracted: true,
@@ -3947,7 +3918,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const handleSelectEmbeddedSubtitle = async (streamIndex: number, codec: string, language?: string, skipLoad = false, skipNotification = false) => {
-    if (!isWasmSupported()) {
+    if (!video.isRemote && !isWasmSupported()) {
       triggerSwitchToast('WebAssembly unavailable on this browser. Embedded subtitle extraction disabled.');
       return;
     }
@@ -3959,10 +3930,13 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       clearTimeout(subDebounceTimeoutRef.current);
       subDebounceTimeoutRef.current = null;
     }
+    subAbortControllerRef.current?.abort();
+    userExplicitlyTurnedOffSubRef.current = false;
     setActiveSubStreamIndex(streamIndex);
-    const label = getLangLabel(language, `Track #${streamIndex}`);
+    const label = getLangLabel(language, `Track #${streamIndex}`, subtitleStreams.find(s => s.index === streamIndex)?.title);
     setSelectedSubTrack({
       id: `remote-sub-${streamIndex}`,
+      language,
       name: `Subtitles (${label})`,
       url: '',
       cues: [],
@@ -3970,10 +3944,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       streamIndex,
       format: /ass|ssa/i.test(codec) ? 'ass' : (/webvtt/i.test(codec) ? 'vtt' : 'srt')
     });
-    if (!skipNotification && !showAudioSubMenu && !isBuffering) {
+    if (!skipNotification && !showAudioSubMenu) {
       island.notify({
         type: 'subtitle',
-        language: language || null,
+        language: language || 'und',
         title: label,
         index: streamIndex
       });
@@ -3986,6 +3960,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   const handleExit = () => {
+    if (video.id.startsWith('collection-')) saveMediaTimestamp(video, latestTimeRef.current, durationRef.current || duration, video.title);
     onUpdateVideo({
       ...video,
       currentTime: latestTimeRef.current
@@ -4319,17 +4294,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   // Picture-in-Picture Support
-  const togglePiP = async () => {
-    try {
-      if (document.pictureInPictureElement) {
-        await document.exitPictureInPicture();
-      } else if (videoRef.current) {
-        await videoRef.current.requestPictureInPicture();
-      }
-    } catch (err) {
-      console.error('Failed to trigger PiP:', err);
-    }
-  };
+  const togglePiP = () => toggleNativePiP(videoRef.current, triggerSwitchToast);
 
   const handleCast = () => {
     if (!videoRef.current) return;
@@ -4419,6 +4384,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
         name: `Audio (${label})`,
         streamIndex: s.index,
         codec: s.codec,
+        title: s.title,
         language: s.language
       });
     });
@@ -4508,12 +4474,13 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     } else {
       userExplicitlyTurnedOffSubRef.current = false;
     }
+    subAbortControllerRef.current?.abort();
     setSelectedSubTrack(track);
     if (!showAudioSubMenu) {
       if (track === null) {
         island.notify({ type: 'subtitle', language: null });
-      } else if (track.streamIndex !== undefined) {
-        island.notify({ type: 'subtitle', language: track.language ?? null, title: track.name });
+      } else {
+        island.notify({ type: 'subtitle', language: track.language ?? 'und', title: track.name, index: track.streamIndex });
       }
     }
     if (track === null) {
@@ -4532,20 +4499,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     const options = getSubOptions();
     if (options.length === 0) return;
 
-    if (currentSubOptionIndexRef.current === -1 || currentSubOptionIndexRef.current >= options.length) {
-      let currentIndex = 0;
-      if (selectedSubTrack) {
-        if (selectedSubTrack.streamIndex !== undefined) {
-          currentIndex = options.findIndex(opt => opt.type === 'embedded' && opt.streamIndex === selectedSubTrack.streamIndex);
-        } else {
-          currentIndex = options.findIndex(opt => opt.type === 'custom' && opt.track?.id === selectedSubTrack.id);
-        }
-      }
-      currentSubOptionIndexRef.current = currentIndex !== -1 ? currentIndex : 0;
-    }
-
-    const nextIndex = (currentSubOptionIndexRef.current + 1) % options.length;
-    currentSubOptionIndexRef.current = nextIndex;
+    const nextIndex = nextTrackIndex(options, selectedSubTrack, activeSubStreamIndex);
     const nextOpt = options[nextIndex];
 
     setIsKeyInitiated(true);
@@ -4554,12 +4508,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       subDebounceTimeoutRef.current = null;
     }
 
-    if (nextOpt.type === 'off') {
-      setSelectedSubTrack(null);
-      setActiveSubStreamIndex(null);
+    if (nextOpt.type !== 'embedded') {
+      handleSelectSubTrack(nextOpt.track);
       setIsKeyInitiated(false);
-      island.notify({ type: 'subtitle', language: null });
-    } else if (nextOpt.type === 'embedded') {
+    } else {
       handleSelectEmbeddedSubtitle(nextOpt.streamIndex, nextOpt.codec, nextOpt.language, true, false);
       subDebounceTimeoutRef.current = setTimeout(async () => {
         subDebounceTimeoutRef.current = null;
@@ -4567,11 +4519,6 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           await loadSubtitleChunk(videoRef.current ? videoRef.current.currentTime : currentTime, nextOpt.streamIndex);
         }
       }, 350);
-    } else if (nextOpt.type === 'custom') {
-      setSelectedSubTrack(nextOpt.track);
-      setActiveSubStreamIndex(null);
-      setIsKeyInitiated(false);
-      island.notify({ type: 'subtitle', language: (nextOpt.track as any)?.language ?? null, title: nextOpt.name });
     }
   };
 
@@ -4579,20 +4526,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     const options = getAudioOptions();
     if (options.length === 0) return;
 
-    if (currentAudioOptionIndexRef.current === -1 || currentAudioOptionIndexRef.current >= options.length) {
-      let currentIndex = 0;
-      if (selectedAudioTrack) {
-        if (selectedAudioTrack.streamIndex !== undefined) {
-          currentIndex = options.findIndex(opt => opt.type === 'embedded' && opt.streamIndex === selectedAudioTrack.streamIndex);
-        } else {
-          currentIndex = options.findIndex(opt => opt.type === 'custom' && opt.track?.id === selectedAudioTrack.id);
-        }
-      }
-      currentAudioOptionIndexRef.current = currentIndex !== -1 ? currentIndex : 0;
-    }
-
-    const nextIndex = (currentAudioOptionIndexRef.current + 1) % options.length;
-    currentAudioOptionIndexRef.current = nextIndex;
+    const nextIndex = nextTrackIndex(options, selectedAudioTrack, activeAudioStreamIndex);
     const nextOpt = options[nextIndex];
 
     setIsKeyInitiated(true);
@@ -4601,30 +4535,24 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       audioDebounceTimeoutRef.current = null;
     }
 
-    if (nextOpt.type === 'original') {
-      setSelectedAudioTrack(null);
-      setActiveAudioStreamIndex(null);
-      stopRemoteAudioStream();
+    if (nextOpt.type !== 'embedded') {
+      handleSelectAudioTrack(nextOpt.track);
       setIsKeyInitiated(false);
-      island.notify({ type: 'audio', language: 'und', index: 0, title: 'Default Audio' });
-    } else if (nextOpt.type === 'embedded') {
-      handleSelectEmbeddedAudio(nextOpt.streamIndex, nextOpt.codec, nextOpt.language, true, undefined, false);
+    } else {
+      handleSelectEmbeddedAudio(nextOpt.streamIndex, nextOpt.codec, nextOpt.language, true, nextOpt.title, false);
       audioDebounceTimeoutRef.current = setTimeout(async () => {
         audioDebounceTimeoutRef.current = null;
         if (currentAudioOptionIndexRef.current === nextIndex) {
           await loadAudioChunk(videoRef.current ? videoRef.current.currentTime : currentTime, nextOpt.streamIndex, nextOpt.codec, true);
         }
       }, 350);
-    } else if (nextOpt.type === 'custom') {
-      setSelectedAudioTrack(nextOpt.track);
-      setActiveAudioStreamIndex(null);
-      setIsKeyInitiated(false);
-      island.notify({ type: 'audio', title: nextOpt.name, language: (nextOpt.track as any)?.language });
     }
   };
 
   const handleKeyDownRef = useRef<((e: KeyboardEvent) => void) | undefined>(undefined);
   handleKeyDownRef.current = (e: KeyboardEvent) => {
+    if (document.querySelector('.collection-dialog[open]')) return;
+    if (document.activeElement?.closest('.vop-panel, [data-player-menu] input[type="range"]')) return;
     if (e.repeat) return;
     const pressedKey = e.key.toLowerCase();
     
@@ -4985,9 +4913,6 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     } else if (pressedKey === 'a') {
       e.preventDefault();
       handleToggleAmbiance();
-    } else if (pressedKey === 'h') {
-      e.preventDefault();
-      cycleToneMapping();
     } else if (pressedKey === 'arrowup') {
       e.preventDefault();
       if (showVolumeControlMode === 'disable') {
@@ -5088,13 +5013,15 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     };
   }, []);
 
-  // Reset seek state and stop remote audio when video url changes
+  // Reset only on source changes. Volume and mute also change the stop callback.
+  const stopForSourceChange = useRef(stopRemoteAudioStream);
+  stopForSourceChange.current = stopRemoteAudioStream;
   useEffect(() => {
     hasSeekedRef.current = false;
-    stopRemoteAudioStream();
+    stopForSourceChange.current();
     setActiveAudioStreamIndex(null);
     setSelectedAudioTrack(null);
-  }, [video.url, stopRemoteAudioStream]);
+  }, [video.url]);
 
   // Clean up AudioSyncEngine and audio element on unmount
   useEffect(() => {
@@ -5537,8 +5464,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     if (streams.length > 0 && !hasAutoSelectedRef.current) {
       hasAutoSelectedRef.current = true;
       try {
-        const saved = localStorage.getItem('valor_settings');
-        const settings = saved ? JSON.parse(saved) : { defaultAudio: 'ENG', defaultSub: 'ENG' };
+        const settings = getSavedMediaPreferences();
         const targetAudio = settings.defaultAudio || 'ENG';
         const targetSub = settings.defaultSub || 'ENG';
 
@@ -5555,7 +5481,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           }
 
           // Always auto-select the first audio track when available if no preferred track matched
-          if (!audioSelected && !selectedAudioTrack && audioStreams.length > 0) {
+          if (targetAudio !== 'Original' && !audioSelected && !selectedAudioTrack && audioStreams.length > 0) {
             const firstAudio = audioStreams[0];
             logger.player(`Auto-selecting first audio track: ${firstAudio.language || firstAudio.title || 'unknown'} (${firstAudio.codec})`);
             handleSelectEmbeddedAudio(firstAudio.index, firstAudio.codec, firstAudio.language, false, firstAudio.title, true);
@@ -5575,7 +5501,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
         }
 
         // Auto-select subtitle stream (silent in background without dynamic island flash)
-        if (targetSub !== 'Off' && !selectedSubTrack) {
+        if (targetSub.toLowerCase() !== 'off' && !selectedSubTrack && !userExplicitlyTurnedOffSubRef.current) {
           const stream = findPreferredStream(subtitleStreams, targetSub, 'subtitle');
           if (stream) {
             logger.player(`Auto-selecting subtitle track: ${stream.language || stream.title}`);
@@ -5686,7 +5612,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'hideUIOverlays':
         return (
           <button
-            key="hideUIOverlays"
+            key="hideUIOverlays" {...actions.command('hideUIOverlays')}
             onClick={() => cycleSetting('hideUIOverlays')}
             onMouseEnter={() => setHoveredSetting('showUIOverlays')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5699,7 +5625,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'hideVideoName':
         return (
           <button
-            key="hideVideoName"
+            key="hideVideoName" {...actions.command('hideVideoName')}
             onClick={() => cycleSetting('hideVideoName')}
             onMouseEnter={() => setHoveredSetting('showVideoName')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5712,7 +5638,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'showPlayButton':
         return (
           <button
-            key="showPlayButton"
+            key="showPlayButton" {...actions.command('showPlayButton')}
             onClick={() => cycleSetting('showPlayButton')}
             onMouseEnter={() => setHoveredSetting('showPlayButton')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5725,7 +5651,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'showTimeDisplay':
         return (
           <button
-            key="showTimeDisplay"
+            key="showTimeDisplay" {...actions.command('showTimeDisplay')}
             onClick={() => cycleSetting('showTimeDisplay')}
             onMouseEnter={() => setHoveredSetting('showTimeDisplay')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5738,7 +5664,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'showPlayBar':
         return (
           <button
-            key="showPlayBar"
+            key="showPlayBar" {...actions.command('showPlayBar')}
             onClick={() => cycleSetting('showPlayBar')}
             onMouseEnter={() => setHoveredSetting('showPlayBar')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5751,7 +5677,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'showVolumeControl':
         return (
           <button
-            key="showVolumeControl"
+            key="showVolumeControl" {...actions.command('showVolumeControl')}
             onClick={() => cycleSetting('showVolumeControl')}
             onMouseEnter={() => setHoveredSetting('showVolumeControl')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5764,7 +5690,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'showFullscreen':
         return (
           <button
-            key="showFullscreen"
+            key="showFullscreen" {...actions.command('showFullscreen')}
             onClick={() => cycleSetting('showFullscreen')}
             onMouseEnter={() => setHoveredSetting('showFullscreen')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5777,7 +5703,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'disableAnimations':
         return (
           <button
-            key="disableAnimations"
+            key="disableAnimations" {...actions.command('disableAnimations')}
             onClick={() => updatePlayerSetting('disableAnimations', !playerSettings.disableAnimations)}
             onMouseEnter={() => setHoveredSetting('disableAnimations')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5790,7 +5716,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'pauseOnFocusChange':
         return (
           <button
-            key="pauseOnFocusChange"
+            key="pauseOnFocusChange" {...actions.command('pauseOnFocusChange')}
             onClick={() => {
               const nextVal = !playerSettings.pauseOnFocusChange;
               updatePlayerSetting('pauseOnFocusChange', nextVal);
@@ -5807,7 +5733,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'allowUiSkipping':
         return (
           <button
-            key="allowUiSkipping"
+            key="allowUiSkipping" {...actions.command('allowUiSkipping')}
             onClick={() => {
               if (!playerSettings.blockSeekingCompletely) {
                 updatePlayerSetting('allowUiSkipping', !playerSettings.allowUiSkipping);
@@ -5825,7 +5751,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'blockSeekingCompletely':
         return (
           <button
-            key="blockSeekingCompletely"
+            key="blockSeekingCompletely" {...actions.command('blockSeekingCompletely')}
             onClick={() => updatePlayerSetting('blockSeekingCompletely', !playerSettings.blockSeekingCompletely)}
             onMouseEnter={() => setHoveredSetting('blockSeekingCompletely')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5838,7 +5764,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'autoSkipIntroOutro':
         return (
           <button
-            key="autoSkipIntroOutro"
+            key="autoSkipIntroOutro" {...actions.command('autoSkipIntroOutro')}
             onClick={() => updatePlayerSetting('autoSkipIntroOutro', !playerSettings.autoSkipIntroOutro)}
             onMouseEnter={() => setHoveredSetting('autoSkipIntroOutro')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5851,7 +5777,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'lockModeActive':
         return (
           <button
-            key="lockModeActive"
+            key="lockModeActive" {...actions.command('lockModeActive')}
             onClick={() => {
               const nextVal = !isLocked;
               setIsLocked(nextVal);
@@ -5875,7 +5801,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       case 'ambianceLighting':
         return (
           <button
-            key="ambianceLighting"
+            key="ambianceLighting" {...actions.command('ambianceLighting')}
             onClick={handleToggleAmbiance}
             onMouseEnter={() => setHoveredSetting('ambianceLighting')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5896,51 +5822,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
               width: '54px'
             }}
           >
-            <Sparkles size={22} />
-          </button>
-        );
-      case 'hdrToneMapping':
-        return (
-          <button
-            key="hdrToneMapping"
-            onClick={cycleToneMapping}
-            onMouseEnter={() => setHoveredSetting('hdrToneMapping')}
-            onMouseLeave={() => setHoveredSetting(null)}
-            title={`HDR Tone Mapping: ${toneMappingMode.toUpperCase()} (Click to cycle)`}
-            className={`settings-icon-toggle ${toneMappingMode !== 'off' ? 'active-yellow' : ''}`}
-            style={{
-              position: 'relative',
-              background: toneMappingMode !== 'off' ? 'rgba(245, 158, 11, 0.22)' : 'var(--border-subtle, rgba(255, 255, 255, 0.05))',
-              border: `1px solid ${toneMappingMode !== 'off' ? 'rgba(245, 158, 11, 0.65)' : 'var(--border-color, rgba(255, 255, 255, 0.1))'}`,
-              color: toneMappingMode !== 'off' ? '#fbbf24' : 'var(--text-secondary, rgba(255, 255, 255, 0.8))',
-              borderRadius: '12px',
-              padding: '8px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              cursor: 'pointer',
-              transition: 'all 0.2s ease',
-              height: '54px',
-              width: '54px'
-            }}
-          >
             <Sun size={22} />
-            {toneMappingMode !== 'off' && (
-              <span style={{
-                position: 'absolute',
-                top: '3px',
-                right: '3px',
-                fontSize: '8px',
-                fontWeight: 800,
-                background: '#f59e0b',
-                color: '#000',
-                borderRadius: '3px',
-                padding: '0 3px',
-                lineHeight: '11px'
-              }}>
-                {toneMappingMode === 'aces' ? 'ACES' : toneMappingMode === 'vibrant' ? 'VIB' : 'REIN'}
-              </span>
-            )}
           </button>
         );
       default:
@@ -5964,8 +5846,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
   const activeSkipBookmarkRef = useRef<Bookmark | null>(null);
   activeSkipBookmarkRef.current = activeSkipBookmark;
 
-  const controlsVisible = showControls && !isLocked && !showPauseMetadataOverlay;
-  const isAnyPopupOpen = showAudioSubMenu || showSpeedMenu || showBookmarksPopover || showSettingsPanel;
+  const transfer = useMediaTransfer(videoRef, video.id, !!video.isRemote);
+  const cinema = playerType !== 'classic';
+  const controlsVisible = (showControls || menuOpen) && !isLocked && !showPauseMetadataOverlay;
+  const isAnyPopupOpen = !cinema && menuOpen && actions.active !== 'volume';
   const effectiveDuration = duration || parseDurationToSeconds(video.duration) || 0;
   const displayTime = isScrubbing && scrubTime !== null ? scrubTime : currentTime;
 
@@ -5978,7 +5862,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       target.closest('.player-settings-panel') || 
       target.closest('.bookmarks-popover') || 
       target.closest('.audio-sub-popover') || 
-      target.closest('.speed-popover-container') ||
+      target.closest('.vop-panel') || target.closest('.speed-popover-container') ||
       target.closest('.playlist-panel-container') ||
       target.closest('.playlist-panel-backdrop')
     ) return;
@@ -6021,10 +5905,270 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
+  const bookmarkControl = (
+    <div
+      className="popover-wrapper"
+      {...actions.menu('bookmarks')}
+    >
+      <button
+        className="control-btn-netflix control-btn-bookmark-list"
+        {...actions.trigger('bookmarks')}
+        title="Bookmarks & Scenes"
+      >
+        <CinemaIcon name="bookmark-simple" />
+      </button>
+
+      {showBookmarksPopover && (
+        <BookmarkPanel
+          bookmarks={bookmarks}
+          onJump={(time) => {
+            if (videoRef.current) {
+              videoRef.current.currentTime = time;
+              setCurrentTime(time);
+            }
+          }}
+          onEdit={(bm) => {
+            setEditingBookmark(bm);
+            setShowAddDialog(true);
+            setShowBookmarksPopover(false);
+          }}
+          onDelete={handleDeleteBookmark}
+          onAdd={() => {
+            if (videoRef.current) {
+              setEditingBookmark(undefined);
+              setMarkingStartTime(Math.round(videoRef.current.currentTime));
+              setShowBookmarksPopover(false);
+            }
+          }}
+          onClose={() => setShowBookmarksPopover(false)}
+        />
+      )}
+    </div>
+  );
+
+  const viewingControl = (
+    <>
+      {/* Viewing Options Button & Popover */}
+      <div {...actions.menu('viewing')} className="popover-wrapper" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`control-btn-netflix ${showViewingOptions ? 'active' : ''}`}
+          {...actions.trigger('viewing')}
+          title={cinema ? 'Media info and viewing options' : 'Viewing options'}
+          style={showViewingOptions ? { color: 'var(--accent)' } : undefined}
+        >
+          {cinema ? <span className="cinema-info">?</span> : <Sliders size={20} />}
+        </button>
+        {showViewingOptions && (
+          <ViewingOptionsPopover
+            transfer={transfer}
+            initialTab={cinema ? 'info' : 'video'}
+            title={video.title || video.fileName || 'Current media'}
+            videoRef={videoRef}
+            playbackRate={playbackRate}
+            onChangePlaybackRate={(rate) => {
+              setPlaybackRate(rate);
+              if (videoRef.current) videoRef.current.playbackRate = rate;
+            }}
+            bookmarks={bookmarks}
+            onSeek={(t) => {
+              if (videoRef.current) {
+                videoRef.current.currentTime = t;
+                setCurrentTime(t);
+              }
+            }}
+            duration={duration}
+            formatTime={formatTime}
+            onClose={() => setShowViewingOptions(false)}
+          />
+        )}
+      </div>
+    </>
+  );
+
+  const streamTools = (
+    <>
+      {/* HLS Quality Selector (shown when HLS levels are available) */}
+      {hlsLevels.length > 0 && (
+        <div
+          className="popover-wrapper"
+          style={{ position: 'relative', marginRight: '8px' }}
+          {...actions.menu('quality')}
+        >
+          <button
+            className="control-btn-netflix control-btn-quality"
+            {...actions.trigger('quality')}
+            title="HLS Video Quality"
+            style={{
+              background: 'rgba(255,255,255,0.1)',
+              border: '1px solid rgba(255,255,255,0.18)',
+              borderRadius: '6px',
+              padding: '4px 9px',
+              fontSize: '0.78rem',
+              fontWeight: 600,
+            }}
+          >
+            {activeQualityLevel === -1
+              ? `Auto${currentAutoHeight ? ` (${currentAutoHeight}p)` : ''}`
+              : (hlsLevels.find(l => l.index === activeQualityLevel)?.name || 'Quality')}
+          </button>
+          {showQualityMenu && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{
+                position: 'absolute',
+                bottom: '100%',
+                right: 0,
+                marginBottom: '10px',
+                background: 'rgba(18, 18, 22, 0.96)',
+                border: '1px solid rgba(255,255,255,0.14)',
+                borderRadius: '10px',
+                padding: '6px',
+                minWidth: '150px',
+                zIndex: 200,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '2px',
+              }}
+            >
+              <button
+                onClick={() => {
+                  if (hlsRef.current) hlsRef.current.currentLevel = -1;
+                  setActiveQualityLevel(-1);
+                  setShowQualityMenu(false);
+                }}
+                style={{
+                  textAlign: 'left',
+                  background: activeQualityLevel === -1 ? 'var(--accent-color, #ff0033)' : 'transparent',
+                  color: '#fff',
+                  border: 'none',
+                  borderRadius: '6px',
+                  padding: '6px 10px',
+                  fontSize: '0.84rem',
+                  cursor: 'pointer',
+                }}
+              >
+                Auto {currentAutoHeight ? `(${currentAutoHeight}p)` : ''}
+              </button>
+              {hlsLevels.map((lvl) => (
+                <button
+                  key={lvl.index}
+                  onClick={() => {
+                    if (hlsRef.current) hlsRef.current.currentLevel = lvl.index;
+                    setActiveQualityLevel(lvl.index);
+                    setShowQualityMenu(false);
+                  }}
+                  style={{
+                    textAlign: 'left',
+                    background: activeQualityLevel === lvl.index ? 'var(--accent-color, #ff0033)' : 'transparent',
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: '6px',
+                    padding: '6px 10px',
+                    fontSize: '0.84rem',
+                    cursor: 'pointer',
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: '12px',
+                  }}
+                >
+                  <span>{lvl.name}</span>
+                  {lvl.bitrate > 0 && (
+                    <span style={{ opacity: 0.65, fontSize: '0.74rem' }}>
+                      {(lvl.bitrate / 1_000_000).toFixed(1)} Mbps
+                    </span>
+                  )}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Chapters Pill */}
+      {chapters.length > 0 && (() => {
+        const activeChap = getActiveChapter(chapters, currentTime);
+        return (
+          <div {...actions.menu('chapters')} style={{ position: 'relative', marginRight: '8px' }}>
+            <button
+              {...actions.trigger('chapters')}
+              className="control-btn-netflix"
+              style={{
+                background: 'rgba(255,255,255,0.08)',
+                border: '1px solid rgba(255,255,255,0.14)',
+                borderRadius: '6px',
+                padding: '4px 9px',
+                fontSize: '0.78rem',
+                maxWidth: '160px',
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+              }}
+              title="Chapters"
+            >
+              {activeChap ? activeChap.title : `${chapters.length} Chapters`}
+            </button>
+            {showChapterMenu && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                style={{
+                  position: 'absolute',
+                  bottom: '100%',
+                  right: 0,
+                  marginBottom: '10px',
+                  background: 'rgba(18, 18, 22, 0.96)',
+                  border: '1px solid rgba(255,255,255,0.14)',
+                  borderRadius: '10px',
+                  padding: '6px',
+                  minWidth: '220px',
+                  maxHeight: '260px',
+                  overflowY: 'auto',
+                  zIndex: 200,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '2px',
+                }}
+              >
+                {chapters.map((ch) => (
+                  <button
+                    key={ch.id}
+                    onClick={() => {
+                      if (videoRef.current) {
+                        videoRef.current.currentTime = ch.startTime;
+                        setCurrentTime(ch.startTime);
+                      }
+                      setShowChapterMenu(false);
+                    }}
+                    style={{
+                      textAlign: 'left',
+                      background: activeChap?.id === ch.id ? 'var(--accent-color, #8b5cf6)' : 'transparent',
+                      color: '#fff',
+                      border: 'none',
+                      borderRadius: '6px',
+                      padding: '6px 10px',
+                      fontSize: '0.82rem',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      gap: '10px',
+                    }}
+                  >
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.title}</span>
+                    <span style={{ opacity: 0.7, fontSize: '0.75rem', flexShrink: 0 }}>{formatTime(ch.startTime)}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        );
+      })()}
+    </>
+  );
+
   return (
     <div 
       ref={containerRef} 
-      className={`player-container ${(controlsVisible || showPauseMetadataOverlay) ? 'show-cursor' : 'hide-cursor'} ${hideUIOverlays ? 'keyboard-only' : ''} ${disableAnimations ? 'no-animations' : ''} ${hoveredSetting === 'lockModeActive' || hoveredSetting === 'pauseOnFocusChange' || hoveredSetting === 'disableAnimations' ? 'highlight-active' : ''} ${isPseudoFullscreen ? 'pseudo-fullscreen' : ''}`}
+      className={`player-container ${cinema ? 'cinema-player' : ''} ${(controlsVisible || showPauseMetadataOverlay) ? 'show-cursor' : 'hide-cursor'} ${hideUIOverlays ? 'keyboard-only' : ''} ${disableAnimations ? 'no-animations' : ''} ${hoveredSetting === 'lockModeActive' || hoveredSetting === 'pauseOnFocusChange' || hoveredSetting === 'disableAnimations' ? 'highlight-active' : ''} ${isPseudoFullscreen ? 'pseudo-fullscreen' : ''}`}
       style={{
         '--player-ui-scale': uiScale
       } as React.CSSProperties}
@@ -6255,7 +6399,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           style={{ zIndex: 0 }}
         />
         <video
-          ref={videoRef}
+          ref={videoRef} data-media-title={video.title}
           onContextMenu={(e) => e.preventDefault()}
           src={getProxiedVideoUrl(video.url)}
           autoPlay
@@ -6265,9 +6409,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           style={{
             position: 'relative',
             zIndex: 2,
-            backgroundColor: '#000',
-            filter: toneMappingMode !== 'off' ? getToneMappingCssFilter(toneMappingMode) : undefined,
-            objectFit: aspectRatio === 'cover' ? 'cover' : (aspectRatio === '16:9' || aspectRatio === '4:3' ? 'fill' : 'contain'),
+            backgroundColor: isAmbianceEnabled ? 'transparent' : '#000',
+            filter: buildVideoCssFilter('off', videoColorSettings),
+            objectFit: videoColorSettings.pictureFit === 'fill' ? 'cover' : videoColorSettings.pictureFit === 'stretch' ? 'fill' : (aspectRatio === 'cover' ? 'cover' : (aspectRatio === '16:9' || aspectRatio === '4:3' ? 'fill' : 'contain')),
+            transform: videoColorSettings.pictureFit === '150' ? 'scale(1.5)' : undefined,
             aspectRatio: aspectRatio === '16:9' ? '16/9' : (aspectRatio === '4:3' ? '4/3' : undefined)
           }}
            onLoadedMetadata={() => {
@@ -6416,7 +6561,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           onEnded={() => {
             saveMediaTimestamp(video, 0, durationRef.current || duration, video.title, true);
             scrobbleToTrakt();
-            if (!ratingPromptedRef.current && !isUndetectedLocalMedia && !isEffectiveEmbed) {
+            if (!onCollectionNext && !ratingPromptedRef.current && !isUndetectedLocalMedia && !isEffectiveEmbed) {
               setShowRatingPrompt(true);
               ratingPromptedRef.current = true;
             }
@@ -6446,6 +6591,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
               firstPlayTimestamp: prev.firstPlayTimestamp || mountTimeRef.current
             }), true, video.id, true);
 
+            onCollectionNext?.();
             // Auto-submit bookmarks to TheIntroDB when video finishes
             if (!hadTidbDataRef.current && bookmarks.length > 0) {
               logger.player('[TheIntroDB] Video ended. Auto-submitting existing bookmarks to TIDB...');
@@ -6463,8 +6609,6 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
 
       {false && activeSubtitleStartOffset}
 
-      {/* Tone Mapping SVG Filters (ACES Filmic, Vibrant, Reinhard for x265/HDR) */}
-      <ToneMappingSvgDefs />
 
       {/* Subtitles Overlay */}
       {selectedSubTrack && (
@@ -6572,7 +6716,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                 e.stopPropagation();
                 setShowRatingPrompt(prev => !prev);
               }}
-              title="Rate this video (Shortcut: R)"
+              {...actions.command('rating')} title="Rate this video (Shortcut: R)"
               style={{
                 position: 'static',
                 pointerEvents: 'auto',
@@ -6632,20 +6776,24 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           }}
         >
           {/* Back Button */}
-          <button className="close-btn" onClick={handleExit} title={isEffectiveEmbed ? "Restore Original Player (Esc)" : "Back (Esc)"}>
-            <ArrowLeft size={24} />
+          <button className="close-btn" {...actions.command('back')} onClick={handleExit} title={isEffectiveEmbed ? "Restore Original Player (Esc)" : "Back (Esc)"}>
+            {cinema ? <CinemaIcon name="arrow-left" /> : <ArrowLeft size={24} />}
           </button>
           
+          {!cinema && collectionControls}
           <div style={{ flex: 1 }} />
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+          <div className="player-utilities" style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
             {/* PiP button next to Google Cast */}
-            <button className="cast-btn" onClick={togglePiP} title="Picture in Picture">
-              <MonitorPlay size={22} />
+            {bookmarkControl}
+            <button className="cast-btn" onClick={togglePiP} {...actions.command('pip')} title="Picture in Picture">
+              {cinema ? <CinemaIcon name="picture-in-picture" /> : <MonitorPlay size={22} />}
             </button>
             {/* Chromecast trigger (acting as native browser cast prompt) */}
-            <button className="cast-btn" onClick={handleCast} title="Chromecast">
-              <Cast size={24} />
+            {cinema && viewingControl}
+            {cinema && <CinemaZoom cover={aspectRatio === 'cover'} resetAspect={() => setAspectRatio('default')} />}
+            <button className="cast-btn" {...actions.command('cast')} onClick={handleCast} title="Chromecast">
+              {cinema ? <CinemaIcon name="screencast" /> : <Cast size={24} />}
             </button>
           </div>
         </div>
@@ -6826,6 +6974,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
       {/* Skip Button */}
       {activeSkipBookmark && (
         <SkipIntroButton
+          actionProps={actions.command('skip')}
           label={
             activeSkipBookmark.category === 'Intro' || activeSkipBookmark.isIntro ? 'Intro' 
             : activeSkipBookmark.category === 'Outro' || activeSkipBookmark.isOutro ? 'Outro' 
@@ -7079,7 +7228,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                       setIsScrubbing(true);
                       setScrubTime(currentTime);
                     }}
-                    className="scrub-bar-premium"
+                    className="scrub-bar-premium" aria-label="Seek timeline"
                   />
                 </div>
               )}
@@ -7090,7 +7239,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                     opacity: showTimeDisplayMode === 'enable' ? 1 : 0.5
                   }}
                 >
-                  {formatTime(duration - currentTime)}
+                  {formatTime(cinema ? Math.max(0, effectiveDuration - displayTime) : duration - currentTime)}
                 </div>
               )}
             </div>
@@ -7102,14 +7251,14 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
               <div className="bottom-controls-left-spacer">
                 {/* Play / Pause Button */}
                 <button 
-                  className="control-btn-netflix control-btn-play-pause-bottom" 
+                  {...actions.command('play')} className="control-btn-netflix control-btn-play-pause-bottom"
                   onClick={() => {
                     if (isFocusClick()) return;
                     togglePlay();
                   }} 
                   title={isPlaying ? "Pause (Space)" : "Play (Space)"}
                 >
-                  {isPlaying ? (
+                  {cinema ? <CinemaIcon name={isPlaying ? 'pause' : 'play'} /> : isPlaying ? (
                     <Pause size={22} fill="currentColor" strokeWidth={0} />
                   ) : (
                     <Play size={22} fill="currentColor" strokeWidth={0} style={{ marginLeft: '2px' }} />
@@ -7118,7 +7267,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
 
                 {/* Rewind 10s Button */}
                 <button 
-                  className="control-btn-netflix control-btn-rewind-bottom" 
+                  {...actions.command('rewind')} className="control-btn-netflix control-btn-rewind-bottom"
                   onClick={(e) => { 
                     e.stopPropagation(); 
                     if (uiConfig.blockSeekingCompletely) return; 
@@ -7127,15 +7276,17 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                   }}
                   title="Rewind 10s (Left Arrow)"
                 >
-                  <div className="seek-hud-container-bottom">
-                    <RotateCcw size={22} strokeWidth={1.8} />
-                    <span className="seek-hud-text-bottom">10</span>
-                  </div>
+                  {cinema ? <CinemaIcon name="backward_9364327.png" /> : (
+                    <div className="seek-hud-container-bottom">
+                      <RotateCcw size={22} strokeWidth={1.8} />
+                      <span className="seek-hud-text-bottom">10</span>
+                    </div>
+                  )}
                 </button>
 
                 {/* Forward 10s Button */}
                 <button 
-                  className="control-btn-netflix control-btn-forward-bottom" 
+                  {...actions.command('forward')} className="control-btn-netflix control-btn-forward-bottom"
                   onClick={(e) => { 
                     e.stopPropagation(); 
                     if (uiConfig.blockSeekingCompletely) return; 
@@ -7144,10 +7295,12 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                   }}
                   title="Forward 10s (Right Arrow)"
                 >
-                  <div className="seek-hud-container-bottom">
-                    <RotateCw size={22} strokeWidth={1.8} />
-                    <span className="seek-hud-text-bottom">10</span>
-                  </div>
+                  {cinema ? <CinemaIcon name="forward_9446582.png" /> : (
+                    <div className="seek-hud-container-bottom">
+                      <RotateCw size={22} strokeWidth={1.8} />
+                      <span className="seek-hud-text-bottom">10</span>
+                    </div>
+                  )}
                 </button>
 
                 {(showVolumeControl || hoveredSetting === 'showVolumeControl') && (
@@ -7157,8 +7310,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                       opacity: showVolumeControlMode === 'enable' ? 1 : 0.5,
                       pointerEvents: showVolumeControlMode === 'enable' ? 'auto' : 'none'
                     }}
-                    onMouseEnter={() => setIsVolumeHovered(true)}
-                    onMouseLeave={() => setIsVolumeHovered(false)}
+                    {...actions.menu('volume')}
                     onWheel={(e) => {
                       setIsMuted(false);
                       setVolume(prev => {
@@ -7169,15 +7321,15 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                     }}
                   >
                     <button 
-                      className="control-btn-volume" 
+                      {...actions.command('mute')} className="control-btn-volume"
                       onClick={() => {
                         setIsMuted(prev => !prev);
                       }}
                       title={isMuted ? "Unmute" : "Mute"}
                     >
-                      {isMuted || volume === 0 ? <VolumeX size={20} /> : volume < 0.5 ? <Volume1 size={20} /> : <Volume2 size={20} />}
+                      {cinema ? <CinemaIcon name={isMuted ? 'speaker-simple-slash' : volume === 0 ? 'speaker-simple-none' : volume < 0.5 ? 'speaker-simple-low' : 'speaker-simple-high'} /> : isMuted || volume === 0 ? <VolumeX size={20} /> : volume < 0.5 ? <Volume1 size={20} /> : <Volume2 size={20} />}
                     </button>
-                    <div className="volume-slider-vertical-popover" onClick={(e) => e.stopPropagation()}>
+                    <div className="volume-slider-vertical-popover"  onClick={(e) => e.stopPropagation()}>
                       <div className="volume-vertical-track-wrapper">
                         <input 
                           type="range"
@@ -7190,7 +7342,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                             setVolume(nextVol);
                             setIsMuted(nextVol === 0);
                           }}
-                          className="volume-slider-vertical"
+                          className="volume-slider-vertical" aria-label="Volume"
                           style={{
                             '--volume-thumb-color': isMuted ? '#666666' : (audioBoost > 100 ? '#ff7a00' : '#e50914'),
                             background: `linear-gradient(to top, ${isMuted ? '#555555' : (audioBoost > 100 ? '#ff7a00' : '#e50914')} 0%, ${isMuted ? '#555555' : (audioBoost > 100 ? '#ff7a00' : '#e50914')} ${(isMuted ? 0 : volume) * 100}%, #111111 ${(isMuted ? 0 : volume) * 100}%, #111111 100%)`
@@ -7233,7 +7385,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                       }
                     }}
                     className="marking-hud-button-controls marking-hud-button-desktop"
-                    title={`Recording (${formatTime(markingStartTime)} - ${formatTime(currentTime)}) - Click to finish mark`}
+                    {...actions.command('mark')} title={`Recording (${formatTime(markingStartTime)} - ${formatTime(currentTime)}) - Click to finish mark`}
                     aria-label="Recording scene - click to finish mark"
                   >
                     <div className="marking-rec-icon-wrapper">
@@ -7244,98 +7396,25 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                   </button>
                 )}
                 
-                {/* Bookmarks */}
-                {!isUndetectedLocalMedia && (
-                  <div 
-                    className="popover-wrapper"
-                    onMouseEnter={() => {
-                      if (isMobileDevice()) return;
-                      if (bookmarksTimeoutRef.current) clearTimeout(bookmarksTimeoutRef.current);
-                      setShowBookmarksPopover(true);
-                    }}
-                    onMouseLeave={() => {
-                      if (isMobileDevice()) return;
-                      bookmarksTimeoutRef.current = setTimeout(() => {
-                        setShowBookmarksPopover(false);
-                      }, 150);
-                    }}
-                  >
-                    <button 
-                      className="control-btn-netflix control-btn-bookmark-list" 
-                      onClick={() => setShowBookmarksPopover(prev => !prev)} 
-                      title="Bookmarks & Scenes"
-                    >
-                      <BookmarkIcon size={22} />
-                    </button>
-
-                    {showBookmarksPopover && (
-                      <BookmarkPanel
-                        bookmarks={bookmarks}
-                        onJump={(time) => {
-                          if (videoRef.current) {
-                            videoRef.current.currentTime = time;
-                            setCurrentTime(time);
-                          }
-                        }}
-                        onEdit={(bm) => {
-                          setEditingBookmark(bm);
-                          setShowAddDialog(true);
-                          setShowBookmarksPopover(false);
-                        }}
-                        onDelete={handleDeleteBookmark}
-                        onAdd={() => {
-                          if (videoRef.current) {
-                            setEditingBookmark(undefined);
-                            setMarkingStartTime(Math.round(videoRef.current.currentTime));
-                            setShowBookmarksPopover(false);
-                          }
-                        }}
-                        onClose={() => setShowBookmarksPopover(false)}
-                      />
-                    )}
-                  </div>
-                )}
-
-                {/* HDR / Tone Mapping */}
-                <button
-                  className={`control-btn-netflix control-btn-tonemap ${toneMappingMode !== 'off' ? 'active' : ''}`}
-                  onClick={cycleToneMapping}
-                  title={`HDR Tone Mapping: ${toneMappingMode.toUpperCase()} (Click to cycle ACES Filmic / Vibrant / Reinhard / Off)`}
-                >
-                  <Sparkles size={22} color={toneMappingMode !== 'off' ? '#fbbf24' : 'currentColor'} />
-                  {toneMappingMode !== 'off' && (
-                    <span className="netflix-speed-badge" style={{ background: '#f59e0b' }}>
-                      {toneMappingMode === 'aces' ? 'ACES' : toneMappingMode === 'vibrant' ? 'VIB' : 'REIN'}
-                    </span>
-                  )}
-                </button>
+                {cinema && collectionControls}
 
                 {/* Netflix-style Audio & Subtitles Icon Button & Popover */}
                 {!isUndetectedLocalMedia && (
                   <div 
                     className="popover-wrapper"
-                    onMouseEnter={() => {
-                      if (isMobileDevice()) return;
-                      if (audioSubTimeoutRef.current) clearTimeout(audioSubTimeoutRef.current);
-                      setShowAudioSubMenu(true);
-                    }}
-                    onMouseLeave={() => {
-                      if (isMobileDevice()) return;
-                      audioSubTimeoutRef.current = setTimeout(() => {
-                        setShowAudioSubMenu(false);
-                      }, 150);
-                    }}
+                    {...actions.menu('audio')}
                   >
                     <button 
                       className="control-btn-netflix control-btn-audio-sub"
-                      onClick={() => setShowAudioSubMenu(prev => !prev)}
+                      {...actions.trigger('audio')}
                       title="Audio & Subtitles"
                     >
-                      <MessageSquareText size={22} />
+                      {cinema ? <CinemaIcon name="subtitles" /> : <MessageSquareText size={22} />}
                     </button>
                     
                     {showAudioSubMenu && (
                       <AudioSubPopover
+                        defaultFolded={cinema}
                         audioStreams={audioStreams}
                         audioTracks={audioTracks}
                         selectedAudioTrack={selectedAudioTrack}
@@ -7372,201 +7451,29 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                   </div>
                 )}
                 
-                {/* HLS Quality Selector (shown when HLS levels are available) */}
-                {hlsLevels.length > 0 && (
-                  <div
-                    className="popover-wrapper"
-                    style={{ position: 'relative', marginRight: '8px' }}
-                    onMouseEnter={() => setShowQualityMenu(true)}
-                    onMouseLeave={() => setShowQualityMenu(false)}
-                  >
-                    <button
-                      className="control-btn-netflix control-btn-quality"
-                      onClick={() => setShowQualityMenu(prev => !prev)}
-                      title="HLS Video Quality"
-                      style={{
-                        background: 'rgba(255,255,255,0.1)',
-                        border: '1px solid rgba(255,255,255,0.18)',
-                        borderRadius: '6px',
-                        padding: '4px 9px',
-                        fontSize: '0.78rem',
-                        fontWeight: 600,
-                      }}
-                    >
-                      {activeQualityLevel === -1
-                        ? `Auto${currentAutoHeight ? ` (${currentAutoHeight}p)` : ''}`
-                        : (hlsLevels.find(l => l.index === activeQualityLevel)?.name || 'Quality')}
-                    </button>
-                    {showQualityMenu && (
-                      <div
-                        onClick={(e) => e.stopPropagation()}
-                        style={{
-                          position: 'absolute',
-                          bottom: '100%',
-                          right: 0,
-                          marginBottom: '10px',
-                          background: 'rgba(18, 18, 22, 0.96)',
-                          border: '1px solid rgba(255,255,255,0.14)',
-                          borderRadius: '10px',
-                          padding: '6px',
-                          minWidth: '150px',
-                          zIndex: 200,
-                          display: 'flex',
-                          flexDirection: 'column',
-                          gap: '2px',
-                        }}
-                      >
-                        <button
-                          onClick={() => {
-                            if (hlsRef.current) hlsRef.current.currentLevel = -1;
-                            setActiveQualityLevel(-1);
-                            setShowQualityMenu(false);
-                          }}
-                          style={{
-                            textAlign: 'left',
-                            background: activeQualityLevel === -1 ? 'var(--accent-color, #ff0033)' : 'transparent',
-                            color: '#fff',
-                            border: 'none',
-                            borderRadius: '6px',
-                            padding: '6px 10px',
-                            fontSize: '0.84rem',
-                            cursor: 'pointer',
-                          }}
-                        >
-                          Auto {currentAutoHeight ? `(${currentAutoHeight}p)` : ''}
-                        </button>
-                        {hlsLevels.map((lvl) => (
-                          <button
-                            key={lvl.index}
-                            onClick={() => {
-                              if (hlsRef.current) hlsRef.current.currentLevel = lvl.index;
-                              setActiveQualityLevel(lvl.index);
-                              setShowQualityMenu(false);
-                            }}
-                            style={{
-                              textAlign: 'left',
-                              background: activeQualityLevel === lvl.index ? 'var(--accent-color, #ff0033)' : 'transparent',
-                              color: '#fff',
-                              border: 'none',
-                              borderRadius: '6px',
-                              padding: '6px 10px',
-                              fontSize: '0.84rem',
-                              cursor: 'pointer',
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              gap: '12px',
-                            }}
-                          >
-                            <span>{lvl.name}</span>
-                            {lvl.bitrate > 0 && (
-                              <span style={{ opacity: 0.65, fontSize: '0.74rem' }}>
-                                {(lvl.bitrate / 1_000_000).toFixed(1)} Mbps
-                              </span>
-                            )}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                {!cinema && viewingControl}
 
-                {/* Chapters Pill */}
-                {chapters.length > 0 && (() => {
-                  const activeChap = getActiveChapter(chapters, currentTime);
-                  return (
-                    <div style={{ position: 'relative', marginRight: '8px' }}>
-                      <button
-                        onClick={(e) => { e.stopPropagation(); setShowChapterMenu(prev => !prev); }}
-                        className="control-btn-netflix"
-                        style={{
-                          background: 'rgba(255,255,255,0.08)',
-                          border: '1px solid rgba(255,255,255,0.14)',
-                          borderRadius: '6px',
-                          padding: '4px 9px',
-                          fontSize: '0.78rem',
-                          maxWidth: '160px',
-                          overflow: 'hidden',
-                          textOverflow: 'ellipsis',
-                          whiteSpace: 'nowrap',
-                        }}
-                        title="Chapters"
-                      >
-                        {activeChap ? activeChap.title : `${chapters.length} Chapters`}
-                      </button>
-                      {showChapterMenu && (
-                        <div
-                          onClick={(e) => e.stopPropagation()}
-                          style={{
-                            position: 'absolute',
-                            bottom: '100%',
-                            right: 0,
-                            marginBottom: '10px',
-                            background: 'rgba(18, 18, 22, 0.96)',
-                            border: '1px solid rgba(255,255,255,0.14)',
-                            borderRadius: '10px',
-                            padding: '6px',
-                            minWidth: '220px',
-                            maxHeight: '260px',
-                            overflowY: 'auto',
-                            zIndex: 200,
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: '2px',
-                          }}
-                        >
-                          {chapters.map((ch) => (
-                            <button
-                              key={ch.id}
-                              onClick={() => {
-                                if (videoRef.current) {
-                                  videoRef.current.currentTime = ch.startTime;
-                                  setCurrentTime(ch.startTime);
-                                }
-                                setShowChapterMenu(false);
-                              }}
-                              style={{
-                                textAlign: 'left',
-                                background: activeChap?.id === ch.id ? 'var(--accent-color, #8b5cf6)' : 'transparent',
-                                color: '#fff',
-                                border: 'none',
-                                borderRadius: '6px',
-                                padding: '6px 10px',
-                                fontSize: '0.82rem',
-                                cursor: 'pointer',
-                                display: 'flex',
-                                justifyContent: 'space-between',
-                                gap: '10px',
-                              }}
-                            >
-                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{ch.title}</span>
-                              <span style={{ opacity: 0.7, fontSize: '0.75rem', flexShrink: 0 }}>{formatTime(ch.startTime)}</span>
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
+                {streamTools}
 
                 {/* Netflix-style Speed Icon Button & Popover */}
                 <div 
                   className="popover-wrapper"
                   style={{ position: 'relative' }}
-                  onMouseEnter={() => setShowSpeedMenu(true)}
-                  onMouseLeave={() => setShowSpeedMenu(false)}
+                  {...actions.menu('speed')}
                 >
                   <button 
                     className="control-btn-netflix control-btn-speed" 
-                    onClick={() => setShowSpeedMenu(prev => !prev)} 
+                    {...actions.trigger('speed')}
                     title={`Playback Speed (${playbackRate}x)`}
                   >
-                    <CircleGauge size={22} />
+                    {cinema ? <CinemaIcon name="speedometer" /> : <CircleGauge size={22} />}
                     {playbackRate !== 1 && (
                       <span className="netflix-speed-badge">{playbackRate}x</span>
                     )}
                   </button>
                   {showSpeedMenu && (
                     <SpeedPopover
+                      cinema={cinema}
                       playbackRate={playbackRate}
                       setPlaybackRate={setPlaybackRate}
                       videoRef={videoRef}
@@ -7580,7 +7487,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                 {(showFullscreen || hoveredSetting === 'showFullscreen') && (
                   <button 
                     className={`control-btn-fullscreen ${getHighlightClass('showFullscreen')}`} 
-                    onClick={toggleFullscreen} 
+                    {...actions.command('fullscreen')} onClick={toggleFullscreen}
                     title={isFullscreen || isPseudoFullscreen ? "Exit Fullscreen" : "Fullscreen"}
                     style={{
                       opacity: showFullscreenMode === 'enable' ? 1 : 0.5,
@@ -7588,7 +7495,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
                       cursor: 'pointer'
                     }}
                   >
-                    {isFullscreen || isPseudoFullscreen ? <Minimize size={22} /> : <Maximize size={22} />}
+                    {cinema ? <CinemaIcon name={isFullscreen || isPseudoFullscreen ? 'corners-in' : 'corners-out'} /> : isFullscreen || isPseudoFullscreen ? <Minimize size={22} /> : <Maximize size={22} />}
                   </button>
                 )}
               </div>
@@ -7617,7 +7524,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           />
 
           <div 
-            className="ui-settings-drawer-card" 
+            className="ui-settings-drawer-card" data-player-menu="settings"
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
             onPointerDown={(e) => e.stopPropagation()}
@@ -7628,10 +7535,11 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
             {/* The single, unified handle attached seamlessly to the card */}
             <button
               className="ui-settings-unified-handle"
+              onPointerEnter={actions.menu('settings').onPointerEnter}
               onClick={(e) => {
                 e.stopPropagation();
                 e.preventDefault();
-                setShowSettingsPanel(prev => !prev);
+                actions.trigger('settings').onClick(e);
                 if (showSettingsPanel) setIsSettingsExpanded(false);
               }}
               onDoubleClick={(e) => e.stopPropagation()}
@@ -7680,7 +7588,6 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
               {!isSettingsExpanded ? (
                 <>
                   {renderSettingsButton('ambianceLighting')}
-                  {renderSettingsButton('hdrToneMapping')}
                   {(settingsOrder || [
                     'hideUIOverlays', 'hideVideoName', 'showPlayButton', 'showTimeDisplay', 'showPlayBar', 'showVolumeControl',
                     'showFullscreen', 'disableAnimations', 'pauseOnFocusChange', 'allowUiSkipping', 'blockSeekingCompletely', 'autoSkipIntroOutro', 'lockModeActive'
@@ -7738,7 +7645,6 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
               ) : (
                 <>
                   {renderSettingsButton('ambianceLighting')}
-                  {renderSettingsButton('hdrToneMapping')}
                   {(settingsOrder || [
                     'hideUIOverlays', 'hideVideoName', 'showPlayButton', 'showTimeDisplay', 'showPlayBar', 'showVolumeControl',
                     'showFullscreen', 'disableAnimations', 'pauseOnFocusChange', 'allowUiSkipping', 'blockSeekingCompletely', 'autoSkipIntroOutro', 'lockModeActive'
@@ -10052,7 +9958,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           height: 26px;
           background: transparent;
         }
-        .volume-control-group-premium:hover .volume-slider-vertical-popover,
+
         .volume-control-group-premium.volume-open .volume-slider-vertical-popover {
           opacity: 1;
           pointer-events: auto;
@@ -10400,7 +10306,10 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
             setVlcContextMenuState({ visible: false, x: 0, y: 0 });
           }}
           onOpenFile={() => {}}
-          onOpenNetworkStream={() => {}}
+          onOpenNetworkStream={() => {
+            const url = window.prompt('Enter a stream, ZIP, torrent or magnet link');
+            if (url?.trim()) onNetworkSource?.(url.trim());
+          }}
           onAddToPlaylist={() => {}}
           playlist={videos}
           onSelectPlaylistItem={() => {}}
@@ -10490,8 +10399,6 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
             };
             triggerSwitchToast(`Aspect Ratio: ${labels[ratio] || ratio}`);
           }}
-          toneMappingMode={toneMappingMode}
-          onSetToneMappingMode={(m) => handleSetToneMapping(m as ToneMappingMode)}
           isAmbianceEnabled={isAmbianceEnabled}
           onToggleAmbiance={handleToggleAmbiance}
           ambianceBlur={ambianceBlur}
@@ -10616,40 +10523,7 @@ export const RemoteServerPlayer: React.FC<VideoPlayerProps> = ({
           userId={userId}
         />
       )}
-      {/* Companion Engine Setup & Diagnostics Modal */}
-      {showCompanionModal && (
-        <div 
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 9999,
-            backgroundColor: 'rgba(0, 0, 0, 0.85)',
-            backdropFilter: 'blur(10px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: '20px',
-            overflowY: 'auto'
-          }}
-          onClick={() => setShowCompanionModal(false)}
-        >
-          <div 
-            style={{
-              width: '100%',
-              maxWidth: '900px',
-              maxHeight: '90vh',
-              overflowY: 'auto',
-              borderRadius: '20px',
-              backgroundColor: '#0a0f1d',
-              border: '1px solid rgba(255, 255, 255, 0.15)',
-              boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.7)'
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <LocalServicePage onClose={() => setShowCompanionModal(false)} />
-          </div>
-        </div>
-      )}
+
     </div>
   );
 };

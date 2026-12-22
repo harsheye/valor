@@ -21,10 +21,10 @@ export const GeoAnalytics: React.FC<GeoAnalyticsProps> = ({ geoStats }) => {
       {/* Header with Mode Toggle */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: '1.1rem', color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+          <h2 style={{ margin: 0, fontSize: '1.1rem', color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
             Geographic Intelligence & Distribution
           </h2>
-          <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--text-3, #8F99AA)' }}>
+          <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--text-3)' }}>
             Real-time global distribution of streaming sessions and edge reverse proxy bandwidth.
           </p>
         </div>
@@ -32,10 +32,10 @@ export const GeoAnalytics: React.FC<GeoAnalyticsProps> = ({ geoStats }) => {
         {/* Visitors vs Bandwidth Toggle */}
         <div style={{
           display: 'flex',
-          background: 'var(--surface-2, #1B212A)',
+          background: 'var(--surface-2)',
           padding: '3px',
-          borderRadius: 'var(--radius-sm, 8px)',
-          border: '1px solid var(--border, #262D39)'
+          borderRadius: 'var(--radius-sm)',
+          border: '1px solid var(--border)'
         }}>
           <button
             onClick={() => setMetricMode('visitors')}
@@ -43,8 +43,8 @@ export const GeoAnalytics: React.FC<GeoAnalyticsProps> = ({ geoStats }) => {
               display: 'inline-flex',
               alignItems: 'center',
               gap: '6px',
-              background: metricMode === 'visitors' ? 'var(--accent, #8CA9EE)' : 'transparent',
-              color: metricMode === 'visitors' ? 'var(--on-accent, #0C1424)' : 'var(--text-2, #A9B2C0)',
+              background: metricMode === 'visitors' ? 'var(--accent)' : 'transparent',
+              color: metricMode === 'visitors' ? 'var(--on-accent)' : 'var(--text-2)',
               border: 'none',
               padding: '6px 14px',
               borderRadius: '6px',
@@ -62,8 +62,8 @@ export const GeoAnalytics: React.FC<GeoAnalyticsProps> = ({ geoStats }) => {
               display: 'inline-flex',
               alignItems: 'center',
               gap: '6px',
-              background: metricMode === 'bandwidth' ? 'var(--accent, #8CA9EE)' : 'transparent',
-              color: metricMode === 'bandwidth' ? 'var(--on-accent, #0C1424)' : 'var(--text-2, #A9B2C0)',
+              background: metricMode === 'bandwidth' ? 'var(--accent)' : 'transparent',
+              color: metricMode === 'bandwidth' ? 'var(--on-accent)' : 'var(--text-2)',
               border: 'none',
               padding: '6px 14px',
               borderRadius: '6px',
@@ -81,29 +81,21 @@ export const GeoAnalytics: React.FC<GeoAnalyticsProps> = ({ geoStats }) => {
       {/* Grid: Countries & Cities */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 360px), 1fr))',
         gap: '20px'
       }}>
         {/* Ranked Countries */}
-        <div style={{
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          padding: '18px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '12px'
-        }}>
+        <div className="va-panel" style={{padding: '18px', display: 'flex', flexDirection: 'column', gap: '12px'}}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <Globe size={18} color="var(--accent, #8CA9EE)" />
-            <h3 style={{ margin: 0, fontSize: '0.95rem', color: 'var(--text-1, #E4E8EE)' }}>
+            <Globe size={18} color="var(--accent)" />
+            <h3 style={{ margin: 0, fontSize: '0.95rem', color: 'var(--text-1)' }}>
               Top Origin Countries
             </h3>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             {countries.length === 0 ? (
-              <div style={{ textAlign: 'center', padding: '24px 0', color: 'var(--text-3, #8F99AA)', fontSize: '0.8rem' }}>
+              <div style={{ textAlign: 'center', padding: '24px 0', color: 'var(--text-3)', fontSize: '0.8rem' }}>
                 No external geographic origins recorded yet.
               </div>
             ) : (
@@ -115,14 +107,14 @@ export const GeoAnalytics: React.FC<GeoAnalyticsProps> = ({ geoStats }) => {
                 return (
                   <div key={c.code} style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.82rem' }}>
-                      <span style={{ fontWeight: 600, color: 'var(--text-1, #E4E8EE)' }}>
-                        <span style={{ color: 'var(--accent, #8CA9EE)', marginRight: '6px' }}>{c.code}</span>
+                      <span style={{ fontWeight: 600, color: 'var(--text-1)' }}>
+                        <span style={{ color: 'var(--accent)', marginRight: '6px' }}>{c.code}</span>
                         {c.country}
                       </span>
-                      <span style={{ color: 'var(--text-2, #A9B2C0)' }}>{formatted} ({c.sharePct}%)</span>
+                      <span style={{ color: 'var(--text-2)' }}>{formatted} ({c.sharePct}%)</span>
                     </div>
-                    <div style={{ height: '6px', background: 'var(--surface-3, #232B36)', borderRadius: '3px', overflow: 'hidden' }}>
-                      <div style={{ width: `${barPct}%`, height: '100%', background: 'var(--accent, #8CA9EE)' }} />
+                    <div style={{ height: '6px', background: 'var(--surface-3)', borderRadius: '3px', overflow: 'hidden' }}>
+                      <div style={{ width: `${barPct}%`, height: '100%', background: 'var(--accent)' }} />
                     </div>
                   </div>
                 );
@@ -132,25 +124,17 @@ export const GeoAnalytics: React.FC<GeoAnalyticsProps> = ({ geoStats }) => {
         </div>
 
         {/* Top Cities */}
-        <div style={{
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          padding: '18px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '12px'
-        }}>
+        <div className="va-panel" style={{padding: '18px', display: 'flex', flexDirection: 'column', gap: '12px'}}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <MapPin size={18} color="var(--success, #86CDA6)" />
-            <h3 style={{ margin: 0, fontSize: '0.95rem', color: 'var(--text-1, #E4E8EE)' }}>
+            <MapPin size={18} color="var(--success)" />
+            <h3 style={{ margin: 0, fontSize: '0.95rem', color: 'var(--text-1)' }}>
               Top Metropolitan Cities
             </h3>
           </div>
 
           <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
             {cities.length === 0 ? (
-              <div style={{ textAlign: 'center', padding: '24px 0', color: 'var(--text-3, #8F99AA)', fontSize: '0.8rem' }}>
+              <div style={{ textAlign: 'center', padding: '24px 0', color: 'var(--text-3)', fontSize: '0.8rem' }}>
                 No metropolitan city telemetry recorded yet.
               </div>
             ) : (
@@ -164,16 +148,16 @@ export const GeoAnalytics: React.FC<GeoAnalyticsProps> = ({ geoStats }) => {
                       alignItems: 'center',
                       justifyContent: 'space-between',
                       padding: '8px 12px',
-                      background: 'var(--surface-2, #1B212A)',
-                      borderRadius: 'var(--radius-sm, 6px)',
+                      background: 'var(--surface-2)',
+                      borderRadius: 'var(--radius-sm)',
                       fontSize: '0.82rem'
                     }}
                   >
                     <div style={{ display: 'flex', flexDirection: 'column' }}>
-                      <span style={{ fontWeight: 600, color: 'var(--text-1, #E4E8EE)' }}>{c.city}</span>
-                      <span style={{ fontSize: '0.72rem', color: 'var(--text-3, #8F99AA)' }}>{c.country}</span>
+                      <span style={{ fontWeight: 600, color: 'var(--text-1)' }}>{c.city}</span>
+                      <span style={{ fontSize: '0.72rem', color: 'var(--text-3)' }}>{c.country}</span>
                     </div>
-                    <span style={{ fontWeight: 600, color: 'var(--text-1, #E4E8EE)' }}>{formatted}</span>
+                    <span style={{ fontWeight: 600, color: 'var(--text-1)' }}>{formatted}</span>
                   </div>
                 );
               })

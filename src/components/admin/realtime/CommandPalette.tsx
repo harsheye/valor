@@ -1,3 +1,4 @@
+import { Dialog } from '../Controls';
 import React, { useState, useEffect, useRef } from 'react';
 import { 
   Search, 
@@ -78,6 +79,8 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     { id: 'tab-traffic', category: 'Navigation', label: 'Traffic Feed', sublabel: 'Live stream & requests', icon: <Layers size={16} />, action: () => onNavigateTab('traffic') },
     { id: 'tab-devices', category: 'Navigation', label: 'Visitors & Devices', sublabel: 'Device intelligence', icon: <Users size={16} />, action: () => onNavigateTab('devices') },
     { id: 'tab-sessions', category: 'Navigation', label: 'Open Sessions', sublabel: 'Live streams & message viewer', icon: <Radio size={16} />, action: () => onNavigateTab('sessions') },
+    { id:'tab-proxy', category:'Navigation', label:'Reverse proxy', sublabel:'Client IP and referral settings', icon:<Radio size={16}/>, action:()=>onNavigateTab('proxy') },
+    { id:'tab-reports', category:'Navigation', label:'Activity reports', sublabel:'Bandwidth, browsers and requests', icon:<Radio size={16}/>, action:()=>onNavigateTab('reports') },
     { id: 'tab-webhooks', category: 'Navigation', label: 'Webhooks & Outbound', sublabel: 'Deliveries, retries & endpoints', icon: <Radio size={16} />, action: () => onNavigateTab('webhooks') },
     { id: 'tab-thirdparty', category: 'Navigation', label: '3rd-Party APIs', sublabel: 'Trakt, TMDB, VLR.gg quotas', icon: <Globe size={16} />, action: () => onNavigateTab('thirdparty') },
     { id: 'tab-users', category: 'Navigation', label: 'Registered Accounts', sublabel: 'Profiles & roles', icon: <Shield size={16} />, action: () => onNavigateTab('users') },
@@ -89,11 +92,12 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     { id: 'tab-errors', category: 'Navigation', label: 'Error Tracking', sublabel: 'Grouped fingerprints', icon: <AlertTriangle size={16} />, action: () => onNavigateTab('errors') },
     { id: 'tab-infra', category: 'Navigation', label: 'Infrastructure Health', sublabel: 'Postgres & Redis metrics', icon: <Server size={16} />, action: () => onNavigateTab('infra') },
     { id: 'tab-audit', category: 'Navigation', label: 'Audit Log', sublabel: 'Admin actions history', icon: <Shield size={16} />, action: () => onNavigateTab('audit') },
+    { id: 'tab-embeds', category: 'Navigation', label: 'Embed providers', icon: <Film size={16} />, action: () => onNavigateTab('embeds') },
     { id: 'tab-system', category: 'Navigation', label: 'System & Retention', sublabel: 'Maintenance & data policy', icon: <Wrench size={16} />, action: () => onNavigateTab('system') },
 
     // Quick Actions
-    ...(onTriggerSeed ? [{ id: 'act-seed', category: 'Quick Actions', label: '⚡ Seed Realistic Demo Events', sublabel: 'Generate live event wave', icon: <Activity size={16} color="var(--accent, #8CA9EE)" />, action: onTriggerSeed }] : []),
-    ...(onSignOutEverywhere ? [{ id: 'act-signout', category: 'Quick Actions', label: 'Sign Out Everywhere', sublabel: 'Revoke all admin sessions', icon: <Lock size={16} color="var(--danger, #EC8F95)" />, action: onSignOutEverywhere }] : [])
+    ...(onTriggerSeed ? [{ id: 'act-seed', category: 'Quick Actions', label: '⚡ Seed Realistic Demo Events', sublabel: 'Generate live event wave', icon: <Activity size={16} color="var(--accent)" />, action: onTriggerSeed }] : []),
+    ...(onSignOutEverywhere ? [{ id: 'act-signout', category: 'Quick Actions', label: 'Sign Out Everywhere', sublabel: 'Revoke all admin sessions', icon: <Lock size={16} color="var(--danger)" />, action: onSignOutEverywhere }] : [])
   ];
 
   // Append recent devices and sessions matching query
@@ -150,34 +154,10 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
   if (!isOpen) return null;
 
   return (
-    <div
-      onClick={onClose}
-      style={{
-        position: 'fixed',
-        inset: 0,
-        backgroundColor: 'var(--scrim, rgba(15, 18, 23, 0.75))',
-        backdropFilter: 'blur(4px)',
-        zIndex: 2000,
-        display: 'flex',
-        alignItems: 'flex-start',
-        justifyContent: 'center',
-        paddingTop: '12vh'
-      }}
-    >
+    <Dialog label="Search workspace" onDismiss={onClose} backdropClose>
       <div
         onClick={e => e.stopPropagation()}
-        style={{
-          width: '580px',
-          maxWidth: '92vw',
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          boxShadow: '0 20px 48px rgba(0, 0, 0, 0.6)',
-          overflow: 'hidden',
-          display: 'flex',
-          flexDirection: 'column',
-          animation: 'fadeInRise 0.2s ease'
-        }}
+        className="va-panel va-flush" style={{width: '580px', maxWidth: '92vw', overflow: 'hidden', display: 'flex', flexDirection: 'column', animation: 'fadeInRise 0.2s ease'}}
       >
         {/* Search Input Bar */}
         <div style={{
@@ -185,11 +165,11 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           alignItems: 'center',
           gap: '10px',
           padding: '14px 18px',
-          borderBottom: '1px solid var(--border, #262D39)',
-          background: 'var(--surface-2, #1B212A)'
+          borderBottom: '1px solid var(--border)',
+          background: 'var(--surface-2)'
         }}>
-          <Search size={18} color="var(--accent, #8CA9EE)" />
-          <input
+          <Search size={18} color="var(--accent)" />
+          <input aria-label="Search tabs, devices, sessions, settings (or type a command)…"
             ref={inputRef}
             type="text"
             placeholder="Search tabs, devices, sessions, settings (or type a command)…"
@@ -204,18 +184,18 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
               background: 'transparent',
               border: 'none',
               outline: 'none',
-              color: 'var(--text-1, #E4E8EE)',
+              color: 'var(--text-1)',
               fontSize: '0.95rem',
               fontFamily: 'inherit'
             }}
           />
           <kbd style={{
-            background: 'var(--surface-3, #232B36)',
-            border: '1px solid var(--border, #262D39)',
+            background: 'var(--surface-3)',
+            border: '1px solid var(--border)',
             borderRadius: '4px',
             padding: '2px 6px',
             fontSize: '0.72rem',
-            color: 'var(--text-3, #8F99AA)'
+            color: 'var(--text-3)'
           }}>
             ESC
           </kbd>
@@ -224,7 +204,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         {/* Results List */}
         <div style={{ maxHeight: '360px', overflowY: 'auto', padding: '6px' }}>
           {filteredItems.length === 0 ? (
-            <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--text-3, #8F99AA)', fontSize: '0.84rem' }}>
+            <div style={{ padding: '24px 16px', textAlign: 'center', color: 'var(--text-3)', fontSize: '0.84rem' }}>
               No matching commands or entities found for "{query}"
             </div>
           ) : (
@@ -243,22 +223,22 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                     alignItems: 'center',
                     justifyContent: 'space-between',
                     padding: '9px 12px',
-                    borderRadius: 'var(--radius-sm, 6px)',
+                    borderRadius: 'var(--radius-sm)',
                     cursor: 'pointer',
-                    background: isSelected ? 'var(--accent-soft, rgba(140, 169, 238, 0.14))' : 'transparent',
-                    border: isSelected ? '1px solid var(--accent, #8CA9EE)' : '1px solid transparent'
+                    background: isSelected ? 'var(--accent-soft)' : 'transparent',
+                    border: isSelected ? '1px solid var(--accent)' : '1px solid transparent'
                   }}
                 >
                   <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                    <span style={{ color: isSelected ? 'var(--accent, #8CA9EE)' : 'var(--text-2, #A9B2C0)' }}>
+                    <span style={{ color: isSelected ? 'var(--accent)' : 'var(--text-2)' }}>
                       {item.icon}
                     </span>
                     <div style={{ display: 'flex', flexDirection: 'column' }}>
-                      <span style={{ fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-1, #E4E8EE)' }}>
+                      <span style={{ fontSize: '0.84rem', fontWeight: 600, color: 'var(--text-1)' }}>
                         {item.label}
                       </span>
                       {item.sublabel && (
-                        <span style={{ fontSize: '0.72rem', color: 'var(--text-3, #8F99AA)' }}>
+                        <span style={{ fontSize: '0.72rem', color: 'var(--text-3)' }}>
                           {item.sublabel}
                         </span>
                       )}
@@ -268,14 +248,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                     <span style={{
                       fontSize: '0.68rem',
-                      color: 'var(--text-3, #8F99AA)',
-                      background: 'var(--surface-3, #232B36)',
+                      color: 'var(--text-3)',
+                      background: 'var(--surface-3)',
                       padding: '2px 6px',
                       borderRadius: '4px'
                     }}>
                       {item.category}
                     </span>
-                    {isSelected && <ArrowRight size={14} color="var(--accent, #8CA9EE)" />}
+                    {isSelected && <ArrowRight size={14} color="var(--accent)" />}
                   </div>
                 </div>
               );
@@ -286,13 +266,13 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
         {/* Footer shortcuts */}
         <div style={{
           padding: '8px 16px',
-          background: 'var(--surface-2, #1B212A)',
-          borderTop: '1px solid var(--border, #262D39)',
+          background: 'var(--surface-2)',
+          borderTop: '1px solid var(--border)',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
           fontSize: '0.72rem',
-          color: 'var(--text-3, #8F99AA)'
+          color: 'var(--text-3)'
         }}>
           <div style={{ display: 'flex', gap: '12px' }}>
             <span><kbd>↑↓</kbd> to navigate</span>
@@ -302,6 +282,6 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
           <span>Valor Command Palette</span>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 };

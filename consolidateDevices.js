@@ -8,7 +8,11 @@ export function getCanonicalDeviceId(ip) {
 }
 
 export async function consolidateDevices(options = {}) {
-  const pgConnectionString = options.pgConnectionString || 'postgresql://valor_user:ValorPass2026!@localhost:5432/valor';
+  // IP consolidation destroys distinct browser identities. Only allow explicitly offline legacy copies.
+  if (!options.legacyOfflineCopy || !options.sqliteDbPath || !options.pgConnectionString) {
+    throw new Error('IP-only consolidation is retired for live data. No records changed.');
+  }
+  const pgConnectionString = options.pgConnectionString;
   const sqliteDbPath = options.sqliteDbPath || './.valor_data/valor.db';
 
   let pool = null;

@@ -1,3 +1,5 @@
+import { isOledSpecial, playerForTheme } from '../utils/playerTheme';
+import { PlayerActions } from '../components/settings/PlayerActions';
 import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { 
   SettingsNav, 
@@ -19,14 +21,12 @@ import {
   DEFAULT_HUD_ORDER,
 } from '../components/settings';
 import { 
-  User, Plus, RefreshCw, Copy, Check, RotateCcw, 
+  User, Plus, RefreshCw, Check, RotateCcw,
   RotateCcw as RestoreIcon, ChevronRight, ArrowLeft, Radio,
   Clock, Captions, Volume2, LayoutGrid, Monitor, Cloud, Download, Upload, Trash2, ShieldAlert,
   Wifi, Cpu, Gauge, Smartphone, HardDrive, ShieldCheck, Zap
 } from 'lucide-react';
 import { PlayerLoader } from '../components/player/PlayerLoader';
-import { sidecarService } from '../services/remote/sidecarService';
-import { featureFlagService } from '../services/featureFlags';
 import { 
   getEffectiveCacheConfig, 
   getNetworkProfile, 
@@ -49,11 +49,18 @@ import {
 
 export const THEME_OPTIONS = [
   { id: 'auto', name: 'Auto (system)', desc: 'Follows OS mode', bg: '#0F1217', surface: '#1B212A', text: '#E4E8EE', dot: '#8CA9EE' },
-  { id: 'midnight-slate', name: 'Midnight Slate', desc: 'Cool, quiet dark (default)', bg: '#0F1217', surface: '#1B212A', text: '#E4E8EE', dot: '#8CA9EE' },
+  { id: 'valor-purple', name: 'Valor Purple', desc: 'Desktop default purple', bg: '#0F0F11', surface: '#16161A', text: '#F4F4F6', dot: '#A855F7' },
+  { id: 'cnx', name: 'CnX Amber', desc: 'Warm obsidian & amber', bg: '#120F0C', surface: '#1A1613', text: '#F2EDE8', dot: '#EB8C34' },
+  { id: 'cloudflare-docs', name: 'Cloudflare Blue', desc: 'Slate & electric blue', bg: '#0D1117', surface: '#11161E', text: '#F0F6FC', dot: '#2F81F7' },
+  { id: 'oled-black', name: 'OLED Special', desc: 'Pure black & Netflix red', bg: '#000000', surface: '#08080A', text: '#F4F4F6', dot: '#E50914' },
+  { id: 'github-midnight', name: 'GitHub Midnight', desc: 'Deep midnight blue', bg: '#0D1117', surface: '#161B22', text: '#F0F6FC', dot: '#1F6FEB' },
+  { id: 'cyber-crimson', name: 'Cyber Crimson', desc: 'Dark violet & rose', bg: '#0C0A0F', surface: '#16121C', text: '#F4F1F6', dot: '#F43F5E' },
+  { id: 'emerald-studio', name: 'Emerald Studio', desc: 'Forest & emerald green', bg: '#0B110E', surface: '#121B17', text: '#EAF2EE', dot: '#10B981' },
+  { id: 'midnight-slate', name: 'Midnight Slate', desc: 'Cool, quiet dark', bg: '#0F1217', surface: '#1B212A', text: '#E4E8EE', dot: '#8CA9EE' },
   { id: 'ember-night', name: 'Ember Night', desc: 'Warm, low-blue amber', bg: '#14110F', surface: '#231E1A', text: '#EBE3D8', dot: '#E5A86D' },
   { id: 'forest-mist', name: 'Forest Mist', desc: 'Muted green-grey sage', bg: '#0E1412', surface: '#1A2420', text: '#E0E9E4', dot: '#7CC3A1' },
   { id: 'valor-crimson', name: 'Valor Crimson', desc: 'Softened red brand', bg: '#131114', surface: '#221E24', text: '#E9E4E9', dot: '#E57C86' },
-  { id: 'black-ops', name: 'Black-Ops (OLED Black)', desc: 'Pure #000000 OLED black', bg: '#000000', surface: '#000000', text: '#f2f2f2', dot: '#e53950' },
+  { id: 'black-ops', name: 'Black-Ops (OLED)', desc: 'Pure #000000 & crimson', bg: '#000000', surface: '#000000', text: '#f2f2f2', dot: '#e50914' },
   { id: 'soft-paper', name: 'Soft Paper', desc: 'Warm light paper cream', bg: '#ECE7DD', surface: '#FAF7F0', text: '#25221D', dot: '#3A5CB0' },
   { id: 'dark', name: 'Valor Cyber Dark', desc: 'Modern canvas & coral', bg: '#0B0C10', surface: '#1B1E26', text: '#F2F4F8', dot: '#FF6B7A' },
   { id: 'light', name: 'Studio Light', desc: 'Crisp white & crimson', bg: '#FFFFFF', surface: '#ECEEF3', text: '#12141A', dot: '#C4263A' },
@@ -142,6 +149,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   videos,
   setVideos,
 }) => {
+  const oled = isOledSpecial(settings.theme);
   const resolveSectionId = (tab?: string): SettingsSectionId => {
     switch (tab) {
       case 'subtitle':
@@ -169,9 +177,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       case 'network':
       case 'network-cache':
         return 'network-cache';
-      case 'companion':
-      case 'local-engine':
-        return featureFlagService.isFeatureEnabled('localEngine') ? 'local-engine' : 'general';
       case 'general':
       default:
         return 'general';
@@ -190,19 +195,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [showSavedToast, setShowSavedToast] = useState<boolean>(false);
   const [toastMessage, setToastMessage] = useState<string>('Saved');
 
-  // Sidecar / Local engine state
-  const [sidecarStatus, setSidecarStatus] = useState<string>('Offline');
-  const [checkingSidecar, setCheckingSidecar] = useState<boolean>(false);
-  const [copiedCli, setCopiedCli] = useState<boolean>(false);
-  const [showInstallGuideModal, setShowInstallGuideModal] = useState<boolean>(false);
-
   // Trakt device code info
   const [deviceCodeInfo, setDeviceCodeInfo] = useState<{ user_code: string; verification_url: string } | null>(null);
 
-  // System Update state (watches branch production)
+  // System Update state (watches branch extension)
   const [updateStatus, setUpdateStatus] = useState<any>(null);
   const [checkingUpdate, setCheckingUpdate] = useState<boolean>(false);
-  const [applyingUpdate, setApplyingUpdate] = useState<boolean>(false);
+
 
   const fetchUpdateStatus = useCallback(async () => {
     try {
@@ -270,7 +269,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         const data = await res.json();
         setUpdateStatus(data);
         if (data.updateAvailable) {
-          triggerAutosaveToast('New patch available on branch production!');
+          triggerAutosaveToast('New patch available on branch extension!');
         } else {
           triggerAutosaveToast('System is up to date.');
         }
@@ -281,25 +280,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       triggerAutosaveToast('Update check failed');
     } finally {
       setCheckingUpdate(false);
-    }
-  };
-
-  const handleApplyUpdate = async () => {
-    setApplyingUpdate(true);
-    try {
-      triggerAutosaveToast('Applying patch and restarting...');
-      const res = await fetch('/api/system/update/apply', { method: 'POST' });
-      if (res.ok) {
-        const data = await res.json();
-        setUpdateStatus(data);
-        triggerAutosaveToast('Patch applied! Restarting instance...');
-      } else {
-        triggerAutosaveToast('Failed to apply update');
-      }
-    } catch {
-      triggerAutosaveToast('Error applying update');
-    } finally {
-      setApplyingUpdate(false);
     }
   };
 
@@ -401,25 +381,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     reader.readAsText(file);
   }, [settings, setSettings, saveSettingsToStorage, setVideos, triggerAutosaveToast]);
 
-  // Subscribe to Sidecar health
-  useEffect(() => {
-    const unsub = sidecarService.subscribe((status) => {
-      setSidecarStatus(status.isAvailable ? 'Operational' : 'Offline');
-    });
-    sidecarService.checkHealth().then((ok) => {
-      setSidecarStatus(ok ? 'Operational' : 'Offline');
-    });
-    return () => unsub();
-  }, []);
-
-  const handleCheckSidecarStatus = async () => {
-    setCheckingSidecar(true);
-    const ok = await sidecarService.checkHealth();
-    setSidecarStatus(ok ? 'Operational' : 'Offline');
-    setCheckingSidecar(false);
-    triggerAutosaveToast(ok ? 'Local engine operational' : 'Local engine offline');
-  };
-
   // Trakt Handlers
   const handleConnectTrakt = async () => {
     try {
@@ -489,13 +450,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const handleResetAll = () => {
     const defaultSettings = {
       ...settings,
-      theme: 'midnight-slate',
+      theme: 'oled-black',
       autoSkipIntroOutro: true,
       autoSkipSexScenes: true,
       hideUIOverlays: false,
       hideVideoName: false,
       showPlayButton: true,
       showTimeDisplay: true,
+      playerType: 'netflix',
       showPlayBar: true,
       showVolumeControl: true,
       showFullscreen: true,
@@ -532,6 +494,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         customTextColor: '#ffffff',
         customBgColor: 'transparent',
       },
+      actionModes: {},
       settingsOrder: DEFAULT_HUD_ORDER,
       spinnerPreset: 'fire-circle',
       customLoaderType: 'default',
@@ -539,7 +502,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     };
     setSettings(defaultSettings);
     saveSettingsToStorage(defaultSettings);
-    document.documentElement.setAttribute('data-theme', 'midnight-slate');
+    try { localStorage.setItem(`valor_active_theme_${settings.userId || 'local'}`, 'oled-black'); } catch {}
+    document.documentElement.setAttribute('data-theme', 'oled-black');
     triggerAutosaveToast('All settings reset to defaults');
   };
 
@@ -767,6 +731,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
                     <div className="settings-anchor-chips">
                       {[
+                        { id: 'card-appearance', label: 'Colors' },
                         { id: 'card-comfort', label: 'Comfort' },
                         { id: 'card-language', label: 'Language' },
                         { id: 'card-history', label: 'History' },
@@ -785,6 +750,65 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         </button>
                       ))}
                     </div>
+                  </div>
+                )}
+
+                {/* 1.0 Appearance & Colors Card */}
+                {matchesSearch('appearance', 'theme', 'color', 'accent', 'skin', 'palette') && (
+                  <div id="card-appearance">
+                    <SettingsCard
+                      title="Appearance & Colors"
+                      description="Theme skin and accent color synced with Valor."
+                    >
+                      <SettingRow
+                        title="Theme skin"
+                        description="Choose a color palette"
+                        control={
+                          <Select
+                            aria-label="Theme skin"
+                            value={settings.theme || 'oled-black'}
+                            options={THEME_OPTIONS.map(({ id, name }) => ({ value: id, label: name }))}
+                            onChange={theme => updateSetting('theme', theme)}
+                          />
+                        }
+                      />
+
+                      {oled ? (
+                        <SettingRow title="Accent color" description="OLED Special uses Netflix red."
+                          control={<span style={{ color: '#ff5260' }}>#E50914</span>} />
+                      ) : (
+                      <SettingRow
+                        title="Accent color"
+                        description="Override highlight & button color across the player"
+                        control={
+                          <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                            <ColorField
+                              value={settings.accentColor || '#a855f7'}
+                              onChange={(hex) => {
+                                updateSetting('accentColor', hex);
+                                try { localStorage.setItem('valor_active_accent', hex); } catch {}
+                                window.dispatchEvent(new CustomEvent('valor-theme-changed'));
+                              }}
+                              aria-label="Custom accent color"
+                            />
+                            {settings.accentColor && (
+                              <button
+                                type="button"
+                                className="settings-anchor-chip"
+                                onClick={() => {
+                                  updateSetting('accentColor', '');
+                                  try { localStorage.removeItem('valor_active_accent'); } catch {}
+                                  window.dispatchEvent(new CustomEvent('valor-theme-changed'));
+                                }}
+                              >
+                                Reset
+                              </button>
+                            )}
+                          </div>
+                        }
+                      />
+                      )}
+                    </SettingsCard>
                   </div>
                 )}
 
@@ -1256,29 +1280,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 {matchesSearch('updates', 'update', 'patches', 'patch', 'production', 'github', 'version') && (
                   <div id="card-updates">
                     <SettingsCard
-                      title="System Auto-Updates"
-                      description="Monitors GitHub for the latest patches on branch production and updates the running instance automatically."
+                      title="Player version"
+                      description="Check the extension branch for player updates. Development updates are merged separately to preserve the admin dashboard."
                     >
-                      <SettingRow
-                        title="Automatic background updates"
-                        description="Continuously check GitHub for new production patches every 5 minutes and auto-update."
-                        control={
-                          <Switch
-                            checked={settings.autoUpdateEnabled !== false}
-                            onChange={(v) => {
-                              updateSetting('autoUpdateEnabled', v);
-                            }}
-                            aria-label="Automatic background updates"
-                          />
-                        }
-                      />
-
                       <SettingRow
                         title="Branch & Version"
                         description={
                           updateStatus
-                            ? `Tracking origin/${updateStatus.branch || 'production'} (Commit: ${updateStatus.currentCommitShort || 'unknown'})`
-                            : 'Tracking origin/production'
+                            ? `Tracking origin/${updateStatus.branch || 'extension'} (Commit: ${updateStatus.currentCommitShort || 'unknown'})`
+                            : 'Tracking origin/extension'
                         }
                         control={
                           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
@@ -1286,7 +1296,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                               type="button"
                               className="settings-card-btn"
                               onClick={handleCheckUpdate}
-                              disabled={checkingUpdate || applyingUpdate}
+                              disabled={checkingUpdate}
                               style={{
                                 display: 'inline-flex',
                                 alignItems: 'center',
@@ -1303,29 +1313,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                               <RefreshCw size={13} className={checkingUpdate ? 'spin-anim' : ''} />
                               {checkingUpdate ? 'Checking GitHub...' : 'Check for patches'}
                             </button>
-                            {updateStatus?.updateAvailable && (
-                              <button
-                                type="button"
-                                className="settings-card-btn"
-                                onClick={handleApplyUpdate}
-                                disabled={applyingUpdate}
-                                style={{
-                                  display: 'inline-flex',
-                                  alignItems: 'center',
-                                  gap: '6px',
-                                  padding: '6px 12px',
-                                  borderRadius: '6px',
-                                  background: '#e53950',
-                                  border: 'none',
-                                  color: '#fff',
-                                  fontWeight: 600,
-                                  cursor: 'pointer',
-                                  fontSize: '13px'
-                                }}
-                              >
-                                {applyingUpdate ? 'Updating...' : 'Update & Restart'}
-                              </button>
-                            )}
                           </div>
                         }
                       />
@@ -1340,7 +1327,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             </div>
                           ) : (
                             <div style={{ color: '#4ade80', marginTop: '4px' }}>
-                              ✓ Running instance is up to date with branch production
+                              ✓ Running instance is up to date with branch extension
                             </div>
                           )}
                         </div>
@@ -1745,11 +1732,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             )}
 
             {/* ─── 5. PLAYER CONTROLS (FORMERLY GRID OVERLAY) ─── */}
-            {(isSearching ? matchesSearch('player controls', 'grid overlay', 'hud', 'pinned', 'ordering', 'reorder') : activeSection === 'player-controls') && (
+            {(isSearching ? matchesSearch('player controls', 'player type', 'type 1', 'type 2', 'netflix', 'classic', 'hover', 'click', 'player actions', 'grid overlay', 'hud', 'pinned', 'ordering', 'reorder') : activeSection === 'player-controls') && (
               <SettingsCard
                 title="Player controls"
                 description="HUD overlay layout, pinned shortcuts, and control ordering"
               >
+                <SettingRow
+                  title="Player type"
+                  description={oled ? 'OLED Special uses Type 2. Choose another theme to change player type.' : 'Select the controls used during playback.'}
+                  control={
+                    <Segmented
+                      aria-label="Player type"
+                      disabled={oled}
+                      value={playerForTheme(settings.theme, settings.playerType)}
+                      onChange={value => !oled && updateSetting('playerType', value)}
+                      options={[
+                        { value: 'netflix', label: 'Type 1 · Netflix' },
+                        { value: 'classic', label: 'Type 2 · Classic' },
+                      ]}
+                    />
+                  }
+                />
+                <PlayerActions value={settings.actionModes} onChange={value => updateSetting('actionModes', value)} />
                 <HudPreview
                   order={settings.settingsOrder || DEFAULT_HUD_ORDER}
                   onOrderChange={(newOrder) => {
@@ -2711,112 +2715,6 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </SettingsCard>
             )}
 
-            {/* ─── 9. LOCAL ENGINE SECTION ─── */}
-            {featureFlagService.isFeatureEnabled('localEngine') && (isSearching ? matchesSearch('local engine', 'sidecar', 'service', 'port', 'cache', 'cli', 'command') : activeSection === 'local-engine') && (
-              <SettingsCard
-                title="Local engine"
-                description="High-speed companion service for local demuxing, cache blocks, and hardware acceleration"
-                badge={
-                  <span className="service-status-pill">
-                    {sidecarStatus}
-                  </span>
-                }
-                headerAction={
-                  <button
-                    type="button"
-                    onClick={handleCheckSidecarStatus}
-                    disabled={checkingSidecar}
-                    className="settings-btn-secondary"
-                    style={{ padding: '4px 10px', fontSize: '0.75rem' }}
-                  >
-                    <RefreshCw size={12} className={checkingSidecar ? 'animate-spin' : ''} />
-                    <span>{checkingSidecar ? 'Checking...' : 'Check status'}</span>
-                  </button>
-                }
-              >
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    padding: 'var(--space-3) var(--space-4)',
-                    background: 'var(--surface-2)',
-                    borderRadius: 'var(--radius-sm)',
-                    border: '1px solid var(--border)',
-                  }}
-                >
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '2px' }}>
-                    <span style={{ fontSize: '0.875rem', fontWeight: 600, color: 'var(--text-1)' }}>
-                      Local background service
-                    </span>
-                    <span style={{ fontSize: '0.775rem', color: 'var(--text-3)' }}>
-                      Port 45454 · 2 MB cache blocks
-                    </span>
-                  </div>
-
-                  <span className="service-status-pill">
-                    {sidecarStatus}
-                  </span>
-                </div>
-
-                <SettingRow
-                  title="CLI startup command"
-                  description="Run this command in terminal to launch or install the local engine"
-                  control={
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 'var(--space-2)' }}>
-                      <code
-                        style={{
-                          padding: '6px 12px',
-                          background: 'var(--surface-3)',
-                          border: '1px solid var(--border)',
-                          borderRadius: 'var(--radius-sm)',
-                          fontSize: '0.8rem',
-                          fontFamily: 'monospace',
-                          color: 'var(--text-1)',
-                          userSelect: 'all',
-                        }}
-                      >
-                        npx valor-service
-                      </code>
-                      <button
-                        type="button"
-                        aria-label="Copy CLI command"
-                        className="settings-btn-secondary"
-                        style={{ padding: '6px 10px' }}
-                        onClick={() => {
-                          navigator.clipboard.writeText('npx valor-service');
-                          setCopiedCli(true);
-                          setTimeout(() => setCopiedCli(false), 2000);
-                          triggerAutosaveToast('Command copied');
-                        }}
-                      >
-                        {copiedCli ? <Check size={14} /> : <Copy size={14} />}
-                        <span>{copiedCli ? 'Copied' : 'Copy'}</span>
-                      </button>
-                    </div>
-                  }
-                />
-
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 'var(--space-2)', marginTop: 'var(--space-2)' }}>
-                  <button
-                    type="button"
-                    onClick={handleCheckSidecarStatus}
-                    className="settings-btn-secondary"
-                  >
-                    <RefreshCw size={14} />
-                    <span>Check status</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setShowInstallGuideModal(true)}
-                    className="settings-btn-primary"
-                  >
-                    <span>Install guide</span>
-                  </button>
-                </div>
-              </SettingsCard>
-            )}
-
             {/* ─── 10. CACHE & NETWORK SECTION ─── */}
             {(isSearching ? matchesSearch('cache', 'network', 'wifi', 'ethernet', 'mobile data', 'cellular', 'metered', 'ram', 'cpu', 'buffer', 'device') : activeSection === 'network-cache') && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-4)' }}>
@@ -3219,87 +3117,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         onDismiss={() => setShowSavedToast(false)}
       />
 
-      {/* Local Engine Install Guide Modal */}
-      {showInstallGuideModal && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          style={{
-            position: 'fixed',
-            inset: 0,
-            background: 'var(--scrim)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            zIndex: 1000,
-            padding: 'var(--space-4)',
-          }}
-          onClick={() => setShowInstallGuideModal(false)}
-        >
-          <div
-            style={{
-              background: 'var(--surface-1)',
-              border: '1px solid var(--border)',
-              borderRadius: 'var(--radius-md)',
-              padding: 'var(--space-6)',
-              maxWidth: '520px',
-              width: '100%',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 'var(--space-4)',
-              boxShadow: '0 12px 36px rgba(0,0,0,0.6)',
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <h3 style={{ margin: 0, fontSize: '1.2rem', fontWeight: 700, color: 'var(--text-1)' }}>
-              Local engine install guide
-            </h3>
-            <p style={{ margin: 0, fontSize: '0.85rem', color: 'var(--text-2)', lineHeight: '1.5' }}>
-              The Valor Local Engine runs locally on port 45454 to deliver seamless 2 MB caching, direct media decoding, and high-performance playback.
-            </p>
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
-              <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-1)' }}>
-                1. Run in PowerShell or Terminal
-              </span>
-              <pre
-                style={{
-                  padding: 'var(--space-3)',
-                  background: 'var(--surface-2)',
-                  borderRadius: 'var(--radius-sm)',
-                  border: '1px solid var(--border)',
-                  fontSize: '0.8rem',
-                  fontFamily: 'monospace',
-                  color: 'var(--text-1)',
-                  margin: 0,
-                  overflowX: 'auto',
-                }}
-              >
-                npx valor-service
-              </pre>
-            </div>
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 'var(--space-2)' }}>
-              <span style={{ fontSize: '0.8rem', fontWeight: 600, color: 'var(--text-1)' }}>
-                2. Verify connection
-              </span>
-              <p style={{ margin: 0, fontSize: '0.8rem', color: 'var(--text-3)' }}>
-                Once running, click &ldquo;Check status&rdquo; to confirm the status turns Operational.
-              </p>
-            </div>
-
-            <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: 'var(--space-2)' }}>
-              <button
-                type="button"
-                className="settings-btn-primary"
-                onClick={() => setShowInstallGuideModal(false)}
-              >
-                Done
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

@@ -4494,3 +4494,68 @@ a:hover {
 
 
 
+
+/* OLED Special */
+:root[data-theme="oled-black"] {
+  --surface-1: #101010;
+  --surface-2: #181818;
+  --surface-3: #262626;
+  --border: #303030;
+  --text-1: #fff;
+  --text-2: #bcbcbc;
+  --streaming-accent: #e50914;
+}
+[data-theme="oled-black"] :is(.btn-primary, .btn-theme-primary, .settings-btn-primary, .settings-segmented-item.active, .settings-icon-toggle.active-blue) {
+  background: #e50914;
+  color: #fff;
+  border-color: transparent;
+  border-radius: 4px;
+  font-weight: 600;
+  box-shadow: none;
+}
+[data-theme="oled-black"] :is(.btn-primary, .btn-theme-primary, .settings-btn-primary):hover { background: #c11119; }
+[data-theme="oled-black"] :is(.btn-secondary, .btn-theme-secondary, .btn-theme-outline, .settings-card, .settings-select, .settings-btn-secondary, .settings-segmented, .settings-segmented-item, .settings-card-btn, .settings-nav-item, .sidebar-menu-item, .sidebar-history-item, .mobile-settings-row-btn) {
+  border-radius: 4px;
+  box-shadow: none;
+}
+[data-theme="oled-black"] :is(.settings-select, .settings-segmented, .settings-btn-secondary, .settings-card-btn) {
+  background-color: #222;
+  color: white;
+  border-color: #555;
+}
+[data-theme="oled-black"] :is(.settings-nav-item, .sidebar-menu-item, .sidebar-history-item, .mobile-settings-row-btn, .setting-row):hover {
+  background: #202020;
+  color: white;
+}
+[data-theme="oled-black"] :is(.settings-nav-item, .sidebar-menu-item, .streaming-nav-item).active {
+  background: #181818;
+  box-shadow: inset 3px 0 #e50914;
+  color: white;
+}
+[data-theme="oled-black"] :is(.settings-switch, .custom-toggle-switch) {
+  background: #414141;
+  box-shadow: none;
+}
+[data-theme="oled-black"] :is(.settings-switch.checked, .custom-toggle-switch.active) { background: #e50914; }
+[data-theme="oled-black"] :is(.settings-switch-thumb, .custom-toggle-knob) { background: white; box-shadow: none; }
+[data-theme="oled-black"] .settings-segmented-item:disabled { cursor: not-allowed; }
+[data-theme="oled-black"] .settings-segmented-item.active:disabled { opacity: 1; }
+[data-theme="oled-black"] :is(.history-btn-resume, .history-resume-btn, .history-btn-play, .history-filter-pills [aria-selected="true"]) {
+  background: #e50914;
+  color: white;
+  border: 0;
+  border-radius: 4px;
+  box-shadow: none;
+}
+[data-theme="oled-black"] :is(.history-item-row, .theme-list-item) {
+  background: #141414;
+  border-radius: 4px;
+  border-color: transparent;
+}
+[data-theme="oled-black"] :is(.history-item-row, .theme-list-item):hover { background: #262626; }
+[data-theme="oled-black"] .player-container .settings-icon-toggle:is(.active, .active-blue) {
+  background: #e50914;
+  color: white;
+  border-color: #e50914;
+  box-shadow: none;
+}

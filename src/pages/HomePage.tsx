@@ -1,6 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { 
-  UploadCloud, Play, Sparkles, Film, Loader2, 
+  Archive, UploadCloud, Play, Sparkles, Film, Loader2,
   ExternalLink, Clock, Radio, CheckCircle2, CheckCircle, RotateCcw, Shield, Zap,
   HardDrive, Server, Globe
 } from 'lucide-react';
@@ -20,6 +20,7 @@ interface HomePageProps {
   handleHistoryVideoSelect: (e: React.ChangeEvent<HTMLInputElement>) => void;
   videoUrl: string;
   setVideoUrl: (url: string) => void;
+  onCollections: () => void;
   handleUrlSubmit: (e: React.FormEvent) => void;
   handlePlayVideo: (video: VideoItem) => void;
   isInstantlyPlayable: (video: VideoItem) => boolean;
@@ -45,6 +46,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   handleHistoryVideoSelect,
   videoUrl,
   setVideoUrl,
+  onCollections,
   handleUrlSubmit,
   handlePlayVideo,
   isInstantlyPlayable,
@@ -78,7 +80,7 @@ export const HomePage: React.FC<HomePageProps> = ({
   useEffect(() => {
     const processPastedText = (text: string) => {
       const trimmed = text.trim().replace(/^["']|["']$/g, '');
-      const isUrl = trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('www.');
+      const isUrl = trimmed.startsWith('magnet:?') || trimmed.startsWith('http://') || trimmed.startsWith('https://') || trimmed.startsWith('www.');
       const isPath = /^[a-zA-Z]:[/\\]/.test(trimmed) || trimmed.startsWith('/');
       
       if (isUrl || isPath) {
@@ -467,7 +469,7 @@ export const HomePage: React.FC<HomePageProps> = ({
             type="file" 
             ref={fileInputRef} 
             style={{ display: 'none' }} 
-            accept="video/*" 
+            accept="video/*,.torrent"
             multiple
             onChange={handleFileSelect}
           />
@@ -564,7 +566,7 @@ export const HomePage: React.FC<HomePageProps> = ({
             <div className="url-form-row" style={{ display: 'flex', gap: '10px' }}>
               <input 
                 type="text" 
-                placeholder="Enter Stream URL (HLS / m3u8 / MP4)…" 
+                placeholder="Stream URL, ZIP, torrent or magnet…"
                 value={videoUrl}
                 onChange={(e) => setVideoUrl(e.target.value)}
                 disabled={isProcessing}
@@ -615,6 +617,7 @@ export const HomePage: React.FC<HomePageProps> = ({
                 )}
               </button>
             </div>
+            <button className="collection-open" type="button" onClick={onCollections}><Archive size={16}/> Open ZIPs or torrent file</button>
           </form>
         </div>
       </div>

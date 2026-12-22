@@ -98,6 +98,7 @@ export function getMediaStorageKeys(media: MediaIdentifier): { primaryKey: strin
     title = media.title || '';
   }
 
+  if (id.startsWith('collection-')) { const primaryKey = STORAGE_PREFIX+'id_'+id; return {primaryKey, allKeys:[primaryKey]}; }
   // 1. Direct local file path
   if (localFilePath) {
     keys.push(`${STORAGE_PREFIX}path_${encodeURIComponent(localFilePath)}`);

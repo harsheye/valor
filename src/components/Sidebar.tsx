@@ -1,10 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { Home, History, Film, PlayCircle, Zap, Settings, Play, X, Palette, Check } from 'lucide-react';
+import { ExternalLink, Home, History, Film, PlayCircle, Settings, Play, X, Palette, Check } from 'lucide-react';
 import { ValorVIcon } from './ui/ValorVIcon';
 import { getVideoSourceType, type VideoItem } from '../types/media';
 import { classifyVideoTitle } from '../utils/libraryClassifier';
 import { smartTitleCase } from '../utils/libraryViewModel';
-import { sidecarService } from '../services/remote/sidecarService';
 import { featureFlagService } from '../services/featureFlags';
 import './streaming/streaming.css';
 
@@ -20,11 +19,12 @@ interface SidebarProps {
 }
 
 const QUICK_THEMES = [
-  { id: 'midnight-slate', name: 'Midnight Slate', desc: 'Cool dark slate (default)', bg: '#0F1217', dot: '#8CA9EE' },
+  { id: 'oled-black', name: 'OLED Special', bg: '#000000', desc: 'Pure black & Netflix red (default)', dot: '#E50914' },
+  { id: 'midnight-slate', name: 'Midnight Slate', desc: 'Cool dark slate', bg: '#0F1217', dot: '#8CA9EE' },
   { id: 'ember-night', name: 'Ember Night', desc: 'Warm amber charcoal', bg: '#14110F', dot: '#E5A86D' },
   { id: 'forest-mist', name: 'Forest Mist', desc: 'Muted sage green', bg: '#0E1412', dot: '#7CC3A1' },
   { id: 'valor-crimson', name: 'Valor Crimson', desc: 'Softened red brand', bg: '#131114', dot: '#E57C86' },
-  { id: 'black-ops', name: 'Black-Ops OLED', desc: 'True-black OLED (#000000)', bg: '#000000', dot: '#e53950' },
+  { id: 'black-ops', name: 'Black-Ops OLED', desc: 'True-black OLED (#000000)', bg: '#000000', dot: '#e50914' },
   { id: 'soft-paper', name: 'Soft Paper', desc: 'Warm light paper', bg: '#ECE7DD', dot: '#3A5CB0' },
   { id: 'dark', name: 'Valor Cyber Dark', desc: 'Modern canvas & coral', bg: '#0B0C10', dot: '#FF6B7A' },
   { id: 'light', name: 'Studio Light', desc: 'Crisp white & crimson', bg: '#FFFFFF', dot: '#C4263A' },
@@ -40,23 +40,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
   handlePlayVideo,
   handleRemoveVideo
 }) => {
-  const [isSidecarActive, setIsSidecarActive] = useState<boolean>(() => sidecarService.isEnabled());
   const [features, setFeatures] = useState(() => featureFlagService.getFeatures());
   const [currentTheme, setCurrentTheme] = useState<string>(() => {
-    return document.documentElement.getAttribute('data-theme') || 'midnight-slate';
+    return document.documentElement.getAttribute('data-theme') || 'oled-black';
   });
   const [isThemeMenuOpen, setIsThemeMenuOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const unsub = sidecarService.subscribe((status) => {
-      setIsSidecarActive(status.isAvailable);
-    });
     const unsubFeat = featureFlagService.subscribe(() => {
       setFeatures({ ...featureFlagService.getFeatures() });
     });
     return () => {
-      unsub();
       unsubFeat();
     };
   }, []);
@@ -115,29 +110,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         label: !features.onlineStream.enabled ? 'Stream (Offline)' : 'Stream', 
         icon: <PlayCircle size={22} color={!features.onlineStream.enabled ? 'var(--text-3)' : undefined} /> 
       },
-      ...(features.localEngine.enabled ? [{
-        id: 'companion' as const,
-        label: 'Local Engine',
-        icon: (
-          <div style={{ position: 'relative', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <Zap size={22} color={isSidecarActive ? 'var(--success)' : undefined} />
-            {isSidecarActive && (
-              <span
-                style={{
-                  position: 'absolute',
-                  top: -2,
-                  right: -2,
-                  width: '6px',
-                  height: '6px',
-                  borderRadius: '50%',
-                  backgroundColor: 'var(--success)',
-                  boxShadow: '0 0 6px var(--success)'
-                }}
-              />
-            )}
-          </div>
-        )
-      }] : [])
     ];
 
     return (
@@ -260,6 +232,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             <Settings size={20} />
           </button>
+          <a href="https://valorplayer.site/about" target="_blank" rel="noopener noreferrer" aria-label="Similar software" title="Similar software" className="streaming-nav-item"><ExternalLink size={20}/></a>
         </div>
       </aside>
     );
@@ -331,29 +304,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
           )}
         </button>
 
-        {features.localEngine.enabled && (
-          <button
-            className={`sidebar-menu-item ${activeTab === 'companion' ? 'active' : ''}`}
-            onClick={() => navigateTo('companion')}
-            title="Local Companion Engine"
-          >
-            <Zap size={20} color={isSidecarActive ? 'var(--success)' : undefined} />
-            <span className="sidebar-menu-text">Local Engine</span>
-            {isSidecarActive && (
-              <span
-                style={{
-                  width: '7px',
-                  height: '7px',
-                  borderRadius: '50%',
-                  backgroundColor: 'var(--success)',
-                  boxShadow: '0 0 8px var(--success)',
-                  marginLeft: 'auto',
-                  flexShrink: 0
-                }}
-              />
-            )}
-          </button>
-        )}
       </nav>
 
       <div className="sidebar-history-section">
@@ -495,6 +445,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <span>Settings</span>
         </button>
       </div>
+    <a href="https://valorplayer.site/about" target="_blank" rel="noopener noreferrer" aria-label="Similar software" title="Similar software" className="sidebar-settings-btn" style={{display:'flex',alignItems:'center',justifyContent:'center',gap:8,marginTop:8,textDecoration:'none'}}><ExternalLink size={16}/>Similar software</a>
     </aside>
   );
 };

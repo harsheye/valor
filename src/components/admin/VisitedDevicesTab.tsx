@@ -170,114 +170,89 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
       {/* SaaS Metric Summary Cards */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
         gap: '0.85rem'
       }}>
         {/* Total Devices */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Unique Visitor Devices
             </span>
-            <Laptop size={16} color="#38bdf8" />
+            <Laptop size={16} color="var(--accent)" />
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#f8fafc', margin: '6px 0 2px' }}>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--text-1)', margin: '6px 0 2px' }}>
             {(totalDevicesCount || devicesList.length).toLocaleString()}
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
-            Hardware & network fingerprinted
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
+            Browser installations
           </span>
         </div>
 
         {/* Device Platforms */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Platform Breakdown
             </span>
-            <Monitor size={16} color="#4ade80" />
+            <Monitor size={16} color="var(--success)" />
           </div>
           <div style={{ display: 'flex', alignItems: 'baseline', gap: '12px', margin: '6px 0 2px' }}>
-            <span style={{ fontSize: '1.1rem', fontWeight: 700, color: '#f8fafc' }}>
-              💻 {desktopCount}
+            <span style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-1)' }}>
+              <Monitor size={15} aria-label="desktop" style={{display:"inline"}}/> {desktopCount}
             </span>
-            <span style={{ fontSize: '1.1rem', fontWeight: 700, color: '#f8fafc' }}>
-              📱 {mobileCount}
+            <span style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-1)' }}>
+              <Smartphone size={15} aria-label="mobile" style={{display:"inline"}}/> {mobileCount}
             </span>
             {tabletCount > 0 && (
-              <span style={{ fontSize: '1.1rem', fontWeight: 700, color: '#f8fafc' }}>
-                📟 {tabletCount}
+              <span style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-1)' }}>
+                <Tablet size={15} aria-label="tablet" style={{display:"inline"}}/> {tabletCount}
               </span>
             )}
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             Desktop vs Mobile vs Tablets
           </span>
         </div>
 
         {/* Embed Stream Consumers */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Embed Players & Streams
             </span>
-            <Radio size={16} color="#c084fc" />
+            <Radio size={16} color="var(--accent)" />
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#c084fc', margin: '6px 0 2px' }}>
-            {(totalEmbedCallsCount || 0).toLocaleString()} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: '#94a3b8' }}>calls</span>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--accent)', margin: '6px 0 2px' }}>
+            {(totalEmbedCallsCount || 0).toLocaleString()} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: 'var(--text-3)' }}>calls</span>
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             {embedDevicesCount} devices watching via external embeds
           </span>
         </div>
 
         {/* Top Active Geography */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Top Location
             </span>
-            <Globe size={16} color="#facc15" />
+            <Globe size={16} color="var(--warning)" />
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px', margin: '8px 0 2px' }}>
-            <span style={{ fontSize: '1.5rem' }}>{devicesList[0]?.flag || '🌐'}</span>
-            <span style={{ fontSize: '1.1rem', fontWeight: 700, color: '#f8fafc' }}>
+            <span style={{ fontSize: '1.5rem' }}>{devicesList[0]?.flag || '—'}</span>
+            <span style={{ fontSize: '1.1rem', fontWeight: 700, color: 'var(--text-1)' }}>
               {devicesList[0]?.country || 'Worldwide'}
             </span>
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             {devicesList[0]?.city ? `City: ${devicesList[0].city}` : 'Global Visitors'}
           </span>
         </div>
       </div>
 
       {/* Main SaaS Card with Controls & Directory */}
-      <div style={{
-        backgroundColor: 'var(--surface, #1e293b)',
-        border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-        borderRadius: '14px',
-        overflow: 'hidden'
-      }}>
+      <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
         
         {/* Controls Toolbar */}
         <div style={{
@@ -295,30 +270,18 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
             gap: '12px'
           }}>
             <div>
-              <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: '#f8fafc' }}>
+              <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--text-1)' }}>
                 Visitor Devices Directory & Intelligence
               </h3>
-              <p style={{ margin: '3px 0 0', color: '#94a3b8', fontSize: '0.78rem' }}>
-                Real client IP addresses, Reverse DNS hostnames, GeoIP locations, visit frequency, and dwell duration.
+              <p style={{ margin: '3px 0 0', color: 'var(--text-3)', fontSize: '0.78rem' }}>
+                Inspect a browser to see media access, signed-in profiles and IP history.
               </p>
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <button
+              <button data-variant="outline"
                 onClick={exportCsv}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '6px',
-                  padding: '7px 12px',
-                  borderRadius: '8px',
-                  border: '1px solid rgba(255, 255, 255, 0.1)',
-                  backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                  color: '#cbd5e1',
-                  fontSize: '0.78rem',
-                  fontWeight: 600,
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
                 title="Export Devices to CSV"
               >
                 <Download size={14} />
@@ -336,7 +299,7 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                   borderRadius: '8px',
                   border: '1px solid rgba(56, 189, 248, 0.25)',
                   backgroundColor: 'rgba(56, 189, 248, 0.1)',
-                  color: '#38bdf8',
+                  color: 'var(--accent)',
                   fontSize: '0.78rem',
                   fontWeight: 600,
                   cursor: 'pointer'
@@ -358,36 +321,36 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
           }}>
             {/* Search Input */}
             <div style={{ position: 'relative', width: '280px', minWidth: '220px' }}>
-              <input
+              <input aria-label="Search by device, IP or profile"
                 type="text"
-                placeholder="Search Device ID, IP, Reverse DNS, City..."
+                placeholder="Search by device, IP or profile"
                 value={searchQuery}
                 onChange={e => onSearchChange(e.target.value)}
                 style={{
                   width: '100%',
                   padding: '7px 10px 7px 32px',
                   borderRadius: '8px',
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
-                  backgroundColor: 'rgba(0, 0, 0, 0.25)',
-                  color: '#f8fafc',
+                  border: '1px solid var(--border)',
+                  backgroundColor: 'var(--surface-2)',
+                  color: 'var(--text-1)',
                   fontSize: '0.8rem',
                   outline: 'none',
                   boxSizing: 'border-box'
                 }}
               />
-              <Search size={14} color="#64748b" style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
+              <Search size={14} color="var(--text-3)" style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
             </div>
 
             {/* Quick Filter Pills */}
             <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
               {[
                 { id: 'all', label: `All Devices (${devicesList.length})` },
-                { id: 'external_only', label: `👥 Real Visitors (${devicesList.filter(d => !d.isMyDevice).length})` },
-                { id: 'my_device', label: `👤 My Device (${devicesList.filter(d => d.isMyDevice).length})` },
-                { id: 'embeds_only', label: '🎬 Embeds Only' },
-                { id: 'desktop', label: '💻 Desktop' },
-                { id: 'mobile', label: '📱 Mobile' },
-                { id: 'tablet', label: '📟 Tablet' },
+                { id: 'external_only', label: `Other browsers (${devicesList.filter(d => !d.isMyDevice).length})` },
+                { id: 'my_device', label: `This browser (${devicesList.filter(d => d.isMyDevice).length})` },
+                { id: 'embeds_only', label: 'Embeds Only' },
+                { id: 'desktop', label: 'Desktop' },
+                { id: 'mobile', label: 'Mobile' },
+                { id: 'tablet', label: 'Tablet' },
               ].map(f => (
                 <button
                   key={f.id}
@@ -396,17 +359,17 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                     padding: '5px 11px',
                     borderRadius: '20px',
                     border: '1px solid',
-                    borderColor: filter === f.id ? (f.id === 'my_device' ? '#c084fc' : '#38bdf8') : 'rgba(255, 255, 255, 0.1)',
+                    borderColor: filter === f.id ? (f.id === 'my_device' ? 'var(--accent)' : 'var(--accent)') : 'rgba(255, 255, 255, 0.1)',
                     backgroundColor: filter === f.id 
                       ? (f.id === 'my_device' ? 'rgba(192, 132, 252, 0.2)' : 'rgba(56, 189, 248, 0.15)') 
                       : 'rgba(255, 255, 255, 0.03)',
                     color: filter === f.id 
-                      ? (f.id === 'my_device' ? '#c084fc' : '#38bdf8') 
-                      : 'var(--text-muted, #94a3b8)',
+                      ? (f.id === 'my_device' ? 'var(--accent)' : 'var(--accent)')
+                      : 'var(--text-muted)',
                     fontSize: '0.74rem',
                     fontWeight: filter === f.id ? 700 : 500,
                     cursor: 'pointer',
-                    transition: 'all 0.15s ease'
+                    transition: 'background-color var(--speed)'
                   }}
                 >
                   {f.label}
@@ -416,16 +379,16 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
 
             {/* Sort Dropdown */}
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span style={{ fontSize: '0.74rem', color: '#64748b', fontWeight: 600 }}>Sort:</span>
+              <span style={{ fontSize: '0.74rem', color: 'var(--text-3)', fontWeight: 600 }}>Sort:</span>
               <select
                 value={sortBy}
                 onChange={e => onSortChange(e.target.value as any)}
                 style={{
                   padding: '6px 10px',
                   borderRadius: '8px',
-                  border: '1px solid rgba(255, 255, 255, 0.12)',
-                  backgroundColor: 'rgba(0, 0, 0, 0.25)',
-                  color: '#f8fafc',
+                  border: '1px solid var(--border)',
+                  backgroundColor: 'var(--surface-2)',
+                  color: 'var(--text-1)',
                   fontSize: '0.78rem',
                   outline: 'none',
                   cursor: 'pointer'
@@ -452,11 +415,11 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
             alignItems: 'center',
             gap: '12px'
           }}>
-            <Laptop size={44} color="#64748b" />
-            <h4 style={{ margin: 0, fontSize: '1rem', color: '#f8fafc' }}>
+            <Laptop size={44} color="var(--text-3)" />
+            <h4 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1)' }}>
               No Devices Found
             </h4>
-            <p style={{ margin: 0, color: '#64748b', fontSize: '0.82rem', maxWidth: '360px' }}>
+            <p style={{ margin: 0, color: 'var(--text-3)', fontSize: '0.82rem', maxWidth: '360px' }}>
               {searchQuery ? `No devices matched your search "${searchQuery}". Try adjusting filters.` : 'Visitors and embedded players will automatically register here as they connect.'}
             </p>
           </div>
@@ -478,7 +441,7 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
 
               return (
                 <div
-                  key={dev.deviceId || index}
+                  key={dev.deviceId || index} data-browser-id={dev.deviceId}
                   style={{
                     padding: '1.25rem 1.5rem',
                     borderBottom: '1px solid rgba(255, 255, 255, 0.05)',
@@ -509,14 +472,14 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        color: isRecent ? '#4ade80' : '#38bdf8'
+                        color: isRecent ? 'var(--success)' : 'var(--accent)'
                       }}>
                         <DeviceIcon size={18} />
                       </div>
 
                       <div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span style={{ fontFamily: 'monospace', fontSize: '0.86rem', fontWeight: 600, color: '#f8fafc' }}>
+                          <span style={{ fontFamily: 'monospace', fontSize: '0.86rem', fontWeight: 600, color: 'var(--text-1)' }}>
                             {dev.deviceId}
                           </span>
                           <button
@@ -525,7 +488,7 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                               background: 'none',
                               border: 'none',
                               cursor: 'pointer',
-                              color: copiedId === `dev-id-${dev.deviceId}` ? '#4ade80' : '#64748b',
+                              color: copiedId === `dev-id-${dev.deviceId}` ? 'var(--success)' : 'var(--text-3)',
                               padding: 0
                             }}
                             title="Copy Device ID"
@@ -542,11 +505,11 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                               borderRadius: '6px',
                               backgroundColor: 'rgba(192, 132, 252, 0.2)',
                               border: '1px solid rgba(192, 132, 252, 0.45)',
-                              color: '#c084fc',
+                              color: 'var(--accent)',
                               fontSize: '0.72rem',
                               fontWeight: 700
                             }}>
-                              👤 My Device (Admin)
+                              This browser
                             </span>
                           ) : (
                             <span style={{
@@ -557,11 +520,11 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                               borderRadius: '6px',
                               backgroundColor: 'rgba(34, 197, 94, 0.1)',
                               border: '1px solid rgba(34, 197, 94, 0.25)',
-                              color: '#4ade80',
+                              color: 'var(--success)',
                               fontSize: '0.7rem',
                               fontWeight: 600
                             }}>
-                              🌐 Real Visitor
+                              Other browser
                             </span>
                           )}
 
@@ -571,7 +534,7 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                             fontSize: '0.68rem',
                             fontWeight: 600,
                             backgroundColor: isRecent ? 'rgba(34, 197, 94, 0.15)' : 'rgba(148, 163, 184, 0.12)',
-                            color: isRecent ? '#4ade80' : '#94a3b8'
+                            color: isRecent ? 'var(--success)' : 'var(--text-3)'
                           }}>
                             {isRecent ? '● Active Now' : formatRelativeTime(dev.lastSeen)}
                           </span>
@@ -583,22 +546,22 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                               fontSize: '0.68rem',
                               fontWeight: 600,
                               backgroundColor: 'rgba(168, 85, 247, 0.15)',
-                              color: '#c084fc',
+                              color: 'var(--accent)',
                               border: '1px solid rgba(168, 85, 247, 0.25)'
                             }}>
-                              🎬 {dev.embedCallsCount} Embed Streams
+                              {dev.embedCallsCount} Embed Streams
                             </span>
                           )}
                         </div>
 
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginTop: '2px', fontSize: '0.75rem', color: '#94a3b8' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginTop: '2px', fontSize: '0.75rem', color: 'var(--text-3)' }}>
                           <span>{dev.browser} on {dev.os}</span>
                           <span>•</span>
                           <span>{dev.device}</span>
                           {dev.profileName && (
                             <>
                               <span>•</span>
-                              <span style={{ color: '#38bdf8' }}>Profile: {dev.profileName}</span>
+                              <span style={{ color: 'var(--accent)' }}>Last signed-in profile · {dev.profileName}</span>
                             </>
                           )}
                         </div>
@@ -609,32 +572,32 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                     <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
                       {/* Visits */}
                       <div style={{ textAlign: 'right' }}>
-                        <div style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'uppercase' }}>Visits</div>
-                        <div style={{ fontSize: '0.92rem', fontWeight: 700, color: '#38bdf8' }}>
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-3)', textTransform: 'uppercase' }}>Visits</div>
+                        <div style={{ fontSize: '0.92rem', fontWeight: 700, color: 'var(--accent)' }}>
                           {dev.visitCount}
                         </div>
                       </div>
 
                       {/* Total Duration */}
                       <div style={{ textAlign: 'right' }}>
-                        <div style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'uppercase' }}>Dwell Time</div>
-                        <div style={{ fontSize: '0.92rem', fontWeight: 700, color: '#4ade80' }}>
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-3)', textTransform: 'uppercase' }}>Dwell Time</div>
+                        <div style={{ fontSize: '0.92rem', fontWeight: 700, color: 'var(--success)' }}>
                           {formatDuration(dev.totalDurationSeconds)}
                         </div>
                       </div>
 
                       {/* Total Requests */}
                       <div style={{ textAlign: 'right' }}>
-                        <div style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'uppercase' }}>Requests</div>
-                        <div style={{ fontSize: '0.92rem', fontWeight: 700, color: '#facc15' }}>
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-3)', textTransform: 'uppercase' }}>Requests</div>
+                        <div style={{ fontSize: '0.92rem', fontWeight: 700, color: 'var(--warning)' }}>
                           {dev.totalRequests.toLocaleString()}
                         </div>
                       </div>
 
                       {/* Bandwidth */}
                       <div style={{ textAlign: 'right' }}>
-                        <div style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'uppercase' }}>Bandwidth</div>
-                        <div style={{ fontSize: '0.92rem', fontWeight: 700, color: '#cbd5e1' }}>
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-3)', textTransform: 'uppercase' }}>Bandwidth</div>
+                        <div style={{ fontSize: '0.92rem', fontWeight: 700, color: 'var(--text-2)' }}>
                           {formatBytes(dev.bytesTransferred)}
                         </div>
                       </div>
@@ -644,20 +607,20 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                   {/* Middle Row: Network, Reverse IP, and Geolocation Info */}
                   <div style={{
                     display: 'grid',
-                    gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 220px), 1fr))',
                     gap: '12px',
                     padding: '10px 14px',
-                    backgroundColor: 'rgba(0, 0, 0, 0.25)',
+                    backgroundColor: 'var(--surface-2)',
                     borderRadius: '10px',
-                    border: '1px solid rgba(255, 255, 255, 0.04)'
+                    border: '1px solid var(--border)'
                   }}>
                     {/* Real Client IP */}
                     <div>
-                      <div style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>
+                      <div style={{ fontSize: '0.68rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>
                         Real Client IP
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '2px' }}>
-                        <span style={{ fontFamily: 'monospace', fontSize: '0.82rem', color: '#f8fafc', fontWeight: 600 }}>
+                        <span style={{ fontFamily: 'monospace', fontSize: '0.82rem', color: 'var(--text-1)', fontWeight: 600 }}>
                           {dev.lastIp}
                         </span>
                         <button
@@ -666,7 +629,7 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                             background: 'none',
                             border: 'none',
                             cursor: 'pointer',
-                            color: copiedId === `ip-${dev.lastIp}` ? '#4ade80' : '#64748b',
+                            color: copiedId === `ip-${dev.lastIp}` ? 'var(--success)' : 'var(--text-3)',
                             padding: 0
                           }}
                           title="Copy IP"
@@ -678,12 +641,12 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
 
                     {/* Reverse DNS Hostname */}
                     <div>
-                      <div style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>
+                      <div style={{ fontSize: '0.68rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>
                         Reverse DNS / Hostname
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '5px', marginTop: '2px' }}>
-                        <Wifi size={13} color="#a855f7" />
-                        <span style={{ fontSize: '0.8rem', color: '#c084fc', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={dev.reverseDns || dev.org}>
+                        <Wifi size={13} color="var(--accent)" />
+                        <span style={{ fontSize: '0.8rem', color: 'var(--accent)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={dev.reverseDns || dev.org}>
                           {dev.reverseDns || dev.org || 'No PTR Record'}
                         </span>
                       </div>
@@ -691,12 +654,12 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
 
                     {/* Geolocation */}
                     <div>
-                      <div style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>
+                      <div style={{ fontSize: '0.68rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>
                         Location & Country
                       </div>
                       <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '2px' }}>
-                        <span style={{ fontSize: '1rem' }}>{dev.flag || '🌐'}</span>
-                        <span style={{ fontSize: '0.8rem', color: '#f1f5f9' }}>
+                        <span style={{ fontSize: '1rem' }}>{dev.flag || '—'}</span>
+                        <span style={{ fontSize: '0.8rem', color: 'var(--text-1)' }}>
                           {dev.city ? `${dev.city}, ` : ''}{dev.country || 'Unknown'}
                         </span>
                       </div>
@@ -704,10 +667,10 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
 
                     {/* ISP / Org */}
                     <div>
-                      <div style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'uppercase', fontWeight: 600 }}>
+                      <div style={{ fontSize: '0.68rem', color: 'var(--text-3)', textTransform: 'uppercase', fontWeight: 600 }}>
                         ISP / Provider
                       </div>
-                      <div style={{ fontSize: '0.8rem', color: '#cbd5e1', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={dev.isp || dev.org}>
+                      <div style={{ fontSize: '0.8rem', color: 'var(--text-2)', marginTop: '2px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={dev.isp || dev.org}>
                         {dev.isp || dev.org || 'Local Network'}
                       </div>
                     </div>
@@ -728,8 +691,8 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                           fontSize: '0.72rem',
                           padding: '3px 8px',
                           borderRadius: '6px',
-                          backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                          color: '#94a3b8',
+                          backgroundColor: 'var(--surface-2)',
+                          color: 'var(--text-3)',
                           maxWidth: '320px',
                           overflow: 'hidden',
                           textOverflow: 'ellipsis',
@@ -741,10 +704,10 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
 
                       {dev.embedReferers && dev.embedReferers.length > 0 && (
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                          <ExternalLink size={12} color="#a855f7" />
+                          <ExternalLink size={12} color="var(--accent)" />
                           <span style={{
                             fontSize: '0.72rem',
-                            color: '#c084fc',
+                            color: 'var(--accent)',
                             padding: '2px 8px',
                             borderRadius: '6px',
                             backgroundColor: 'rgba(168, 85, 247, 0.1)',
@@ -771,7 +734,7 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                           borderRadius: '8px',
                           border: '1px solid rgba(56, 189, 248, 0.3)',
                           backgroundColor: 'rgba(56, 189, 248, 0.12)',
-                          color: '#38bdf8',
+                          color: 'var(--accent)',
                           fontSize: '0.76rem',
                           fontWeight: 600,
                           cursor: 'pointer'
@@ -781,20 +744,9 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                         Inspect Device
                       </button>
 
-                      <button
+                      <button data-variant="outline"
                         onClick={() => onFilterDeviceTraffic(dev.deviceId)}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: '5px',
-                          padding: '6px 10px',
-                          borderRadius: '8px',
-                          border: '1px solid rgba(255, 255, 255, 0.1)',
-                          backgroundColor: 'rgba(255, 255, 255, 0.04)',
-                          color: '#cbd5e1',
-                          fontSize: '0.76rem',
-                          cursor: 'pointer'
-                        }}
+                        className="va-btn"
                       >
                         <Filter size={13} />
                         Filter Logs
@@ -810,7 +762,7 @@ export const VisitedDevicesTab: React.FC<VisitedDevicesTabProps> = ({
                           borderRadius: '8px',
                           border: '1px solid rgba(239, 68, 68, 0.25)',
                           backgroundColor: 'rgba(239, 68, 68, 0.08)',
-                          color: '#f87171',
+                          color: 'var(--danger)',
                           fontSize: '0.76rem',
                           cursor: 'pointer'
                         }}

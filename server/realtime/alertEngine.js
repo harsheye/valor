@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import crypto from 'crypto';
 import { globalEventBus } from './eventBus.js';
 
@@ -21,7 +23,13 @@ export class AlertEngine {
       lastReset: Date.now()
     };
 
-    this.initDefaultRules();
+    this.rulesPath = path.join(process.cwd(), '.valor_data', 'alert-rules.json');
+    if (fs.existsSync(this.rulesPath)) {
+      const rules = JSON.parse(fs.readFileSync(this.rulesPath, 'utf8'));
+      this.rules = new Map(rules.map(r => [r.id, r]));
+    } else {
+      this.initDefaultRules();
+    }
     this.startMetricsEvaluationLoop();
   }
 
@@ -166,7 +174,7 @@ export class AlertEngine {
 
     if (countryCode && !this.seenCountries.has(countryCode.toUpperCase())) {
       this.seenCountries.add(countryCode.toUpperCase());
-      this.evaluateRule('rule_new_country', {
+      this.evaluateCondition('new_country', {
         countryCode,
         title: `New Country Traffic: ${countryCode}`,
         message: `Inbound visitor detected from previously unseen country code [${countryCode}].`
@@ -180,41 +188,9 @@ export class AlertEngine {
   startMetricsEvaluationLoop() {
     setInterval(() => {
       const now = Date.now();
-      const { totalRequests, errorCount, latencies, totalBytes } = this.metricsWindow;
 
-      // Evaluate Error Rate
-      if (totalRequests >= 5) {
-        const errorRate = (errorCount / totalRequests) * 100;
-        const errRule = this.rules.get('rule_err_rate');
-        if (errRule && errRule.enabled && errorRate > errRule.threshold) {
-          this.triggerAlert({
-            ruleId: errRule.id,
-            ruleName: errRule.name,
-            severity: errRule.severity,
-            title: `Error Rate Alert (${errorRate.toFixed(1)}%)`,
-            message: `Current 1-minute window error rate is ${errorRate.toFixed(1)}% (${errorCount}/${totalRequests} requests failed). Threshold: ${errRule.threshold}%.`,
-            data: { errorRate, errorCount, totalRequests }
-          });
-        }
-      }
 
-      // Evaluate P95 Latency
-      if (latencies.length >= 5) {
-        const sorted = [...latencies].sort((a, b) => a - b);
-        const p95Index = Math.floor(sorted.length * 0.95);
-        const p95 = sorted[p95Index] || 0;
-        const latRule = this.rules.get('rule_p95_lat');
-        if (latRule && latRule.enabled && p95 > latRule.threshold) {
-          this.triggerAlert({
-            ruleId: latRule.id,
-            ruleName: latRule.name,
-            severity: latRule.severity,
-            title: `High P95 Latency (${p95}ms)`,
-            message: `P95 response latency reached ${p95}ms in the last minute. Threshold: ${latRule.threshold}ms.`,
-            data: { p95Latency: p95, samples: latencies.length }
-          });
-        }
-      }
+      this.evaluateMetrics(now);
 
       // Reset window every 60s
       this.metricsWindow = {
@@ -225,7 +201,29 @@ export class AlertEngine {
         totalBytes: 0,
         lastReset: now
       };
-    }, 15000); // Check every 15s
+    }, 60000);
+  }
+
+  evaluateMetrics(now) {
+    const { totalRequests, errorCount, latencies, totalBytes, lastReset } = this.metricsWindow;
+    const seconds = Math.max(1, (now - lastReset) / 1000);
+    this.evaluateCondition('bandwidth_spike', { data: { totalBytes, seconds } }, totalBytes / 1e6 / seconds);
+    if (totalRequests < 5) return;
+    this.evaluateCondition('error_rate', { data: { totalRequests, errorCount } }, errorCount * 100 / totalRequests);
+    const sorted = [...latencies].sort((a, b) => a - b);
+    const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
+    this.evaluateCondition('p95_latency', { data: { p95 } }, p95);
+  }
+
+  evaluateCondition(type, details, value = 1) {
+    for (const rule of this.rules.values()) {
+      if (!rule.enabled || rule.conditionType !== type) continue;
+      if (rule.operator === '==' ? value !== Number(rule.threshold) : !(value > Number(rule.threshold))) continue;
+      this.evaluateRule(rule.id, {
+        message: `${rule.name} measured ${value.toFixed(2)} (threshold ${rule.threshold})`,
+        ...details
+      });
+    }
   }
 
   evaluateRule(ruleId, details) {
@@ -269,6 +267,7 @@ export class AlertEngine {
     const alertId = `alt_${now}_${crypto.randomBytes(3).toString('hex')}`;
     const alert = {
       id: alertId,
+      channels: rule?.channels,
       ruleId: ruleId || 'manual',
       ruleName: ruleName || 'Manual Alert',
       severity,
@@ -387,11 +386,22 @@ export class AlertEngine {
       channels: Array.isArray(rule.channels) ? rule.channels : ['in_app']
     };
     this.rules.set(id, ruleObj);
+    this.persistRules();
     return ruleObj;
   }
 
   deleteRule(id) {
-    return this.rules.delete(id);
+    const removed = this.rules.delete(id);
+    if (removed) this.persistRules();
+    return removed;
+  }
+
+  persistRules() {
+    fs.mkdirSync(path.dirname(this.rulesPath), { recursive: true });
+    const temp = this.rulesPath + '.' + process.pid;
+    fs.writeFileSync(temp, JSON.stringify(this.getRules()), { mode: 0o600 });
+    fs.renameSync(temp, this.rulesPath);
+    globalEventBus.publish({ type: 'config.changed', subject: 'config:alert_rules', data: this.getRules() });
   }
 
   getIncidentTimeline() {

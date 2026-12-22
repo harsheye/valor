@@ -159,14 +159,14 @@ export function formatSubtitleInfo(notif: {
   index?: number;
 }): { label: string; sub: string } {
   const isOff =
-    notif.language === null ||
+    (notif.language === null && notif.index === undefined && !notif.title) ||
     notif.title?.toLowerCase() === 'off' ||
     notif.language?.toLowerCase() === 'off';
 
   if (isOff) {
     return {
       label: 'Subtitles Off',
-      sub: 'Press C to turn on'
+      sub: 'Subtitles'
     };
   }
 
@@ -331,6 +331,7 @@ export const PlayerIsland: React.FC<PlayerIslandProps> = ({
         prevNotif?.type === notif.type &&
         (prevNotif as any).index === (notif as any).index &&
         (prevNotif as any).language === (notif as any).language &&
+        (prevNotif as any).title === notif.title &&
         (prevStage === 'open' || prevStage === 'circle')
       ) {
         return;

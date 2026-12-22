@@ -1,7 +1,8 @@
+import { StreamMenu } from './streaming/StreamMenu';
 import { OnlineStreamAdBanner } from './OnlineStreamAdBanner';
 import React, { useState, useEffect, useRef } from 'react';
 import { X, Server, Bookmark, List, Play } from 'lucide-react';
-import { CustomSelect } from './CustomSelect';
+
 import { PlayerIsland } from './player';
 import { useAutoLandscape } from '../utils/screenOrientation';
 import { getEmbedProviders, buildEmbedUrl, fetchEmbedProvidersFromServer, getProviderDisplayName } from '../services/embedProviders';
@@ -294,15 +295,13 @@ export const OnlineEmbedPlayer: React.FC<OnlineEmbedPlayerProps> = ({
           <OnlineStreamAdBanner />
 
           {/* Source Selector Dropdown */}
-          <CustomSelect
+          <StreamMenu label="Source"
             value={server}
             onChange={(val) => setServer(val)}
             options={getEmbedProviders().filter(p => p.enabled).map((p, idx) => ({ 
               value: p.id, 
               label: getProviderDisplayName(p, idx) 
             }))}
-            hideSearch={true}
-            width="115px"
           />
 
           {/* Close Player X Button */}
@@ -342,7 +341,7 @@ export const OnlineEmbedPlayer: React.FC<OnlineEmbedPlayerProps> = ({
 
       {/* Main Iframe Player Wrapper */}
       <main className="online-player-iframe-wrapper">
-        <iframe
+        <iframe data-valor-player="true" data-media-title={video.title}
           ref={iframeRef}
           key={getEmbedUrl()}
           src={getEmbedUrl()}
@@ -368,15 +367,7 @@ export const OnlineEmbedPlayer: React.FC<OnlineEmbedPlayerProps> = ({
           {video.type === 'online_tv' && tvMetadata && (
             <div className="panel-season-select-wrapper">
               <label>Season</label>
-              <select 
-                value={currentSeason}
-                onChange={(e) => handleSeasonChange(Number(e.target.value))}
-                className="panel-season-dropdown"
-              >
-                {Array.from({ length: tvMetadata.seasonsCount }, (_, i) => i + 1).map((sNum) => (
-                  <option key={`s-${sNum}`} value={sNum}>Season {sNum}</option>
-                ))}
-              </select>
+              <StreamMenu label="Season" value={String(currentSeason)} onChange={v=>handleSeasonChange(Number(v))} options={Array.from({length:tvMetadata.seasonsCount},(_,i)=>({value:String(i+1),label:'Season '+(i+1)}))}/>
             </div>
           )}
 

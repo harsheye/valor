@@ -113,7 +113,7 @@ export function useAdminRealtime({
 
     const currentLastId = lastEventIdRef.current;
     // Route via /api/admin/stream which matches the Vite /api proxy and backend router
-    let url = `/api/admin/stream?topics=${encodeURIComponent(topicsKey)}&token=${encodeURIComponent(token)}`;
+    let url = `/api/admin/stream?topics=${encodeURIComponent(topicsKey)}`;
     if (currentLastId) {
       url += `&lastEventId=${encodeURIComponent(currentLastId)}`;
     }
@@ -239,7 +239,8 @@ export function useAdminRealtime({
         });
         if (res.ok) {
           const data = await res.json();
-          if (data.lastEventId) setLastEventId(data.lastEventId);
+          // Leave the replay cursor at the last event applied by the UI.
+          if (data.lastEventId) connectStreamRef.current();
         }
       } catch {}
     }, 30000);

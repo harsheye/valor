@@ -55,22 +55,11 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   return (
     <div style={{ position: 'relative' }}>
       {/* Trigger Bell Button */}
-      <button
+      <button data-variant="outline"
         onClick={onToggle}
         title="Alert Notifications Center"
         aria-label={`Notifications: ${unreadCount} unread`}
-        style={{
-          position: 'relative',
-          background: 'var(--surface-2, #1B212A)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-sm, 8px)',
-          padding: '7px 9px',
-          color: 'var(--text-1, #E4E8EE)',
-          cursor: 'pointer',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center'
-        }}
+        className="va-btn" style={{position: 'relative'}}
       >
         <Bell size={16} />
         {unreadCount > 0 && (
@@ -78,8 +67,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
             position: 'absolute',
             top: '-4px',
             right: '-4px',
-            background: 'var(--danger, #EC8F95)',
-            color: '#000',
+            background: 'var(--danger)',
+            color: 'var(--on-accent)',
             fontSize: '0.68rem',
             fontWeight: 800,
             borderRadius: '999px',
@@ -94,38 +83,24 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
 
       {/* Dropdown Drawer */}
       {isOpen && (
-        <div style={{
-          position: 'absolute',
-          top: '42px',
-          right: 0,
-          width: '380px',
-          maxHeight: '520px',
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          boxShadow: '0 12px 36px rgba(0,0,0,0.6)',
-          zIndex: 1000,
-          display: 'flex',
-          flexDirection: 'column',
-          animation: 'fadeInRise 0.2s ease'
-        }}>
+        <div className="va-panel va-flush" style={{position: 'absolute', top: '42px', right: 0, width: '380px', maxHeight: '520px', zIndex: 1000, display: 'flex', flexDirection: 'column', animation: 'fadeInRise 0.2s ease'}}>
           {/* Header */}
           <div style={{
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
             padding: '12px 16px',
-            borderBottom: '1px solid var(--border, #262D39)',
-            background: 'var(--surface-2, #1B212A)'
+            borderBottom: '1px solid var(--border)',
+            background: 'var(--surface-2)'
           }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-1, #E4E8EE)' }}>
+              <span style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text-1)' }}>
                 Notifications
               </span>
               {unreadCount > 0 && (
                 <span style={{
-                  background: 'var(--accent-soft, rgba(140, 169, 238, 0.14))',
-                  color: 'var(--accent, #8CA9EE)',
+                  background: 'var(--accent-soft)',
+                  color: 'var(--accent)',
                   fontSize: '0.72rem',
                   padding: '1px 6px',
                   borderRadius: '999px',
@@ -143,7 +118,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                   style={{
                     background: 'transparent',
                     border: 'none',
-                    color: 'var(--accent, #8CA9EE)',
+                    color: 'var(--accent)',
                     fontSize: '0.74rem',
                     fontWeight: 600,
                     cursor: 'pointer'
@@ -152,9 +127,9 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                   Mark all read
                 </button>
               )}
-              <button
+              <button aria-label="Close" title="Close"
                 onClick={onToggle}
-                style={{ background: 'transparent', border: 'none', color: 'var(--text-3, #8F99AA)', cursor: 'pointer' }}
+                style={{ background: 'transparent', border: 'none', color: 'var(--text-3)', cursor: 'pointer' }}
               >
                 <X size={16} />
               </button>
@@ -166,8 +141,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
             display: 'flex',
             gap: '6px',
             padding: '8px 16px',
-            borderBottom: '1px solid var(--border, #262D39)',
-            background: 'var(--surface-1, #151A21)',
+            borderBottom: '1px solid var(--border)',
+            background: 'var(--surface-1)',
             fontSize: '0.72rem'
           }}>
             {['all', 'critical', 'warning', 'info'].map(s => (
@@ -175,8 +150,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                 key={s}
                 onClick={() => setFilterSeverity(s)}
                 style={{
-                  background: filterSeverity === s ? 'var(--accent, #8CA9EE)' : 'var(--surface-2, #1B212A)',
-                  color: filterSeverity === s ? 'var(--on-accent, #0C1424)' : 'var(--text-2, #A9B2C0)',
+                  background: filterSeverity === s ? 'var(--accent)' : 'var(--surface-2)',
+                  color: filterSeverity === s ? 'var(--on-accent)' : 'var(--text-2)',
                   border: 'none',
                   padding: '2px 8px',
                   borderRadius: '4px',
@@ -193,23 +168,23 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
           {/* Alerts List */}
           <div style={{ overflowY: 'auto', flex: 1, padding: '8px' }}>
             {filteredAlerts.length === 0 ? (
-              <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-3, #8F99AA)', fontSize: '0.82rem' }}>
-                <CheckCircle2 size={24} color="var(--success, #86CDA6)" style={{ margin: '0 auto 8px', display: 'block' }} />
+              <div style={{ padding: '32px 16px', textAlign: 'center', color: 'var(--text-3)', fontSize: '0.82rem' }}>
+                <CheckCircle2 size={24} color="var(--success)" style={{ margin: '0 auto 8px', display: 'block' }} />
                 All clear! No active alerts.
               </div>
             ) : (
               filteredAlerts.map(a => {
                 const isCritical = a.severity === 'critical';
                 const isWarning = a.severity === 'warning';
-                const color = isCritical ? 'var(--danger, #EC8F95)' : (isWarning ? 'var(--warning, #E3BD7A)' : 'var(--accent, #8CA9EE)');
+                const color = isCritical ? 'var(--danger)' : (isWarning ? 'var(--warning)' : 'var(--accent)');
 
                 return (
                   <div
                     key={a.id}
                     style={{
                       padding: '10px 12px',
-                      borderRadius: 'var(--radius-sm, 6px)',
-                      background: a.status === 'active' ? 'var(--surface-2, #1B212A)' : 'transparent',
+                      borderRadius: 'var(--radius-sm)',
+                      background: a.status === 'active' ? 'var(--surface-2)' : 'transparent',
                       borderLeft: `3px solid ${color}`,
                       marginBottom: '6px',
                       display: 'flex',
@@ -218,15 +193,15 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                     }}
                   >
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <span style={{ fontWeight: 600, fontSize: '0.82rem', color: 'var(--text-1, #E4E8EE)' }}>
+                      <span style={{ fontWeight: 600, fontSize: '0.82rem', color: 'var(--text-1)' }}>
                         {a.title}
                       </span>
-                      <span style={{ fontSize: '0.68rem', color: 'var(--text-3, #8F99AA)' }}>
+                      <span style={{ fontSize: '0.68rem', color: 'var(--text-3)' }}>
                         {new Date(a.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
                       </span>
                     </div>
 
-                    <p style={{ margin: 0, fontSize: '0.76rem', color: 'var(--text-2, #A9B2C0)', lineHeight: 1.35 }}>
+                    <p style={{ margin: 0, fontSize: '0.76rem', color: 'var(--text-2)', lineHeight: 1.35 }}>
                       {a.message}
                     </p>
 
@@ -247,8 +222,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                             onClick={() => onAcknowledge(a.id)}
                             style={{
                               background: 'transparent',
-                              border: '1px solid var(--border, #262D39)',
-                              color: 'var(--text-2, #A9B2C0)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--text-2)',
                               padding: '2px 6px',
                               borderRadius: '4px',
                               fontSize: '0.7rem',
@@ -262,8 +237,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                             onClick={() => setSnoozeMenuOpenId(prev => prev === a.id ? null : a.id)}
                             style={{
                               background: 'transparent',
-                              border: '1px solid var(--border, #262D39)',
-                              color: 'var(--text-2, #A9B2C0)',
+                              border: '1px solid var(--border)',
+                              color: 'var(--text-2)',
                               padding: '2px 6px',
                               borderRadius: '4px',
                               fontSize: '0.7rem',
@@ -279,8 +254,8 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                               position: 'absolute',
                               bottom: '24px',
                               right: 0,
-                              background: 'var(--surface-3, #232B36)',
-                              border: '1px solid var(--border, #262D39)',
+                              background: 'var(--surface-3)',
+                              border: '1px solid var(--border)',
                               borderRadius: '4px',
                               boxShadow: '0 4px 12px rgba(0,0,0,0.4)',
                               zIndex: 10,
@@ -302,7 +277,7 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
                                   style={{
                                     background: 'transparent',
                                     border: 'none',
-                                    color: 'var(--text-1, #E4E8EE)',
+                                    color: 'var(--text-1)',
                                     padding: '4px 8px',
                                     fontSize: '0.7rem',
                                     textAlign: 'left',

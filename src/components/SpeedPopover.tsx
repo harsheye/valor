@@ -1,14 +1,16 @@
+import { CinemaIcon } from './player/CinemaControls';
 import React from 'react';
 
 interface SpeedPopoverProps {
+  cinema?: boolean;
   playbackRate: number;
   setPlaybackRate: (rate: number) => void;
   videoRef: React.RefObject<HTMLVideoElement | null>;
   onClose: () => void;
 }
 
-export const SpeedPopover: React.FC<SpeedPopoverProps> = ({ playbackRate, setPlaybackRate, videoRef, onClose }) => {
-  const speeds = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0];
+export const SpeedPopover: React.FC<SpeedPopoverProps> = ({ cinema, playbackRate, setPlaybackRate, videoRef, onClose }) => {
+  const speeds = [0.5, 0.75, 1.0, 1.25, 1.5];
 
   const applySpeed = (speed: number) => {
     if (videoRef.current) {
@@ -17,6 +19,24 @@ export const SpeedPopover: React.FC<SpeedPopoverProps> = ({ playbackRate, setPla
     setPlaybackRate(speed);
     onClose();
   };
+
+  if (cinema) {
+    const nearest = speeds.reduce((a, b) => Math.abs(b - playbackRate) < Math.abs(a - playbackRate) ? b : a);
+    return (
+      <div className="cinema-speed" onClick={e => e.stopPropagation()}>
+        <header>Playback Speed
+          <button onClick={onClose} title="Close playback speed"><CinemaIcon name="x" /></button>
+        </header>
+        <div className="cinema-stops">
+          {speeds.map(speed => (
+            <button key={speed} aria-pressed={speed === nearest} onClick={() => applySpeed(speed)}>
+              {speed}x{speed === 1 && <span> (Normal)</span>}
+            </button>
+          ))}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

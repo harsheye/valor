@@ -71,30 +71,18 @@ export const ThirdPartyMonitor: React.FC<ThirdPartyMonitorProps> = ({
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: '1.1rem', color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+          <h2 style={{ margin: 0, fontSize: '1.1rem', color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
             3rd-Party APIs & Provider Health
           </h2>
-          <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--text-3, #8F99AA)' }}>
+          <p style={{ margin: '4px 0 0', fontSize: '0.8rem', color: 'var(--text-3)' }}>
             Real-time ping probes, upstream latency tracking, rate-limit consumption and API key lifecycle management.
           </p>
         </div>
 
-        <button
+        <button data-variant="outline"
           onClick={onCheckHealth}
           disabled={isChecking}
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '6px',
-            background: 'var(--surface-2, #1B212A)',
-            border: '1px solid var(--border, #262D39)',
-            color: 'var(--text-1, #E4E8EE)',
-            padding: '7px 14px',
-            borderRadius: 'var(--radius-sm, 8px)',
-            fontSize: '0.82rem',
-            fontWeight: 600,
-            cursor: isChecking ? 'not-allowed' : 'pointer'
-          }}
+          className="va-btn"
         >
           <RefreshCw size={14} className={isChecking ? 'spin-slow' : ''} />
           <span>{isChecking ? 'Probing Providers…' : 'Probe Endpoints Now'}</span>
@@ -104,32 +92,24 @@ export const ThirdPartyMonitor: React.FC<ThirdPartyMonitorProps> = ({
       {/* Provider Cards */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))',
         gap: '16px'
       }}>
         {displayList.map(p => {
           const isOnline = p.status === 'online';
           const isDegraded = p.status === 'degraded';
-          const statusCol = isOnline ? 'var(--success, #86CDA6)' : (isDegraded ? 'var(--warning, #E3BD7A)' : 'var(--danger, #EC8F95)');
+          const statusCol = isOnline ? 'var(--success)' : (isDegraded ? 'var(--warning)' : 'var(--danger)');
           const needsRotation = (p.keyRotationDays || 100) < 30;
 
           return (
             <div
               key={p.name}
-              style={{
-                background: 'var(--surface-1, #151A21)',
-                border: '1px solid var(--border, #262D39)',
-                borderRadius: 'var(--radius-md, 12px)',
-                padding: '18px',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '12px'
-              }}
+              className="va-panel" style={{padding: '18px', display: 'flex', flexDirection: 'column', gap: '12px'}}
             >
               <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', gap: '8px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                  <Globe size={18} color="var(--accent, #8CA9EE)" />
-                  <h4 style={{ margin: 0, fontSize: '0.9rem', color: 'var(--text-1, #E4E8EE)' }}>
+                  <Globe size={18} color="var(--accent)" />
+                  <h4 style={{ margin: 0, fontSize: '0.9rem', color: 'var(--text-1)' }}>
                     {p.name}
                   </h4>
                 </div>
@@ -149,14 +129,14 @@ export const ThirdPartyMonitor: React.FC<ThirdPartyMonitorProps> = ({
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px', fontSize: '0.78rem' }}>
                 <div>
-                  <span style={{ color: 'var(--text-3, #8F99AA)' }}>Response Latency:</span>
-                  <div style={{ fontWeight: 600, color: p.latencyMs > 300 ? 'var(--warning, #E3BD7A)' : 'var(--text-1, #E4E8EE)' }}>
+                  <span style={{ color: 'var(--text-3)' }}>Response Latency:</span>
+                  <div style={{ fontWeight: 600, color: p.latencyMs > 300 ? 'var(--warning)' : 'var(--text-1)' }}>
                     {p.latencyMs} ms
                   </div>
                 </div>
                 <div>
-                  <span style={{ color: 'var(--text-3, #8F99AA)' }}>Quota Remaining:</span>
-                  <div style={{ fontWeight: 600, color: 'var(--text-1, #E4E8EE)' }}>
+                  <span style={{ color: 'var(--text-3)' }}>Quota Remaining:</span>
+                  <div style={{ fontWeight: 600, color: 'var(--text-1)' }}>
                     {p.quotaRemaining || 'Available'}
                   </div>
                 </div>
@@ -167,13 +147,13 @@ export const ThirdPartyMonitor: React.FC<ThirdPartyMonitorProps> = ({
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'space-between',
-                background: needsRotation ? 'rgba(227, 189, 122, 0.1)' : 'var(--surface-2, #1B212A)',
-                border: `1px solid ${needsRotation ? 'var(--warning, #E3BD7A)' : 'transparent'}`,
+                background: needsRotation ? 'rgba(227, 189, 122, 0.1)' : 'var(--surface-2)',
+                border: `1px solid ${needsRotation ? 'var(--warning)' : 'transparent'}`,
                 padding: '8px 12px',
                 borderRadius: '6px',
                 fontSize: '0.74rem'
               }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: needsRotation ? 'var(--warning, #E3BD7A)' : 'var(--text-2, #A9B2C0)' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', color: needsRotation ? 'var(--warning)' : 'var(--text-2)' }}>
                   <Key size={13} />
                   <span>
                     {needsRotation ? `API Key expires in ${p.keyRotationDays} days!` : `Key valid (${p.keyRotationDays || 90}d left)`}
@@ -187,8 +167,8 @@ export const ThirdPartyMonitor: React.FC<ThirdPartyMonitorProps> = ({
                       setTimeout(() => setRotatedKeyName(null), 3000);
                     }}
                     style={{
-                      background: 'var(--warning, #E3BD7A)',
-                      color: '#000',
+                      background: 'var(--warning)',
+                      color: 'var(--on-accent)',
                       border: 'none',
                       borderRadius: '4px',
                       padding: '2px 6px',

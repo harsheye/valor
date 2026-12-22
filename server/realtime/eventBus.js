@@ -239,7 +239,7 @@ export class EventBus {
 
   writeSSE(res, envelope) {
     try {
-      res.write(`id: ${envelope.id}\nevent: ${envelope.type}\ndata: ${JSON.stringify(envelope)}\n\n`);
+      res.write(`id: ${envelope.id}\ndata: ${JSON.stringify(envelope)}\n\n`);
     } catch (err) {
       // Broken pipe or closed connection
     }

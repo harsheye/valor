@@ -16,11 +16,18 @@ export class SecurityManager {
     this.adminIpAllowlist = new Set(['127.0.0.1', '::1', 'localhost']);
     this.dataStore = null;
 
-    this.initSampleAdminSessions();
+
   }
 
   setDataStore(ds) {
     this.dataStore = ds;
+    if (ds.sqliteDb) {
+      ds.sqliteDb.exec('CREATE TABLE IF NOT EXISTS admin_access_rules (id TEXT PRIMARY KEY, entry TEXT NOT NULL)');
+      for (const row of ds.sqliteDb.prepare('SELECT entry FROM admin_access_rules').all()) {
+        const item = JSON.parse(row.entry);
+        this.blockList.set(item.id,item);
+      }
+    }
     this.syncBlockListFromDb();
   }
 
@@ -51,20 +58,6 @@ export class SecurityManager {
 
   initDefaultBlockList() {
     // Start with a clean, unpolluted real blocklist
-  }
-
-  initSampleAdminSessions() {
-    this.adminSessions.set('val_admin_session_primary', {
-      id: 'sess_admin_primary',
-      token: 'val_admin_session_primary',
-      username: 'admin',
-      role: 'owner',
-      ip: '127.0.0.1',
-      userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/133.0',
-      createdAt: new Date().toISOString(),
-      lastActiveAt: new Date().toISOString(),
-      isCurrent: true
-    });
   }
 
   /**
@@ -127,6 +120,7 @@ export class SecurityManager {
       createdAt: new Date().toISOString()
     };
 
+    this.dataStore?.sqliteDb?.prepare('INSERT OR REPLACE INTO admin_access_rules VALUES (?,?)').run(id, JSON.stringify(entry));
     this.blockList.set(id, entry);
 
     // Remove from auto-block suggestions if present
@@ -160,6 +154,7 @@ export class SecurityManager {
     const entry = this.blockList.get(id);
     if (!entry) return false;
 
+    this.dataStore?.sqliteDb?.prepare('DELETE FROM admin_access_rules WHERE id=?').run(id);
     this.blockList.delete(id);
 
     auditLogger.logAction({
@@ -243,7 +238,7 @@ export class SecurityManager {
   }
 
   getBlockList() {
-    return Array.from(this.blockList.values());
+    return Array.from(this.blockList.values()).filter(b => !b.expiresAt || Date.parse(b.expiresAt) > Date.now());
   }
 
   getAdminSessions(currentSessionToken = null) {

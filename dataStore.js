@@ -1,3 +1,4 @@
+import { pageView } from './server/realtime/audience.js';
 // ==============================================================================
 // Valor Enterprise Data Store (PostgreSQL + Redis Lazy Loading Cache + Fallback)
 // ==============================================================================
@@ -5,37 +6,29 @@
 import pg from 'pg';
 import Redis from 'ioredis';
 import crypto from 'crypto';
-import bcrypt from 'bcryptjs';
 import { lookupIpIntelligence, getFlagEmoji } from './geoLookup.js';
-import { runAccountMigrations } from './server/db/accountMigration.js';
-
-try {
-  if (typeof process.loadEnvFile === 'function') {
-    process.loadEnvFile();
-  }
-} catch {}
 
 const { Pool } = pg;
 
 export class DataStore {
   constructor(options = {}) {
     const pgUser = process.env.POSTGRES_USER || process.env.PGUSER || process.env.DB_USERNAME || 'valor_user';
-    const pgPass = process.env.POSTGRES_PASSWORD || process.env.PGPASSWORD || process.env.DB_PASSWORD || 'ValorPass2026!';
+    const pgPass = process.env.POSTGRES_PASSWORD || process.env.PGPASSWORD || process.env.DB_PASSWORD || '';
     const pgHost = process.env.POSTGRES_HOST || process.env.PGHOST || process.env.DB_HOST || 'localhost';
     const pgPort = process.env.POSTGRES_PORT || process.env.PGPORT || process.env.DB_PORT || '5432';
     const pgDb = process.env.POSTGRES_DB || process.env.PGDATABASE || process.env.DB_DATABASE_NAME || 'valor';
     const defaultPgUrl = `postgresql://${encodeURIComponent(pgUser)}:${encodeURIComponent(pgPass)}@${pgHost}:${pgPort}/${pgDb}`;
 
-    this.pgUrl = options.pgUrl || process.env.DATABASE_URL || defaultPgUrl;
+    this.pgUrl = options.pgUrl || process.env.DATABASE_URL || (pgPass ? defaultPgUrl : null);
 
     const redisUser = process.env.REDIS_USER || process.env.REDIS_USERNAME || 'admin';
-    const redisPass = process.env.REDIS_PASSWORD || 'AdminPass2026!';
+    const redisPass = process.env.REDIS_PASSWORD || '';
     const redisHost = process.env.REDIS_HOST || 'localhost';
     const redisPort = process.env.REDIS_PORT || '6379';
     const redisAuth = redisUser ? `${encodeURIComponent(redisUser)}:${encodeURIComponent(redisPass)}@` : (redisPass ? `:${encodeURIComponent(redisPass)}@` : '');
     const defaultRedisUrl = `redis://${redisAuth}${redisHost}:${redisPort}`;
 
-    this.redisUrl = options.redisUrl || process.env.REDIS_URL || defaultRedisUrl;
+    this.redisUrl = options.redisUrl || process.env.REDIS_URL || (redisPass ? defaultRedisUrl : null);
     this.sqliteDb = options.sqliteDb || null;
 
     this.pgPool = null;
@@ -43,23 +36,18 @@ export class DataStore {
     this.isPgConnected = false;
     this.isRedisConnected = false;
 
-    // Multi-tier L1 In-Memory Cache with TTL & Eviction
-    this.memoryCache = new Map();
-    this.cacheStats = { hits: 0, misses: 0 };
-
     this.CACHE_TTL = {
       PROFILES: 300,        // 5 minutes
       PROFILE_DATA: 3600,   // 1 hour
       SETTINGS: 3600,       // 1 hour
       SESSION: 86400,       // 24 hours
-      ACCOUNT: 1800,        // 30 minutes
-      BOOKMARKS: 3600       // 1 hour
+      ACCOUNT: 1800         // 30 minutes
     };
   }
 
   async initialize() {
     // 1. Initialize PostgreSQL
-    try {
+    if (this.pgUrl) try {
       this.pgPool = new Pool({
         connectionString: this.pgUrl,
         max: 20,
@@ -67,48 +55,35 @@ export class DataStore {
         connectionTimeoutMillis: 3000,
       });
 
-      const client = await this.pgPool.connect();
-      const res = await client.query('SELECT NOW() AS now, current_database() AS db;');
-      client.release();
+      this.pgPool.on('error', err=>console.warn('[Development database]',err.message));
+      const res = await this.pgPool.query('SELECT NOW() AS now, current_database() AS db;');
       this.isPgConnected = true;
-      let pgHostDisplay = '5432';
-      try {
-        const u = new URL(this.pgUrl);
-        pgHostDisplay = `${u.hostname}:${u.port || 5432}`;
-      } catch {}
-      console.log(`\x1b[32m[PostgreSQL]\x1b[0m Connected to PostgreSQL database "${res.rows[0].db}" at ${pgHostDisplay}`);
+      console.log(`\x1b[32m[PostgreSQL]\x1b[0m Connected to Docker PostgreSQL database "${res.rows[0].db}" on the development database`);
     } catch (err) {
       this.isPgConnected = false;
-      console.warn(`\x1b[33m[PostgreSQL Warning]\x1b[0m Could not connect to Postgres (${err.message}). Using local storage fallback.`);
+      console.warn(`\x1b[33m[PostgreSQL Warning]\x1b[0m Could not connect to Docker Postgres (${err.message}). Using local storage fallback.`);
     }
 
     // 2. Initialize Redis (Lazy Loading Cache)
-    try {
+    if (this.redisUrl) try {
       this.redis = new Redis(this.redisUrl, {
         maxRetriesPerRequest: 2,
         connectTimeout: 3000,
-        retryStrategy: (times) => (times > 3 ? null : Math.min(times * 500, 2000)),
+        retryStrategy: times => Math.min(times * 500, 10000),
       });
 
-      this.redis.on('error', (err) => {
-        if (!this.isRedisConnected) {
-          // Suppress noise on initial failed connection
-        }
-      });
+      this.redis.on('ready',()=>{this.isRedisConnected=true;});
+      this.redis.on('close',()=>{this.isRedisConnected=false;});
+      this.redis.on('error',()=>{this.isRedisConnected=false;});
 
       const ping = await this.redis.ping();
       if (ping === 'PONG') {
         this.isRedisConnected = true;
-        let redisHostDisplay = '6379';
-        try {
-          const u = new URL(this.redisUrl);
-          redisHostDisplay = `${u.hostname}:${u.port || 6379}`;
-        } catch {}
-        console.log(`\x1b[32m[Redis Cache]\x1b[0m Connected to Redis server at ${redisHostDisplay} (Lazy Loading enabled)`);
+        console.log(`\x1b[32m[Redis Cache]\x1b[0m Connected to Docker Redis server on the development cache (Lazy Loading enabled)`);
       }
     } catch (err) {
       this.isRedisConnected = false;
-      console.warn(`\x1b[33m[Redis Warning]\x1b[0m Could not connect to Redis (${err.message}). Lazy caching disabled.`);
+      console.warn(`\x1b[33m[Redis Warning]\x1b[0m Could not connect to Docker Redis (${err.message}). Lazy caching disabled.`);
     }
 
     // Run table verification for both PostgreSQL and SQLite
@@ -121,8 +96,6 @@ export class DataStore {
   }
 
   async ensureTables() {
-    await runAccountMigrations(this.pgPool, this.sqliteDb);
-
     if (this.isPgConnected && this.pgPool) {
       const initSql = `
       CREATE TABLE IF NOT EXISTS profiles (
@@ -133,9 +106,14 @@ export class DataStore {
           created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
       );
 
-      CREATE EXTENSION IF NOT EXISTS "pgcrypto";
-
       CREATE TABLE IF NOT EXISTS accounts (
+          username VARCHAR(255) PRIMARY KEY,
+          password VARCHAR(255) NOT NULL,
+          email VARCHAR(255),
+          created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS player_accounts (
           id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
           profile_name VARCHAR(255) NOT NULL,
           username VARCHAR(255) NOT NULL,
@@ -319,73 +297,17 @@ export class DataStore {
             reason TEXT,
             created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
         );
-
-        CREATE TABLE IF NOT EXISTS realtime_events (
-            id VARCHAR(64) PRIMARY KEY,
-            type VARCHAR(64) NOT NULL,
-            ts TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-            actor VARCHAR(128),
-            subject VARCHAR(255),
-            data JSONB DEFAULT '{}'::jsonb,
-            v INT DEFAULT 1
-        );
-
-        CREATE TABLE IF NOT EXISTS alert_rules (
-            id VARCHAR(128) PRIMARY KEY,
-            name VARCHAR(255) NOT NULL,
-            condition_type VARCHAR(64) NOT NULL,
-            threshold NUMERIC DEFAULT 0,
-            operator VARCHAR(16) DEFAULT '>',
-            severity VARCHAR(32) DEFAULT 'warning',
-            cooldown_minutes INT DEFAULT 15,
-            quiet_hours_start VARCHAR(8),
-            quiet_hours_end VARCHAR(8),
-            channels JSONB DEFAULT '["in_app"]'::jsonb,
-            enabled BOOLEAN DEFAULT TRUE,
-            last_triggered_at TIMESTAMP WITH TIME ZONE,
-            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS alerts_history (
-            id VARCHAR(128) PRIMARY KEY,
-            rule_id VARCHAR(128),
-            rule_name VARCHAR(255),
-            severity VARCHAR(32),
-            title VARCHAR(255),
-            message TEXT,
-            data JSONB,
-            status VARCHAR(32) DEFAULT 'active',
-            snoozed_until TIMESTAMP WITH TIME ZONE,
-            acknowledged_at TIMESTAMP WITH TIME ZONE,
-            acknowledged_by VARCHAR(128),
-            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS audit_logs (
-            id VARCHAR(128) PRIMARY KEY,
-            actor VARCHAR(128) NOT NULL,
-            action VARCHAR(128) NOT NULL,
-            subject_type VARCHAR(64),
-            subject_id VARCHAR(255),
-            old_values JSONB,
-            new_values JSONB,
-            ip VARCHAR(64),
-            user_agent TEXT,
-            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-        );
-
-        CREATE TABLE IF NOT EXISTS block_list (
-            id VARCHAR(128) PRIMARY KEY,
-            type VARCHAR(32) NOT NULL,
-            value VARCHAR(255) NOT NULL,
-            reason TEXT,
-            expires_at TIMESTAMP WITH TIME ZONE,
-            created_by VARCHAR(128),
-            created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
-        );
       `;
       try {
         await this.pgPool.query(initSql);
+        await this.pgPool.query(`ALTER TABLE analytics_sessions
+          ADD COLUMN IF NOT EXISTS device_id VARCHAR(128),
+          ADD COLUMN IF NOT EXISTS country VARCHAR(64),
+          ADD COLUMN IF NOT EXISTS country_code VARCHAR(8),
+          ADD COLUMN IF NOT EXISTS city VARCHAR(128),
+          ADD COLUMN IF NOT EXISTS region VARCHAR(128),
+          ADD COLUMN IF NOT EXISTS isp VARCHAR(255),
+          ADD COLUMN IF NOT EXISTS reverse_dns TEXT`);
         await this.pgPool.query(`ALTER TABLE analytics_traffic_logs ADD COLUMN IF NOT EXISTS device VARCHAR(64) DEFAULT 'Desktop';`).catch(() => {});
         await this.pgPool.query(`ALTER TABLE analytics_traffic_logs ADD COLUMN IF NOT EXISTS device_id VARCHAR(128);`).catch(() => {});
         await this.pgPool.query(`ALTER TABLE analytics_traffic_logs ADD COLUMN IF NOT EXISTS referer TEXT;`).catch(() => {});
@@ -419,81 +341,6 @@ export class DataStore {
     if (this.sqliteDb) {
       try {
         this.sqliteDb.exec(`
-          CREATE TABLE IF NOT EXISTS profiles (
-            userId TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            username TEXT,
-            password TEXT,
-            createdAt TEXT DEFAULT (datetime('now'))
-          );
-
-          CREATE TABLE IF NOT EXISTS settings (
-            userId TEXT PRIMARY KEY,
-            settingsJson TEXT NOT NULL,
-            updatedAt TEXT DEFAULT (datetime('now'))
-          );
-
-          CREATE TABLE IF NOT EXISTS history (
-            userId TEXT NOT NULL,
-            videoId TEXT NOT NULL,
-            title TEXT NOT NULL,
-            url TEXT,
-            type TEXT,
-            fileName TEXT,
-            duration REAL,
-            currentTime REAL,
-            lastPlayedDate TEXT,
-            totalTimeWatched REAL,
-            rating INTEGER,
-            timeToFinish REAL,
-            sessions TEXT,
-            localFilePath TEXT,
-            playedDates TEXT,
-            format TEXT,
-            streams TEXT,
-            audioTracks TEXT,
-            subtitleTracks TEXT,
-            episode INTEGER,
-            season INTEGER,
-            color TEXT,
-            tmdbId INTEGER,
-            hasScrobbledTrakt INTEGER DEFAULT 0,
-            PRIMARY KEY (userId, videoId)
-          );
-
-          CREATE TABLE IF NOT EXISTS bookmarks (
-            userId TEXT NOT NULL,
-            videoId TEXT NOT NULL,
-            id TEXT NOT NULL,
-            time REAL NOT NULL,
-            endTime REAL,
-            label TEXT NOT NULL,
-            isIntro INTEGER DEFAULT 0,
-            isOutro INTEGER DEFAULT 0,
-            skipEnabled INTEGER DEFAULT 0,
-            title TEXT,
-            description TEXT,
-            category TEXT,
-            startTime REAL,
-            thumbnail TEXT,
-            favorite INTEGER DEFAULT 0,
-            createdAt TEXT DEFAULT (datetime('now')),
-            updatedAt TEXT DEFAULT (datetime('now')),
-            episode INTEGER,
-            season INTEGER,
-            color TEXT,
-            tmdbId INTEGER,
-            userName TEXT,
-            userTime TEXT,
-            mediaName TEXT,
-            createdBy TEXT DEFAULT 'manual',
-            PRIMARY KEY (userId, videoId, id)
-          );
-
-          CREATE INDEX IF NOT EXISTS idx_bookmarks_tmdb ON bookmarks(tmdbId, season, episode);
-          CREATE INDEX IF NOT EXISTS idx_bookmarks_videoId ON bookmarks(videoId);
-          CREATE INDEX IF NOT EXISTS idx_bookmarks_userId ON bookmarks(userId);
-
           CREATE TABLE IF NOT EXISTS blocked_ips (
             ip TEXT PRIMARY KEY,
             reason TEXT,
@@ -604,70 +451,6 @@ export class DataStore {
             response_body TEXT,
             created_at TEXT DEFAULT (datetime('now'))
           );
-
-          CREATE TABLE IF NOT EXISTS realtime_events (
-            id TEXT PRIMARY KEY,
-            type TEXT NOT NULL,
-            ts TEXT DEFAULT (datetime('now')),
-            actor TEXT,
-            subject TEXT,
-            data TEXT,
-            v INTEGER DEFAULT 1
-          );
-
-          CREATE TABLE IF NOT EXISTS alert_rules (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            condition_type TEXT NOT NULL,
-            threshold REAL DEFAULT 0,
-            operator TEXT DEFAULT '>',
-            severity TEXT DEFAULT 'warning',
-            cooldown_minutes INTEGER DEFAULT 15,
-            quiet_hours_start TEXT,
-            quiet_hours_end TEXT,
-            channels TEXT,
-            enabled INTEGER DEFAULT 1,
-            last_triggered_at TEXT,
-            created_at TEXT DEFAULT (datetime('now'))
-          );
-
-          CREATE TABLE IF NOT EXISTS alerts_history (
-            id TEXT PRIMARY KEY,
-            rule_id TEXT,
-            rule_name TEXT,
-            severity TEXT,
-            title TEXT,
-            message TEXT,
-            data TEXT,
-            status TEXT DEFAULT 'active',
-            snoozed_until TEXT,
-            acknowledged_at TEXT,
-            acknowledged_by TEXT,
-            created_at TEXT DEFAULT (datetime('now'))
-          );
-
-          CREATE TABLE IF NOT EXISTS audit_logs (
-            id TEXT PRIMARY KEY,
-            actor TEXT NOT NULL,
-            action TEXT NOT NULL,
-            subject_type TEXT,
-            subject_id TEXT,
-            old_values TEXT,
-            new_values TEXT,
-            ip TEXT,
-            user_agent TEXT,
-            created_at TEXT DEFAULT (datetime('now'))
-          );
-
-          CREATE TABLE IF NOT EXISTS block_list (
-            id TEXT PRIMARY KEY,
-            type TEXT NOT NULL,
-            value TEXT NOT NULL,
-            reason TEXT,
-            expires_at TEXT,
-            created_by TEXT,
-            created_at TEXT DEFAULT (datetime('now'))
-          );
         `);
 
         // Migration columns
@@ -681,6 +464,7 @@ export class DataStore {
           "ALTER TABLE analytics_devices ADD COLUMN lat REAL",
           "ALTER TABLE analytics_devices ADD COLUMN lon REAL",
           "ALTER TABLE analytics_devices ADD COLUMN reverse_dns TEXT",
+          "ALTER TABLE analytics_sessions ADD COLUMN device_id TEXT",
           "ALTER TABLE analytics_sessions ADD COLUMN country TEXT",
           "ALTER TABLE analytics_sessions ADD COLUMN country_code TEXT",
           "ALTER TABLE analytics_sessions ADD COLUMN city TEXT",
@@ -747,107 +531,44 @@ export class DataStore {
   }
 
   // --------------------------------------------------------------------------
-  // Multi-Tier Cache Helpers (L1 In-Memory + L2 Redis)
+  // Redis Lazy Cache Helpers
   // --------------------------------------------------------------------------
   async cacheGet(key) {
-    const now = Date.now();
-    // 1. Check L1 Memory Cache first
-    if (this.memoryCache.has(key)) {
-      const entry = this.memoryCache.get(key);
-      if (entry.expiresAt > now) {
-        this.cacheStats.hits++;
-        if (this.isRedisConnected && this.redis) {
-          this.redis.incr('valor:stats:cache_hits').catch(() => {});
-        }
-        return JSON.parse(JSON.stringify(entry.value));
-      } else {
-        this.memoryCache.delete(key);
+    if (!this.isRedisConnected || !this.redis) return null;
+    try {
+      const data = await this.redis.get(key);
+      if (data) {
+        // Increment hit counter asynchronously
+        this.redis.incr('valor:stats:cache_hits').catch(() => {});
+        return JSON.parse(data);
       }
+      this.redis.incr('valor:stats:cache_misses').catch(() => {});
+      return null;
+    } catch (e) {
+      return null;
     }
-
-    // 2. Check L2 Redis cache if connected
-    if (this.isRedisConnected && this.redis) {
-      try {
-        const data = await this.redis.get(key);
-        if (data) {
-          const parsed = JSON.parse(data);
-          // Populate L1 cache with remaining or default TTL
-          this.memoryCache.set(key, { value: parsed, expiresAt: now + 3600000 });
-          this.cacheStats.hits++;
-          this.redis.incr('valor:stats:cache_hits').catch(() => {});
-          return parsed;
-        }
-        this.cacheStats.misses++;
-        this.redis.incr('valor:stats:cache_misses').catch(() => {});
-        return null;
-      } catch (e) {
-        this.cacheStats.misses++;
-        return null;
-      }
-    }
-
-    this.cacheStats.misses++;
-    return null;
   }
 
   async cacheSet(key, value, ttlSeconds = 3600) {
-    const now = Date.now();
-    const effectiveTtl = ttlSeconds && ttlSeconds > 0 ? ttlSeconds : 3600;
-
-    // 1. Store in L1 In-Memory Cache
-    if (this.memoryCache.size > 3000) {
-      // Evict expired or oldest keys
-      const keysToDelete = [];
-      for (const [k, v] of this.memoryCache.entries()) {
-        if (v.expiresAt <= now || keysToDelete.length < 300) {
-          keysToDelete.push(k);
-        }
-      }
-      keysToDelete.forEach(k => this.memoryCache.delete(k));
-    }
-
-    this.memoryCache.set(key, {
-      value: JSON.parse(JSON.stringify(value)),
-      expiresAt: now + (effectiveTtl * 1000)
-    });
-
-    // 2. Store in L2 Redis if connected
-    if (this.isRedisConnected && this.redis) {
-      try {
-        await this.redis.set(key, JSON.stringify(value), 'EX', effectiveTtl);
-      } catch (e) {
-        // Ignore cache write error
-      }
+    if (!this.isRedisConnected || !this.redis) return;
+    try {
+      await this.redis.set(key, JSON.stringify(value), 'EX', ttlSeconds);
+    } catch (e) {
+      // Ignore cache write error
     }
   }
 
   async cacheDel(patternOrKey) {
-    // 1. Delete from L1 In-Memory Cache
-    if (patternOrKey.includes('*')) {
-      const regexStr = '^' + patternOrKey.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&').replace(/\\\*/g, '.*') + '$';
-      const regex = new RegExp(regexStr);
-      for (const key of Array.from(this.memoryCache.keys())) {
-        if (regex.test(key)) {
-          this.memoryCache.delete(key);
+    if (!this.isRedisConnected || !this.redis) return;
+    try {
+      if (patternOrKey.includes('*')) {
+        for await (const keys of this.redis.scanStream({ match: patternOrKey, count: 200 })) {
+          if (keys.length) await this.redis.del(...keys);
         }
+      } else {
+        await this.redis.del(patternOrKey);
       }
-    } else {
-      this.memoryCache.delete(patternOrKey);
-    }
-
-    // 2. Delete from L2 Redis if connected
-    if (this.isRedisConnected && this.redis) {
-      try {
-        if (patternOrKey.includes('*')) {
-          const keys = await this.redis.keys(patternOrKey);
-          if (keys.length > 0) {
-            await this.redis.del(...keys);
-          }
-        } else {
-          await this.redis.del(patternOrKey);
-        }
-      } catch (e) {}
-    }
+    } catch (e) {}
   }
 
   // --------------------------------------------------------------------------
@@ -855,7 +576,7 @@ export class DataStore {
   // --------------------------------------------------------------------------
   async getProfiles(username = null) {
     const cacheKey = username ? `valor:cache:profiles:u_${username}` : 'valor:cache:profiles:all';
-    
+
     // 1. Check Redis Cache
     const cached = await this.cacheGet(cacheKey);
     if (cached) {
@@ -872,7 +593,7 @@ export class DataStore {
           params.push(username);
         }
         query += ' ORDER BY created_at ASC';
-        
+
         const res = await this.pgPool.query(query, params);
         const profiles = res.rows;
 
@@ -926,6 +647,9 @@ export class DataStore {
     return { userId, name, username };
   }
 
+  // --------------------------------------------------------------------------
+  // User Profile Data & Playback History (with Lazy Loading)
+  // --------------------------------------------------------------------------
   async deleteProfile(userId) {
     if (!userId || userId === 'local') return { success: false, error: 'Invalid userId' };
 
@@ -940,7 +664,7 @@ export class DataStore {
         if (profRes.rows.length > 0 && profRes.rows[0].username) {
           username = profRes.rows[0].username;
         } else {
-          const accRes = await this.pgPool.query('SELECT username FROM accounts WHERE id::text = $1', [userId]);
+          const accRes = await this.pgPool.query('SELECT username FROM player_accounts WHERE id::text = $1', [userId]);
           if (accRes.rows.length > 0) username = accRes.rows[0].username;
         }
 
@@ -961,10 +685,10 @@ export class DataStore {
 
         if (accountDeleted) {
           if (username) {
-            await this.pgPool.query('DELETE FROM accounts WHERE username_lower = $1 OR id::text = $2', [username.toLowerCase(), userId]);
+            await this.pgPool.query('DELETE FROM player_accounts WHERE username_lower = $1 OR id::text = $2', [username.toLowerCase(), userId]);
             await this.pgPool.query('DELETE FROM user_sessions WHERE username = $1 OR user_id = $2', [username, userId]);
           } else {
-            await this.pgPool.query('DELETE FROM accounts WHERE id::text = $1', [userId]);
+            await this.pgPool.query('DELETE FROM player_accounts WHERE id::text = $1', [userId]);
           }
         }
       } catch (err) {
@@ -980,7 +704,7 @@ export class DataStore {
           if (prof && prof.username) {
             username = prof.username;
           } else {
-            const acc = this.sqliteDb.prepare('SELECT username FROM accounts WHERE id = ?').get(userId);
+            const acc = this.sqliteDb.prepare('SELECT username FROM player_accounts WHERE id = ?').get(userId);
             if (acc) username = acc.username;
           }
         }
@@ -1001,10 +725,10 @@ export class DataStore {
 
         if (accountDeleted) {
           if (username) {
-            this.sqliteDb.prepare('DELETE FROM accounts WHERE username_lower = ? OR id = ?').run(username.toLowerCase(), userId);
+            this.sqliteDb.prepare('DELETE FROM player_accounts WHERE username_lower = ? OR id = ?').run(username.toLowerCase(), userId);
             try { this.sqliteDb.prepare('DELETE FROM user_sessions WHERE username = ? OR user_id = ?').run(username, userId); } catch {}
           } else {
-            this.sqliteDb.prepare('DELETE FROM accounts WHERE id = ?').run(userId);
+            this.sqliteDb.prepare('DELETE FROM player_accounts WHERE id = ?').run(userId);
           }
         }
       } catch (err) {
@@ -1032,10 +756,9 @@ export class DataStore {
   // User Profile Data & Playback History (with Multi-Tier Cache)
   // --------------------------------------------------------------------------
   async getProfileData(userId) {
-    const activeUserId = userId || 'local';
-    const cacheKey = `valor:cache:profile_data:${activeUserId}`;
+    const cacheKey = `valor:cache:profile_data:${userId}`;
 
-    // 1. Check Multi-Tier Cache (L1 Memory + L2 Redis)
+    // 1. Check Redis Cache
     const cached = await this.cacheGet(cacheKey);
     if (cached) {
       return cached;
@@ -1045,35 +768,14 @@ export class DataStore {
     if (this.isPgConnected) {
       try {
         // Fetch Settings
-        const settingsRes = await this.pgPool.query('SELECT settings_json FROM settings WHERE user_id = $1', [activeUserId]);
-        let settings = settingsRes.rows.length > 0 ? settingsRes.rows[0].settings_json : {};
-        if (!settings.profileName) {
-          try {
-            const profRes = await this.pgPool.query('SELECT name FROM profiles WHERE user_id = $1', [activeUserId]);
-            if (profRes.rows.length > 0 && profRes.rows[0].name) {
-              settings.profileName = profRes.rows[0].name;
-            }
-          } catch {}
-        }
-        if (!settings.userId) {
-          settings.userId = activeUserId;
-        }
+        const settingsRes = await this.pgPool.query('SELECT settings_json FROM settings WHERE user_id = $1', [userId]);
+        const settings = settingsRes.rows.length > 0 ? settingsRes.rows[0].settings_json : {};
 
         // Fetch History
-        let historyRes = await this.pgPool.query('SELECT * FROM history WHERE user_id = $1 ORDER BY last_played_date DESC NULLS LAST', [activeUserId]);
-        if (historyRes.rows.length === 0 && activeUserId !== 'local' && !activeUserId.startsWith('local_')) {
-          try {
-            const localHistRes = await this.pgPool.query('SELECT * FROM history WHERE user_id = $1', ['local']);
-            if (localHistRes.rows.length > 0) {
-              await this.pgPool.query('UPDATE history SET user_id = $1 WHERE user_id = $2', [activeUserId, 'local']).catch(() => {});
-              await this.pgPool.query('UPDATE bookmarks SET user_id = $1 WHERE user_id = $2', [activeUserId, 'local']).catch(() => {});
-              historyRes = await this.pgPool.query('SELECT * FROM history WHERE user_id = $1 ORDER BY last_played_date DESC NULLS LAST', [activeUserId]);
-            }
-          } catch (e) {}
-        }
-        
+        const historyRes = await this.pgPool.query('SELECT * FROM history WHERE user_id = $1 ORDER BY last_played_date DESC NULLS LAST', [userId]);
+
         // Fetch Bookmarks
-        const bookmarksRes = await this.pgPool.query('SELECT * FROM bookmarks WHERE user_id = $1', [activeUserId]);
+        const bookmarksRes = await this.pgPool.query('SELECT * FROM bookmarks WHERE user_id = $1', [userId]);
         const bookmarksRows = bookmarksRes.rows;
 
         const videos = historyRes.rows.map(row => {
@@ -1081,17 +783,17 @@ export class DataStore {
             .filter(bm => bm.video_id === row.video_id)
             .map(bm => ({
               id: bm.id,
-              time: Number(bm.time) || 0,
-              endTime: bm.end_time !== null && bm.end_time !== undefined ? Number(bm.end_time) : undefined,
+              time: bm.time,
+              endTime: bm.end_time,
               label: bm.label,
-              isIntro: Boolean(bm.is_intro),
-              isOutro: Boolean(bm.is_outro),
-              skipEnabled: Boolean(bm.skip_enabled),
+              isIntro: bm.is_intro,
+              isOutro: bm.is_outro,
+              skipEnabled: bm.skip_enabled,
               title: bm.title,
               description: bm.description,
               category: bm.category,
               thumbnail: bm.thumbnail,
-              favorite: Boolean(bm.favorite),
+              favorite: bm.favorite,
               createdAt: bm.created_at,
               updatedAt: bm.updated_at,
               userName: bm.user_name,
@@ -1111,10 +813,10 @@ export class DataStore {
             url: row.url || '',
             type: row.type || 'local',
             fileName: row.file_name || '',
-            duration: Number(row.duration) || 0,
-            currentTime: Number(row.currentTime ?? row.current_time ?? 0),
+            duration: row.duration,
+            currentTime: row.currentTime || row.current_time || 0,
             lastPlayedDate: row.last_played_date,
-            totalTimeWatched: Number(row.total_time_watched ?? row.totalTimeWatched ?? row.watchTime ?? row.watchtime ?? 0),
+            totalTimeWatched: row.total_time_watched,
             rating: row.rating,
             timeToFinish: row.time_to_finish,
             sessions: row.sessions || [],
@@ -1128,14 +830,14 @@ export class DataStore {
             season: row.season,
             color: row.color,
             tmdbId: row.tmdb_id,
-            hasScrobbledTrakt: Boolean(row.has_scrobbled_trakt),
+            hasScrobbledTrakt: row.has_scrobbled_trakt,
             bookmarks: videoBookmarks
           };
         });
 
         const result = { settings, history: videos };
 
-        // 3. Store into Multi-Tier Cache
+        // 3. Lazy Load into Redis Cache
         await this.cacheSet(cacheKey, result, this.CACHE_TTL.PROFILE_DATA);
         return result;
       } catch (err) {
@@ -1146,33 +848,10 @@ export class DataStore {
     // Fallback to SQLite
     if (this.sqliteDb) {
       try {
-        const settingsRow = this.sqliteDb.prepare('SELECT settingsJson FROM settings WHERE userId = ?').get(activeUserId);
-        let settings = settingsRow ? JSON.parse(settingsRow.settingsJson) : {};
-        if (!settings.profileName) {
-          try {
-            const profRow = this.sqliteDb.prepare('SELECT name FROM profiles WHERE userId = ?').get(activeUserId);
-            if (profRow && profRow.name) {
-              settings.profileName = profRow.name;
-            }
-          } catch {}
-        }
-        if (!settings.userId) {
-          settings.userId = activeUserId;
-        }
-        let historyRows = this.sqliteDb.prepare('SELECT * FROM history WHERE userId = ?').all(activeUserId);
-        let bookmarksRows = this.sqliteDb.prepare('SELECT * FROM bookmarks WHERE userId = ?').all(activeUserId);
-
-        if (historyRows.length === 0 && activeUserId !== 'local' && !activeUserId.startsWith('local_')) {
-          try {
-            const localHist = this.sqliteDb.prepare('SELECT * FROM history WHERE userId = ?').all('local');
-            if (localHist.length > 0) {
-              this.sqliteDb.prepare('UPDATE OR IGNORE history SET userId = ? WHERE userId = ?').run(activeUserId, 'local');
-              this.sqliteDb.prepare('UPDATE OR IGNORE bookmarks SET userId = ? WHERE userId = ?').run(activeUserId, 'local');
-              historyRows = this.sqliteDb.prepare('SELECT * FROM history WHERE userId = ?').all(activeUserId);
-              bookmarksRows = this.sqliteDb.prepare('SELECT * FROM bookmarks WHERE userId = ?').all(activeUserId);
-            }
-          } catch (e) {}
-        }
+        const settingsRow = this.sqliteDb.prepare('SELECT settingsJson FROM settings WHERE userId = ?').get(userId);
+        const settings = settingsRow ? JSON.parse(settingsRow.settingsJson) : {};
+        const historyRows = this.sqliteDb.prepare('SELECT * FROM history WHERE userId = ?').all(userId);
+        const bookmarksRows = this.sqliteDb.prepare('SELECT * FROM bookmarks WHERE userId = ?').all(userId);
 
         const videos = historyRows.map(row => ({
           id: row.videoId,
@@ -1180,56 +859,28 @@ export class DataStore {
           url: row.url || '',
           type: row.type || 'local',
           fileName: row.fileName || '',
-          duration: Number(row.duration) || 0,
-          currentTime: Number(row.currentTime ?? row.current_time ?? 0),
+          duration: row.duration,
+          currentTime: row.currentTime,
           lastPlayedDate: row.lastPlayedDate,
-          totalTimeWatched: Number(row.totalTimeWatched ?? row.total_time_watched ?? row.watchTime ?? row.watchtime ?? 0),
+          totalTimeWatched: row.totalTimeWatched,
           rating: row.rating,
           timeToFinish: row.timeToFinish,
-          sessions: row.sessions ? (typeof row.sessions === 'string' ? JSON.parse(row.sessions) : row.sessions) : [],
+          sessions: row.sessions ? JSON.parse(row.sessions) : [],
           localFilePath: row.localFilePath,
-          playedDates: row.playedDates ? (typeof row.playedDates === 'string' ? JSON.parse(row.playedDates) : row.playedDates) : [],
+          playedDates: row.playedDates ? JSON.parse(row.playedDates) : [],
           format: row.format || null,
-          streams: row.streams ? (typeof row.streams === 'string' ? JSON.parse(row.streams) : row.streams) : [],
-          audioTracks: row.audioTracks ? (typeof row.audioTracks === 'string' ? JSON.parse(row.audioTracks) : row.audioTracks) : [],
-          subtitleTracks: row.subtitleTracks ? (typeof row.subtitleTracks === 'string' ? JSON.parse(row.subtitleTracks) : row.subtitleTracks) : [],
+          streams: row.streams ? JSON.parse(row.streams) : [],
+          audioTracks: row.audioTracks ? JSON.parse(row.audioTracks) : [],
+          subtitleTracks: row.subtitleTracks ? JSON.parse(row.subtitleTracks) : [],
           episode: row.episode,
           season: row.season,
           color: row.color,
           tmdbId: row.tmdbId,
           hasScrobbledTrakt: row.hasScrobbledTrakt === 1,
-          bookmarks: bookmarksRows.filter(bm => bm.videoId === row.videoId).map(bm => ({
-            id: bm.id,
-            time: Number(bm.time) || 0,
-            endTime: bm.endTime !== null && bm.endTime !== undefined ? Number(bm.endTime) : undefined,
-            label: bm.label,
-            isIntro: bm.isIntro === 1 || Boolean(bm.isIntro),
-            isOutro: bm.isOutro === 1 || Boolean(bm.isOutro),
-            skipEnabled: bm.skipEnabled === 1 || Boolean(bm.skipEnabled),
-            title: bm.title || '',
-            description: bm.description || '',
-            category: bm.category || (bm.isIntro ? 'Intro' : bm.isOutro ? 'Outro' : 'Custom'),
-            startTime: bm.startTime !== null && bm.startTime !== undefined ? Number(bm.startTime) : Number(bm.time),
-            thumbnail: bm.thumbnail || '',
-            favorite: bm.favorite === 1 || Boolean(bm.favorite),
-            createdAt: bm.createdAt,
-            updatedAt: bm.updatedAt,
-            userName: bm.userName || '',
-            userTime: bm.userTime || '',
-            mediaName: bm.mediaName || '',
-            tmdbId: bm.tmdbId,
-            episode: bm.episode,
-            season: bm.season,
-            color: bm.color || '',
-            userId: bm.userId,
-            createdBy: bm.createdBy || 'manual'
-          }))
+          bookmarks: bookmarksRows.filter(bm => bm.videoId === row.videoId)
         }));
 
-        const result = { settings, history: videos };
-        // Store into Multi-Tier Cache!
-        await this.cacheSet(cacheKey, result, this.CACHE_TTL.PROFILE_DATA);
-        return result;
+        return { settings, history: videos };
       } catch (e) {
         return { settings: {}, history: [] };
       }
@@ -1239,15 +890,18 @@ export class DataStore {
   }
 
   async saveSettings(userId, settings) {
-    const activeUserId = userId || 'local';
+    if (!userId || userId === 'local' || userId.startsWith('local_')) return;
 
     if (this.isPgConnected) {
       try {
         await this.pgPool.query(
           `INSERT INTO settings (user_id, settings_json, updated_at) VALUES ($1, $2, NOW())
            ON CONFLICT (user_id) DO UPDATE SET settings_json = EXCLUDED.settings_json, updated_at = NOW()`,
-          [activeUserId, JSON.stringify(settings)]
+          [userId, JSON.stringify(settings)]
         );
+        // Invalidate Redis profile data cache
+        await this.cacheDel(`valor:cache:profile_data:${userId}`);
+        await this.cacheDel(`valor:cache:settings:${userId}`);
       } catch (e) {
         console.error('[PostgreSQL] saveSettings error:', e.message);
       }
@@ -1255,25 +909,19 @@ export class DataStore {
 
     if (this.sqliteDb) {
       try {
-        this.sqliteDb.prepare('INSERT OR REPLACE INTO settings (userId, settingsJson) VALUES (?, ?)').run(activeUserId, JSON.stringify(settings));
+        this.sqliteDb.prepare('INSERT OR REPLACE INTO settings (userId, settingsJson) VALUES (?, ?)').run(userId, JSON.stringify(settings));
       } catch (e) {}
     }
-
-    // Invalidate and refresh cache
-    await this.cacheDel(`valor:cache:profile_data:${activeUserId}`);
-    await this.cacheDel(`valor:cache:settings:${activeUserId}`);
-    await this.cacheSet(`valor:cache:settings:${activeUserId}`, settings, this.CACHE_TTL.SETTINGS);
   }
 
   async saveHistory(userId, history) {
-    const activeUserId = userId || 'local';
-    if (!Array.isArray(history)) return;
+    if (!userId || userId === 'local' || userId.startsWith('local_')) return;
 
-    if (this.isPgConnected && this.pgPool) {
+    if (this.isPgConnected) {
       const client = await this.pgPool.connect();
       try {
         await client.query('BEGIN');
-        await client.query('DELETE FROM history WHERE user_id = $1', [activeUserId]);
+        await client.query('DELETE FROM history WHERE user_id = $1', [userId]);
 
         const insertQuery = `
           INSERT INTO history (
@@ -1290,20 +938,17 @@ export class DataStore {
         `;
 
         for (const v of history) {
-          const cTime = Number(v.currentTime ?? v.current_time ?? 0);
-          const wTime = Number(v.totalTimeWatched ?? v.total_time_watched ?? v.watchTime ?? v.watchtime ?? 0);
-
           await client.query(insertQuery, [
-            activeUserId,
+            userId,
             v.id,
             v.title || '',
             v.url || '',
             v.type || 'local',
             v.fileName || '',
-            Number(v.duration) || 0,
-            cTime,
+            v.duration || 0,
+            v.currentTime || 0,
             v.lastPlayedDate ? new Date(v.lastPlayedDate) : new Date(),
-            wTime,
+            v.totalTimeWatched || 0,
             v.rating || null,
             v.timeToFinish || null,
             JSON.stringify(v.sessions || []),
@@ -1338,15 +983,12 @@ export class DataStore {
                 user_time = EXCLUDED.user_time, media_name = EXCLUDED.media_name, created_by = EXCLUDED.created_by
             `;
             for (const bm of v.bookmarks) {
-              const bmId = bm.id || bm._id || ('bm_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now());
-              const bmLabel = bm.label || bm.title || 'Bookmark';
               await client.query(upsertBookmarkPg, [
-                activeUserId, v.id, bmId, Number(bm.time) || 0,
+                userId, v.id, bm.id, Number(bm.time) || 0,
                 bm.endTime !== undefined && bm.endTime !== null ? Number(bm.endTime) : null,
-                bmLabel, Boolean(bm.isIntro), Boolean(bm.isOutro), Boolean(bm.skipEnabled),
-                bm.title || bmLabel, bm.description || null,
-                bm.category || (bm.isIntro ? 'Intro' : bm.isOutro ? 'Outro' : 'Custom'),
-                bm.startTime !== undefined && bm.startTime !== null ? Number(bm.startTime) : (Number(bm.time) || 0),
+                bm.label || '', Boolean(bm.isIntro), Boolean(bm.isOutro), Boolean(bm.skipEnabled),
+                bm.title || null, bm.description || null, bm.category || null,
+                bm.startTime !== undefined && bm.startTime !== null ? Number(bm.startTime) : null,
                 bm.thumbnail || null, Boolean(bm.favorite),
                 v.episode || null, v.season || null, bm.color || null, v.tmdbId || null,
                 bm.userName || null, bm.userTime || null, v.title || null, bm.createdBy || 'manual'
@@ -1356,6 +998,8 @@ export class DataStore {
         }
 
         await client.query('COMMIT');
+        // Invalidate Redis profile data cache
+        await this.cacheDel(`valor:cache:profile_data:${userId}`);
       } catch (e) {
         await client.query('ROLLBACK');
         console.error('[PostgreSQL] saveHistory error:', e.message);
@@ -1366,7 +1010,7 @@ export class DataStore {
 
     if (this.sqliteDb) {
       try {
-        this.sqliteDb.prepare('DELETE FROM history WHERE userId = ?').run(activeUserId);
+        this.sqliteDb.prepare('DELETE FROM history WHERE userId = ?').run(userId);
         const insertHistory = this.sqliteDb.prepare(`
           INSERT INTO history (
             userId, videoId, title, url, type, fileName, duration, currentTime,
@@ -1377,13 +1021,10 @@ export class DataStore {
         `);
 
         for (const v of history) {
-          const cTime = Number(v.currentTime ?? v.current_time ?? 0);
-          const wTime = Number(v.totalTimeWatched ?? v.total_time_watched ?? v.watchTime ?? v.watchtime ?? 0);
-
           insertHistory.run(
-            activeUserId, v.id, v.title || '', v.url || '', v.type || 'local', v.fileName || '',
-            Number(v.duration) || 0, cTime, v.lastPlayedDate || new Date().toISOString(),
-            wTime, v.rating || null, v.timeToFinish || null,
+            userId, v.id, v.title || '', v.url || '', v.type || 'local', v.fileName || '',
+            v.duration || 0, v.currentTime || 0, v.lastPlayedDate || new Date().toISOString(),
+            v.totalTimeWatched || 0, v.rating || null, v.timeToFinish || null,
             JSON.stringify(v.sessions || []), v.localFilePath || null, JSON.stringify(v.playedDates || []),
             v.format || null, JSON.stringify(v.streams || []), JSON.stringify(v.audioTracks || []),
             JSON.stringify(v.subtitleTracks || []), v.episode || null, v.season || null,
@@ -1401,35 +1042,22 @@ export class DataStore {
             `);
             for (const bm of v.bookmarks) {
               try {
-                const bmId = bm.id || bm._id || ('bm_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now());
-                const bmLabel = bm.label || bm.title || 'Bookmark';
                 upsertStmt.run(
-                  activeUserId, v.id, bmId, Number(bm.time) || 0,
+                  userId, v.id, bm.id, Number(bm.time) || 0,
                   bm.endTime !== undefined && bm.endTime !== null ? Number(bm.endTime) : null,
-                  bmLabel, bm.isIntro ? 1 : 0, bm.isOutro ? 1 : 0, bm.skipEnabled ? 1 : 0,
-                  bm.title || bmLabel, bm.description || null,
-                  bm.category || (bm.isIntro ? 'Intro' : bm.isOutro ? 'Outro' : 'Custom'),
-                  bm.startTime !== undefined && bm.startTime !== null ? Number(bm.startTime) : (Number(bm.time) || 0),
+                  bm.label || '', bm.isIntro ? 1 : 0, bm.isOutro ? 1 : 0, bm.skipEnabled ? 1 : 0,
+                  bm.title || null, bm.description || null, bm.category || null,
+                  bm.startTime !== undefined && bm.startTime !== null ? Number(bm.startTime) : null,
                   bm.thumbnail || null, bm.favorite ? 1 : 0,
                   v.episode || null, v.season || null, bm.color || null, v.tmdbId || null,
                   bm.userName || null, bm.userTime || null, v.title || null, bm.createdBy || 'manual'
                 );
-              } catch (e) {
-                console.error('[SQLite] saveHistory bookmark upsert error:', e.message);
-              }
+              } catch (e) {}
             }
           }
         }
-      } catch (e) {
-        console.error('[SQLite] saveHistory error:', e.message);
-      }
+      } catch (e) {}
     }
-
-    // Invalidate and warm profile cache
-    await this.cacheDel(`valor:cache:profile_data:${activeUserId}`);
-    try {
-      await this.getProfileData(activeUserId);
-    } catch (e) {}
   }
 
   // --------------------------------------------------------------------------
@@ -1438,13 +1066,12 @@ export class DataStore {
   async authenticateUser(username, password) {
     if (this.isPgConnected) {
       try {
-        const res = await this.pgPool.query('SELECT * FROM accounts WHERE username_lower = $1', [username.toLowerCase()]);
+        const res = await this.pgPool.query('SELECT * FROM accounts WHERE username = $1', [username]);
         if (res.rows.length === 0) {
-          return { error: 'Incorrect username or password', status: 401 };
+          return { error: 'Account not found', status: 400 };
         }
         const account = res.rows[0];
-        const isMatch = await bcrypt.compare(password, account.password_hash || account.password || '');
-        if (!isMatch) {
+        if (account.password !== password) {
           return { error: 'Incorrect username or password', status: 401 };
         }
 
@@ -1492,10 +1119,9 @@ export class DataStore {
     // Fallback to SQLite
     if (this.sqliteDb) {
       try {
-        const account = this.sqliteDb.prepare('SELECT * FROM accounts WHERE username_lower = ?').get(username.toLowerCase());
-        if (!account) return { error: 'Incorrect username or password', status: 401 };
-        const isMatch = bcrypt.compareSync(password, account.password_hash || account.password || '');
-        if (!isMatch) return { error: 'Incorrect username or password', status: 401 };
+        const account = this.sqliteDb.prepare('SELECT * FROM accounts WHERE username = ?').get(username);
+        if (!account) return { error: 'Account not found', status: 400 };
+        if (account.password !== password) return { error: 'Incorrect username or password', status: 401 };
         let profile = this.sqliteDb.prepare('SELECT * FROM profiles WHERE username = ? ORDER BY createdAt ASC').get(username);
         if (!profile) {
           const fallbackId = `u_${Math.random().toString(36).substring(2, 11)}`;
@@ -1519,7 +1145,7 @@ export class DataStore {
     return { error: 'Database service unavailable', status: 500 };
   }
 
-  async registerAccount(username, password, profileName = null) {
+  async registerAccount(username, password, email = null) {
     if (this.isPgConnected) {
       try {
         const existing = await this.pgPool.query('SELECT username FROM accounts WHERE username = $1', [username]);
@@ -1527,10 +1153,9 @@ export class DataStore {
           return { error: 'Username already exists', status: 409 };
         }
 
-        const passwordHash = await bcrypt.hash(password, 12);
         await this.pgPool.query(
-          'INSERT INTO accounts (id, profile_name, username, username_lower, password_hash) VALUES (gen_random_uuid(), $1, $2, $3, $4)',
-          [profileName || username, username, username.toLowerCase(), passwordHash]
+          'INSERT INTO accounts (username, password, email) VALUES ($1, $2, $3)',
+          [username, password, email]
         );
 
         const newUserId = `u_${crypto.randomBytes(6).toString('hex')}`;
@@ -1546,9 +1171,7 @@ export class DataStore {
       try {
         const existing = this.sqliteDb.prepare('SELECT username FROM accounts WHERE username = ?').get(username);
         if (existing) return { error: 'Username already exists', status: 409 };
-        const passwordHash = bcrypt.hashSync(password, 12);
-        const accId = crypto.randomUUID();
-        this.sqliteDb.prepare('INSERT INTO accounts (id, profile_name, username, username_lower, password_hash) VALUES (?, ?, ?, ?, ?)').run(accId, profileName || username, username, username.toLowerCase(), passwordHash);
+        this.sqliteDb.prepare('INSERT INTO accounts (username, password) VALUES (?, ?)').run(username, password);
         const newUserId = `u_${Math.random().toString(36).substring(2, 11)}`;
         this.sqliteDb.prepare('INSERT INTO profiles (userId, name, username, password) VALUES (?, ?, ?, null)').run(newUserId, username, username);
         return { success: true, username, userId: newUserId };
@@ -1573,22 +1196,25 @@ export class DataStore {
         const hCount = await this.pgPool.query('SELECT count(*) FROM history;');
         pgStatus.profilesCount = parseInt(pCount.rows[0].count, 10);
         pgStatus.historyCount = parseInt(hCount.rows[0].count, 10);
-      } catch (e) {}
+      } catch { pgStatus.connected=false; }
     }
 
     if (this.isRedisConnected && this.redis) {
       try {
         const hits = await this.redis.get('valor:stats:cache_hits') || '0';
         const misses = await this.redis.get('valor:stats:cache_misses') || '0';
-        const keys = await this.redis.keys('valor:*');
+        let keyCount = 0;
+        for await (const batch of this.redis.scanStream({ match: 'valor:*', count: 200 })) {
+          keyCount += batch.length;
+        }
         redisStatus.hits = parseInt(hits, 10);
         redisStatus.misses = parseInt(misses, 10);
-        redisStatus.keys = keys.length;
-      } catch (e) {}
+        redisStatus.keys = keyCount;
+      } catch { redisStatus.connected=false; }
     }
 
     return {
-      storageMode: this.isPgConnected ? 'server' : 'local',
+      storageMode: pgStatus.connected ? 'server' : 'local',
       postgres: pgStatus,
       redis: redisStatus,
       sqlite: { ready: Boolean(this.sqliteDb) }
@@ -1624,7 +1250,7 @@ export class DataStore {
     const hourStr = new Date().getHours().toString();
 
     // Resolve GeoIP & Reverse DNS intelligence asynchronously
-    const geo = await lookupIpIntelligence(ip).catch(() => ({
+    const geo = await lookupIpIntelligence(ip, this.proxyConfig?.location).catch(() => ({
       country: 'Unknown',
       countryCode: 'UN',
       flag: '🌐',
@@ -1636,6 +1262,8 @@ export class DataStore {
       lon: 0,
       reverseDns: ip || 'Unknown'
     }));
+
+    if (event.page && this.sqliteDb) pageView(this.sqliteDb,event,geo,now);
 
     // 1. Write to Redis (High Speed Memory Tier)
     if (this.isRedisConnected && this.redis) {
@@ -1738,7 +1366,7 @@ export class DataStore {
           `INSERT INTO analytics_sessions (session_id, device_id, ip, user_agent, browser, os, device, user_id, profile_name, last_seen, total_requests, bytes_transferred, current_path, country, country_code, city, region, isp, reverse_dns)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), 1, $10, $11, $12, $13, $14, $15, $16, $17)
            ON CONFLICT (session_id) DO UPDATE SET
-             device_id = COALESCE($2, analytics_sessions.device_id),
+             device_id = COALESCE($2, analytics_sessions.device_id), ip = $3,
              last_seen = NOW(),
              total_requests = analytics_sessions.total_requests + 1,
              bytes_transferred = analytics_sessions.bytes_transferred + $10,
@@ -1771,12 +1399,12 @@ export class DataStore {
              $15, $16, $17, $18, $19, $20, $21, $22, $23
            )
            ON CONFLICT (device_id) DO UPDATE SET
-             visit_count = CASE 
-               WHEN analytics_devices.last_seen < NOW() - INTERVAL '30 minutes' THEN analytics_devices.visit_count + 1 
-               ELSE analytics_devices.visit_count 
+             visit_count = CASE
+               WHEN analytics_devices.last_seen < NOW() - INTERVAL '30 minutes' THEN analytics_devices.visit_count + 1
+               ELSE analytics_devices.visit_count
              END,
              total_duration_seconds = CASE
-               WHEN analytics_devices.last_seen >= NOW() - INTERVAL '30 minutes' 
+               WHEN analytics_devices.last_seen >= NOW() - INTERVAL '30 minutes'
                  THEN analytics_devices.total_duration_seconds + LEAST(60, GREATEST(1, EXTRACT(EPOCH FROM (NOW() - analytics_devices.last_seen))::int))
                ELSE analytics_devices.total_duration_seconds
              END,
@@ -1784,7 +1412,7 @@ export class DataStore {
              total_requests = analytics_devices.total_requests + 1,
              bytes_transferred = analytics_devices.bytes_transferred + $2,
              last_ip = $3,
-             ips = CASE 
+             ips = CASE
                WHEN NOT (analytics_devices.ips ? $3) THEN analytics_devices.ips || $4::jsonb
                ELSE analytics_devices.ips
              END,
@@ -1833,8 +1461,8 @@ export class DataStore {
         const existing = this.sqliteDb.prepare('SELECT session_id, total_requests, bytes_transferred FROM analytics_sessions WHERE session_id = ?').get(sessionId);
         if (existing) {
           this.sqliteDb.prepare(
-            `UPDATE analytics_sessions SET 
-               device_id = COALESCE(?, device_id),
+            `UPDATE analytics_sessions SET
+               device_id = COALESCE(?, device_id), ip = ?,
                last_seen = datetime('now'),
                total_requests = total_requests + 1,
                bytes_transferred = bytes_transferred + ?,
@@ -1845,7 +1473,7 @@ export class DataStore {
                city = COALESCE(?, city),
                reverse_dns = COALESCE(?, reverse_dns)
              WHERE session_id = ?`
-          ).run(deviceId, bytesTransferred, path, userId, profileName, geo.country, geo.city, geo.reverseDns, sessionId);
+          ).run(deviceId, ip, bytesTransferred, path, userId, profileName, geo.country, geo.city, geo.reverseDns, sessionId);
         } else {
           this.sqliteDb.prepare(
             `INSERT INTO analytics_sessions (session_id, device_id, ip, user_agent, browser, os, device, user_id, profile_name, total_requests, bytes_transferred, current_path, country, country_code, city, region, isp, reverse_dns)
@@ -2098,8 +1726,8 @@ export class DataStore {
 
     if (this.isPgConnected && this.pgPool) {
       this.pgPool.query(
-        `UPDATE analytics_sessions SET 
-           last_seen = NOW(), 
+        `UPDATE analytics_sessions SET
+           last_seen = NOW(),
            total_duration_seconds = GREATEST(total_duration_seconds, $1),
            current_path = $2,
            user_id = COALESCE($3, user_id),
@@ -2110,7 +1738,7 @@ export class DataStore {
     } else if (this.sqliteDb) {
       try {
         this.sqliteDb.prepare(
-          `UPDATE analytics_sessions SET 
+          `UPDATE analytics_sessions SET
              last_seen = datetime('now'),
              total_duration_seconds = MAX(total_duration_seconds, ?),
              current_path = ?,
@@ -2145,7 +1773,7 @@ export class DataStore {
             const isIdle = (now - lastSeenTs) > 60000;
 
             activeUsers.push({
-              sessionId: raw.sessionId,
+              sessionId: raw.sessionId, deviceId: raw.deviceId,
               ip: raw.ip || '127.0.0.1',
               browser: raw.browser || 'Unknown',
               os: raw.os || 'Unknown',
@@ -2171,13 +1799,13 @@ export class DataStore {
     if (this.isPgConnected && this.pgPool) {
       try {
         const res = await this.pgPool.query(
-          `SELECT session_id, ip, browser, os, device, user_id, profile_name, current_path, first_seen, last_seen, total_duration_seconds, total_requests, bytes_transferred
+          `SELECT session_id, device_id, ip, browser, os, device, user_id, profile_name, current_path, first_seen, last_seen, total_duration_seconds, total_requests, bytes_transferred
            FROM analytics_sessions
            WHERE last_seen >= NOW() - INTERVAL '3 minutes'
            ORDER BY last_seen DESC`
         );
         return res.rows.map(r => ({
-          sessionId: r.session_id,
+          sessionId: r.session_id, deviceId: r.device_id,
           ip: r.ip || '127.0.0.1',
           browser: r.browser || 'Unknown',
           os: r.os || 'Unknown',
@@ -2196,13 +1824,13 @@ export class DataStore {
     } else if (this.sqliteDb) {
       try {
         const rows = this.sqliteDb.prepare(
-          `SELECT session_id, ip, browser, os, device, user_id, profile_name, current_path, first_seen, last_seen, total_duration_seconds, total_requests, bytes_transferred
+          `SELECT session_id, device_id, ip, browser, os, device, user_id, profile_name, current_path, first_seen, last_seen, total_duration_seconds, total_requests, bytes_transferred
            FROM analytics_sessions
            WHERE datetime(last_seen) >= datetime('now', '-3 minutes')
            ORDER BY last_seen DESC`
         ).all();
         return rows.map(r => ({
-          sessionId: r.session_id,
+          sessionId: r.session_id, deviceId: r.device_id,
           ip: r.ip || '127.0.0.1',
           browser: r.browser || 'Unknown',
           os: r.os || 'Unknown',
@@ -2343,8 +1971,8 @@ export class DataStore {
     if (this.isPgConnected && this.pgPool) {
       try {
         const tpRes = await this.pgPool.query(
-          `SELECT 
-             CASE 
+          `SELECT
+             CASE
                WHEN path LIKE '/api/vlr%' THEN 'VLR.gg'
                WHEN path LIKE '/api/trakt%' THEN 'Trakt.tv'
                WHEN path LIKE '/api/tmdb%' THEN 'TMDB'
@@ -2857,7 +2485,7 @@ export class DataStore {
           `SELECT id, created_at as timestamp, ip, method, path, status_code as "statusCode",
                   latency_ms as "latencyMs", bytes_transferred as bytes, browser, os,
                   COALESCE(device, 'Desktop') as device, user_id as "userId",
-                  device_id as "deviceId", referer, is_embed as "isEmbed"
+                  device_id as "deviceId", referer, is_embed as "isEmbed", country, city
            FROM analytics_traffic_logs
            ${whereSql}
            ORDER BY created_at DESC
@@ -2899,7 +2527,7 @@ export class DataStore {
           `SELECT id, created_at as timestamp, ip, method, path, status_code as statusCode,
                   latency_ms as latencyMs, bytes_transferred as bytes, browser, os,
                   COALESCE(device, 'Desktop') as device, user_id as userId,
-                  device_id as deviceId, referer, is_embed as isEmbed
+                  device_id as deviceId, referer, is_embed as isEmbed, country, city
            FROM analytics_traffic_logs
            ${whereSql}
            ORDER BY id DESC
@@ -2930,7 +2558,7 @@ export class DataStore {
         let idx = 1;
 
         if (search) {
-          whereClauses.push(`(device_id ILIKE $${idx} OR last_ip ILIKE $${idx} OR browser ILIKE $${idx} OR os ILIKE $${idx} OR user_agent ILIKE $${idx} OR profile_name ILIKE $${idx} OR country ILIKE $${idx} OR city ILIKE $${idx} OR reverse_dns ILIKE $${idx} OR isp ILIKE $${idx})`);
+          whereClauses.push(`(device_id ILIKE $${idx} OR ips::text ILIKE $${idx} OR user_id ILIKE $${idx} OR last_ip ILIKE $${idx} OR browser ILIKE $${idx} OR os ILIKE $${idx} OR user_agent ILIKE $${idx} OR profile_name ILIKE $${idx} OR country ILIKE $${idx} OR city ILIKE $${idx} OR reverse_dns ILIKE $${idx} OR isp ILIKE $${idx})`);
           params.push(`%${search}%`);
           idx++;
         }
@@ -2992,19 +2620,10 @@ export class DataStore {
           params
         );
 
-        const adminIp = (options.adminIp || '').replace(/^::ffff:/, '').trim();
-        const isLocalAdmin = !adminIp || ['127.0.0.1', '::1', 'localhost'].includes(adminIp);
 
         devices = rowsRes.rows.map(r => {
-          const lastIpClean = (r.lastIp || '').replace(/^::ffff:/, '').trim();
           const ipsArray = Array.isArray(r.ips) ? r.ips : (typeof r.ips === 'string' ? JSON.parse(r.ips || '[]') : []);
-          const isMyDev = Boolean(
-            adminIp && (
-              lastIpClean === adminIp ||
-              ipsArray.some(ip => String(ip).replace(/^::ffff:/, '').trim() === adminIp) ||
-              (isLocalAdmin && ['127.0.0.1', '::1', 'localhost'].includes(lastIpClean))
-            )
-          );
+          const isMyDev = r.deviceId === options.adminDeviceId;
           return {
             ...r,
             isMyDevice: isMyDev,
@@ -3032,7 +2651,8 @@ export class DataStore {
         let params = [];
 
         if (search) {
-          whereClauses.push('(device_id LIKE ? OR last_ip LIKE ? OR browser LIKE ? OR os LIKE ? OR user_agent LIKE ? OR profile_name LIKE ? OR country LIKE ? OR city LIKE ? OR reverse_dns LIKE ? OR isp LIKE ?)');
+          params.push(`%${search}%`,`%${search}%`);
+          whereClauses.push('(device_id LIKE ? OR ips LIKE ? OR user_id LIKE ? OR last_ip LIKE ? OR browser LIKE ? OR os LIKE ? OR user_agent LIKE ? OR profile_name LIKE ? OR country LIKE ? OR city LIKE ? OR reverse_dns LIKE ? OR isp LIKE ?)');
           params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
         }
 
@@ -3090,19 +2710,10 @@ export class DataStore {
            LIMIT ?`
         ).all(...params);
 
-        const adminIp = (options.adminIp || '').replace(/^::ffff:/, '').trim();
-        const isLocalAdmin = !adminIp || ['127.0.0.1', '::1', 'localhost'].includes(adminIp);
 
         devices = rows.map(r => {
-          const lastIpClean = (r.lastIp || '').replace(/^::ffff:/, '').trim();
           const ipsArray = typeof r.ips === 'string' ? JSON.parse(r.ips || '[]') : (r.ips || []);
-          const isMyDev = Boolean(
-            adminIp && (
-              lastIpClean === adminIp ||
-              ipsArray.some(ip => String(ip).replace(/^::ffff:/, '').trim() === adminIp) ||
-              (isLocalAdmin && ['127.0.0.1', '::1', 'localhost'].includes(lastIpClean))
-            )
-          );
+          const isMyDev = r.deviceId === options.adminDeviceId;
           return {
             ...r,
             isMyDevice: isMyDev,
@@ -3234,6 +2845,9 @@ export class DataStore {
       }
     }
 
+    if (device && this.sqliteDb) device.mediaAccess=this.sqliteDb.prepare(
+      'SELECT title,ip,user_id AS userId,profile_name AS profileName,accessed_at AS accessedAt FROM admin_media_access WHERE device_id=? ORDER BY accessed_at DESC LIMIT 50'
+    ).all(deviceId);
     return { device, logs };
   }
 
@@ -3586,27 +3200,18 @@ export class DataStore {
 
   /**
    * Fetch bookmarks for a given media by tmdbId (and season/episode) or videoId.
-   * Multi-tier cache (L1 Memory + L2 Redis), then PostgreSQL, falling back to SQLite.
+   * Lazy-loads from Redis cache, then PostgreSQL, falling back to SQLite.
    */
   async getBookmarks({ tmdbId = null, season = null, episode = null, videoId = null, userId = null } = {}) {
     const s = (season !== undefined && season !== null && season !== '') ? parseInt(season, 10) : null;
     const ep = (episode !== undefined && episode !== null && episode !== '') ? parseInt(episode, 10) : null;
     const tId = tmdbId ? parseInt(tmdbId, 10) : null;
 
-    let cacheKey;
-    if (tId) {
-      cacheKey = `valor:cache:bookmarks:tmdb:${tId}:${s || 0}:${ep || 0}`;
-    } else if (videoId && userId) {
-      cacheKey = `valor:cache:bookmarks:vid:${videoId}:user:${userId}`;
-    } else if (videoId) {
-      cacheKey = `valor:cache:bookmarks:vid:${videoId}`;
-    } else if (userId) {
-      cacheKey = `valor:cache:bookmarks:user:${userId}`;
-    } else {
-      cacheKey = `valor:cache:bookmarks:all`;
-    }
+    const cacheKey = tId
+      ? `valor:cache:bookmarks:tmdb:${tId}:${s || 0}:${ep || 0}`
+      : `valor:cache:bookmarks:vid:${videoId || 'all'}`;
 
-    // 1. Check Multi-Tier Cache
+    // 1. Check Redis Lazy Cache
     try {
       const cached = await this.cacheGet(cacheKey);
       if (cached && Array.isArray(cached)) {
@@ -3643,8 +3248,8 @@ export class DataStore {
         const res = await this.pgPool.query(query, params);
         rows = res.rows.map(bm => ({
           id: bm.id,
-          time: Number(bm.time) || 0,
-          endTime: bm.end_time !== null && bm.end_time !== undefined ? Number(bm.end_time) : undefined,
+          time: bm.time,
+          endTime: bm.end_time !== null ? bm.end_time : undefined,
           label: bm.label,
           isIntro: Boolean(bm.is_intro),
           isOutro: Boolean(bm.is_outro),
@@ -3652,7 +3257,7 @@ export class DataStore {
           title: bm.title || '',
           description: bm.description || '',
           category: bm.category || (bm.is_intro ? 'Intro' : bm.is_outro ? 'Outro' : 'Custom'),
-          startTime: bm.start_time !== null && bm.start_time !== undefined ? Number(bm.start_time) : Number(bm.time),
+          startTime: bm.start_time !== null ? bm.start_time : bm.time,
           thumbnail: bm.thumbnail || '',
           favorite: Boolean(bm.favorite),
           createdAt: bm.created_at,
@@ -3681,7 +3286,7 @@ export class DataStore {
           if (s !== null && ep !== null && s !== 0) {
             sqliteRows = this.sqliteDb.prepare('SELECT * FROM bookmarks WHERE tmdbId = ? AND season = ? AND episode = ? ORDER BY time ASC').all(tId, s, ep);
           } else {
-            sqliteRows = this.sqliteDb.prepare("SELECT * FROM bookmarks WHERE tmdbId = ? AND (season IS NULL OR season = 0 OR season = '') ORDER BY time ASC").all(tId);
+            sqliteRows = this.sqliteDb.prepare('SELECT * FROM bookmarks WHERE tmdbId = ? AND (season IS NULL OR season = 0 OR season = "") ORDER BY time ASC').all(tId);
           }
         } else if (videoId) {
           sqliteRows = this.sqliteDb.prepare('SELECT * FROM bookmarks WHERE videoId = ? ORDER BY time ASC').all(videoId);
@@ -3693,18 +3298,18 @@ export class DataStore {
 
         rows = sqliteRows.map(bm => ({
           id: bm.id,
-          time: Number(bm.time) || 0,
-          endTime: bm.endTime !== null && bm.endTime !== undefined ? Number(bm.endTime) : undefined,
+          time: bm.time,
+          endTime: bm.endTime !== null ? bm.endTime : undefined,
           label: bm.label,
-          isIntro: bm.isIntro === 1 || Boolean(bm.isIntro),
-          isOutro: bm.isOutro === 1 || Boolean(bm.isOutro),
-          skipEnabled: bm.skipEnabled === 1 || Boolean(bm.skipEnabled),
+          isIntro: bm.isIntro === 1,
+          isOutro: bm.isOutro === 1,
+          skipEnabled: bm.skipEnabled === 1,
           title: bm.title || '',
           description: bm.description || '',
           category: bm.category || (bm.isIntro ? 'Intro' : bm.isOutro ? 'Outro' : 'Custom'),
-          startTime: bm.startTime !== null && bm.startTime !== undefined ? Number(bm.startTime) : Number(bm.time),
+          startTime: bm.startTime !== null ? bm.startTime : bm.time,
           thumbnail: bm.thumbnail || '',
-          favorite: bm.favorite === 1 || Boolean(bm.favorite),
+          favorite: bm.favorite === 1,
           createdAt: bm.createdAt,
           updatedAt: bm.updatedAt,
           userName: bm.userName || '',
@@ -3723,39 +3328,18 @@ export class DataStore {
       }
     }
 
-    // 4. Deduplicate bookmarks by ID or segment / time
-    const dedupedRows = [];
-    for (const r of rows) {
-      const isDup = dedupedRows.some(e => {
-        if (e.id && r.id && e.id === r.id) return true;
-        const eTime = Number(e.time ?? e.startTime ?? 0);
-        const rTime = Number(r.time ?? r.startTime ?? 0);
-        const timeDiff = Math.abs(eTime - rTime);
-        const eIntro = Boolean(e.isIntro || e.category === 'Intro' || e.category === 'Preview' || (e.label && e.label.toLowerCase().includes('intro')));
-        const rIntro = Boolean(r.isIntro || r.category === 'Intro' || r.category === 'Preview' || (r.label && r.label.toLowerCase().includes('intro')));
-        if (eIntro && rIntro && timeDiff <= 3.5) return true;
-        const eOutro = Boolean(e.isOutro || e.category === 'Outro' || (e.label && (e.label.toLowerCase().includes('outro') || e.label.toLowerCase().includes('credit'))));
-        const rOutro = Boolean(r.isOutro || r.category === 'Outro' || (r.label && (r.label.toLowerCase().includes('outro') || r.label.toLowerCase().includes('credit'))));
-        if (eOutro && rOutro && timeDiff <= 3.5) return true;
-        if (timeDiff <= 1.5 && (e.category === r.category || e.label === r.label)) return true;
-        return false;
-      });
-      if (!isDup) dedupedRows.push(r);
-    }
-    const finalRows = dedupedRows.sort((a, b) => (Number(a.time) || 0) - (Number(b.time) || 0));
-
-    // 5. Cache in Multi-Tier Cache (1 hour TTL)
-    if (finalRows.length > 0) {
+    // 4. Cache in Redis (1 hour TTL)
+    if (rows.length > 0) {
       try {
-        await this.cacheSet(cacheKey, finalRows, this.CACHE_TTL.BOOKMARKS || 3600);
+        await this.cacheSet(cacheKey, rows, 3600);
       } catch (e) {}
     }
 
-    return finalRows;
+    return rows;
   }
 
   /**
-   * Save an array of bookmarks/timestamps into PostgreSQL and SQLite with cache invalidation and warming.
+   * Save an array of bookmarks/timestamps into PostgreSQL and SQLite with cache invalidation.
    */
   async saveBookmarks(bookmarks, { tmdbId = null, season = null, episode = null, videoId = null, userId = null } = {}) {
     if (!Array.isArray(bookmarks) || bookmarks.length === 0) {
@@ -3815,20 +3399,18 @@ export class DataStore {
           const bmTmdbId = bm.tmdbId !== undefined && bm.tmdbId !== null ? parseInt(bm.tmdbId, 10) : tId;
           const bmSeason = bm.season !== undefined && bm.season !== null ? parseInt(bm.season, 10) : s;
           const bmEpisode = bm.episode !== undefined && bm.episode !== null ? parseInt(bm.episode, 10) : ep;
-          const bmId = bm.id || bm._id || ('bm_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now());
-          const bmLabel = bm.label || bm.title || 'Bookmark';
 
           await client.query(upsertQuery, [
             bmUserId,
             bmVideoId,
-            bmId,
+            bm.id,
             Number(bm.time) || 0,
             bm.endTime !== undefined && bm.endTime !== null ? Number(bm.endTime) : null,
-            bmLabel,
+            bm.label || '',
             Boolean(bm.isIntro),
             Boolean(bm.isOutro),
             Boolean(bm.skipEnabled),
-            bm.title || bmLabel,
+            bm.title || bm.label || '',
             bm.description || null,
             bm.category || (bm.isIntro ? 'Intro' : bm.isOutro ? 'Outro' : 'Custom'),
             bm.startTime !== undefined && bm.startTime !== null ? Number(bm.startTime) : (Number(bm.time) || 0),
@@ -3877,20 +3459,18 @@ export class DataStore {
           const bmTmdbId = bm.tmdbId !== undefined && bm.tmdbId !== null ? parseInt(bm.tmdbId, 10) : tId;
           const bmSeason = bm.season !== undefined && bm.season !== null ? parseInt(bm.season, 10) : s;
           const bmEpisode = bm.episode !== undefined && bm.episode !== null ? parseInt(bm.episode, 10) : ep;
-          const bmId = bm.id || bm._id || ('bm_' + Math.random().toString(36).substring(2, 9) + '_' + Date.now());
-          const bmLabel = bm.label || bm.title || 'Bookmark';
 
           insertStmt.run(
             bmUserId,
             bmVideoId,
-            bmId,
+            bm.id,
             Number(bm.time) || 0,
             bm.endTime !== undefined && bm.endTime !== null ? Number(bm.endTime) : null,
-            bmLabel,
+            bm.label || '',
             bm.isIntro ? 1 : 0,
             bm.isOutro ? 1 : 0,
             bm.skipEnabled ? 1 : 0,
-            bm.title || bmLabel,
+            bm.title || bm.label || '',
             bm.description || null,
             bm.category || (bm.isIntro ? 'Intro' : bm.isOutro ? 'Outro' : 'Custom'),
             bm.startTime !== undefined && bm.startTime !== null ? Number(bm.startTime) : (Number(bm.time) || 0),
@@ -3911,35 +3491,17 @@ export class DataStore {
       }
     }
 
-    // 3. Multi-tier Cache Invalidation & Warming
+    // 3. Invalidate Redis Caches
     try {
-      const keysToDel = new Set(['valor:cache:bookmarks:all']);
       if (tId) {
-        keysToDel.add(`valor:cache:bookmarks:tmdb:${tId}:*`);
+        await this.cacheDel(`valor:cache:bookmarks:tmdb:${tId}:${s || 0}:${ep || 0}`);
       }
       if (activeVideoId) {
-        keysToDel.add(`valor:cache:bookmarks:vid:${activeVideoId}*`);
+        await this.cacheDel(`valor:cache:bookmarks:vid:${activeVideoId}`);
       }
       if (userId) {
-        keysToDel.add(`valor:cache:bookmarks:user:${userId}`);
-        keysToDel.add(`valor:cache:profile_data:${userId}`);
+        await this.cacheDel(`valor:cache:profile_data:${userId}`);
       }
-
-      for (const bm of bookmarks) {
-        if (bm.tmdbId) keysToDel.add(`valor:cache:bookmarks:tmdb:${bm.tmdbId}:*`);
-        if (bm.videoId) keysToDel.add(`valor:cache:bookmarks:vid:${bm.videoId}*`);
-        if (bm.userId) {
-          keysToDel.add(`valor:cache:bookmarks:user:${bm.userId}`);
-          keysToDel.add(`valor:cache:profile_data:${bm.userId}`);
-        }
-      }
-
-      for (const key of keysToDel) {
-        await this.cacheDel(key);
-      }
-
-      // Warm the cache with fresh data
-      await this.getBookmarks({ tmdbId: tId, season: s, episode: ep, videoId: activeVideoId, userId });
     } catch (e) {}
 
     return { success: true, count: bookmarks.length };
@@ -4104,21 +3666,16 @@ export class DataStore {
       }
     }
 
-    // Invalidate Multi-Tier Cache
+    // Invalidate Redis
     try {
-      const keysToDel = new Set(['valor:cache:bookmarks:all']);
       if (tmdbId) {
-        keysToDel.add(`valor:cache:bookmarks:tmdb:${tmdbId}:*`);
+        await this.cacheDel(`valor:cache:bookmarks:tmdb:${tmdbId}:${season || 0}:${episode || 0}`);
       }
       if (videoId) {
-        keysToDel.add(`valor:cache:bookmarks:vid:${videoId}*`);
+        await this.cacheDel(`valor:cache:bookmarks:vid:${videoId}`);
       }
       if (userId) {
-        keysToDel.add(`valor:cache:bookmarks:user:${userId}`);
-        keysToDel.add(`valor:cache:profile_data:${userId}`);
-      }
-      for (const k of keysToDel) {
-        await this.cacheDel(k);
+        await this.cacheDel(`valor:cache:profile_data:${userId}`);
       }
     } catch (e) {}
 

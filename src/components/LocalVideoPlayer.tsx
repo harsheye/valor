@@ -1,9 +1,14 @@
+import { toggleNativePiP } from './player/mediaControls';
+import { useMediaTransfer } from './player/useMediaTransfer';
+import { CinemaIcon, CinemaZoom } from './player/CinemaControls';
+import { nextTrackIndex } from './player/trackCycle';
+import { usePlayerActions, type ActionModes } from './player/actionModes';
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { 
   Play, Pause, RotateCcw, RotateCw, Cast, X, ArrowLeft, 
   MessageSquare, MessageSquareText, CircleGauge, Maximize, Minimize, MonitorPlay,
   Volume2, Volume1, VolumeX, AlertCircle, Lock, Unlock,
-  Layers, Type, Clock, Sliders, SkipForward, Ban, FastForward, Zap, Coffee, ChevronRight, ChevronLeft, Eye, Settings, Bookmark as BookmarkIcon, Activity, Terminal, Sparkles, Sun, Star,
+  Layers, Type, Clock, Sliders, SkipForward, Ban, FastForward, Zap, Coffee, ChevronRight, ChevronLeft, Eye, Settings, Bookmark as BookmarkIcon, Activity, Terminal, Sun, Star,
   List as PlaylistIcon, SkipBack, SkipForward as SkipForwardIcon, CheckCircle, LogOut
 } from 'lucide-react';
 import type { PlaylistState } from '../hooks/usePlaylist';
@@ -31,7 +36,6 @@ import { AudioSyncEngine } from '../services/remote/audioSync';
 import { parseSubtitles, cleanSubtitleText } from '../utils/subtitleParser';
 import { parseMkv, parseMp4, extractMkvSubtitles } from '../utils/containerParser';
 import { ffmpegService } from '../services/ffmpeg';
-import { sidecarService } from '../services/remote/sidecarService';
 import { HttpByteSource, CachedByteSource } from '../services/remote/remoteByteSource';
 import { FileByteSource } from '../services/local/localByteSource';
 import { extractLocalAudioSegment, extractLocalSubtitleSegment } from '../services/local/ffmpegLocal';
@@ -60,7 +64,7 @@ import { classifyVideoTitle, getRegexedTitleWithYear } from '../utils/libraryCla
 import { syncTraktHistory, syncTraktRating, resolveTraktMetadata } from '../services/traktAuth';
 import { LoadingSpinner, BufferingOverlay } from './LoadingSpinner';
 import { isMobileDevice, useAutoLandscape } from '../utils/screenOrientation';
-import { PlayerIsland, usePlayerIsland, type IslandAudioTrack, type IslandSubtitleTrack, AmbianceLighting, ToneMappingSvgDefs, isHdrOrX265Video, getToneMappingCssFilter, type ToneMappingMode } from './player';
+import { PlayerIsland, usePlayerIsland, type IslandAudioTrack, type IslandSubtitleTrack, AmbianceLighting, buildVideoCssFilter, useVideoColorSettings, ViewingOptionsPopover } from './player';
 import { RadialMenu } from './RadialMenu';
 import { VlcContextMenu } from './player/VlcContextMenu';
 import { ConsoleOverlay } from './ConsoleOverlay';
@@ -88,6 +92,7 @@ interface VideoPlayerProps {
   focusOnClickNoPause?: boolean;
   showPlayButton?: boolean;
   showTimeDisplay?: boolean;
+  playerType?: string;
   showPlayBar?: boolean;
   showVolumeControl?: boolean;
   showFullscreen?: boolean;
@@ -109,6 +114,7 @@ interface VideoPlayerProps {
   autoSkipIntroOutro?: boolean;
   autoSkipSexScenes?: boolean;
   lockModeActive?: boolean;
+  actionModes?: ActionModes;
   settingsOrder?: string[];
   radialMenuConfig?: any;
   uiHideTimeout?: number;
@@ -348,6 +354,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
   focusOnClickNoPause = true,
   showPlayButton: propShowPlayButton = true,
   showTimeDisplay: propShowTimeDisplay = true,
+  playerType,
   showPlayBar: propShowPlayBar = true,
   showVolumeControl: propShowVolumeControl = true,
   showFullscreen: propShowFullscreen = true,
@@ -369,6 +376,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
   autoSkipIntroOutro = true,
   autoSkipSexScenes = true,
   lockModeActive: propLockModeActive = false,
+  actionModes,
   settingsOrder,
   radialMenuConfig,
   uiHideTimeout = 1.5,
@@ -585,10 +593,10 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
   }, [playlist, playlistIndex, video.id]);
 
   const isSeries = useMemo(() => {
-    const rawTitle = video.title || (video as any).fileName || '';
+    const rawTitle = video.title || video.fileName || '';
     const info = classifyVideoTitle(rawTitle);
     return info.type === 'series' || Boolean(playlist && playlist.items && playlist.items.some(it => classifyVideoTitle(it.title || it.name || '').type === 'series'));
-  }, [video.title, (video as any).fileName, playlist]);
+  }, [video.title, video.fileName, playlist]);
 
   const [mediaDetails, setMediaDetails] = useState<MediaDetails | null>(() => {
     const rawTitle = video.title || (video as any).fileName || '';
@@ -2298,33 +2306,8 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     }, 1500);
   }, [video, onUpdateVideo, triggerSwitchToast]);
 
-  // HDR Tone Mapping State & Persistence
-  const [toneMappingMode, setToneMappingMode] = useState<ToneMappingMode>(() => {
-    try {
-      const saved = localStorage.getItem('valor_tone_mapping_mode');
-      if (saved && ['off', 'aces', 'vibrant', 'reinhard'].includes(saved)) {
-        return saved as ToneMappingMode;
-      }
-    } catch {}
-    return isHdrOrX265Video(video) ? 'aces' : 'off';
-  });
-
-  const handleSetToneMapping = useCallback((mode: ToneMappingMode) => {
-    setToneMappingMode(mode);
-    try { localStorage.setItem('valor_tone_mapping_mode', mode); } catch {}
-    triggerSwitchToast(`HDR Tone Mapping: ${mode === 'off' ? 'OFF' : mode.toUpperCase()}`);
-  }, [triggerSwitchToast]);
-
-  const cycleToneMapping = useCallback(() => {
-    setToneMappingMode(prev => {
-      const next: ToneMappingMode = prev === 'off' ? 'aces' : prev === 'aces' ? 'vibrant' : prev === 'vibrant' ? 'reinhard' : 'off';
-      try { localStorage.setItem('valor_tone_mapping_mode', next); } catch {}
-      triggerSwitchToast(`HDR Tone Mapping: ${next.toUpperCase()}`);
-      return next;
-    });
-  }, [triggerSwitchToast]);
-
-
+  const [videoColorSettings] = useVideoColorSettings();
+  const [showViewingOptions, setShowViewingOptions] = useState(false);
   const audioRef = useRef<HTMLAudioElement>(null);
   const playbackControllerRef = useRef<PlaybackController | null>(null);
   const prevDestroyPromiseRef = useRef<Promise<void>>(Promise.resolve());
@@ -2362,7 +2345,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
         target.closest('.bookmarks-popover') || 
         target.closest('.audio-sub-popover') || 
         target.closest('.audio-sub-popover-center') || 
-        target.closest('.speed-popover-container') ||
+        target.closest('.vop-panel') || target.closest('.speed-popover-container') ||
         target.closest('.vlc-context-menu')
       ) {
         return;
@@ -2378,7 +2361,6 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
   const syncEngineRef = useRef<AudioSyncEngine | null>(null);
   const controlsTimeoutRef = useRef<any>(null);
   const audioSubTimeoutRef = useRef<any>(null);
-  const bookmarksTimeoutRef = useRef<any>(null);
   const customAudioInputRef = useRef<HTMLInputElement>(null);
   const customSubInputRef = useRef<HTMLInputElement>(null);
 
@@ -2395,6 +2377,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
 
   useEffect(() => {
     hasAutoSelectedRef.current = false;
+    userExplicitlyTurnedOffSubRef.current = false;
     const storedTime = getMediaTimestamp(video);
     const resolvedTime = (video.currentTime && video.currentTime > 0) ? video.currentTime : storedTime;
     const startFromTime = (video.resumeTime && video.resumeTime > 5 && !resolvedTime) ? 0 : resolvedTime;
@@ -2597,7 +2580,6 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
   useEffect(() => {
     return () => {
       if (audioSubTimeoutRef.current) clearTimeout(audioSubTimeoutRef.current);
-      if (bookmarksTimeoutRef.current) clearTimeout(bookmarksTimeoutRef.current);
       logger.player('VideoPlayer resetting FFmpeg worker and lock queue due to unmount or video change');
       ffmpegService.reset();
       console.clear();
@@ -2743,18 +2725,6 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
             } catch {}
             onUpdateVideoRef.current(updatedVideo);
 
-            const audioStreams = (result.streams || []).filter((s: any) => s.type === 'audio');
-            const isNonNative = audioStreams.some((s: any) => !isBrowserPlayableAudioCodec(s.codec));
-            if (activeAudioStreamIndex === null && (audioStreams.length >= 2 || isNonNative)) {
-              const prefs = getSavedMediaPreferences();
-              const preferredIdx = getPreferredAudioStreamIndex(result.streams, prefs.defaultAudio);
-              if (preferredIdx !== null) {
-                setActiveAudioStreamIndex(preferredIdx);
-                if (playbackControllerRef.current) {
-                  void playbackControllerRef.current.switchAudioTrack(preferredIdx);
-                }
-              }
-            }
           } catch (err) {
             logger.error('Auto probe streams failed:', err);
             probingVideoIdRef.current = null; // allow retry
@@ -2793,8 +2763,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
 
           setIsAutoProbing(true);
           try {
-            const apiBase = sidecarService.getRemoteApiBase();
-            const res = await fetch(`${apiBase}/api/remote/probe`, {
+            const res = await fetch(`/api/remote/probe`, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ url: targetUrl })
@@ -2902,12 +2871,22 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => cancelAnimationFrame(frameId);
   }, [duration]);
 
+  const actions = usePlayerActions(actionModes, {
+    viewing: [showViewingOptions, setShowViewingOptions],
+    bookmarks: [showBookmarksPopover, setShowBookmarksPopover],
+    audio: [showAudioSubMenu, setShowAudioSubMenu],
+    speed: [showSpeedMenu, setShowSpeedMenu],
+    volume: [isVolumeHovered, setIsVolumeHovered],
+    settings: [showSettingsPanel, setShowSettingsPanel],
+  });
+  const menuOpen = Boolean(actions.active);
+
   const resetPauseOverlayTimer = useCallback(() => {
     if (pauseOverlayTimerRef.current) {
       clearTimeout(pauseOverlayTimerRef.current);
       pauseOverlayTimerRef.current = null;
     }
-    if (!isPlaying && getOverlayDataFromTmdb !== false) {
+    if (!menuOpen && !isPlaying && getOverlayDataFromTmdb !== false) {
       showPauseMetadataOverlayRef.current = false;
       setShowPauseMetadataOverlay(false);
       const delayMs = Math.max(0, (overlayActiveTime ?? 10) * 1000);
@@ -2917,10 +2896,10 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
         setShowControls(false);
       }, delayMs);
     }
-  }, [isPlaying, getOverlayDataFromTmdb, overlayActiveTime]);
+  }, [menuOpen, isPlaying, getOverlayDataFromTmdb, overlayActiveTime]);
 
   useEffect(() => {
-    if (!isPlaying && getOverlayDataFromTmdb !== false) {
+    if (!menuOpen && !isPlaying && getOverlayDataFromTmdb !== false) {
       showPauseMetadataOverlayRef.current = false;
       setShowPauseMetadataOverlay(false);
       const delayMs = Math.max(0, (overlayActiveTime ?? 10) * 1000);
@@ -2944,7 +2923,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
         pauseOverlayTimerRef.current = null;
       }
     };
-  }, [isPlaying, getOverlayDataFromTmdb, overlayActiveTime]);
+  }, [menuOpen, isPlaying, getOverlayDataFromTmdb, overlayActiveTime]);
 
   // Controls Auto-Hide
   const resetControlsTimeout = () => {
@@ -2955,7 +2934,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     }
     const hideDelay = (uiHideTimeout || 1.5) * 1000;
     controlsTimeoutRef.current = setTimeout(() => {
-      if (!showAudioSubMenu && !showSettingsPanel && !showBookmarksPopover && !showAddDialog && !isPlaylistOpen) {
+      if (!menuOpen && !showAudioSubMenu && !showSettingsPanel && !showBookmarksPopover && !showAddDialog && !isPlaylistOpen) {
         setShowControls(false);
       }
     }, hideDelay);
@@ -2980,7 +2959,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => {
       if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
     };
-  }, [isPlaying, uiHideTimeout, showAudioSubMenu, showSettingsPanel, showBookmarksPopover, showAddDialog, isPlaylistOpen]);
+  }, [isPlaying, uiHideTimeout, menuOpen, showAudioSubMenu, showSettingsPanel, showBookmarksPopover, showAddDialog, isPlaylistOpen]);
 
   // Auto-close playlist panel on playback start (transition from paused to playing)
   const prevIsPlayingForPanelRef = useRef(isPlaying);
@@ -3092,16 +3071,11 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
           t.type === 'subtitle' && 
           !/dvd_subtitle|dvdsub|pgs|hdmv_pgs|xsub|vobsub/i.test(t.codec || '')
         );
-        const streamLang = subStream?.language?.toLowerCase().trim();
-        let targetTrack = mkvSubTracks.find(t => {
-          const trackLang = t.language?.toLowerCase().trim();
-          return trackLang && streamLang && (trackLang === streamLang || trackLang.startsWith(streamLang) || streamLang.startsWith(trackLang));
-        });
-        if (!targetTrack) {
-          const subStreamIdx = subtitleStreams.findIndex(s => s.index === streamIndex);
-          targetTrack = mkvSubTracks[subStreamIdx !== -1 ? subStreamIdx : 0];
-        }
-        
+        // Both lists exclude bitmap subtitles. Language alone cannot distinguish
+        // commentary, forced and full tracks in the same language.
+        const ordinal = subtitleStreams.findIndex(stream => stream.index === streamIndex);
+        const targetTrack = mkvSubTracks[ordinal];
+
         if (targetTrack) {
           const trackNumber = targetTrack.number;
           const scale = mkvInfo.timecodeScale || 1000000;
@@ -3143,7 +3117,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
               streamIndex,
               format: formatExt
             };
-            setSelectedSubTrack(newTrack);
+            setSelectedSubTrack(current => current?.streamIndex === streamIndex ? newTrack : current);
           };
 
           const finalCues = await extractMkvSubtitles(
@@ -3180,7 +3154,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
             streamIndex,
             format: formatExt
           };
-          setSelectedSubTrack(newTrack);
+          setSelectedSubTrack(current => current?.streamIndex === streamIndex ? newTrack : current);
           setExtractingStreamIndex(null);
           return;
         }
@@ -3275,7 +3249,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
           streamIndex,
           format
         };
-        setSelectedSubTrack(newTrack);
+        setSelectedSubTrack(current => current?.streamIndex === streamIndex ? newTrack : current);
       }
     } catch (err: any) {
       if (err.name === 'AbortError') {
@@ -3413,12 +3387,10 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     }
     setActiveAudioStreamIndex(streamIndex);
     saveCarriedTrackPreferences({ audioLang: language, audioTitle: title });
-    if (playbackControllerRef.current) {
-      playbackControllerRef.current.switchAudioTrack(streamIndex);
-    }
     const label = getLangLabel(language, `Track #${streamIndex}`, title);
     setSelectedAudioTrack({
       id: `remote-aud-${streamIndex}`,
+      language,
       name: `Audio (${label})`,
       url: '',
       isExtracted: true,
@@ -3455,12 +3427,14 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       clearTimeout(subDebounceTimeoutRef.current);
       subDebounceTimeoutRef.current = null;
     }
+    subAbortControllerRef.current?.abort();
     setActiveSubStreamIndex(streamIndex);
     userExplicitlyTurnedOffSubRef.current = false;
     saveCarriedTrackPreferences({ subLang: language, subTitle: undefined });
-    const label = getLangLabel(language, `Track #${streamIndex}`);
+    const label = getLangLabel(language, `Track #${streamIndex}`, subtitleStreams.find(s => s.index === streamIndex)?.title);
     setSelectedSubTrack({
       id: `remote-sub-${streamIndex}`,
+      language,
       name: `Subtitles (${label})`,
       url: '',
       cues: [],
@@ -3778,17 +3752,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
   };
 
   // Picture-in-Picture Support
-  const togglePiP = async () => {
-    try {
-      if (document.pictureInPictureElement) {
-        await document.exitPictureInPicture();
-      } else if (videoRef.current) {
-        await videoRef.current.requestPictureInPicture();
-      }
-    } catch (err) {
-      console.error('Failed to trigger PiP:', err);
-    }
-  };
+  const togglePiP = () => toggleNativePiP(videoRef.current, triggerSwitchToast);
 
   const handleCast = async () => {
     if (!videoRef.current) return;
@@ -3920,10 +3884,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // Helper to compile audio options
   const getAudioOptions = () => {
-    const list: any[] = [];
-    if (audioStreams.length === 0 && audioTracks.length === 0) {
-      list.push({ type: 'original', name: 'Original', track: null });
-    }
+    const list: any[] = [{ type: 'original', name: 'Original', track: null }];
     audioStreams.forEach((s) => {
       const label = getLangLabel(s.language, `Track #${s.index}`);
       list.push({
@@ -3931,6 +3892,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
         name: `Audio (${label})`,
         streamIndex: s.index,
         codec: s.codec,
+        title: s.title,
         language: s.language
       });
     });
@@ -3995,10 +3957,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       }
     }
 
-    if (targetIdx !== -1) {
-      playbackControllerRef.current?.switchAudioTrack(targetIdx);
-    } else {
-      playbackControllerRef.current?.switchAudioTrack(null);
+    if (targetIdx === -1) {
       if (videoRef.current) {
         videoRef.current.muted = isMuted;
         videoRef.current.volume = volume;
@@ -4043,10 +4002,11 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
             title: track.name || s?.title
           });
         } else {
-          island.notify({ type: 'subtitle', language: track.language ?? null, title: track.name });
+          island.notify({ type: 'subtitle', language: track.language ?? 'und', title: track.name });
         }
       }
     }
+    subAbortControllerRef.current?.abort();
     setSelectedSubTrack(track);
     if (track === null) {
       setActiveSubStreamIndex(null);
@@ -4064,20 +4024,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     const options = getSubOptions();
     if (options.length === 0) return;
 
-    if (currentSubOptionIndexRef.current === -1 || currentSubOptionIndexRef.current >= options.length) {
-      let currentIndex = 0;
-      if (selectedSubTrack) {
-        if (selectedSubTrack.streamIndex !== undefined) {
-          currentIndex = options.findIndex(opt => opt.type === 'embedded' && opt.streamIndex === selectedSubTrack.streamIndex);
-        } else {
-          currentIndex = options.findIndex(opt => opt.type === 'custom' && opt.track?.id === selectedSubTrack.id);
-        }
-      }
-      currentSubOptionIndexRef.current = currentIndex !== -1 ? currentIndex : 0;
-    }
-
-    const nextIndex = (currentSubOptionIndexRef.current + 1) % options.length;
-    currentSubOptionIndexRef.current = nextIndex;
+    const nextIndex = nextTrackIndex(options, selectedSubTrack, activeSubStreamIndex);
     const nextOpt = options[nextIndex];
 
     setIsKeyInitiated(true);
@@ -4086,12 +4033,10 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       subDebounceTimeoutRef.current = null;
     }
 
-    if (nextOpt.type === 'off') {
-      setSelectedSubTrack(null);
-      setActiveSubStreamIndex(null);
+    if (nextOpt.type !== 'embedded') {
+      handleSelectSubTrack(nextOpt.track);
       setIsKeyInitiated(false);
-      island.notify({ type: 'subtitle', language: null });
-    } else if (nextOpt.type === 'embedded') {
+    } else {
       handleSelectEmbeddedSubtitle(nextOpt.streamIndex, nextOpt.codec, nextOpt.language, true);
       subDebounceTimeoutRef.current = setTimeout(async () => {
         subDebounceTimeoutRef.current = null;
@@ -4099,11 +4044,6 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
           await loadSubtitleChunk(videoRef.current ? videoRef.current.currentTime : currentTime, nextOpt.streamIndex);
         }
       }, 350);
-    } else if (nextOpt.type === 'custom') {
-      setSelectedSubTrack(nextOpt.track);
-      setActiveSubStreamIndex(null);
-      setIsKeyInitiated(false);
-      island.notify({ type: 'subtitle', language: (nextOpt.track as any)?.language ?? null, title: nextOpt.name });
     }
   };
 
@@ -4111,20 +4051,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     const options = getAudioOptions();
     if (options.length === 0) return;
 
-    if (currentAudioOptionIndexRef.current === -1 || currentAudioOptionIndexRef.current >= options.length) {
-      let currentIndex = 0;
-      if (selectedAudioTrack) {
-        if (selectedAudioTrack.streamIndex !== undefined) {
-          currentIndex = options.findIndex(opt => opt.type === 'embedded' && opt.streamIndex === selectedAudioTrack.streamIndex);
-        } else {
-          currentIndex = options.findIndex(opt => opt.type === 'custom' && opt.track?.id === selectedAudioTrack.id);
-        }
-      }
-      currentAudioOptionIndexRef.current = currentIndex !== -1 ? currentIndex : 0;
-    }
-
-    const nextIndex = (currentAudioOptionIndexRef.current + 1) % options.length;
-    currentAudioOptionIndexRef.current = nextIndex;
+    const nextIndex = nextTrackIndex(options, selectedAudioTrack, activeAudioStreamIndex);
     const nextOpt = options[nextIndex];
 
     setIsKeyInitiated(true);
@@ -4133,24 +4060,17 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       audioDebounceTimeoutRef.current = null;
     }
 
-    if (nextOpt.type === 'original') {
-      setSelectedAudioTrack(null);
-      setActiveAudioStreamIndex(null);
+    if (nextOpt.type !== 'embedded') {
+      handleSelectAudioTrack(nextOpt.track);
       setIsKeyInitiated(false);
-      island.notify({ type: 'audio', language: 'und', index: 0, title: 'Default Audio' });
-    } else if (nextOpt.type === 'embedded') {
-      handleSelectEmbeddedAudio(nextOpt.streamIndex, nextOpt.codec, nextOpt.language, true);
+    } else {
+      handleSelectEmbeddedAudio(nextOpt.streamIndex, nextOpt.codec, nextOpt.language, true, nextOpt.title);
       audioDebounceTimeoutRef.current = setTimeout(async () => {
         audioDebounceTimeoutRef.current = null;
         if (currentAudioOptionIndexRef.current === nextIndex) {
           await loadAudioChunk(videoRef.current ? videoRef.current.currentTime : currentTime, nextOpt.streamIndex, nextOpt.codec, true);
         }
       }, 350);
-    } else if (nextOpt.type === 'custom') {
-      setSelectedAudioTrack(nextOpt.track);
-      setActiveAudioStreamIndex(null);
-      setIsKeyInitiated(false);
-      island.notify({ type: 'audio', title: nextOpt.name, language: (nextOpt.track as any)?.language });
     }
   };
 
@@ -4182,6 +4102,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const handleKeyDownRef = useRef<((e: KeyboardEvent) => void) | undefined>(undefined);
   handleKeyDownRef.current = (e: KeyboardEvent) => {
+    if (document.activeElement?.closest('.vop-panel, [data-player-menu] input[type="range"]')) return;
     if (e.repeat) return;
     const pressedKey = e.key.toLowerCase();
     
@@ -4520,9 +4441,6 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     } else if (pressedKey === 'a') {
       e.preventDefault();
       handleToggleAmbiance();
-    } else if (pressedKey === 'h') {
-      e.preventDefault();
-      cycleToneMapping();
     } else if (pressedKey === 'arrowup') {
       e.preventDefault();
       if (showVolumeControlMode === 'disable') {
@@ -4721,7 +4639,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
         try {
           const audioTracks = (video.streams || []).filter((s: any) => s.type === 'audio');
           const isNonNativeAudio = audioTracks.some((s: any) => !isBrowserPlayableAudioCodec(s.codec));
-          const targetAudioIndex = (audioTracks.length >= 2 || isNonNativeAudio)
+          const targetAudioIndex = getSavedMediaPreferences().defaultAudio !== 'Original' && (audioTracks.length >= 2 || isNonNativeAudio)
             ? (activeAudioStreamIndex ?? audioTracks[0]?.index ?? null)
             : activeAudioStreamIndex;
           const initialResume = (video.currentTime && video.currentTime > 0)
@@ -5104,8 +5022,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     if (streams.length > 0 && !hasAutoSelectedRef.current) {
       hasAutoSelectedRef.current = true;
       try {
-        const saved = localStorage.getItem('valor_settings');
-        const settings = saved ? JSON.parse(saved) : { defaultAudio: 'ENG', defaultSub: 'ENG' };
+        const settings = getSavedMediaPreferences();
         const carried = getCarriedTrackPreferences();
         
         // Track preferences carry over by matching language or title, falling back to defaults:
@@ -5131,7 +5048,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
           }
 
           // Always auto-select the first audio track when available if no preferred track matched
-          if (!audioSelected && !selectedAudioTrack && audioStreams.length > 0) {
+          if (targetAudio !== 'Original' && !audioSelected && !selectedAudioTrack && audioStreams.length > 0) {
             const firstAudio = audioStreams[0];
             logger.player(`Auto-selecting first audio track: ${firstAudio.language || firstAudio.title || 'unknown'} (${firstAudio.codec})`);
             handleSelectEmbeddedAudio(firstAudio.index, firstAudio.codec, firstAudio.language, false, firstAudio.title, true);
@@ -5266,7 +5183,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'hideUIOverlays':
         return (
           <button
-            key="hideUIOverlays"
+            key="hideUIOverlays" {...actions.command('hideUIOverlays')}
             onClick={() => cycleSetting('hideUIOverlays')}
             onMouseEnter={() => setHoveredSetting('showUIOverlays')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5279,7 +5196,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'hideVideoName':
         return (
           <button
-            key="hideVideoName"
+            key="hideVideoName" {...actions.command('hideVideoName')}
             onClick={() => cycleSetting('hideVideoName')}
             onMouseEnter={() => setHoveredSetting('showVideoName')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5292,7 +5209,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'showPlayButton':
         return (
           <button
-            key="showPlayButton"
+            key="showPlayButton" {...actions.command('showPlayButton')}
             onClick={() => cycleSetting('showPlayButton')}
             onMouseEnter={() => setHoveredSetting('showPlayButton')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5305,7 +5222,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'showTimeDisplay':
         return (
           <button
-            key="showTimeDisplay"
+            key="showTimeDisplay" {...actions.command('showTimeDisplay')}
             onClick={() => cycleSetting('showTimeDisplay')}
             onMouseEnter={() => setHoveredSetting('showTimeDisplay')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5318,7 +5235,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'showPlayBar':
         return (
           <button
-            key="showPlayBar"
+            key="showPlayBar" {...actions.command('showPlayBar')}
             onClick={() => cycleSetting('showPlayBar')}
             onMouseEnter={() => setHoveredSetting('showPlayBar')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5331,7 +5248,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'showVolumeControl':
         return (
           <button
-            key="showVolumeControl"
+            key="showVolumeControl" {...actions.command('showVolumeControl')}
             onClick={() => cycleSetting('showVolumeControl')}
             onMouseEnter={() => setHoveredSetting('showVolumeControl')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5344,7 +5261,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'showFullscreen':
         return (
           <button
-            key="showFullscreen"
+            key="showFullscreen" {...actions.command('showFullscreen')}
             onClick={() => cycleSetting('showFullscreen')}
             onMouseEnter={() => setHoveredSetting('showFullscreen')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5357,7 +5274,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'disableAnimations':
         return (
           <button
-            key="disableAnimations"
+            key="disableAnimations" {...actions.command('disableAnimations')}
             onClick={() => updatePlayerSetting('disableAnimations', !playerSettings.disableAnimations)}
             onMouseEnter={() => setHoveredSetting('disableAnimations')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5370,7 +5287,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'pauseOnFocusChange':
         return (
           <button
-            key="pauseOnFocusChange"
+            key="pauseOnFocusChange" {...actions.command('pauseOnFocusChange')}
             onClick={() => {
               const nextVal = !playerSettings.pauseOnFocusChange;
               updatePlayerSetting('pauseOnFocusChange', nextVal);
@@ -5387,7 +5304,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'allowUiSkipping':
         return (
           <button
-            key="allowUiSkipping"
+            key="allowUiSkipping" {...actions.command('allowUiSkipping')}
             onClick={() => {
               if (!playerSettings.blockSeekingCompletely) {
                 updatePlayerSetting('allowUiSkipping', !playerSettings.allowUiSkipping);
@@ -5405,7 +5322,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'blockSeekingCompletely':
         return (
           <button
-            key="blockSeekingCompletely"
+            key="blockSeekingCompletely" {...actions.command('blockSeekingCompletely')}
             onClick={() => updatePlayerSetting('blockSeekingCompletely', !playerSettings.blockSeekingCompletely)}
             onMouseEnter={() => setHoveredSetting('blockSeekingCompletely')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5418,7 +5335,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'autoSkipIntroOutro':
         return (
           <button
-            key="autoSkipIntroOutro"
+            key="autoSkipIntroOutro" {...actions.command('autoSkipIntroOutro')}
             onClick={() => updatePlayerSetting('autoSkipIntroOutro', !playerSettings.autoSkipIntroOutro)}
             onMouseEnter={() => setHoveredSetting('autoSkipIntroOutro')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5431,7 +5348,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'lockModeActive':
         return (
           <button
-            key="lockModeActive"
+            key="lockModeActive" {...actions.command('lockModeActive')}
             onClick={() => {
               const nextVal = !isLocked;
               setIsLocked(nextVal);
@@ -5455,7 +5372,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       case 'ambianceLighting':
         return (
           <button
-            key="ambianceLighting"
+            key="ambianceLighting" {...actions.command('ambianceLighting')}
             onClick={handleToggleAmbiance}
             onMouseEnter={() => setHoveredSetting('ambianceLighting')}
             onMouseLeave={() => setHoveredSetting(null)}
@@ -5476,51 +5393,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
               width: '54px'
             }}
           >
-            <Sparkles size={22} />
-          </button>
-        );
-      case 'hdrToneMapping':
-        return (
-          <button
-            key="hdrToneMapping"
-            onClick={cycleToneMapping}
-            onMouseEnter={() => setHoveredSetting('hdrToneMapping')}
-            onMouseLeave={() => setHoveredSetting(null)}
-            title={`HDR Tone Mapping: ${toneMappingMode.toUpperCase()} (Click to cycle)`}
-            className={`settings-icon-toggle ${toneMappingMode !== 'off' ? 'active-yellow' : ''}`}
-            style={{
-              position: 'relative',
-              background: toneMappingMode !== 'off' ? 'rgba(245, 158, 11, 0.22)' : 'var(--border-subtle, rgba(255, 255, 255, 0.05))',
-              border: `1px solid ${toneMappingMode !== 'off' ? 'rgba(245, 158, 11, 0.65)' : 'var(--border-color, rgba(255, 255, 255, 0.1))'}`,
-              color: toneMappingMode !== 'off' ? '#fbbf24' : 'var(--text-secondary, rgba(255, 255, 255, 0.8))',
-              borderRadius: '12px',
-              padding: '8px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              cursor: 'pointer',
-              transition: 'all 0.2s ease',
-              height: '54px',
-              width: '54px'
-            }}
-          >
             <Sun size={22} />
-            {toneMappingMode !== 'off' && (
-              <span style={{
-                position: 'absolute',
-                top: '3px',
-                right: '3px',
-                fontSize: '8px',
-                fontWeight: 800,
-                background: '#f59e0b',
-                color: '#000',
-                borderRadius: '3px',
-                padding: '0 3px',
-                lineHeight: '11px'
-              }}>
-                {toneMappingMode === 'aces' ? 'ACES' : toneMappingMode === 'vibrant' ? 'VIB' : 'REIN'}
-              </span>
-            )}
           </button>
         );
       default:
@@ -5602,8 +5475,10 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
   const isFileAccessBlocked = video.type === 'local' && (!activeFile || hasFileAccessError) && video.playbackMode !== 'advanced';
   const isDeadBlob = video.type === 'local' && effectiveVideoSrc && effectiveVideoSrc.startsWith('blob:') && !activeFile;
   const safeVideoSrc = (isDeadBlob || (video.type === 'local' && !activeFile && !video.localFilePath)) ? undefined : effectiveVideoSrc;
-  const controlsVisible = (showControls && !isLocked && !showPauseMetadataOverlay) || isFileAccessBlocked;
-  const isAnyPopupOpen = showAudioSubMenu || showSpeedMenu || showBookmarksPopover || showSettingsPanel;
+  const transfer = useMediaTransfer(videoRef, video.id, !!video.isRemote);
+  const cinema = playerType !== 'classic';
+  const controlsVisible = ((showControls || menuOpen) && !isLocked && !showPauseMetadataOverlay) || isFileAccessBlocked;
+  const isAnyPopupOpen = !cinema && menuOpen && actions.active !== 'volume';
   const effectiveDuration = duration || parseDurationToSeconds(video.duration) || 0;
   const displayTime = (isScrubbing && scrubTime !== null) 
     ? scrubTime 
@@ -5619,7 +5494,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
       target.closest('.bookmarks-popover') || 
       target.closest('.audio-sub-popover') || 
       target.closest('.audio-sub-popover-center') || 
-      target.closest('.speed-popover-container') ||
+      target.closest('.vop-panel') || target.closest('.speed-popover-container') ||
       target.closest('.playlist-panel-container') ||
       target.closest('.playlist-panel-backdrop') ||
       target.closest('.vlc-context-menu')
@@ -5663,10 +5538,101 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
+  const bookmarkControl = (
+    <div
+      className="popover-wrapper"
+      {...actions.menu('bookmarks')}
+    >
+      <button
+        className="control-btn-netflix control-btn-bookmark-list"
+        {...actions.trigger('bookmarks')}
+        title="Bookmarks & Scenes"
+      >
+        <CinemaIcon name="bookmark-simple" />
+      </button>
+
+      {showBookmarksPopover && (
+        <BookmarkPanel
+          bookmarks={bookmarks}
+          onJump={(time) => {
+            if (videoRef.current) {
+              videoRef.current.currentTime = time;
+              setCurrentTime(time);
+            }
+          }}
+          onEdit={(bm) => {
+            setEditingBookmark(bm);
+            setShowAddDialog(true);
+            setShowBookmarksPopover(false);
+          }}
+          onDelete={handleDeleteBookmark}
+          onAdd={() => {
+            if (videoRef.current) {
+              setEditingBookmark(undefined);
+              setMarkingStartTime(Math.round(videoRef.current.currentTime));
+              setShowBookmarksPopover(false);
+            }
+          }}
+          onClose={() => setShowBookmarksPopover(false)}
+        />
+      )}
+    </div>
+  );
+
+  const viewingControl = (
+    <>
+      {/* Viewing Options Button & Popover */}
+      <div {...actions.menu('viewing')} className="popover-wrapper" style={{ position: 'relative' }}>
+        <button
+          type="button"
+          className={`control-btn-netflix ${showViewingOptions ? 'active' : ''}`}
+          {...actions.trigger('viewing')}
+          title={cinema ? 'Media info and viewing options' : 'Viewing options'}
+          style={showViewingOptions ? { color: 'var(--accent)' } : undefined}
+        >
+          {cinema ? <span className="cinema-info">?</span> : <Sliders size={20} />}
+        </button>
+        {showViewingOptions && (
+          <ViewingOptionsPopover
+            transfer={transfer}
+            initialTab={cinema ? 'info' : 'video'}
+            title={video.title || video.fileName || 'Current media'}
+            videoRef={videoRef}
+            playbackRate={playbackRate}
+            onChangePlaybackRate={(rate) => {
+              setPlaybackRate(rate);
+              if (videoRef.current) videoRef.current.playbackRate = rate;
+            }}
+            bookmarks={bookmarks}
+            onSeek={(t) => {
+              if (videoRef.current) {
+                videoRef.current.currentTime = t;
+                setCurrentTime(t);
+              }
+            }}
+            duration={duration}
+            formatTime={formatTime}
+            onClose={() => setShowViewingOptions(false)}
+          />
+        )}
+      </div>
+    </>
+  );
+
+  const settingsControl = (
+    <button
+      className="control-btn-netflix control-btn-settings"
+      {...actions.trigger('settings')}
+      title="Player Settings"
+    >
+      <Settings size={22} />
+    </button>
+  );
+
   return (
     <div 
       ref={containerRef} 
-      className={`player-container ${isFileAccessBlocked ? 'has-file-access-blocked show-cursor' : ((controlsVisible || showPauseMetadataOverlay) ? 'show-cursor' : 'hide-cursor')} ${hideUIOverlays ? 'keyboard-only' : ''} ${disableAnimations ? 'no-animations' : ''} ${hoveredSetting === 'lockModeActive' || hoveredSetting === 'pauseOnFocusChange' || hoveredSetting === 'disableAnimations' ? 'highlight-active' : ''} ${isPseudoFullscreen ? 'pseudo-fullscreen' : ''}`}
+      className={`player-container ${cinema ? 'cinema-player' : ''} ${isFileAccessBlocked ? 'has-file-access-blocked show-cursor' : ((controlsVisible || showPauseMetadataOverlay) ? 'show-cursor' : 'hide-cursor')} ${hideUIOverlays ? 'keyboard-only' : ''} ${disableAnimations ? 'no-animations' : ''} ${hoveredSetting === 'lockModeActive' || hoveredSetting === 'pauseOnFocusChange' || hoveredSetting === 'disableAnimations' ? 'highlight-active' : ''} ${isPseudoFullscreen ? 'pseudo-fullscreen' : ''}`}
       style={{
         '--player-ui-scale': uiScale
       } as React.CSSProperties}
@@ -5989,9 +5955,8 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
           opacity={ambianceOpacity}
           style={{ zIndex: 0 }}
         />
-        <ToneMappingSvgDefs />
         <video
-          ref={videoRef}
+          ref={videoRef} data-media-title={video.title}
           autoPlay
           onContextMenu={(e) => e.preventDefault()}
           src={safeVideoSrc}
@@ -6001,9 +5966,10 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
           style={{
             position: 'relative',
             zIndex: 2,
-            backgroundColor: '#000',
-            filter: toneMappingMode !== 'off' ? getToneMappingCssFilter(toneMappingMode) : undefined,
-            objectFit: aspectRatio === 'cover' ? 'cover' : (aspectRatio === '16:9' || aspectRatio === '4:3' ? 'fill' : 'contain'),
+            backgroundColor: isAmbianceEnabled ? 'transparent' : '#000',
+            filter: buildVideoCssFilter('off', videoColorSettings),
+            objectFit: videoColorSettings.pictureFit === 'fill' ? 'cover' : videoColorSettings.pictureFit === 'stretch' ? 'fill' : (aspectRatio === 'cover' ? 'cover' : (aspectRatio === '16:9' || aspectRatio === '4:3' ? 'fill' : 'contain')),
+            transform: videoColorSettings.pictureFit === '150' ? 'scale(1.5)' : undefined,
             aspectRatio: aspectRatio === '16:9' ? '16/9' : (aspectRatio === '4:3' ? '4/3' : undefined)
           }}
           onLoadedMetadata={() => {
@@ -6587,7 +6553,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                 e.stopPropagation();
                 setShowRatingPrompt(prev => !prev);
               }}
-              title="Rate this video (Shortcut: R)"
+              {...actions.command('rating')} title="Rate this video (Shortcut: R)"
               style={{
                 position: 'static',
                 pointerEvents: 'auto',
@@ -6645,18 +6611,18 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
           }}
         >
           {/* Back Button */}
-          <button className="close-btn" onClick={handleExit} title="Back">
-            <ArrowLeft size={24} />
+          <button className="close-btn" {...actions.command('back')} onClick={handleExit} title="Back">
+            {cinema ? <CinemaIcon name="arrow-left" /> : <ArrowLeft size={24} />}
           </button>
 
           <div style={{ flex: 1 }} />
 
           {/* Top Actions: PiP and Chromecast */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
-            {onTogglePlaylistPanel && playlist && playlist.items && playlist.items.length > 0 && (
+          <div className="player-utilities" style={{ display: 'flex', alignItems: 'center', gap: '16px' }}>
+            {!cinema && onTogglePlaylistPanel && playlist && playlist.items && playlist.items.length > 0 && (
               <button
                 className="cast-btn"
-                onClick={onTogglePlaylistPanel}
+                {...actions.command('playlist')} onClick={onTogglePlaylistPanel}
                 title={`Playlist (${playlist.items.length} items)`}
                 style={{ position: 'relative', background: 'transparent', backgroundColor: 'transparent', border: 'none', boxShadow: 'none' }}
               >
@@ -6681,11 +6647,14 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                 )}
               </button>
             )}
-            <button className="cast-btn" onClick={togglePiP} title="Picture in Picture" style={{ background: 'transparent', backgroundColor: 'transparent', border: 'none', boxShadow: 'none' }}>
-              <MonitorPlay size={24} />
+            {bookmarkControl}
+            <button className="cast-btn" onClick={togglePiP} {...actions.command('pip')} title="Picture in Picture" style={{ background: 'transparent', backgroundColor: 'transparent', border: 'none', boxShadow: 'none' }}>
+              {cinema ? <CinemaIcon name="picture-in-picture" /> : <MonitorPlay size={24} />}
             </button>
-            <button className="cast-btn" onClick={handleCast} title="Cast to TV / Chromecast" style={{ background: 'transparent', backgroundColor: 'transparent', border: 'none', boxShadow: 'none' }}>
-              <Cast size={24} />
+            {cinema && viewingControl}
+            {cinema && <CinemaZoom cover={aspectRatio === 'cover'} resetAspect={() => setAspectRatio('default')} />}
+            <button className="cast-btn" {...actions.command('cast')} onClick={handleCast} title="Cast to TV / Chromecast" style={{ background: 'transparent', backgroundColor: 'transparent', border: 'none', boxShadow: 'none' }}>
+              {cinema ? <CinemaIcon name="screencast" /> : <Cast size={24} />}
             </button>
           </div>
         </div>
@@ -6908,7 +6877,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
 
           <button
             type="button"
-            className="skip-btn-premium skip-btn-white"
+            {...actions.command('skip')} className="skip-btn-premium skip-btn-white"
             style={{
               position: 'relative',
               right: 'auto',
@@ -6945,7 +6914,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
             <button
               key={activeSkipBookmark.id}
               type="button"
-              className={`skip-btn-premium animate-fade-in-pure ${isOutro ? 'skip-btn-grey' : 'skip-btn-white'}`}
+              {...actions.command('skip')} className={`skip-btn-premium animate-fade-in-pure ${isOutro ? 'skip-btn-grey' : 'skip-btn-white'}`}
               style={{
                 position: 'absolute',
                 bottom: controlsVisible ? 100 : 36,
@@ -7235,7 +7204,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                         setScrubTime(clickTime);
                       }
                     }}
-                    className="scrub-bar-premium"
+                    className="scrub-bar-premium" aria-label="Seek timeline"
                   />
                 </div>
               )}
@@ -7258,14 +7227,14 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
               <div className="bottom-controls-left-spacer">
                 {/* Play / Pause Button */}
                 <button 
-                  className="control-btn-netflix control-btn-play-pause-bottom" 
+                  {...actions.command('play')} className="control-btn-netflix control-btn-play-pause-bottom"
                   onClick={() => {
                     if (isFocusClick()) return;
                     togglePlay();
                   }} 
                   title={isPlaying ? "Pause (Space)" : "Play (Space)"}
                 >
-                  {isPlaying ? (
+                  {cinema ? <CinemaIcon name={isPlaying ? 'pause' : 'play'} /> : isPlaying ? (
                     <Pause size={22} fill="currentColor" strokeWidth={0} />
                   ) : (
                     <Play size={22} fill="currentColor" strokeWidth={0} style={{ marginLeft: '2px' }} />
@@ -7274,7 +7243,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
 
                 {/* Rewind 10s Button */}
                 <button 
-                  className="control-btn-netflix control-btn-rewind-bottom" 
+                  {...actions.command('rewind')} className="control-btn-netflix control-btn-rewind-bottom"
                   onClick={(e) => { 
                     e.stopPropagation(); 
                     if (uiConfig.blockSeekingCompletely) return; 
@@ -7283,15 +7252,17 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                   }}
                   title="Rewind 10s (Left Arrow)"
                 >
-                  <div className="seek-hud-container-bottom">
-                    <RotateCcw size={22} strokeWidth={1.8} />
-                    <span className="seek-hud-text-bottom">10</span>
-                  </div>
+                  {cinema ? <CinemaIcon name="backward_9364327.png" /> : (
+                    <div className="seek-hud-container-bottom">
+                      <RotateCcw size={22} strokeWidth={1.8} />
+                      <span className="seek-hud-text-bottom">10</span>
+                    </div>
+                  )}
                 </button>
 
                 {/* Forward 10s Button */}
                 <button 
-                  className="control-btn-netflix control-btn-forward-bottom" 
+                  {...actions.command('forward')} className="control-btn-netflix control-btn-forward-bottom"
                   onClick={(e) => { 
                     e.stopPropagation(); 
                     if (uiConfig.blockSeekingCompletely) return; 
@@ -7300,10 +7271,12 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                   }}
                   title="Forward 10s (Right Arrow)"
                 >
-                  <div className="seek-hud-container-bottom">
-                    <RotateCw size={22} strokeWidth={1.8} />
-                    <span className="seek-hud-text-bottom">10</span>
-                  </div>
+                  {cinema ? <CinemaIcon name="forward_9446582.png" /> : (
+                    <div className="seek-hud-container-bottom">
+                      <RotateCw size={22} strokeWidth={1.8} />
+                      <span className="seek-hud-text-bottom">10</span>
+                    </div>
+                  )}
                 </button>
 
                 {(showVolumeControl || hoveredSetting === 'showVolumeControl') && (
@@ -7313,8 +7286,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                       opacity: showVolumeControlMode === 'enable' ? 1 : 0.5,
                       pointerEvents: showVolumeControlMode === 'enable' ? 'auto' : 'none'
                     }}
-                    onMouseEnter={() => setIsVolumeHovered(true)}
-                    onMouseLeave={() => setIsVolumeHovered(false)}
+                    {...actions.menu('volume')}
                     onWheel={(e) => {
                       setIsMuted(false);
                       setVolume(prev => {
@@ -7325,15 +7297,15 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                     }}
                   >
                     <button 
-                      className="control-btn-volume" 
+                      {...actions.command('mute')} className="control-btn-volume"
                       onClick={() => {
                         setIsMuted(prev => !prev);
                       }}
                       title={isMuted ? "Unmute" : "Mute"}
                     >
-                      {isMuted || volume === 0 ? <VolumeX size={20} /> : volume < 0.5 ? <Volume1 size={20} /> : <Volume2 size={20} />}
+                      {cinema ? <CinemaIcon name={isMuted ? 'speaker-simple-slash' : volume === 0 ? 'speaker-simple-none' : volume < 0.5 ? 'speaker-simple-low' : 'speaker-simple-high'} /> : isMuted || volume === 0 ? <VolumeX size={20} /> : volume < 0.5 ? <Volume1 size={20} /> : <Volume2 size={20} />}
                     </button>
-                    <div className="volume-slider-vertical-popover" onClick={(e) => e.stopPropagation()}>
+                    <div className="volume-slider-vertical-popover"  onClick={(e) => e.stopPropagation()}>
                       <div className="volume-vertical-track-wrapper">
                         <input 
                           type="range"
@@ -7346,7 +7318,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                             setVolume(nextVol);
                             setIsMuted(nextVol === 0);
                           }}
-                          className="volume-slider-vertical"
+                          className="volume-slider-vertical" aria-label="Volume"
                           style={{
                             '--volume-thumb-color': isMuted ? '#666666' : (audioBoost > 100 ? '#ff7a00' : '#e50914'),
                             background: `linear-gradient(to top, ${isMuted ? '#555555' : (audioBoost > 100 ? '#ff7a00' : '#e50914')} 0%, ${isMuted ? '#555555' : (audioBoost > 100 ? '#ff7a00' : '#e50914')} ${(isMuted ? 0 : volume) * 100}%, #111111 ${(isMuted ? 0 : volume) * 100}%, #111111 100%)`
@@ -7389,7 +7361,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                       }
                     }}
                     className="marking-hud-button-controls marking-hud-button-desktop"
-                    title={`Recording (${formatTime(markingStartTime)} - ${formatTime(currentTime)}) - Click to finish mark`}
+                    {...actions.command('mark')} title={`Recording (${formatTime(markingStartTime)} - ${formatTime(currentTime)}) - Click to finish mark`}
                     aria-label="Recording scene - click to finish mark"
                   >
                     <div className="marking-rec-icon-wrapper">
@@ -7400,153 +7372,91 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                   </button>
                 )}
                 
-                {/* Bookmarks */}
-                {!isUndetectedLocalMedia && (
-                  <div 
-                    className="popover-wrapper"
-                    onMouseEnter={() => {
-                      if (isMobileDevice()) return;
-                      if (bookmarksTimeoutRef.current) clearTimeout(bookmarksTimeoutRef.current);
-                      setShowBookmarksPopover(true);
-                    }}
-                    onMouseLeave={() => {
-                      if (isMobileDevice()) return;
-                      bookmarksTimeoutRef.current = setTimeout(() => {
-                        setShowBookmarksPopover(false);
-                      }, 150);
-                    }}
-                  >
-                    <button 
-                      className="control-btn-netflix control-btn-bookmark-list" 
-                      onClick={() => setShowBookmarksPopover(prev => !prev)} 
-                      title="Bookmarks & Scenes"
-                    >
-                      <BookmarkIcon size={22} />
-                    </button>
-
-                    {showBookmarksPopover && (
-                      <BookmarkPanel
-                        bookmarks={bookmarks}
-                        onJump={(time) => {
-                          if (videoRef.current) {
-                            videoRef.current.currentTime = time;
-                            setCurrentTime(time);
-                          }
-                        }}
-                        onEdit={(bm) => {
-                          setEditingBookmark(bm);
-                          setShowAddDialog(true);
-                          setShowBookmarksPopover(false);
-                        }}
-                        onDelete={handleDeleteBookmark}
-                        onAdd={() => {
-                          if (videoRef.current) {
-                            setEditingBookmark(undefined);
-                            setMarkingStartTime(Math.round(videoRef.current.currentTime));
-                            setShowBookmarksPopover(false);
-                          }
-                        }}
-                        onClose={() => setShowBookmarksPopover(false)}
-                      />
+                {cinema && onTogglePlaylistPanel && !!playlist?.items.length && (
+                  <div className="cinema-queue">
+                    {nextItemTitle && onPlaylistNext && (
+                      <button title={`Next episode · ${nextItemTitle}`} onClick={onPlaylistNext}>
+                        <CinemaIcon name="skip-forward" />
+                      </button>
                     )}
+                    <button {...actions.command('playlist')} title="Playlist" onClick={onTogglePlaylistPanel}>
+                      <CinemaIcon name="queue" />
+                    </button>
                   </div>
                 )}
-
-                {/* HDR / Tone Mapping */}
-                <button
-                  className={`control-btn-netflix control-btn-tonemap ${toneMappingMode !== 'off' ? 'active' : ''}`}
-                  onClick={cycleToneMapping}
-                  title={`HDR Tone Mapping: ${toneMappingMode.toUpperCase()} (Click to cycle ACES Filmic / Vibrant / Reinhard / Off)`}
-                >
-                  <Sparkles size={22} color={toneMappingMode !== 'off' ? '#fbbf24' : 'currentColor'} />
-                  {toneMappingMode !== 'off' && (
-                    <span className="netflix-speed-badge" style={{ background: '#f59e0b' }}>
-                      {toneMappingMode === 'aces' ? 'ACES' : toneMappingMode === 'vibrant' ? 'VIB' : 'REIN'}
-                    </span>
-                  )}
-                </button>
 
                 {/* Netflix-style Audio & Subtitles Icon Button & Popover */}
-                {!isUndetectedLocalMedia && (
-                  <div 
-                    className="popover-wrapper"
-                    onMouseEnter={() => {
-                      if (isMobileDevice()) return;
-                      if (audioSubTimeoutRef.current) clearTimeout(audioSubTimeoutRef.current);
-                      setShowAudioSubMenu(true);
-                    }}
-                    onMouseLeave={() => {
-                      if (isMobileDevice()) return;
-                      audioSubTimeoutRef.current = setTimeout(() => {
-                        setShowAudioSubMenu(false);
-                      }, 150);
-                    }}
+                <div
+                  className="popover-wrapper"
+                  {...actions.menu('audio')}
+                >
+                  <button
+                    className="control-btn-netflix control-btn-audio-sub"
+                    {...actions.trigger('audio')}
+                    title="Audio & Subtitles"
                   >
-                    <button 
-                      className="control-btn-netflix control-btn-audio-sub"
-                      onClick={() => setShowAudioSubMenu(prev => !prev)}
-                      title="Audio & Subtitles"
-                    >
-                      <MessageSquareText size={22} />
-                    </button>
-                    
-                    {showAudioSubMenu && (
-                      <AudioSubPopover
-                        audioStreams={audioStreams}
-                        audioTracks={audioTracks}
-                        selectedAudioTrack={selectedAudioTrack}
-                        setSelectedAudioTrack={handleSelectAudioTrack}
-                        setActiveAudioStreamIndex={setActiveAudioStreamIndex}
-                        handleSelectEmbeddedAudio={handleSelectEmbeddedAudio}
-                        customAudioInputRef={customAudioInputRef}
-                        subtitleStreams={subtitleStreams}
-                        subtitleTracks={subtitleTracks}
-                        selectedSubTrack={selectedSubTrack}
-                        setSelectedSubTrack={handleSelectSubTrack}
-                        setActiveSubStreamIndex={setActiveSubStreamIndex}
-                        handleSelectEmbeddedSubtitle={handleSelectEmbeddedSubtitle}
-                        customSubInputRef={customSubInputRef}
-                        currentTime={currentTime}
-                        videoRef={videoRef}
-                        setCurrentTime={setCurrentTime}
-                        setShowAudioSubMenu={setShowAudioSubMenu}
-                        audioSubTimeoutRef={audioSubTimeoutRef}
-                        getLangLabel={getLangLabel}
-                        formatTime={formatTime}
-                        cleanSubtitleText={cleanSubtitleText}
-                        subSettings={subSettings}
-                        onUpdateSubSettings={onUpdateSubSettings}
-                        audioBoost={audioBoost}
-                        setAudioBoost={handleSetAudioBoost}
-                        openSubtitles={openSubtitles}
-                        isOpenSubLoading={isOpenSubLoading}
-                        onDownloadOpenSubtitle={downloadOpenSubtitle}
-                        hasFetchedOpenSubtitles={hasFetchedOpenSubtitles}
-                        onFetchOpenSubtitles={fetchOpenSubtitles}
-                      />
-                    )}
-                  </div>
-                )}
-                
+                    {cinema ? <CinemaIcon name="subtitles" /> : <MessageSquareText size={22} />}
+                  </button>
+
+                  {showAudioSubMenu && (
+                    <AudioSubPopover
+                      defaultFolded={cinema}
+                      audioStreams={audioStreams}
+                      audioTracks={audioTracks}
+                      selectedAudioTrack={selectedAudioTrack}
+                      setSelectedAudioTrack={handleSelectAudioTrack}
+                      setActiveAudioStreamIndex={setActiveAudioStreamIndex}
+                      handleSelectEmbeddedAudio={handleSelectEmbeddedAudio}
+                      customAudioInputRef={customAudioInputRef}
+                      subtitleStreams={subtitleStreams}
+                      subtitleTracks={subtitleTracks}
+                      selectedSubTrack={selectedSubTrack}
+                      setSelectedSubTrack={handleSelectSubTrack}
+                      setActiveSubStreamIndex={setActiveSubStreamIndex}
+                      handleSelectEmbeddedSubtitle={handleSelectEmbeddedSubtitle}
+                      customSubInputRef={customSubInputRef}
+                      currentTime={currentTime}
+                      videoRef={videoRef}
+                      setCurrentTime={setCurrentTime}
+                      setShowAudioSubMenu={setShowAudioSubMenu}
+                      audioSubTimeoutRef={audioSubTimeoutRef}
+                      getLangLabel={getLangLabel}
+                      formatTime={formatTime}
+                      cleanSubtitleText={cleanSubtitleText}
+                      subSettings={subSettings}
+                      onUpdateSubSettings={onUpdateSubSettings}
+                      audioBoost={audioBoost}
+                      setAudioBoost={handleSetAudioBoost}
+                      openSubtitles={openSubtitles}
+                      isOpenSubLoading={isOpenSubLoading}
+                      onDownloadOpenSubtitle={downloadOpenSubtitle}
+                      hasFetchedOpenSubtitles={hasFetchedOpenSubtitles}
+                      onFetchOpenSubtitles={fetchOpenSubtitles}
+                    />
+                  )}
+                </div>
+
+                {!cinema && viewingControl}
+
                 {/* Netflix-style Speed Icon Button & Popover */}
                 <div 
                   className="popover-wrapper"
                   style={{ position: 'relative' }}
-                  onMouseEnter={() => setShowSpeedMenu(true)}
-                  onMouseLeave={() => setShowSpeedMenu(false)}
+                  {...actions.menu('speed')}
                 >
                   <button 
                     className="control-btn-netflix control-btn-speed" 
-                    onClick={() => setShowSpeedMenu(prev => !prev)} 
+                    {...actions.trigger('speed')}
                     title={`Playback Speed (${playbackRate}x)`}
                   >
-                    <CircleGauge size={22} />
+                    {cinema ? <CinemaIcon name="speedometer" /> : <CircleGauge size={22} />}
                     {playbackRate !== 1 && (
                       <span className="netflix-speed-badge">{playbackRate}x</span>
                     )}
                   </button>
                   {showSpeedMenu && (
                     <SpeedPopover
+                      cinema={cinema}
                       playbackRate={playbackRate}
                       setPlaybackRate={setPlaybackRate}
                       videoRef={videoRef}
@@ -7555,18 +7465,12 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                   )}
                 </div>
 
-                <button 
-                  className="control-btn-netflix control-btn-settings" 
-                  onClick={() => setShowSettingsPanel(prev => !prev)} 
-                  title="Player Settings"
-                >
-                  <Settings size={22} />
-                </button>
+                {!cinema && settingsControl}
 
                 {(showFullscreen || hoveredSetting === 'showFullscreen') && (
                   <button 
                     className={`control-btn-netflix control-btn-fullscreen ${getHighlightClass('showFullscreen')}`} 
-                    onClick={toggleFullscreen} 
+                    {...actions.command('fullscreen')} onClick={toggleFullscreen}
                     title={isFullscreen || isPseudoFullscreen ? "Exit Fullscreen" : "Fullscreen"}
                     style={{
                       opacity: showFullscreenMode === 'enable' ? 1 : 0.5,
@@ -7574,7 +7478,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                       cursor: 'pointer'
                     }}
                   >
-                    {isFullscreen || isPseudoFullscreen ? <Minimize size={22} /> : <Maximize size={22} />}
+                    {cinema ? <CinemaIcon name={isFullscreen || isPseudoFullscreen ? 'corners-in' : 'corners-out'} /> : isFullscreen || isPseudoFullscreen ? <Minimize size={22} /> : <Maximize size={22} />}
                   </button>
                 )}
               </div>
@@ -7603,7 +7507,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
           />
 
           <div 
-            className="ui-settings-drawer-card" 
+            className="ui-settings-drawer-card" data-player-menu="settings"
             onClick={(e) => e.stopPropagation()}
             onDoubleClick={(e) => e.stopPropagation()}
             onPointerDown={(e) => e.stopPropagation()}
@@ -7614,10 +7518,11 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
             {/* The single, unified handle that glides out and in with the drawer */}
             <button
               className="ui-settings-unified-handle"
+              onPointerEnter={actions.menu('settings').onPointerEnter}
               onClick={(e) => {
                 e.stopPropagation();
                 e.preventDefault();
-                setShowSettingsPanel(prev => !prev);
+                actions.trigger('settings').onClick(e);
                 if (showSettingsPanel) setIsSettingsExpanded(false);
               }}
               onDoubleClick={(e) => e.stopPropagation()}
@@ -7666,7 +7571,6 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                 {!isSettingsExpanded ? (
                   <>
                     {renderSettingsButton('ambianceLighting')}
-                    {renderSettingsButton('hdrToneMapping')}
                     {(settingsOrder || [
                       'hideUIOverlays', 'hideVideoName', 'showPlayButton', 'showTimeDisplay', 'showPlayBar', 'showVolumeControl',
                       'showFullscreen', 'disableAnimations', 'pauseOnFocusChange', 'allowUiSkipping', 'blockSeekingCompletely', 'autoSkipIntroOutro', 'lockModeActive'
@@ -7698,7 +7602,6 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
                 ) : (
                   <>
                     {renderSettingsButton('ambianceLighting')}
-                    {renderSettingsButton('hdrToneMapping')}
                     {(settingsOrder || [
                       'hideUIOverlays', 'hideVideoName', 'showPlayButton', 'showTimeDisplay', 'showPlayBar', 'showVolumeControl',
                       'showFullscreen', 'disableAnimations', 'pauseOnFocusChange', 'allowUiSkipping', 'blockSeekingCompletely', 'autoSkipIntroOutro', 'lockModeActive'
@@ -10032,7 +9935,7 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
           height: 26px;
           background: transparent;
         }
-        .volume-control-group-premium:hover .volume-slider-vertical-popover,
+
         .volume-control-group-premium.volume-open .volume-slider-vertical-popover {
           opacity: 1;
           pointer-events: auto;
@@ -10462,8 +10365,6 @@ export const LocalVideoPlayer: React.FC<VideoPlayerProps> = ({
             setAspectRatio(ratio);
             triggerSwitchToast(`Aspect Ratio: ${ratio === 'default' ? 'Default Fit' : ratio.toUpperCase()}`);
           }}
-          toneMappingMode={toneMappingMode}
-          onSetToneMappingMode={(mode) => handleSetToneMapping(mode as ToneMappingMode)}
           isAmbianceEnabled={isAmbianceEnabled}
           onToggleAmbiance={handleToggleAmbiance}
           ambianceBlur={ambianceBlur}

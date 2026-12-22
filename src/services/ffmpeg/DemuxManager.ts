@@ -4,7 +4,6 @@ import type { ByteSource } from '../local/localByteSource';
 import { FFmpegManager } from './FFmpegManager';
 import { parseChaptersFromFfmpegLogs, type MediaChapter } from '../ffmpeg';
 import type { ProbeResult, MediaStreamInfo } from '../pipeline/MediaPipeline';
-import { sidecarService } from '../remote/sidecarService';
 import { getSavedCredentials } from '../remote/mediaAuthStore';
 
 export class DemuxManager {
@@ -341,7 +340,6 @@ export class DemuxManager {
       const rawUrl = (source as any)?.url;
       if (typeof rawUrl === 'string' && (rawUrl.startsWith('http://') || rawUrl.startsWith('https://'))) {
         try {
-          const apiBase = sidecarService.getRemoteApiBase();
           const creds = getSavedCredentials(rawUrl);
           const params = new URLSearchParams({
             url: rawUrl,
@@ -353,7 +351,7 @@ export class DemuxManager {
             params.set('user', creds.username);
             if (creds.password) params.set('pass', creds.password);
           }
-          const packetUrl = `${apiBase}/api/remote/audio-packet?${params.toString()}`;
+          const packetUrl = `/api/remote/audio-packet?${params.toString()}`;
           const response = await fetch(packetUrl, { signal });
           if (response.ok) {
             const buf = await response.arrayBuffer();

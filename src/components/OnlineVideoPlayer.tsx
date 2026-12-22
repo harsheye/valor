@@ -1,3 +1,4 @@
+import { StreamMenu } from './streaming/StreamMenu';
 import { OnlineStreamAdBanner } from './OnlineStreamAdBanner';
 import { getEmbedProviders, buildEmbedUrl, fetchEmbedProvidersFromServer, getProviderDisplayName } from '../services/embedProviders';
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
@@ -7,7 +8,7 @@ import {
   Sliders, SkipForward, Ban, Eye, Settings, Bookmark as BookmarkIcon, List, Server, Cpu
 } from 'lucide-react';
 import type { VideoItem, Bookmark } from '../types/media';
-import { CustomSelect } from './CustomSelect';
+
 import { logger } from '../utils/logger';
 import { classifyVideoTitle } from '../utils/libraryClassifier';
 import { PlayerIsland, usePlayerIsland } from './player';
@@ -1009,15 +1010,13 @@ export const OnlineVideoPlayer: React.FC<OnlineVideoPlayerProps> = ({
         <OnlineStreamAdBanner />
 
         {/* Source Selector Dropdown */}
-        <CustomSelect
+        <StreamMenu label="Source"
           value={server}
           onChange={(val) => setServer(val)}
           options={getEmbedProviders().filter(p => p.enabled).map((p, idx) => ({ 
             value: p.id, 
             label: getProviderDisplayName(p, idx) 
           }))}
-          hideSearch={true}
-          width="115px"
         />
 
         {/* Cross (Exit) Button */}
@@ -1555,7 +1554,7 @@ export const OnlineVideoPlayer: React.FC<OnlineVideoPlayerProps> = ({
 
       {/* Main Stream Iframe */}
       <div className={`online-iframe-wrapper ${interactWithNative ? 'native-active' : ''}`}>
-        <iframe
+        <iframe data-valor-player="true" data-media-title={video.title}
           ref={iframeRef}
           key={getEmbedUrl()}
           src={getEmbedUrl()}

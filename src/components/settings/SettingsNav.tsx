@@ -1,9 +1,8 @@
 import React from 'react';
 import { 
   Sun, Captions, Pause, Keyboard, LayoutGrid, 
-  Database, Link2, Loader2, Zap, Wifi 
+  Database, Link2, Loader2, Wifi
 } from 'lucide-react';
-import { featureFlagService } from '../../services/featureFlags';
 
 export type SettingsSectionId = 
   | 'general'
@@ -14,7 +13,6 @@ export type SettingsSectionId =
   | 'profile-storage'
   | 'connected-services'
   | 'loading-animation'
-  | 'local-engine'
   | 'network-cache';
 
 export interface NavGroup {
@@ -99,12 +97,6 @@ export const SETTINGS_NAV_GROUPS: NavGroup[] = [
         hint: 'What shows while buffering',
         icon: <Loader2 size={18} />,
       },
-      {
-        id: 'local-engine',
-        name: 'Local engine',
-        hint: 'Run streams on your machine',
-        icon: <Zap size={18} />,
-      },
     ],
   },
 ];
@@ -118,14 +110,11 @@ export const SettingsNav: React.FC<SettingsNavProps> = ({
   activeSection,
   onSelectSection,
 }) => {
-  const isEngineEnabled = featureFlagService.isFeatureEnabled('localEngine');
 
   return (
     <nav className="settings-sidebar-nav" aria-label="Settings navigation">
       {SETTINGS_NAV_GROUPS.map((group, groupIdx) => {
-        const visibleItems = group.items.filter(
-          item => item.id !== 'local-engine' || isEngineEnabled
-        );
+        const visibleItems = group.items;
         if (visibleItems.length === 0) return null;
         return (
           <div key={groupIdx} className="settings-nav-group">

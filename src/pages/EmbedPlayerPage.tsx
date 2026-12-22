@@ -1,3 +1,5 @@
+import { playerForTheme, isOledSpecial } from '../utils/playerTheme';
+import { classify, useCollections } from '../components/collections/useCollections';
 import React, { useEffect, useState, useCallback } from 'react';
 import { Play, Sparkles, Tv, Link2 } from 'lucide-react';
 import { RemoteVideoPlayer } from '../components/RemoteVideoPlayer';
@@ -219,6 +221,22 @@ export const EmbedPlayerPage: React.FC = () => {
   });
 
 
+  const collections = useCollections(setVideo, 'embed');
+  const [checkedUrl, setCheckedUrl] = useState('');
+  const pending = video && !video.id.startsWith('collection-') && video.url !== checkedUrl
+    ? classify(video.url) : undefined;
+  useEffect(() => {
+    if (!pending || !video) return;
+    const timer = window.setTimeout(() => {
+      setVideo(null);
+      collections.open(pending, () => {
+        setCheckedUrl(video.url);
+        setVideo(video);
+      });
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [video?.url, checkedUrl]);
+
   const [inputVal, setInputVal] = useState('');
 
   const [controls, setControls] = useState<ControlsConfig>(() => {
@@ -229,8 +247,19 @@ export const EmbedPlayerPage: React.FC = () => {
   const [theme, setTheme] = useState<ThemeConfig>(() => {
     const params = new URLSearchParams(window.location.search);
     try {
+      document.documentElement.setAttribute('data-theme', embedSettings?.theme || 'oled-black');
       const themeParam = params.get('theme');
-      if (themeParam) return JSON.parse(themeParam);
+      const accentParam = params.get('accent');
+      if (themeParam) {
+        if (themeParam.startsWith('{')) {
+          return JSON.parse(themeParam);
+        }
+        document.documentElement.setAttribute('data-theme', themeParam);
+      }
+      if (isOledSpecial(embedSettings.theme) || ['black-ops','oled','black','black-and-white'].includes(embedSettings.theme)) return { accent: '#e50914' };
+      if (accentParam && /^#[0-9a-f]{3,8}$/i.test(accentParam.trim())) {
+        return { accent: accentParam.trim() };
+      }
     } catch (e) {
       console.error('Failed to parse embed theme', e);
     }
@@ -239,7 +268,15 @@ export const EmbedPlayerPage: React.FC = () => {
 
   // Set CSS Variables for theming
   useEffect(() => {
-    if (theme.accent) document.documentElement.style.setProperty('--accent-color', theme.accent);
+    if (theme.accent) {
+      document.documentElement.style.setProperty('--ac', theme.accent);
+      document.documentElement.style.setProperty('--accent', theme.accent);
+      document.documentElement.style.setProperty('--accent-color', theme.accent);
+      document.documentElement.style.setProperty('--accent-fill', theme.accent);
+      document.documentElement.style.setProperty('--player-accent', theme.accent);
+      document.documentElement.style.setProperty('--focus-ring', theme.accent);
+      document.documentElement.style.setProperty('--accent-soft', `${theme.accent}26`);
+    }
     if (theme.background) document.documentElement.style.setProperty('--bg-color', theme.background);
     if (theme.text) document.documentElement.style.setProperty('--text-primary', theme.text);
     if (theme.font) document.documentElement.style.setProperty('--font-family', theme.font);
@@ -249,13 +286,11 @@ export const EmbedPlayerPage: React.FC = () => {
   // Report Embed Session Telemetry
   useEffect(() => {
     try {
-      const devId = (window as any).__VALOR_DEVICE_ID__ || localStorage.getItem('valor_device_id') || 'dev_embed';
       const ref = document.referrer || window.location.href;
       fetch('/api/embed/ping', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'x-device-id': devId,
           'x-embed-referrer': ref
         },
         body: JSON.stringify({
@@ -269,7 +304,7 @@ export const EmbedPlayerPage: React.FC = () => {
 
   // Resolve media name from Content-Disposition header
   useEffect(() => {
-    if (!video?.url) return;
+    if (!video?.url || pending || video.id.startsWith('collection-')) return;
     const explicitParam = new URLSearchParams(window.location.search).get('title');
     if (explicitParam && explicitParam.trim() && explicitParam !== 'Embedded Video' && explicitParam !== 'Embedded Media') {
       return;
@@ -367,6 +402,7 @@ export const EmbedPlayerPage: React.FC = () => {
       switch (cmd.type) {
         case 'LOAD':
           if (cmd.payload && (cmd.payload.url || cmd.payload.media)) {
+            collections.reset();
             const mediaUrl = cmd.payload.media || cmd.payload.url || '';
             const cachedSubs = getEmbedSubtitlesSync(mediaUrl);
             const explicitTime = cmd.payload.currentTime;
@@ -582,7 +618,7 @@ export const EmbedPlayerPage: React.FC = () => {
     });
   }, []);
 
-  if (!video) {
+  if (!video || pending) {
     const accentColor = theme.accent || 'var(--accent-fill, #e50914)';
     const onAccentColor = 'var(--on-accent, #ffffff)';
 
@@ -713,7 +749,7 @@ export const EmbedPlayerPage: React.FC = () => {
               />
               <input 
                 type="text" 
-                placeholder="https://domain.com/video.m3u8 or .mkv" 
+                placeholder="Stream URL, ZIP, torrent or magnet…"
                 value={inputVal}
                 onChange={(e) => setInputVal(e.target.value)}
                 autoFocus
@@ -776,6 +812,8 @@ export const EmbedPlayerPage: React.FC = () => {
             </button>
           </form>
 
+          {collections.modal}
+          <button type="button" className="collection-open" onClick={collections.browse}>Open ZIPs or torrent file</button>
           {/* Quick Format Compatibility Tags */}
           <div 
             style={{ 
@@ -813,7 +851,12 @@ export const EmbedPlayerPage: React.FC = () => {
         />
       )}
       
+      {collections.modal}
       <RemoteVideoPlayer
+        key={video.id}
+        onNetworkSource={url => { collections.reset(); handlePlayUrl(url); }}
+        collectionControls={collections.controls}
+        onCollectionNext={collections.next}
         isEmbed={true}
         pauseOnFocusChange={embedSettings?.pauseOnFocusChange ?? false}
         focusOnClick={embedSettings?.focusOnClick !== false && embedSettings?.focusOnClickNoPause !== false}
@@ -828,6 +871,7 @@ export const EmbedPlayerPage: React.FC = () => {
         isCinema={(video as any)?.isCinema}
         video={video}
         onBack={() => {
+          collections.reset();
           setVideo(null);
           try {
             window.parent.postMessage({ source: 'valor-embed-iframe', version: '1.0.0', payload: { type: 'CLOSE' } }, '*');
@@ -835,6 +879,8 @@ export const EmbedPlayerPage: React.FC = () => {
           } catch (e) {}
         }}
         onUpdateVideo={handleUpdateVideo}
+        playerType={playerForTheme(embedSettings?.theme, embedSettings?.playerType)}
+        actionModes={embedSettings?.actionModes}
         showPlayButton={controls.play !== false}
         showTimeDisplay={controls.time !== false}
         showPlayBar={controls.play !== false}

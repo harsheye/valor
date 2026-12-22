@@ -98,7 +98,8 @@ export function findPreferredStream<T extends { type?: string; language?: string
 export function getSavedMediaPreferences(): { defaultAudio: string; defaultSub: string } {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      const saved = localStorage.getItem('valor_settings');
+      const user = localStorage.getItem('valor_active_user_id') || 'local';
+      const saved = localStorage.getItem(user === 'local' ? 'valor_settings' : `valor_settings_${user}`);
       if (saved) {
         const parsed = JSON.parse(saved);
         return {
@@ -121,14 +122,9 @@ export function getPreferredAudioStreamIndex(
   const audioStreams = streams.filter(s => s.type === 'audio');
   if (audioStreams.length < 2) return null;
 
-  if (targetLang !== 'Original') {
-    const matched = findPreferredStream(audioStreams, targetLang, 'audio');
-    if (matched) {
-      return matched.index;
-    }
-  }
-
-  // Fallback to first available audio track if preferred language is not found or is 'Original'
+  if (targetLang === 'Original') return null;
+  const matched = findPreferredStream(audioStreams, targetLang, 'audio');
+  if (matched) return matched.index;
   return audioStreams[0].index;
 }
 

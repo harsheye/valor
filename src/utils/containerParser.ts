@@ -260,18 +260,19 @@ function parseTrak(data: Uint8Array): MP4TrackInfo | null {
           mr.skip(8);
           timescale = mr.readUint32();
         }
-        const langCode = mr.readUint32() & 0xFFFF;
+        mr.skip(version === 1 ? 8 : 4); // duration precedes packed ISO 639-2 language
+        const langCode = mr.readUint32() >>> 16;
         const char1 = String.fromCharCode(((langCode >> 10) & 0x1F) + 0x60);
         const char2 = String.fromCharCode(((langCode >> 5) & 0x1F) + 0x60);
         const char3 = String.fromCharCode((langCode & 0x1F) + 0x60);
-        language = char1 + char2 + char3;
+        language = /^[a-z]{3}$/.test(char1 + char2 + char3) ? char1 + char2 + char3 : 'und';
       } else if (boxType === 'hdlr') {
         const hr = new DataViewReader(new Uint8Array(r.view.buffer, r.view.byteOffset + r.offset, payloadSize));
         hr.skip(8);
         const handlerType = hr.readString(4);
         if (handlerType === 'vide') type = 'video';
         else if (handlerType === 'soun') type = 'audio';
-        else if (handlerType === 'subt' || handlerType === 'text') type = 'subtitle';
+        else if (handlerType === 'sbtl' || handlerType === 'subt' || handlerType === 'text') type = 'subtitle';
       } else if (boxType === 'stsd') {
         const sr = new DataViewReader(new Uint8Array(r.view.buffer, r.view.byteOffset + r.offset, payloadSize));
         sr.skip(8);

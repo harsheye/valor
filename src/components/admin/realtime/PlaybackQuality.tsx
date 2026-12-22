@@ -27,71 +27,39 @@ export const PlaybackQuality: React.FC<PlaybackQualityProps> = ({ metrics }) => 
       {/* Summary KPI Cards */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 200px), 1fr))',
         gap: '14px'
       }}>
-        <div style={{
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          padding: '16px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '6px'
-        }}>
-          <span style={{ fontSize: '0.76rem', color: 'var(--text-3, #8F99AA)', fontWeight: 600 }}>Avg Startup Time</span>
-          <span style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+        <div className="va-panel" style={{padding: '16px', display: 'flex', flexDirection: 'column', gap: '6px'}}>
+          <span style={{ fontSize: '0.76rem', color: 'var(--text-3)', fontWeight: 600 }}>Avg Startup Time</span>
+          <span style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
             {summary.avgStartupTimeMs} ms
           </span>
-          <span style={{ fontSize: '0.72rem', color: 'var(--success, #86CDA6)' }}>● Fast TTFB & HLS handshake</span>
+          <span style={{ fontSize: '0.72rem', color: 'var(--success)' }}>● Fast TTFB & HLS handshake</span>
         </div>
 
-        <div style={{
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          padding: '16px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '6px'
-        }}>
-          <span style={{ fontSize: '0.76rem', color: 'var(--text-3, #8F99AA)', fontWeight: 600 }}>Buffering Ratio</span>
-          <span style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+        <div className="va-panel" style={{padding: '16px', display: 'flex', flexDirection: 'column', gap: '6px'}}>
+          <span style={{ fontSize: '0.76rem', color: 'var(--text-3)', fontWeight: 600 }}>Buffering Ratio</span>
+          <span style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
             {summary.avgBufferingRatioPct}%
           </span>
-          <span style={{ fontSize: '0.72rem', color: 'var(--success, #86CDA6)' }}>● Stable Chunk Pipeline</span>
+          <span style={{ fontSize: '0.72rem', color: 'var(--success)' }}>● Stable Chunk Pipeline</span>
         </div>
 
-        <div style={{
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          padding: '16px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '6px'
-        }}>
-          <span style={{ fontSize: '0.76rem', color: 'var(--text-3, #8F99AA)', fontWeight: 600 }}>Average Bitrate</span>
-          <span style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+        <div className="va-panel" style={{padding: '16px', display: 'flex', flexDirection: 'column', gap: '6px'}}>
+          <span style={{ fontSize: '0.76rem', color: 'var(--text-3)', fontWeight: 600 }}>Average Bitrate</span>
+          <span style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
             {(summary.avgBitrateKbps / 1000).toFixed(1)} Mbps
           </span>
-          <span style={{ fontSize: '0.72rem', color: 'var(--accent, #8CA9EE)' }}>● 1080p / 4K Adaptive Ladder</span>
+          <span style={{ fontSize: '0.72rem', color: 'var(--accent)' }}>● 1080p / 4K Adaptive Ladder</span>
         </div>
 
-        <div style={{
-          background: 'var(--surface-1, #151A21)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
-          padding: '16px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '6px'
-        }}>
-          <span style={{ fontSize: '0.76rem', color: 'var(--text-3, #8F99AA)', fontWeight: 600 }}>Playback Error Rate</span>
-          <span style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-1, #E4E8EE)', fontFamily: 'var(--font-display, Outfit)' }}>
+        <div className="va-panel" style={{padding: '16px', display: 'flex', flexDirection: 'column', gap: '6px'}}>
+          <span style={{ fontSize: '0.76rem', color: 'var(--text-3)', fontWeight: 600 }}>Playback Error Rate</span>
+          <span style={{ fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-1)', fontFamily: 'var(--font-display, Outfit)' }}>
             {summary.playbackErrorRatePct}%
           </span>
-          <span style={{ fontSize: '0.72rem', color: 'var(--success, #86CDA6)' }}>● Well below 2.0% SLA</span>
+          <span style={{ fontSize: '0.72rem', color: 'var(--success)' }}>● Well below 2.0% SLA</span>
         </div>
       </div>
 
@@ -105,10 +73,10 @@ export const PlaybackQuality: React.FC<PlaybackQualityProps> = ({ metrics }) => 
       }}>
         <div style={{
           display: 'flex',
-          background: 'var(--surface-2, #1B212A)',
+          background: 'var(--surface-2)',
           padding: '3px',
-          borderRadius: 'var(--radius-sm, 8px)',
-          border: '1px solid var(--border, #262D39)'
+          borderRadius: 'var(--radius-sm)',
+          border: '1px solid var(--border)'
         }}>
           {[
             { id: 'title', label: 'By Title' },
@@ -119,8 +87,8 @@ export const PlaybackQuality: React.FC<PlaybackQualityProps> = ({ metrics }) => 
               key={t.id}
               onClick={() => setActiveGroup(t.id as any)}
               style={{
-                background: activeGroup === t.id ? 'var(--accent, #8CA9EE)' : 'transparent',
-                color: activeGroup === t.id ? 'var(--on-accent, #0C1424)' : 'var(--text-2, #A9B2C0)',
+                background: activeGroup === t.id ? 'var(--accent)' : 'transparent',
+                color: activeGroup === t.id ? 'var(--on-accent)' : 'var(--text-2)',
                 border: 'none',
                 padding: '6px 14px',
                 borderRadius: '6px',
@@ -134,21 +102,16 @@ export const PlaybackQuality: React.FC<PlaybackQualityProps> = ({ metrics }) => 
           ))}
         </div>
 
-        <span style={{ fontSize: '0.78rem', color: 'var(--text-3, #8F99AA)' }}>
+        <span style={{ fontSize: '0.78rem', color: 'var(--text-3)' }}>
           High-error or slow-starting outliers are highlighted with warning badges
         </span>
       </div>
 
       {/* Breakdown Table */}
-      <div style={{
-        background: 'var(--surface-1, #151A21)',
-        border: '1px solid var(--border, #262D39)',
-        borderRadius: 'var(--radius-md, 12px)',
-        overflow: 'hidden'
-      }}>
+      <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
         <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
           <thead>
-            <tr style={{ background: 'var(--surface-2, #1B212A)', borderBottom: '1px solid var(--border, #262D39)', color: 'var(--text-2, #A9B2C0)' }}>
+            <tr style={{ background: 'var(--surface-2)', borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
               <th style={{ padding: '10px 14px' }}>Dimension</th>
               <th style={{ padding: '10px 14px' }}>Avg Startup Time</th>
               <th style={{ padding: '10px 14px' }}>Buffering Ratio</th>
@@ -160,7 +123,7 @@ export const PlaybackQuality: React.FC<PlaybackQualityProps> = ({ metrics }) => 
           <tbody>
             {activeRows.length === 0 ? (
               <tr>
-                <td colSpan={6} style={{ padding: '32px 14px', textAlign: 'center', color: 'var(--text-3, #8F99AA)' }}>
+                <td colSpan={6} style={{ padding: '32px 14px', textAlign: 'center', color: 'var(--text-3)' }}>
                   No active playback stream sessions to benchmark for this dimension.
                 </td>
               </tr>
@@ -173,23 +136,23 @@ export const PlaybackQuality: React.FC<PlaybackQualityProps> = ({ metrics }) => 
                   <tr
                     key={idx}
                     style={{
-                      borderBottom: '1px solid var(--border, #262D39)',
+                      borderBottom: '1px solid var(--border)',
                       background: isWorst ? 'rgba(236, 143, 149, 0.06)' : 'transparent'
                     }}
                   >
-                    <td style={{ padding: '12px 14px', fontWeight: 600, color: 'var(--text-1, #E4E8EE)' }}>
+                    <td style={{ padding: '12px 14px', fontWeight: 600, color: 'var(--text-1)' }}>
                       {label}
                     </td>
-                    <td style={{ padding: '12px 14px', color: row.startupMs > 700 ? 'var(--warning, #E3BD7A)' : 'var(--text-2, #A9B2C0)' }}>
+                    <td style={{ padding: '12px 14px', color: row.startupMs > 700 ? 'var(--warning)' : 'var(--text-2)' }}>
                       {row.startupMs} ms
                     </td>
-                    <td style={{ padding: '12px 14px', color: row.bufferingPct > 0.4 ? 'var(--danger, #EC8F95)' : 'var(--text-2, #A9B2C0)' }}>
+                    <td style={{ padding: '12px 14px', color: row.bufferingPct > 0.4 ? 'var(--danger)' : 'var(--text-2)' }}>
                       {row.bufferingPct}%
                     </td>
-                    <td style={{ padding: '12px 14px', color: 'var(--text-2, #A9B2C0)' }}>
+                    <td style={{ padding: '12px 14px', color: 'var(--text-2)' }}>
                       {row.bitrateKbps ? `${(row.bitrateKbps / 1000).toFixed(1)} Mbps` : 'Adaptive'}
                     </td>
-                    <td style={{ padding: '12px 14px', color: row.errorRate > 1.0 ? 'var(--danger, #EC8F95)' : 'var(--success, #86CDA6)', fontWeight: 600 }}>
+                    <td style={{ padding: '12px 14px', color: row.errorRate > 1.0 ? 'var(--danger)' : 'var(--success)', fontWeight: 600 }}>
                       {row.errorRate}%
                     </td>
                     <td style={{ padding: '12px 14px', textAlign: 'right' }}>
@@ -199,8 +162,8 @@ export const PlaybackQuality: React.FC<PlaybackQualityProps> = ({ metrics }) => 
                           alignItems: 'center',
                           gap: '4px',
                           background: 'rgba(236, 143, 149, 0.15)',
-                          color: 'var(--danger, #EC8F95)',
-                          border: '1px solid var(--danger, #EC8F95)',
+                          color: 'var(--danger)',
+                          border: '1px solid var(--danger)',
                           padding: '2px 8px',
                           borderRadius: '999px',
                           fontSize: '0.72rem',
@@ -215,7 +178,7 @@ export const PlaybackQuality: React.FC<PlaybackQualityProps> = ({ metrics }) => 
                           alignItems: 'center',
                           gap: '4px',
                           background: 'rgba(134, 205, 166, 0.12)',
-                          color: 'var(--success, #86CDA6)',
+                          color: 'var(--success)',
                           padding: '2px 8px',
                           borderRadius: '999px',
                           fontSize: '0.72rem',

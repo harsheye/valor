@@ -1,5 +1,6 @@
+import { defaults } from './audience.js';
 import crypto from 'crypto';
-import os from 'os';
+
 import fs from 'fs';
 import path from 'path';
 import { globalEventBus } from './eventBus.js';
@@ -10,6 +11,8 @@ import { globalEventBus } from './eventBus.js';
  */
 export class AnalyticsAndAdminManager {
   constructor(options = {}) {
+    this.viewerActions = new Map();
+    this.streamLimit = 999;
     this.playbackSessions = new Map(); // sessionId -> active stream info
     this.errorGroups = new Map(); // fingerprint -> error group
     this.maintenanceConfig = {
@@ -20,14 +23,33 @@ export class AnalyticsAndAdminManager {
       updatedBy: 'system'
     };
     this.announcements = [];
+    this.proxyConfig = { ...defaults };
     this.dataRetentionConfig = {
       rawLogsRetentionDays: 30,
       aggregatesRetentionDays: 365,
-      autoPruneEnabled: true,
+      autoPruneEnabled: false,
       estimatedStorageMb: 0
     };
     this.dataStore = null;
     this.embedProviders = null;
+    this.settingsPath = path.join(process.cwd(), '.valor_data', 'admin-settings.json');
+    if (fs.existsSync(this.settingsPath)) {
+      const saved = JSON.parse(fs.readFileSync(this.settingsPath, 'utf8'));
+      this.streamLimit = saved.streamLimit ?? 999;
+      this.proxyConfig = saved.proxyConfig ?? this.proxyConfig;
+      this.maintenanceConfig = saved.maintenanceConfig ?? this.maintenanceConfig;
+      this.embedProviders = saved.embedProviders ?? null;
+      this.announcements = saved.announcements ?? [];
+      this.dataRetentionConfig = saved.dataRetentionConfig ?? this.dataRetentionConfig;
+    }
+  }
+
+  saveSettings() {
+    const { maintenanceConfig, announcements, dataRetentionConfig } = this;
+    fs.mkdirSync(path.dirname(this.settingsPath), { recursive: true });
+    const tmp = this.settingsPath + '.' + process.pid;
+    fs.writeFileSync(tmp, JSON.stringify({ streamLimit: this.streamLimit, proxyConfig: this.proxyConfig, maintenanceConfig, announcements, dataRetentionConfig, embedProviders: this.embedProviders }), { mode: 0o600 });
+    fs.renameSync(tmp, this.settingsPath);
   }
 
   setDataStore(ds) {
@@ -177,10 +199,10 @@ export class AnalyticsAndAdminManager {
     if (this.dataStore && this.dataStore.sqliteDb) {
       try {
         const rows = this.dataStore.sqliteDb.prepare(`
-          SELECT name, videoId, COUNT(*) as playCount, MAX(currentTime) as maxTime, SUM(currentTime) as totalTime
+          SELECT title as name, COUNT(DISTINCT userId) as playCount, AVG(CASE WHEN duration > 0 THEN currentTime / duration END) as completion, SUM(totalTimeWatched) as totalTime
           FROM history
-          WHERE name IS NOT NULL AND name != ''
-          GROUP BY name
+          WHERE title IS NOT NULL AND title != ''
+          GROUP BY title
           ORDER BY playCount DESC
           LIMIT 10
         `).all();
@@ -189,19 +211,19 @@ export class AnalyticsAndAdminManager {
           topTitles = rows.map(r => ({
             title: r.name,
             watchTimeHours: Number(((r.totalTime || 0) / 3600).toFixed(1)),
-            completionRatePct: Math.min(100, Math.round(((r.maxTime || 0) / 7200) * 100)),
+            completionRatePct: Math.min(100, Math.round((r.completion || 0) * 100)),
             uniqueViewers: r.playCount
           }));
         }
 
         const devRows = this.dataStore.sqliteDb.prepare(`
           SELECT COUNT(*) as total,
-                 SUM(CASE WHEN requestCount > 1 THEN 1 ELSE 0 END) as returning
+                 SUM(CASE WHEN visit_count > 1 THEN 1 ELSE 0 END) as repeatCount
           FROM analytics_devices
         `).get();
 
         if (devRows && devRows.total > 0) {
-          const retPct = Math.round(((devRows.returning || 0) / devRows.total) * 100);
+          const retPct = Math.round(((devRows.repeatCount || 0) / devRows.total) * 100);
           audienceBreakdown.returningVisitorsPct = retPct;
           audienceBreakdown.newVisitorsPct = Math.max(0, 100 - retPct);
         }
@@ -219,22 +241,21 @@ export class AnalyticsAndAdminManager {
   /**
    * Geographic insights computed from real recorded devices & telemetry logs
    */
-  getGeoStats() {
+  async getGeoStats() {
     const countriesMap = new Map();
     const citiesMap = new Map();
     let totalVisitors = 0;
 
-    if (this.dataStore && this.dataStore.sqliteDb) {
+    if (this.dataStore) {
       try {
-        const rows = this.dataStore.sqliteDb.prepare(`
-          SELECT country, countryCode, city, COUNT(*) as visitors, SUM(totalBytes) as totalBytes
-          FROM analytics_devices
-          WHERE country IS NOT NULL AND country != '' AND country != 'Unknown'
-          GROUP BY country, countryCode, city
-          ORDER BY visitors DESC
-        `).all();
-
+        const query = `SELECT country, country_code AS "countryCode", city, COUNT(*) AS visitors,
+          SUM(bytes_transferred) AS "totalBytes" FROM analytics_devices
+          WHERE country IS NOT NULL AND country NOT IN ('', 'Unknown','Disabled')
+          GROUP BY country, country_code, city ORDER BY visitors DESC`;
+        const rows = this.dataStore.isPgConnected
+          ? (await this.dataStore.pgPool.query(query)).rows : this.dataStore.sqliteDb.prepare(query).all();
         for (const r of rows) {
+          r.visitors = Number(r.visitors);
           totalVisitors += r.visitors;
           const cCode = r.countryCode || 'UN';
           const cName = r.country || 'Unknown';
@@ -270,67 +291,43 @@ export class AnalyticsAndAdminManager {
   /**
    * Real infrastructure status and 24h history
    */
-  getInfraStatus() {
-    let dbSizeMb = 0;
-    try {
-      const dbPath = path.join(process.cwd(), '.valor_data', 'valor.sqlite');
-      if (fs.existsSync(dbPath)) {
-        dbSizeMb = Number((fs.statSync(dbPath).size / (1024 * 1024)).toFixed(2));
-      }
-    } catch {}
-
-    const memUsage = process.memoryUsage();
-    let cpuPct = 0;
-    try {
-      const load = os.loadavg();
-      cpuPct = Math.min(100, Math.round((load[0] || 0) * 10));
-    } catch {
-      cpuPct = 4;
-    }
-
-    return {
-      postgres: {
-        status: this.dataStore?.isPgConnected ? 'healthy' : 'disconnected',
-        latencyMs: this.dataStore?.isPgConnected ? 1.2 : 0,
-        connections: this.dataStore?.isPgConnected ? 1 : 0,
-        maxConnections: 100,
-        databaseSizeMb: dbSizeMb,
-        history24h: Array(24).fill(this.dataStore?.isPgConnected ? 1 : 0)
-      },
-      redis: {
-        status: this.dataStore?.isRedisConnected ? 'healthy' : 'disconnected',
-        latencyMs: this.dataStore?.isRedisConnected ? 0.5 : 0,
-        memoryUsedMb: Number((memUsage.heapUsed / (1024 * 1024)).toFixed(1)),
-        memoryPeakMb: Number((memUsage.heapTotal / (1024 * 1024)).toFixed(1)),
-        hitRatioPct: this.dataStore?.cacheStats
-          ? (this.dataStore.cacheStats.hits + this.dataStore.cacheStats.misses > 0
-              ? Math.round((this.dataStore.cacheStats.hits / (this.dataStore.cacheStats.hits + this.dataStore.cacheStats.misses)) * 100)
-              : 100)
-          : 100,
-        totalKeys: this.dataStore?.memoryCache ? this.dataStore.memoryCache.size : 0,
-        history24h: Array(24).fill(this.dataStore?.isRedisConnected ? 1 : 0)
-      },
-      reverseProxy: {
-        status: 'healthy',
-        activeSockets: globalEventBus?.subscribers?.size || 1,
-        requestsPerSec: 0,
-        history24h: Array(24).fill(1)
-      },
-      system: {
-        cpuUsagePct: Math.max(1, cpuPct),
-        memoryUsageMb: Math.round(memUsage.rss / (1024 * 1024)),
-        uptimeSeconds: Math.floor(process.uptime()),
-        nodeVersion: process.version,
-        platform: process.platform
-      }
-    };
-  }
-
   /**
    * Session control: Send in-stream message to viewer
    */
+  updateViewer(sessionId, account, player, info) {
+    const now = Date.now();
+    this.expireViewers(now);
+    const action = this.viewerActions.get(sessionId);
+    if (action?.ended) return action;
+    if (action) this.viewerActions.delete(sessionId);
+    if (!player?.active) {
+      this.playbackSessions.delete(sessionId);
+      return action;
+    }
+    const other = [...this.playbackSessions.values()].filter(s => s.userId === account?.userId && s.sessionId !== sessionId);
+    if (account && other.length >= this.streamLimit) {
+      this.playbackSessions.delete(sessionId);
+      return { ended:true, message:'The stream limit for this account has been reached.' };
+    }
+    const number = n => Number.isFinite(n) && n >= 0 ? n : 0;
+    this.playbackSessions.set(sessionId, {
+      ...info, sessionId, userId:account?.userId || null, profileName:account?.profileName || 'Guest',
+      title:String(player.title || 'Video').slice(0,160), positionSeconds:number(player.position),
+      durationSeconds:number(player.duration), status:player.paused?'paused':'playing', lastSeen:now,
+      startupTimeMs:number(player.startup), bitrateKbps:number(player.bitrate), bufferingRatioPct:number(player.buffering),
+      hasError:!!player.error
+    });
+    return action;
+  }
+
+  expireViewers(now = Date.now()) {
+    for (const [id, s] of this.playbackSessions) if (now - s.lastSeen > 90000) this.playbackSessions.delete(id);
+    for (const [id, a] of this.viewerActions) if (now - a.ts > 120000) this.viewerActions.delete(id);
+  }
+
   sendMessageToSession(sessionId, message, sender = 'admin') {
-    const session = this.playbackSessions.get(sessionId);
+    if (!this.playbackSessions.has(sessionId)) return { success:false, error:'Viewer is no longer connected.' };
+    this.viewerActions.set(sessionId,{message:String(message).slice(0,1000),ts:Date.now()});
     globalEventBus.publish({
       type: 'session.message',
       actor: `admin:${sender}`,
@@ -348,7 +345,7 @@ export class AnalyticsAndAdminManager {
    * Terminate stream session
    */
   terminateSession(sessionId, reason = 'Administrative termination', sender = 'admin') {
-    const session = this.playbackSessions.get(sessionId);
+    if (this.playbackSessions.has(sessionId)) this.viewerActions.set(sessionId,{ended:true,message:reason,ts:Date.now()});
     this.playbackSessions.delete(sessionId);
 
     globalEventBus.publish({
@@ -366,6 +363,7 @@ export class AnalyticsAndAdminManager {
   }
 
   getOpenSessions() {
+    this.expireViewers();
     return Array.from(this.playbackSessions.values());
   }
 
@@ -374,11 +372,12 @@ export class AnalyticsAndAdminManager {
    */
   setMaintenanceMode({ enabled, message = null, estimatedEndTime = null, actor = 'admin' }) {
     this.maintenanceConfig.enabled = Boolean(enabled);
-    if (message) this.maintenanceConfig.message = message;
+    if (typeof message === 'string') this.maintenanceConfig.message = message;
     this.maintenanceConfig.estimatedEndTime = estimatedEndTime;
     this.maintenanceConfig.updatedAt = new Date().toISOString();
     this.maintenanceConfig.updatedBy = actor;
 
+    this.saveSettings();
     globalEventBus.publish({
       type: 'maintenance.changed',
       actor,
@@ -414,6 +413,7 @@ export class AnalyticsAndAdminManager {
       this.announcements.unshift(ann);
     }
 
+    this.saveSettings();
     globalEventBus.publish({
       type: 'announcement.updated',
       actor,
@@ -426,6 +426,8 @@ export class AnalyticsAndAdminManager {
 
   deleteAnnouncement(id) {
     this.announcements = this.announcements.filter(a => a.id !== id);
+    this.saveSettings();
+    globalEventBus.publish({ type: 'announcement.deleted', data: { id } });
     return { success: true, id };
   }
 
@@ -435,7 +437,7 @@ export class AnalyticsAndAdminManager {
   getDataRetentionConfig() {
     let dbSizeMb = 0;
     try {
-      const dbPath = path.join(process.cwd(), '.valor_data', 'valor.sqlite');
+      const dbPath = path.join(process.cwd(), '.valor_data', 'valor.db');
       if (fs.existsSync(dbPath)) {
         dbSizeMb = Number((fs.statSync(dbPath).size / (1024 * 1024)).toFixed(2));
       }
@@ -448,10 +450,12 @@ export class AnalyticsAndAdminManager {
   }
 
   updateDataRetentionConfig(config, actor = 'admin') {
+    if (config.autoPruneEnabled !== undefined) this.dataRetentionConfig.confirmed = true;
     if (config.rawLogsRetentionDays !== undefined) this.dataRetentionConfig.rawLogsRetentionDays = Number(config.rawLogsRetentionDays);
     if (config.aggregatesRetentionDays !== undefined) this.dataRetentionConfig.aggregatesRetentionDays = Number(config.aggregatesRetentionDays);
     if (config.autoPruneEnabled !== undefined) this.dataRetentionConfig.autoPruneEnabled = Boolean(config.autoPruneEnabled);
 
+    this.saveSettings();
     globalEventBus.publish({
       type: 'config.changed',
       actor,
@@ -513,6 +517,7 @@ export class AnalyticsAndAdminManager {
   saveEmbedProviders(providers, actor = 'admin') {
     if (Array.isArray(providers) && providers.length > 0) {
       this.embedProviders = providers;
+      this.saveSettings();
     }
     globalEventBus.publish({
       type: 'config.changed',

@@ -17,7 +17,10 @@ import {
   PauseDetailsOverlay,
   SkipIntroButton,
   PlayerIsland,
-  usePlayerIsland
+  usePlayerIsland,
+  useVideoColorSettings,
+  buildVideoCssFilter,
+  type ToneMappingMode
 } from './player';
 import { useAutoLandscape } from '../utils/screenOrientation';
 import type { MediaDetails } from './player/PauseDetailsOverlay';
@@ -28,9 +31,6 @@ import { trimSubtitleName } from '../utils/embedSubtitleStorage';
 import { classifyVideoTitle } from '../utils/libraryClassifier';
 import { resolveRemoteMediaName } from '../utils/corsCheck';
 import { Play, Pause } from 'lucide-react';
-import { sidecarService } from '../services/remote/sidecarService';
-import { featureFlagService } from '../services/featureFlags';
-import { LocalServicePage } from '../pages/LocalServicePage';
 import { isGenericTitle } from './RemoteServerPlayer';
 import Hls from 'hls.js';
 
@@ -86,6 +86,22 @@ export const SimpleRemotePlayer: React.FC<SimpleRemotePlayerProps> = ({
   showCloseButton = false
 }) => {
   const island = usePlayerIsland();
+  const [videoColorSettings] = useVideoColorSettings();
+  const [toneMappingMode, setToneMappingMode] = useState<ToneMappingMode>(() => {
+    try {
+      const saved = localStorage.getItem('valor_tone_mapping_mode');
+      if (saved === 'aces' || saved === 'vibrant' || saved === 'reinhard' || saved === 'off') return saved;
+    } catch {}
+    return 'off';
+  });
+  useEffect(() => {
+    const onTmChange = (e: Event) => {
+      const mode = (e as CustomEvent<ToneMappingMode>).detail;
+      if (mode) setToneMappingMode(mode);
+    };
+    window.addEventListener('valor-tone-mapping-change', onTmChange);
+    return () => window.removeEventListener('valor-tone-mapping-change', onTmChange);
+  }, []);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsInstanceRef = useRef<Hls | null>(null);
@@ -237,16 +253,8 @@ export const SimpleRemotePlayer: React.FC<SimpleRemotePlayerProps> = ({
   }, []);
 
   const sessionIdRef = useRef<string>(Math.random().toString(36).substring(2, 10));
-  const [isSidecarActive, setIsSidecarActive] = useState<boolean>(() => !isEmbed && sidecarService.isEnabled());
-  const [showCompanionModal, setShowCompanionModal] = useState<boolean>(false);
 
-  useEffect(() => {
-    if (isEmbed) return;
-    const unsub = sidecarService.subscribe((status) => {
-      setIsSidecarActive(status.isAvailable);
-    });
-    return () => unsub();
-  }, [isEmbed]);
+
 
 
 
@@ -272,9 +280,8 @@ export const SimpleRemotePlayer: React.FC<SimpleRemotePlayerProps> = ({
   const getProxiedUrl = useCallback((rawUrl: string): string => {
     if (!rawUrl) return '';
     if (rawUrl.startsWith('http://127.0.0.1:45454/api/proxy-media') || rawUrl.startsWith('/api/proxy-media')) return rawUrl;
-    const apiBase = sidecarService.getRemoteApiBase();
     const creds = (video as any).auth || getSavedCredentials(rawUrl);
-    let proxyUrl = `${apiBase}/api/proxy-media?url=${encodeURIComponent(rawUrl)}&sessionId=${sessionIdRef.current}`;
+    let proxyUrl = `/api/proxy-media?url=${encodeURIComponent(rawUrl)}&sessionId=${sessionIdRef.current}`;
     if (duration > 0) {
       proxyUrl += `&duration=${duration}`;
     }
@@ -283,7 +290,7 @@ export const SimpleRemotePlayer: React.FC<SimpleRemotePlayerProps> = ({
       if (creds?.password) proxyUrl += `&pass=${encodeURIComponent(creds.password)}`;
     }
     return proxyUrl;
-  }, [video, duration, isSidecarActive]);
+  }, [video, duration]);
 
   // Controls auto-hide timer
   const controlsTimeoutRef = useRef<any>(null);
@@ -843,7 +850,8 @@ export const SimpleRemotePlayer: React.FC<SimpleRemotePlayerProps> = ({
           width: '100%',
           height: '100%',
           objectFit: 'contain',
-          backgroundColor: '#000000'
+          backgroundColor: '#000000',
+          filter: buildVideoCssFilter(toneMappingMode, videoColorSettings)
         }}
         onTimeUpdate={() => {
           if (videoRef.current) {
@@ -1030,7 +1038,6 @@ export const SimpleRemotePlayer: React.FC<SimpleRemotePlayerProps> = ({
             showConsole={showConsoleOverlay}
             onToggleConsole={() => setShowConsoleOverlay(!showConsoleOverlay)}
             onClose={onBack}
-            onOpenCompanion={() => setShowCompanionModal(true)}
             isEmbed={isEmbed}
             showCloseButton={showCloseButton}
           />
@@ -1292,40 +1299,7 @@ export const SimpleRemotePlayer: React.FC<SimpleRemotePlayerProps> = ({
         />
       )}
 
-      {/* Companion Engine Setup & Diagnostics Modal */}
-      {showCompanionModal && featureFlagService.isFeatureEnabled('localEngine') && (
-        <div 
-          style={{
-            position: 'fixed',
-            inset: 0,
-            zIndex: 9999,
-            backgroundColor: 'rgba(0, 0, 0, 0.85)',
-            backdropFilter: 'blur(10px)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            padding: '20px',
-            overflowY: 'auto'
-          }}
-          onClick={() => setShowCompanionModal(false)}
-        >
-          <div 
-            style={{
-              width: '100%',
-              maxWidth: '900px',
-              maxHeight: '90vh',
-              overflowY: 'auto',
-              borderRadius: '20px',
-              backgroundColor: '#0a0f1d',
-              border: '1px solid rgba(255, 255, 255, 0.15)',
-              boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.7)'
-            }}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <LocalServicePage onClose={() => setShowCompanionModal(false)} />
-          </div>
-        </div>
-      )}
+
     </div>
   );
 };

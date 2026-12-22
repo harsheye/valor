@@ -72,14 +72,7 @@ const disableOnline =
   process.env.DISABLE_ONLINE === '1' ||
   process.env.VITE_DISABLE_ONLINE === 'true';
 
-const disableEngine =
-  hasArg('--disable-engine') ||
-  hasArg('--no-engine') ||
-  disabledItems.includes('engine') ||
-  disabledItems.includes('companion') ||
-  process.env.DISABLE_ENGINE === 'true' ||
-  process.env.DISABLE_ENGINE === '1' ||
-  process.env.VITE_DISABLE_ENGINE === 'true';
+const disableEngine = true;
 
 const disableApp =
   hasArg('--disable-app') ||
@@ -106,7 +99,6 @@ console.log('======================================================');
 console.log('Service configuration for this build:');
 console.log(`  * Application Status : ${disableApp ? '\x1b[31m[DISABLED / UNDER CONSTRUCTION]\x1b[0m' : '\x1b[32m[ENABLED]\x1b[0m'}`);
 console.log(`  * Online Stream      : ${disableOnline ? '\x1b[31m[DISABLED / UNDER CONSTRUCTION]\x1b[0m' : '\x1b[32m[ENABLED]\x1b[0m'}`);
-console.log(`  * Local Engine       : ${disableEngine ? '\x1b[31m[DISABLED / UNDER CONSTRUCTION]\x1b[0m' : '\x1b[32m[ENABLED]\x1b[0m'}`);
 console.log('======================================================\n');
 
 // 1. Run tsc -b unless --skip-tsc is specified
@@ -163,6 +155,6 @@ if (fs.existsSync(distDir)) {
 }
 
 console.log('\n\x1b[32m✓ Build completed successfully!\x1b[0m');
-if (disableOnline || disableEngine || disableApp) {
+if (disableOnline || disableApp) {
   console.log('\x1b[33mNote: Disabled services are pre-compiled into this build and will render Under Construction notices.\x1b[0m\n');
 }

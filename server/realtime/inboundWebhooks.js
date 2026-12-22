@@ -10,7 +10,7 @@ import { globalEventBus } from './eventBus.js';
  */
 export class InboundWebhooksManager {
   constructor(options = {}) {
-    this.defaultSecret = options.defaultSecret || process.env.INBOUND_WEBHOOK_SECRET || 'valor_inbound_secret_2026_demo';
+    this.defaultSecret = options.defaultSecret;
     this.timestampToleranceMs = options.timestampToleranceMs || 5 * 60 * 1000; // 5 minutes
     this.processedEventIds = new Map(); // eventId -> processedTimestamp (TTL cache)
     this.allowedEventTypes = new Set([
@@ -45,10 +45,8 @@ export class InboundWebhooksManager {
    */
   verifySignature(rawBody, signatureHeader, timestamp, secret = null) {
     if (!signatureHeader) return false;
-    const signingSecret = secret || this.defaultSecret;
-
-    // Standard GitHub/Stripe style: signed payload is `${timestamp}.${rawBody}` or rawBody
-    // We check both for maximum external service compatibility
+    const signingSecret = secret || this.defaultSecret || process.env.INBOUND_WEBHOOK_SECRET;
+    if (!signingSecret) return false;
     const cleanedSig = signatureHeader.replace(/^sha256=/, '').trim().toLowerCase();
 
     // Strategy 1: HMAC over timestamp + "." + rawBody
@@ -56,25 +54,17 @@ export class InboundWebhooksManager {
     hmac1.update(`${timestamp}.${rawBody}`);
     const digest1 = hmac1.digest('hex').toLowerCase();
 
-    // Strategy 2: HMAC directly over rawBody
-    const hmac2 = crypto.createHmac('sha256', signingSecret);
-    hmac2.update(rawBody);
-    const digest2 = hmac2.digest('hex').toLowerCase();
-
-    const bufSig = Buffer.from(cleanedSig);
-    const bufDigest1 = Buffer.from(digest1);
-    const bufDigest2 = Buffer.from(digest2);
-
-    const match1 = bufSig.length === bufDigest1.length && crypto.timingSafeEqual(bufSig, bufDigest1);
-    const match2 = bufSig.length === bufDigest2.length && crypto.timingSafeEqual(bufSig, bufDigest2);
-
-    return match1 || match2;
+    return /^[a-f0-9]{64}$/.test(cleanedSig) &&
+      crypto.timingSafeEqual(Buffer.from(cleanedSig), Buffer.from(digest1));
   }
 
   /**
    * Process incoming webhook request
    */
   async handleWebhookRequest(rawBody, headers, clientIp = '127.0.0.1') {
+    if (!this.defaultSecret && !process.env.INBOUND_WEBHOOK_SECRET) {
+      return { status: 503, body: { error: 'Set INBOUND_WEBHOOK_SECRET on the server' } };
+    }
     // 1. Signature Header Check
     const signatureHeader = headers['x-valor-signature'] || 
                             headers['x-hub-signature-256'] || 
@@ -89,7 +79,7 @@ export class InboundWebhooksManager {
     }
 
     // 2. Timestamp Tolerance Check (5 minutes)
-    const timestampHeader = headers['x-valor-timestamp'] || headers['x-timestamp'] || Date.now().toString();
+    const timestampHeader = headers['x-valor-timestamp'] || headers['x-timestamp'];
     const parsedTs = parseInt(timestampHeader, 10);
     const webhookTime = isNaN(parsedTs) ? new Date(timestampHeader).getTime() : (parsedTs < 1e11 ? parsedTs * 1000 : parsedTs);
     const now = Date.now();
@@ -126,6 +116,7 @@ export class InboundWebhooksManager {
     }
 
     // 5. Schema Validation
+    if (!payload || typeof payload !== 'object') return { status: 400, body: { error: 'Expected an event object' } };
     const eventId = payload.event_id || payload.id;
     const eventType = payload.event_type || payload.type;
     const data = payload.data || payload.payload || {};

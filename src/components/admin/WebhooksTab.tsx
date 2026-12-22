@@ -1,3 +1,4 @@
+import { Dialog } from './Controls';
 import React, { useState } from 'react';
 import { 
   Share2, 
@@ -50,8 +51,8 @@ export interface WebhookDelivery {
 interface WebhooksTabProps {
   webhooks: Webhook[];
   deliveries: WebhookDelivery[];
-  onCreateWebhook: (data: { name: string; url: string; secret?: string; events: string[]; enabled: boolean }) => Promise<void>;
-  onUpdateWebhook: (id: string, data: any) => Promise<void>;
+  onCreateWebhook: (data: { name: string; url: string; secret?: string; events: string[]; enabled: boolean }) => Promise<boolean>;
+  onUpdateWebhook: (id: string, data: any) => Promise<boolean>;
   onDeleteWebhook: (id: string) => Promise<void>;
   onTestWebhook: (id: string) => Promise<any>;
   onRefresh: () => void;
@@ -61,6 +62,9 @@ interface WebhooksTabProps {
 }
 
 const AVAILABLE_EVENTS = [
+  { id:'request.logged',label:'request.logged',desc:'Send live request logs, including visitor IP and device metadata. High volume.' },
+  { id: 'alert.triggered', label: 'alert.triggered', desc: 'Alerts with the webhook channel enabled' },
+  { id: 'maintenance.changed', label: 'maintenance.changed', desc: 'Changes to maintenance mode' },
   { id: 'visitor.new', label: 'visitor.new', desc: 'Triggered when a new visitor device is first detected' },
   { id: 'visitor.session_start', label: 'visitor.session_start', desc: 'Triggered when any visitor session starts' },
   { id: 'traffic.alert', label: 'traffic.alert', desc: 'Triggered on 5xx HTTP server errors or rate anomalies' },
@@ -134,9 +138,9 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
     if (!formData.url.trim()) return;
 
     if (editingId) {
-      await onUpdateWebhook(editingId, formData);
+      if (!await onUpdateWebhook(editingId, formData)) return;
     } else {
-      await onCreateWebhook(formData);
+      if (!await onCreateWebhook(formData)) return;
     }
     setModalOpen(false);
   };
@@ -168,101 +172,76 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
       {/* KPI Ribbon */}
       <div style={{
         display: 'grid',
-        gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+        gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))',
         gap: '0.85rem'
       }}>
         {/* Total Webhooks */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Configured Webhooks
             </span>
-            <Share2 size={16} color="#38bdf8" />
+            <Share2 size={16} color="var(--accent)" />
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#f8fafc', margin: '6px 0 2px' }}>
-            {webhooks.length} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: '#94a3b8' }}>endpoints</span>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--text-1)', margin: '6px 0 2px' }}>
+            {webhooks.length} <span style={{ fontSize: '0.9rem', fontWeight: 500, color: 'var(--text-3)' }}>endpoints</span>
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             {webhooks.filter(w => w.enabled).length} active event dispatchers
           </span>
         </div>
 
         {/* Deliveries */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Total Event Deliveries
             </span>
-            <Send size={16} color="#4ade80" />
+            <Send size={16} color="var(--success)" />
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#4ade80', margin: '6px 0 2px' }}>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--success)', margin: '6px 0 2px' }}>
             {totalDeliveries.toLocaleString()}
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             HTTP POST dispatches sent
           </span>
         </div>
 
         {/* Success Rate */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Delivery Success Rate
             </span>
-            <CheckCircle2 size={16} color="#facc15" />
+            <CheckCircle2 size={16} color="var(--warning)" />
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#facc15', margin: '6px 0 2px' }}>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--warning)', margin: '6px 0 2px' }}>
             {successRate}%
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             {failedDeliveries} failed attempts
           </span>
         </div>
 
         {/* Real-time Subscriptions */}
-        <div style={{
-          backgroundColor: 'var(--surface, #1e293b)',
-          border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-          borderRadius: '12px',
-          padding: '1.15rem 1.25rem'
-        }}>
+        <div className="va-panel">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <span style={{ fontSize: '0.72rem', color: '#94a3b8', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+            <span style={{ fontSize: '13px', color: 'var(--text-2)', fontWeight: 550 }}>
               Supported Topics
             </span>
-            <Zap size={16} color="#c084fc" />
+            <Zap size={16} color="var(--accent)" />
           </div>
-          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: '#c084fc', margin: '6px 0 2px' }}>
+          <div style={{ fontSize: '1.75rem', fontWeight: 700, color: 'var(--accent)', margin: '6px 0 2px' }}>
             6 Events
           </div>
-          <span style={{ fontSize: '0.74rem', color: '#64748b' }}>
+          <span style={{ fontSize: '0.74rem', color: 'var(--text-3)' }}>
             HMAC-SHA256 authenticated
           </span>
         </div>
       </div>
 
       {/* Main Webhooks List Card */}
-      <div style={{
-        backgroundColor: 'var(--surface, #1e293b)',
-        border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-        borderRadius: '14px',
-        overflow: 'hidden'
-      }}>
+      <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
         
         {/* Header */}
         <div style={{
@@ -275,50 +254,27 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
           gap: '12px'
         }}>
           <div>
-            <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: '#f8fafc' }}>
+            <h3 style={{ margin: 0, fontSize: '1.05rem', fontWeight: 600, color: 'var(--text-1)' }}>
               Webhooks & Event Notifications
             </h3>
-            <p style={{ margin: '3px 0 0', color: '#94a3b8', fontSize: '0.78rem' }}>
+            <p style={{ margin: '3px 0 0', color: 'var(--text-3)', fontSize: '0.78rem' }}>
               Broadcast events to Discord, Slack, Zapier, or your backend whenever visitors arrive, stream video, or errors occur.
             </p>
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <button
+            <button data-variant="primary"
               onClick={openCreateModal}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px',
-                padding: '7px 14px',
-                borderRadius: '8px',
-                border: '1px solid rgba(56, 189, 248, 0.3)',
-                backgroundColor: '#0284c7',
-                color: '#ffffff',
-                fontSize: '0.8rem',
-                fontWeight: 600,
-                cursor: 'pointer'
-              }}
+              className="va-btn"
             >
               <Plus size={15} />
               Add Webhook
             </button>
 
-            <button
+            <button data-variant="outline" aria-label="Refresh" title="Refresh"
               onClick={onRefresh}
               disabled={refreshing}
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                gap: '6px',
-                padding: '7px 12px',
-                borderRadius: '8px',
-                border: '1px solid rgba(255, 255, 255, 0.1)',
-                backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                color: '#cbd5e1',
-                fontSize: '0.8rem',
-                cursor: 'pointer'
-              }}
+              className="va-btn"
             >
               <RefreshCw size={14} className={refreshing ? 'spinning' : ''} />
             </button>
@@ -339,14 +295,14 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
             gap: '10px'
           }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-              {testResult.status === 'success' ? <CheckCircle2 size={16} color="#4ade80" /> : <AlertTriangle size={16} color="#f87171" />}
-              <span style={{ fontSize: '0.82rem', color: testResult.status === 'success' ? '#4ade80' : '#f87171', fontWeight: 600 }}>
+              {testResult.status === 'success' ? <CheckCircle2 size={16} color="var(--success)" /> : <AlertTriangle size={16} color="var(--danger)" />}
+              <span style={{ fontSize: '0.82rem', color: testResult.status === 'success' ? 'var(--success)' : 'var(--danger)', fontWeight: 600 }}>
                 {testResult.status === 'success' ? `Ping Delivered Successfully (HTTP ${testResult.statusCode}) in ${testResult.latencyMs}ms!` : `Ping Delivery Failed: ${testResult.responseBody || 'Endpoint unreachable'}`}
               </span>
             </div>
-            <button
+            <button aria-label="Close" title="Close"
               onClick={() => setTestResult(null)}
-              style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 0 }}
+              style={{ background: 'none', border: 'none', color: 'var(--text-3)', cursor: 'pointer', padding: 0 }}
             >
               <X size={14} />
             </button>
@@ -363,26 +319,16 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
             alignItems: 'center',
             gap: '12px'
           }}>
-            <Share2 size={44} color="#64748b" />
-            <h4 style={{ margin: 0, fontSize: '1rem', color: '#f8fafc' }}>
+            <Share2 size={44} color="var(--text-3)" />
+            <h4 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1)' }}>
               No Webhooks Configured
             </h4>
-            <p style={{ margin: 0, color: '#64748b', fontSize: '0.82rem', maxWidth: '380px' }}>
+            <p style={{ margin: 0, color: 'var(--text-3)', fontSize: '0.82rem', maxWidth: '380px' }}>
               Create your first webhook to receive instant notifications in Slack, Discord, or your application whenever visitors access the dashboard or video streams.
             </p>
-            <button
+            <button data-variant="primary"
               onClick={openCreateModal}
-              style={{
-                marginTop: '8px',
-                padding: '8px 16px',
-                borderRadius: '8px',
-                backgroundColor: '#0284c7',
-                border: 'none',
-                color: '#fff',
-                fontSize: '0.82rem',
-                fontWeight: 600,
-                cursor: 'pointer'
-              }}
+              className="va-btn" style={{marginTop: '8px'}}
             >
               Create First Webhook
             </button>
@@ -419,14 +365,14 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                         display: 'flex',
                         alignItems: 'center',
                         justifyContent: 'center',
-                        color: wh.enabled ? '#4ade80' : '#94a3b8'
+                        color: wh.enabled ? 'var(--success)' : 'var(--text-3)'
                       }}>
                         <Zap size={18} />
                       </div>
 
                       <div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                          <span style={{ fontSize: '0.94rem', fontWeight: 600, color: '#f8fafc' }}>
+                          <span style={{ fontSize: '0.94rem', fontWeight: 600, color: 'var(--text-1)' }}>
                             {wh.name}
                           </span>
                           <span style={{
@@ -435,18 +381,18 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                             fontSize: '0.68rem',
                             fontWeight: 600,
                             backgroundColor: wh.enabled ? 'rgba(34, 197, 94, 0.15)' : 'rgba(148, 163, 184, 0.15)',
-                            color: wh.enabled ? '#4ade80' : '#94a3b8'
+                            color: wh.enabled ? 'var(--success)' : 'var(--text-3)'
                           }}>
                             {wh.enabled ? 'Active' : 'Disabled'}
                           </span>
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '3px' }}>
-                          <span style={{ fontFamily: 'monospace', fontSize: '0.78rem', color: '#94a3b8' }}>
+                          <span style={{ fontFamily: 'monospace', fontSize: '0.78rem', color: 'var(--text-3)' }}>
                             {wh.url}
                           </span>
                           <button
                             onClick={() => onCopy(wh.url, `wh-url-${wh.id}`)}
-                            style={{ background: 'none', border: 'none', color: copiedId === `wh-url-${wh.id}` ? '#4ade80' : '#64748b', cursor: 'pointer', padding: 0 }}
+                            style={{ background: 'none', border: 'none', color: copiedId === `wh-url-${wh.id}` ? 'var(--success)' : 'var(--text-3)', cursor: 'pointer', padding: 0 }}
                           >
                             {copiedId === `wh-url-${wh.id}` ? <Check size={12} /> : <Copy size={12} />}
                           </button>
@@ -457,8 +403,8 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                     {/* Quick Stats & Actions */}
                     <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
                       <div style={{ textAlign: 'right', marginRight: '6px' }}>
-                        <div style={{ fontSize: '0.68rem', color: '#64748b', textTransform: 'uppercase' }}>Deliveries</div>
-                        <div style={{ fontSize: '0.86rem', fontWeight: 600, color: '#f1f5f9' }}>
+                        <div style={{ fontSize: '0.68rem', color: 'var(--text-3)', textTransform: 'uppercase' }}>Deliveries</div>
+                        <div style={{ fontSize: '0.86rem', fontWeight: 600, color: 'var(--text-1)' }}>
                           {wh.totalDeliveries || 0} sent ({wh.failedDeliveries || 0} failed)
                         </div>
                       </div>
@@ -475,7 +421,7 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                           borderRadius: '8px',
                           border: '1px solid rgba(56, 189, 248, 0.3)',
                           backgroundColor: 'rgba(56, 189, 248, 0.12)',
-                          color: '#38bdf8',
+                          color: 'var(--accent)',
                           fontSize: '0.76rem',
                           fontWeight: 600,
                           cursor: isTesting ? 'not-allowed' : 'pointer'
@@ -486,17 +432,9 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                       </button>
 
                       {/* Edit Button */}
-                      <button
+                      <button data-variant="outline"
                         onClick={() => openEditModal(wh)}
-                        style={{
-                          padding: '6px 10px',
-                          borderRadius: '8px',
-                          border: '1px solid rgba(255, 255, 255, 0.1)',
-                          backgroundColor: 'rgba(255, 255, 255, 0.04)',
-                          color: '#cbd5e1',
-                          fontSize: '0.76rem',
-                          cursor: 'pointer'
-                        }}
+                        className="va-btn"
                         title="Edit Webhook"
                       >
                         <Edit3 size={13} />
@@ -514,7 +452,7 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                           borderRadius: '8px',
                           border: '1px solid rgba(239, 68, 68, 0.25)',
                           backgroundColor: 'rgba(239, 68, 68, 0.08)',
-                          color: '#f87171',
+                          color: 'var(--danger)',
                           fontSize: '0.76rem',
                           cursor: 'pointer'
                         }}
@@ -527,14 +465,14 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
 
                   {/* Subscribed Events Pills */}
                   <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '0.72rem', color: '#64748b' }}>Subscribed to:</span>
+                    <span style={{ fontSize: '0.72rem', color: 'var(--text-3)' }}>Subscribed to:</span>
                     {(wh.events || []).map((ev, i) => (
                       <span key={i} style={{
                         padding: '2px 7px',
                         borderRadius: '6px',
                         backgroundColor: 'rgba(56, 189, 248, 0.1)',
                         border: '1px solid rgba(56, 189, 248, 0.2)',
-                        color: '#38bdf8',
+                        color: 'var(--accent)',
                         fontFamily: 'monospace',
                         fontSize: '0.72rem'
                       }}>
@@ -550,12 +488,7 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
       </div>
 
       {/* Deliveries History Card */}
-      <div style={{
-        backgroundColor: 'var(--surface, #1e293b)',
-        border: '1px solid var(--border-color, rgba(255, 255, 255, 0.08))',
-        borderRadius: '14px',
-        overflow: 'hidden'
-      }}>
+      <div className="va-panel va-flush" style={{overflow: 'hidden'}}>
         <div style={{
           padding: '1.25rem 1.5rem',
           borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
@@ -564,17 +497,17 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
           alignItems: 'center'
         }}>
           <div>
-            <h4 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 600, color: '#f8fafc' }}>
+            <h4 style={{ margin: 0, fontSize: '0.95rem', fontWeight: 600, color: 'var(--text-1)' }}>
               Recent Webhook Deliveries & Status Logs
             </h4>
-            <p style={{ margin: '2px 0 0', color: '#94a3b8', fontSize: '0.76rem' }}>
+            <p style={{ margin: '2px 0 0', color: 'var(--text-3)', fontSize: '0.76rem' }}>
               Delivery audits with HTTP status codes and latency.
             </p>
           </div>
         </div>
 
         {deliveries.length === 0 ? (
-          <div style={{ padding: '2.5rem', textAlign: 'center', color: '#64748b', fontSize: '0.82rem' }}>
+          <div style={{ padding: '2.5rem', textAlign: 'center', color: 'var(--text-3)', fontSize: '0.82rem' }}>
             No webhook deliveries recorded yet. Trigger a "Test Ping" above to inspect execution.
           </div>
         ) : (
@@ -582,7 +515,7 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
             <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.8rem' }}>
               <thead>
                 <tr style={{
-                  color: '#64748b',
+                  color: 'var(--text-3)',
                   borderBottom: '1px solid rgba(255, 255, 255, 0.06)',
                   fontSize: '0.7rem',
                   textTransform: 'uppercase'
@@ -598,7 +531,7 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
               <tbody>
                 {deliveries.map((del) => (
                   <tr key={del.id} style={{ borderBottom: '1px solid rgba(255, 255, 255, 0.04)' }}>
-                    <td style={{ padding: '10px 14px', color: '#94a3b8', fontSize: '0.76rem' }}>
+                    <td style={{ padding: '10px 14px', color: 'var(--text-3)', fontSize: '0.76rem' }}>
                       {new Date(del.createdAt).toLocaleTimeString()}
                     </td>
                     <td style={{ padding: '10px 14px' }}>
@@ -608,34 +541,26 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                         fontSize: '0.72rem',
                         fontWeight: 600,
                         backgroundColor: del.status === 'success' ? 'rgba(34, 197, 94, 0.15)' : 'rgba(239, 68, 68, 0.15)',
-                        color: del.status === 'success' ? '#4ade80' : '#f87171'
+                        color: del.status === 'success' ? 'var(--success)' : 'var(--danger)'
                       }}>
                         {del.status === 'success' ? `${del.statusCode || 200} OK` : `${del.statusCode || 'Failed'}`}
                       </span>
                     </td>
-                    <td style={{ padding: '10px 14px', fontWeight: 600, color: '#f8fafc' }}>
+                    <td style={{ padding: '10px 14px', fontWeight: 600, color: 'var(--text-1)' }}>
                       {del.webhookName || 'Webhook'}
                     </td>
                     <td style={{ padding: '10px 14px' }}>
-                      <span style={{ fontFamily: 'monospace', fontSize: '0.74rem', color: '#38bdf8' }}>
+                      <span style={{ fontFamily: 'monospace', fontSize: '0.74rem', color: 'var(--accent)' }}>
                         {del.event}
                       </span>
                     </td>
-                    <td style={{ padding: '10px 14px', color: '#94a3b8' }}>
+                    <td style={{ padding: '10px 14px', color: 'var(--text-3)' }}>
                       {del.latencyMs}ms
                     </td>
                     <td style={{ padding: '10px 14px', textAlign: 'right' }}>
-                      <button
+                      <button data-variant="outline"
                         onClick={() => setSelectedPayloadModal(del)}
-                        style={{
-                          padding: '4px 10px',
-                          borderRadius: '6px',
-                          border: '1px solid rgba(255, 255, 255, 0.1)',
-                          backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                          color: '#cbd5e1',
-                          fontSize: '0.74rem',
-                          cursor: 'pointer'
-                        }}
+                        className="va-btn"
                       >
                         Inspect Payload
                       </button>
@@ -650,39 +575,26 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
 
       {/* Add / Edit Webhook Modal */}
       {modalOpen && (
-        <div style={{
-          position: 'fixed',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          backgroundColor: 'rgba(0, 0, 0, 0.75)',
-          backdropFilter: 'blur(5px)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          zIndex: 9999,
-          padding: '1rem'
-        }}>
+        <Dialog label="Webhook settings" onDismiss={() => setModalOpen(false)}>
           <div style={{
             width: '100%',
             maxWidth: '540px',
-            backgroundColor: '#0f172a',
-            border: '1px solid rgba(255, 255, 255, 0.12)',
+            backgroundColor: 'var(--surface-1)',
+            border: '1px solid var(--border)',
             borderRadius: '16px',
-            boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.7)',
+            boxShadow: 'var(--shadow)',
             padding: '1.5rem',
             display: 'flex',
             flexDirection: 'column',
             gap: '1.25rem'
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, fontSize: '1.1rem', color: '#f8fafc', fontWeight: 600 }}>
+              <h3 style={{ margin: 0, fontSize: '1.1rem', color: 'var(--text-1)', fontWeight: 600 }}>
                 {editingId ? 'Edit Webhook Endpoint' : 'Create New Webhook Endpoint'}
               </h3>
-              <button
+              <button aria-label="Close" title="Close"
                 onClick={() => setModalOpen(false)}
-                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 0 }}
+                style={{ background: 'none', border: 'none', color: 'var(--text-3)', cursor: 'pointer', padding: 0 }}
               >
                 <X size={18} />
               </button>
@@ -690,10 +602,10 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
 
             <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
               <div>
-                <label style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                <label style={{ fontSize: '0.78rem', color: 'var(--text-3)', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
                   Webhook Name
                 </label>
-                <input
+                <input aria-label="e.g. Discord Visitor Alerts, Slack Security Bot"
                   type="text"
                   required
                   placeholder="e.g. Discord Visitor Alerts, Slack Security Bot"
@@ -703,9 +615,9 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                     width: '100%',
                     padding: '8px 12px',
                     borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
-                    backgroundColor: 'rgba(0, 0, 0, 0.3)',
-                    color: '#f8fafc',
+                    border: '1px solid var(--border)',
+                    backgroundColor: 'var(--surface-2)',
+                    color: 'var(--text-1)',
                     fontSize: '0.84rem',
                     boxSizing: 'border-box'
                   }}
@@ -713,10 +625,10 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                <label style={{ fontSize: '0.78rem', color: 'var(--text-3)', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
                   Target Endpoint URL (HTTPS)
                 </label>
-                <input
+                <input aria-label="https://discord.com/api/webhooks/... or https://hooks.slack.com/..."
                   type="url"
                   required
                   placeholder="https://discord.com/api/webhooks/... or https://hooks.slack.com/..."
@@ -726,9 +638,9 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                     width: '100%',
                     padding: '8px 12px',
                     borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
-                    backgroundColor: 'rgba(0, 0, 0, 0.3)',
-                    color: '#f8fafc',
+                    border: '1px solid var(--border)',
+                    backgroundColor: 'var(--surface-2)',
+                    color: 'var(--text-1)',
                     fontSize: '0.84rem',
                     boxSizing: 'border-box'
                   }}
@@ -736,10 +648,10 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
+                <label style={{ fontSize: '0.78rem', color: 'var(--text-3)', fontWeight: 600, display: 'block', marginBottom: '4px' }}>
                   Secret Key (Optional - Signs payload with HMAC-SHA256)
                 </label>
-                <input
+                <input aria-label="Leave empty or enter signing secret"
                   type="text"
                   placeholder="Leave empty or enter signing secret"
                   value={formData.secret}
@@ -748,9 +660,9 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                     width: '100%',
                     padding: '8px 12px',
                     borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.12)',
-                    backgroundColor: 'rgba(0, 0, 0, 0.3)',
-                    color: '#f8fafc',
+                    border: '1px solid var(--border)',
+                    backgroundColor: 'var(--surface-2)',
+                    color: 'var(--text-1)',
                     fontSize: '0.84rem',
                     boxSizing: 'border-box'
                   }}
@@ -758,7 +670,7 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
               </div>
 
               <div>
-                <label style={{ fontSize: '0.78rem', color: '#94a3b8', fontWeight: 600, display: 'block', marginBottom: '6px' }}>
+                <label style={{ fontSize: '0.78rem', color: 'var(--text-3)', fontWeight: 600, display: 'block', marginBottom: '6px' }}>
                   Events to Subscribe
                 </label>
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
@@ -785,10 +697,10 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                           style={{ marginTop: '3px' }}
                         />
                         <div>
-                          <div style={{ fontFamily: 'monospace', fontSize: '0.78rem', color: isChecked ? '#38bdf8' : '#f1f5f9', fontWeight: 600 }}>
+                          <div style={{ fontFamily: 'monospace', fontSize: '0.78rem', color: isChecked ? 'var(--accent)' : 'var(--text-1)', fontWeight: 600 }}>
                             {ev.label}
                           </div>
-                          <div style={{ fontSize: '0.7rem', color: '#64748b' }}>
+                          <div style={{ fontSize: '0.7rem', color: 'var(--text-3)' }}>
                             {ev.desc}
                           </div>
                         </div>
@@ -805,70 +717,40 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
                   checked={formData.enabled}
                   onChange={e => setFormData({ ...formData, enabled: e.target.checked })}
                 />
-                <label htmlFor="whEnabled" style={{ fontSize: '0.8rem', color: '#f1f5f9', cursor: 'pointer' }}>
+                <label htmlFor="whEnabled" style={{ fontSize: '0.8rem', color: 'var(--text-1)', cursor: 'pointer' }}>
                   Enable this webhook immediately
                 </label>
               </div>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '8px' }}>
-                <button
+                <button data-variant="outline"
                   type="button"
                   onClick={() => setModalOpen(false)}
-                  style={{
-                    padding: '8px 14px',
-                    borderRadius: '8px',
-                    border: '1px solid rgba(255, 255, 255, 0.1)',
-                    backgroundColor: 'rgba(255, 255, 255, 0.05)',
-                    color: '#f1f5f9',
-                    fontSize: '0.8rem',
-                    cursor: 'pointer'
-                  }}
+                  className="va-btn"
                 >
                   Cancel
                 </button>
-                <button
+                <button data-variant="primary"
                   type="submit"
-                  style={{
-                    padding: '8px 18px',
-                    borderRadius: '8px',
-                    backgroundColor: '#0284c7',
-                    border: 'none',
-                    color: '#fff',
-                    fontSize: '0.8rem',
-                    fontWeight: 600,
-                    cursor: 'pointer'
-                  }}
+                  className="va-btn"
                 >
                   {editingId ? 'Save Changes' : 'Create Webhook'}
                 </button>
               </div>
             </form>
           </div>
-        </div>
+        </Dialog>
       )}
 
       {/* Payload Inspection Modal */}
       {selectedPayloadModal && (
-        <div style={{
-          position: 'fixed',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          backgroundColor: 'rgba(0, 0, 0, 0.75)',
-          backdropFilter: 'blur(5px)',
-          display: 'flex',
-          alignItems: 'center',
-          justifyContent: 'center',
-          zIndex: 9999,
-          padding: '1rem'
-        }}>
+        <Dialog label="Delivery payload" onDismiss={() => setSelectedPayloadModal(null)}>
           <div style={{
             width: '100%',
             maxWidth: '600px',
             maxHeight: '80vh',
-            backgroundColor: '#0f172a',
-            border: '1px solid rgba(255, 255, 255, 0.12)',
+            backgroundColor: 'var(--surface-1)',
+            border: '1px solid var(--border)',
             borderRadius: '16px',
             padding: '1.5rem',
             display: 'flex',
@@ -876,26 +758,26 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
             gap: '1rem'
           }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-              <h3 style={{ margin: 0, fontSize: '1rem', color: '#f8fafc', fontWeight: 600 }}>
+              <h3 style={{ margin: 0, fontSize: '1rem', color: 'var(--text-1)', fontWeight: 600 }}>
                 Webhook Delivery Payload
               </h3>
-              <button
+              <button aria-label="Close" title="Close"
                 onClick={() => setSelectedPayloadModal(null)}
-                style={{ background: 'none', border: 'none', color: '#94a3b8', cursor: 'pointer', padding: 0 }}
+                style={{ background: 'none', border: 'none', color: 'var(--text-3)', cursor: 'pointer', padding: 0 }}
               >
                 <X size={18} />
               </button>
             </div>
 
             <div style={{ overflowY: 'auto', flex: 1 }}>
-              <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginBottom: '4px' }}>HTTP POST Body:</div>
+              <div style={{ fontSize: '0.74rem', color: 'var(--text-3)', marginBottom: '4px' }}>HTTP POST Body:</div>
               <pre style={{
-                backgroundColor: 'rgba(0, 0, 0, 0.4)',
+                backgroundColor: 'var(--surface-2)',
                 padding: '12px',
                 borderRadius: '8px',
                 fontFamily: 'monospace',
                 fontSize: '0.74rem',
-                color: '#38bdf8',
+                color: 'var(--accent)',
                 overflowX: 'auto',
                 whiteSpace: 'pre-wrap',
                 margin: 0
@@ -911,14 +793,14 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
 
               {selectedPayloadModal.responseBody && (
                 <div style={{ marginTop: '12px' }}>
-                  <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginBottom: '4px' }}>Receiver Response Body:</div>
+                  <div style={{ fontSize: '0.74rem', color: 'var(--text-3)', marginBottom: '4px' }}>Receiver Response Body:</div>
                   <pre style={{
-                    backgroundColor: 'rgba(0, 0, 0, 0.4)',
+                    backgroundColor: 'var(--surface-2)',
                     padding: '12px',
                     borderRadius: '8px',
                     fontFamily: 'monospace',
                     fontSize: '0.74rem',
-                    color: '#94a3b8',
+                    color: 'var(--text-3)',
                     overflowX: 'auto',
                     whiteSpace: 'pre-wrap',
                     margin: 0
@@ -930,23 +812,15 @@ export const WebhooksTab: React.FC<WebhooksTabProps> = ({
             </div>
 
             <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-              <button
+              <button data-variant="outline"
                 onClick={() => setSelectedPayloadModal(null)}
-                style={{
-                  padding: '7px 16px',
-                  borderRadius: '8px',
-                  backgroundColor: 'rgba(255, 255, 255, 0.08)',
-                  border: '1px solid rgba(255, 255, 255, 0.1)',
-                  color: '#fff',
-                  fontSize: '0.8rem',
-                  cursor: 'pointer'
-                }}
+                className="va-btn"
               >
                 Close
               </button>
             </div>
           </div>
-        </div>
+        </Dialog>
       )}
 
     </div>

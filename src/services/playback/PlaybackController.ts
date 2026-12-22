@@ -604,13 +604,8 @@ export class PlaybackController {
     // One decode lane per FFmpeg.wasm instance. Look-ahead is still preserved
     // by the ordered target list, without creating an internal worker backlog.
     const tasks = targets.map((target) => async () => {
-      // Discard immediately if the media session is obsolete
-      if (this.session.sessionId !== activeSession || this.session.abortController.signal.aborted) {
-        this.fetchingKeys.delete(target);
-        this.reservedTargets.delete(target);
-        if (this.manifest.getState(target) === 'RESERVED') this.manifest.transitionTo(target, 'EMPTY');
-        return;
-      }
+      // Reservations now belong to the new track or seek generation.
+      if (signal.aborted || this.session.sessionId !== activeSession) return;
 
       const key = `audio_${this.state.activeStreamIndex}_${target}`;
       const targetHasCoverage = this.bufferManager.getCache().hasCoverage(
@@ -687,6 +682,7 @@ export class PlaybackController {
           logger.scheduler(`chunk ${target}s scheduled`);
         }
       } catch (err: any) {
+        if (signal.aborted) return;
         logger.error(`[PlaybackController-${this.instanceId}] Chunk ${target}s failed during fetch/decode/schedule:`, err);
         const errMsg = (err?.message || String(err)).toLowerCase();
         const isFileAccessError = errMsg.includes('filereadersync') || 
@@ -727,8 +723,10 @@ export class PlaybackController {
           }
         }, 8000);
       } finally {
-        this.fetchingKeys.delete(target);
-        this.reservedTargets.delete(target);
+        if (!signal.aborted) {
+          this.fetchingKeys.delete(target);
+          this.reservedTargets.delete(target);
+        }
       }
     });
 
@@ -1036,18 +1034,15 @@ export class PlaybackController {
       this.applyVolumeAndBoost();
     }
 
-    if (this.state.activeStreamIndex < 0) {
-      this.pauseAudioOnly();
-      return;
-    }
-
+    // Original audio must cancel queued decodes just like an embedded track switch.
     const generation = this.startNewPlaybackGeneration('switchAudioTrack');
-    this.fetchingKeys.clear();
-    this.playbackQueue.clear();
-    this.manifest.clear();
+    this.resetQueueAndTimeline();
     this.bufferManager.clear();
     this.bufferManager.resetFailures();
-    this.scheduler.reset();
+    if (this.state.activeStreamIndex < 0) {
+      this.audioScheduler.stopAll();
+      return;
+    }
 
     this.bindVideoListeners();
 
@@ -1061,6 +1056,7 @@ export class PlaybackController {
       const isPlaying = !this.videoEl.paused;
       const currentTime = this.videoEl.currentTime;
       await this.fillBufferWindow(currentTime, 'switchAudioTrack', generation, true, true);
+      if (generation !== this.session.playbackGeneration || !this.videoEl) return;
       if (this.bufferManager.getCache().hasChunk(Math.floor(currentTime / 10) * 10)) {
         this.videoEl.muted = true;
       }

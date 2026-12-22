@@ -41,3 +41,24 @@ dist-ssr
 *.mp4
 .valor_data/
 valor/
+
+# Private configuration, runtime stores and backups
+users.acl
+*.db3
+*.sqlite*
+*.db-*
+*.db3-*
+*.pem
+*.key
+*.pfx
+*.p12
+*.aof
+*.rdb
+*.dump
+*.sql.gz
+appendonlydir/
+backup/
+backups/
+node_modules/
+/server/swarm/target/
+/valor-extension/app/

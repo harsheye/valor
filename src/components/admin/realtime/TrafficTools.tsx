@@ -22,6 +22,8 @@ interface TrafficRow {
   latencyMs: number;
   bytes: number;
   ip: string;
+  source: string;
+  referer?: string;
   country?: string;
   city?: string;
   timestamp: string;
@@ -31,6 +33,7 @@ interface TrafficRow {
 }
 
 interface TrafficToolsProps {
+  token: string;
   logs: TrafficRow[];
   bufferedCount?: number;
   isPaused?: boolean;
@@ -41,7 +44,7 @@ interface TrafficToolsProps {
 }
 
 export const TrafficTools: React.FC<TrafficToolsProps> = ({
-  logs,
+  logs, token,
   bufferedCount = 0,
   isPaused = false,
   onTogglePause,
@@ -51,10 +54,22 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
   const handleApply = onApplyBuffer || onApplyBuffered;
   const [selectedRow, setSelectedRow] = useState<TrafficRow | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [filterCategory, setFilterCategory] = useState<'all' | 'media' | 'api' | 'errors'>('all');
+  const [filterCategory, setFilterCategory] = useState<'all' | 'Website' | 'Embed' | 'media' | 'api' | 'errors'>('all');
   const [compareMode, setCompareMode] = useState(false);
 
+  const [compare, setCompare] = useState<Array<{label:string;today:number;yesterday:number}>>([]);
+  const [compareError, setCompareError] = useState(false);
+  React.useEffect(() => {
+    if (!compareMode) return;
+    const controller = new AbortController();
+    setCompareError(false);
+    fetch('/api/admin/traffic-comparison',{signal:controller.signal,headers:{'x-admin-token':token}})
+      .then(async res=>{if (!res.ok) throw Error(); setCompare(await res.json());})
+      .catch(()=>{if(!controller.signal.aborted)setCompareError(true)});
+    return ()=>controller.abort();
+  },[compareMode,token]);
   const filteredLogs = logs.filter(l => {
+    if (filterCategory === 'Website' || filterCategory === 'Embed') return l.source === filterCategory;
     if (filterCategory === 'errors') return l.status >= 400;
     if (filterCategory === 'media') return l.path.includes('.m3u8') || l.path.includes('.ts') || l.path.includes('/proxy-media');
     if (filterCategory === 'api') return l.path.startsWith('/api/');
@@ -78,7 +93,7 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
       key: 'timestamp',
       header: 'Time',
       width: '100px',
-      render: r => <span style={{ color: 'var(--text-3, #8F99AA)' }}>{new Date(r.timestamp).toLocaleTimeString()}</span>
+      render: r => <span style={{ color: 'var(--text-3)' }}>{new Date(r.timestamp).toLocaleTimeString()}</span>
     },
     {
       key: 'method',
@@ -87,7 +102,7 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
       render: r => (
         <span style={{
           background: r.method === 'GET' ? 'rgba(140, 169, 238, 0.15)' : (r.method === 'POST' ? 'rgba(134, 205, 166, 0.15)' : 'rgba(227, 189, 122, 0.15)'),
-          color: r.method === 'GET' ? 'var(--accent, #8CA9EE)' : (r.method === 'POST' ? 'var(--success, #86CDA6)' : 'var(--warning, #E3BD7A)'),
+          color: r.method === 'GET' ? 'var(--accent)' : (r.method === 'POST' ? 'var(--success)' : 'var(--warning)'),
           padding: '2px 6px',
           borderRadius: '4px',
           fontWeight: 700,
@@ -114,7 +129,7 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
         const isErr = r.status >= 400;
         return (
           <span style={{
-            color: isErr ? 'var(--danger, #EC8F95)' : 'var(--success, #86CDA6)',
+            color: isErr ? 'var(--danger)' : 'var(--success)',
             fontWeight: 700
           }}>
             {r.status}
@@ -127,17 +142,21 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
       header: 'Latency',
       width: '90px',
       render: r => (
-        <span style={{ color: r.latencyMs > 500 ? 'var(--warning, #E3BD7A)' : 'var(--text-2, #A9B2C0)' }}>
+        <span style={{ color: r.latencyMs > 500 ? 'var(--warning)' : 'var(--text-2)' }}>
           {r.latencyMs} ms
         </span>
       )
     },
     {
+      key: 'source', header:'Source', width:'90px',
+      render:r=><span style={{color:r.source==='Embed'?'#21bba6':'var(--accent)'}}>{r.source}</span>
+    },
+    {
       key: 'ip',
       header: 'Client IP / Geo',
       render: r => (
-        <span style={{ color: 'var(--text-3, #8F99AA)', fontSize: '0.78rem' }}>
-          <code>{r.ip}</code> {r.country ? `(${r.country})` : ''}
+        <span style={{ color: 'var(--text-3)', fontSize: '0.78rem' }}>
+          <code>{r.ip}</code> {[r.city,r.country].filter(Boolean).join(', ')}
         </span>
       )
     },
@@ -147,24 +166,13 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
       sortable: false,
       width: '90px',
       render: r => (
-        <button
+        <button data-variant="outline"
           onClick={e => {
             e.stopPropagation();
             handleCopyCurl(r);
           }}
           title="Copy as cURL command"
-          style={{
-            display: 'inline-flex',
-            alignItems: 'center',
-            gap: '4px',
-            background: 'var(--surface-2, #1B212A)',
-            color: copiedId === r.id ? 'var(--success, #86CDA6)' : 'var(--text-2, #A9B2C0)',
-            border: '1px solid var(--border, #262D39)',
-            padding: '2px 8px',
-            borderRadius: '4px',
-            fontSize: '0.72rem',
-            cursor: 'pointer'
-          }}
+          className="va-btn"
         >
           {copiedId === r.id ? <Check size={12} /> : <Terminal size={12} />}
           <span>{copiedId === r.id ? 'Copied' : 'cURL'}</span>
@@ -177,22 +185,24 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
       {/* Category Pills & Range Comparison Toggle */}
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
-        <div style={{ display: 'flex', gap: '6px' }}>
+        <div style={{ display: 'flex', flexWrap:'wrap', gap: '6px' }}>
           {[
             { id: 'all', label: 'All Requests' },
-            { id: 'media', label: 'HLS & Media Chunks' },
-            { id: 'api', label: 'APIs & Microservices' },
-            { id: 'errors', label: '4xx / 5xx Outliers' }
+            { id:'Website',label:'Website' },
+            { id:'Embed',label:'Embed' },
+            { id: 'media', label: 'Media' },
+            { id: 'api', label: 'API' },
+            { id: 'errors', label: 'HTTP errors' }
           ].map(c => (
             <button
               key={c.id}
               onClick={() => setFilterCategory(c.id as any)}
               style={{
-                background: filterCategory === c.id ? 'var(--accent, #8CA9EE)' : 'var(--surface-2, #1B212A)',
-                color: filterCategory === c.id ? 'var(--on-accent, #0C1424)' : 'var(--text-2, #A9B2C0)',
-                border: '1px solid var(--border, #262D39)',
+                background: filterCategory === c.id ? 'var(--accent)' : 'var(--surface-2)',
+                color: filterCategory === c.id ? 'var(--on-accent)' : 'var(--text-2)',
+                border: '1px solid var(--border)',
                 padding: '5px 12px',
-                borderRadius: 'var(--radius-sm, 6px)',
+                borderRadius: 'var(--radius-sm)',
                 fontSize: '0.78rem',
                 fontWeight: 600,
                 cursor: 'pointer'
@@ -209,18 +219,18 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
             display: 'inline-flex',
             alignItems: 'center',
             gap: '6px',
-            background: compareMode ? 'var(--accent-soft, rgba(140, 169, 238, 0.14))' : 'var(--surface-2, #1B212A)',
-            color: compareMode ? 'var(--accent, #8CA9EE)' : 'var(--text-2, #A9B2C0)',
-            border: `1px solid ${compareMode ? 'var(--accent, #8CA9EE)' : 'var(--border, #262D39)'}`,
+            background: compareMode ? 'var(--accent-soft)' : 'var(--surface-2)',
+            color: compareMode ? 'var(--accent)' : 'var(--text-2)',
+            border: `1px solid ${compareMode ? 'var(--accent)' : 'var(--border)'}`,
             padding: '5px 12px',
-            borderRadius: 'var(--radius-sm, 6px)',
+            borderRadius: 'var(--radius-sm)',
             fontSize: '0.78rem',
             fontWeight: 600,
             cursor: 'pointer'
           }}
         >
           <TrendingUp size={14} />
-          <span>{compareMode ? 'Comparing: Today vs Yesterday' : 'Compare Time Ranges'}</span>
+          <span>{compareMode ? 'Today vs yesterday · UTC' : 'Compare Time Ranges'}</span>
         </button>
       </div>
 
@@ -228,26 +238,17 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
       {compareMode && (
         <div style={{
           display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 240px), 1fr))',
           gap: '12px',
-          background: 'var(--surface-2, #1B212A)',
-          border: '1px solid var(--border, #262D39)',
-          borderRadius: 'var(--radius-md, 12px)',
+          background: 'var(--surface-2)',
+          border: '1px solid var(--border)',
+          borderRadius: 'var(--radius-md)',
           padding: '14px 18px',
           fontSize: '0.8rem'
         }}>
-          <div>
-            <span style={{ color: 'var(--text-3, #8F99AA)' }}>Requests Volume:</span>
-            <div style={{ fontWeight: 700, color: 'var(--text-1, #E4E8EE)' }}>Today: 18,420 vs Yesterday: 16,190 <span style={{ color: 'var(--success, #86CDA6)' }}>(+13.7%)</span></div>
-          </div>
-          <div>
-            <span style={{ color: 'var(--text-3, #8F99AA)' }}>P95 Latency:</span>
-            <div style={{ fontWeight: 700, color: 'var(--text-1, #E4E8EE)' }}>Today: 38ms vs Yesterday: 44ms <span style={{ color: 'var(--success, #86CDA6)' }}>(-13.6% faster)</span></div>
-          </div>
-          <div>
-            <span style={{ color: 'var(--text-3, #8F99AA)' }}>Error Outliers:</span>
-            <div style={{ fontWeight: 700, color: 'var(--text-1, #E4E8EE)' }}>Today: 12 vs Yesterday: 18 <span style={{ color: 'var(--success, #86CDA6)' }}>(-33%)</span></div>
-          </div>
+          {compareError ? <span>Comparison unavailable</span> : compare.length ? compare.map(stat=>
+            <div key={stat.label}><small>{stat.label} · all requests</small><div>Today {stat.today.toLocaleString()} · Yesterday {stat.yesterday.toLocaleString()}</div></div>
+          ) : <span>Loading comparison…</span>}
         </div>
       )}
 
@@ -265,24 +266,24 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
           <div style={{ display: 'flex', flexDirection: 'column', gap: '14px', fontSize: '0.82rem' }}>
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <span style={{
-                background: 'var(--surface-2, #1B212A)',
-                color: 'var(--accent, #8CA9EE)',
+                background: 'var(--surface-2)',
+                color: 'var(--accent)',
                 padding: '3px 8px',
                 borderRadius: '4px',
                 fontWeight: 700
               }}>
                 {row.method} {row.status}
               </span>
-              <span style={{ color: 'var(--text-3, #8F99AA)' }}>{new Date(row.timestamp).toLocaleString()}</span>
+              <span style={{ color: 'var(--text-3)' }}>{new Date(row.timestamp).toLocaleString()}</span>
             </div>
 
             <div>
-              <span style={{ fontWeight: 600, color: 'var(--text-2, #A9B2C0)' }}>Request URL:</span>
+              <span style={{ fontWeight: 600, color: 'var(--text-2)' }}>Request URL:</span>
               <pre style={{
-                background: 'var(--surface-2, #1B212A)',
+                background: 'var(--surface-2)',
                 padding: '8px',
                 borderRadius: '6px',
-                color: 'var(--text-1, #E4E8EE)',
+                color: 'var(--text-1)',
                 overflowX: 'auto',
                 fontSize: '0.78rem'
               }}>
@@ -291,8 +292,10 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
             </div>
 
             <div>
-              <span style={{ fontWeight: 600, color: 'var(--text-2, #A9B2C0)' }}>Client Context:</span>
-              <div style={{ background: 'var(--surface-2, #1B212A)', padding: '10px', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+              <span style={{ fontWeight: 600, color: 'var(--text-2)' }}>Client Context:</span>
+              <div style={{ background: 'var(--surface-2)', padding: '10px', borderRadius: '6px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <div>Source: {row.source} · {row.referer || 'No referring site'}</div>
+                <div>Location: {[row.city,row.country].filter(Boolean).join(', ') || 'Unknown'}</div>
                 <div>IP: <code>{row.ip}</code></div>
                 <div>User-Agent: <code>{row.userAgent || 'Valor Web-Player'}</code></div>
                 <div>Duration: {row.latencyMs} ms</div>
@@ -301,13 +304,13 @@ export const TrafficTools: React.FC<TrafficToolsProps> = ({
             </div>
 
             <div>
-              <span style={{ fontWeight: 600, color: 'var(--text-2, #A9B2C0)' }}>cURL Command:</span>
+              <span style={{ fontWeight: 600, color: 'var(--text-2)' }}>cURL Command:</span>
               <pre style={{
-                background: 'var(--surface-2, #1B212A)',
+                background: 'var(--surface-2)',
                 padding: '10px',
                 borderRadius: '6px',
                 fontSize: '0.74rem',
-                color: 'var(--accent, #8CA9EE)',
+                color: 'var(--accent)',
                 overflowX: 'auto'
               }}>
                 {generateCurl(row)}

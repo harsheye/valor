@@ -10,15 +10,7 @@ export interface EmbedProvider {
 }
 
 export function getProviderDisplayName(provider: { id: string; name: string }, index = 0): string {
-  if (provider.id === 'videasy') return 'Source 1';
-  if (provider.id === 'vidking') return 'Source 2';
-  if (provider.id === 'vidlink') return 'Source 3';
-  if (provider.id === 'vidsrc') return 'Source 4';
-  if (provider.id === 'autoembed') return 'Source 5';
-  if (provider.name && /^Source\s*\d+$/i.test(provider.name.trim())) return provider.name.trim();
-  if (provider.name && provider.name.includes('Source 1')) return 'Source 1';
-  if (provider.name && provider.name.includes('Source 2')) return 'Source 2';
-  return `Source ${index + 1}`;
+  return provider.name?.trim() || `Source ${index + 1}`;
 }
 
 export const DEFAULT_EMBED_PROVIDERS: EmbedProvider[] = [
@@ -83,14 +75,7 @@ export function getEmbedProviders(): EmbedProvider[] {
     if (saved) {
       const parsed = JSON.parse(saved);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        const existingIds = new Set(parsed.map((p: any) => p.id));
-        const merged = [...parsed];
-        for (const def of DEFAULT_EMBED_PROVIDERS) {
-          if (!existingIds.has(def.id)) {
-            merged.push(def);
-          }
-        }
-        return merged.map((p: any, idx: number) => ({ ...p, name: getProviderDisplayName(p, idx) }));
+        return parsed;
       }
     }
   } catch (e) {
@@ -116,23 +101,14 @@ export async function fetchEmbedProvidersFromServer(): Promise<EmbedProvider[]> 
 }
 
 export async function saveEmbedProviders(providers: EmbedProvider[], token?: string): Promise<void> {
-  if (typeof window !== 'undefined') {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(providers));
-  }
-  try {
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    const adminToken = token || (typeof window !== 'undefined' ? localStorage.getItem('valor_admin_token') : null);
-    if (adminToken) {
-      headers['Authorization'] = `Bearer ${adminToken}`;
-    }
-    await fetch('/api/admin/embed-providers', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ providers })
-    });
-  } catch (err) {
-    console.warn('[embedProviders] Failed to sync providers to server:', err);
-  }
+  const adminToken = token || localStorage.getItem('valor_admin_token');
+  const res = await fetch('/api/admin/embed-providers', {
+    method: 'POST', headers: { 'Content-Type':'application/json', 'x-admin-token': adminToken || '' },
+    body: JSON.stringify({providers})
+  });
+  const data = await res.json();
+  if (!res.ok || !data.success) throw Error(data.error || 'Could not save providers');
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(data.providers));
 }
 
 /**
@@ -143,10 +119,11 @@ export function buildEmbedUrl(
   video: any,
   currentTime = 0,
   currentSeason = 1,
-  currentEpisode = 1
+  currentEpisode = 1,
+  preview?: EmbedProvider
 ): string {
   const providers = getEmbedProviders();
-  const provider = providers.find(p => p.id === serverId && p.enabled) || providers.find(p => p.enabled) || DEFAULT_EMBED_PROVIDERS[0];
+  const provider = preview || providers.find(p => p.id === serverId && p.enabled) || providers.find(p => p.enabled) || DEFAULT_EMBED_PROVIDERS[0];
 
   const id = video.type === 'online_anime' ? (video.anilistId || video.id) : (video.tmdbId || video.id);
   const startProgress = currentTime && Math.floor(currentTime) > 10 ? `progress=${Math.floor(currentTime)}` : '';

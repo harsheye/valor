@@ -120,7 +120,7 @@ export const BookmarkPanel: React.FC<BookmarkPanelProps> = ({
     }
 
     let boxClass = 'type-box-bookmark';
-    let icon = <BookmarkIcon size={20} color="#c084fc" />;
+    let icon = <BookmarkIcon size={20} color="var(--accent)" />;
 
     if (isIntro) {
       boxClass = 'type-box-intro';
@@ -168,7 +168,7 @@ export const BookmarkPanel: React.FC<BookmarkPanelProps> = ({
     <div className="bookmark-panel-header">
       <div className="bookmark-panel-header-left">
         <div className="bookmark-panel-icon-box">
-          <BookmarkIcon size={20} color="#b490fc" />
+          <BookmarkIcon size={20} color="var(--accent)" />
         </div>
         <div className="bookmark-panel-title-group">
           <h2 className="bookmark-panel-title">Bookmarks</h2>
@@ -205,7 +205,7 @@ export const BookmarkPanel: React.FC<BookmarkPanelProps> = ({
       {sortedBookmarks.length === 0 ? (
         <div className="bookmark-empty-state">
           <div className="bookmark-empty-icon-box">
-            <BookmarkIcon size={28} color="#b490fc" />
+            <BookmarkIcon size={28} color="var(--accent)" />
           </div>
           <p className="bookmark-empty-title">No bookmarks yet</p>
           <span className="bookmark-empty-subtitle">Save memorable moments or intro/outro skips while watching.</span>

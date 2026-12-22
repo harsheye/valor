@@ -1,17 +1,10 @@
-import { createServer as createViteServer } from 'vite';
-import http from 'http';
-import https from 'https';
-import dns from 'dns';
-import fs from 'fs';
-import path from 'path';
-import crypto from 'crypto';
-import { spawn } from 'child_process';
-import { DatabaseSync } from 'node:sqlite';
-import { DataStore } from './dataStore.js';
-import { createReverseProxyTelemetry, parseUserAgent } from './analyticsTracker.js';
+import {playerRevision} from './server/playerRevision.js';
 import { RemoteSessionManager } from './server/remote/remoteSessionManager.js';
 import { handleStreamRoute } from './server/remote/streamController.js';
 import { SessionMediaManager } from './server/remote/sessionMediaManager.js';
+import { handleAuthRoutes } from './server/auth/authController.js';
+import { lookupIpIntelligence } from './geoLookup.js';
+import { initializeAudience, clientAddress, pruneAnalytics } from './server/realtime/audience.js';
 import { globalEventBus } from './server/realtime/eventBus.js';
 import { handleAdminRealtimeRoutes } from './server/realtime/adminRouter.js';
 import { securityManager } from './server/realtime/securityManager.js';
@@ -19,20 +12,17 @@ import { alertEngine } from './server/realtime/alertEngine.js';
 import { outboundWebhookManager } from './server/realtime/outboundWebhooks.js';
 import { auditLogger } from './server/realtime/auditLogger.js';
 import { analyticsAndAdminManager } from './server/realtime/playbackQuality.js';
-import { AutoUpdater } from './server/updater/autoUpdater.js';
-import { handleAuthRoutes } from './server/auth/authController.js';
-
-try {
-  dns.setDefaultResultOrder('ipv4first');
-} catch {}
-
-try {
-  if (typeof process.loadEnvFile === 'function') {
-    if (fs.existsSync('.env')) {
-      process.loadEnvFile('.env');
-    }
-  }
-} catch {}
+import { createServer as createViteServer } from 'vite';
+import http from 'http';
+import https from 'https';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import { spawn, execSync } from 'child_process';
+import { DatabaseSync } from 'node:sqlite';
+import { collections } from './server/collections/index.js';
+import { DataStore } from './dataStore.js';
+import { createReverseProxyTelemetry, parseUserAgent } from './analyticsTracker.js';
 
 process.on('uncaughtException', (err) => {
   console.error('[Server Uncaught Exception]', err?.stack || err?.message || err);
@@ -41,6 +31,7 @@ process.on('unhandledRejection', (reason, promise) => {
   console.error('[Server Unhandled Rejection]', reason?.stack || reason?.message || reason);
 });
 
+if (fs.existsSync('.env')) process.loadEnvFile('.env');
 const args = process.argv.slice(2);
 
 const playWithVlc = args.includes('--vlc');
@@ -48,25 +39,6 @@ const backendOnly = args.includes('--backend-only');
 const frontendOnly = args.includes('--frontend-only');
 const autoShutdown = args.includes('--auto-shutdown');
 const shouldOpen = args.includes('--open');
-const isProd = process.env.NODE_ENV === 'production' || args.includes('--prod');
-
-const execDir = path.dirname(process.execPath);
-let appDir = import.meta.dirname || __dirname;
-if (!fs.existsSync(path.join(appDir, 'dist')) && fs.existsSync(path.join(execDir, 'dist'))) {
-  appDir = execDir;
-}
-
-let buildFeatures = {};
-try {
-  const bfPath = path.join(appDir, 'dist', 'build-features.json');
-  if (fs.existsSync(bfPath)) {
-    buildFeatures = JSON.parse(fs.readFileSync(bfPath, 'utf8'));
-  }
-} catch {}
-
-const disableOnline = args.includes('--disable-online') || args.includes('--no-online') || args.includes('--offline') || process.env.DISABLE_ONLINE === 'true' || process.env.VITE_DISABLE_ONLINE === 'true' || Boolean(buildFeatures.disableOnline);
-const disableEngine = args.includes('--disable-engine') || args.includes('--no-engine') || process.env.DISABLE_ENGINE === 'true' || process.env.VITE_DISABLE_ENGINE === 'true' || Boolean(buildFeatures.disableEngine);
-const disableApp = args.includes('--disable-app') || args.includes('--no-app') || args.includes('--maintenance') || process.env.DISABLE_APP === 'true' || process.env.VITE_DISABLE_APP === 'true' || Boolean(buildFeatures.disableApp);
 const hostArg = args.find(a => a.startsWith('--host='))?.split('=')[1];
 const HOST = process.env.HOST || hostArg || '127.0.0.1';
 const filePath = args.find(arg => !arg.startsWith('--'));
@@ -89,7 +61,7 @@ if (playWithVlc && resolvedFilePath) {
     const macVlc = '/Applications/VLC.app/Contents/MacOS/VLC';
     if (fs.existsSync(macVlc)) vlcCmd = macVlc;
   }
-  console.log(`[VLC] Launching VLC to play: ${path.basename(resolvedFilePath)}`);
+  console.log(`[VLC] Launching VLC to play: ${resolvedFilePath}`);
   const child = spawn(vlcCmd, [resolvedFilePath], {
     detached: true,
     stdio: 'ignore'
@@ -98,30 +70,110 @@ if (playWithVlc && resolvedFilePath) {
   process.exit(0);
 }
 
+const execDir = path.dirname(process.execPath);
+let appDir = import.meta.dirname || __dirname;
+if (!fs.existsSync(path.join(appDir, 'dist')) && fs.existsSync(path.join(execDir, 'dist'))) {
+  appDir = execDir;
+}
 const dataDir = path.join(appDir, '.valor_data');
-const remoteSessionManager = new RemoteSessionManager(dataDir);
-const sessionMediaManager = new SessionMediaManager(dataDir);
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+if (process.platform !== 'win32') fs.chmodSync(dataDir, 0o700);
+
+function getOrCreateSslCert() {
+  const sslDir = path.join(dataDir, 'ssl');
+  if (!fs.existsSync(sslDir)) {
+    fs.mkdirSync(sslDir, { recursive: true });
+  }
+  const certPath = path.join(sslDir, 'cert.pem');
+  const keyPath = path.join(sslDir, 'key.pem');
+
+  if (fs.existsSync(certPath) && fs.existsSync(keyPath)) {
+    return {
+      cert: fs.readFileSync(certPath),
+      key: fs.readFileSync(keyPath)
+    };
+  }
+
+  console.log('[SSL] Generating self-signed TLS/SSL certificate with SAN (localhost, 127.0.0.1, ::1)...');
+  const confPath = path.join(sslDir, 'openssl.cnf');
+  const confContent = `[req]
+default_bits = 2048
+prompt = no
+default_md = sha256
+distinguished_name = dn
+x509_extensions = v3_req
+
+[dn]
+CN = localhost
+
+[v3_req]
+subjectAltName = @alt_names
+
+[alt_names]
+DNS.1 = localhost
+DNS.2 = *.localhost
+IP.1 = 127.0.0.1
+IP.2 = ::1
+`;
+  fs.writeFileSync(confPath, confContent);
+
+  try {
+    execSync(`openssl req -x509 -newkey rsa:2048 -nodes -sha256 -subj '/CN=localhost' -keyout "${keyPath}" -out "${certPath}" -days 3650 -config "${confPath}"`, { stdio: 'pipe' });
+    console.log('[SSL] SSL certificate and key generated successfully in .valor_data/ssl');
+    return {
+      cert: fs.readFileSync(certPath),
+      key: fs.readFileSync(keyPath)
+    };
+  } catch (err) {
+    console.error('[SSL] Failed to generate SSL certificate via openssl:', err.message);
+    return null;
+  }
 }
 
 // Initialize SQLite database
+const isProd = process.env.NODE_ENV === 'production' || args.includes('--prod');
+let buildFeatures = {};
+try {
+  const bfPath = path.join(appDir, 'dist', 'build-features.json');
+  if (fs.existsSync(bfPath)) {
+    buildFeatures = JSON.parse(fs.readFileSync(bfPath, 'utf8'));
+  }
+} catch {}
+
+const disableOnline = args.includes('--disable-online') || args.includes('--no-online') || args.includes('--offline') || process.env.DISABLE_ONLINE === 'true' || process.env.VITE_DISABLE_ONLINE === 'true' || Boolean(buildFeatures.disableOnline);
+const disableEngine = true;
+const disableApp = args.includes('--disable-app') || args.includes('--no-app') || args.includes('--maintenance') || process.env.DISABLE_APP === 'true' || process.env.VITE_DISABLE_APP === 'true' || Boolean(buildFeatures.disableApp);
+const remoteSessionManager = new RemoteSessionManager(dataDir);
+const sessionMediaManager = new SessionMediaManager(dataDir);
 const dbPath = path.join(dataDir, 'valor.db');
 const db = new DatabaseSync(dbPath);
 
 // Initialize Enterprise DataStore (PostgreSQL + Redis Lazy Loading Cache)
 const dataStore = new DataStore({ sqliteDb: db });
-dataStore.initialize().catch(err => console.error('[DataStore Init Error]', err));
-
-// Initialize System Auto-Updater (Watches GitHub for latest patches on branch production)
-const autoUpdater = new AutoUpdater({
-  appDir,
-  dataDir,
-  dataStore,
-  globalEventBus,
-  isProd
-});
-autoUpdater.init().catch(err => console.error('[AutoUpdater Init Error]', err));
+initializeAudience(db);
+dataStore.proxyConfig = analyticsAndAdminManager.proxyConfig;
+dataStore.devProfiles = new Map();
+dataStore.memoryCache = new Map();
+db.exec(`CREATE TABLE IF NOT EXISTS player_accounts (
+  id TEXT PRIMARY KEY, profile_name TEXT NOT NULL, username TEXT NOT NULL,
+  username_lower TEXT UNIQUE NOT NULL,password_hash TEXT NOT NULL,created_at TEXT NOT NULL)`);
+function scheduleRetention() {
+  const next = new Date();
+  next.setUTCHours(3, 0, 0, 0);
+  if (next <= new Date()) next.setUTCDate(next.getUTCDate()+1);
+  setTimeout(async () => {
+    try { await pruneAnalytics(dataStore, analyticsAndAdminManager.dataRetentionConfig); }
+    catch (err) { console.error('[Retention]', err.message); }
+    finally { scheduleRetention(); }
+  }, next.getTime() - Date.now()).unref();
+}
+scheduleRetention();
+dataStore.initialize().then(() => {
+  securityManager.setDataStore(dataStore);
+  analyticsAndAdminManager.setDataStore(dataStore);
+  auditLogger.setDataStore(dataStore);
+  outboundWebhookManager.setDataStore(dataStore);
+}).catch(err => console.error('[DataStore Init Error]', err));
 
 // Create SQLite tables
 db.exec(`
@@ -148,10 +200,7 @@ try { db.exec(`ALTER TABLE profiles ADD COLUMN password TEXT;`); } catch(e){}
 // Populate accounts table from existing profiles for backward compatibility
 try {
   const existingProfilesWithPasswords = db.prepare('SELECT username, password FROM profiles WHERE username IS NOT NULL AND password IS NOT NULL').all();
-  const tableInfo = db.prepare("PRAGMA table_info(accounts)").all();
-  const colNames = tableInfo.map(c => c.name.toLowerCase());
-  const passCol = colNames.includes('password_hash') ? 'password_hash' : 'password';
-  const insertAccount = db.prepare(`INSERT OR IGNORE INTO accounts (username, ${passCol}) VALUES (?, ?)`);
+  const insertAccount = db.prepare('INSERT OR IGNORE INTO accounts (username, password) VALUES (?, ?)');
   for (const p of existingProfilesWithPasswords) {
     insertAccount.run(p.username, p.password);
   }
@@ -341,17 +390,6 @@ const colors = {
   reset: '\x1b[0m'
 };
 
-
-function sanitizeServerLog(msg) {
-  if (typeof msg !== 'string') return msg;
-  return msg
-    .replace(/eyJ[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+\.[a-zA-Z0-9_-]+/g, '[REDACTED_JWT]')
-    .replace(/([?&](?:api_key|token|auth|key|password|secret)=)[^&\s]+/gi, '$1[REDACTED]')
-    .replace(/[A-Za-z]:\\[Users|Documents|Desktop][^\s"'<>]+/gi, (m) => path.basename(m))
-    .replace(/\/Users\/[^\s"'<>]+/gi, (m) => path.basename(m))
-    .replace(/\/home\/[^\s"'<>]+/gi, (m) => path.basename(m));
-}
-
 function setCorsHeaders(req, res) {
   const origin = req.headers.origin;
   const host = req.headers.host || '127.0.0.1';
@@ -471,24 +509,25 @@ const writeToLogFile = (level, msg) => {
 
 const handleLog = (level, originalFn, colorCode, args) => {
   const rawMsg = args.map(a => typeof a === 'object' ? JSON.stringify(a) : String(a)).join(' ');
-  const sanitized = sanitizeServerLog(minimizeMessage(rawMsg));
+  const minimizedMsg = minimizeMessage(rawMsg);
   
-  // Always write sanitized logs to file on disk
-  writeToLogFile(level, sanitized);
+  // Always write to the log file on disk
+  writeToLogFile(level, minimizedMsg);
 
   // In release mode, only log high-level/startup logs, warnings, errors and alerts to terminal console
   if (LOG_MODE === 'release') {
     const isErrorOrWarn = level === 'ERROR' || level === 'WARN';
-    const isHighLevel = sanitized.startsWith('[Server] Valor') || 
-                        sanitized.startsWith('[Server] Running') || 
-                        sanitized.includes('[ALERT]');
+    const isHighLevel = rawMsg.startsWith('[Server] Valor') ||
+                        rawMsg.startsWith('[Server] Running') ||
+                        rawMsg.includes('[ALERT]') ||
+                        rawMsg.startsWith('[VLC]');
     if (!isErrorOrWarn && !isHighLevel) {
       return;
     }
   }
 
   // Print to terminal with ANSI color coding
-  originalFn(`${colorCode}[${level}] ${sanitized}${colors.reset}`);
+  originalFn(`${colorCode}[${level}] ${minimizedMsg}${colors.reset}`);
 };
 
 console.log = (...args) => handleLog('INFO', originalLog, colors.info, args);
@@ -496,7 +535,7 @@ console.info = (...args) => handleLog('INFO', originalInfo, colors.info, args);
 console.warn = (...args) => handleLog('WARN', originalWarn, colors.warn, args);
 console.error = (...args) => handleLog('ERROR', originalError, colors.error, args);
 
-const PORT_SERVICE = parseInt(process.env.PORT || process.env.PORT_SERVICE || '80', 10);
+const PORT_SERVICE = parseInt(process.env.PORT || process.env.PORT_SERVICE || '443', 10);
 const PORT_BACKEND = parseInt(process.env.PORT_BACKEND || '50001', 10);
 
 const getJsonBody = (req) => new Promise((resolve) => {
@@ -520,10 +559,24 @@ let pendingPlayFile = null;
 // Initialize Enterprise Telemetry & Reverse Proxy Middleware
 const telemetryMiddleware = createReverseProxyTelemetry(dataStore);
 
-// Hardcoded Admin Credentials & Token Cache
+// Admin sign-in is disabled until a private password is configured.
 const adminAuthTokens = new Set();
-const ADMIN_HARDCODED_USER = process.env.VALOR_ADMIN_USER || 'admin';
-const ADMIN_HARDCODED_PASS = process.env.VALOR_ADMIN_PASS || 'admin';
+dataStore.revokeAdminSessions = async () => {
+  if (dataStore.isRedisConnected) {
+    for await (const keys of dataStore.redis.scanStream({ match: adminTokenPrefix + '*', count:200 })) {
+      if (keys.length) await dataStore.redis.del(...keys);
+    }
+  }
+  adminAuthTokens.clear();
+  for (const client of globalEventBus.subscribers) client.res.end();
+};
+const adminUser = process.env.VALOR_ADMIN_USER || 'admin';
+const adminPassword = process.env.VALOR_ADMIN_PASS;
+const adminDigest = adminPassword ? crypto.createHash('sha256').update(adminPassword).digest() : null;
+// A password rotation also retires tokens issued under the previous admin settings.
+const adminTokenPrefix = adminPassword
+  ? 'valor:admin_token:' + crypto.createHmac('sha256', adminPassword).update(adminUser).digest('hex') + ':'
+  : null;
 
 // Admin Real-Time SSE Stream Clients & Broadcaster
 const adminStreamClients = new Set();
@@ -538,6 +591,7 @@ global.broadcastAdminEvent = function (type, payload) {
       'webhook_delivery': 'webhook.delivery'
     };
     const mappedType = eventTypeMap[type] || type;
+    if (mappedType === 'request.logged') alertEngine.recordMetric(payload);
     globalEventBus.publish({
       type: mappedType,
       actor: 'system',
@@ -571,11 +625,12 @@ setInterval(() => {
 }, 15000);
 
 async function isValidAdminToken(token) {
+  if (!adminTokenPrefix) return false;
   if (!token) return false;
   if (adminAuthTokens.has(token)) return true;
   if (dataStore.isRedisConnected && dataStore.redis) {
     try {
-      const exists = await dataStore.redis.get(`valor:admin_token:${token}`);
+      const exists = await dataStore.redis.get(`${adminTokenPrefix}${token}`);
       if (exists) {
         adminAuthTokens.add(token);
         return true;
@@ -585,10 +640,7 @@ async function isValidAdminToken(token) {
   return false;
 }
 
-const proxyHttpsAgent = new https.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 16, keepAliveMsecs: 60000 });
-const proxyHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 16, keepAliveMsecs: 60000 });
-
-function handleProxyRequest(targetUrl, req, res, redirectCount = 0, parsedUrl = null) {
+function handleProxyRequest(targetUrl, req, res, redirectCount = 0) {
   if (redirectCount > 5) {
     res.statusCode = 508;
     res.end('Too many redirects');
@@ -601,98 +653,21 @@ function handleProxyRequest(targetUrl, req, res, redirectCount = 0, parsedUrl = 
       res.end('Invalid protocol');
       return;
     }
-
-    setCorsHeaders(req, res);
-    setSecurityHeaders(res, req);
-
-    if (req.method === 'OPTIONS') {
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-
-    const isHttps = u.protocol === 'https:';
-    const client = isHttps ? https : http;
-    const agent = isHttps ? proxyHttpsAgent : proxyHttpAgent;
-
+    const client = u.protocol === 'https:' ? https : http;
     const headers = {};
     if (req.headers.range) headers['range'] = req.headers.range;
-    headers['accept'] = req.headers['accept'] || '*/*';
-    headers['accept-encoding'] = 'identity';
-    headers['host'] = u.host;
-    headers['referer'] = u.origin + '/';
-    
-    if (req.headers['authorization']) {
-      headers['authorization'] = req.headers['authorization'];
-    } else {
-      const qUser = parsedUrl ? (parsedUrl.searchParams.get('user') || parsedUrl.searchParams.get('username')) : null;
-      const qPass = parsedUrl ? (parsedUrl.searchParams.get('pass') || parsedUrl.searchParams.get('password')) : '';
-      if (qUser) {
-        headers['authorization'] = 'Basic ' + Buffer.from(`${qUser}:${qPass || ''}`).toString('base64');
-      } else if (u.username) {
-        headers['authorization'] = 'Basic ' + Buffer.from(`${decodeURIComponent(u.username)}:${decodeURIComponent(u.password || '')}`).toString('base64');
-      }
-    }
-
-    headers['user-agent'] = req.headers['user-agent'] || 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+    if (req.headers['accept']) headers['accept'] = req.headers['accept'];
+    headers['user-agent'] = req.headers['user-agent'] || 'Mozilla/5.0';
 
     const proxyReq = client.request(u, {
       method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-      headers,
-      agent
+      headers
     }, (proxyRes) => {
       if (proxyRes.statusCode >= 300 && proxyRes.statusCode < 400 && proxyRes.headers.location) {
         const nextUrl = new URL(proxyRes.headers.location, u).toString();
         proxyReq.destroy();
-        return handleProxyRequest(nextUrl, req, res, redirectCount + 1, parsedUrl);
+        return handleProxyRequest(nextUrl, req, res, redirectCount + 1);
       }
-      if (proxyRes.statusCode === 200 && req.headers.range) {
-        const rangeMatch = req.headers.range.match(/bytes=(\d+)-(\d*)/);
-        if (rangeMatch) {
-          const rStart = parseInt(rangeMatch[1], 10);
-          const rawTotal = proxyRes.headers['content-length'] ? parseInt(proxyRes.headers['content-length'], 10) : null;
-          const rEnd = rangeMatch[2] ? parseInt(rangeMatch[2], 10) : (rawTotal ? rawTotal - 1 : rStart + 4 * 1024 * 1024 - 1);
-          const chunkLen = Math.max(0, rEnd - rStart + 1);
-
-          res.statusCode = 206;
-          res.setHeader('Content-Range', `bytes ${rStart}-${rEnd}/${rawTotal || '*'}`);
-          res.setHeader('Content-Length', String(chunkLen));
-          res.setHeader('Accept-Ranges', 'bytes');
-          if (proxyRes.headers['content-type']) res.setHeader('content-type', proxyRes.headers['content-type']);
-
-          let bytesRead = 0;
-          let bytesSent = 0;
-
-          const onData = (chunk) => {
-            const chunkStart = bytesRead;
-            const chunkEnd = bytesRead + chunk.length - 1;
-            bytesRead += chunk.length;
-
-            if (chunkEnd < rStart) {
-              return;
-            }
-
-            const sliceStart = Math.max(0, rStart - chunkStart);
-            const sliceEnd = Math.min(chunk.length, rEnd - chunkStart + 1);
-            if (sliceStart < sliceEnd) {
-              const part = chunk.slice(sliceStart, sliceEnd);
-              res.write(part);
-              bytesSent += part.length;
-            }
-
-            if (bytesRead > rEnd || bytesSent >= chunkLen) {
-              proxyRes.removeListener('data', onData);
-              proxyReq.destroy();
-              res.end();
-            }
-          };
-
-          proxyRes.on('data', onData);
-          proxyRes.on('end', () => { if (!res.writableEnded) res.end(); });
-          return;
-        }
-      }
-
       res.statusCode = proxyRes.statusCode;
       const forwardHeaders = ['content-type', 'content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag'];
       for (const h of forwardHeaders) {
@@ -725,11 +700,15 @@ function handleProxyRequest(targetUrl, req, res, redirectCount = 0, parsedUrl = 
 
 // 1. Backend API Server (Port 50001)
 const backendServer = http.createServer(async (req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   telemetryMiddleware(req, res);
   if (res.writableEnded) return;
 
-  setCorsHeaders(req, res);
-  setSecurityHeaders(res, req);
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Expose-Headers', 'Content-Range, Content-Length, Accept-Ranges, Content-Type');
 
   if (req.method === 'OPTIONS') {
     res.statusCode = 204;
@@ -739,13 +718,20 @@ const backendServer = http.createServer(async (req, res) => {
 
   const parsedUrl = new URL(req.url, `http://localhost:${PORT_BACKEND}`);
   const pathname = parsedUrl.pathname;
+  // Keep account and viewing data out of browser and shared HTTP caches.
+  if (/^\/(?:auth|api\/(?:auth|admin|profiles?|settings|history|bookmarks?|timestamps))(?:\/|$)/.test(pathname)) {
+    res.setHeader('Cache-Control', 'private, no-store');
+  }
 
   // Global IP block check
-  const rawClientIp = req.headers['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',')[0].trim() : (req.socket.remoteAddress || '');
+  const rawClientIp = clientAddress(req, dataStore.proxyConfig);
   const cleanClientIp = rawClientIp.replace(/^::ffff:/, '');
 
   // Enterprise Security Block List Check (IP, CIDR, Device, Country)
-  const blockCheck = securityManager.isBlocked({ ip: cleanClientIp });
+  const checkGeo = dataStore.proxyConfig.location && securityManager.getBlockList().some(rule => rule.type === 'country');
+  const blockCheck = securityManager.isBlocked({ ip: cleanClientIp,
+    deviceId: req.viewer.deviceId,
+    countryCode: checkGeo ? (await lookupIpIntelligence(cleanClientIp)).countryCode : undefined });
   if (blockCheck.blocked || (dataStore && dataStore._blockedIpsCache && (dataStore._blockedIpsCache.has(cleanClientIp) || dataStore._blockedIpsCache.has(rawClientIp)))) {
     res.statusCode = 403;
     res.setHeader('Content-Type', 'application/json');
@@ -765,14 +751,30 @@ const backendServer = http.createServer(async (req, res) => {
     }
   }
 
+  if (pathname.startsWith('/api/collections/')) {
+    return collections(req, res, pathname, { local: ['127.0.0.1','localhost','::1'].includes(HOST) && ['127.0.0.1','::1'].includes(cleanClientIp) });
+  }
+
   // Real-Time Event Portal Admin API Routes (Stream, Snapshot, Alerts, Webhooks, etc.)
-  const handledRealtime = await handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, cleanClientIp, getJsonBody, isValidAdminToken, dataStore);
-  if (handledRealtime) return;
+  try {
+    if (await handleAdminRealtimeRoutes(req, res, pathname, parsedUrl, cleanClientIp, getJsonBody, isValidAdminToken, dataStore)) return;
+  } catch (error) {
+    console.error('[Admin operation]', error.message);
+    if (!res.headersSent) res.writeHead(500, { 'Content-Type':'application/json' });
+    res.end(JSON.stringify({error:'Could not complete the operation. Check server logs.'}));
+    return;
+  }
 
-  // Authentication Routes (POST /auth/signup, POST /auth/login, POST /auth/logout, GET /auth/me)
+  if ((pathname === '/api/system/update/status' && req.method === 'GET') ||
+      (pathname === '/api/system/update/check' && req.method === 'POST')) {
+    res.setHeader('Content-Type','application/json');
+    try { res.end(JSON.stringify(await playerRevision(req.method==='POST'))); }
+    catch { res.statusCode=502;res.end(JSON.stringify({error:'Unable to check extension branch'})); }
+    return;
+  }
+
   const handledAuth = await handleAuthRoutes(req, res, pathname, parsedUrl, cleanClientIp, getJsonBody, dataStore, isProd);
-  if (handledAuth) return;
-
+  if (handledAuth || res.writableEnded) return;
   // Webhook Ingestion Receiver (For external embeds, player telemetry, and video events)
   if ((pathname === '/api/webhook' || pathname === '/api/webhook/visitor') && req.method === 'POST') {
     let rawBody = '';
@@ -785,8 +787,7 @@ const backendServer = http.createServer(async (req, res) => {
         const cleanIp = String(clientIp).split(',')[0].replace(/^::ffff:/, '').trim();
         const userAgent = payload.userAgent || req.headers['user-agent'] || 'Webhook-Client';
         const { browser, os, device } = parseUserAgent(userAgent);
-        const deviceId = `dev_${crypto.createHash('md5').update(cleanIp).digest('hex').substring(0, 16)}`;
-        const sessionId = payload.sessionId || `sess_${crypto.createHash('md5').update(`${cleanIp}-${Date.now()}`).digest('hex').substring(0, 16)}`;
+        const {deviceId,sessionId}=req.viewer;
 
         // Record directly into relational DataStore
         await dataStore.recordRequest({
@@ -844,21 +845,21 @@ const backendServer = http.createServer(async (req, res) => {
       res.end('Missing url parameter');
       return;
     }
-    handleProxyRequest(targetUrl, req, res, 0, parsedUrl);
+    handleProxyRequest(targetUrl, req, res);
     return;
   }
 
-  // Redirect /embed and /service to active service server port if accessed via backend port
-  if (pathname === '/embed' || pathname.startsWith('/embed/') || pathname === '/service' || pathname.startsWith('/service') || pathname === '/sidecar') {
+  // Redirect /embed to active service server port if accessed via backend port
+  if (pathname === '/embed' || pathname.startsWith('/embed/')) {
     const hostName = req.headers.host ? req.headers.host.split(':')[0] : 'localhost';
-    const portPart = PORT_SERVICE === 80 ? '' : `:${PORT_SERVICE}`;
-    const target = `http://${hostName}${portPart}${req.url}`;
+    const portPart = PORT_SERVICE === 443 ? '' : `:${PORT_SERVICE}`;
+    const target = `https://${hostName}${portPart}${req.url}`;
     res.writeHead(302, { 'Location': target });
     res.end();
     return;
   }
 
-  // Feature Flags API Endpoint
+  // Heartbeat check
   if (pathname === '/api/features') {
     const configPath = path.resolve(appDir, 'src/config/features.json');
     if (req.method === 'GET') {
@@ -980,50 +981,8 @@ const backendServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // Companion Sidecar scripts distribution
   if (pathname.startsWith('/api/sidecar/')) {
-    setCorsHeaders(req, res);
-    setSecurityHeaders(res, req);
-    if (req.method === 'OPTIONS') {
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-
-    if (disableEngine || process.env.VALOR_DISABLE_ENGINE === 'true') {
-      res.statusCode = 404;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ error: 'Local companion engine download is disabled' }));
-      return;
-    }
-
-    const filename = pathname.replace('/api/sidecar/', '').split('?')[0];
-    const safeFiles = {
-      'valor-service.mjs': { mime: 'application/javascript; charset=utf-8', file: 'valor-service.mjs' },
-      'install.ps1': { mime: 'text/plain; charset=utf-8', file: 'install.ps1' },
-      'install.sh': { mime: 'text/plain; charset=utf-8', file: 'install.sh' },
-      'run.bat': { mime: 'text/plain; charset=utf-8', file: 'run.bat' }
-    };
-
-    if (safeFiles[filename]) {
-      const filePath = path.join(appDir, 'server', 'sidecar', safeFiles[filename].file);
-      if (fs.existsSync(filePath)) {
-        let content = fs.readFileSync(filePath, 'utf8');
-        // Dynamically replace default host with current requesting origin/host
-        const hostHeader = req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1';
-        const proto = req.headers['x-forwarded-proto'] || (req.socket.encrypted ? 'https' : 'http');
-        const origin = `${proto}://${hostHeader}`;
-        content = content.replace(/http:\/\/127\.0\.0\.1:80/g, origin);
-
-        res.statusCode = 200;
-        res.setHeader('Content-Type', safeFiles[filename].mime);
-        res.end(content);
-        return;
-      }
-    }
-    res.statusCode = 404;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify({ error: 'Sidecar file not found' }));
+    res.writeHead(404).end();
     return;
   }
 
@@ -1138,7 +1097,6 @@ const backendServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // Heartbeat check
   if (pathname === '/api/heartbeat') {
     lastHeartbeat = Date.now();
     hasReceivedFirstHeartbeat = true;
@@ -1148,7 +1106,7 @@ const backendServer = http.createServer(async (req, res) => {
     const responseData = { 
       status: 'ok', 
       servicePort: PORT_SERVICE,
-      protocol: 'http'
+      protocol: 'https'
     };
     if (pendingPlayFile) {
       responseData.playFile = pendingPlayFile;
@@ -1166,13 +1124,12 @@ const backendServer = http.createServer(async (req, res) => {
     // Check if there is an active tab (heartbeat received within last 6 seconds)
     const hasActiveTab = hasReceivedFirstHeartbeat && (Date.now() - lastHeartbeat < 6000);
     
-    const isAllowedFile = file && (isSafeRemoteUrl(file) || isSafeMediaPath(file));
-    if (hasActiveTab && isAllowedFile) {
-      console.log(`[Server] Active tab detected. Queueing file for playback: ${path.basename(file)}`);
+    if (hasActiveTab && file) {
+      console.log(`[Server] Active tab detected. Queueing file for playback: ${file}`);
       pendingPlayFile = file;
     } else {
       if (shouldOpen) {
-        const baseUrl = PORT_SERVICE === 80 ? 'http://localhost/' : `http://localhost:${PORT_SERVICE}/`;
+        const baseUrl = PORT_SERVICE === 443 ? 'https://localhost/' : `https://localhost:${PORT_SERVICE}/`;
         const openUrl = file 
           ? `${baseUrl}?file=${encodeURIComponent(file)}`
           : baseUrl;
@@ -1360,12 +1317,12 @@ const backendServer = http.createServer(async (req, res) => {
             maps: mapsList
           });
         }
-        setCorsHeaders(req, res); res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
         res.end(JSON.stringify(matches));
         return;
       })
       .catch((e) => {
-        setCorsHeaders(req, res); res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
         res.end(JSON.stringify({ error: e.message }));
         return;
       });
@@ -1383,35 +1340,25 @@ const backendServer = http.createServer(async (req, res) => {
     })
       .then(r => r.text())
       .then(html => {
-        setCorsHeaders(req, res); res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Access-Control-Allow-Origin': '*' });
         res.end(html);
         return;
       })
       .catch(e => {
-        res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': req.headers.origin || `http://${req.headers.host || '127.0.0.1'}` });
+        res.writeHead(500, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' });
         res.end(JSON.stringify({ error: e.message }));
         return;
       });
     return;
   }
 
-  // Browser remote logging API (rate limited to at most 1 log every 2 minutes)
+  // Browser remote logging API
   if (pathname === '/api/log') {
-    const now = Date.now();
-    if (!global._lastBrowserLogTime) global._lastBrowserLogTime = 0;
-    if (now - global._lastBrowserLogTime < 120000) {
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ success: true, throttled: true }));
-      return;
-    }
-    global._lastBrowserLogTime = now;
     getJsonBody(req).then(data => {
       const type = data.type || 'INFO';
       const msg = data.message || '';
       console.log(`[Browser ${type}] ${msg}`);
       res.statusCode = 200;
-      res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ success: true }));
     });
     return;
@@ -1446,65 +1393,15 @@ const backendServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // System Auto-Updater API Endpoints
-  if (pathname === '/api/system/update/status' && req.method === 'GET') {
-    res.statusCode = 200;
-    res.setHeader('Content-Type', 'application/json');
-    res.end(JSON.stringify(autoUpdater.getStatus()));
-    return;
-  }
-
-  if (pathname === '/api/system/update/check' && req.method === 'POST') {
-    autoUpdater.checkForUpdates(false).then(status => {
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify(status));
-    }).catch(err => {
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ error: err.message }));
-    });
-    return;
-  }
-
-  if (pathname === '/api/system/update/apply' && req.method === 'POST') {
-    autoUpdater.applyUpdate().then(status => {
-      res.statusCode = 200;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify(status));
-    }).catch(err => {
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'application/json');
-      res.end(JSON.stringify({ error: err.message }));
-    });
-    return;
-  }
-
-  // GitHub Webhook for real-time push event auto-updates
-  if ((pathname === '/api/system/update/webhook' || pathname === '/api/webhooks/github') && req.method === 'POST') {
-    getJsonBody(req).then(async (body) => {
-      try {
-        const result = await autoUpdater.handleGitHubWebhook(req.headers, body);
-        res.statusCode = result.success ? 200 : 202;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify(result));
-      } catch (err) {
-        res.statusCode = 500;
-        res.setHeader('Content-Type', 'application/json');
-        res.end(JSON.stringify({ error: err.message }));
-      }
-    });
-    return;
-  }
-
   // Telemetry Heartbeat (Active User Presence Tracking)
   if (pathname === '/api/telemetry/heartbeat' && req.method === 'POST') {
     getJsonBody(req).then(async (body) => {
       try {
-        const clientIp = req.socket?.remoteAddress || req.headers['x-forwarded-for'] || '127.0.0.1';
+        const clientIp = cleanClientIp;
         const userAgent = req.headers['user-agent'] || '';
         await dataStore.recordHeartbeat({
           ...body,
+          sessionId:req.viewer.sessionId, deviceId:req.viewer.deviceId,
           ip: clientIp,
           userAgent
         });
@@ -1528,17 +1425,18 @@ const backendServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // Admin Authentication - Login API (Hardcoded Username & Password)
+  // Admin Authentication - Login API (Development credentials)
   if (pathname === '/api/admin/auth/login' && req.method === 'POST') {
     getJsonBody(req).then(async (body) => {
       const { username, password } = body;
-      const validUser = (username === ADMIN_HARDCODED_USER || (username || '').toLowerCase() === 'admin');
-      const validPass = (password === ADMIN_HARDCODED_PASS || password === 'valoradmin' || password === 'admin123');
+      const validUser = username === adminUser;
+      const validPass = adminDigest !== null && typeof password === 'string' &&
+        crypto.timingSafeEqual(crypto.createHash('sha256').update(password).digest(), adminDigest);
 
       if (validUser && validPass) {
         const token = `val_admin_${crypto.randomBytes(24).toString('hex')}`;
         adminAuthTokens.add(token);
-        securityManager.registerAdminSession({
+        const adminSession = securityManager.registerAdminSession({
           token,
           username: 'admin',
           role: 'owner',
@@ -1549,23 +1447,25 @@ const backendServer = http.createServer(async (req, res) => {
           actor: 'admin',
           action: 'ADMIN_LOGIN',
           subjectType: 'session',
-          subjectId: token,
+          subjectId: adminSession.id,
           ip: cleanClientIp,
           userAgent: req.headers['user-agent']
         });
-        alertEngine.evaluateRule('rule_admin_login', {
+        globalEventBus.publish({ type: 'admin.login', actor: 'admin', subject: adminSession.id,
+          data: { ip: cleanClientIp, timestamp: new Date().toISOString() } });
+        alertEngine.evaluateCondition('new_admin_login', {
           title: 'Admin Console Login',
           message: `Admin user 'admin' authenticated from IP ${cleanClientIp}`,
           data: { ip: cleanClientIp, userAgent: req.headers['user-agent'] }
         });
         if (dataStore.isRedisConnected && dataStore.redis) {
           try {
-            await dataStore.redis.set(`valor:admin_token:${token}`, '1', 'EX', 86400);
+            await dataStore.redis.set(`${adminTokenPrefix}${token}`, '1', 'EX', 86400);
           } catch (e) {}
         }
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json');
-        res.setHeader('Set-Cookie', `valor_admin_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`);
+        res.appendHeader('Set-Cookie', `valor_dev_admin_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`);
         res.end(JSON.stringify({ success: true, token, username: 'admin', role: 'owner' }));
       } else {
         securityManager.recordSuspiciousActivity({
@@ -1593,9 +1493,11 @@ const backendServer = http.createServer(async (req, res) => {
       const token = body?.token || req.headers['x-admin-token'];
       if (token) {
         adminAuthTokens.delete(token);
+        securityManager.adminSessions.delete(token);
+        res.appendHeader('Set-Cookie', 'valor_dev_admin_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
         if (dataStore.isRedisConnected && dataStore.redis) {
           try {
-            await dataStore.redis.del(`valor:admin_token:${token}`);
+            await dataStore.redis.del(`${adminTokenPrefix}${token}`);
           } catch (e) {}
         }
       }
@@ -1613,6 +1515,7 @@ const backendServer = http.createServer(async (req, res) => {
     const token = req.headers['x-admin-token'] || tokenFromAuth || parsedUrl.searchParams.get('token');
 
     isValidAdminToken(token).then(authorized => {
+      if (authorized) res.appendHeader('Set-Cookie', `valor_dev_admin_token=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400`);
       res.statusCode = authorized ? 200 : 401;
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({ authenticated: authorized }));
@@ -1659,17 +1562,7 @@ const backendServer = http.createServer(async (req, res) => {
       if (pathname === '/api/admin/overview' && req.method === 'GET') {
         dataStore.getAdminOverview().then(data => {
           const adminIp = cleanClientIp;
-          const isLocalAdmin = !adminIp || ['127.0.0.1', '::1', 'localhost'].includes(adminIp);
-          const activeUsers = (data.activeUsers || []).map(u => {
-            const userIp = (u.ip || '').replace(/^::ffff:/, '').trim();
-            const isMyDev = Boolean(
-              adminIp && (
-                userIp === adminIp ||
-                (isLocalAdmin && ['127.0.0.1', '::1', 'localhost'].includes(userIp))
-              )
-            );
-            return { ...u, isMyDevice: isMyDev };
-          });
+          const activeUsers = (data.activeUsers || []).map(u => ({ ...u, isMyDevice: Boolean(u.deviceId && u.deviceId === req.viewer?.deviceId) }));
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify({ ...data, activeUsers, adminIp }));
@@ -1746,7 +1639,7 @@ const backendServer = http.createServer(async (req, res) => {
         const filter = parsedUrl.searchParams.get('filter') || 'all';
 
         const adminIp = cleanClientIp;
-        dataStore.getVisitorDevices({ search, limit, sortBy, filter, adminIp }).then(result => {
+        dataStore.getVisitorDevices({ adminDeviceId:req.viewer.deviceId, search, limit, sortBy, filter, adminIp }).then(result => {
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify({ ...result, adminIp }));
@@ -1816,6 +1709,10 @@ const backendServer = http.createServer(async (req, res) => {
             headers: { 'User-Agent': 'Valor Player' }
           })
         ]).then(results => {
+          const failures = results.filter(p => p.status !== 'online').map(p => p.name);
+          if (failures.length) alertEngine.evaluateCondition('third_party_failing', {
+            message: 'Unhealthy providers: ' + failures.join(', '), data: { failures }
+          });
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify({ timestamp: Date.now(), providers: results }));
@@ -1852,6 +1749,7 @@ const backendServer = http.createServer(async (req, res) => {
               res.end(JSON.stringify({ error: 'Missing sessionId' }));
               return;
             }
+            analyticsAndAdminManager.terminateSession(sessionId);
             const result = await dataStore.terminateSession(sessionId);
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
@@ -1877,6 +1775,7 @@ const backendServer = http.createServer(async (req, res) => {
               return;
             }
             const result = await dataStore.blockIp(ip, reason);
+            securityManager.syncBlockListFromDb();
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify(result));
@@ -1915,6 +1814,8 @@ const backendServer = http.createServer(async (req, res) => {
               return;
             }
             const webhook = await dataStore.createWebhook({ name, url, secret, events, enabled });
+            await outboundWebhookManager.loadEndpointsFromStore();
+            if (!outboundWebhookManager.endpoints.has(webhook.id)) throw new Error('Webhook was not saved');
             res.statusCode = 201;
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify({ success: true, webhook }));
@@ -1932,7 +1833,11 @@ const backendServer = http.createServer(async (req, res) => {
         const id = decodeURIComponent(pathname.replace('/api/admin/webhooks/', '').trim());
         getJsonBody(req).then(async (body) => {
           try {
-            const result = await dataStore.updateWebhook(id, body);
+            const current = (await dataStore.getWebhooks()).find(ep => ep.id === id);
+            if (!current) throw new Error('Unknown webhook');
+            await dataStore.updateWebhook(id, { ...current, ...body });
+            await outboundWebhookManager.loadEndpointsFromStore();
+            const result = { success: true, webhook: outboundWebhookManager.endpoints.get(id) };
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
             res.end(JSON.stringify(result));
@@ -1948,7 +1853,9 @@ const backendServer = http.createServer(async (req, res) => {
       // Admin Webhooks - Delete
       if (pathname.startsWith('/api/admin/webhooks/') && req.method === 'DELETE') {
         const id = decodeURIComponent(pathname.replace('/api/admin/webhooks/', '').trim());
-        dataStore.deleteWebhook(id).then(result => {
+        dataStore.deleteWebhook(id).then(async result => {
+          await outboundWebhookManager.loadEndpointsFromStore();
+          if (outboundWebhookManager.endpoints.has(id)) throw new Error('Webhook was not removed');
           res.statusCode = 200;
           res.setHeader('Content-Type', 'application/json');
           res.end(JSON.stringify(result));
@@ -2043,53 +1950,7 @@ const backendServer = http.createServer(async (req, res) => {
         return;
       }
       try {
-        let result = null;
-        if (dataStore && dataStore.deleteProfile) {
-          result = await dataStore.deleteProfile(userId);
-        } else {
-          let username = null;
-          let accountDeleted = false;
-          let remainingProfiles = [];
-
-          const prof = db.prepare('SELECT username FROM profiles WHERE userId = ?').get(userId);
-          if (prof && prof.username) {
-            username = prof.username;
-          } else {
-            const acc = db.prepare('SELECT username FROM accounts WHERE id = ?').get(userId);
-            if (acc) username = acc.username;
-          }
-
-          if (username) {
-            remainingProfiles = db.prepare('SELECT userId, name, username FROM profiles WHERE username = ? AND userId != ?').all(username, userId);
-            if (remainingProfiles.length === 0) {
-              accountDeleted = true;
-            }
-          } else {
-            accountDeleted = true;
-          }
-
-          db.prepare('DELETE FROM profiles WHERE userId = ?').run(userId);
-          db.prepare('DELETE FROM settings WHERE userId = ?').run(userId);
-          db.prepare('DELETE FROM history WHERE userId = ?').run(userId);
-          db.prepare('DELETE FROM bookmarks WHERE userId = ?').run(userId);
-
-          if (accountDeleted) {
-            if (username) {
-              db.prepare('DELETE FROM accounts WHERE username_lower = ? OR id = ?').run(username.toLowerCase(), userId);
-              try { db.prepare('DELETE FROM user_sessions WHERE username = ? OR user_id = ?').run(username, userId); } catch {}
-            } else {
-              db.prepare('DELETE FROM accounts WHERE id = ?').run(userId);
-            }
-          }
-
-          result = {
-            success: true,
-            accountDeleted,
-            remainingProfiles,
-            message: accountDeleted ? 'Profile and cloud account permanently deleted.' : 'Profile permanently deleted.'
-          };
-        }
-        
+        const result = await dataStore.deleteProfile(userId);
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json');
         res.end(JSON.stringify(result));
@@ -2175,6 +2036,10 @@ const backendServer = http.createServer(async (req, res) => {
         
         res.statusCode = 200;
         res.setHeader('Content-Type', 'application/json');
+        const key = crypto.randomUUID();
+        dataStore.devProfiles.set(key, {userId:profile.userId, profileName:profile.name, expiresAt:Date.now()+86400000});
+        res.appendHeader('Set-Cookie','valor_dev_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+        res.appendHeader('Set-Cookie', 'valor_dev_profile='+key+'; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400');
         res.end(JSON.stringify({ success: true, userId: profile.userId, name: profile.name }));
       } else {
         // Failure! Increment attempts
@@ -2541,10 +2406,10 @@ const backendServer = http.createServer(async (req, res) => {
         const episode = variables.episode || null;
         const bookmarksData = variables.bookmarks;
         
-        if (!userId || (!videoId && !tmdbId)) {
+        if (!userId || !videoId || !tmdbId) {
           res.statusCode = 400;
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ errors: [{ message: 'Missing userId, or both videoId and tmdbId' }] }));
+          res.end(JSON.stringify({ errors: [{ message: 'Missing userId, videoId, or tmdbId' }] }));
           return;
         }
         
@@ -2576,17 +2441,91 @@ const backendServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // Get Profile Data API (Combined Settings & History with Multi-Tier Cache)
+  // Get Profile Data API (Combined Settings & History)
   if (pathname === '/api/profile/data' && req.method === 'GET') {
-    const userId = parsedUrl.searchParams.get('userId') || 'local';
+    const userId = parsedUrl.searchParams.get('userId');
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
+    if (!userId) {
+      res.end(JSON.stringify({ error: 'Missing userId' }));
+      return;
+    }
 
     try {
-      const profileData = await dataStore.getProfileData(userId);
-      res.end(JSON.stringify(profileData));
+      // Fetch settings
+      const settingsQuery = db.prepare('SELECT settingsJson FROM settings WHERE userId = ?');
+      const settingsRow = settingsQuery.get(userId);
+      const settings = settingsRow ? JSON.parse(settingsRow.settingsJson) : {};
+
+      // Fetch history
+      const historyQuery = db.prepare('SELECT * FROM history WHERE userId = ?');
+      const historyRows = historyQuery.all(userId);
+
+      // Fetch bookmarks
+      const bookmarksQuery = db.prepare('SELECT * FROM bookmarks');
+      const bookmarksRows = bookmarksQuery.all();
+
+      // Combine history and bookmarks
+      const videos = historyRows.map(row => {
+        const videoBookmarks = bookmarksRows
+          .filter(bm => bm.videoId === row.videoId)
+          .map(bm => ({
+            id: bm.id,
+            time: bm.time,
+            endTime: bm.endTime !== null ? bm.endTime : undefined,
+            label: bm.label,
+            isIntro: bm.isIntro === 1,
+            isOutro: bm.isOutro === 1,
+            skipEnabled: bm.skipEnabled === 1,
+            title: bm.title,
+            description: bm.description,
+            category: bm.category,
+            thumbnail: bm.thumbnail,
+            favorite: bm.favorite === 1,
+            createdAt: bm.createdAt,
+            updatedAt: bm.updatedAt,
+            userName: bm.userName,
+            userTime: bm.userTime,
+            mediaName: bm.mediaName,
+            tmdbId: bm.tmdbId,
+            episode: bm.episode,
+            season: bm.season,
+            color: bm.color,
+            userId: bm.userId,
+            createdBy: bm.createdBy || 'manual'
+          }));
+
+        return {
+          id: row.videoId,
+          title: row.title,
+          url: row.url || '',
+          type: row.type || 'local',
+          fileName: row.fileName || '',
+          duration: row.duration,
+          currentTime: row.currentTime,
+          lastPlayedDate: row.lastPlayedDate,
+          totalTimeWatched: row.totalTimeWatched,
+          rating: row.rating,
+          timeToFinish: row.timeToFinish,
+          sessions: row.sessions ? JSON.parse(row.sessions) : [],
+          localFilePath: row.localFilePath,
+          playedDates: row.playedDates ? JSON.parse(row.playedDates) : [],
+          format: row.format || null,
+          streams: row.streams ? JSON.parse(row.streams) : [],
+          audioTracks: row.audioTracks ? JSON.parse(row.audioTracks) : [],
+          subtitleTracks: row.subtitleTracks ? JSON.parse(row.subtitleTracks) : [],
+          episode: row.episode,
+          season: row.season,
+          color: row.color,
+          tmdbId: row.tmdbId,
+          hasScrobbledTrakt: row.hasScrobbledTrakt === 1,
+          bookmarks: videoBookmarks
+        };
+      });
+
+      res.end(JSON.stringify({ settings, history: videos }));
     } catch (e) {
-      console.error('[Profile data GET error]', e.message);
+      console.error('[SQLite profile data GET error]', e.message);
       res.end(JSON.stringify({ settings: {}, history: [] }));
     }
     return;
@@ -2776,18 +2715,14 @@ const backendServer = http.createServer(async (req, res) => {
   if (pathname === '/api/settings') {
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
-    const queryUserId = parsedUrl.searchParams.get('userId');
+    const userId = parsedUrl.searchParams.get('userId');
     
     if (req.method === 'POST') {
       getJsonBody(req).then(data => {
-        const targetUserId = queryUserId || (data && data.userId);
-        if (targetUserId && targetUserId !== 'local') {
-          if (dataStore && dataStore.saveSettings) {
-            dataStore.saveSettings(targetUserId, data).catch(() => {});
-          }
+        if (userId && userId !== 'local') {
           try {
             const insert = db.prepare('INSERT OR REPLACE INTO settings (userId, settingsJson) VALUES (?, ?)');
-            insert.run(targetUserId, JSON.stringify(data));
+            insert.run(userId, JSON.stringify(data));
           } catch (e) {
             console.error('[SQLite settings POST error]', e.message);
           }
@@ -2798,23 +2733,11 @@ const backendServer = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ success: true }));
       });
     } else {
-      const userId = queryUserId;
       if (userId && userId !== 'local') {
         try {
           const query = db.prepare('SELECT settingsJson FROM settings WHERE userId = ?');
           const row = query.get(userId);
-          if (row && row.settingsJson) {
-            const parsed = JSON.parse(row.settingsJson);
-            if (!parsed.profileName) {
-              const p = db.prepare('SELECT name FROM profiles WHERE userId = ?').get(userId);
-              if (p && p.name) parsed.profileName = p.name;
-            }
-            if (!parsed.userId) parsed.userId = userId;
-            res.end(JSON.stringify(parsed));
-          } else {
-            const p = db.prepare('SELECT name FROM profiles WHERE userId = ?').get(userId);
-            res.end(JSON.stringify({ userId, profileName: p ? p.name : 'User', storageMode: 'file', experienceMode: 'cloud', isOnboarded: true }));
-          }
+          res.end(row ? row.settingsJson : JSON.stringify({}));
         } catch (e) {
           console.error('[SQLite settings GET error]', e.message);
           res.end(JSON.stringify({}));
@@ -2831,42 +2754,176 @@ const backendServer = http.createServer(async (req, res) => {
     return;
   }
 
-  // History API (Multi-Tier Cached via DataStore)
+  // History API
   if (pathname === '/api/history') {
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
-    const queryUserId = parsedUrl.searchParams.get('userId');
+    const userId = parsedUrl.searchParams.get('userId');
 
     if (req.method === 'POST') {
-      getJsonBody(req).then(async data => {
-        try {
-          let targetUserId = queryUserId || (data && data.userId) || 'local';
-          let historyList = [];
-          if (Array.isArray(data)) {
-            historyList = data;
-          } else if (data && typeof data === 'object') {
-            if (Array.isArray(data.history)) {
-              historyList = data.history;
-            } else if (Array.isArray(data.videos)) {
-              historyList = data.videos;
+      getJsonBody(req).then(data => {
+        if (userId && userId !== 'local') {
+          try {
+            // Delete existing history & bookmarks for this user first to match full sync behavior
+            const deleteHistory = db.prepare('DELETE FROM history WHERE userId = ?');
+            deleteHistory.run(userId);
+            const deleteBookmarks = db.prepare('DELETE FROM bookmarks WHERE userId = ?');
+            deleteBookmarks.run(userId);
+
+            const insertHistory = db.prepare(`
+              INSERT OR REPLACE INTO history
+              (userId, videoId, title, url, type, fileName, duration, currentTime, lastPlayedDate, totalTimeWatched, rating, timeToFinish, sessions, localFilePath, playedDates, format, streams, audioTracks, subtitleTracks, episode, season, color, tmdbId, hasScrobbledTrakt)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `);
+            const insertBookmark = db.prepare(`
+              INSERT OR REPLACE INTO bookmarks
+              (userId, videoId, id, time, endTime, label, isIntro, isOutro, skipEnabled, title, description, category, startTime, thumbnail, favorite, createdAt, updatedAt, episode, season, color)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'), ?, ?, ?)
+            `);
+
+            if (Array.isArray(data)) {
+              db.exec('BEGIN TRANSACTION;');
+              try {
+                for (const video of data) {
+                  insertHistory.run(
+                    userId,
+                    video.id,
+                    video.title || 'Untitled Video',
+                    video.url || '',
+                    video.type || 'local',
+                    video.fileName || '',
+                    video.duration || null,
+                    video.currentTime || null,
+                    video.lastPlayedDate || null,
+                    video.totalTimeWatched || null,
+                    video.rating || null,
+                    video.timeToFinish || null,
+                    video.sessions ? JSON.stringify(video.sessions) : null,
+                    video.localFilePath || null,
+                    video.playedDates ? JSON.stringify(video.playedDates) : null,
+                    video.format || null,
+                    video.streams ? JSON.stringify(video.streams) : null,
+                    video.audioTracks ? JSON.stringify(video.audioTracks) : null,
+                    video.subtitleTracks ? JSON.stringify(video.subtitleTracks) : null,
+                    video.episode !== undefined && video.episode !== null ? video.episode : null,
+                    video.season !== undefined && video.season !== null ? video.season : null,
+                    video.color || null,
+                    video.tmdbId !== undefined && video.tmdbId !== null ? video.tmdbId : null,
+                    video.hasScrobbledTrakt ? 1 : 0
+                  );
+
+                  if (video.bookmarks && Array.isArray(video.bookmarks)) {
+                    for (const bm of video.bookmarks) {
+                      insertBookmark.run(
+                        userId,
+                        video.id,
+                        bm.id,
+                        bm.time,
+                        bm.endTime !== undefined ? bm.endTime : null,
+                        bm.label || '',
+                        bm.isIntro ? 1 : 0,
+                        bm.isOutro ? 1 : 0,
+                        bm.skipEnabled ? 1 : 0,
+                        bm.title || null,
+                        bm.description || null,
+                        bm.category || null,
+                        bm.startTime || null,
+                        bm.thumbnail || null,
+                        bm.favorite ? 1 : 0,
+                        bm.episode || null,
+                        bm.season || null,
+                        bm.color || null
+                      );
+                    }
+                  }
+                }
+                db.exec('COMMIT;');
+              } catch (e) {
+                db.exec('ROLLBACK;');
+                throw e;
+              }
             }
+          } catch (e) {
+            console.error('[SQLite history POST error]', e.message);
           }
-          if (Array.isArray(historyList)) {
-            await dataStore.saveHistory(targetUserId, historyList);
-          }
-        } catch (e) {
-          console.error('[History POST error]', e.message);
+        } else {
+          const historyFile = path.join(dataDir, 'history.json');
+          fs.writeFileSync(historyFile, JSON.stringify(data, null, 2));
         }
         res.end(JSON.stringify({ success: true }));
       });
     } else {
-      const userId = queryUserId || 'local';
-      try {
-        const profileData = await dataStore.getProfileData(userId);
-        res.end(JSON.stringify(profileData.history || []));
-      } catch (e) {
-        console.error('[History GET error]', e.message);
-        res.end(JSON.stringify([]));
+      if (userId && userId !== 'local') {
+        try {
+          const historyQuery = db.prepare('SELECT * FROM history WHERE userId = ?');
+          const historyRows = historyQuery.all(userId);
+
+          const bookmarksQuery = db.prepare('SELECT * FROM bookmarks WHERE userId = ?');
+          const bookmarksRows = bookmarksQuery.all(userId);
+
+          const videos = historyRows.map(row => {
+            const videoBookmarks = bookmarksRows
+              .filter(bm => bm.videoId === row.videoId)
+              .map(bm => ({
+                id: bm.id,
+                time: bm.time,
+                endTime: bm.endTime !== null ? bm.endTime : undefined,
+                label: bm.label,
+                isIntro: bm.isIntro === 1,
+                isOutro: bm.isOutro === 1,
+                skipEnabled: bm.skipEnabled === 1,
+                title: bm.title,
+                description: bm.description,
+                category: bm.category,
+                startTime: bm.startTime,
+                thumbnail: bm.thumbnail,
+                favorite: bm.favorite === 1,
+                createdAt: bm.createdAt,
+                updatedAt: bm.updatedAt,
+                episode: bm.episode,
+                season: bm.season,
+                color: bm.color
+              }));
+
+            return {
+              id: row.videoId,
+              title: row.title,
+              url: row.url || '',
+              type: row.type || 'local',
+              fileName: row.fileName || '',
+              duration: row.duration,
+              currentTime: row.currentTime,
+              lastPlayedDate: row.lastPlayedDate,
+              totalTimeWatched: row.totalTimeWatched,
+              rating: row.rating,
+              timeToFinish: row.timeToFinish,
+              sessions: row.sessions ? JSON.parse(row.sessions) : [],
+              localFilePath: row.localFilePath,
+              playedDates: row.playedDates ? JSON.parse(row.playedDates) : [],
+              format: row.format || null,
+              streams: row.streams ? JSON.parse(row.streams) : [],
+              audioTracks: row.audioTracks ? JSON.parse(row.audioTracks) : [],
+              subtitleTracks: row.subtitleTracks ? JSON.parse(row.subtitleTracks) : [],
+              episode: row.episode,
+              season: row.season,
+              color: row.color,
+              tmdbId: row.tmdbId,
+              hasScrobbledTrakt: row.hasScrobbledTrakt === 1,
+              bookmarks: videoBookmarks
+            };
+          });
+          res.end(JSON.stringify(videos));
+        } catch (e) {
+          console.error('[SQLite history GET error]', e.message);
+          res.end(JSON.stringify([]));
+        }
+      } else {
+        const historyFile = path.join(dataDir, 'history.json');
+        if (fs.existsSync(historyFile)) {
+          res.end(fs.readFileSync(historyFile));
+        } else {
+          res.end(JSON.stringify([]));
+        }
       }
     }
     return;
@@ -3114,7 +3171,7 @@ const backendServer = http.createServer(async (req, res) => {
       }
     }
 
-    if (!videoPath || !isSafeMediaPath(videoPath) || !fs.existsSync(videoPath)) {
+    if (!videoPath || !fs.existsSync(videoPath)) {
       res.statusCode = 404;
       res.end('File not found');
       return;
@@ -3230,118 +3287,23 @@ async function start() {
   
   if (!backendOnly) {
     try {
-      if (isProd && fs.existsSync(path.join(appDir, 'dist'))) {
-        const distDir = path.join(appDir, 'dist');
-        const MIME_TYPES = {
-          '.html': 'text/html; charset=utf-8',
-          '.js': 'application/javascript; charset=utf-8',
-          '.mjs': 'application/javascript; charset=utf-8',
-          '.css': 'text/css; charset=utf-8',
-          '.json': 'application/json; charset=utf-8',
-          '.svg': 'image/svg+xml',
-          '.png': 'image/png',
-          '.ico': 'image/x-icon',
-          '.wasm': 'application/wasm',
-          '.woff2': 'font/woff2',
-          '.yaml': 'text/yaml'
-        };
-
-        const staticServer = http.createServer((req, res) => {
-          telemetryMiddleware(req, res);
-          if (res.writableEnded) return;
-
-          setCorsHeaders(req, res);
-          setSecurityHeaders(res, req);
-
-          if (req.method === 'OPTIONS') {
-            res.statusCode = 204;
-            res.end();
-            return;
-          }
-
-          const parsedUrl = new URL(req.url, `http://localhost:${PORT_SERVICE}`);
-          const pathname = parsedUrl.pathname;
-
-          if (pathname === '/api/play') {
-            const file = parsedUrl.searchParams.get('file');
-            if (file) {
-              pendingPlayFile = file;
-            }
-            res.statusCode = 200;
-            res.end('OK');
-            return;
-          }
-
-          // Proxy backend API and auth requests to backend server
-          if (pathname.startsWith('/api') || pathname.startsWith('/auth') || pathname.startsWith('/admin')) {
-            const proxyReq = http.request(
-              {
-                hostname: '127.0.0.1',
-                port: PORT_BACKEND,
-                path: req.url,
-                method: req.method,
-                headers: req.headers
-              },
-              (proxyRes) => {
-                res.writeHead(proxyRes.statusCode, proxyRes.headers);
-                proxyRes.pipe(res);
-              }
-            );
-            proxyReq.on('error', () => {
-              if (!res.headersSent) {
-                res.statusCode = 502;
-                res.end(JSON.stringify({ error: 'Backend unreachable' }));
-              }
-            });
-            req.pipe(proxyReq);
-            return;
-          }
-
-          let safePath = path.normalize(pathname).replace(/^(\.\.[\/\\])+/, '');
-          if (safePath === '/' || safePath === '\\') safePath = '/index.html';
-          let filePath = path.join(distDir, safePath);
-
-          if (!filePath.startsWith(distDir)) {
-            filePath = path.join(distDir, 'index.html');
-          }
-
-          if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
-            filePath = path.join(distDir, 'index.html');
-          }
-
-          const ext = path.extname(filePath).toLowerCase();
-          const mime = MIME_TYPES[ext] || 'application/octet-stream';
-
-          if (safePath.startsWith('/assets/')) {
-            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-          } else {
-            res.setHeader('Cache-Control', 'no-cache');
-          }
-
-          res.setHeader('Content-Type', mime);
-          fs.createReadStream(filePath).pipe(res);
-        });
-
-        await new Promise((resolve, reject) => {
-          staticServer.on('error', reject);
-          staticServer.listen({ port: PORT_SERVICE, host: HOST }, resolve);
-        });
-
-        viteServer = staticServer;
-        success = true;
-        const displayUrl = PORT_SERVICE === 80 ? `http://${HOST}` : `http://${HOST}:${PORT_SERVICE}`;
-        console.log(`[Server] Valor production server (static) is running on ${displayUrl}`);
-      } else {
-        viteServer = await createViteServer({
+      const sslConfig = getOrCreateSslCert();
+      viteServer = await createViteServer({
         mode: 'development',
         plugins: [
           {
             name: 'prevent-504-outdated-deps',
             configureServer(server) {
               server.middlewares.use((req, res, next) => {
+                if (req.headers.accept?.includes('text/html') && !req.url?.startsWith('/api/')) {
+                  return telemetryMiddleware(req, res, next);
+                }
+                next();
+              });
+              server.middlewares.use((req, res, next) => {
                 if (req.url && req.url.startsWith('/node_modules/.vite/deps/')) {
                   try {
-                    const parsedUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+                    const parsedUrl = new URL(req.url, `https://${req.headers.host || 'localhost'}`);
                     if (parsedUrl.searchParams.has('v')) {
                       parsedUrl.searchParams.delete('v');
                       req.url = parsedUrl.pathname + (parsedUrl.search ? parsedUrl.search : '');
@@ -3358,80 +3320,41 @@ async function start() {
           port: PORT_SERVICE,
           strictPort: true,
           host: HOST,
+          https: sslConfig || true,
           allowedHosts: true,
           open: false,
           headers: {
             'Cache-Control': 'no-cache',
-          },
-          proxy: {
-            '/api': {
-              target: `http://127.0.0.1:${PORT_BACKEND}`,
-              changeOrigin: true,
-            },
-            '/auth': {
-              target: `http://127.0.0.1:${PORT_BACKEND}`,
-              changeOrigin: true,
-            },
-            '/admin/stream': {
-              target: `http://127.0.0.1:${PORT_BACKEND}`,
-              changeOrigin: true,
-            }
           }
         },
       });
-      viteServer.middlewares.use(telemetryMiddleware);
-      viteServer.middlewares.use((req, res, next) => {
-        const u = req.url || '';
-        if (u.startsWith('/auth/') || u.startsWith('/api/') || u.startsWith('/admin/')) {
-          if (u.startsWith('/api/play')) {
-            try {
-              const portPart = PORT_SERVICE === 80 ? '' : `:${PORT_SERVICE}`;
-              const parsedUrl = new URL(req.url, `http://localhost${portPart}`);
-              const file = parsedUrl.searchParams.get('file');
-              if (file) {
-                console.log(`[Server] Active tab detected (via Service Server). Queueing file for playback: ${file}`);
-                pendingPlayFile = file;
-              }
-            } catch (e) {}
-            res.statusCode = 200;
-            res.end('OK');
-            return;
-          }
 
-          const proxyReq = http.request(
-            {
-              hostname: '127.0.0.1',
-              port: PORT_BACKEND,
-              path: req.url,
-              method: req.method,
-              headers: req.headers
-            },
-            (proxyRes) => {
-              res.writeHead(proxyRes.statusCode, proxyRes.headers);
-              proxyRes.pipe(res);
+      viteServer.middlewares.use((req, res, next) => {
+        if (req.url && req.url.startsWith('/api/play')) {
+          try {
+            const portPart = PORT_SERVICE === 443 ? '' : `:${PORT_SERVICE}`;
+            const parsedUrl = new URL(req.url, `https://localhost${portPart}`);
+            const file = parsedUrl.searchParams.get('file');
+            if (file) {
+              console.log(`[Server] Active tab detected (via Service Server). Queueing file for playback: ${file}`);
+              pendingPlayFile = file;
             }
-          );
-          proxyReq.on('error', () => {
-            if (!res.headersSent) {
-              res.statusCode = 502;
-              res.end(JSON.stringify({ error: 'Backend unreachable' }));
-            }
-          });
-          req.pipe(proxyReq);
+          } catch (e) {}
+          res.statusCode = 200;
+          res.end('OK');
           return;
         }
         next();
       });
-        await viteServer.listen();
-        success = true;
-        const displayUrl = PORT_SERVICE === 80 ? `http://${HOST}` : `http://${HOST}:${PORT_SERVICE}`;
-        console.log(`[Server] Valor service server (HTTP) is running on ${displayUrl}`);
-      }
+      await viteServer.listen();
+      success = true;
+      const displayUrl = PORT_SERVICE === 443 ? `https://${HOST}` : `https://${HOST}:${PORT_SERVICE}`;
+      console.log(`[Server] Valor service server (HTTPS) is running on ${displayUrl}`);
     } catch (err) {
       if (err.code === 'EADDRINUSE' || (err.message && err.message.includes('already in use'))) {
         console.warn(`[Server] Port ${PORT_SERVICE} is already in use.`);
         console.warn(`[Server] Valor is ALREADY running in the background (via launchd)!`);
-        const displayUrl = PORT_SERVICE === 80 ? 'http://localhost' : `http://localhost:${PORT_SERVICE}`;
+        const displayUrl = PORT_SERVICE === 443 ? 'https://localhost' : `https://localhost:${PORT_SERVICE}`;
         console.warn(`[Server] You do not need to run 'npm start'. The app is live at: ${displayUrl}`);
         process.exit(0);
       }
@@ -3446,7 +3369,7 @@ async function start() {
       if (err.code === 'EADDRINUSE') {
         console.warn(`[Server] Port ${PORT_BACKEND} is already in use.`);
         console.warn(`[Server] Valor is ALREADY running in the background (via launchd)!`);
-        const displayUrl = PORT_SERVICE === 80 ? 'http://localhost' : `http://localhost:${PORT_SERVICE}`;
+        const displayUrl = PORT_SERVICE === 443 ? 'https://localhost' : `https://localhost:${PORT_SERVICE}`;
         console.warn(`[Server] You do not need to run 'npm start'. The app is live at: ${displayUrl}`);
         process.exit(0);
       }
@@ -3466,7 +3389,7 @@ async function start() {
         }
 
         if (shouldOpen) {
-          const baseUrl = PORT_SERVICE === 80 ? 'http://localhost/' : `http://localhost:${PORT_SERVICE}/`;
+          const baseUrl = PORT_SERVICE === 443 ? 'https://localhost/' : `https://localhost:${PORT_SERVICE}/`;
           const openUrl = resolvedFilePath 
             ? `${baseUrl}?file=${encodeURIComponent(resolvedFilePath)}`
             : baseUrl;
@@ -3484,21 +3407,9 @@ async function start() {
       }
 
       startShutdownChecker(viteServer);
-      autoUpdater.start();
     });
   }
 }
-
-const gracefulShutdown = () => {
-  try { autoUpdater?.stop(); } catch {}
-  try { remoteSessionManager?.destroyAll(); } catch {}
-  try { sessionMediaManager?.destroyAll(); } catch {}
-  try { if (db && typeof db.close === 'function') db.close(); } catch {}
-  try { if (backendServer) backendServer.close(); } catch {}
-  process.exit(0);
-};
-process.on('SIGINT', gracefulShutdown);
-process.on('SIGTERM', gracefulShutdown);
 
 start().catch((err) => {
   console.error('[Server] Failed to start server:', err);

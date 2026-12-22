@@ -51,7 +51,7 @@ async function findAccountByUsernameLower(dataStore, usernameLower) {
   if (dataStore && dataStore.isPgConnected && dataStore.pgPool) {
     try {
       const res = await dataStore.pgPool.query(
-        'SELECT id, profile_name, username, username_lower, password_hash, created_at FROM accounts WHERE username_lower = $1',
+        'SELECT id, profile_name, username, username_lower, password_hash, created_at FROM player_accounts WHERE username_lower = $1',
         [usernameLower]
       );
       if (res.rows.length > 0) return res.rows[0];
@@ -64,7 +64,7 @@ async function findAccountByUsernameLower(dataStore, usernameLower) {
   if (dataStore && dataStore.sqliteDb) {
     try {
       const acc = dataStore.sqliteDb.prepare(
-        'SELECT id, profile_name, username, username_lower, password_hash, created_at FROM accounts WHERE username_lower = ?'
+        'SELECT id, profile_name, username, username_lower, password_hash, created_at FROM player_accounts WHERE username_lower = ?'
       ).get(usernameLower);
       if (acc) return acc;
     } catch (err) {
@@ -81,7 +81,7 @@ async function findAccountByIdOrUsername(dataStore, { userId, usernameLower }) {
     if (dataStore && dataStore.isPgConnected && dataStore.pgPool) {
       try {
         const res = await dataStore.pgPool.query(
-          'SELECT id, profile_name, username, username_lower, password_hash, created_at FROM accounts WHERE id = $1',
+          'SELECT id, profile_name, username, username_lower, password_hash, created_at FROM player_accounts WHERE id = $1',
           [userId]
         );
         if (res.rows.length > 0) return res.rows[0];
@@ -90,7 +90,7 @@ async function findAccountByIdOrUsername(dataStore, { userId, usernameLower }) {
     if (dataStore && dataStore.sqliteDb) {
       try {
         const acc = dataStore.sqliteDb.prepare(
-          'SELECT id, profile_name, username, username_lower, password_hash, created_at FROM accounts WHERE id = ?'
+          'SELECT id, profile_name, username, username_lower, password_hash, created_at FROM player_accounts WHERE id = ?'
         ).get(userId);
         if (acc) return acc;
       } catch (err) {}
@@ -112,7 +112,7 @@ async function createAccountRecord(dataStore, { id, profileName, username, usern
   if (dataStore && dataStore.isPgConnected && dataStore.pgPool) {
     try {
       await dataStore.pgPool.query(
-        `INSERT INTO accounts (id, profile_name, username, username_lower, password_hash, created_at)
+        `INSERT INTO player_accounts (id, profile_name, username, username_lower, password_hash, created_at)
          VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)`,
         [id, profileName, username, usernameLower, passwordHash]
       );
@@ -127,14 +127,14 @@ async function createAccountRecord(dataStore, { id, profileName, username, usern
   if (dataStore && dataStore.sqliteDb) {
     try {
       try {
-        const info = dataStore.sqliteDb.prepare("PRAGMA table_info(accounts)").all();
+        const info = dataStore.sqliteDb.prepare("PRAGMA table_info(player_accounts)").all();
         if (!info.some(c => c.name.toLowerCase() === 'created_at')) {
-          dataStore.sqliteDb.exec("ALTER TABLE accounts ADD COLUMN created_at TEXT DEFAULT (datetime('now'));");
+          dataStore.sqliteDb.exec("ALTER TABLE player_accounts ADD COLUMN created_at TEXT DEFAULT (datetime('now'));");
         }
       } catch {}
 
       dataStore.sqliteDb.prepare(
-        `INSERT INTO accounts (id, profile_name, username, username_lower, password_hash, created_at)
+        `INSERT INTO player_accounts (id, profile_name, username, username_lower, password_hash, created_at)
          VALUES (?, ?, ?, ?, ?, datetime('now'))`
       ).run(id, profileName, username, usernameLower, passwordHash);
       created = true;
@@ -224,6 +224,7 @@ async function storeSession(dataStore, sessionId, user, ttlSeconds = 86400) {
     });
   }
 
+  dataStore.devProfiles?.set(sessionId,{...sessionData,expiresAt:Date.now()+ttlSeconds*1000});
   return sessionData;
 }
 
@@ -252,6 +253,7 @@ async function getSession(dataStore, sessionId) {
 
 async function removeSession(dataStore, sessionId) {
   if (!sessionId) return;
+  dataStore.devProfiles?.delete(sessionId);
   const redis = (dataStore && dataStore.isRedisConnected && dataStore.redis) ? dataStore.redis : null;
   if (redis) {
     try {
@@ -285,13 +287,15 @@ export async function handleAuthRoutes(req, res, pathname, parsedUrl, cleanClien
   };
 
   const setSessionCookie = (sessionId) => {
-    const cookie = `valor_session=${sessionId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${isSecure ? '; Secure' : ''}`;
-    res.setHeader('Set-Cookie', cookie);
+    const cookie = `valor_dev_session=${sessionId}; Path=/; HttpOnly; SameSite=Lax; Max-Age=86400${isSecure ? '; Secure' : ''}`;
+    res.appendHeader('Set-Cookie','valor_dev_profile=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+    res.appendHeader('Set-Cookie', cookie);
   };
 
   const clearSessionCookie = () => {
-    const cookie = `valor_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${isSecure ? '; Secure' : ''}`;
-    res.setHeader('Set-Cookie', cookie);
+    const cookie = `valor_dev_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT${isSecure ? '; Secure' : ''}`;
+    res.appendHeader('Set-Cookie','valor_dev_profile=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0');
+    res.appendHeader('Set-Cookie', cookie);
   };
 
   // --------------------------------------------------------------------------
@@ -465,7 +469,7 @@ export async function handleAuthRoutes(req, res, pathname, parsedUrl, cleanClien
   // --------------------------------------------------------------------------
   if (route === '/auth/logout' && req.method === 'POST') {
     const cookies = parseCookies(req);
-    const sessionId = cookies['valor_session'];
+    const sessionId = cookies['valor_dev_session'];
     if (sessionId) {
       await removeSession(dataStore, sessionId);
     }
@@ -478,12 +482,13 @@ export async function handleAuthRoutes(req, res, pathname, parsedUrl, cleanClien
   // --------------------------------------------------------------------------
   if (route === '/auth/me' && req.method === 'GET') {
     const cookies = parseCookies(req);
-    const sessionId = cookies['valor_session'];
+    const sessionId = cookies['valor_dev_session'];
     if (!sessionId) {
       return sendJson(401, { authenticated: false });
     }
 
     const session = await getSession(dataStore, sessionId);
+    if (session) dataStore.devProfiles?.set(sessionId,{...session,expiresAt:Date.parse(session.createdAt)+86400000});
     if (!session) {
       clearSessionCookie();
       return sendJson(401, { authenticated: false });

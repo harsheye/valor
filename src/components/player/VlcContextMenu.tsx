@@ -795,54 +795,6 @@ export const VlcContextMenu: React.FC<VlcContextMenuProps> = ({
             }
           ]
         },
-        { id: 'vid-div-1', isDivider: true, label: '' },
-        {
-          id: 'hdr-tonemapping',
-          label: <span><u>H</u>DR Tone Mapping</span>,
-          icon: <Sparkles size={12} color="#000" />,
-          children: [
-            {
-              id: 'hdr-off',
-              label: 'Off',
-              isRadio: true,
-              closeOnClick: false,
-              checked: !toneMappingMode || toneMappingMode === 'off',
-              onClick: () => {
-                onSetToneMappingMode?.('off');
-              }
-            },
-            {
-              id: 'hdr-aces',
-              label: 'ACES Filmic',
-              isRadio: true,
-              closeOnClick: false,
-              checked: toneMappingMode === 'aces',
-              onClick: () => {
-                onSetToneMappingMode?.('aces');
-              }
-            },
-            {
-              id: 'hdr-vibrant',
-              label: 'Vibrant',
-              isRadio: true,
-              closeOnClick: false,
-              checked: toneMappingMode === 'vibrant',
-              onClick: () => {
-                onSetToneMappingMode?.('vibrant');
-              }
-            },
-            {
-              id: 'hdr-reinhard',
-              label: 'Reinhard',
-              isRadio: true,
-              closeOnClick: false,
-              checked: toneMappingMode === 'reinhard',
-              onClick: () => {
-                onSetToneMappingMode?.('reinhard');
-              }
-            }
-          ]
-        }
       ]
     },
     {
@@ -894,14 +846,6 @@ export const VlcContextMenu: React.FC<VlcContextMenuProps> = ({
           id: 'speed',
           label: <span><u>S</u>peed</span>,
           children: [
-            {
-              id: 'spd-20',
-              label: '2.0x (Double)',
-              isRadio: true,
-              closeOnClick: false,
-              checked: playbackRate === 2.0,
-              onClick: () => onSetPlaybackRate(2.0)
-            },
             {
               id: 'spd-15',
               label: '1.5x (Fast)',
