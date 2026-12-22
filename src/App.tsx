@@ -52,7 +52,7 @@ import './App.css';
 import { ffmpegService } from './services/ffmpeg';
 import { LocalVideoPlayer } from './components/LocalVideoPlayer';
 import { RemoteVideoPlayer } from './components/RemoteVideoPlayer';
-import { OnlineSearchTab } from './components/OnlineSearchTab';
+import { Following } from './components/streaming/Following';
 import { OnlineEmbedPlayer } from './components/OnlineEmbedPlayer';
 import { OnlineDetailsPage } from './components/OnlineDetailsPage';
 import { EmbedPlayerPage } from './pages/EmbedPlayerPage';
@@ -305,7 +305,7 @@ const defaultSettings = {
   defaultSub: 'ENG',
   historyLimit: 10 as number | 'Infinite',
   historySaveInterval: 5 as number,
-  theme: 'dark' as 'dark' | 'black-and-white' | 'light' | 'garden' | 'black' | 'luxury' | 'dim' | 'abyss' | 'aqua' | 'valentine',
+  theme: 'dark' as 'dark' | 'black-ops' | 'black-and-white' | 'light' | 'garden' | 'black' | 'luxury' | 'dim' | 'abyss' | 'aqua' | 'valentine',
   hideUIOverlays: false,
   hideVideoName: false,
   uiHideTimeout: 1.5,
@@ -749,10 +749,10 @@ function App() {
     if (detId && detType) {
       setSelectedDetailsMedia({
         id: detId,
-        tmdbId: detTmdbId || undefined,
+        tmdbId: Number(detTmdbId) || undefined,
         type: detType as any,
         title: detTitle || '',
-        poster_path: detPoster || '',
+        posterPath: detPoster || '',
         backdrop_path: ''
       } as any);
       setActiveTab('online');
@@ -3081,7 +3081,8 @@ function App() {
 
 
 
-  const isSidebarCollapsed = !!selectedActor || !!selectedDetailsMedia;
+  const actorProfile = localStorage.getItem('valor_active_user_id') || settings.userId || 'local';
+  const isSidebarCollapsed = activeTab !== 'online' && (!!selectedActor || !!selectedDetailsMedia);
 
   return (
     <div className={`app-layout ${settings.disableAnimations ? 'no-animations' : ''} ${activeTab === 'settings' ? 'settings-active' : ''} ${isSidebarCollapsed ? 'sidebar-collapsed' : ''}`}>
@@ -3103,12 +3104,24 @@ function App() {
       {/* Main Content Area */}
       <div className="main-layout-wrapper">
         {/* Main Content Pane */}
+        <Following key={actorProfile} profile={actorProfile} apiKey={settings.tmdbApiKey}>
         <main className="main-content full-width-details animate-fade-in">
+              {activeTab === 'online' && (
+                <OnlineStreamPage videos={videos} onPlayVideo={handlePlayVideo}
+                    onStream={url => void processRemoteUrl(url)}
+                    onSelectActor={handleOpenActorDetails}
+                  onSelectMedia={handleOpenMediaDetails}
+                  tmdbApiKey={settings.tmdbApiKey}
+                  traktAccessToken={settings.traktAccessToken}
+                />
+              )}
           {selectedActor ? (
             <ActorDetailsPage
               actorId={selectedActor.id}
               actorName={selectedActor.name}
-              onClose={handleCloseDetails}
+              key={selectedActor.id}
+                onBack={detailsHistory.length > 1 ? handleCloseDetails : undefined}
+                onClose={() => { setSelectedActor(null); setSelectedDetailsMedia(null); }}
               onSelectMedia={(clickedMedia) => {
                 handleOpenMediaDetails(clickedMedia);
               }}
@@ -3116,9 +3129,11 @@ function App() {
               profilePath={selectedActor.profilePath}
             />
           ) : selectedDetailsMedia ? (
-            <OnlineDetailsPage
+            <OnlineDetailsPage videos={videos} setVideos={setVideos}
               video={selectedDetailsMedia}
-              onClose={handleCloseDetails}
+              key={selectedDetailsMedia.id}
+                onBack={detailsHistory.length > 1 ? handleCloseDetails : undefined}
+                onClose={() => { setSelectedActor(null); setSelectedDetailsMedia(null); }}
               onPlay={(selectedVideo, season, episode) => {
                 const match = videos.find(v => {
                   if (selectedVideo.type === 'online_movie') {
@@ -3194,14 +3209,6 @@ function App() {
                 />
               )}
 
-              {activeTab === 'online' && (
-                <OnlineStreamPage
-                  onSelectMedia={handleOpenMediaDetails}
-                  tmdbApiKey={settings.tmdbApiKey}
-                  traktAccessToken={settings.traktAccessToken}
-                />
-              )}
-
               {activeTab === 'settings' && (
                 <SettingsPage
                   settingsTab={settingsTab}
@@ -3237,6 +3244,7 @@ function App() {
             </>
           )}
         </main>
+        </Following>
       </div>
 
       {/* Mobile Bottom Navigation */}

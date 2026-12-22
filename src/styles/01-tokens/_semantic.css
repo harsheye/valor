@@ -197,6 +197,7 @@ html[data-theme="light"],
    OLED / BLACK AND WHITE THEME
    -------------------------------------------------------------------------- */
 html[data-theme="black-and-white"],
+html[data-theme="black-ops"],
 html[data-theme="oled"],
 [data-theme="black-and-white"],
 [data-theme="oled"] {
@@ -1020,4 +1021,14 @@ html[data-theme="valentine"],
   --shadow-xl:             0 16px 40px rgba(0, 0, 0, 0.12);
 
   color-scheme: light;
+}
+
+html:is([data-theme="black-ops"], [data-theme="oled"]) {
+  --accent: #e50914;
+  --accent-color: #e50914;
+  --accent-hover: #c11119;
+  --accent-glow: rgba(229, 9, 20, .3);
+  --player-accent: #e50914;
+  --play-btn-bg: #e50914;
+  --play-btn-text: white;
 }

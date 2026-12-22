@@ -164,6 +164,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                         onChange={(val) => handleDefaultLangChange('theme' as any, val)}
                         options={[
                           { value: 'dark', label: '🍿 Cinematic Dark (Default)' },
+                          { value: 'black-ops', label: 'Black-Ops OLED' },
                           { value: 'black-and-white', label: '🏁 Monochrome Noir' },
                           { value: 'light', label: '🧪 Custom Teal' },
                           { value: 'garden', label: '🏡 Cozy Garden' },

@@ -53,6 +53,8 @@ export interface VideoItem {
   bookmarks?: Bookmark[];
   tmdbId?: number;
   anilistId?: number;
+  imdbId?: string;
+  backdropUrl?: string;
   posterPath?: string;
   season?: number;
   episode?: number;

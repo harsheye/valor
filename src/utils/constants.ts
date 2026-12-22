@@ -80,3 +80,4 @@ export const ratingThresholdOptions = [
 
 export const TRAKT_CLIENT_ID = 'V4WfZovVxhKMc-KNyfTHgL_KtI84gJLnBHMss-qwu88';
 
+export const DEFAULT_TMDB_TOKEN = (import.meta.env.VITE_TMDB_BEARER_TOKEN || import.meta.env.VITE_TMDB_API_KEY || '') as string;
