@@ -1,3 +1,4 @@
+mod prefetch;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -9,6 +10,8 @@ use std::{
     time::Duration,
 };
 type Result<T> = std::result::Result<T, &'static str>;
+pub const ACCESS_DENIED: &str = "This link requires permission. Sign in to the provider or use a fresh link.";
+pub const LINK_GONE: &str = "The provider could not find this archive. Try a new link.";
 const BAD: &str = "Invalid or incomplete ZIP directory.";
 const RANGE: &str = "The server must support byte ranges and return a consistent archive.";
 const LAYOUT: &str = "This episode uses variable compression. Direct seeking is unavailable.";
@@ -44,13 +47,36 @@ pub struct Entry {
     method: u16,
     pub supported: bool,
 }
+// Some ZIP writers align the end of the file with zero padding. Only allow
+// a short zero suffix after the complete comment, never arbitrary trailing data.
+const MAX_PADDING: usize = 4096;
+
+fn directory_footer(tail: &[u8]) -> Result<usize> {
+    tail.windows(22)
+        .enumerate()
+        .rev()
+        .find_map(|(i, w)| {
+            if long(w, 0) != 0x06054b50 {
+                return None;
+            }
+            let padding = tail.get(i + 22 + word(w, 20) as usize..)?;
+            (padding.len() <= MAX_PADDING && padding.iter().all(|&b| b == 0)).then_some(i)
+        })
+        .ok_or(BAD)
+}
+
 impl Archive {
     fn fetch(&self, start: u64, n: u64) -> Result<Vec<u8>> {
+        self.fetch_metered(start, n, None)
+    }
+    fn fetch_metered(&self, start: u64, n: u64, meter: Option<&crate::transfer::Meter>) -> Result<Vec<u8>> {
         let end = start
             .checked_add(n)
             .filter(|&x| x <= self.len && n > 0 && n <= 8388608)
             .ok_or(BAD)?
             - 1;
+        let _permit = prefetch::Permit::acquire();
+        let _request = meter.map(crate::transfer::Meter::begin);
         let mut req = self
             .agent
             .get(&self.url)
@@ -69,31 +95,38 @@ impl Archive {
             return Err(RANGE);
         }
         let mut data = vec![0; n as usize];
-        r.body_mut()
-            .as_reader()
-            .read_exact(&mut data)
-            .map_err(|_| RANGE)?;
+        let mut reader = r.body_mut().as_reader();
+        let mut remaining = &mut data[..];
+        while !remaining.is_empty() {
+            let count = reader.read(remaining).map_err(|_| RANGE)?;
+            if count == 0 { return Err(RANGE); }
+            if let Some(meter) = meter { meter.record(count); }
+            remaining = &mut remaining[count..];
+        }
         #[cfg(test)]
         eprintln!("received {n}");
         Ok(data)
     }
     fn list(&mut self) -> Result<()> {
-        let n = self.len.min(65633);
+        let n = self.len.min(65633 + MAX_PADDING as u64);
         let tail = self.fetch(self.len - n, n)?;
-        let i = tail
-            .windows(22)
-            .enumerate()
-            .rev()
-            .find(|(i, w)| long(w, 0) == 0x06054b50 && i + 22 + word(w, 20) as usize == tail.len())
-            .ok_or(BAD)?
-            .0;
+        // Small directories and the ZIP64 record often fit in the suffix
+        // already fetched. Avoid another round trip for each of those ranges.
+        let read_directory = |offset: u64, len: u64| -> Result<std::borrow::Cow<'_, [u8]>> {
+            if let Some(start) = offset.checked_sub(self.len - n) {
+                let end = start.checked_add(len).filter(|&end| end <= n).ok_or(BAD)?;
+                return Ok(std::borrow::Cow::Borrowed(&tail[start as usize..end as usize]));
+            }
+            self.fetch(offset, len).map(std::borrow::Cow::Owned)
+        };
+        let i = directory_footer(&tail)?;
         let e = &tail[i..];
         if long(e, 4) != 0 {
             return Err("Multi-disk archives are unsupported.");
         }
         let (mut count, mut bytes, mut pos) = (word(e, 10) as u64, long(e, 12), long(e, 16));
         if i >= 20 && long(&tail, i - 20) == 0x07064b50 {
-            let z = self.fetch(wide(&tail, i - 12), 56)?;
+            let z = read_directory(wide(&tail, i - 12), 56)?;
             if long(&z, 0) != 0x06064b50 || wide(&z, 16) != 0 || long(&tail, i - 4) != 1 {
                 return Err(BAD);
             }
@@ -102,8 +135,8 @@ impl Archive {
         if count > 20000 {
             return Err(BAD);
         }
-        let cd = self.fetch(pos, bytes)?;
-        let mut s = cd.as_slice();
+        let cd = read_directory(pos, bytes)?;
+        let mut s = cd.as_ref();
         for _ in 0..count {
             let h = take(&mut s, 46)?;
             if long(h, 0) != 0x02014b50 || word(h, 34) != 0 {
@@ -219,6 +252,8 @@ pub fn probe_speed(url: &str) -> Result<(u32, u32)> {
         .timeout_global(Some(Duration::from_secs(5)))
         .build()
         .into();
+    let direct = pixeldrain_file(url);
+    let url = direct.as_deref().unwrap_or(url);
     let started = std::time::Instant::now();
     let mut resp = agent
         .get(url)
@@ -245,6 +280,23 @@ pub fn probe_speed(url: &str) -> Result<(u32, u32)> {
     let elapsed_s = dl_start.elapsed().as_secs_f64().max(0.005);
     let kbps = ((total as f64 * 8.0) / 1000.0 / elapsed_s) as u32;
     Ok((kbps.max(1), latency_ms))
+}
+
+/// Only single-file share pages have a corresponding direct file endpoint.
+pub(crate) fn pixeldrain_file(input: &str) -> Option<String> {
+    let url = url::Url::parse(input).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !matches!(url.host_str(), Some("pixeldrain.com" | "www.pixeldrain.com"))
+        || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
+    {
+        return None;
+    }
+    let id = url.path().strip_prefix("/u/")?;
+    let id = id.strip_suffix('/').unwrap_or(id);
+    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(format!("https://pixeldrain.com/api/file/{id}"))
 }
 
 pub fn detect(input: String) -> Result<Source> {
@@ -283,6 +335,7 @@ pub fn detect(input: String) -> Result<Source> {
     Ok(Source::List(combined))
 }
 fn single(input: String) -> Result<Source> {
+    let input = pixeldrain_file(&input).unwrap_or(input);
     let Ok(mut u) = url::Url::parse(&input) else {
         return Ok(Source::Direct(input));
     };
@@ -337,9 +390,8 @@ fn single(input: String) -> Result<Source> {
     {
         Ok(r) => r,
         Err(_) if !known => return Ok(Source::Direct(input)),
-        Err(ureq::Error::StatusCode(401 | 403)) => {
-            return Err("Access denied. Sign in or obtain a fresh ZIP link.")
-        }
+        Err(ureq::Error::StatusCode(401 | 403)) => return Err(ACCESS_DENIED),
+        Err(ureq::Error::StatusCode(404 | 410)) => return Err(LINK_GONE),
         Err(_) => return Err(RANGE),
     };
     if !known {
@@ -376,11 +428,24 @@ fn single(input: String) -> Result<Source> {
     }))
 }
 const PAGE: u64 = 2 * 1024 * 1024;
-const MAX_PAGES: usize = 96;
+// Reserve a quarter of the RAM budget for compressed-container pages.
+// Leave at least 1 MiB per direction for mpv's packet queues.
+pub(crate) fn ram_budget(config: NetworkCache) -> (usize, i32, i32) {
+    let (ahead, back) = config.ram_split();
+    let pages = ((ahead + back) / 8).max(2);
+    let forward = ((pages * config.normalized().ram_forward_pct + 50) / 100)
+        .clamp((pages - (back - 1) / 2).max(0), pages.min((ahead - 1) / 2));
+    (pages as usize, ahead - forward * 2, back - (pages - forward) * 2)
+}
+
 type Page = Arc<std::sync::OnceLock<Result<Vec<u8>>>>;
 use valor_core::settings::NetworkCache;
 
 struct Media {
+    prefetch: prefetch::Prefetch,
+    config: parking_lot::Mutex<NetworkCache>,
+    near_skip: AtomicBool,
+    meter: crate::transfer::Meter,
     cache: parking_lot::Mutex<std::collections::VecDeque<(u64, Page)>>,
     disk: parking_lot::Mutex<Option<crate::disk_cache::PageCache>>,
     active_pos: std::sync::atomic::AtomicU64,
@@ -402,70 +467,99 @@ impl Media {
         )
     }
 
+    fn update_cache(&self, config: NetworkCache) {
+        let mut current = self.config.lock();
+        if *current == config { return; }
+        let enable = !current.disk_enabled && config.disk_enabled;
+        *current = config;
+        drop(current);
+        let focus = self.active_pos.load(Ordering::Relaxed);
+        self.trim_ram(&mut self.cache.lock(), config, focus, 0);
+        let mut disk = self.disk.lock();
+        if !config.disk_enabled {
+            self.prefetch.offsets.lock().clear();
+            disk.take();
+        } else if let Some(cache) = disk.as_mut() {
+            cache.set_config(config, self.disk_focus());
+        } else if enable {
+            *disk = crate::disk_cache::PageCache::open(
+                &Self::disk_identity(&self.archive, &self.e), self.e.size,
+                self.archive.tag.as_deref().unwrap_or(""), PAGE, config,
+            );
+        }
+    }
+
+    fn trim_ram(&self, cache: &mut std::collections::VecDeque<(u64, Page)>,
+                config: NetworkCache, focus: u64, incoming: usize) {
+        let limit = ram_budget(config).0;
+        let pct = config.normalized().ram_forward_pct as u64;
+        while cache.len() + incoming > limit {
+            let victim = cache.iter().enumerate().max_by_key(|(_, (pos, _))| {
+                pos.abs_diff(focus).saturating_mul(if *pos >= focus { 100 - pct } else { pct })
+            }).unwrap().0;
+            cache.remove(victim);
+        }
+    }
+
     // Share in-flight reads across demuxer probes, seeks and playback.
     // Evict the page farthest from the active playhead instead of FIFO so
     // distant probes/prefetches never punch holes near the current position.
     fn page(&self, base: u64) -> Result<Page> {
         let focus = self.active_pos.load(Ordering::Relaxed);
-        let page = {
-            let mut cache = self.cache.lock();
-            if let Some((_, p)) = cache.iter().find(|(b, _)| *b == base) {
-                p.clone()
-            } else {
-                let p = Page::default();
-                if cache.len() >= MAX_PAGES {
-                    if let Some((drop_idx, _)) = cache
-                        .iter()
-                        .enumerate()
-                        .max_by_key(|(_, (b, _))| b.abs_diff(focus))
-                    {
-                        cache.remove(drop_idx);
-                    }
-                }
-                cache.push_back((base, p.clone()));
-                p
-            }
-        };
-        let result = page.get_or_init(|| {
-            if let Some(cached) = self.disk.lock().as_mut().and_then(|d| d.read(base)) {
-                return Ok(cached);
-            }
-            let n = PAGE.min(self.e.size - base);
-            let mut fetched = None;
-            for backoff_ms in [250u64, 750, 1500, 2500] {
-                match self.read(base, n) {
-                    Err(RANGE) => thread::sleep(Duration::from_millis(backoff_ms)),
-                    r => {
-                        fetched = Some(r);
-                        break;
-                    }
-                }
-            }
-            let fetched = fetched.unwrap_or_else(|| self.read(base, n));
-            if let Ok(ref data) = fetched {
-                if let Some(disk) = self.disk.lock().as_mut() {
-                    disk.write(base, data);
-                }
-            }
-            fetched
-        });
-        if let Err(e) = result {
-            self.cache.lock().retain(|(_, p)| !Arc::ptr_eq(p, &page));
-            return Err(*e);
+        if let Some((_, page)) = self.cache.lock().iter().find(|(b, _)| *b == base) {
+            return Ok(page.clone());
+        }
+        let page = self.fetch_page(base, false)?;
+        let config = *self.config.lock();
+        let mut cache = self.cache.lock();
+        if !cache.iter().any(|(b, _)| *b == base) {
+            self.trim_ram(&mut cache, config, focus, 1);
+            cache.push_back((base, page.clone()));
         }
         Ok(page)
     }
 
+    // Distant disk writes must not displace the active RAM window. A decoder
+    // arriving mid-fetch joins the same page and can retry a failed prefetch.
+    fn fetch_page(&self, base: u64, speculative: bool) -> Result<Page> {
+        for delay in [0, 250, 750, 1500, 2500] {
+            if delay > 0 {
+                thread::sleep(Duration::from_millis(delay));
+            }
+            let page = self.prefetch.pending.lock().entry(base).or_default().clone();
+            let result = page.get_or_init(|| {
+                if let Some(cached) = self.disk.lock().as_mut().and_then(|d| d.read(base)) {
+                    return Ok(cached);
+                }
+                let data = self.read(base, PAGE.min(self.e.size - base))?;
+                if let Some(disk) = self.disk.lock().as_mut() {
+                    disk.write(base, &data, self.disk_focus());
+                }
+                Ok(data)
+            });
+            let mut pending = self.prefetch.pending.lock();
+            if pending.get(&base).is_some_and(|p| Arc::ptr_eq(p, &page)) {
+                pending.remove(&base);
+            }
+            match result {
+                Ok(_) => return Ok(page),
+                Err(RANGE) if !speculative => continue,
+                Err(e) => return Err(*e),
+            }
+        }
+        Err(RANGE)
+    }
+
     fn read(&self, pos: u64, n: u64) -> Result<Vec<u8>> {
         if self.e.method == 0 {
-            return self.archive.fetch(self.start + pos, n);
+            return self.archive.fetch_metered(self.start + pos, n, Some(&self.meter));
         }
         // Only accept a regular sequence of byte-aligned stored DEFLATE blocks.
         let first = pos / BLOCK;
         let last = (pos + n - 1) / BLOCK;
         let from = first * (BLOCK + 5);
         let to = ((last + 1) * (BLOCK + 5)).min(self.e.packed);
-        let buf = self.archive.fetch(self.start + from, to - from)?;
+        let buf = self.archive.fetch_metered(self.start + from, to - from, Some(&self.meter))?;
         let mut raw = buf.as_slice();
         let mut data = Vec::with_capacity(n as usize);
         for j in first..=last {
@@ -510,6 +604,16 @@ fn merge_byte_pages(offsets: &[u64], page_size: u64, total_size: u64) -> Vec<(u6
 }
 
 impl Stream {
+    pub fn connections(&self, url: &str) -> Option<(usize, usize)> {
+        let current = self.playlist.current.try_lock()?;
+        url.ends_with(&current.0).then(|| (current.1.meter.active(), prefetch::CONNECTIONS))
+    }
+
+    pub fn transfer(&self, url: &str) -> Option<crate::TransferStats> {
+        let current = self.playlist.current.try_lock()?;
+        url.ends_with(&current.0).then(|| current.1.meter.stats())
+    }
+
     // Approximate byte-offset time spans for verified ZIP pages. Linear byte->time
     // scaling drifts from real PTS on VBR media, so do not mix these into mpv's
     // PTS-aligned seekbar ram_ranges. Merge contiguous byte ranges in integer math
@@ -526,17 +630,7 @@ impl Stream {
         if size == 0 {
             return vec![];
         }
-        let mut offsets: Vec<_> = media
-            .cache
-            .lock()
-            .iter()
-            .filter_map(|(base, p)| matches!(p.get(), Some(Ok(_))).then_some(*base))
-            .collect();
-        if let Some(disk) = media.disk.lock().as_ref() {
-            offsets.extend(disk.offsets());
-        }
-        offsets.sort_unstable();
-        offsets.dedup();
+        let offsets = media.prefetch.offsets.lock();
         let scale = duration / size as f64;
         merge_byte_pages(&offsets, PAGE, size)
             .into_iter()
@@ -545,11 +639,43 @@ impl Stream {
     }
 
     pub fn set_network_cache(&self, config: NetworkCache) {
-        *self.playlist.cache.lock() = config;
-        if let Some(current) = self.playlist.current.try_lock() {
-            if let Some(disk) = current.1.disk.lock().as_mut() {
-                disk.set_config(config);
+        let mut settings = self.playlist.cache.lock();
+        if *settings == config { return; }
+        *settings = config;
+        self.playlist.cache_changed.store(true, Ordering::Release);
+    }
+
+    pub fn update_playback(&self, url: &str, snapshot: &crate::PlayerSnapshot, until_skip: Option<f64>) {
+        use crate::PlaybackState;
+        let Some(current) = self.playlist.current.try_lock() else { return };
+        if !url.ends_with(&current.0) { return; }
+        let media = &current.1;
+        let duration = snapshot.duration_secs;
+        let ready = matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Paused)
+            && !snapshot.seek_in_progress && duration.is_finite() && duration > 1.
+            && snapshot.position_secs.is_finite();
+        let buffered = snapshot.ram_ranges.iter()
+            .filter(|(a, b)| *a <= snapshot.position_secs + 1. && *b > snapshot.position_secs)
+            .map(|(_, b)| *b - snapshot.position_secs)
+            .fold(0.0, f64::max);
+        media.near_skip.store(!ready || until_skip.is_some_and(|s| s <= buffered + 20.), Ordering::Relaxed);
+        *media.prefetch.window.lock() = ready.then(|| {
+            let rate = media.e.size as f64 / duration;
+            let pos = snapshot.zip_byte_position.filter(|&p| p < media.e.size)
+                .unwrap_or_else(|| (snapshot.position_secs * rate) as u64);
+            prefetch::Window {
+                focus: pos / PAGE * PAGE,
+                rate,
+                until_skip,
+                updated: std::time::Instant::now(),
             }
+        });
+    }
+
+    pub fn stop_prefetch(&self) {
+        if let Some(current) = self.playlist.current.try_lock() {
+            *current.1.prefetch.window.lock() = None;
+            current.1.near_skip.store(true, Ordering::Relaxed);
         }
     }
 
@@ -591,9 +717,13 @@ impl Archive {
             config,
         );
         let media = Arc::new(Media {
+            prefetch: Default::default(),
+            config: parking_lot::Mutex::new(config),
+            near_skip: AtomicBool::new(true),
             archive: self,
             cache: Default::default(),
             disk: parking_lot::Mutex::new(disk),
+            meter: Default::default(),
             active_pos: std::sync::atomic::AtomicU64::new(0),
             start,
             e,
@@ -607,6 +737,7 @@ impl Archive {
     }
 }
 struct Playlist {
+    cache_changed: AtomicBool,
     routes: std::collections::HashMap<String, (Arc<Archive>, Entry)>,
     current: parking_lot::Mutex<(String, Arc<Media>)>,
     cache: parking_lot::Mutex<NetworkCache>,
@@ -657,6 +788,7 @@ impl Collection {
             routes.insert(route, (archive, e));
         }
         let media = Arc::new(Playlist {
+            cache_changed: AtomicBool::new(false),
             routes,
             current: parking_lot::Mutex::new(selected.ok_or(BAD)?),
             cache: parking_lot::Mutex::new(config),
@@ -672,6 +804,16 @@ impl Collection {
         };
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
+                // Coalesce slider edits off the UI thread. Serialize disk
+                // lease changes with episode switches.
+                if media.cache_changed.swap(false, Ordering::Acquire) {
+                    let current = media.current.lock();
+                    let config = *media.cache.lock();
+                    current.1.update_cache(config);
+                }
+                if let Some(current) = media.current.try_lock() {
+                    current.1.fill();
+                }
                 if Arc::strong_count(&media) < 18 {
                     if let Ok((socket, _)) = listener.accept() {
                         let (m, s) = (media.clone(), stop.clone());
@@ -705,6 +847,8 @@ fn bounds(value: &str, size: u64) -> Option<(u64, u64)> {
     (start <= end).then_some((start, end))
 }
 fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::io::Result<()> {
+    // Bound loopback buffering so a paused demuxer also slows the origin.
+    let _ = socket2::SockRef::from(&socket).set_send_buffer_size(128 * 1024);
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(4)))?;
     socket.set_write_timeout(Some(Duration::from_secs(60)))?;
@@ -727,6 +871,7 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         if current.0 != route {
             let cache_cfg = *playlist.cache.lock();
             // Release the previous episode's disk cache lease before opening the next one.
+            *current.1.prefetch.window.lock() = None;
             current.1.disk.lock().take();
             let next = archive
                 .clone()
@@ -779,11 +924,17 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         if pos > end || stop.load(Ordering::Relaxed) {
             break;
         }
-        // Only start read-ahead after the active page is served so speculative
-        // requests never race ahead of or starve the playhead page.
+        // The disk scheduler owns read-ahead when a lease is available.
+        if m.disk.lock().is_some() {
+            continue;
+        }
         ahead = ahead.max(base + PAGE);
-        let depth = if base == 0 { 1 } else { 3 };
+        let config = *m.config.lock();
+        let pages = ram_budget(config).0 as u64;
+        let depth = (pages * config.normalized().ram_forward_pct as u64 / 100)
+            .clamp(1, if base == 0 { 1 } else { 3 });
         while ahead <= end
+            && !m.near_skip.load(Ordering::Relaxed)
             && ahead <= base.saturating_add(depth * PAGE)
             && Arc::strong_count(m) < 8
         {
@@ -794,7 +945,9 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
             }
             let media = m.clone();
             thread::spawn(move || {
-                let _ = media.page(at);
+                if !media.near_skip.load(Ordering::Relaxed) {
+                    let _ = media.page(at);
+                }
             });
         }
     }
@@ -803,6 +956,54 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn zip64_footer_accepts_only_bounded_zero_padding_after_comment() {
+        let mut tail = vec![0; 20 + 22];
+        tail[..4].copy_from_slice(b"PK\x06\x07");
+        tail[20..24].copy_from_slice(b"PK\x05\x06");
+        assert_eq!(directory_footer(&tail), Ok(20));
+        tail.extend_from_slice(&[0; 15]);
+        assert_eq!(directory_footer(&tail), Ok(20));
+        tail[42] = 1;
+        assert_eq!(directory_footer(&tail), Err(BAD));
+        tail[40] = 16;
+        assert_eq!(directory_footer(&tail), Err(BAD));
+        tail[40] = 1;
+        assert_eq!(directory_footer(&tail), Ok(20));
+        tail.resize(43 + MAX_PADDING + 1, 0);
+        assert_eq!(directory_footer(&tail), Err(BAD));
+    }
+
+    #[test]
+    #[ignore = "requires a remote ZIP_TEST URL"]
+    fn live_directory_and_local_headers() {
+        let Source::List(list) = detect(std::env::var("ZIP_TEST").unwrap()).unwrap() else {
+            panic!("expected a ZIP directory");
+        };
+        for entry in &list.entries {
+            let archive = &list.archives[entry.part];
+            let header = archive.fetch(entry.offset, 30).unwrap();
+            assert_eq!(long(&header, 0), 0x04034b50);
+            assert_eq!(word(&header, 8), entry.method);
+        }
+        println!("{} videos, {} seekable", list.entries.len(),
+            list.entries.iter().filter(|e| e.supported).count());
+    }
+
+    #[test]
+    fn pixeldrain_resolves_only_file_shares() {
+        let direct = "https://pixeldrain.com/api/file/6EEZetek";
+        for link in ["https://pixeldrain.com/u/6EEZetek",
+                     "https://www.pixeldrain.com/u/6EEZetek/?download#file"] {
+            assert_eq!(pixeldrain_file(link).as_deref(), Some(direct));
+        }
+        for link in [direct, "https://pixeldrain.com/l/abc", "https://pixeldrain.com/u/",
+                     "https://pixeldrain.com/u/a/b", "https://pixeldrain.com.example/u/abc",
+                     "https://user@pixeldrain.com/u/abc", "https://pixeldrain.com/u/a%2Fb"] {
+            assert_eq!(pixeldrain_file(link), None);
+        }
+    }
+
     #[test]
     fn byte_page_merging_leaves_no_phantom_gaps() {
         let merged = merge_byte_pages(&[0, PAGE, 2 * PAGE, 5 * PAGE], PAGE, 10 * PAGE);
@@ -870,8 +1071,12 @@ mod tests {
         let id = Media::disk_identity(&archive, &entry);
         let first_disk = crate::disk_cache::PageCache::open(&id, entry.size, "\"zip-v1\"", PAGE, cfg).unwrap();
         let first = Media {
+            prefetch: Default::default(),
+            config: Default::default(),
+            near_skip: AtomicBool::new(false),
             cache: Default::default(),
             disk: parking_lot::Mutex::new(Some(first_disk)),
+            meter: Default::default(),
             active_pos: std::sync::atomic::AtomicU64::new(0),
             archive: archive.clone(),
             start: 0,
@@ -880,12 +1085,17 @@ mod tests {
         let page = first.page(0).unwrap();
         assert_eq!(page.get().unwrap().as_ref().unwrap().len(), PAGE as usize);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+        assert_eq!(first.meter.stats().bytes, PAGE);
         drop(first);
 
         let second_disk = crate::disk_cache::PageCache::open(&id, entry.size, "\"zip-v1\"", PAGE, cfg).unwrap();
         let second = Media {
+            prefetch: Default::default(),
+            config: Default::default(),
+            near_skip: AtomicBool::new(false),
             cache: Default::default(),
             disk: parking_lot::Mutex::new(Some(second_disk)),
+            meter: Default::default(),
             active_pos: std::sync::atomic::AtomicU64::new(0),
             archive,
             start: 0,
@@ -894,15 +1104,22 @@ mod tests {
         let page2 = second.page(0).unwrap();
         assert_eq!(page2.get().unwrap().as_ref().unwrap()[0], 0x42);
         assert_eq!(hits.load(Ordering::Relaxed), 1, "reopened ZIP page should come from disk");
+        assert_eq!(second.meter.stats().bytes, 0);
+        second.update_cache(NetworkCache { disk_enabled: false, ..cfg });
+        assert!(second.disk.lock().is_none());
+        second.update_cache(cfg);
+        second.cache.lock().clear();
+        second.page(0).unwrap();
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
         second.disk.lock().as_mut().unwrap().discard_on_drop();
         drop(second);
         stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
     }
 
-    #[test]
-    fn serve_fetches_active_page_before_prefetch_and_skips_ahead_for_short_range() {
-        let total = 3 * PAGE;
+    fn test_media(total: u64, slow_first: bool) -> (
+        Arc<Media>, Arc<parking_lot::Mutex<Vec<u64>>>, Arc<AtomicBool>, thread::JoinHandle<()>,
+    ) {
         let seen = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
         let seen_srv = seen.clone();
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -935,6 +1152,9 @@ mod tests {
                     let (a, b) = range.trim().split_once('-').unwrap();
                     let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
                     seen_conn.lock().push(a);
+                    if slow_first && a == 0 {
+                        thread::sleep(Duration::from_millis(1300));
+                    }
                     let len = b - a + 1;
                     let body = vec![0u8; len as usize];
                     let _ = write!(
@@ -966,16 +1186,70 @@ mod tests {
             supported: true,
         };
         let media = Arc::new(Media {
+            prefetch: Default::default(),
+            config: Default::default(),
+            near_skip: AtomicBool::new(false),
             cache: Default::default(),
             disk: Default::default(),
+            meter: Default::default(),
             active_pos: std::sync::atomic::AtomicU64::new(0),
             archive: archive.clone(),
             start: 0,
             e: entry.clone(),
         });
+        (media, seen, srv_stop, srv)
+    }
+
+    #[test]
+    fn slow_zip_fills_two_minutes_ahead_without_decoder_reads_and_rolls_forward() {
+        let (media, seen, stop, srv) = test_media(40 * PAGE, true);
+        let config = NetworkCache { disk_mb: 64, disk_forward_pct: 20, ..Default::default() };
+        *media.config.lock() = config;
+        let id = Media::disk_identity(&media.archive, &media.e);
+        *media.disk.lock() = crate::disk_cache::PageCache::open(&id, media.e.size, "test", PAGE, config);
+        let bytes = media.disk.lock().as_ref().unwrap().forward_bytes();
+        assert_eq!(bytes, 6 * PAGE);
+        let fill = |focus: u64, until_skip, expected: usize| {
+            let start = std::time::Instant::now();
+            loop {
+                *media.prefetch.window.lock() = Some(prefetch::Window {
+                    focus, rate: PAGE as f64 / 30., until_skip, updated: std::time::Instant::now(),
+                });
+                media.fill();
+                let offsets = media.disk.lock().as_ref().unwrap().offsets();
+                if offsets.len() == expected { break; }
+                assert!(start.elapsed() < Duration::from_secs(6), "{offsets:?}");
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        fill(0, None, 6);
+        // The first connection is still blocked when the second starts.
+        assert_eq!(&seen.lock()[..2], &[0, 4 * PAGE]);
+        assert!(media.cache.lock().is_empty());
+        assert_eq!(seen.lock().len(), 6);
+        media.page(4 * PAGE).unwrap();
+        assert_eq!(seen.lock().len(), 6, "prefetch must satisfy playback");
+        fill(2 * PAGE, None, 8);
+        fill(8 * PAGE, Some(80.), 10);
+        assert!(seen.lock().iter().all(|&p| p < 10 * PAGE));
+        assert_eq!(seen.lock().len(), 10);
+        media.update_cache(NetworkCache { disk_forward_pct: 80, ..config });
+        assert_eq!(media.disk.lock().as_ref().unwrap().forward_bytes(), 24 * PAGE);
+        fill(8 * PAGE, Some(140.), 12);
+        assert_eq!(seen.lock().len(), 12, "only read up to the skip margin");
+        media.disk.lock().as_mut().unwrap().discard_on_drop();
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn serve_fetches_active_page_before_prefetch_and_skips_ahead_for_short_range() {
+        let (media, seen, srv_stop, srv) = test_media(3 * PAGE, false);
+        let (archive, entry) = (media.archive.clone(), media.e.clone());
         let mut routes = std::collections::HashMap::new();
         routes.insert("/ep".to_owned(), (archive, entry));
         let playlist = Playlist {
+            cache_changed: AtomicBool::new(false),
             routes,
             current: parking_lot::Mutex::new(("/ep".to_owned(), media.clone())),
             cache: parking_lot::Mutex::new(NetworkCache::default()),
@@ -1011,6 +1285,18 @@ mod tests {
 
         srv_stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn zip_pages_and_packets_share_the_configured_ram() {
+        for ram_mib in 16..=1024 {
+            for ram_forward_pct in [10, 25, 50, 80, 90] {
+                let cfg = NetworkCache { ram_mib, ram_forward_pct, ..Default::default() };
+                let (pages, forward, back) = ram_budget(cfg);
+                assert!(pages >= 2 && forward > 0 && back > 0);
+                assert_eq!(pages as u64 * PAGE + (((forward + back) as u64) << 20), (ram_mib as u64) << 20);
+            }
+        }
     }
 
     #[test]

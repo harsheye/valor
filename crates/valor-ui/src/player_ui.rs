@@ -511,6 +511,41 @@ pub struct PlayerUiState {
 }
 
 impl PlayerUiState {
+    /// Use the same explicit, enabled marker for network read-ahead and playback.
+    /// Never infer a download boundary from an estimated credits time.
+    pub fn zip_auto_skip(&mut self, snapshot: &PlayerSnapshot, send: &mut dyn FnMut(PlayerCommand)) -> Option<f64> {
+        let duration = snapshot.duration_secs;
+        let pos = snapshot.position_secs;
+        if duration <= 1.0 || !duration.is_finite() || snapshot.seek_blocked { return None; }
+        let (bm, end, credits) = self.bookmarks.iter().filter_map(|bm| {
+            if self.skipped_segment_ids.contains(&bm.id) || self.dismissed_segment_ids.contains(&bm.id) {
+                return None;
+            }
+            let credits = match bm.category.as_str() {
+                "intro" | "recap" if self.auto_skip_intro => false,
+                "credits" | "outro" if self.auto_skip_outro => true,
+                "preview" if self.auto_skip_outro => false,
+                _ => return None,
+            };
+            let end = self.segment_end(bm, duration)?;
+            (bm.start_secs >= 0.0 && end <= duration && end > bm.start_secs + 1.0 && pos < end - 0.5)
+                .then_some((bm, end, credits))
+        }).min_by(|a, b| a.0.start_secs.total_cmp(&b.0.start_secs))?;
+        let distance = (bm.start_secs - pos).max(0.0);
+        if distance == 0.0 && snapshot.state == PlaybackState::Playing
+            && !self.is_seeking && !snapshot.seek_in_progress && self.skip_transition.is_none()
+        {
+            self.skipped_segment_ids.insert(bm.id.clone());
+            self.active_skip_prompt_started = None;
+            if credits && end >= duration - 0.5 && self.auto_next && snapshot.queue_index + 1 < snapshot.queue.len() {
+                send(PlayerCommand::Next { token: snapshot.token });
+            } else {
+                issue_skip(self, snapshot, end, true, send);
+            }
+        }
+        Some(distance)
+    }
+
     /// An open-ended credits marker must never swallow a post-credits scene.
     pub(crate) fn segment_end(&self, b: &valor_core::models::Bookmark, duration: f64) -> Option<f64> {
         if !matches!(b.category.as_str(), "credits" | "outro") { return b.end_secs; }
@@ -4101,6 +4136,57 @@ pub fn show(
 mod tests {
     use super::*;
     use crate::theme::Theme;
+
+    #[test]
+    fn zip_auto_skip_uses_enabled_markers_once_and_protects_post_credits() {
+        let marker = |category: &str, start_secs, end_secs| valor_core::models::Bookmark {
+            id: category.into(),
+            category: category.into(),
+            title: category.into(),
+            fingerprint: "test".into(),
+            start_secs,
+            end_secs,
+            created_at: chrono::Utc::now(),
+        };
+        let mut state = PlayerUiState {
+            auto_skip_intro: false,
+            auto_skip_outro: true,
+            bookmarks: vec![
+                marker("credits", 900., None),
+                marker("post_credits", 960., Some(990.)),
+                marker("intro", 10., Some(90.)),
+            ],
+            ..Default::default()
+        };
+        let mut snap = PlayerSnapshot {
+            duration_secs: 1000.,
+            position_secs: 5.,
+            state: PlaybackState::Playing,
+            ..Default::default()
+        };
+        let mut unexpected = |_: PlayerCommand| panic!("unexpected skip");
+        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some(895.));
+        state.auto_skip_intro = true;
+        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some(5.));
+        snap.position_secs = 10.;
+        snap.state = PlaybackState::Paused;
+        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some(0.));
+        snap.state = PlaybackState::Playing;
+        let mut targets = vec![];
+        let mut send = |cmd| match cmd {
+            PlayerCommand::Skip { seconds, exact: true, .. } => targets.push(seconds),
+            _ => panic!("expected an exact skip"),
+        };
+        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some(0.));
+        state.skip_transition = None;
+        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some(890.));
+        snap.position_secs = 901.;
+        state.auto_skip_outro = false;
+        assert_eq!(state.zip_auto_skip(&snap, &mut send), None);
+        state.auto_skip_outro = true;
+        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some(0.));
+        assert_eq!(targets, vec![90., 960.]);
+    }
 
     #[test]
     fn test_movies_and_tv_theme_parameters() {

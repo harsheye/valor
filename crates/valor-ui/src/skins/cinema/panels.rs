@@ -1461,13 +1461,17 @@ pub fn render_stats_panel(
                     }
 
                     heading(ui, "Network & Buffer", tk.px(8.0));
-                    let bw = snapshot.measured_bw_kbps.max(meta.map_or(0, |m| m.bitrate_hint_kbps));
+                    let (used, rate) = crate::media_stats::transfer_labels(snapshot);
+                    kv(ui, "Bandwidth used", used, None);
                     kv(
                         ui,
-                        "Throughput",
-                        crate::media_stats::fmt_speed_kbps(bw),
+                        "Download speed",
+                        rate,
                         snapshot.remote_starving.then_some(Color32::from_rgb(255, 130, 120)),
                     );
+                    if let Some((active, limit)) = snapshot.zip_connections {
+                        kv(ui, "Connections", format!("{active} / {limit}"), None);
+                    }
                     let buffered_ahead = snapshot
                         .ram_ranges
                         .iter()
@@ -1487,7 +1491,7 @@ pub fn render_stats_panel(
                         },
                         snapshot.remote_starving.then_some(Color32::from_rgb(255, 130, 120)),
                     );
-                    kv(ui, "Speed", format!("{:.2}×", snapshot.speed), None);
+                    kv(ui, "Playback speed", format!("{:.2}×", snapshot.speed), None);
                     kv(
                         ui,
                         "Seeking",

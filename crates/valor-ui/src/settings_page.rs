@@ -1204,63 +1204,63 @@ fn cache_split_slider(
     if handle.clicked() || handle.dragged() {
         if let Some(pos) = handle.interact_pointer_pos() {
             let left = ((pos.x - track.left()) / track.width().max(1.) * 100.).round() as i32;
-            *forward = 100 - left.clamp(10, 90);
+            *forward = left.clamp(10, 90);
             handle.request_focus();
         }
     }
     if handle.has_focus() {
         let step = ui.input(|i| if i.modifiers.shift { 5 } else { 1 });
         let direction = ui.input(|i| {
-            i.key_pressed(Key::ArrowLeft) as i32 - i.key_pressed(Key::ArrowRight) as i32
+            i.key_pressed(Key::ArrowRight) as i32 - i.key_pressed(Key::ArrowLeft) as i32
         });
         *forward = (*forward + step * direction).clamp(10, 90);
     }
     dragging |= handle.dragged();
-    let mut backward = 100 - *forward;
+
     let mut labels = ui.new_child(
         egui::UiBuilder::new().max_rect(Rect::from_min_size(area.min, vec2(width, 30.))),
     );
     labels.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.;
         ui.label(
-            RichText::new("Backward")
+            RichText::new("Forward")
                 .size(13.)
                 .color(tokens.text_primary),
         );
         let left = ui.add(
-            egui::DragValue::new(&mut backward)
+            egui::DragValue::new(forward)
                 .range(10..=90)
                 .suffix("%"),
         );
-        if left.changed() {
-            *forward = 100 - backward;
-        }
+
         dragging |= left.dragged();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
-                RichText::new("Forward")
+                RichText::new("Backward")
                     .size(13.)
                     .color(tokens.text_primary),
             );
-            dragging |= ui
-                .add(egui::DragValue::new(forward).range(10..=90).suffix("%"))
-                .dragged();
+            let mut backward = 100 - *forward;
+            let right = ui.add(egui::DragValue::new(&mut backward).range(10..=90).suffix("%"));
+            if right.changed() {
+                *forward = 100 - backward;
+            }
+            dragging |= right.dragged();
         });
     });
-    let backward = 100 - *forward;
     if *forward != initial {
         handle.mark_changed();
     }
     handle.widget_info(|| {
         egui::WidgetInfo::slider(
             ui.is_enabled(),
-            backward as f64,
-            "Backward cache percentage",
+            *forward as f64,
+            "Forward cache percentage",
         )
     });
     let p = ui.painter();
     let y = track.center().y;
-    let x = track.left() + track.width() * backward as f32 / 100.;
+    let x = track.left() + track.width() * *forward as f32 / 100.;
     let track_h = 4.4_f32;
     let left_rect = Rect::from_min_max(
         pos2(track.left(), y - track_h * 0.5),
@@ -1270,8 +1270,8 @@ fn cache_split_slider(
         pos2(x.min(track.right()), y - track_h * 0.5),
         pos2(track.right(), y + track_h * 0.5),
     );
-    p.rect_filled(left_rect, CornerRadius::same(2), tokens.control_track);
-    p.rect_filled(right_rect, CornerRadius::same(2), tokens.accent);
+    p.rect_filled(left_rect, CornerRadius::same(2), tokens.accent);
+    p.rect_filled(right_rect, CornerRadius::same(2), tokens.control_track);
     let thumb_r = if handle.hovered() || handle.dragged() {
         8.5
     } else {
@@ -1293,8 +1293,8 @@ fn cache_split_slider(
     );
     let ahead = (total * *forward + 50) / 100;
     for (edge, align, amount) in [
-        (area.left(), Align2::LEFT_TOP, total - ahead),
-        (area.right(), Align2::RIGHT_TOP, ahead),
+        (area.left(), Align2::LEFT_TOP, ahead),
+        (area.right(), Align2::RIGHT_TOP, total - ahead),
     ] {
         p.text(
             pos2(edge, track.bottom()),
@@ -5468,10 +5468,10 @@ mod tests {
         frame(vec![]);
         let start = pos2(208., 49.);
         frame(vec![Event::PointerMoved(start), button(start, true)]);
-        for (x, expected) in [(108., 75), (308., 25), (8., 90), (408., 10)] {
+        for (x, expected) in [(108., 25), (308., 75), (8., 10), (408., 90)] {
             assert_eq!(frame(vec![Event::PointerMoved(pos2(x, 49.))]), (expected, true));
         }
-        assert_eq!(frame(vec![button(pos2(408., 49.), false)]), (10, false));
+        assert_eq!(frame(vec![button(pos2(408., 49.), false)]), (90, false));
     }
 
     #[test]

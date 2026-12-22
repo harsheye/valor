@@ -8,7 +8,7 @@ The two supplied ZIPs have separate central directories and six episodes each. T
 
 ## Implementation status
 
-Network Stream accepts direct ZIP links and Online ZIP Viewer links. The picker opens one selected video through a private loopback HTTP server. Supported layouts include stored entries and the regular 32 KiB uncompressed DEFLATE blocks described below. Valor checks each fetched block, caches up to 48 two-MiB pages per session plus in-flight reads, and bypasses whole-file disk caching. Variable compression, encryption, and multi-disk archives remain unsupported.
+Network Stream accepts direct ZIP links and Online ZIP Viewer links. The picker opens one selected video through a private loopback HTTP server. Supported layouts include stored entries and the regular 32 KiB uncompressed DEFLATE blocks described below. Valor checks each fetched block, uses about a quarter of the configured RAM buffer for two-MiB pages of the active entry plus in-flight reads, and optionally reuses pages from disk. Variable compression, encryption, and multi-disk archives remain unsupported.
 
 The live test selected episode 9 and decoded frames at 0, 1200 and 120 seconds. A separate headless mpv session played through both seeks. To rerun the ignored FFmpeg test, supply the original direct archive URL as ZIP_TEST in the environment and run `cargo test -p valor-player live_seek -- --ignored --nocapture`. Treat the URL as sensitive.
 

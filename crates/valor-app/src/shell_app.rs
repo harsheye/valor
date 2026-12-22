@@ -1320,6 +1320,9 @@ impl ValorShellApp {
         } else if self.network.stream.is_some() {
             // Keep the local ZIP proxy and its in-RAM pages warm across Library
             // visits until `network_cache.retention_minutes` expires or another stream opens.
+            if let Some(stream) = &self.network.stream {
+                stream.stop_prefetch();
+            }
             self.network.stream_idle_since = Some(std::time::Instant::now());
         }
         let waiting = matches!(
@@ -3506,6 +3509,17 @@ impl eframe::App for ValorShellApp {
             }
         }
         let mut snapshot = self.player.snapshot().read().clone();
+        // Local proxies report loopback traffic to mpv. Use upstream counters instead.
+        let source = snapshot.path.as_deref().and_then(|p| p.to_str()).unwrap_or_default();
+        if source.starts_with("http://127.0.0.1:") && source.contains("/valor-zip/") {
+            if let Some(stream) = &self.network.stream {
+                snapshot.transfer = stream.transfer(source);
+                snapshot.zip_connections = stream.connections(source);
+                // ZIP offsets are display estimates only. Keep mpv packet ranges
+                // and the player core's seek validation independent.
+                snapshot.disk_ranges = stream.buffered(source, snapshot.duration_secs);
+            }
+        }
         let watching = snapshot.state == PlaybackState::Playing ||
             (matches!(snapshot.state, PlaybackState::Seeking | PlaybackState::Buffering) &&
              self.playback_power.mode() == crate::power::WakeMode::DisplayAndSystem);
@@ -4199,6 +4213,22 @@ impl eframe::App for ValorShellApp {
                 &mut send,
                 Some(&mut artwork),
             );
+            if cur_path_str.starts_with("http://127.0.0.1:") && cur_path_str.contains("/valor-zip/") {
+                let until_skip = self.player_ui.zip_auto_skip(&snapshot, &mut |cmd| {
+                    action.skips_delta = action.skips_delta.saturating_add(1);
+                    send(cmd);
+                });
+                // Keep the small startup/skip window until the decoder has
+                // moved off the old range, even if the UI already shows the target.
+                let ready = snapshot.duration_secs > 1.0
+                    && snapshot.state != PlaybackState::Loading && !snapshot.seek_in_progress;
+                if ready {
+                    player.update_zip_buffer(snapshot.token, until_skip);
+                }
+                if let Some(stream) = &self.network.stream {
+                    stream.update_playback(&cur_path_str, &snapshot, until_skip);
+                }
+            }
             if let Some(ref sk) = active_series_key {
                 for tc in track_changes {
                     self.sound.series_tracks.record_command(sk, &snapshot.tracks, &tc, &self.db);

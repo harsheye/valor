@@ -27,7 +27,11 @@ pub(crate) struct Remote {
     pub paused_for_resume: bool,
     sample: Option<Instant>,
     pub timeline_sample: Option<Instant>,
+    previous_bytes: u64,
+    estimated_bytes: f64,
+    last_rate_sample: Option<Instant>,
     pub disk: Option<crate::disk_cache::Session>,
+    pub zip_buffer: Option<(valor_core::settings::NetworkCache, u32)>,
     stalls: u8,
     stalled: bool,
     buffer: f64,
@@ -37,6 +41,33 @@ pub(crate) struct Remote {
     audio: bool,
 }
 impl Remote {
+    pub fn detach_disk(&mut self) {
+        if let Some(cache) = self.disk.take() {
+            if let Some(stats) = cache.transfer() {
+                self.previous_bytes += stats.bytes;
+            }
+        }
+        self.last_rate_sample = None;
+    }
+
+    pub fn transfer(&mut self, mpv: &Mpv, now: Instant) -> Option<crate::TransferStats> {
+        if let Some(mut stats) = self.disk.as_ref().and_then(|d| d.transfer()) {
+            stats.bytes += self.previous_bytes + self.estimated_bytes as u64;
+            stats.estimated = self.estimated_bytes > 0.;
+            return Some(stats);
+        }
+        // Native mpv transports expose a rate, not a cumulative byte count.
+        let elapsed = self.last_rate_sample.replace(now)
+            .map_or(0., |t| now.duration_since(t).as_secs_f64());
+        let rate = u64::try_from(mpv.get_property::<i64>("cache-speed").ok()?).ok()?;
+        self.estimated_bytes += elapsed * rate as f64;
+        Some(crate::TransferStats {
+            bytes: self.previous_bytes + self.estimated_bytes as u64,
+            bytes_per_second: rate,
+            estimated: true,
+        })
+    }
+
     pub fn mark(&self, event: &str) {
         if let Some((start, id)) = self.trace {
             eprintln!(
@@ -167,7 +198,7 @@ fn request(url: &str, stop: Receiver<()>) -> std::io::Result<bool> {
 
 // mpv exposes fw-bytes as a field of a node map. Some versions reject
 // slash-separated subproperties even when the full map is available.
-fn forward_bytes(m: &Mpv) -> Option<i64> {
+pub(crate) fn forward_bytes(m: &Mpv) -> Option<i64> {
     cache_state(m, |node| unsafe {
         let value = field(node, c"fw-bytes")?;
         (value.format == sys::mpv_format_MPV_FORMAT_INT64).then(|| value.u.int64)

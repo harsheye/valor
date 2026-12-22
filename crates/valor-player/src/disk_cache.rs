@@ -173,10 +173,14 @@ fn expire(dir: &Path, limits: Limits) -> io::Result<bool> {
     let _guard = lock(dir)?;
     let mut empty = true;
     let mut live_keys = std::collections::HashSet::new();
-    for (i, (modified, path)) in blocks(dir)?.into_iter().rev().enumerate() {
-        if i >= limits.slots || modified.elapsed().unwrap_or_default() >= limits.ttl {
+    // The directory mixes HTTP blocks and smaller ZIP pages.
+    let mut remaining = limits.slots as u64 * BLOCK;
+    for (modified, path) in blocks(dir)?.into_iter().rev() {
+        let bytes = path.metadata()?.len();
+        if bytes > remaining || modified.elapsed().unwrap_or_default() >= limits.ttl {
             fs::remove_file(path)?;
         } else {
+            remaining -= bytes;
             empty = false;
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 if let Some((prefix, _)) = stem.rsplit_once('-') {
@@ -462,7 +466,7 @@ pub(crate) struct PageCache {
     page_size: u64,
     total_size: u64,
     pages: BTreeMap<u64, u64>,
-    older: Vec<PathBuf>,
+    older: Vec<(PathBuf, u64)>,
     limits: Limits,
     heartbeat: Instant,
     discard_on_drop: bool,
@@ -514,8 +518,10 @@ impl PageCache {
             heartbeat: Instant::now(),
             discard_on_drop: false,
         };
-        for (i, (modified, path)) in blocks(&cache.dir)?.into_iter().rev().enumerate() {
-            if i >= limits.slots || modified.elapsed().unwrap_or_default() >= limits.ttl {
+        let mut remaining = limits.slots as u64 * BLOCK;
+        for (modified, path) in blocks(&cache.dir)?.into_iter().rev() {
+            let bytes = path.metadata()?.len();
+            if bytes > remaining || modified.elapsed().unwrap_or_default() >= limits.ttl {
                 let _ = fs::remove_file(path);
                 continue;
             }
@@ -533,7 +539,8 @@ impl PageCache {
                         None
                     };
                     if expected.is_some_and(|len| path.metadata().ok().is_some_and(|m| m.len() == len)) {
-                        cache.pages.insert(index, expected.unwrap());
+                        remaining -= bytes;
+                        cache.pages.insert(index, bytes);
                         continue;
                     }
                     let _ = fs::remove_file(path);
@@ -543,7 +550,8 @@ impl PageCache {
                 let _ = fs::remove_file(path);
                 continue;
             }
-            cache.older.push(path);
+            remaining -= bytes;
+            cache.older.push((path, bytes));
         }
         let manifest = Manifest {
             size: total_size,
@@ -573,7 +581,7 @@ impl PageCache {
             .write(true)
             .open(&self.meta_path)
             .and_then(|f| f.set_modified(now));
-        self.older.retain(|path| {
+        self.older.retain(|(path, _)| {
             if path
                 .metadata()
                 .and_then(|m| m.modified())
@@ -586,8 +594,30 @@ impl PageCache {
         self.heartbeat = Instant::now();
     }
 
-    pub fn set_config(&mut self, config: NetworkCache) {
+    pub fn set_config(&mut self, config: NetworkCache, focus: u64) {
         self.limits = Limits::from(config);
+        self.trim(focus, 0);
+    }
+
+    fn trim(&mut self, focus: u64, incoming: u64) {
+        let budget = self.limits.slots as u64 * BLOCK;
+        let mut used = incoming + self.pages.values().sum::<u64>()
+            + self.older.iter().map(|(_, n)| n).sum::<u64>();
+        while used > budget {
+            if let Some((path, bytes)) = self.older.pop() {
+                let _ = fs::remove_file(path);
+                used -= bytes;
+            } else if let Some(&victim) = self.pages.keys().max_by_key(|&&index| {
+                let pos = index * self.page_size;
+                let allowance = if pos >= focus { self.limits.ahead } else { budget.saturating_sub(self.limits.ahead) };
+                pos.abs_diff(focus) as u128 * budget as u128 / allowance.max(1) as u128
+            }) {
+                let _ = fs::remove_file(self.path(victim));
+                used -= self.pages.remove(&victim).unwrap();
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn discard_on_drop(&mut self) {
@@ -611,7 +641,7 @@ impl PageCache {
         Some(data)
     }
 
-    pub fn write(&mut self, base: u64, data: &[u8]) {
+    pub fn write(&mut self, base: u64, data: &[u8], focus: u64) {
         if base % self.page_size != 0 || base >= self.total_size {
             return;
         }
@@ -621,21 +651,7 @@ impl PageCache {
         }
         let index = base / self.page_size;
         if !self.pages.contains_key(&index) {
-            while self.pages.len() + self.older.len() >= self.limits.slots {
-                if let Some(path) = self.older.pop() {
-                    let _ = fs::remove_file(path);
-                } else if let Some(&victim) = self
-                    .pages
-                    .keys()
-                    .filter(|&&k| k != index)
-                    .max_by_key(|k| k.abs_diff(index))
-                {
-                    let _ = fs::remove_file(self.path(victim));
-                    self.pages.remove(&victim);
-                } else {
-                    return;
-                }
-            }
+            self.trim(focus, expected);
         }
         let dest = self.path(index);
         let tmp = self.dir.join(format!("{}{index}.part.tmp", self.key));
@@ -647,6 +663,14 @@ impl PageCache {
         } else {
             let _ = fs::remove_file(tmp);
         }
+    }
+
+    pub fn forward_bytes(&self) -> u64 {
+        self.limits.ahead
+    }
+
+    pub fn contains(&self, base: u64) -> bool {
+        self.pages.contains_key(&(base / self.page_size))
     }
 
     pub fn offsets(&self) -> Vec<u64> {
@@ -684,8 +708,12 @@ struct State {
 }
 #[derive(Default)]
 struct Shared {
+    meter: crate::transfer::Meter,
     stopped: AtomicBool,
     reader: AtomicU64,
+    // Only inspect media being served to mpv when a single PGS track is selected.
+    measure_pgs: AtomicBool,
+    pgs_margin: AtomicU64,
     state: Mutex<State>,
     wake: Condvar,
 }
@@ -813,6 +841,16 @@ impl Session {
         Some(session)
     }
 
+    pub(crate) fn pgs_margin_percent(&self) -> f64 {
+        self.shared.measure_pgs.store(true, Ordering::Relaxed);
+        self.shared.pgs_margin.load(Ordering::Relaxed) as f64 / 100.
+    }
+
+    pub(crate) fn transfer(&self) -> Option<crate::TransferStats> {
+        // A failed handshake can redirect mpv to the upstream URL.
+        (!self.shared.state.lock().failed).then(|| self.shared.meter.stats())
+    }
+
     pub fn issue(&self) -> Option<&'static str> {
         self.shared.state.lock().issue
     }
@@ -875,6 +913,8 @@ impl Session {
 }
 
 fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::Result<()> {
+    // The accept loop polls, but each client has its own blocking worker.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
     let mut request = Vec::new();
@@ -960,10 +1000,40 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
             continue;
         }
         drop(s);
+        if shared.measure_pgs.load(Ordering::Relaxed)
+            && shared.pgs_margin.load(Ordering::Relaxed) == 0
+        {
+            if let Some(margin) = pgs_bottom_margin(&block[..n]) {
+                shared.pgs_margin.store(margin, Ordering::Relaxed);
+            }
+        }
         stream.write_all(&block[..n])?;
         pos += n as u64;
     }
     Ok(())
+}
+
+// Matroska stores PGS segments inline. A single-object presentation followed
+// by a single window gives the authored bottom inset in canvas coordinates.
+// Ignore signs, multi-window layouts and incomplete packets. Units are 0.01%.
+fn pgs_bottom_margin(bytes: &[u8]) -> Option<u64> {
+    for (i, _) in bytes.windows(3).enumerate().filter(|(_, b)| *b == [0x16, 0, 19]) {
+        let p = bytes.get(i..i + 35)?;
+        if p[13] != 1 || p[16] != p[26] || p[22..26] != [0x17, 0, 10, 1] {
+            continue;
+        }
+        let word = |n: usize| u64::from(u16::from_be_bytes([p[n], p[n + 1]]));
+        let (width, height) = (word(3), word(5));
+        let (x, y, w, h) = (word(27), word(29), word(31), word(33));
+        if height < 240 || w == 0 || h == 0 || x + w > width || y + h > height
+            || y < height / 2 || (height - y - h) * 5 > height
+            || !(x..x+w).contains(&word(18)) || !(y..y+h).contains(&word(20))
+        {
+            continue;
+        }
+        return Some(((height - y - h) * 10_000 / height).max(1));
+    }
+    None
 }
 
 fn parse_content_range_size(value: &str, expected_start: u64) -> Option<u64> {
@@ -971,8 +1041,11 @@ fn parse_content_range_size(value: &str, expected_start: u64) -> Option<u64> {
     value
         .strip_prefix(&prefix)
         .and_then(|s| s.split_once('/'))
-        .and_then(|(_, total)| total.parse::<u64>().ok())
-        .filter(|&n| n > 0)
+        .and_then(|(end, total)| {
+            let end = end.parse::<u64>().ok()?;
+            let total = total.parse::<u64>().ok()?;
+            (expected_start <= end && end < total).then_some(total)
+        })
 }
 
 fn cache_key(url: &str, size: u64, etag: &str, last_modified: &str) -> String {
@@ -1002,7 +1075,6 @@ fn validate_range_response(
     size: u64,
     validator: &str,
 ) -> bool {
-    let expected = format!("bytes {write_at}-");
     response.status().as_u16() == 206
         && (validator.is_empty()
             || response.headers().get("etag").and_then(|v| v.to_str().ok()) == Some(validator))
@@ -1010,7 +1082,7 @@ fn validate_range_response(
             .headers()
             .get("content-range")
             .and_then(|s| s.to_str().ok())
-            .is_some_and(|s| s.starts_with(&expected) && s.ends_with(&format!("/{size}")))
+            .and_then(|s| parse_content_range_size(s, write_at)) == Some(size)
 }
 
 fn is_gofile(url: &str) -> bool {
@@ -1026,7 +1098,7 @@ fn is_gofile(url: &str) -> bool {
 
 // Only try the public direct counterpart of a plain GoFile download URL.
 // Never rewrite a signed query, send cookies, or guess a file from a folder ID.
-fn direct_candidate(url: &str) -> Option<String> {
+pub(crate) fn direct_candidate(url: &str) -> Option<String> {
     if !is_gofile(url) || url.contains(['?', '#']) {
         return None;
     }
@@ -1041,7 +1113,7 @@ fn direct_candidate(url: &str) -> Option<String> {
     Some(url.replacen("/download/web/", "/download/direct/", 1))
 }
 
-fn media_type(response: &ureq::http::Response<ureq::Body>) -> String {
+pub(crate) fn media_type(response: &ureq::http::Response<ureq::Body>) -> String {
     response
         .headers()
         .get("content-type")
@@ -1083,9 +1155,8 @@ fn resolve_page(
     }
 }
 
-fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits, disk: bool) -> io::Result<()> {
-    use ureq::ResponseExt;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+pub(crate) fn media_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(Arc::new(
@@ -1097,9 +1168,14 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
         .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_per_read(Some(Duration::from_secs(20)))
         .build()
-        .into();
+        .into()
+}
+
+fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits, disk: bool) -> io::Result<()> {
+    use ureq::ResponseExt;
+    let agent = media_agent();
     let mut source = url.to_owned();
-    let mut open = |at: u64| {
+    let mut open = |at: u64, startup: bool| {
         let request = |target: &str| {
             agent.get(target)
                 .config().save_redirect_history(true).build()
@@ -1109,16 +1185,38 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
         };
         let reject = |code| {
             let mut state = shared.state.lock();
-            if state.store.is_none() {
+            if state.store.is_none() || code == "VAL-115" {
                 state.issue = Some(code);
             }
             io::Error::from(io::ErrorKind::Unsupported)
         };
-        let mut response = match request(&source) {
-            Ok(r) => r,
-            Err(ureq::Error::StatusCode(401 | 403)) => return Err(reject("VAL-102")),
-            Err(ureq::Error::StatusCode(404 | 410)) => return Err(reject("VAL-104")),
-            Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+        // Keep the same local socket open while a cold origin becomes ready.
+        // Retry at the requested byte, including partially cached resumes.
+        let started = Instant::now();
+        let mut delays = [400, 800, 1600, 3000, 4000].into_iter();
+        let mut response = loop {
+            match request(&source) {
+                Ok(r) => break r,
+                Err(ureq::Error::StatusCode(401 | 403)) => return Err(reject("VAL-102")),
+                Err(ureq::Error::StatusCode(404 | 410)) => return Err(reject("VAL-104")),
+                Err(ureq::Error::StatusCode(429)) => return Err(reject("VAL-115")),
+                Err(ureq::Error::StatusCode(400..=407 | 409..=499)) =>
+                    return Err(io::ErrorKind::Unsupported.into()),
+                Err(_) if startup && started.elapsed() < Duration::from_secs(15) => {
+                    let Some(ms) = delays.next() else {
+                        return Err(io::ErrorKind::ConnectionAborted.into());
+                    };
+                    let deadline = Instant::now() + Duration::from_millis(ms);
+                    let mut state = shared.state.lock();
+                    while Instant::now() < deadline {
+                        if shared.stopped.load(Ordering::Acquire) {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        shared.wake.wait_until(&mut state, deadline);
+                    }
+                }
+                Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            }
         };
         if matches!(media_type(&response).as_str(), "text/html" | "application/xhtml+xml") {
             let history = response.get_redirect_history().unwrap_or_default();
@@ -1169,7 +1267,7 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
                     heartbeat_until_stopped(shared);
                     return Ok(());
                 } else {
-                    let resp = open(0)?;
+                    let resp = open(0, true)?;
                     (resp, 0, 0, false, String::new())
                 }
             } else {
@@ -1178,7 +1276,7 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
                 return Ok(());
             }
         } else {
-            let resp = open(initial_at)?;
+            let resp = open(initial_at, true)?;
             (resp, initial_at, 0, false, String::new())
         };
 
@@ -1256,6 +1354,7 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
     }
     let mut buf = vec![0; 128 * 1024];
     let mut connected = true;
+    let max_failures = if ranges { 10 } else { 3 };
     let mut failures: u32 = 0;
     let mut retry_at: Option<Instant> = None;
     let mut last_offset = u64::MAX;
@@ -1307,7 +1406,7 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
         let cached = store.next_gap(write_at);
         drop(s);
         if !connected || at != write_at {
-            match open(write_at) {
+            match open(write_at, false) {
                 Ok(resp) => {
                     if ranges {
                         if !validate_range_response(&resp, write_at, size, &validator) {
@@ -1325,10 +1424,11 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
                     at = write_at;
                     connected = true;
                 }
+                Err(error) if shared.state.lock().issue.is_some() => return Err(error),
                 Err(_) => {
                     connected = false;
                     failures = failures.saturating_add(1);
-                    if !ranges && failures >= 3 {
+                    if failures >= max_failures {
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     }
                     let delay_ms = (250u64 << failures.min(3)).min(2000);
@@ -1351,7 +1451,7 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
         if len == 0 {
             connected = false;
             failures = failures.saturating_add(1);
-            if !ranges && failures >= 3 {
+            if failures >= max_failures {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             continue;
@@ -1360,7 +1460,7 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
             Ok(0) => {
                 connected = false;
                 failures = failures.saturating_add(1);
-                if !ranges && failures >= 3 {
+                if failures >= max_failures {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
                 let delay_ms = (250u64 << failures.min(3)).min(2000);
@@ -1373,7 +1473,7 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
             Err(_) => {
                 connected = false;
                 failures = failures.saturating_add(1);
-                if !ranges && failures >= 3 {
+                if failures >= max_failures {
                     return Err(io::ErrorKind::ConnectionReset.into());
                 }
                 let delay_ms = (250u64 << failures.min(3)).min(2000);
@@ -1388,6 +1488,7 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
                 continue;
             }
         };
+        shared.meter.record(n);
         failures = 0;
         let mut s = shared.state.lock();
         let anchor = if s.ranges && s.resuming {
@@ -1413,6 +1514,30 @@ mod tests {
         Limits {
             slots,
             ..NetworkCache::default().into()
+        }
+    }
+
+    #[test]
+    fn pgs_window_measures_padding_without_counting_caption_height() {
+        let mut packet = [
+            0x16, 0, 19, 7, 128, 4, 56, 16, 0, 0, 128, 0, 0, 1, 0, 0, 0, 0,
+            3, 85, 3, 141, 0x17, 0, 10, 1, 0, 3, 85, 3, 141, 0, 211, 0, 39,
+        ];
+        assert_eq!(pgs_bottom_margin(&packet), Some(1222));
+        assert_eq!(pgs_bottom_margin(&packet[..34]), None);
+        packet[30] -= 48;
+        packet[21] -= 48;
+        packet[34] += 48;
+        assert_eq!(pgs_bottom_margin(&packet), Some(1222));
+        packet[29] = 0;
+        assert_eq!(pgs_bottom_margin(&packet), None);
+    }
+
+    #[test]
+    fn partial_content_requires_consistent_offsets() {
+        assert_eq!(parse_content_range_size("bytes 1000000000-1000000000/31126457443", 1000000000), Some(31126457443));
+        for invalid in ["bytes 0-10/100", "bytes 8-7/100", "bytes 8-100/100", "bytes 8-x/100"] {
+            assert_eq!(parse_content_range_size(invalid, 8), None);
         }
     }
 
@@ -1554,6 +1679,25 @@ mod tests {
     }
 
     #[test]
+    fn zip_budget_counts_bytes_and_favors_the_selected_direction() {
+        let dir = test_dir();
+        let page = BLOCK / 2;
+        let meta = meta_path(&dir, "split");
+        let limits = Limits { slots: 1, ahead: BLOCK * 3 / 4, ..limits(1) };
+        let mut cache = PageCache::open_in(dir.clone(), meta.clone(), "split-".into(),
+            3 * page, "v1", page, limits).unwrap();
+        let data = vec![0; page as usize];
+        cache.write(0, &data, page);
+        cache.write(2 * page, &data, page);
+        cache.write(page, &data, page);
+        assert_eq!(cache.offsets(), vec![page, 2 * page]);
+        drop(cache);
+        assert!(!expire(&dir, limits).unwrap());
+        assert_eq!(blocks(&dir).unwrap().len(), 2);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn zip_page_cache_persists_across_reopen_and_respects_ttl() {
         let dir = test_dir();
         let meta = meta_path(&dir, "zip-test");
@@ -1561,8 +1705,8 @@ mod tests {
         let page_size = 8;
         let total_size = 20;
         let mut cache = PageCache::open_in(dir.clone(), meta.clone(), key.clone(), total_size, "\"e1\"", page_size, limits(4)).unwrap();
-        cache.write(0, b"01234567");
-        cache.write(16, b"6789");
+        cache.write(0, b"01234567", 0);
+        cache.write(16, b"6789", 16);
         assert!(expire(&dir, limits(4)).is_err());
         drop(cache);
         assert!(!expire(&dir, limits(4)).unwrap());
@@ -1759,7 +1903,28 @@ mod tests {
     }
 
     #[test]
-    fn download_reconnects_after_mid_stream_drop_and_finishes_caching() {
+    fn proxy_waits_for_delayed_headers_on_nonblocking_accepted_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let worker = thread::spawn(move || {
+            let shared = Shared::default();
+            shared.state.lock().size = 100;
+            shared.state.lock().ranges = true;
+            serve(socket, &shared, "/check", "").unwrap();
+        });
+        thread::sleep(Duration::from_millis(40));
+        client.write_all(b"HEAD /check HTTP/1.1\r\nRange: bytes=10-19\r\n\r\n").unwrap();
+        let mut headers = String::new();
+        client.read_to_string(&mut headers).unwrap();
+        worker.join().unwrap();
+        assert!(headers.contains("206 Partial Content"));
+        assert!(headers.contains("Content-Range: bytes 10-19/100"));
+    }
+
+    #[test]
+    fn download_retries_cold_origin_and_resumes_after_mid_stream_drop() {
         let _dir_guard = shared_root_lock();
         let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let origin_addr = origin.local_addr().unwrap();
@@ -1772,7 +1937,7 @@ mod tests {
 
         let server = thread::spawn(move || {
             let mut req_num = 0;
-            while req_num < 3 {
+            while req_num < 4 {
                 let Ok((mut s, _)) = origin.accept() else { break };
                 req_num += 1;
                 let mut req = [0u8; 1024];
@@ -1786,7 +1951,12 @@ mod tests {
                     .and_then(|(a, _)| a.parse::<usize>().ok())
                     .unwrap_or(0);
                 let end = payload.len() - 1;
-                if req_num == 1 {
+                if req_num <= 2 {
+                    assert_eq!(start, 0);
+                    write!(s, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                    continue;
+                }
+                if req_num == 3 {
                     // Send only the first 300 bytes and drop the connection abruptly.
                     let slice = &payload[start..start + 300];
                     let _ = write!(
@@ -1796,6 +1966,7 @@ mod tests {
                     );
                     let _ = s.write_all(slice);
                 } else {
+                    assert_eq!(start, 300);
                     let slice = &payload[start..];
                     let _ = write!(
                         s,
@@ -1812,6 +1983,7 @@ mod tests {
         let resp = ureq::get(&session.url).call().unwrap();
         let got = resp.into_body().read_to_vec().unwrap();
         assert_eq!(got, expected);
+        assert_eq!(session.transfer().unwrap().bytes, total);
         assert!(session.shared.state.lock().store.is_some());
         drop(session);
         let _ = server.join();

@@ -4,6 +4,8 @@ pub const MAX_VOLUME: f64 = 200.0;
 pub mod audio_graph;
 mod auto_quality;
 mod remote;
+mod transfer;
+pub use transfer::TransferStats;
 pub mod disk_cache;
 pub mod preview;
 pub mod queue;
@@ -88,10 +90,18 @@ pub struct PlayerSnapshot {
     /// Display only. Disk times are estimated from byte offsets.
     #[serde(default)]
     pub disk_ranges: Vec<(f64, f64)>,
+    /// Approximate ZIP playhead in entry bytes, excluding queued packets.
+    #[serde(skip)]
+    pub zip_byte_position: Option<u64>,
+    /// Active upstream ZIP range requests and the concurrency ceiling.
+    #[serde(skip)]
+    pub zip_connections: Option<(usize, usize)>,
     #[serde(default)]
     pub ram_ranges: Vec<(f64, f64)>,
     /// Bandwidth estimate for `auto` quality (kbps); 0 = unknown.
     pub measured_bw_kbps: u32,
+    #[serde(default)]
+    pub transfer: Option<TransferStats>,
     #[serde(default)]
     pub remote_starving: bool,
     /// Desired stream quality token parsed from the active Valor Share

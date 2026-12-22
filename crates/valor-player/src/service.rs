@@ -488,6 +488,7 @@ impl PlayerService {
                     snap.error_message = None;
                     snap.seek_blocked = is_remote_stream_path(&path);
                     snap.buffered_seek = None; snap.ram_ranges.clear(); snap.disk_ranges.clear();
+                    snap.transfer = None;
                     snap.path = Some(path);
                     snap.title = Some(title);
                     snap.position_secs = start_position_secs.max(0.0);
@@ -674,6 +675,19 @@ impl PlayerService {
                 Ok(())
             }
             other => self.core.lock().handle_command(other),
+        }
+    }
+
+    pub fn update_zip_buffer(&self, token: u64, until_skip: Option<f64>) {
+        let Some(mut core) = self.core.try_lock() else { return };
+        if core.token != token || core.remote.zip_buffer.is_none() { return; }
+        let config = *self.network_cache.read();
+        let seconds = zip_ahead_seconds(config, until_skip);
+        if core.remote.zip_buffer != Some((config, seconds)) {
+            if let Some(mpv) = core.mpv.as_ref() {
+                configure_zip_buffer(mpv, config, seconds);
+                core.remote.zip_buffer = Some((config, seconds));
+            }
         }
     }
 
@@ -1697,6 +1711,7 @@ impl PlayerCore {
             let target = window.map_or(clamped, |(a, b)| clamped.clamp(a, b));
             snap.position_secs = target;
             snap.seek_in_progress = true;
+            snap.zip_byte_position = None;
             (target, exact || window.is_some())
         };
         if self.server_started_stream {
@@ -1817,7 +1832,7 @@ impl PlayerCore {
         self.load_started_at = Instant::now();
         self.ever_loaded = false;
         if let Some(mpv) = self.mpv.as_mut() {
-            self.remote.disk = None;
+            self.remote.detach_disk();
             let config = *self.network_cache.read();
             if !self.server_started_stream {
                 self.remote.disk = crate::disk_cache::Session::start_with_resume(
@@ -1826,7 +1841,7 @@ impl PlayerCore {
                     target_secs > 0.0,
                 );
             }
-            configure_remote_buffer(mpv, config, config.disk_enabled && self.remote.disk.is_some());
+            configure_stream_buffer(mpv, config, &mut self.remote, &path);
             let original = path.to_string_lossy();
             let source = self.remote.disk.as_ref().map_or(original.as_ref(), |cache| cache.url.as_str());
             let _ = mpv.command("loadfile", &[source, "replace"]);
@@ -1886,7 +1901,7 @@ impl PlayerCore {
             });
             self.active_path = Some(path.clone());
             if let Some(mpv) = self.mpv.as_mut() {
-                self.remote.disk = None;
+                self.remote.detach_disk();
                 let _ = mpv.command("loadfile", &[&path.to_string_lossy(), "replace"]);
                 let _ = mpv.set_property("pause", self.remote.restore.is_some_and(|r|r.0));
             }
@@ -2427,13 +2442,22 @@ impl PlayerCore {
                 if self.active_path.as_deref().is_some_and(is_remote_stream_path)
                     && self.remote.timeline_sample.is_none_or(|t| t.elapsed().as_millis() >= 250)
                 {
-                    self.remote.timeline_sample = Some(Instant::now());
+                    let now = Instant::now();
+                    self.remote.timeline_sample = Some(now);
+                    let transfer = self.remote.transfer(mpv, now);
+                    let zip_position = self.remote.zip_buffer.and_then(|_| {
+                        let pos = u64::try_from(mpv.get_property::<i64>("stream-pos").ok()?).ok()?;
+                        let queued = u64::try_from(crate::remote::forward_bytes(mpv)?).ok()?;
+                        Some(pos.saturating_sub(queued))
+                    });
                     let duration = self.snapshot.read().duration_secs;
                     let disk = self.remote.disk.as_ref().map(|cache| cache.timeline(duration)).unwrap_or_default();
                     let ram = crate::remote::packet_ranges(mpv).into_iter()
                         .map(|(a,b)| (a + self.start_offset_secs, b + self.start_offset_secs)).collect();
                     let mut snap = self.snapshot.write();
                     if snap.token == self.token && snap.state != PlaybackState::Loading {
+                        snap.transfer = transfer;
+                        snap.zip_byte_position = if snap.seek_in_progress { None } else { zip_position };
                         snap.disk_ranges = disk;
                         snap.ram_ranges = ram;
                         snap.sequential_only = self
@@ -4157,6 +4181,7 @@ fn sub_pos_from_margin_y(margin_y: i64) -> i64 {
 }
 
 fn configure_local_buffer(mpv: &Mpv) {
+    let _ = mpv.set_property("demuxer-donate-buffer", "yes");
     // Local files are seekable and already benefit from the OS file cache.
     let _ = mpv.set_property("cache-pause-wait", 0.1_f64);
     let _ = mpv.set_property("cache-secs", 12.0_f64);
@@ -4165,7 +4190,35 @@ fn configure_local_buffer(mpv: &Mpv) {
     let _ = mpv.set_property("demuxer-max-back-bytes", 16_i64 * 1_048_576);
 }
 
+fn zip_ahead_seconds(config: NetworkCache, until_skip: Option<f64>) -> u32 {
+    let normal = if config.disk_enabled { 30 } else { 180 };
+    // Leave room for decoding and cache-pause recovery at the boundary.
+    until_skip.map_or(normal, |secs| (secs.floor() as u32).clamp(2, normal))
+}
+
+fn configure_zip_buffer(mpv: &Mpv, config: NetworkCache, seconds: u32) {
+    // Keep unconsumed forward capacity from becoming extra history.
+    let _ = mpv.set_property("demuxer-donate-buffer", "no");
+    let (_, ahead, back) = crate::remote_zip::ram_budget(config);
+    let _ = mpv.set_property("demuxer-max-bytes", i64::from(ahead) * 1_048_576);
+    let _ = mpv.set_property("demuxer-max-back-bytes", i64::from(back) * 1_048_576);
+    let _ = mpv.set_property("cache-secs", f64::from(seconds));
+    let _ = mpv.set_property("demuxer-readahead-secs", f64::from(seconds.min(20)));
+}
+
+fn configure_stream_buffer(mpv: &Mpv, config: NetworkCache, remote: &mut crate::remote::Remote, path: &std::path::Path) {
+    let url = path.to_string_lossy();
+    let zip = url.starts_with("http://127.0.0.1:") && url.contains("/valor-zip/");
+    configure_remote_buffer(mpv, config, config.disk_enabled && (zip || remote.disk.is_some()));
+    remote.zip_buffer = zip.then(|| {
+        // Avoid filling the whole buffer before the first bookmark lookup.
+        configure_zip_buffer(mpv, config, 2);
+        (config, 2)
+    });
+}
+
 fn configure_remote_buffer(mpv: &Mpv, config: NetworkCache, disk: bool) {
+    let _ = mpv.set_property("demuxer-donate-buffer", "yes");
     let (ahead, back) = config.ram_split();
     let _ = mpv.set_property("cache-secs", if disk { 30_f64 } else { 180_f64 });
     let _ = mpv.set_property("cache-pause-wait", crate::remote::STALL_PAUSE_WAIT_SECS[0]);
@@ -4205,14 +4258,14 @@ fn load_path(
     };
     *active_path = Some(path.clone());
     let is_remote = is_remote_stream_path(&path);
-    remote.disk = None;
+    remote.detach_disk();
     if is_remote {
         remote.disk = crate::disk_cache::Session::start_with_resume(
             &path.to_string_lossy(),
             config,
             resume_secs > 0.0,
         );
-        configure_remote_buffer(mpv, config, config.disk_enabled && remote.disk.is_some());
+        configure_stream_buffer(mpv, config, remote, &path);
     } else {
         configure_local_buffer(mpv);
     }
@@ -4241,6 +4294,7 @@ fn load_path(
     state.token = token;
     state.state = PlaybackState::Loading;
     state.seek_blocked = is_remote;
+    state.zip_byte_position = None;
     state.buffered_seek = None; state.ram_ranges.clear(); state.disk_ranges.clear();
     state.sequential_only = false;
     state.path = Some(path.clone());
@@ -4253,6 +4307,7 @@ fn load_path(
     state.active_quality = quality_token_of(&path.to_string_lossy()).unwrap_or_default();
     state.auto_quality_height = 0;
     state.measured_bw_kbps = 0;
+    state.transfer = None;
     if !devices.is_empty() {
         state.audio_devices = devices;
     }
@@ -4411,6 +4466,37 @@ mod tests {
     }
 
     #[test]
+    fn zip_buffer_follows_marker_and_restores_live_ram_split() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        {
+            let mut core = player.core.lock();
+            let PlayerCore { mpv, remote, .. } = &mut *core;
+            configure_stream_buffer(mpv.as_ref().unwrap(), NetworkCache::default(), remote,
+                std::path::Path::new("http://127.0.0.1:1234/valor-zip/a/video.mkv"));
+        }
+        let check = |expected: f64| {
+            let core = player.core.lock();
+            let m = core.mpv.as_ref().unwrap();
+            assert_eq!(m.get_property::<f64>("cache-secs").unwrap(), expected);
+            assert_eq!(m.get_property::<f64>("demuxer-readahead-secs").unwrap(), expected.min(20.));
+        };
+        check(2.);
+        player.update_zip_buffer(0, Some(9.5));
+        check(9.);
+        player.update_zip_buffer(0, Some(0.));
+        check(2.);
+        player.set_network_cache(NetworkCache { ram_mib: 128, ram_forward_pct: 75, ..Default::default() });
+        player.update_zip_buffer(0, None);
+        check(30.);
+        let core = player.core.lock();
+        let m = core.mpv.as_ref().unwrap();
+        assert!(!m.get_property::<bool>("demuxer-donate-buffer").unwrap());
+        assert_eq!(m.get_property::<i64>("demuxer-max-bytes").unwrap(), 72 * 1_048_576);
+        assert_eq!(m.get_property::<i64>("demuxer-max-back-bytes").unwrap(), 24 * 1_048_576);
+    }
+
+    #[test]
     fn network_cache_allocation_reaches_mpv_and_survives_skips() {
         use super::*;
         let player = PlayerService::spawn(None);
@@ -4475,10 +4561,14 @@ mod tests {
         let mut returning = false;
         let mut saw_ram = false;
         let mut saw_disk = false;
+        let mut saw_transfer = false;
         loop {
             player.pump();
             let snap = player.snapshot().read().clone();
             saw_disk |= !snap.disk_ranges.is_empty();
+            if let Some(stats) = snap.transfer {
+                saw_transfer |= !stats.estimated && stats.bytes > 0;
+            }
             saw_ram |= !snap.ram_ranges.is_empty();
             assert_ne!(snap.state, PlaybackState::Error, "{:?}", snap.error_message);
             assert!(start.elapsed().as_secs() < 75, "{:?} at {}", snap.state, snap.position_secs);
@@ -4495,6 +4585,7 @@ mod tests {
                             assert!(saw_ram);
                             if std::env::var_os("VALOR_CHECK_DISK").is_some() {
                                 assert_eq!(saw_disk, std::env::var_os("VALOR_RAM_ONLY").is_none());
+                                if saw_disk { assert!(saw_transfer); }
                             }
                             break;
                         }

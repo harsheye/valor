@@ -56,6 +56,15 @@ pub fn fmt_bytes(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn transfer_labels(snapshot: &PlayerSnapshot) -> (String, String) {
+    let Some(stats) = snapshot.transfer else {
+        return ("—".into(), "—".into());
+    };
+    let format = |n| if n == 0 { "0 B".to_owned() } else { fmt_bytes(n) };
+    let prefix = if stats.estimated { "≈ " } else { "" };
+    (format!("{prefix}{}", format(stats.bytes)), format!("{}/s", format(stats.bytes_per_second)))
+}
+
 pub fn fmt_speed_kbps(kbps: u32) -> String {
     if kbps == 0 {
         return "—".into();
@@ -577,15 +586,17 @@ pub fn render_stats_popover(
 
                     ui.add_space(10.0);
                     section(ui, "NETWORK & BUFFER");
-                    let bw = snapshot
-                        .measured_bw_kbps
-                        .max(meta.map_or(0, |m| m.bitrate_hint_kbps));
+                    let (used, rate) = crate::media_stats::transfer_labels(snapshot);
+                    row(ui, "Bandwidth used", used, None);
                     row(
                         ui,
-                        "Throughput",
-                        fmt_speed_kbps(bw),
+                        "Download speed",
+                        rate,
                         snapshot.remote_starving.then_some(Color32::from_rgb(255, 130, 120)),
                     );
+                    if let Some((active, limit)) = snapshot.zip_connections {
+                        row(ui, "Connections", format!("{active} / {limit}"), None);
+                    }
                     let buffered_ahead = snapshot
                         .ram_ranges
                         .iter()
@@ -605,7 +616,7 @@ pub fn render_stats_popover(
                         },
                         snapshot.remote_starving.then_some(Color32::from_rgb(255, 130, 120)),
                     );
-                    row(ui, "Speed", format!("{:.2}×", snapshot.speed), None);
+                    row(ui, "Playback speed", format!("{:.2}×", snapshot.speed), None);
                     let seek_status = if snapshot.seek_blocked {
                         "Sequential only"
                     } else if snapshot.buffered_seek.is_some() {
@@ -695,6 +706,18 @@ pub fn render_stats_popover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_transfer_labels_distinguish_cached_idle_and_estimated() {
+        let mut snap = PlayerSnapshot::default();
+        assert_eq!(transfer_labels(&snap), ("—".into(), "—".into()));
+        snap.transfer = Some(valor_player::TransferStats::default());
+        assert_eq!(transfer_labels(&snap), ("0 B".into(), "0 B/s".into()));
+        snap.transfer = Some(valor_player::TransferStats {
+            bytes: 2_560_000_000, bytes_per_second: 8_500_000, estimated: true,
+        });
+        assert_eq!(transfer_labels(&snap), ("≈ 2.56 GB".into(), "8.5 MB/s".into()));
+    }
 
     #[test]
     fn detects_tokenized_and_expiring_urls_without_leaking_secrets() {
