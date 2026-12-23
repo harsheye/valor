@@ -7,6 +7,7 @@ mod remote;
 mod transfer;
 pub use transfer::TransferStats;
 pub mod disk_cache;
+pub mod download;
 pub mod preview;
 pub mod queue;
 pub mod service;
@@ -45,7 +46,7 @@ pub struct PlayerSnapshot {
     pub duration_secs: f64,
     pub volume: f64,
     pub muted: bool,
-    /// Live output level (0.0-1.0) sampled from mpv's `audio-1024` meter.
+    /// Live decoded audio peak (0.0-1.0) from the per-frame audio meter.
     pub audio_peak: f32,
     pub speed: f64,
     pub queue: Vec<PlayerQueueEntry>,

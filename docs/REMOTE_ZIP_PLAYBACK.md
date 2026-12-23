@@ -1,8 +1,20 @@
 # Play one video from a remote ZIP
 
+See [ZIP, torrent and magnet playback](ZIP_AND_TORRENT_PLAYBACK.md) for the current architecture and nested ZIP flow. The feasibility notes below describe earlier experiments.
+
 ## Network series
 
-Use Add part or paste up to 16 HTTP(S) ZIP links on separate lines in Network Stream and click Play. Choose a starting episode. Valor sorts SxxExx names across the archives and queues supported videos in the player. Each route resolves to its own archive and entry. Only the current episode retains a page cache. The Library saves episode identities using archive entry names and sizes. Continue Watching uses these identities to find progress after a URL changes. Choose Remember links on this device to keep the original links in the local database, including any access tokens. Otherwise re-enter the links after restarting. Expired links need replacement.
+Use Add part or paste up to 16 HTTP(S) ZIP links on separate lines in Network Stream and click Play. Choose a starting episode. Valor sorts SxxExx names across the archives and queues supported videos in the player. Each route resolves to its own archive and entry. With Auto Next enabled, the idle downloader can cache up to one playable minute of the next episode using the shared ZIP cache budget. The Library saves episode identities using archive entry names and sizes. Continue Watching uses these identities to find progress after a URL changes. Choose Remember links on this device to keep the original links in the local database, including any access tokens. Otherwise re-enter the links after restarting. Expired links need replacement.
+
+### Episode handoff
+
+When Auto Next is on, the last two minutes before EOF or a terminal credits skip trigger read-ahead for the next queue item. The opening plan excludes enabled intro and recap ranges from the first 60 playable seconds. Estimated byte ranges guide downloads only. A shared worker pool handles speculative page reads. All ZIP downloads share 16 origin permits. At most 15 can be speculative, and waiting playback reads get priority. When a decoder needs a queued page, it upgrades the existing request. Concurrency ramps while work remains, independent of measured throughput. A failed page waits five seconds before speculative retry while other pages continue.
+
+Seeking invalidates queued work and releases its scheduling slots immediately. Active HTTP reads check for cancellation between blocking reads and before writing to disk. A blocked socket can hold its permit until the read returns or times out.
+
+In the last 30 seconds, Valor reads staged pages into the shared RAM budget and starts a paused libmpv decoder. Its requests use a generation ID so probing and seeking leave the playing episode active. A leading skip sets an exact media timestamp. The demuxer selects the keyframe and decodes forward. A scene before an intro still plays.
+
+EOF and the automatic credits action use the same queue transition. Valor checks the destination and decoder readiness before transferring the disk lease and swapping render contexts. If preparation was cancelled or is still incomplete, the ordinary open path reuses available pages.
 
 The two supplied ZIPs have separate central directories and six episodes each. The live pair test checked episodes 1 through 12 in order and decoded frames from 5, 6 and 11 across both origins. Run `cargo test -p valor-player live_pair -- --ignored --nocapture` with ZIP_TEST and SECOND set to the direct URLs. True split volumes that share a central directory are unsupported.
 

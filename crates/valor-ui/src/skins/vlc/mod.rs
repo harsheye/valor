@@ -5,6 +5,7 @@ use self::icons::{draw_vlc_cone, draw_vlc_icon, VlcIcon};
 use self::tokens::VlcTokens;
 use crate::player_controller::PlayerController;
 use crate::skins::PlayerSkin;
+use crate::player_ui::PlayerPanel;
 use egui::{
     Align2, Color32, CursorIcon, FontId, Id, Key, Order, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
@@ -118,6 +119,44 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         .data(|d| d.get_temp::<VlcState>(Id::new("vlc_skin_state")))
         .unwrap_or_default();
 
+    let mut opened = false;
+    let options = controller.ui_state().panel == Some(PlayerPanel::Viewing)
+        || controller.ui_state().subtitles_popup_open;
+    let canvas = Rect::from_min_max(win_rect.min, win_rect.max - egui::vec2(0., tk.bar_h + tk.px(14.)));
+    let video = ui.interact(canvas, Id::unique("vlc_video"), Sense::click());
+    if video.double_clicked() { controller.toggle_fullscreen(); }
+    let menu_open = video.context_menu_opened();
+    video.context_menu(|ui| {
+        ui.set_min_width(190.);
+        ui.spacing_mut().interact_size.y = 30.;
+        if ui.button(if controller.playing { "Pause" } else { "Play" }).clicked() { controller.toggle(); ui.close(); }
+        if ui.button(if controller.muted { "Unmute" } else { "Mute" }).clicked() { controller.set_muted(!controller.muted); ui.close(); }
+        ui.separator();
+        for (title, tab) in [("Viewing options", 0), ("Playback speed", 1), ("Chapters", 2), ("Media information", 3)] {
+            if ui.button(title).clicked() {
+                controller.ui_state_mut().viewing_tab = tab;
+                show_options(controller, false);
+                opened = true;
+                ui.close();
+            }
+        }
+        if ui.button("Audio & subtitles").clicked() {
+            show_options(controller, true);
+            opened = true;
+            ui.close();
+        }
+        ui.separator();
+        if ui.selectable_label(state.playlist_open, "Playlist").clicked() { state.playlist_open = !state.playlist_open; ui.close(); }
+        if ui.button("Picture in picture").clicked() { controller.action_mut().toggle_pip = true; ui.close(); }
+        if ui.button(if controller.fullscreen { "Exit fullscreen" } else { "Fullscreen" }).clicked() { controller.toggle_fullscreen(); ui.close(); }
+        if ui.button("Stop").clicked() { controller.exit(); ui.close(); }
+    });
+    let margin = ((win_rect.bottom() - canvas.bottom() + f32::from(controller.ui_state().vlc_subtitle_gap))
+        * 720. / win_rect.height().max(1.)).ceil() as i64;
+    if let Some(cmd) = crate::cnx_player::subtitle_margin_change(ui, controller.snapshot().token, margin) {
+        controller.raw_command(cmd);
+    }
+
     // Expire the held seek position once playback catches up.
     if let Some((held, ts)) = state.seek_hold {
         if ui_state_skip_idle(controller)
@@ -163,7 +202,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         .last_mouse_move
         .map(|t| t.elapsed() > Duration::from_secs(2))
         .unwrap_or(false);
-    let chrome_visible = !controller.fullscreen
+    let chrome_visible = options || opened || menu_open || !controller.fullscreen
         || !idle
         || (controller.snapshot().state == valor_player::PlaybackState::Paused && controller.ui_state().skip_transition.is_none())
         || state.playlist_open
@@ -178,7 +217,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     // Keyboard shortcuts (VLC's own): Space play/pause, arrows seek,
     // up/down volume, f fullscreen, m mute, s subtitles cycle.
     // ------------------------------------------------------------------
-    if !ctx.egui_wants_keyboard_input() {
+    if !menu_open && !ctx.egui_wants_keyboard_input() {
         ui.input(|i| {
             if i.key_pressed(Key::Space) {
                 controller.toggle();
@@ -205,8 +244,13 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             if i.key_pressed(Key::M) {
                 controller.set_muted(!controller.muted);
             }
+            if i.key_pressed(Key::S) { cycle_subtitles(controller); }
             if i.key_pressed(Key::Escape) {
-                controller.exit();
+                if options {
+                    controller.ui_state_mut().panel = None;
+                    controller.ui_state_mut().subtitles_popup_open = false;
+                } else if state.playlist_open { state.playlist_open = false; }
+                else { controller.exit(); }
             }
         });
     }
@@ -390,9 +434,13 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             controller.toggle_fullscreen();
         }
         let set_r = Rect::from_center_size(Pos2::new(fs_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
-        if vlc_button(ui, set_r, Id::new("vlc_settings"), VlcIcon::Settings, &tk, false, "Settings").clicked() {
-            let open = controller.ui_state().more_options_open;
-            controller.ui_state_mut().more_options_open = !open;
+        if vlc_button(ui, set_r, Id::new("vlc_settings"), VlcIcon::Settings, &tk, controller.ui_state().panel == Some(PlayerPanel::Viewing), "Viewing options").clicked() {
+            if controller.ui_state().panel == Some(PlayerPanel::Viewing) {
+                controller.ui_state_mut().panel = None;
+            } else {
+                show_options(controller, false);
+                opened = true;
+            }
         }
         let speed_r = Rect::from_center_size(Pos2::new(set_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
         if vlc_button(ui, speed_r, Id::new("vlc_speed"), VlcIcon::Speed, &tk, false, &format!("Speed {:.2}x", controller.speed)).clicked() {
@@ -410,7 +458,12 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         let subs_r = Rect::from_center_size(Pos2::new(speed_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
         let subs_active = controller.active_subtitle.is_some();
         if vlc_button(ui, subs_r, Id::new("vlc_subs"), VlcIcon::Subtitles, &tk, subs_active, "Subtitles").clicked() {
-            cycle_subtitles(controller);
+            if controller.ui_state().subtitles_popup_open {
+                controller.ui_state_mut().subtitles_popup_open = false;
+            } else {
+                show_options(controller, true);
+                opened = true;
+            }
         }
 
         // Volume: mute button + horizontal slider (VLC's right-side slider).
@@ -574,29 +627,20 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     // Buffering / loading: VLC shows a small spinner in the center.
     // ------------------------------------------------------------------
     if controller.buffering && controller.error().is_none() {
-        let center = win_rect.center();
-        let t = ctx.input(|i| i.time) as f32;
-        let r = tk.px(22.0);
-        let start = t * 5.0;
-        let pts: Vec<Pos2> = (0..=20)
-            .map(|i| {
-                let a = start + (i as f32 / 20.0) * std::f32::consts::PI * 1.4;
-                Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
-            })
-            .collect();
-        ui.painter().add(egui::Shape::line(pts, Stroke::new(tk.px(3.5), tk.accent)));
-        ctx.request_repaint_after(Duration::from_millis(16));
+        crate::spinner::playback_spinner(ui, win_rect.center(), tk.px(22.), tk.accent,
+            controller.ui_state().prefers_reduced_motion);
     }
 
     // Subtitles (VLC renders them low, in a plain sans font).
     if !controller.cues.trim().is_empty() {
-        let y = win_rect.bottom() - tk.sub_bottom;
+
         let g = ui.painter().layout(
             controller.cues.clone(),
             FontId::proportional(tk.sub_font_size),
             Color32::WHITE,
             win_rect.width() * 0.8,
         );
+        let y = canvas.bottom() - f32::from(controller.ui_state().vlc_subtitle_gap) - g.size().y * 0.5;
         let bg = Rect::from_center_size(Pos2::new(win_rect.center().x, y), g.size() + Vec2::new(tk.px(16.0), tk.px(6.0)));
         ui.painter().rect_filled(bg, tk.bar_radius, Color32::from_black_alpha(120));
         ui.painter().galley(
@@ -606,7 +650,14 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         );
     }
 
+    controller.show_options(ui, opened);
     ctx.data_mut(|d| d.insert_temp(Id::new("vlc_skin_state"), state));
+}
+
+fn show_options(controller: &mut PlayerController<'_>, tracks: bool) {
+    let state = controller.ui_state_mut();
+    state.panel = (!tracks).then_some(PlayerPanel::Viewing);
+    state.subtitles_popup_open = tracks;
 }
 
 fn ui_state_skip_idle(controller: &PlayerController<'_>) -> bool {
@@ -689,4 +740,40 @@ fn truncate(text: &str, max_chars: usize) -> String {
         return text.to_string();
     }
     text.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
+}
+
+#[test]
+fn vlc_toolbar_opens_options_and_tracks() {
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
+    let tokens = crate::shell_tokens::ShellTokens::default();
+    let tk = VlcTokens::for_viewport(rect, tokens.accent);
+    let snapshot = valor_player::PlayerSnapshot::default();
+    for (slot, panel) in [(1., "cnx_viewing_panel"), (3., "cnx_subs_audio_panel"), (0., "context")] {
+        let ctx = egui::Context::default();
+        let mut state = crate::player_ui::PlayerUiState::default();
+        let pos = rect.max - Vec2::new(
+            tk.px(10.) + tk.btn_size * 0.5 + slot * (tk.btn_size + tk.group_gap),
+            tk.bar_h * 0.5,
+        );
+        let (pos, button) = if panel == "context" {
+            (rect.center(), egui::PointerButton::Secondary)
+        } else { (pos, egui::PointerButton::Primary) };
+        for press in [None, Some(true), Some(false)] {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = press {
+                events.push(egui::Event::PointerButton {
+                    pos, pressed, button, modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                render_vlc(ui, &mut PlayerController::new(&snapshot, &tokens, None, &mut state, None, &mut |_| {}));
+            });
+            output.textures_delta.clear();
+        }
+        if panel == "context" {
+            assert!(egui::Popup::is_any_open(&ctx));
+        } else {
+            assert!(ctx.memory(|m| m.area_rect(Id::new(panel)).is_some()), "{panel}");
+        }
+    }
 }

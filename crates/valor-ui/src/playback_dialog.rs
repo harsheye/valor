@@ -8,7 +8,10 @@ pub enum Choice {
 pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
     let s = raw.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|key| s.contains(key));
-    if has(&["val-114"]) {
+    if has(&["val-115", "http 429"]) {
+        ("VAL-115", "Streaming limit reached",
+         "The host limited requests or transfers. Wait for the limit to reset before retrying.")
+    } else if has(&["val-114"]) {
         ("VAL-114", "This link opened a web page",
          "The host returned a page instead of media. Open it in your browser, sign in if needed, then paste a direct media link into Valor.")
     } else if has(&["val-113"]) {
@@ -425,6 +428,7 @@ fn mpv_codes_have_actionable_messages() {
     );
     assert_eq!(explain("Raw(-17)").0, "VAL-105");
     assert_eq!(explain("HTTP 403").0, "VAL-102");
+    assert_eq!(explain("HTTP 429").0, "VAL-115");
     assert_eq!(explain("Raw(-15)").0, "VAL-109");
     assert!(!explain("Raw(-99)").2.contains("Raw"));
 }

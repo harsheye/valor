@@ -6,7 +6,6 @@ use egui::{
     TextureHandle, TextureOptions, Ui, Vec2,
 };
 use std::ops::RangeInclusive;
-use std::time::{Duration, Instant};
 
 use crate::{
     cnx_kit::cnx_select,
@@ -345,7 +344,6 @@ pub fn render_modal(
     let shortcuts_open_id = scope_id.with("settings_shortcuts_modal");
     let confirm_dialog_id = scope_id.with("settings_confirm_dialog");
     let integration_dialog_id = scope_id.with("settings_integration_dialog");
-    let saved_toast_id = scope_id.with("settings_saved_toast_until");
     let slider_dragging_id = scope_id.with("settings_slider_dragging");
     let pending_save_id = scope_id.with("settings_pending_save");
 
@@ -354,9 +352,6 @@ pub fn render_modal(
         ui.data(|d| d.get_temp(confirm_dialog_id)).unwrap_or(None);
     let mut integration_dialog: Option<IntegrationDialogKind> =
         ui.data(|d| d.get_temp(integration_dialog_id)).unwrap_or(None);
-    let mut saved_until: Option<Instant> =
-        ui.data(|d| d.get_temp(saved_toast_id)).unwrap_or(None);
-    let mut temp_changed = false;
     let mut slider_is_dragging = false;
 
     let dismiss = ui
@@ -386,7 +381,7 @@ pub fn render_modal(
     }
 
     let mut modal_tokens = tokens.clone();
-    if state.settings.skin_id == "netflix" {
+    if matches!(state.settings.skin_id.as_str(), "netflix" | "vlc") {
         modal_tokens.content_surface = Color32::from_rgb(13, 13, 15);
         modal_tokens.card_fill = Color32::from_rgb(22, 22, 26);
         modal_tokens.field_fill = Color32::from_rgb(20, 20, 24);
@@ -442,8 +437,38 @@ pub fn render_modal(
             render_modal_header(&mut inner_ui, state, mt, icons);
             inner_ui.add_space(8.0);
 
-            render_tab_strip(&mut inner_ui, state, mt, icons);
-            inner_ui.add_space(16.0);
+            if state.settings.skin_id == "vlc" && inner_ui.available_width() >= 820.0 {
+                let mut body = inner_ui.available_rect_before_wrap();
+                let rail = Rect::from_min_size(body.min, vec2(158., body.height()));
+                let mut nav = inner_ui.new_child(egui::UiBuilder::new().max_rect(rail));
+                egui::ScrollArea::vertical().id_salt("vlc_settings_nav").show(&mut nav, |ui| {
+                    for (i, cat) in SETTINGS_CATEGORIES.iter().enumerate() {
+                        if i == 0 || i == 5 {
+                            ui.add_space(8.);
+                            ui.label(RichText::new(if i == 0 { "WATCHING" } else { "APPLICATION" })
+                                .size(11.).strong().color(mt.text_secondary));
+                            ui.add_space(5.);
+                        }
+                        let selected = state.settings_section == i;
+                        let (r, resp) = ui.allocate_exact_size(vec2(148., 39.), Sense::click());
+                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, cat.title));
+                        if selected || resp.hovered() || resp.has_focus() {
+                            ui.painter().rect_filled(r, 8., if selected { mt.accent.gamma_multiply(0.2) } else { mt.hover_fill });
+                        }
+                        let fg = if selected { mt.text_primary } else { mt.text_secondary };
+                        icons.paint_icon(ui, cat.icon, Rect::from_center_size(pos2(r.left()+19.,r.center().y),vec2(17.,17.)), if selected { mt.accent } else { fg });
+                        ui.painter().text(pos2(r.left()+36.,r.center().y), Align2::LEFT_CENTER, cat.title, FontId::proportional(14.), fg);
+                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { state.settings_section = i; }
+                    }
+                });
+                inner_ui.painter().vline(rail.right(), rail.y_range(), Stroke::new(1., mt.divider));
+                body.min.x = rail.right() + 20.;
+                inner_ui = inner_ui.new_child(egui::UiBuilder::new().max_rect(body));
+                inner_ui.set_clip_rect(body);
+            } else {
+                render_tab_strip(&mut inner_ui, state, mt, icons);
+                inner_ui.add_space(16.0);
+            }
 
             let active_idx = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
             let cat = &SETTINGS_CATEGORIES[active_idx];
@@ -500,14 +525,12 @@ pub fn render_modal(
                                     &mut slider_is_dragging,
                                 ),
                                 "subtitles" => {
-                                    if render_subtitles_tab(
+                                    render_subtitles_tab(
                                         ui,
                                         state,
                                         mt,
                                         &mut slider_is_dragging,
-                                    ) {
-                                        temp_changed = true;
-                                    }
+                                    );
                                 }
                                 "casting" => render_streaming_tab(ui, state, mt),
                                 "library" => {
@@ -551,16 +574,14 @@ pub fn render_modal(
     let settings_changed = state.settings != before_settings;
     if settings_changed {
         pending_save = true;
-        saved_until = Some(Instant::now() + Duration::from_millis(1600));
         if state.settings.valor_share != before_settings.valor_share && action == ShellAction::None {
             action = ShellAction::SaveValorShareSettings;
         }
-    } else if temp_changed {
-        saved_until = Some(Instant::now() + Duration::from_millis(1600));
+
     }
 
     if pending_save && (!slider_is_dragging || (was_dragging && !slider_is_dragging)) {
-        let _ = state.settings.save();
+        state.save_preferences();
         pending_save = false;
     }
 
@@ -590,17 +611,8 @@ pub fn render_modal(
             mt,
             kind,
             &mut confirm_dialog,
-            &mut saved_until,
         ) {
             action = act;
-        }
-    }
-
-    if let Some(until) = saved_until {
-        if Instant::now() < until {
-            render_saved_toast(ui, modal_rect, mt, until);
-        } else {
-            saved_until = None;
         }
     }
 
@@ -608,7 +620,6 @@ pub fn render_modal(
         d.insert_temp(shortcuts_open_id, shortcuts_open);
         d.insert_temp(confirm_dialog_id, confirm_dialog);
         d.insert_temp(integration_dialog_id, integration_dialog);
-        d.insert_temp(saved_toast_id, saved_until);
     });
 
     action
@@ -2648,6 +2659,7 @@ fn render_subtitles_tab(
     slider_is_dragging: &mut bool,
 ) -> bool {
     let before = (
+        state.settings.vlc_subtitle_gap,
         state.settings.subtitle_font.clone(),
         state.settings.subtitle_scale_pct,
         state.settings.subtitle_color.clone(),
@@ -2675,7 +2687,12 @@ fn render_subtitles_tab(
                 StrokeKind::Inside,
             );
 
-            // Sample subtitle pill at bottom center.
+            let vlc = state.settings.skin_id == "vlc";
+            if vlc {
+                let y = rect.bottom() - 14.;
+                ui.painter().hline(rect.left()+12. ..=rect.right()-12., y, Stroke::new(3., Color32::GRAY));
+                ui.painter().hline(rect.left()+12. ..=rect.center().x, y, Stroke::new(3., tokens.accent));
+            }
             let preview_size = 16.0 * (state.settings.subtitle_scale_pct.clamp(75, 150) as f32 / 100.0);
             let fg_col = parse_hex_color(&state.settings.subtitle_color).unwrap_or(Color32::WHITE);
             let bg_col = match state.settings.subtitle_backdrop.as_str() {
@@ -2695,7 +2712,9 @@ fn render_subtitles_tab(
             );
             let pill_size = galley.size() + vec2(20.0, 10.0);
             let pill_rect = Rect::from_center_size(
-                pos2(rect.center().x, rect.bottom() - 28.0),
+                pos2(rect.center().x, rect.bottom() - if vlc {
+                    14. + f32::from(state.settings.vlc_subtitle_gap) + pill_size.y * 0.5
+                } else { 28. }),
                 pill_size,
             );
             if bg_col != Color32::TRANSPARENT {
@@ -2710,6 +2729,11 @@ fn render_subtitles_tab(
 
             ui.add_space(16.0);
 
+            if vlc {
+                ui.label("Timeline gap");
+                let response = ui.add(egui::Slider::new(&mut state.settings.vlc_subtitle_gap, 4..=44).suffix(" px"));
+                *slider_is_dragging |= response.dragged();
+            }
             let cur_lang = if !state.settings.subtitles_overlay
                 || state.settings.default_sub_lang.eq_ignore_ascii_case("off")
             {
@@ -2882,6 +2906,7 @@ fn render_subtitles_tab(
                 if resp.clicked() {
                     state.settings.subtitle_font = "Inter".to_string();
                     state.settings.subtitle_scale_pct = 100;
+                    state.settings.vlc_subtitle_gap = 16;
                     state.settings.subtitle_color = "#FFFFFF".to_string();
                     state.settings.subtitle_backdrop = "semi".to_string();
                     state.settings.subtitles_overlay = true;
@@ -2892,6 +2917,7 @@ fn render_subtitles_tab(
     });
 
     let after = (
+        state.settings.vlc_subtitle_gap,
         state.settings.subtitle_font.clone(),
         state.settings.subtitle_scale_pct,
         state.settings.subtitle_color.clone(),
@@ -3358,24 +3384,22 @@ fn render_library_tab(
                 mr.shrink(6.0),
                 tokens.text_primary,
             );
-            egui::Popup::menu(&mresp).show(|ui| {
-                ui.set_min_width(160.0);
-                if ui.button("Rescan").clicked() {
-                    out = Some(ShellAction::ScanFolder(folder.path.clone()));
-                    ui.close();
-                }
-                if ui.button("Exclude subfolder…").clicked() {
-                    out = Some(ShellAction::ExcludeSubfolderInRoot(folder.path.clone()));
-                    ui.close();
-                }
-                if ui
-                    .button(RichText::new("Remove").color(tokens.danger_text))
-                    .clicked()
-                {
-                    out = Some(ShellAction::RemoveFolder(folder.path.clone()));
-                    ui.close();
-                }
-            });
+            egui::Popup::menu(&mresp)
+                .frame(egui::Frame::popup(ui.style()).fill(tokens.card_fill).corner_radius(5).inner_margin(3))
+                .show(|ui| {
+                    ui.set_width(200.);
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    for (icon, label, action, color) in [
+                        ("refresh", "Rescan", ShellAction::ScanFolder(folder.path.clone()), tokens.text_primary),
+                        ("folder", "Exclude subfolder…", ShellAction::ExcludeSubfolderInRoot(folder.path.clone()), tokens.text_primary),
+                        ("trash", "Remove", ShellAction::RemoveFolder(folder.path.clone()), tokens.danger_text),
+                    ] {
+                        if crate::ui_kit::menu_action(ui, icon, label, color, tokens.hover_fill, None) {
+                            out = Some(action);
+                            ui.close();
+                        }
+                    }
+                });
             hairline(ui, tokens);
         }
     }
@@ -3397,15 +3421,20 @@ fn render_library_tab(
                         out = Some(ShellAction::ExcludeSubfolderInRoot(root.path.clone()));
                     }
                 } else {
-                    egui::Popup::menu(&button).show(|ui| {
-                        ui.label(if state.root_folders.is_empty() { "Add a library folder first." } else { "Choose a parent folder" });
-                        for root in &state.root_folders {
-                            if ui.button(root.path.display().to_string()).clicked() {
-                                out = Some(ShellAction::ExcludeSubfolderInRoot(root.path.clone()));
-                                ui.close();
-                            }
-                        }
-                    });
+                    egui::Popup::menu(&button)
+                        .frame(egui::Frame::popup(ui.style()).fill(tokens.card_fill).corner_radius(5))
+                        .show(|ui| {
+                            ui.set_width(220.);
+                            ui.label(if state.root_folders.is_empty() { "Add a library folder first." } else { "Choose a parent folder" });
+                            egui::ScrollArea::vertical().max_height(288.).show(ui, |ui| {
+                                for root in &state.root_folders {
+                                    if crate::ui_kit::menu_action(ui, "folder", &root.path.display().to_string(), tokens.text_primary, tokens.hover_fill, None) {
+                                        out = Some(ShellAction::ExcludeSubfolderInRoot(root.path.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
                 }
             });
         },
@@ -5057,7 +5086,6 @@ fn render_confirmation_dialog(
     tokens: &ShellTokens,
     kind: ConfirmDialogKind,
     confirm_dialog: &mut Option<ConfirmDialogKind>,
-    saved_until: &mut Option<Instant>,
 ) -> Option<ShellAction> {
     let mut out = None;
     let screen = ui.ctx().content_rect();
@@ -5135,9 +5163,7 @@ fn render_confirmation_dialog(
                                 }
                                 ConfirmDialogKind::ResetDefaults => {
                                     state.settings = valor_core::settings::Settings::default();
-                                    let _ = state.settings.save();
-                                    *saved_until =
-                                        Some(Instant::now() + Duration::from_millis(1600));
+                                    state.save_preferences();
                                 }
                             }
                             *confirm_dialog = None;
@@ -5278,63 +5304,6 @@ fn shortcut_group(ui: &mut Ui, tokens: &ShellTokens, title: &str, rows: &[(&str,
         });
         ui.add_space(6.0);
     }
-}
-
-fn render_saved_toast(ui: &Ui, bounds: Rect, tokens: &ShellTokens, until: Instant) {
-    let remaining = until.saturating_duration_since(Instant::now());
-    ui.ctx()
-        .request_repaint_after(remaining.min(Duration::from_millis(32)));
-
-    // Smooth ease-out fade on the final 280 ms so the pill never pops off abruptly.
-    let alpha = (remaining.as_secs_f32() / 0.28).clamp(0.0, 1.0);
-    let slide = (1.0 - alpha) * 8.0;
-
-    let toast_w = 104.0_f32;
-    let toast_h = 36.0_f32;
-    let pos = pos2(
-        bounds.max.x - toast_w - 22.0,
-        bounds.max.y - toast_h - 22.0 + slide,
-    );
-
-    let emerald = Color32::from_rgb(52, 211, 153);
-    egui::Area::new(Id::new("settings_saved_toast"))
-        .order(egui::Order::Tooltip)
-        .fixed_pos(pos)
-        .show(ui.ctx(), |ui| {
-            let (r, _) = ui.allocate_exact_size(vec2(toast_w, toast_h), Sense::hover());
-            let p = ui.painter();
-            // Subtle soft shadow behind elevated pill.
-            p.rect_filled(
-                r.translate(vec2(0.0, 4.0)),
-                CornerRadius::same(18),
-                Color32::from_black_alpha((120.0 * alpha) as u8),
-            );
-            p.rect(
-                r,
-                CornerRadius::same(18),
-                Color32::from_rgba_unmultiplied(22, 24, 28, (242.0 * alpha) as u8),
-                Stroke::new(1.0, emerald.gamma_multiply(0.45 * alpha)),
-                StrokeKind::Inside,
-            );
-            // Crisp emerald checkmark badge.
-            let c = pos2(r.left() + 20.0, r.center().y);
-            p.circle_filled(c, 9.5, emerald.gamma_multiply(0.18 * alpha));
-            p.circle_stroke(
-                c,
-                9.5,
-                Stroke::new(1.2, emerald.gamma_multiply(0.65 * alpha)),
-            );
-            let check_stroke = Stroke::new(1.9, emerald.gamma_multiply(alpha));
-            p.line_segment([c + vec2(-3.8, 0.2), c + vec2(-1.0, 3.2)], check_stroke);
-            p.line_segment([c + vec2(-1.0, 3.2), c + vec2(4.2, -3.0)], check_stroke);
-            p.text(
-                pos2(r.left() + 38.0, r.center().y),
-                Align2::LEFT_CENTER,
-                "Saved",
-                crate::cnx_theme::font_outfit_semibold(13.5),
-                tokens.text_primary.gamma_multiply(alpha),
-            );
-        });
 }
 
 #[cfg(test)]
@@ -5496,6 +5465,7 @@ mod tests {
             (1280.0, 800.0, 1.0, 8),
         ]
         .into_iter()
+        .chain((0..SETTINGS_CATEGORIES.len()).map(|tab| (1180.0, 800.0, 1.0, tab)))
         .chain((0..SETTINGS_CATEGORIES.len()).map(|tab| (960.0, 600.0, 1.0, tab)))
         {
             ctx.set_zoom_factor(zoom);
@@ -5503,6 +5473,7 @@ mod tests {
             state.selected_nav = NavItem::Home;
             state.settings_modal_open = true;
             state.settings_section = tab;
+            if w == 1180.0 { state.settings.skin_id = "vlc".into(); }
             if w == 960.0 {
                 state.settings.skin_id = "netflix".into();
             }

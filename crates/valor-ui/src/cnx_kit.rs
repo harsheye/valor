@@ -1,6 +1,6 @@
 
 use egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Id, Order, Painter, Rect, Response,
+    self, Align2, Color32, CornerRadius, CursorIcon, Id, Painter, Rect, Response,
     Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
@@ -812,13 +812,14 @@ pub fn cnx_toggle(ui: &mut Ui, id: Id, on: &mut bool) -> bool {
 }
 
 pub(crate) fn dismiss_select(ctx: &egui::Context) -> bool {
-    let pass = ctx.cumulative_pass_nr();
-    ctx.data_mut(|data| {
-        let Some((id, shown)) = data.get_temp::<(Id,u64)>(Id::new("visible_cnx_select")) else {return false};
-        if pass.saturating_sub(shown)>1 || !data.get_temp::<bool>(id).unwrap_or(false) {return false;}
-        data.insert_temp(id, false);
-        true
-    })
+    let Some(id) = ctx.data(|d| d.get_temp::<Id>(Id::new("visible_cnx_select"))) else {
+        return false;
+    };
+    if !egui::Popup::is_id_open(ctx, id) {
+        return false;
+    }
+    egui::Popup::close_id(ctx, id);
+    true
 }
 
 pub fn cnx_select(
@@ -830,149 +831,187 @@ pub fn cnx_select(
     options: &[&str],
     disabled: bool,
 ) -> Option<usize> {
-    let palette = crate::ui_kit::palette(ui.ctx());
-    let width = width.min(ui.available_width().max(48.));
-    let open_id = id.with("open");
-    let mut is_open = ui.data(|d| d.get_temp::<bool>(open_id)).unwrap_or(false);
-    let (rect, resp) = ui.allocate_exact_size(
+    use crate::ui_kit::layout_single_line_ellipsis;
+    use egui::{FontId, Key, Popup};
+    let pal = crate::ui_kit::palette(ui.ctx());
+    let width = width.min(ui.available_width()).max(1.);
+    let enabled = !disabled && !options.is_empty() && ui.is_enabled();
+    let popup_id = id.with("choices");
+    let confirm = enabled
+        && Popup::is_id_open(ui.ctx(), popup_id)
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter));
+    let (r, resp) = ui.allocate_exact_size(
         vec2(width, height),
-        if disabled { Sense::hover() } else { Sense::click() },
-    );
-    if !disabled && resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    if !disabled && resp.clicked() {
-        is_open = !is_open;
-        ui.data_mut(|d| d.insert_temp(open_id, is_open));
-    }
-    let bg = if !disabled && resp.hovered() {
-        palette.card_hover
-    } else {
-        palette.subtle_btn_bg
-    };
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(R_INPUT), bg);
-    ui.painter().rect_stroke(
-        rect,
-        CornerRadius::same(R_INPUT),
-        Stroke::new(1.0, palette.line),
-        StrokeKind::Inside,
-    );
-    let mut cur_job = egui::text::LayoutJob::single_section(
-        current_label.to_owned(),
-        egui::text::TextFormat {
-            font_id: font_outfit_medium(13.0),
-            color: if disabled { palette.text_3 } else { palette.text },
-            ..Default::default()
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
         },
     );
-    cur_job.wrap = egui::text::TextWrapping {
-        max_width: (width - 38.0).max(20.0),
-        max_rows: 1,
-        break_anywhere: true,
-        overflow_character: Some('…'),
-    };
-    let cur_galley = ui.ctx().fonts_mut(|f| f.layout_job(cur_job));
-    ui.painter().galley(
-        pos2(rect.left() + 12.0, rect.center().y - cur_galley.size().y * 0.5),
-        cur_galley,
-        if disabled { palette.text_3 } else { palette.text },
-    );
-    let chev_r = Rect::from_center_size(pos2(rect.right() - 16.0, rect.center().y), vec2(14.0, 14.0));
-    draw_cnx_icon(
-        ui.painter(),
-        chev_r,
-        CnxIcon::ChevronDown,
-        if disabled { palette.text_3 } else { palette.text_2 },
-        1.5,
-    );
-
-    let mut picked = None;
-    if is_open && (ui.input(|i| i.key_pressed(egui::Key::Escape)) || !ui.is_rect_visible(rect)) {
-        ui.data_mut(|d| d.insert_temp(open_id, false));
-        is_open = false;
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, current_label));
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    if is_open && !disabled {
-        let pass = ui.ctx().cumulative_pass_nr();
-        ui.data_mut(|d| d.insert_temp(Id::new("visible_cnx_select"), (open_id,pass)));
-        let screen = ui.ctx().content_rect();
-        let rows = options.len().min(7).min(((screen.height() - 24.) / 34.).floor().max(1.) as usize);
-        let pop_h = rows as f32 * 34.0 + 8.0;
-        let fits_below = rect.bottom() + 4.0 + pop_h <= screen.bottom() - 8.0;
-        let fits_above = rect.top() - 4.0 - pop_h >= screen.top() + 8.0;
-        let pop_y = if fits_below || !fits_above {
-            (rect.bottom() + 4.0).min((screen.bottom() - pop_h - 8.0).max(8.0))
-        } else {
-            (rect.top() - pop_h - 4.0).max(8.0)
-        };
-        let pop_pos = pos2(rect.left().clamp(screen.left() + 6., (screen.right() - width - 6.).max(screen.left() + 6.)), pop_y);
-        let pop_rect = Rect::from_min_size(pop_pos, vec2(width, pop_h));
-        if ui.input(|i| i.pointer.any_click()) {
-            if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
-                if !pop_rect.contains(p) && !rect.contains(p) {
-                    ui.data_mut(|d| d.insert_temp(open_id, false));
-                }
-            }
+    let popup = Popup::from_toggle_button_response(&resp).id(popup_id);
+    let open = popup.is_open();
+    let hot = enabled && (open || resp.hovered() || resp.has_focus());
+    let fg = if enabled { pal.text } else { pal.text_3 };
+    let p = ui.painter();
+    p.rect_filled(r, 5, pal.subtle_btn_bg);
+    if hot {
+        p.rect_filled(r, 5, pal.card_hover);
+    }
+    p.rect_stroke(
+        r,
+        5,
+        Stroke::new(
+            1.,
+            if open || resp.has_focus() {
+                pal.accent
+            } else {
+                pal.line
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    let label = layout_single_line_ellipsis(
+        ui.ctx(),
+        current_label,
+        FontId::proportional(14.),
+        fg,
+        (width - 38.).max(1.),
+    );
+    p.galley(r.left_center() + vec2(11., -label.size().y / 2.), label, fg);
+    let c = r.right_center() - vec2(17., 0.);
+    let dy = if open { -2.5 } else { 2.5 };
+    p.add(Shape::line(
+        vec![c + vec2(-5., -dy), c + vec2(0., dy), c + vec2(5., -dy)],
+        Stroke::new(1.6, fg),
+    ));
+    if !enabled || !ui.is_rect_visible(r) {
+        if open {
+            Popup::close_id(ui.ctx(), popup_id);
         }
-        egui::Area::new(id.with("popup"))
-            .order(Order::Tooltip)
-            .fixed_pos(pop_pos)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(palette.card)
-                    .stroke(Stroke::new(1.0, palette.line))
-                    .corner_radius(CornerRadius::same(R_INPUT))
-                    .shadow(panel_shadow())
-                    .inner_margin(4.0)
-                    .show(ui, |ui| {
-                        ui.set_width(width - 10.0);
-                        ui.spacing_mut().item_spacing.y = 2.;
-                        egui::ScrollArea::vertical()
-                            .id_salt(id.with("scroll"))
-                            .max_height((pop_h - 8.0).max(32.0))
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                for (idx, opt) in options.iter().enumerate() {
-                                    let (r, r_resp) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::click());
-                                    if r_resp.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                        ui.painter().rect_filled(r, CornerRadius::same(6), palette.card_hover);
-                                    }
-                                    let is_cur = *opt == current_label;
-                                    if is_cur {
-                                        ui.painter().rect_filled(r, CornerRadius::same(6), palette.accent_tint);
-                                        crate::icons::paint_asset(ui.painter(), Rect::from_center_size(r.right_center() - vec2(15., 0.), vec2(16., 16.)),
-                                            "check", palette.accent);
-                                    }
-                                    let fg = palette.text;
-                                    let mut opt_job = egui::text::LayoutJob::single_section(
-                                        (*opt).to_owned(),
-                                        egui::text::TextFormat {
-                                            font_id: font_outfit_medium(12.5),
-                                            color: fg,
-                                            ..Default::default()
-                                        },
-                                    );
-                                    opt_job.wrap = egui::text::TextWrapping {
-                                        max_width: (r.width() - 36.0).max(20.0),
-                                        max_rows: 1,
-                                        break_anywhere: true,
-                                        overflow_character: Some('…'),
-                                    };
-                                    let opt_galley = ui.ctx().fonts_mut(|f| f.layout_job(opt_job));
-                                    ui.painter().galley(
-                                        pos2(r.left() + 10.0, r.center().y - opt_galley.size().y * 0.5),
-                                        opt_galley,
-                                        fg,
-                                    );
-                                    if r_resp.clicked() {
-                                        picked = Some(idx);
-                                        ui.data_mut(|d| d.insert_temp(open_id, false));
-                                    }
-                                }
-                            });
-                    });
-            });
+        return None;
     }
+    let mut picked = None;
+    let cursor = id.with("choice_cursor");
+    let selected = options.iter().position(|s| *s == current_label);
+    if !open || resp.clicked() {
+        ui.data_mut(|d| d.insert_temp(cursor, selected.unwrap_or(0)));
+    }
+    popup
+        .frame(
+            egui::Frame::new()
+                .fill(pal.card)
+                .stroke(Stroke::new(1., pal.line))
+                .corner_radius(5)
+                .shadow(panel_shadow()),
+        )
+        .width(width)
+        .gap(4.)
+        .show(|ui| {
+            ui.data_mut(|d| d.insert_temp(Id::new("visible_cnx_select"), popup_id));
+            ui.set_width((width - 2.).max(1.));
+            ui.spacing_mut().item_spacing.y = 0.;
+            let mut active = ui
+                .data(|d| d.get_temp::<usize>(cursor))
+                .unwrap_or(0)
+                .min(options.len() - 1);
+            let moved = ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, Key::ArrowDown) {
+                    active = (active + 1).min(options.len() - 1);
+                } else if i.consume_key(egui::Modifiers::NONE, Key::ArrowUp) {
+                    active = active.saturating_sub(1);
+                } else if i.consume_key(egui::Modifiers::NONE, Key::Home) {
+                    active = 0;
+                } else if i.consume_key(egui::Modifiers::NONE, Key::End) {
+                    active = options.len() - 1;
+                } else {
+                    return false;
+                }
+                true
+            });
+            let pointer_moved = resp.clicked() || ui.input(|i| i.pointer.delta() != Vec2::ZERO);
+            let keyboard = ui.data_mut(|d| {
+                d.insert_temp(cursor, active);
+                let mode = d.get_temp_mut_or_default::<bool>(cursor.with("keyboard"));
+                if moved {
+                    *mode = true;
+                } else if pointer_moved {
+                    *mode = false;
+                }
+                *mode
+            });
+            if confirm {
+                picked = Some(active);
+                ui.close();
+            }
+            let h = (ui.ctx().content_rect().height() - 28.).clamp(36., 288.);
+            let mut scroll = egui::ScrollArea::vertical()
+                .max_height(h)
+                .auto_shrink([false, true]);
+            if moved || resp.clicked() {
+                scroll =
+                    scroll.vertical_scroll_offset((active as f32 * 36. - h / 2. + 18.).max(0.));
+            }
+            scroll.show_rows(ui, 36., options.len(), |ui, rows| {
+                for idx in rows {
+                    let text = options[idx];
+                    let checked = selected == Some(idx);
+                    let (row, hit) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+                    let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
+                    hit.widget_info(|| {
+                        egui::WidgetInfo::selected(egui::Role::RadioButton, true, checked, text)
+                    });
+                    let hot = if keyboard {
+                        active == idx
+                    } else {
+                        hit.hovered() || hit.has_focus()
+                    };
+                    let p = ui.painter();
+                    if hot {
+                        p.rect_filled(row, 3, pal.card_hover);
+                    }
+                    if checked {
+                        p.rect_filled(
+                            Rect::from_min_size(row.min, vec2(3., row.height())),
+                            0,
+                            pal.accent,
+                        );
+                        crate::icons::paint_asset(
+                            p,
+                            Rect::from_center_size(
+                                row.left_center() + vec2(17., 0.),
+                                Vec2::splat(16.),
+                            ),
+                            "check",
+                            pal.text,
+                        );
+                    }
+                    let color = if checked || hot { pal.text } else { pal.text_2 };
+                    let line = layout_single_line_ellipsis(
+                        ui.ctx(),
+                        text,
+                        FontId::proportional(14.),
+                        color,
+                        (row.width() - 39.).max(1.),
+                    );
+                    if line.elided {
+                        hit.clone().on_hover_text(text);
+                    }
+                    p.galley(
+                        row.left_center() + vec2(30., -line.size().y / 2.),
+                        line,
+                        color,
+                    );
+                    if hit.clicked() {
+                        picked = Some(idx);
+                        ui.close();
+                    }
+                }
+            });
+        });
     picked
 }

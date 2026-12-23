@@ -1,3 +1,5 @@
+#[path = "share_compat.rs"]
+mod compat;
 #[path = "share_companion.rs"]
 mod companion;
 #[path = "share_progress.rs"]
@@ -197,12 +199,25 @@ fn detach_viewer(map: &mut HashMap<String, ShareHlsSession>, viewer: u128) {
 
 #[derive(Clone, PartialEq)]
 pub(crate) struct LibraryMatch {
+    pub details: SharedDetails,
     pub metadata: PeerMetadata,
     pub title: String,
     pub series: Option<String>,
     pub season: Option<u32>,
     pub episode: Option<u32>,
     pub episode_title: Option<String>,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct SharedDetails {
+    pub overview: String,
+    pub episode_overview: String,
+    pub certification: String,
+    pub imdb: Option<String>,
+    pub directors: Vec<String>,
+    pub cast: Vec<(String,String)>,
+    pub genres: Vec<String>,
+    pub rating: f32,
 }
 
 impl LibraryMatch {
@@ -232,6 +247,7 @@ pub struct ValorShareSnapshot {
     pub positions: HashMap<String, PlaybackPosition>,
     pub telemetry: HashMap<String, valor_core::models::MediaTelemetry>,
     pub thumb_dir: Option<PathBuf>,
+    compat: Mutex<compat::State>,
     pub sessions: HashMap<String, ValorSession>,
     pub hmac_secret: [u8; 32],
     pub sync_rooms: HashMap<String, SyncPlayRoom>,
@@ -278,6 +294,7 @@ impl Default for ValorShareSnapshot {
             positions: HashMap::new(),
             telemetry: HashMap::new(),
             thumb_dir: None,
+            compat: Mutex::default(),
             sessions: HashMap::new(),
             hmac_secret,
             sync_rooms: HashMap::new(),
@@ -370,6 +387,7 @@ impl ValorShareManager {
             self.stop();
             let mut snap = self.snapshot.write();
             if snap.settings.enabled {
+                *snap.compat.lock() = Default::default();
                 snap.items.clear();
                 snap.index.clear();
                 snap.item_versions.clear();
@@ -436,6 +454,9 @@ impl ValorShareManager {
             }).collect();
             drop(snap);
             let mut snap = self.snapshot.write();
+            if snap.settings.rules != settings.rules || !settings.client_compatibility {
+                *snap.compat.lock() = Default::default();
+            }
             if snap.settings.rules != settings.rules {
                 snap.sessions.clear();
                 // Retire old capability URLs immediately, even if a rule is later restored.
@@ -524,6 +545,7 @@ impl ValorShareManager {
         }
         if self.running_port.is_some() {
             let mut snap = self.snapshot.write();
+            *snap.compat.lock() = Default::default();
             snap.bridge = Default::default();
             snap.archives = Default::default();
             let old = std::mem::take(&mut *snap.hls_sessions.lock());
@@ -1236,6 +1258,7 @@ fn shared_match(snap: &ValorShareSnapshot, item: &MediaItem) -> LibraryMatch {
     let mut result = snap.matches.get(&item.fingerprint).cloned().unwrap_or_else(|| {
         let category = valor_ui::view_models::classify_media_item(item);
         LibraryMatch {
+            details: Default::default(),
             metadata: PeerMetadata { category, tmdb_id: None, year: None },
             title: item.title.clone(),
             series: item.series_id.clone(),
@@ -1425,7 +1448,7 @@ fn percent_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(hex) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+            if let Some(hex) = s.get(i + 1..i + 3).and_then(|pair| u8::from_str_radix(pair, 16).ok()) {
                 out.push(hex);
                 i += 3;
                 continue;
@@ -1563,7 +1586,10 @@ fn handle_http_client(
     let client_accepts_gzip = accepts_gzip(&headers);
 
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, X-Valor-Auth, X-Valor-Token, X-Valor-Enc, Range, Content-Type, Accept-Encoding\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        if !path_only.starts_with("/api/valor/") && compat::dav_options(&mut stream, &snapshot, path_only) {
+            return;
+        }
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, X-Emby-Authorization, X-Emby-Token, X-MediaBrowser-Token, X-Plex-Token, X-Plex-Client-Identifier, X-Plex-Product, X-Plex-Version, X-Valor-Auth, X-Valor-Token, X-Valor-Enc, Range, Content-Type, Accept-Encoding\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
@@ -1595,6 +1621,10 @@ fn handle_http_client(
 
     let now_unix = chrono::Utc::now().timestamp();
 
+    if !path_only.starts_with("/api/valor/") {
+        compat::handle(&mut stream, &snapshot, method, path_only, &query, &headers, &body, now_unix);
+        return;
+    }
     if method == "POST" && path_only == "/api/valor/companion" {
         companion::handle(&mut stream, &snapshot, &headers, &body, now_unix);
         return;
@@ -1956,7 +1986,7 @@ fn handle_http_client(
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string()),
                     tmdb_id,
-                    imdb_id,
+                    imdb_id: info.details.imdb.or(imdb_id),
                     tvdb_id,
                     is_hdr: Some(it.is_hdr),
                     bit_depth,
@@ -1970,8 +2000,8 @@ fn handle_http_client(
                     container: Path::new(&it.file_path)
                         .extension()
                         .map(|e| e.to_string_lossy().to_ascii_lowercase()),
-                    genres: tele.map(|t| t.genres.clone()).unwrap_or_default(),
-                    tmdb_rating: tele.and_then(|t| if t.vote_average > 0.0 { Some(t.vote_average) } else { None }),
+                    genres: tele.filter(|t| !t.genres.is_empty()).map(|t| t.genres.clone()).unwrap_or(info.details.genres),
+                    tmdb_rating: tele.map(|t| t.vote_average).filter(|v| *v > 0.).or_else(|| (info.details.rating > 0.).then_some(info.details.rating)),
                     direct_stream_path: Some(stream_path.clone()),
                     hls_stream_path: hls_path,
                     quality_ladder: ladder,
@@ -2464,8 +2494,9 @@ fn write_simple_gz(
     body: &[u8],
     accept_gzip: bool,
 ) {
+    let date = chrono::Utc::now().format("%a, %d %b %Y %H:%M:%S GMT").to_string();
     let headers = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n"
+        "HTTP/1.1 {status}\r\nDate: {date}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\n"
     );
     let _ = valor_cast::http_gzip::write_response(&mut *stream, headers, content_type, body, accept_gzip);
     let _ = stream.flush();
@@ -2500,6 +2531,7 @@ fn mime_for_path(path: &Path) -> &'static str {
         .map(|s| s.to_ascii_lowercase())
         .as_deref()
     {
+        Some("jpg" | "jpeg") => "image/jpeg",
         Some("mp4" | "m4v") => "video/mp4",
         Some("mkv") => "video/x-matroska",
         Some("webm") => "video/webm",
@@ -2588,6 +2620,12 @@ fn build_detail_json(
     serde_json::json!({
         "fingerprint": it.fingerprint,
         "title": info.title,
+        "overview": info.details.overview,
+        "episode_overview": info.details.episode_overview,
+        "certification": info.details.certification,
+        "imdb_id": info.details.imdb,
+        "directors": info.details.directors,
+        "cast": info.details.cast.iter().map(|(name,role)| serde_json::json!({"name":name,"role":role})).collect::<Vec<_>>(),
         "file_name": Path::new(&it.file_path).file_name().map(|n| n.to_string_lossy().to_string()),
         "folder": folder,
         "kind": if audio { "music" } else { info.wire_kind() },
@@ -2607,8 +2645,8 @@ fn build_detail_json(
         "bitrate_kbps": bitrate,
         "is_hdr": it.is_hdr || probe.video.as_ref().is_some_and(|v| v.is_hdr),
         "tmdb_id": tmdb_id,
-        "tmdb_rating": tele.and_then(|t| if t.vote_average > 0.0 { Some(t.vote_average) } else { None }),
-        "genres": tele.map(|t| t.genres.clone()).unwrap_or_default(),
+        "tmdb_rating": tele.map(|t| t.vote_average).filter(|v| *v > 0.).or_else(|| (info.details.rating > 0.).then_some(info.details.rating)),
+        "genres": tele.filter(|t| !t.genres.is_empty()).map(|t| &t.genres).unwrap_or(&info.details.genres),
         "audio_tracks": audio_tracks,
         "subtitle_tracks": subtitle_tracks,
         "position_secs": pos.map(|pp| pp.position_secs).unwrap_or(0.0),
@@ -3542,6 +3580,17 @@ fn serve_file_range(
         cache_hdr.push_str(&format!("ETag: {etag}\r\n"));
         tag = Some(etag);
     }
+    serve_reader_range(stream,file,total,mime,head_only,range_hdr,if_range,tag,cache_hdr,
+        persistent,active_streams,bytes_sent,start_time)
+}
+
+// A size-preserving DV reader uses exactly the same range semantics as a file.
+#[allow(clippy::too_many_arguments)]
+fn serve_reader_range(
+    stream:&mut TcpStream, mut file:impl Read+Seek,total:u64,mime:&str,head_only:bool,
+    range_hdr:Option<&str>,if_range:Option<&str>,tag:Option<String>,cache_hdr:String,
+    persistent:bool,active_streams:&AtomicUsize,bytes_sent:&AtomicU64,start_time:std::time::Instant
+)->bool {
     let ranges = std::env::var_os("VALOR_FULL_READS").is_none()
         && !head_only
         && if_range.is_none_or(|v| Some(v) == tag.as_deref());
@@ -4783,6 +4832,7 @@ pub(crate) mod tests {
             matches: HashMap::new(),
             item_versions: Default::default(),
             counts: Default::default(),
+            compat: Mutex::default(),
             sessions: HashMap::new(),
             hmac_secret: [7u8; 32],
             sync_rooms: HashMap::new(),

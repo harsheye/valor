@@ -1560,6 +1560,7 @@ mod tests {
                 dolby_vision_profile: 0,
                 peak_nits: 4000,
             }),
+            audio_channels: vec![], dv_compatibility_id: None, hdr10_plus: false,
             audio_tracks: vec![CastTrackInfo {
                 index: 0,
                 kind: "audio".into(),

@@ -309,7 +309,7 @@ pub fn build_series_data(
                 is_current: is_cur,
                 // Remote items come from a connected server's cached
                 // inventory — playable via its stream URL.
-                is_available: !r.stream_url.trim().is_empty(),
+                is_available: r.playable(),
             });
         }
 
@@ -366,6 +366,7 @@ pub fn build_series_data(
     let cur_local = local_items
         .iter()
         .find(|it| norm_path_str(&it.file_path) == cur_norm)?;
+    if crate::view_models::needs_episode_mapping(cur_local) { return None; }
     let series_id = cur_local
         .series_id
         .as_deref()
@@ -382,7 +383,7 @@ pub fn build_series_data(
 
     let mut by_season: BTreeMap<u32, Vec<EpisodeInfo>> = BTreeMap::new();
     for item in local_items {
-        if item.is_missing {
+        if item.is_missing || crate::view_models::needs_episode_mapping(item) {
             continue;
         }
         let Some(it_series) = item.series_id.as_deref().map(str::trim) else {

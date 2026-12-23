@@ -396,7 +396,7 @@ impl CinemaZoom {
 #[test]
 fn cinema_zoom_cycle() {
     let mut zoom = CinemaZoom::default();
-    for expected in [CinemaZoom::Fit, CinemaZoom::Fill, CinemaZoom::Off] {
+    for expected in [CinemaZoom::Fit, CinemaZoom::Fill, CinemaZoom::Off, CinemaZoom::Fit] {
         zoom = zoom.next();
         assert_eq!(zoom, expected);
     }
@@ -411,6 +411,7 @@ pub struct PlayerUiState {
     pub is_seeking: bool,
     pub seek_hold: Option<(f64, Instant)>,
     /// Pending destination used to accumulate rapid relative skips.
+    pub zip_landing: Option<f64>,
     pub skip_transition: Option<SkipTransitionState>,
     pub bookmarks: Vec<Bookmark>,
     pub bookmark_fingerprint: Option<String>,
@@ -426,6 +427,7 @@ pub struct PlayerUiState {
     pub scrub_preview_texture: Option<egui::TextureId>,
     pub scrub_hover_time: Option<f64>,
     pub skip_secs: f64,
+    pub vlc_subtitle_gap: u8,
     pub locked_mode: bool,
     pub auto_next: bool,
     pub auto_skip_intro: bool,
@@ -502,6 +504,9 @@ pub struct PlayerUiState {
     pub preferred_sub_lang: String,
     pub prefers_reduced_motion: bool,
     pub stats_open: bool,
+    pub downloading: bool,
+    pub download_message: String,
+    pub download_is_resumable: bool,
     pub stats_meta: Option<crate::media_stats::PlayerStatsMeta>,
     pub mini_player: bool,
     pub controller_events: crate::player_controller::PlayerEventTracker,
@@ -513,7 +518,8 @@ pub struct PlayerUiState {
 impl PlayerUiState {
     /// Use the same explicit, enabled marker for network read-ahead and playback.
     /// Never infer a download boundary from an estimated credits time.
-    pub fn zip_auto_skip(&mut self, snapshot: &PlayerSnapshot, send: &mut dyn FnMut(PlayerCommand)) -> Option<f64> {
+    pub fn zip_auto_skip(&mut self, snapshot: &PlayerSnapshot, send: &mut dyn FnMut(PlayerCommand)) -> Option<(f64, bool)> {
+        self.zip_landing = None;
         let duration = snapshot.duration_secs;
         let pos = snapshot.position_secs;
         if duration <= 1.0 || !duration.is_finite() || snapshot.seek_blocked { return None; }
@@ -531,7 +537,14 @@ impl PlayerUiState {
             (bm.start_secs >= 0.0 && end <= duration && end > bm.start_secs + 1.0 && pos < end - 0.5)
                 .then_some((bm, end, credits))
         }).min_by(|a, b| a.0.start_secs.total_cmp(&b.0.start_secs))?;
-        let distance = (bm.start_secs - pos).max(0.0);
+        // Give the opening or credits three seconds of media time. Short
+        // markers keep at least a second available to skip.
+        let lead = match bm.category.as_str() {
+            "intro" | "credits" | "outro" => 3.0_f64.min(end - bm.start_secs - 1.0),
+            _ => 0.0,
+        };
+        let distance = (bm.start_secs + lead - pos).max(0.0);
+        if distance <= 60. && end < duration - 0.5 { self.zip_landing = Some(end); }
         if distance == 0.0 && snapshot.state == PlaybackState::Playing
             && !self.is_seeking && !snapshot.seek_in_progress && self.skip_transition.is_none()
         {
@@ -543,7 +556,7 @@ impl PlayerUiState {
                 issue_skip(self, snapshot, end, true, send);
             }
         }
-        Some(distance)
+        Some((distance, credits && end >= duration - 0.5))
     }
 
     /// An open-ended credits marker must never swallow a post-credits scene.
@@ -569,6 +582,7 @@ impl Default for PlayerUiState {
             position_preview: None,
             is_seeking: false,
             seek_hold: None,
+            zip_landing: None,
             skip_transition: None,
             bookmarks: Vec::new(),
             bookmark_fingerprint: None,
@@ -584,6 +598,7 @@ impl Default for PlayerUiState {
             scrub_preview_texture: None,
             scrub_hover_time: None,
             skip_secs: 10.0,
+            vlc_subtitle_gap: 16,
             locked_mode: false,
             auto_next: true,
             auto_skip_intro: true,
@@ -660,6 +675,9 @@ impl Default for PlayerUiState {
             preferred_sub_lang: String::new(),
             prefers_reduced_motion: false,
             stats_open: false,
+            downloading: false,
+            download_message: String::new(),
+            download_is_resumable: false,
             stats_meta: None,
             mini_player: false,
             controller_events: crate::player_controller::PlayerEventTracker::default(),
@@ -672,6 +690,7 @@ impl Default for PlayerUiState {
 
 #[derive(Debug, Default)]
 pub struct PlayerUiAction {
+    pub download_clicked: bool,
     pub leave: bool,
     pub toggle_fullscreen: Option<bool>,
     pub toggle_pip: bool,
@@ -2659,7 +2678,7 @@ pub fn show(
                 .show(ui.ctx(), |ui| {
                     let (spin_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
                     let t = ui.input(|i| i.time);
-                    crate::spinner::render_red_arc_spinner(ui, spin_rect.center(), 24.0, t);
+                    crate::spinner::render_red_arc_spinner(ui, spin_rect.center(), crate::spinner::cinema_radius(ui.ctx().content_rect()), t);
                 });
         } else {
             egui::Area::new(ui.scope_id().with("player_loading"))
@@ -2667,7 +2686,8 @@ pub fn show(
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .interactable(false)
                 .show(ui.ctx(), |ui| {
-                    ui.add(egui::Spinner::new().size(36.0).color(tokens.accent));
+                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(40.), Sense::hover());
+                    crate::spinner::playback_spinner(ui, slot.center(), 17., tokens.accent, state.prefers_reduced_motion);
                 });
         }
     }
@@ -4165,26 +4185,30 @@ mod tests {
             ..Default::default()
         };
         let mut unexpected = |_: PlayerCommand| panic!("unexpected skip");
-        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some(895.));
+        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some((898., false)));
         state.auto_skip_intro = true;
-        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some(5.));
+        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some((8., false)));
         snap.position_secs = 10.;
+        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some((3., false)));
+        snap.position_secs = 13.;
         snap.state = PlaybackState::Paused;
-        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some(0.));
+        assert_eq!(state.zip_auto_skip(&snap, &mut unexpected), Some((0., false)));
         snap.state = PlaybackState::Playing;
         let mut targets = vec![];
         let mut send = |cmd| match cmd {
             PlayerCommand::Skip { seconds, exact: true, .. } => targets.push(seconds),
             _ => panic!("expected an exact skip"),
         };
-        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some(0.));
+        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some((0., false)));
         state.skip_transition = None;
-        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some(890.));
+        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some((890., false)));
         snap.position_secs = 901.;
         state.auto_skip_outro = false;
         assert_eq!(state.zip_auto_skip(&snap, &mut send), None);
         state.auto_skip_outro = true;
-        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some(0.));
+        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some((2., false)));
+        snap.position_secs = 903.;
+        assert_eq!(state.zip_auto_skip(&snap, &mut send), Some((0., false)));
         assert_eq!(targets, vec![90., 960.]);
     }
 

@@ -1,13 +1,37 @@
 #import <AppKit/AppKit.h>
 
 // Deliver one Finder selection as a single queue, including on cold launch.
+typedef void (*WindowRestored)(void);
 typedef void (*OpenDocuments)(const char *const *, size_t);
 
 @interface ValorDocuments : NSObject
 @property(nonatomic) OpenDocuments deliver;
+@property(nonatomic) WindowRestored restored;
+@property(nonatomic, weak) NSWindow *minimizedWindow;
 @end
 
 @implementation ValorDocuments
+- (void)rememberMinimizedWindow:(NSNotification *)note {
+    NSWindow *window = note.object;
+    if (![window isKindOfClass:NSPanel.class] && !window.parentWindow) self.minimizedWindow = window;
+}
+
+- (void)didRestore:(NSNotification *)note {
+    if (note.object != self.minimizedWindow) return;
+    self.minimizedWindow = nil;
+    // Wake the logic pass so egui clears its cached minimized flag as well.
+    self.restored();
+}
+
+- (void)reactivate:(NSNotification *)note {
+    // Command-Tab can activate the app without restoring its minimized window.
+    NSWindow *window = self.minimizedWindow;
+    if (window.miniaturized && !NSApp.keyWindow && !NSApp.modalWindow) {
+        [window deminiaturize:nil];
+        [window makeKeyAndOrderFront:nil];
+    }
+}
+
 - (void)install:(NSNotification *)note {
     [[NSAppleEventManager sharedAppleEventManager] setEventHandler:self
         andSelector:@selector(open:reply:) forEventClass:kCoreEventClass
@@ -30,11 +54,18 @@ typedef void (*OpenDocuments)(const char *const *, size_t);
 }
 @end
 
-void valor_install_documents(OpenDocuments callback) {
+void valor_install_documents(OpenDocuments callback, WindowRestored restored) {
     @autoreleasepool {
         static ValorDocuments *receiver;
         receiver = [ValorDocuments new];
         receiver.deliver = callback;
+        receiver.restored = restored;
+        [[NSNotificationCenter defaultCenter] addObserver:receiver selector:@selector(didRestore:)
+            name:NSWindowDidDeminiaturizeNotification object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:receiver selector:@selector(rememberMinimizedWindow:)
+            name:NSWindowDidMiniaturizeNotification object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:receiver selector:@selector(reactivate:)
+            name:NSApplicationDidBecomeActiveNotification object:nil];
         [[NSNotificationCenter defaultCenter] addObserver:receiver selector:@selector(install:)
             name:NSApplicationWillFinishLaunchingNotification object:nil];
     }

@@ -199,6 +199,7 @@ mod tests {
                 dolby_vision_profile: 0,
                 peak_nits: peak,
             }),
+            audio_channels: vec![], dv_compatibility_id: None, hdr10_plus: false,
             audio_tracks: vec![],
             subtitle_tracks: vec![],
         }

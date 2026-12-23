@@ -885,6 +885,7 @@ fn render_this_pc_server_section(
                 ui.add_space(7.);
                 let prefs = &mut state.settings.valor_share;
                 for (id, label, value) in [
+                    ("net_compat", "Auto-detect media clients", &mut prefs.client_compatibility),
                     ("net_private_sharing", "Private sharing", &mut prefs.private_sharing),
                     ("net_run_in_background", "Run in background", &mut prefs.run_in_background),
                     ("net_start_at_sign_in", "Start at sign-in", &mut prefs.start_at_sign_in),
@@ -901,6 +902,24 @@ fn render_this_pc_server_section(
             });
         });
     });
+    if state.settings.valor_share.client_compatibility {
+        ui.label(RichText::new("Use one address for every player. Valor peers use encrypted sync. Jellyfin and WebDAV use your share login. Direct Plex clients need a token. Third-party HTTP logins are unencrypted. Use a trusted network.").size(12.).color(tokens.text_secondary));
+        let mut eligible = false;
+        for (index, rule) in state.settings.valor_share.rules.iter().enumerate() {
+            if rule.enabled && !rule.one_play_only && rule.access_mode == "password" && !rule.password.is_empty() {
+                eligible = true;
+                ui.push_id(index, |ui| ui.horizontal_wrapped(|ui| {
+                    if action_button(ui, "Copy Plex token", ButtonVariant::Default, tokens).clicked() {
+                        *action = ShellAction::CopyPlexToken(index, rule.id.clone());
+                    }
+                    ui.label(RichText::new(format!("{}  ·  {}", rule.label, rule.username)).size(13.).color(tokens.text_primary));
+                }));
+            }
+        }
+        if !eligible {
+            ui.label(RichText::new("To connect other players, add a password share with one-play mode off.").size(13.).color(tokens.text_secondary));
+        }
+    }
     ui.add_space(10.);
     ui.horizontal_wrapped(|ui| {
         if action_button(ui, "Quit Valor", ButtonVariant::Danger, tokens).clicked() {

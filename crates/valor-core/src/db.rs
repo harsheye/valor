@@ -129,7 +129,7 @@ impl Database {
     pub fn prune_orphan_overrides(&self) {
         let conn = self.conn.lock();
         let _ = conn.execute(
-            "DELETE FROM metadata_overrides WHERE fingerprint NOT IN (SELECT fingerprint FROM items UNION SELECT fingerprint FROM watch_sessions)",
+            "DELETE FROM metadata_overrides WHERE fingerprint NOT LIKE 'zip-%' AND fingerprint NOT IN (SELECT fingerprint FROM items UNION SELECT fingerprint FROM watch_sessions)",
             [],
         );
     }
@@ -668,6 +668,15 @@ impl Database {
     }
 
     pub fn set_tmdb_matches(&self, files: &[String], id: u64) -> Result<(), DbError> {
+        self.write_matches(files.iter().map(|s| s.as_str()), id, &[])
+    }
+
+    pub fn save_tmdb_mapping(&self, overrides: &[crate::models::MetadataOverride], id: u64) -> Result<(), DbError> {
+        self.write_matches(overrides.iter().map(|o| o.fingerprint.as_str()), id, overrides)
+    }
+
+    fn write_matches<'a>(&self, files: impl Iterator<Item = &'a str>, id: u64,
+        overrides: &[crate::models::MetadataOverride]) -> Result<(), DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
         for fp in files {
@@ -687,6 +696,10 @@ impl Database {
                  genres_json = '[]', vote_average = 0",
                 params![fp, id],
             )?;
+        }
+        for ov in overrides {
+            Self::write_metadata_override(&tx, ov)?;
+            tx.execute("DELETE FROM settings_kv WHERE key = ?1", params![format!("tmdb-details/{}", ov.fingerprint)])?;
         }
         tx.commit()?;
         Ok(())
@@ -729,8 +742,13 @@ impl Database {
     }
 
     pub fn save_playback_position(&self, pos: &PlaybackPosition) -> Result<(), DbError> {
-        let conn = self.conn.lock();
-        conn.execute(
+        self.save_playback_positions(std::slice::from_ref(pos))
+    }
+
+    pub fn save_playback_positions(&self, positions: &[PlaybackPosition]) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let mut stmt = tx.prepare(
             "INSERT INTO playback_positions (fingerprint, position_secs, duration_secs, completed, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(fingerprint) DO UPDATE SET
@@ -738,14 +756,18 @@ impl Database {
                 duration_secs = excluded.duration_secs,
                 completed = excluded.completed,
                 updated_at = excluded.updated_at;",
-            params![
+        )?;
+        for pos in positions {
+            stmt.execute(params![
                 pos.fingerprint,
                 pos.position_secs,
                 pos.duration_secs,
                 pos.completed as i32,
                 pos.updated_at.to_rfc3339()
-            ],
-        )?;
+            ])?;
+        }
+        drop(stmt);
+        tx.commit()?;
         Ok(())
     }
 
@@ -1762,6 +1784,10 @@ impl Database {
         ov: &crate::models::MetadataOverride,
     ) -> Result<(), DbError> {
         let conn = self.conn.lock();
+        Self::write_metadata_override(&conn, ov)
+    }
+
+    fn write_metadata_override(conn: &Connection, ov: &crate::models::MetadataOverride) -> Result<(), DbError> {
         conn.execute(
             "INSERT INTO metadata_overrides (fingerprint, title, year, series_title, season_number, episode_number, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -3031,6 +3057,28 @@ mod tests {
         assert_eq!(db.get_bookmarks("b").unwrap().len(), 4);
         assert!(db.get_kv("tvdb/a").unwrap().is_none());
         assert_eq!(db.get_kv("rematched/a").unwrap().as_deref(), Some("11"));
+    }
+
+    #[test]
+    fn tmdb_mapping_keeps_link_position_and_replaces_episode() {
+        let db = Database::in_memory().unwrap();
+        let fp = "https://example.org/stream";
+        db.save_playback_position(&PlaybackPosition {
+            fingerprint: fp.into(), position_secs: 122., duration_secs: 900.,
+            completed: false, updated_at: Utc::now(),
+        }).unwrap();
+        for (id, episode) in [(11, 1), (22, 7)] {
+            let ov = crate::models::MetadataOverride {
+                fingerprint: fp.into(), title: Some("Show".into()), year: None,
+                series_title: Some("Show".into()), season_number: Some(2),
+                episode_number: Some(episode), updated_at: Utc::now(),
+            };
+            db.save_tmdb_mapping(&[ov], id).unwrap();
+            let saved = &db.get_all_metadata_overrides().unwrap()[fp];
+            assert_eq!((saved.season_number, saved.episode_number), (Some(2), Some(episode)));
+            assert_eq!(db.get_all_media_telemetry().unwrap()[fp].tmdb_id, Some(id));
+            assert_eq!(db.get_playback_position(fp).unwrap().unwrap().position_secs, 122.);
+        }
     }
 
     #[test]

@@ -91,7 +91,9 @@ This guide showcases the **Netflix theme** and **Cinema player** — Valor's fla
 - **Cast to TV** — DLNA, Chromecast, Roku, and AirPlay discovery (or add by IP) with Direct Play, Remux, or HLS transcoding and HDR passthrough/tone-mapping.
 - **SyncPlay (Watch Together)** — synchronized rooms across connected Valor instances.
 - **Valor Share server** — built-in LAN media server (HTTP `9472`, discovery `9473`) with encrypted X25519 + AEAD handshake, granular folder/credential/expiry rules, adaptive HLS/AAC streaming, and background tray hosting.
-- **External servers &amp; integrations** — Jellyfin/Emby, Plex, Valor Peers, SFTP/FTP/FTPS/SMB/WebDAV (`rclone`/mounts), TMDB/OMDB, OpenSubtitles, Trakt.tv, TheIntroDB v4 / IntroDB, Discord Rich Presence, and optional `magnet:` streaming via `aria2c`.
+- **[Playback measurements](docs/PLAYBACK_COMPARISON.md)** cover 4K HDR fallback, 7.1 audio, Dolby Vision Profile 7 conversion and container remuxing.
+- **[Automatic client detection](docs/SHARE_COMPATIBILITY.md)** keeps native Valor peer sync and serves Jellyfin, direct Plex and read-only WebDAV clients on the same address for password-protected shares.
+- **External servers &amp; integrations** — Jellyfin/Emby, Plex, Valor Peers, SFTP/FTP/FTPS/SMB/WebDAV (`rclone`/mounts), TMDB/OMDB, OpenSubtitles, Trakt.tv, TheIntroDB v4 / IntroDB, Discord Rich Presence, and magnet and torrent playback via embedded `librqbit`.
 
 ## 🧭 How to Use
 
@@ -117,6 +119,9 @@ Grab the latest builds from [**Releases (v1.1.0)**](https://github.com/harsheye/
 3. Click **Play** — for ZIP archives, pick a starting episode from the sorted list (`S01E01`, `S01E02`, etc.) showing part number, file size, resolution, and saved resume position.
 4. Valor remembers your links by default and keeps your active ZIP stream cached in RAM when you return to the library (until your configured retention timer expires).
 5. If you play multiple links for the same movie or show, clicking **Resume** opens the **Choose Source** picker comparing saved speed, latency, and quality across every link so you can choose the best one.
+
+### Torrent and magnet playback
+Paste a magnet or an HTTP(S) .torrent link into Network Stream, or open a local .torrent file. Choose a video from the collection. Valor also supports audio-only torrents, matching subtitle files and compatible ZIPs inside torrents. Playback depends on available peers. See [ZIP and torrent playback](docs/ZIP_AND_TORRENT_PLAYBACK.md) for seeking, storage and resume behavior.
 
 ### 5. Use the Player Controls
 - **Mini-player (top-right):** Click the picture-in-picture-style minimize icon beside `?` to browse the rest of Valor while keeping live video playing in a draggable corner card. Click the card or expand icon to return to full playback.
@@ -212,7 +217,7 @@ Valor is a Cargo workspace of eight crates:
 | `valor-player` | `libmpv` playback engine, OpenGL render target, rolling HTTP disk cache, seekable remote ZIP proxy (`remote_zip.rs`), speed probing, queue. |
 | `valor-library` | Incremental folder scanner, filename parser, file watcher, thumbnails, web-export importer. |
 | `valor-core` | SQLite database (WAL + FTS5), History JSON backup, BLAKE3 fingerprinting, models, settings (`config.toml`). |
-| `valor-cast` | LAN discovery (DLNA/Chromecast/Roku/AirPlay), probing, Direct Play/Remux/HLS transcode planning, magnet streaming via `aria2c`. |
+| `valor-cast` | LAN discovery (DLNA/Chromecast/Roku/AirPlay), probing, Direct Play/Remux/HLS transcode planning, embedded `librqbit` torrent engine and loopback range server. |
 | `valor-skins` | Skin token model, JSON bundle loading, sanitisation. |
 | `valor-walkthrough` | First-run guided walkthrough helpers. |
 
@@ -241,7 +246,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs formatting, cli
 
 - **`libmpv-2.dll` not found (Windows):** keep `libmpv-2.dll` beside `valor-app.exe` or re-run `download-mpv.ps1`.
 - **Nothing plays on Linux:** install `libmpv-dev` (not just `mpv`) and rebuild.
-- **Casting/transcoding missing tools:** run `download-ffmpeg.ps1` on Windows (or add `ffmpeg`/`ffprobe` to `PATH`); install via your package manager on macOS/Linux. Magnet streaming requires `aria2c`.
+- **Casting/transcoding missing tools:** run `download-ffmpeg.ps1` on Windows (or add `ffmpeg`/`ffprobe` to `PATH`); install via your package manager on macOS/Linux.
 - **Black video with audio:** change hardware-decoding mode in Settings and update GPU drivers.
 - **Expired ZIP link:** Valor keeps your episode identities and resume positions; paste fresh archive links in **Network Stream** to pick up where you left off.
 

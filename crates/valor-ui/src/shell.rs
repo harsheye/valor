@@ -42,6 +42,7 @@ pub enum ShellAction {
     /// (clears the retry backoff so a failed lookup can be re-run on demand).
     RefreshSeriesTmdb(String),
     ChangeTmdb(String),
+    MapEpisode(String),
     ToggleFavourite(String),
     ShufflePlay(Vec<PathBuf>),
     ShufflePlaylist(String),
@@ -124,6 +125,7 @@ pub enum ShellAction {
     SyncAllServers,
     DiscoverValorPeers,
     SaveValorShareSettings,
+    CopyPlexToken(usize, String),
     BrowseShareFolder,
     AddValorShareRule {
         scope_kind: String,
@@ -930,6 +932,48 @@ impl<'a> ShellRenderer<'a> {
             }) { action=ShellAction::AddFolderPicker; }
         }
         action
+    }
+
+    pub fn show_notices(&self, ui: &Ui, state: &mut ShellState) {
+        state.notices.retain(|(_, _, at)| at.elapsed().as_secs() < 5);
+        if state.notices.is_empty() { return; }
+        let bounds = ui.ctx().content_rect();
+        let width = (bounds.width() - 32.).clamp(160., 350.);
+        let mut top = bounds.top() + if state.status_toast.is_some() { 180. } else { 48. };
+        for (title, body, at) in &state.notices {
+            let age = at.elapsed().as_secs();
+            let response = egui::Area::new(egui::Id::new(("valor-notice", at)))
+                .order(egui::Order::Tooltip).interactable(false).movable(false)
+                .fixed_pos(egui::pos2(bounds.right() - width - 16., top))
+                .show(ui.ctx(), |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, 80.), Sense::hover());
+                    let p = ui.painter().clone();
+                    let ink = Color32::from_rgb(21, 24, 32);
+                    let muted = Color32::from_rgb(57, 65, 81);
+                    p.add(egui::Shadow { offset: [0,4], blur: 14, spread: 0,
+                        color: Color32::from_black_alpha(48) }.as_shape(rect, 12));
+                    p.rect_filled(rect, 12, Color32::from_rgb(233,233,235));
+                    let icon = Rect::from_min_size(rect.min + vec2(12., 12.), vec2(46.,46.));
+                    p.rect_filled(icon, 11, ink);
+                    let glyph = match *title {
+                        "Playing from link" => "play",
+                        "Marked watched" => "check",
+                        "Settings saved" => "settings",
+                        _ => "info",
+                    };
+                    self.icons.paint_icon(ui, glyph, icon.shrink(10.), Color32::WHITE);
+                    p.text(rect.right_top() + vec2(-12.,12.), Align2::RIGHT_TOP,
+                        if age == 0 { "now".into() } else { format!("{age}s") }, FontId::proportional(13.), muted);
+                    for (text, y, size, rows, color) in [(*title, 11., 15., 1, ink), (body.as_str(), 33., 14., 2, muted)] {
+                        let mut job = egui::text::LayoutJob::simple(text.into(), FontId::proportional(size), color,
+                            width - if rows == 1 { 116. } else { 82. });
+                        job.wrap.max_rows = rows;
+                        p.galley(rect.min + vec2(70.,y), p.layout_job(job), color);
+                    }
+                });
+            top = response.response.rect.bottom() + 12.;
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
 
     fn render_notification(&self, ui: &Ui, bounds: Rect, state: &mut ShellState) {
@@ -6764,16 +6808,15 @@ impl<'a> ShellRenderer<'a> {
                                         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, label, FontId::proportional(14.), Color32::from_gray(190));
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui| {
                                         ui.spacing_mut().interact_size.y=30.;
-                                        egui::ComboBox::from_id_salt(label).width((ui.available_width()-4.).min(158.))
-                                            .selected_text(if value.is_empty() { "All" } else { value.as_str() })
-                                            .show_ui(ui, |ui| {
-                                                let mut options = options();
-                                                options.retain(|s| !s.is_empty());
-                                                options.sort_unstable();
-                                                options.dedup();
-                                                ui.selectable_value(value, String::new(), "All");
-                                                for option in options { ui.selectable_value(value,option.clone(),option); }
-                                            }).response.on_hover_cursor(CursorIcon::PointingHand);
+                                        let mut options = options();
+                                        options.retain(|s| !s.is_empty());
+                                        options.sort_unstable();
+                                        options.dedup();
+                                        let labels: Vec<_> = std::iter::once("All").chain(options.iter().map(String::as_str)).collect();
+                                        let cur = if value.is_empty() { "All" } else { value.as_str() };
+                                        if let Some(i) = crate::cnx_kit::cnx_select(ui, ui.make_persistent_id(label), (ui.available_width()-4.).min(158.), 34., cur, &labels, false) {
+                                            *value = if i == 0 { String::new() } else { options[i-1].clone() };
+                                        }
                                             });
                                     });
                                 }
@@ -6786,11 +6829,10 @@ impl<'a> ShellRenderer<'a> {
                                         ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "Sort by", FontId::proportional(14.), Color32::from_gray(190));
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             ui.spacing_mut().interact_size.y = 30.;
-                                            egui::ComboBox::from_id_salt("library_order").width((ui.available_width()-4.).min(158.))
-                                                .selected_text(options.iter().find(|(v,_)| *v==state.library_sort).map_or("Recently added", |o|o.1))
-                                                .show_ui(ui, |ui| {
-                                                    for (v,label) in options { ui.selectable_value(&mut state.library_sort,v,label); }
-                                                });
+                                            let cur = options.iter().find(|(v,_)| *v==state.library_sort).map_or("Recently added", |o|o.1);
+                                            if let Some(i) = crate::cnx_kit::cnx_select(ui, ui.make_persistent_id("library_order"), (ui.available_width()-4.).min(158.), 34., cur, &options.map(|o| o.1), false) {
+                                                state.library_sort = options[i].0;
+                                            }
                                         });
                                     });
                                 }
@@ -10524,6 +10566,25 @@ mod redesign_tests {
     }
 
     #[test]
+    fn notification_stack_coalesces_saves_and_expires() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::default();
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut state = ShellState::new();
+        state.notify("Server connected", "Office");
+        state.notify("Settings saved", "Saved");
+        state.notify("Settings saved", "Saved");
+        state.notify("Marked watched", "Pilot");
+        assert_eq!(state.notices.len(), 3);
+        state.notices[2].2 -= std::time::Duration::from_secs(6);
+        let mut out = ctx.run_ui(Default::default(), |ui| renderer.show_notices(ui, &mut state));
+        out.textures_delta.clear();
+        assert_eq!(state.notices.len(), 2);
+        assert_eq!(state.notices[0].1, "Pilot");
+    }
+
+    #[test]
     fn notification_expands_and_closes_at_top_right() {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::default();
@@ -12091,6 +12152,7 @@ mod redesign_tests {
             audio_codec: None,
             thumb_url: None,
             year: None,
+            source_unavailable: false,
             stream_url: "http://192.168.31.10:9472/api/valor/stream/e1".into(),
             fingerprint: "fp_remote_1".into(),
             resolutions: vec![],

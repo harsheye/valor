@@ -133,12 +133,16 @@ pub(crate) fn menu_action(
     ui: &mut Ui, icon: &'static str, label: &str, color: Color32, hover: Color32, selected: Option<Color32>,
 ) -> bool {
     let width = ui.available_width().max(ui.min_rect().width()).clamp(166., 220.);
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 31.), Sense::click());
-    if let Some(fill) = selected.or_else(|| (resp.hovered() || resp.has_focus()).then_some(hover)) {
-        ui.painter().rect_filled(rect, 7, fill);
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
+    if let Some(fill) = selected {
+        ui.painter().rect_filled(rect, 3, fill);
+        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3., rect.height())), 0, palette(ui.ctx()).accent);
     }
+    if resp.hovered() || resp.has_focus() { ui.painter().rect_filled(rect, 3, hover); }
     crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(17., 0.), vec2(17., 17.)), icon, color);
-    ui.painter().text(rect.left_center() + vec2(34., 0.), Align2::LEFT_CENTER, label, FontId::proportional(12.5), color);
+    let line = layout_single_line_ellipsis(ui.ctx(), label, FontId::proportional(14.), color, (width-40.).max(1.));
+    if line.elided { resp.clone().on_hover_text(label); }
+    ui.painter().galley(rect.left_center() + vec2(34., -line.size().y/2.), line, color);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }

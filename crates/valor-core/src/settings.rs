@@ -44,6 +44,8 @@ fn default_subtitle_font() -> String {
     "Inter".to_string()
 }
 
+fn default_vlc_gap() -> u8 { 16 }
+
 fn default_subtitle_scale_pct() -> u8 {
     100
 }
@@ -298,6 +300,8 @@ pub struct ValorShareSettings {
     pub stream_normalize_loudness: bool,
     #[serde(default)]
     pub private_sharing: bool,
+    #[serde(default = "default_true")]
+    pub client_compatibility: bool,
     pub rules: Vec<ValorShareRule>,
 }
 
@@ -327,6 +331,7 @@ impl Default for ValorShareSettings {
             stream_force_stereo: false,
             stream_normalize_loudness: false,
             private_sharing: false,
+            client_compatibility: true,
             rules: Vec::new(),
         }
     }
@@ -454,6 +459,8 @@ pub struct Settings {
     pub subtitle_font: String,
     #[serde(default = "default_subtitle_scale_pct")]
     pub subtitle_scale_pct: u8,
+    #[serde(default = "default_vlc_gap")]
+    pub vlc_subtitle_gap: u8,
     #[serde(default = "default_subtitle_color")]
     pub subtitle_color: String,
     #[serde(default = "default_subtitle_backdrop")]
@@ -566,6 +573,7 @@ impl Default for Settings {
             display_output: default_display_output(),
             subtitle_font: default_subtitle_font(),
             subtitle_scale_pct: default_subtitle_scale_pct(),
+            vlc_subtitle_gap: default_vlc_gap(),
             subtitle_color: default_subtitle_color(),
             subtitle_backdrop: default_subtitle_backdrop(),
             scoped_removable_drive_access: default_removable_drive_access(),

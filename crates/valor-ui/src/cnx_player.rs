@@ -49,14 +49,27 @@ pub(crate) fn controls_alpha(ctx: &egui::Context, visible: bool, reduced: bool) 
 }
 
 // mpv measures subtitle margins in a 720-unit reference frame.
-pub(crate) fn subtitle_drop(alpha: f32, reduced: bool) -> f32 {
-    if reduced { 0. } else { 24. * (1. - alpha) }
+// mpv composites captions before the player crops and scales the framebuffer.
+pub fn set_subtitle_transform(ctx: &egui::Context, token: u64, offset: f32, scale: f32, lower_edge: f32) {
+    let id = Id::unique("subtitle_transform");
+    let transform = (token, offset, scale, lower_edge);
+    let changed = ctx.data_mut(|data| {
+        if data.get_temp(id) == Some(transform) { return false; }
+        data.insert_temp(id, transform);
+        true
+    });
+    if changed { ctx.request_repaint(); }
 }
 
 pub(crate) fn subtitle_margin_change(
-    ui: &Ui, token: u64, base: i64, drop: f32,
+    ui: &Ui, token: u64, base: i64,
 ) -> Option<PlayerCommand> {
-    let margin_y = (base - drop.round() as i64).max(10);
+    let transform = ui.data(|d| d.get_temp::<(u64, f32, f32, f32)>(Id::unique("subtitle_transform")));
+    let margin_y = match transform {
+        Some((t, offset, scale, edge)) if t == token =>
+            (offset + base as f32 * scale).max(edge + 8.).ceil() as i64,
+        _ => base,
+    };
     let id = Id::new("player_last_sub_margin");
     ui.data_mut(|d| {
         if d.get_temp::<(u64, i64)>(id) == Some((token, margin_y)) {
@@ -792,8 +805,7 @@ pub fn show_cnx_player(
         crate::spinner::render_red_arc_spinner(ui, center, 26.0, t);
     }
 
-    let drop = subtitle_drop(overlay_alpha, state.prefers_reduced_motion);
-    if let Some(cmd) = subtitle_margin_change(ui, snapshot.token, compute_static_sub_margin_y(&layout), drop) {
+    if let Some(cmd) = subtitle_margin_change(ui, snapshot.token, compute_static_sub_margin_y(&layout)) {
         command_sender(cmd);
     }
 
@@ -1499,7 +1511,7 @@ pub fn show_cnx_player(
     action
 }
 
-fn show_viewing_panel(
+pub(crate) fn show_viewing_panel(
     ui: &mut Ui,
     p_rect: Rect,
     is_sheet: bool,
@@ -2047,7 +2059,7 @@ fn show_viewing_panel(
         });
 }
 
-fn show_subs_audio_panel(
+pub(crate) fn show_subs_audio_panel(
     ui: &mut Ui,
     p_rect: Rect,
     is_sheet: bool,
@@ -2969,7 +2981,13 @@ fn handle_cnx_segment_skip(
         let total_secs = 5.0_f32;
         if elapsed >= total_secs {
             state.active_skip_prompt_started = None;
-            if is_credits && should_auto {
+            // ZIP intro skips run on media time. A five-second wall-clock
+            // prompt starting three seconds early must not cancel that skip.
+            if !is_credits && should_auto && snapshot.path.as_deref().and_then(|p| p.to_str())
+                .is_some_and(|p| p.starts_with("http://127.0.0.1:") && p.contains("/valor-zip/"))
+            {
+                state.active_skip_prompt_started = Some((seg_id, started_at));
+            } else if is_credits && should_auto {
                 state.skipped_segment_ids.insert(seg_id);
                 action.skips_delta = action.skips_delta.saturating_add(1);
                 if terminal && snapshot.queue_index + 1 < snapshot.queue.len() {
@@ -2991,27 +3009,281 @@ fn handle_cnx_segment_skip(
             let primary = Rect::from_min_size(pos2(right - size.x, bottom - size.y), size);
             let next = terminal && snapshot.queue_index + 1 < snapshot.queue.len();
             let caption = if next { "Next Episode".to_owned() } else { format!("Skip {label}") };
+            let remaining = (1. - elapsed / total_secs).clamp(0., 1.);
+            let secs_left = (total_secs - elapsed).ceil().max(0.) as u32;
             let mut watch = false;
             let mut skip = false;
-            egui::Area::new(Id::new("cnx_segment_actions"))
-                .order(Order::Foreground)
-                .fixed_pos(if is_credits { primary.min - vec2(214. * scale, 0.) } else { primary.min })
-                .movable(false)
-                .constrain(false)
-                .show(ui.ctx(), |ui| {
-                    ui.set_min_size(vec2(if is_credits { 416. } else { 202. }, 56.) * scale);
-                    if is_credits {
-                        let secondary = primary.translate(vec2(-214. * scale, 0.));
-                        watch = segment_button(ui, secondary, Id::new("cnx_watch_credits"),
-                            "Watch Credits", 22. * scale, &tk).clicked();
-                    }
-                    skip = segment_button(ui, primary, Id::new("cnx_skip_segment"),
-                        &caption, 22. * scale, &tk).clicked();
-                    let remaining = (1. - elapsed / total_secs).clamp(0., 1.);
-                    let bar = Rect::from_min_size(primary.left_bottom() - vec2(0., 3.),
-                        vec2(primary.width() * remaining, 3.));
-                    ui.painter().rect_filled(bar, 0, theme_accent);
-                });
+            if next {
+                // Netflix-style Next Episode end screen: dimmed backdrop around a
+                // small top-left live-video PiP cutout, next episode info, circular
+                // 5-second countdown button, Watch Credits pill, and 0-5 star rating.
+                let next_ep = state.series_data.as_ref().and_then(|s| s.next_episode.as_ref());
+                let cur_season = state.series_data.as_ref().map(|s| s.current_season).unwrap_or(1);
+                let next_title = next_ep
+                    .map(|e| format!("S{:02}E{:02} · {}", cur_season, e.number, e.title))
+                    .or_else(|| {
+                        snapshot
+                            .queue
+                            .get(snapshot.queue_index + 1)
+                            .map(|q| q.title.clone())
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| "Next Episode".to_owned());
+                let next_desc = next_ep
+                    .map(|e| e.description.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Playing next automatically when the countdown ends.")
+                    .to_owned();
+                let rating_key = Id::new("cnx_episode_rating").with(
+                    snapshot
+                        .path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                );
+                let mut rating = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<u8>(rating_key))
+                    .unwrap_or(0);
+                let pip_w = (win_rect.width() * 0.24).clamp(180., 340.);
+                let pip_h = pip_w * 9. / 16.;
+                let pip_rect = Rect::from_min_size(
+                    win_rect.min + vec2(32. * scale, 28. * scale),
+                    vec2(pip_w, pip_h),
+                );
+                // Dim around the PiP cutout so the live credits keep playing visibly in the corner.
+                let dim = Color32::from_black_alpha(206);
+                let bg = ui.ctx().layer_painter(egui::LayerId::new(
+                    Order::Middle,
+                    Id::new("cnx_next_ep_backdrop"),
+                ));
+                // Top strip above PiP
+                bg.rect_filled(
+                    Rect::from_min_max(win_rect.min, pos2(win_rect.right(), pip_rect.top())),
+                    0,
+                    dim,
+                );
+                // Left strip beside PiP
+                bg.rect_filled(
+                    Rect::from_min_max(
+                        pos2(win_rect.left(), pip_rect.top()),
+                        pos2(pip_rect.left(), pip_rect.bottom()),
+                    ),
+                    0,
+                    dim,
+                );
+                // Right region beside PiP
+                bg.rect_filled(
+                    Rect::from_min_max(
+                        pos2(pip_rect.right(), pip_rect.top()),
+                        pos2(win_rect.right(), pip_rect.bottom()),
+                    ),
+                    0,
+                    dim,
+                );
+                // Bottom region below PiP
+                bg.rect_filled(
+                    Rect::from_min_max(
+                        pos2(win_rect.left(), pip_rect.bottom()),
+                        win_rect.max,
+                    ),
+                    0,
+                    dim,
+                );
+                bg.rect_stroke(
+                    pip_rect,
+                    8.0,
+                    Stroke::new(1.5, Color32::from_white_alpha(70)),
+                    egui::StrokeKind::Outside,
+                );
+                egui::Area::new(Id::new("cnx_next_ep_pip"))
+                    .order(Order::Foreground)
+                    .fixed_pos(pip_rect.min)
+                    .movable(false)
+                    .constrain(false)
+                    .show(ui.ctx(), |ui| {
+                        let resp = ui.allocate_rect(pip_rect, Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Click to return to credits");
+                        let pill = Rect::from_min_size(
+                            pip_rect.right_bottom() - vec2(114., 32.),
+                            vec2(104., 24.),
+                        );
+                        ui.painter().rect_filled(pill, 12.0, Color32::from_black_alpha(175));
+                        ui.painter().text(
+                            pill.center(),
+                            Align2::CENTER_CENTER,
+                            "Watch Credits",
+                            FontId::proportional(11.5),
+                            Color32::WHITE,
+                        );
+                        if resp.clicked() {
+                            watch = true;
+                        }
+                    });
+
+                let panel_pos = pos2(pip_rect.left(), (pip_rect.bottom() + 26. * scale).min(win_rect.bottom() - 210.));
+                let panel_w = (win_rect.width() - 64. * scale).clamp(320., 560.);
+                egui::Area::new(Id::new("cnx_segment_actions"))
+                    .order(Order::Foreground)
+                    .fixed_pos(panel_pos)
+                    .movable(false)
+                    .constrain(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width(panel_w);
+                        ui.spacing_mut().item_spacing = vec2(10., 10.);
+                        ui.label(
+                            RichText::new("NEXT EPISODE")
+                                .size(11.5 * scale)
+                                .strong()
+                                .color(theme_accent),
+                        );
+                        ui.label(
+                            RichText::new(&next_title)
+                                .size(26. * scale)
+                                .strong()
+                                .color(Color32::WHITE),
+                        );
+                        ui.label(
+                            RichText::new(&next_desc)
+                                .size(13.5 * scale)
+                                .color(Color32::from_gray(195)),
+                        );
+                        ui.add_space(6. * scale);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12. * scale;
+                            let btn_size = vec2(204., 48.) * scale;
+                            let (btn_rect, btn_resp) =
+                                ui.allocate_exact_size(btn_size, Sense::click());
+                            let btn_resp = btn_resp.on_hover_cursor(CursorIcon::PointingHand);
+                            let p = ui.painter();
+                            p.rect_filled(
+                                btn_rect,
+                                8.0,
+                                if btn_resp.hovered() {
+                                    Color32::from_rgb(235, 235, 235)
+                                } else {
+                                    Color32::WHITE
+                                },
+                            );
+                            // Circular countdown animation ring
+                            let ring_center = btn_rect.left_center() + vec2(26. * scale, 0.);
+                            let ring_r = 13. * scale;
+                            p.circle_stroke(
+                                ring_center,
+                                ring_r,
+                                Stroke::new(2.5, Color32::from_gray(205)),
+                            );
+                            let segs = 32usize;
+                            let active_segs = ((segs as f32) * remaining).round() as usize;
+                            if active_segs > 1 {
+                                let pts: Vec<egui::Pos2> = (0..=active_segs)
+                                    .map(|i| {
+                                        let a = -std::f32::consts::FRAC_PI_2
+                                            + (i as f32 / segs as f32) * std::f32::consts::TAU;
+                                        ring_center + vec2(a.cos(), a.sin()) * ring_r
+                                    })
+                                    .collect();
+                                p.add(egui::Shape::line(pts, Stroke::new(3.0, theme_accent)));
+                            }
+                            p.text(
+                                ring_center,
+                                Align2::CENTER_CENTER,
+                                format!("{secs_left}"),
+                                FontId::proportional(11.5 * scale),
+                                Color32::BLACK,
+                            );
+                            p.text(
+                                btn_rect.center() + vec2(14. * scale, 0.),
+                                Align2::CENTER_CENTER,
+                                &caption,
+                                FontId::proportional(16. * scale),
+                                Color32::BLACK,
+                            );
+                            if btn_resp.clicked() {
+                                skip = true;
+                            }
+
+                            let wc_size = vec2(148., 48.) * scale;
+                            let wc = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Watch Credits")
+                                            .size(14.5 * scale)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_white_alpha(28))
+                                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(70)))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .min_size(wc_size),
+                                )
+                                .on_hover_cursor(CursorIcon::PointingHand);
+                            if wc.clicked() {
+                                watch = true;
+                            }
+                        });
+                        ui.add_space(6. * scale);
+                        // 0-5 star rating icons
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6. * scale;
+                            ui.label(
+                                RichText::new("Rate this episode")
+                                    .size(12.5 * scale)
+                                    .color(Color32::from_gray(175)),
+                            );
+                            for star in 1..=5u8 {
+                                let filled = star <= rating;
+                                let glyph = if filled { "★" } else { "☆" };
+                                let color = if filled {
+                                    Color32::from_rgb(255, 204, 51)
+                                } else {
+                                    Color32::from_gray(140)
+                                };
+                                let r = ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(glyph).size(19. * scale).color(color),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE)
+                                        .min_size(vec2(24., 24.) * scale),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(format!("Rate {star}/5"));
+                                if r.clicked() {
+                                    rating = if rating == star { 0 } else { star };
+                                    ui.ctx().data_mut(|d| d.insert_temp(rating_key, rating));
+                                }
+                            }
+                            if rating > 0 {
+                                ui.label(
+                                    RichText::new(format!("{rating}/5"))
+                                        .size(11.5 * scale)
+                                        .color(Color32::from_gray(175)),
+                                );
+                            }
+                        });
+                    });
+            } else {
+                egui::Area::new(Id::new("cnx_segment_actions"))
+                    .order(Order::Foreground)
+                    .fixed_pos(if is_credits { primary.min - vec2(214. * scale, 0.) } else { primary.min })
+                    .movable(false)
+                    .constrain(false)
+                    .show(ui.ctx(), |ui| {
+                        ui.set_min_size(vec2(if is_credits { 416. } else { 202. }, 56.) * scale);
+                        if is_credits {
+                            let secondary = primary.translate(vec2(-214. * scale, 0.));
+                            watch = segment_button(ui, secondary, Id::new("cnx_watch_credits"),
+                                "Watch Credits", 22. * scale, &tk).clicked();
+                        }
+                        skip = segment_button(ui, primary, Id::new("cnx_skip_segment"),
+                            &caption, 22. * scale, &tk).clicked();
+                        let bar = Rect::from_min_size(primary.left_bottom() - vec2(0., 3.),
+                            vec2(primary.width() * remaining, 3.));
+                        ui.painter().rect_filled(bar, 0, theme_accent);
+                    });
+            }
             if watch {
                 state.dismissed_segment_ids.insert(seg_id.clone());
                 state.active_skip_prompt_started = None;
@@ -3416,7 +3688,7 @@ mod tests {
     }
 
     #[test]
-    fn sub_margin_glides_down_and_returns_with_controls() {
+    fn sub_margin_stays_above_timeline_when_controls_fade() {
         let ctx = egui::Context::default();
         let tokens = crate::shell_tokens::ShellTokens::default();
         let snapshot = PlayerSnapshot {
@@ -3459,11 +3731,23 @@ mod tests {
             out.textures_delta.clear();
         }
 
-        assert_eq!(sent_margins.first(), Some(&106));
-        assert_eq!(sent_margins.iter().min(), Some(&82));
-        assert_eq!(sent_margins.last(), Some(&106));
-        assert!(sent_margins.iter().any(|v| (83..106).contains(v)));
-        assert_eq!(subtitle_drop(0., true), 0.);
+        assert_eq!(sent_margins, [106]);
+
+        // A 720px framebuffer cropped by 90px on both sides and scaled back to 720.
+        set_subtitle_transform(&ctx, 7, 90., 0.75, 90.);
+        ctx.begin_pass(Default::default());
+        egui::Area::new(Id::unique("crop")).show(&ctx, |ui| {
+            assert!(matches!(subtitle_margin_change(ui, 7, 106),
+                Some(PlayerCommand::SetSubMarginY { margin_y: 170, .. })));
+            // Fill crops 90 units off each side vertically. The same
+            // screen-space margin must survive switching back to Off.
+            set_subtitle_transform(&ctx, 7, 0., 1., 0.);
+            assert!(matches!(subtitle_margin_change(ui, 7, 106),
+                Some(PlayerCommand::SetSubMarginY { margin_y: 106, .. })));
+            assert!(matches!(subtitle_margin_change(ui, 8, 106),
+                Some(PlayerCommand::SetSubMarginY { margin_y: 106, .. })));
+        });
+        let _ = ctx.end_pass();
     }
 
     #[test]
@@ -3563,10 +3847,20 @@ mod tests {
 
     #[test]
     fn intro_prompt_shows_3s_before_and_keeps_playing_after_5s_timeout() {
+        check_intro_timeout(false);
+    }
+
+    #[test]
+    fn zip_intro_timeout_leaves_auto_skip_armed() {
+        check_intro_timeout(true);
+    }
+
+    fn check_intro_timeout(zip: bool) {
         let ctx = egui::Context::default();
         let tokens = crate::shell_tokens::ShellTokens::default();
         let snapshot = PlayerSnapshot {
             token: 11,
+            path: zip.then(|| "http://127.0.0.1:8000/valor-zip/a/episode.mkv".into()),
             state: PlaybackState::Playing,
             position_secs: 58.0,
             duration_secs: 1500.0,
@@ -3630,7 +3924,13 @@ mod tests {
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
         assert!(seeks.is_empty(), "intro must keep playing when 5s expires unclicked");
-        assert!(ui_state.dismissed_segment_ids.contains("tidb-fp-intro-0"));
+        assert_eq!(ui_state.dismissed_segment_ids.contains("tidb-fp-intro-0"), !zip);
+        if zip {
+            let at_skip = PlayerSnapshot { position_secs: 63., ..snapshot };
+            let mut commands = Vec::new();
+            ui_state.zip_auto_skip(&at_skip, &mut |cmd| commands.push(cmd));
+            assert!(matches!(commands.as_slice(), [PlayerCommand::Skip { seconds: 145., .. }]));
+        }
     }
 
     #[test]

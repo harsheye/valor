@@ -1,4 +1,9 @@
 mod prefetch;
+mod scheduler;
+mod origin;
+use scheduler::{Request, CANCELLED};
+mod opening;
+pub use opening::Opening;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
@@ -31,7 +36,7 @@ fn wide(s: &[u8], i: usize) -> u64 {
     u64::from_le_bytes(s[i..i + 8].try_into().unwrap())
 }
 pub struct Archive {
-    agent: ureq::Agent,
+    agent: reqwest::Client,
     url: String,
     len: u64,
     tag: Option<String>,
@@ -67,45 +72,7 @@ fn directory_footer(tail: &[u8]) -> Result<usize> {
 
 impl Archive {
     fn fetch(&self, start: u64, n: u64) -> Result<Vec<u8>> {
-        self.fetch_metered(start, n, None)
-    }
-    fn fetch_metered(&self, start: u64, n: u64, meter: Option<&crate::transfer::Meter>) -> Result<Vec<u8>> {
-        let end = start
-            .checked_add(n)
-            .filter(|&x| x <= self.len && n > 0 && n <= 8388608)
-            .ok_or(BAD)?
-            - 1;
-        let _permit = prefetch::Permit::acquire();
-        let _request = meter.map(crate::transfer::Meter::begin);
-        let mut req = self
-            .agent
-            .get(&self.url)
-            .header("Accept-Encoding", "identity")
-            .header("Range", format!("bytes={start}-{end}"));
-        if let Some(tag) = &self.tag {
-            req = req.header("If-Match", tag);
-        }
-        let mut r = req.call().map_err(|_| RANGE)?;
-        if r.status() != 206
-            || r.headers()
-                .get("content-range")
-                .and_then(|v| v.to_str().ok())
-                != Some(format!("bytes {start}-{end}/{}", self.len).as_str())
-        {
-            return Err(RANGE);
-        }
-        let mut data = vec![0; n as usize];
-        let mut reader = r.body_mut().as_reader();
-        let mut remaining = &mut data[..];
-        while !remaining.is_empty() {
-            let count = reader.read(remaining).map_err(|_| RANGE)?;
-            if count == 0 { return Err(RANGE); }
-            if let Some(meter) = meter { meter.record(count); }
-            remaining = &mut remaining[count..];
-        }
-        #[cfg(test)]
-        eprintln!("received {n}");
-        Ok(data)
+        self.fetch_metered(start, n, None, &Request::new(0, true))
     }
     fn list(&mut self) -> Result<()> {
         let n = self.len.min(65633 + MAX_PADDING as u64);
@@ -415,7 +382,7 @@ fn single(input: String) -> Result<Source> {
         .filter(|s| s.starts_with('"'))
         .map(String::from);
     let mut archive = Archive {
-        agent,
+        agent: origin::client()?,
         url: u.into(),
         len,
         tag,
@@ -445,7 +412,7 @@ struct Media {
     prefetch: prefetch::Prefetch,
     config: parking_lot::Mutex<NetworkCache>,
     near_skip: AtomicBool,
-    meter: crate::transfer::Meter,
+    meter: Arc<crate::transfer::Meter>,
     cache: parking_lot::Mutex<std::collections::VecDeque<(u64, Page)>>,
     disk: parking_lot::Mutex<Option<crate::disk_cache::PageCache>>,
     active_pos: std::sync::atomic::AtomicU64,
@@ -474,6 +441,7 @@ impl Media {
         *current = config;
         drop(current);
         let focus = self.active_pos.load(Ordering::Relaxed);
+        prefetch::Next::cancel(&mut self.prefetch.next.lock());
         self.trim_ram(&mut self.cache.lock(), config, focus, 0);
         let mut disk = self.disk.lock();
         if !config.disk_enabled {
@@ -505,61 +473,228 @@ impl Media {
     // Evict the page farthest from the active playhead instead of FIFO so
     // distant probes/prefetches never punch holes near the current position.
     fn page(&self, base: u64) -> Result<Page> {
-        let focus = self.active_pos.load(Ordering::Relaxed);
         if let Some((_, page)) = self.cache.lock().iter().find(|(b, _)| *b == base) {
             return Ok(page.clone());
         }
-        let page = self.fetch_page(base, false)?;
+        self.fetch_page(base, None)
+    }
+
+    fn remember(&self, base: u64, focus: u64, page: Page) {
+        // Keep RAM strictly for the decoded queue when disk cache holds raw pages.
+        if self.disk.try_lock().is_some_and(|g| g.is_some()) {
+            return;
+        }
         let config = *self.config.lock();
+        let next = self.prefetch.next.lock();
+        let reserved = next.as_ref().map_or(0, |n| {
+            let first = usize::from(n.reservation.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)));
+            let warm = n.media.as_ref().map_or(0, |m| m.cache.lock().len());
+            let pending = if n.disk_jobs { 0 } else { n.running.len() };
+            (warm.max(first) + pending).min(ram_budget(config).0 - 1)
+        });
         let mut cache = self.cache.lock();
         if !cache.iter().any(|(b, _)| *b == base) {
-            self.trim_ram(&mut cache, config, focus, 1);
-            cache.push_back((base, page.clone()));
+            self.trim_ram(&mut cache, config, focus, 1 + reserved);
+            cache.push_back((base, page));
         }
-        Ok(page)
     }
 
     // Distant disk writes must not displace the active RAM window. A decoder
     // arriving mid-fetch joins the same page and can retry a failed prefetch.
-    fn fetch_page(&self, base: u64, speculative: bool) -> Result<Page> {
+    fn fetch_page(&self, base: u64, epoch: Option<u64>) -> Result<Page> {
+        let speculative = epoch.is_some();
+        let demand = !speculative
+            && (self.prefetch.owner.get().is_none()
+                || self.prefetch.promoted.load(Ordering::Acquire));
         for delay in [0, 250, 750, 1500, 2500] {
             if delay > 0 {
                 thread::sleep(Duration::from_millis(delay));
             }
-            let page = self.prefetch.pending.lock().entry(base).or_default().clone();
+            if self.prefetch.retired.load(Ordering::Acquire) {
+                return Err(BAD);
+            }
+            if epoch.is_some_and(|e| e != self.epoch()) {
+                return Err(CANCELLED);
+            }
+            let (page, request) = {
+                let mut pending = self.prefetch.pending.lock();
+                if let Some((_, page)) = self.cache.lock().iter().find(|(p, _)| *p == base) {
+                    return Ok(page.clone());
+                }
+                pending
+                    .entry(base)
+                    .or_insert_with(|| {
+                        (
+                            Page::default(),
+                            Arc::new(Request::new(epoch.unwrap_or_else(|| self.epoch()), demand)),
+                        )
+                    })
+                    .clone()
+            };
+            if demand {
+                request.promote();
+            }
             let result = page.get_or_init(|| {
+                if let Some(data) = self.staged_read(base)? {
+                    return Ok(data);
+                }
                 if let Some(cached) = self.disk.lock().as_mut().and_then(|d| d.read(base)) {
                     return Ok(cached);
                 }
-                let data = self.read(base, PAGE.min(self.e.size - base))?;
-                if let Some(disk) = self.disk.lock().as_mut() {
-                    disk.write(base, &data, self.disk_focus());
+                let data = self.read(base, PAGE.min(self.e.size - base), &request)?;
+                if request.cancelled(Some(self)) {
+                    return Err(CANCELLED);
+                }
+                if !self.store_staged(base, &data)? {
+                    let focus = self.disk_focus();
+                    if let Some(disk) = self.disk.lock().as_mut() {
+                        if request.cancelled(Some(self)) {
+                            return Err(CANCELLED);
+                        }
+                        disk.write(base, &data, focus);
+                    }
                 }
                 Ok(data)
             });
+            // Publish before releasing the shared in-flight reservation.
+            if result.is_ok() && !self.reserve_staged(base, &page) && !speculative {
+                self.remember(base, self.disk_focus(), page.clone());
+            }
             let mut pending = self.prefetch.pending.lock();
-            if pending.get(&base).is_some_and(|p| Arc::ptr_eq(p, &page)) {
+            if pending
+                .get(&base)
+                .is_some_and(|(p, _)| Arc::ptr_eq(p, &page))
+            {
                 pending.remove(&base);
             }
             match result {
                 Ok(_) => return Ok(page),
-                Err(RANGE) if !speculative => continue,
+                Err(RANGE | CANCELLED) if !speculative => continue,
                 Err(e) => return Err(*e),
             }
         }
         Err(RANGE)
     }
+    fn obsolete(&self) -> bool {
+        if self.prefetch.retired.load(Ordering::Acquire) {
+            return true;
+        }
+        let Some(owner) = self.prefetch.owner.get() else {
+            return false;
+        };
+        if self.prefetch.promoted.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(owner) = owner.upgrade() else {
+            return !self.prefetch.promoted.load(Ordering::Acquire);
+        };
+        let slot = owner.prefetch.next.lock();
+        !self.prefetch.promoted.load(Ordering::Acquire)
+            && !slot.as_ref().is_some_and(|n| n.matches(self))
+    }
 
-    fn read(&self, pos: u64, n: u64) -> Result<Vec<u8>> {
+    // The owner slot serializes staged reads/writes with lease transfer.
+    // Never wait for a page or an origin connection while holding it.
+    fn staged_read(&self, base: u64) -> Result<Option<Vec<u8>>> {
+        let Some(owner) = self.prefetch.owner.get() else {
+            return Ok(None);
+        };
+        if self.prefetch.promoted.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(owner) = owner.upgrade() else {
+            return if self.prefetch.promoted.load(Ordering::Acquire) {
+                Ok(None)
+            } else {
+                Err(BAD)
+            };
+        };
+        let slot = owner.prefetch.next.lock();
+        if self.prefetch.promoted.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        if !slot.as_ref().is_some_and(|n| n.matches(self)) {
+            return Err(BAD);
+        }
+        let mut disk = owner.disk.lock();
+        let Some(d) = disk.as_mut() else {
+            return Ok(None);
+        };
+        let id = Self::disk_identity(&self.archive, &self.e);
+        if !d.stage(&id, self.e.size, self.archive.tag.as_deref().unwrap_or("")) {
+            return Ok(None);
+        }
+        Ok(d.read_staged(base))
+    }
+
+    fn store_staged(&self, base: u64, data: &[u8]) -> Result<bool> {
+        let Some(owner) = self.prefetch.owner.get() else {
+            return Ok(false);
+        };
+        if self.prefetch.promoted.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Some(owner) = owner.upgrade() else {
+            return Ok(false);
+        };
+        let slot = owner.prefetch.next.lock();
+        if self.prefetch.promoted.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if !slot.as_ref().is_some_and(|n| n.matches(self)) {
+            return Err(BAD);
+        }
+        let focus = owner.disk_focus();
+        if let Some(d) = owner.disk.lock().as_mut() {
+            d.write_staged(base, data, focus);
+        }
+        Ok(true)
+    }
+
+    fn reserve_staged(&self, base: u64, page: &Page) -> bool {
+        if self.prefetch.promoted.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(owner) = self.prefetch.owner.get().and_then(|w| w.upgrade()) else {
+            return false;
+        };
+        let slot = owner.prefetch.next.lock();
+        let Some(next) = slot.as_ref().filter(|n| n.matches(self)) else {
+            return false;
+        };
+        if base != 0 && next.disk_jobs && !next.prepare {
+            return true;
+        }
+        let config = *owner.config.lock();
+        let limit = ram_budget(config).0;
+        let forward =
+            (limit * config.normalized().ram_forward_pct as usize / 100).clamp(1, limit - 1);
+        let focus = owner.disk_focus();
+        let mut active = owner.cache.lock();
+        let mut warm = self.cache.lock();
+        if warm.len() >= forward || warm.iter().any(|(p, _)| *p == base) {
+            return true;
+        }
+        while active.len() + warm.len() >= limit {
+            let Some(i) = active.iter().position(|(p, _)| *p < focus) else {
+                return true;
+            };
+            active.remove(i);
+        }
+        warm.push_back((base, page.clone()));
+        true
+    }
+
+    fn read(&self, pos: u64, n: u64, request: &Request) -> Result<Vec<u8>> {
         if self.e.method == 0 {
-            return self.archive.fetch_metered(self.start + pos, n, Some(&self.meter));
+            return self.archive.fetch_metered(self.start + pos, n, Some(self), request);
         }
         // Only accept a regular sequence of byte-aligned stored DEFLATE blocks.
         let first = pos / BLOCK;
         let last = (pos + n - 1) / BLOCK;
         let from = first * (BLOCK + 5);
         let to = ((last + 1) * (BLOCK + 5)).min(self.e.packed);
-        let buf = self.archive.fetch_metered(self.start + from, to - from, Some(&self.meter))?;
+        let buf = self.archive.fetch_metered(self.start + from, to - from, Some(self), request)?;
         let mut raw = buf.as_slice();
         let mut data = Vec::with_capacity(n as usize);
         for j in first..=last {
@@ -606,12 +741,24 @@ fn merge_byte_pages(offsets: &[u64], page_size: u64, total_size: u64) -> Vec<(u6
 impl Stream {
     pub fn connections(&self, url: &str) -> Option<(usize, usize)> {
         let current = self.playlist.current.try_lock()?;
-        url.ends_with(&current.0).then(|| (current.1.meter.active(), prefetch::CONNECTIONS))
+        url.ends_with(&current.0).then(|| {
+            let extra = current.1.prefetch.next.try_lock()
+                .and_then(|s| s.as_ref()?.media.as_ref().map(|m| m.meter.active())).unwrap_or(0);
+            (current.1.meter.active() + extra, scheduler::CONNECTIONS)
+        })
     }
 
     pub fn transfer(&self, url: &str) -> Option<crate::TransferStats> {
         let current = self.playlist.current.try_lock()?;
-        url.ends_with(&current.0).then(|| current.1.meter.stats())
+        url.ends_with(&current.0).then(|| {
+            let mut stats = current.1.meter.stats();
+            // Keep cumulative bytes attributed to their own episode.
+            if let Some(speed) = current.1.prefetch.next.try_lock()
+                .and_then(|s| s.as_ref()?.media.as_ref().map(|m| m.meter.stats().bytes_per_second)) {
+                stats.bytes_per_second += speed;
+            }
+            stats
+        })
     }
 
     // Approximate byte-offset time spans for verified ZIP pages. Linear byte->time
@@ -645,7 +792,33 @@ impl Stream {
         self.playlist.cache_changed.store(true, Ordering::Release);
     }
 
-    pub fn update_playback(&self, url: &str, snapshot: &crate::PlayerSnapshot, until_skip: Option<f64>) {
+    // Fetch around the estimated landing point, including keyframe preroll.
+    // Only the demuxer decides the actual seek offset. Use the same bounded
+    // cache and pending reads as the decoder, including in RAM-only mode.
+    pub fn warm_skip(&self, url: &str, end: f64, duration: f64) {
+        let Some(current) = self.playlist.current.try_lock() else { return };
+        if !url.ends_with(&current.0) || !(0. < end && end < duration) { return; }
+        let media = current.1.clone();
+        let base = ((end / duration * media.e.size as f64) as u64 / PAGE) * PAGE;
+        if media.prefetch.landing.lock().replace(base) == Some(base) { return; }
+        let count = (ram_budget(*media.config.lock()).0 / 2).clamp(1, 6);
+        for lane in 0..count.min(2) {
+            let media = media.clone();
+            let epoch = media.epoch();
+            scheduler::submit(move || {
+                for i in (lane..count).step_by(2) {
+                    if *media.prefetch.landing.lock() != Some(base) { break; }
+                    let Some(pos) = base.checked_add_signed([0,-1,1,-2,2,3][i] * PAGE as i64) else { continue };
+                    if pos >= media.e.size || media.cache.lock().iter().any(|(p, _)| *p == pos) { continue; }
+                    if let Ok(page) = media.fetch_page(pos, Some(epoch)) {
+                        media.remember(pos, media.disk_focus(), page);
+                    }
+                }
+            });
+        }
+    }
+
+    pub fn update_playback(&self, url: &str, snapshot: &crate::PlayerSnapshot, until_skip: Option<f64>, auto_next: bool, terminal: bool, opening: &Opening) {
         use crate::PlaybackState;
         let Some(current) = self.playlist.current.try_lock() else { return };
         if !url.ends_with(&current.0) { return; }
@@ -654,10 +827,58 @@ impl Stream {
         let ready = matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Paused)
             && !snapshot.seek_in_progress && duration.is_finite() && duration > 1.
             && snapshot.position_secs.is_finite();
+        let seeking = snapshot.seek_in_progress && media.prefetch.window.lock().take().is_some();
+        if seeking {
+            media.cancel_reads();
+            *media.prefetch.landing.lock() = None;
+        }
         let buffered = snapshot.ram_ranges.iter()
             .filter(|(a, b)| *a <= snapshot.position_secs + 1. && *b > snapshot.position_secs)
             .map(|(_, b)| *b - snapshot.position_secs)
             .fold(0.0, f64::max);
+        // Only a terminal skip shortens the episode. Never warm a queue
+        // neighbor in place of a recap, intro or post-credits scene.
+        let remaining = if terminal { until_skip.unwrap_or(duration - snapshot.position_secs) }
+            else { duration - snapshot.position_secs };
+        let candidate = (auto_next && !snapshot.shuffle
+            && snapshot.repeat != crate::queue::RepeatMode::One
+            && snapshot.position_secs > 0. && remaining >= 0. && remaining <= 120.
+            && (until_skip.is_none() || terminal))
+            .then(|| snapshot.queue.get(snapshot.queue_index + 1))
+            .flatten().and_then(|q| q.path.to_str())
+            .and_then(|path| path.strip_prefix(url.strip_suffix(&current.0)?))
+            .filter(|route| *route != current.0 && self.playlist.routes.contains_key(*route));
+        let Some(mut next) = media.prefetch.next.try_lock() else { return };
+        // Once Next has been sent the UI consumes the credits marker. A
+        // final frame of the old episode must not discard the warmed entry
+        // while mpv is opening the new URL, even for unusually long credits.
+        if candidate.is_none() && auto_next && !snapshot.shuffle
+            && snapshot.repeat != crate::queue::RepeatMode::One
+            && next.as_ref().is_some_and(|n| n.handoff.is_some_and(|t| t.elapsed() < Duration::from_secs(3)))
+        {
+            return;
+        }
+        let can_start = ready && snapshot.state == PlaybackState::Playing
+            && (buffered >= remaining.clamp(1., 8.) || remaining <= 30.);
+        if next.as_ref().map(|n| n.route.as_str()) != candidate
+            || (!can_start && next.as_ref().is_some_and(|n| n.reservation.is_none()))
+        {
+            prefetch::Next::cancel(&mut next);
+        }
+        if next.is_none() && can_start {
+            *next = candidate.map(|route| prefetch::Next {
+                route: route.into(), ..Default::default()
+            });
+        }
+        if let Some(next) = next.as_mut() {
+            if terminal && remaining <= 0.1 && can_start {
+                next.handoff.get_or_insert_with(std::time::Instant::now);
+            }
+            next.enabled = can_start;
+            next.prepare = remaining <= 30.;
+            next.opening.clone_from(opening);
+        }
+        drop(next);
         media.near_skip.store(!ready || until_skip.is_some_and(|s| s <= buffered + 20.), Ordering::Relaxed);
         *media.prefetch.window.lock() = ready.then(|| {
             let rate = media.e.size as f64 / duration;
@@ -675,7 +896,9 @@ impl Stream {
     pub fn stop_prefetch(&self) {
         if let Some(current) = self.playlist.current.try_lock() {
             *current.1.prefetch.window.lock() = None;
+            current.1.cancel_reads();
             current.1.near_skip.store(true, Ordering::Relaxed);
+            prefetch::Next::cancel(&mut current.1.prefetch.next.lock());
         }
     }
 
@@ -690,11 +913,15 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.stop_prefetch();
     }
 }
 impl Archive {
     fn open_with_cache(self: Arc<Self>, e: Entry, config: NetworkCache) -> Result<Arc<Media>> {
-        let h = self.fetch(e.offset, 30)?;
+        self.open_requested(e, config, &Request::new(0, true))
+    }
+    fn open_requested(self: Arc<Self>, e: Entry, config: NetworkCache, request: &Request) -> Result<Arc<Media>> {
+        let h = self.fetch_metered(e.offset, 30, None, request)?;
         if long(&h, 0) != 0x04034b50 || word(&h, 8) != e.method || word(&h, 6) & 1 != 0 {
             return Err(BAD);
         }
@@ -730,7 +957,7 @@ impl Archive {
         });
         if media.e.method == 8 {
             for pos in [0, media.e.size / 2, media.e.size - 1] {
-                media.read(pos, 1)?;
+                media.read(pos, 1, request)?;
             }
         }
         Ok(media)
@@ -742,6 +969,98 @@ struct Playlist {
     current: parking_lot::Mutex<(String, Arc<Media>)>,
     cache: parking_lot::Mutex<NetworkCache>,
 }
+impl Playlist {
+    fn warm_next(&self, current: &Arc<Media>) {
+        let mut slot = current.prefetch.next.lock();
+        let Some(next) = slot.as_mut() else { return };
+        if !next.enabled || current.meter.active() >= 3 {
+            return;
+        }
+        if next.reservation.is_some() {
+            next.advance(current);
+            return;
+        }
+        let Some((archive, entry)) = self.routes.get(&next.route).cloned() else {
+            return;
+        };
+        // Reserve the header first. It provides the next entry's own time scale.
+        let config = *current.config.lock();
+        let mut cache = current.cache.lock();
+        if cache.len() >= ram_budget(config).0 {
+            let focus = current.disk_focus();
+            let Some(index) = cache
+                .iter()
+                .enumerate()
+                .filter(|(_, (p, _))| *p < focus)
+                .min_by_key(|(_, (p, _))| *p)
+                .map(|(i, _)| i)
+            else {
+                return;
+            };
+            cache.remove(index);
+        }
+        let reservation = Arc::new(AtomicBool::new(true));
+        next.reservation = Some(reservation.clone());
+        let opening_media = next.opening_media.clone();
+        let probe = next.probe.clone();
+        let owner = Arc::downgrade(current);
+        if !scheduler::submit(move || {
+            let ram_only = NetworkCache {
+                disk_enabled: false,
+                ..config
+            };
+            let Ok(media) = opening_media
+                .get_or_init(|| archive.open_requested(entry, ram_only, &probe))
+                .clone()
+            else {
+                reservation.store(false, Ordering::Relaxed);
+                return;
+            };
+            {
+                let Some(owner) = owner.upgrade() else { return };
+                let mut slot = owner.prefetch.next.lock();
+                let Some(n) = slot.as_mut() else { return };
+                if !n
+                    .reservation
+                    .as_ref()
+                    .is_some_and(|r| Arc::ptr_eq(r, &reservation))
+                {
+                    return;
+                }
+                static GENERATION: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                media.prefetch.generation.store(
+                    GENERATION.fetch_add(1, Ordering::Relaxed),
+                    Ordering::Relaxed,
+                );
+                let _ = media.prefetch.owner.set(Arc::downgrade(&owner));
+                n.media = Some(media.clone());
+            }
+            // Publish before reading so an immediate switch joins this page.
+            // Speculation gets one attempt, leaving retries to the decoder.
+            if let Ok(page) = media.fetch_page(0, Some(media.epoch())) {
+                let duration = opening::duration(page.get().unwrap().as_ref().unwrap());
+                if let Some(owner) = owner.upgrade() {
+                    if let Some(n) = owner
+                        .prefetch
+                        .next
+                        .lock()
+                        .as_mut()
+                        .filter(|n| n.media.as_ref().is_some_and(|m| Arc::ptr_eq(m, &media)))
+                    {
+                        n.header = Some(duration);
+                    }
+                }
+            } else {
+                reservation.store(false, Ordering::Relaxed);
+            }
+        }) {
+            next.reservation = None;
+        }
+    }
+
+}
+
 impl Collection {
     pub fn select(self, index: usize) -> Result<Source> {
         self.select_with_cache(index, NetworkCache::default())
@@ -812,7 +1131,10 @@ impl Collection {
                     current.1.update_cache(config);
                 }
                 if let Some(current) = media.current.try_lock() {
-                    current.1.fill();
+                    let full = current.1.fill();
+                    if full || current.1.prefetch.next.lock().is_some() {
+                        media.warm_next(&current.1);
+                    }
                 }
                 if Arc::strong_count(&media) < 18 {
                     if let Ok((socket, _)) = listener.accept() {
@@ -846,6 +1168,137 @@ fn bounds(value: &str, size: u64) -> Option<(u64, u64)> {
     };
     (start <= end).then_some((start, end))
 }
+pub(crate) struct Preparation {
+    playlist: Arc<Playlist>,
+    route: String,
+    pub generation: u64,
+    pub path: std::path::PathBuf,
+    pub start: f64,
+}
+
+impl Preparation {
+    pub fn promote(&self) -> bool {
+        self.playlist
+            .resolve(&self.route, Some(self.generation), true)
+            .is_ok()
+    }
+}
+
+impl Stream {
+    pub(crate) fn preparation(&self, url: &str) -> std::result::Result<Option<Preparation>, ()> {
+        let current = self.playlist.current.try_lock().ok_or(())?;
+        let Some(prefix) = url.strip_suffix(&current.0) else {
+            return Ok(None);
+        };
+        let slot = current.1.prefetch.next.try_lock().ok_or(())?;
+        let Some(next) = slot.as_ref() else {
+            return Ok(None);
+        };
+        if !next.prepare || next.opening.pending || next.header.is_none() {
+            return Ok(None);
+        }
+        let Some(media) = next.media.as_ref() else {
+            return Ok(None);
+        };
+        Ok(Some(Preparation {
+            playlist: self.playlist.clone(),
+            route: next.route.clone(),
+            generation: media.prefetch.generation.load(Ordering::Relaxed),
+            path: format!("{prefix}{}", next.route).into(),
+            start: next.opening.start(next.header.flatten()),
+        }))
+    }
+}
+
+impl Playlist {
+    fn resolve(
+        &self,
+        route: &str,
+        generation: Option<u64>,
+        commit: bool,
+    ) -> std::io::Result<Arc<Media>> {
+        let (archive, entry) = self
+            .routes
+            .get(route)
+            .ok_or_else(|| std::io::Error::other(BAD))?;
+        let mut current = self.current.lock();
+        if let Some(id) = generation {
+            let media = if current.0 == route {
+                current.1.clone()
+            } else {
+                let slot = current.1.prefetch.next.lock();
+                slot.as_ref()
+                    .filter(|n| n.route == route)
+                    .and_then(|n| n.media.clone())
+                    .ok_or_else(|| std::io::Error::other(BAD))?
+            };
+            if id == 0 || media.prefetch.generation.load(Ordering::Relaxed) != id {
+                return Err(std::io::Error::other(BAD));
+            }
+            if !commit {
+                return Ok(media);
+            }
+        }
+        if current.0 != route {
+            let cache_cfg = *self.cache.lock();
+            // Release the previous episode's disk cache lease before opening the next one.
+            *current.1.prefetch.window.lock() = None;
+            current.1.retire();
+            *current.1.prefetch.landing.lock() = None;
+            let old = current.1.clone();
+            // Keep the same order as staged_read, store_staged and Next::advance:
+            // playlist current -> owner next -> owner disk. Never invert it.
+            let mut slot = old.prefetch.next.lock();
+            if slot.as_ref().is_some_and(|n| n.route != route) {
+                prefetch::Next::cancel(&mut slot);
+            }
+            let candidate = slot.take();
+            // Only an already published Media needs serialization across
+            // lease transfer. Never hold this guard across an origin open.
+            let transfer = candidate
+                .as_ref()
+                .is_some_and(|n| n.media.is_some())
+                .then_some(slot);
+            // If an early Next races the local ZIP header probe, join that
+            // same open. Its initializer never acquires the owner slot.
+            let warm = candidate.and_then(|n| {
+                if n.media.is_some() {
+                    return n.media;
+                }
+                n.reservation?;
+                n.probe.promote();
+                let ram_only = NetworkCache {
+                    disk_enabled: false,
+                    ..cache_cfg
+                };
+                n.opening_media
+                    .get_or_init(|| archive.clone().open_with_cache(entry.clone(), ram_only))
+                    .clone()
+                    .ok()
+            });
+            let disk = current.1.disk.lock().take();
+            let next = if let Some(media) = warm {
+                let identity = Media::disk_identity(&media.archive, &media.e);
+                if let Some(staged) = disk.and_then(|d| d.promote(&identity)) {
+                    *media.disk.lock() = Some(staged);
+                }
+                media.update_cache(cache_cfg);
+                media.prefetch.promoted.store(true, Ordering::Release);
+                media
+            } else {
+                drop(disk);
+                archive
+                    .clone()
+                    .open_with_cache(entry.clone(), cache_cfg)
+                    .map_err(std::io::Error::other)?
+            };
+            drop(transfer);
+            *current = (route.to_owned(), next);
+        }
+        Ok(current.1.clone())
+    }
+}
+
 fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::io::Result<()> {
     // Bound loopback buffering so a paused demuxer also slows the origin.
     let _ = socket2::SockRef::from(&socket).set_send_buffer_size(128 * 1024);
@@ -862,25 +1315,11 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         return Ok(());
     }
     let route = fields.next().unwrap_or_default();
-    let Some((archive, entry)) = playlist.routes.get(route) else {
-        return Ok(());
+    let (route, generation) = match route.split_once("?prepare=") {
+        Some((route, id)) => (route, Some(id.parse::<u64>().map_err(std::io::Error::other)?)),
+        None => (route, None),
     };
-    // Keep only the active episode's cache. Other entries cost no media requests.
-    let media = {
-        let mut current = playlist.current.lock();
-        if current.0 != route {
-            let cache_cfg = *playlist.cache.lock();
-            // Release the previous episode's disk cache lease before opening the next one.
-            *current.1.prefetch.window.lock() = None;
-            current.1.disk.lock().take();
-            let next = archive
-                .clone()
-                .open_with_cache(entry.clone(), cache_cfg)
-                .map_err(std::io::Error::other)?;
-            *current = (route.to_owned(), next);
-        }
-        current.1.clone()
-    };
+    let media = playlist.resolve(route, generation, false)?;
     let m = &media;
     let size = m.e.size;
     let mut range = None;
@@ -912,7 +1351,7 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         return Ok(());
     }
     let mut ahead = pos / PAGE * PAGE;
-    while pos <= end && !stop.load(Ordering::Relaxed) {
+    while pos <= end && !stop.load(Ordering::Relaxed) && !m.prefetch.retired.load(Ordering::Acquire) {
         let base = pos / PAGE * PAGE;
         m.active_pos.store(base, Ordering::Relaxed);
         let page = m.page(base).map_err(std::io::Error::other)?;
@@ -925,6 +1364,7 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
             break;
         }
         // The disk scheduler owns read-ahead when a lease is available.
+        if generation.is_some() && !m.prefetch.promoted.load(Ordering::Acquire) { continue; }
         if m.disk.lock().is_some() {
             continue;
         }
@@ -944,9 +1384,12 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
                 continue;
             }
             let media = m.clone();
-            thread::spawn(move || {
+            let epoch = media.epoch();
+            scheduler::submit(move || {
                 if !media.near_skip.load(Ordering::Relaxed) {
-                    let _ = media.page(at);
+                    if let Ok(page) = media.fetch_page(at, Some(epoch)) {
+                        media.remember(at, media.disk_focus(), page);
+                    }
                 }
             });
         }
@@ -1043,12 +1486,8 @@ mod tests {
                 let _ = s.write_all(&body);
             }
         });
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .into();
         let archive = Arc::new(Archive {
-            agent,
+            agent: origin::client().unwrap(),
             url: format!("http://{addr}/show.zip"),
             len: PAGE,
             tag: Some("\"zip-v1\"".into()),
@@ -1117,9 +1556,142 @@ mod tests {
         let _ = srv.join();
     }
 
-    fn test_media(total: u64, slow_first: bool) -> (
+    #[test]
+    fn prepared_zip_outro_reuses_decoder_without_origin() {
+        prepared_zip_transition(true, false);
+    }
+
+    #[test]
+    fn prepared_zip_eof_reuses_decoder_without_origin() {
+        prepared_zip_transition(false, false);
+    }
+
+    #[test]
+    fn cancelled_zip_preparation_falls_back_to_normal_open() {
+        prepared_zip_transition(true, true);
+    }
+
+    fn prepared_zip_transition(outro: bool, cancel: bool) {
+        use crate::{PlaybackState, PlayerCommand, PlayerService};
+        // Four seconds at 20 fps with two-second GOPs. 1.25s needs preroll.
+        let fixture = include_bytes!("remote_zip/opening.mkv");
+        let size = fixture.len() as u64;
+        let (media, seen, stop, server) =
+            fixture_media(2 * (size + 30), Duration::ZERO, fixture.to_vec(), false);
+        let entries = [0, size + 30].map(|offset| Entry {
+            offset,
+            size,
+            packed: size,
+            ..media.e.clone()
+        });
+        let collection = Collection {
+            archives: vec![media.archive.clone()],
+            entries: entries.into(),
+        };
+        let config = NetworkCache {
+            disk_enabled: true,
+            disk_mb: 64,
+            retention_minutes: 0,
+            ..Default::default()
+        };
+        let Source::Play(stream) = collection.select_with_cache(0, config).unwrap() else {
+            panic!()
+        };
+        let player = PlayerService::spawn(None);
+        player.set_network_cache(config);
+        player
+            .send(PlayerCommand::Open {
+                paths: stream.urls.iter().map(Into::into).collect(),
+                start_index: 0,
+                start_position_secs: 0.,
+                origin: crate::OpenOrigin {
+                    collection_id: None,
+                },
+                server_started: false,
+            })
+            .unwrap();
+        let plan = Opening {
+            duration: 4.,
+            skips: vec![(0., 1.25)],
+            pending: false,
+        };
+        let start = std::time::Instant::now();
+        let (decoder, token) = loop {
+            player.pump();
+            let snapshot = player.snapshot().read().clone();
+            assert!(
+                start.elapsed() < Duration::from_secs(6) && snapshot.queue_index == 0,
+                "preparation missed transition {:?} {} {} {:?}",
+                snapshot.state,
+                snapshot.position_secs,
+                snapshot.duration_secs,
+                seen.lock()
+            );
+            stream.update_playback(
+                &stream.url,
+                &snapshot,
+                outro.then_some(1.),
+                true,
+                outro,
+                &plan,
+            );
+            player.prepare_zip_next(&stream, &stream.url, snapshot.token);
+            if let Some(id) = player.prepared_decoder() {
+                assert_eq!(snapshot.state, PlaybackState::Playing);
+                assert_ne!(player.active_decoder(), id);
+                assert!(stream.url.ends_with(&stream.playlist.current.lock().0));
+                break (id, snapshot.token);
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let before = seen.lock().len();
+        assert_eq!(before, 4, "one ZIP header and one page per episode");
+        let original = player.active_decoder();
+        if cancel {
+            stream.stop_prefetch();
+        }
+        if outro {
+            player.send(PlayerCommand::Next { token }).unwrap();
+        }
+        loop {
+            player.pump();
+            let snapshot = player.snapshot().read().clone();
+            assert!(start.elapsed() < Duration::from_secs(8));
+            if snapshot.queue_index == 1 {
+                if cancel {
+                    assert_eq!(player.active_decoder(), original);
+                    if snapshot.state == PlaybackState::Playing && snapshot.position_secs > 0.1 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                assert_eq!(player.active_decoder(), decoder);
+                assert_eq!(snapshot.state, PlaybackState::Playing);
+                assert!(snapshot.position_secs >= 1.2);
+                if snapshot.position_secs > 1.45 {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        if !cancel {
+            assert_eq!(seen.lock().len(), before);
+        }
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    fn test_media(total: u64, delay: Duration) -> (
         Arc<Media>, Arc<parking_lot::Mutex<Vec<u64>>>, Arc<AtomicBool>, thread::JoinHandle<()>,
     ) {
+        fixture_media(total, delay, vec![], false)
+    }
+
+    fn fixture_media(total: u64, delay: Duration, fixture: Vec<u8>, fail_first: bool) -> (
+        Arc<Media>, Arc<parking_lot::Mutex<Vec<u64>>>, Arc<AtomicBool>, thread::JoinHandle<()>,
+    ) {
+        let fixture = Arc::new(fixture);
         let seen = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
         let seen_srv = seen.clone();
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1135,6 +1707,7 @@ mod tests {
                 };
                 let _ = s.set_nonblocking(false);
                 let seen_conn = seen_srv.clone();
+                let fixture = fixture.clone();
                 thread::spawn(move || {
                     let mut req = String::new();
                     let mut r = BufReader::new(s.try_clone().unwrap());
@@ -1152,11 +1725,22 @@ mod tests {
                     let (a, b) = range.trim().split_once('-').unwrap();
                     let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
                     seen_conn.lock().push(a);
-                    if slow_first && a == 0 {
-                        thread::sleep(Duration::from_millis(1300));
+                    if fail_first && a == 0 {
+                        let _ = write!(s, "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n");
+                        return;
+                    }
+                    if a == 0 || delay < Duration::from_secs(1) {
+                        thread::sleep(delay);
                     }
                     let len = b - a + 1;
-                    let body = vec![0u8; len as usize];
+                    let mut body = vec![0u8; len as usize];
+                    if !fixture.is_empty() && len != 30 {
+                        let pos = a as usize % (fixture.len()+30) - 30;
+                        body.copy_from_slice(&fixture[pos..pos+len as usize]);
+                    }
+                    if len == 30 {
+                        body[..4].copy_from_slice(&0x04034b50u32.to_le_bytes());
+                    }
                     let _ = write!(
                         s,
                         "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
@@ -1167,10 +1751,7 @@ mod tests {
         });
 
         let archive = Arc::new(Archive {
-            agent: ureq::Agent::config_builder()
-                .timeout_global(Some(Duration::from_secs(5)))
-                .build()
-                .into(),
+            agent: origin::client().unwrap(),
             url: format!("http://{addr}/test.zip"),
             len: total,
             tag: None,
@@ -1200,9 +1781,409 @@ mod tests {
         (media, seen, srv_stop, srv)
     }
 
+    fn enable_test_disk(media: &Media) {
+        let config = NetworkCache {
+            disk_enabled: true,
+            disk_mb: 64,
+            retention_minutes: 0,
+            ..Default::default()
+        };
+        let id = Media::disk_identity(&media.archive, &media.e);
+        *media.disk.lock() =
+            crate::disk_cache::PageCache::open(&id, media.e.size, "test", PAGE, config);
+    }
+
+    #[test]
+    fn seek_replaces_slow_work_and_aligns_new_window() {
+        let (media, seen, stop, server) = test_media(32 * PAGE, Duration::from_millis(1500));
+        enable_test_disk(&media);
+        let tick = |focus| {
+            *media.prefetch.window.lock() = Some(prefetch::Window {
+                focus,
+                rate: PAGE as f64,
+                until_skip: None,
+                updated: std::time::Instant::now(),
+            });
+            media.fill();
+        };
+        let started = std::time::Instant::now();
+        tick(0);
+        while seen.lock().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let old = media.epoch();
+        tick(12 * PAGE + 137);
+        assert_ne!(media.epoch(), old);
+        while !media.disk.lock().as_ref().unwrap().contains(12 * PAGE) {
+            assert!(started.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let cancelled = std::time::Instant::now();
+        while !media.prefetch.pending.lock().is_empty() || media.meter.active() > 0 {
+            assert!(
+                cancelled.elapsed() < Duration::from_secs(1),
+                "old request should cancel immediately and release its permit"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(*seen.lock(), [0, 12 * PAGE]);
+        assert!(!media.disk.lock().as_ref().unwrap().contains(0));
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn seek_cancels_stalled_origin_and_releases_permits() {
+        let total = 32 * PAGE;
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
+        let seen_srv = seen.clone();
+        let stalled_closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let closed_srv = stalled_closed.clone();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = srv_stop.clone();
+        upstream.set_nonblocking(true).unwrap();
+        let srv = thread::spawn(move || {
+            let mut handlers = vec![];
+            while !stop_flag.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = upstream.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+                let seen_conn = seen_srv.clone();
+                let closed_conn = closed_srv.clone();
+                let stop_conn = stop_flag.clone();
+                handlers.push(thread::spawn(move || {
+                    let mut req = String::new();
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    let range = req
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("Range: bytes=")
+                                .or_else(|| l.strip_prefix("range: bytes="))
+                        })
+                        .unwrap();
+                    let (a, b) = range.trim().split_once('-').unwrap();
+                    let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
+                    seen_conn.lock().push(a);
+                    if a == 0 {
+                        // Never send headers: simulate a stalled origin until the client closes.
+                        let mut buf = [0u8; 1];
+                        while !stop_conn.load(Ordering::Relaxed) {
+                            match s.read(&mut buf) {
+                                Ok(0) => {
+                                    closed_conn.fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                                Err(e)
+                                    if matches!(
+                                        e.kind(),
+                                        std::io::ErrorKind::WouldBlock
+                                            | std::io::ErrorKind::TimedOut
+                                    ) =>
+                                {
+                                    continue;
+                                }
+                                _ => {
+                                    closed_conn.fetch_add(1, Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    let len = b - a + 1;
+                    let body = vec![0u8; len as usize];
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(&body);
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let archive = Arc::new(Archive {
+            agent: origin::client().unwrap(),
+            url: format!("http://{addr}/test.zip"),
+            len: total,
+            tag: None,
+            entries: vec![],
+        });
+        let entry = Entry {
+            part: 0,
+            name: "test.mkv".into(),
+            size: total,
+            offset: 0,
+            packed: total,
+            method: 0,
+            supported: true,
+        };
+        let media = Arc::new(Media {
+            prefetch: Default::default(),
+            config: Default::default(),
+            near_skip: AtomicBool::new(false),
+            cache: Default::default(),
+            disk: Default::default(),
+            meter: Default::default(),
+            active_pos: std::sync::atomic::AtomicU64::new(0),
+            archive,
+            start: 0,
+            e: entry,
+        });
+        enable_test_disk(&media);
+        let tick = |focus| {
+            *media.prefetch.window.lock() = Some(prefetch::Window {
+                focus,
+                rate: PAGE as f64,
+                until_skip: None,
+                updated: std::time::Instant::now(),
+            });
+            media.fill();
+        };
+
+        let started = std::time::Instant::now();
+        tick(0);
+        while seen.lock().is_empty() || media.meter.active() == 0 {
+            assert!(started.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        let seek_at = std::time::Instant::now();
+        tick(12 * PAGE + 137);
+        while !media.disk.lock().as_ref().unwrap().contains(12 * PAGE)
+            || !media.prefetch.pending.lock().is_empty()
+            || media.meter.active() > 0
+            || stalled_closed.load(Ordering::Relaxed) == 0
+        {
+            assert!(
+                seek_at.elapsed() < Duration::from_secs(2),
+                "stalled origin request must be cancelled immediately on seek without waiting for socket timeout"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!media.disk.lock().as_ref().unwrap().contains(0));
+        srv_stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn promotion_cancels_stalled_old_and_obsolete_next_requests() {
+        let total = 8 * PAGE;
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = upstream.local_addr().unwrap();
+        let srv_stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = srv_stop.clone();
+        upstream.set_nonblocking(true).unwrap();
+        let srv = thread::spawn(move || {
+            let mut handlers = vec![];
+            while !stop_flag.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = upstream.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let _ = s.set_read_timeout(Some(Duration::from_millis(50)));
+                let stop_conn = stop_flag.clone();
+                handlers.push(thread::spawn(move || {
+                    let mut req = String::new();
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    let range = req
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("Range: bytes=")
+                                .or_else(|| l.strip_prefix("range: bytes="))
+                        })
+                        .unwrap();
+                    let (a, b) = range.trim().split_once('-').unwrap();
+                    let (a, b): (u64, u64) = (a.parse().unwrap(), b.parse().unwrap());
+                    let len = b - a + 1;
+                    // Local ZIP header for ep3 responds immediately; page reads stall forever.
+                    if len == 30 {
+                        let mut body = vec![0u8; 30];
+                        body[..4].copy_from_slice(&0x04034b50u32.to_le_bytes());
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{total}\r\nContent-Length: 30\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = s.write_all(&body);
+                        return;
+                    }
+                    let mut buf = [0u8; 1];
+                    while !stop_conn.load(Ordering::Relaxed) {
+                        match s.read(&mut buf) {
+                            Ok(0) => break,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                                ) =>
+                            {
+                                continue;
+                            }
+                            _ => break,
+                        }
+                    }
+                }));
+            }
+            for h in handlers {
+                let _ = h.join();
+            }
+        });
+
+        let archive = Arc::new(Archive {
+            agent: origin::client().unwrap(),
+            url: format!("http://{addr}/test.zip"),
+            len: total,
+            tag: None,
+            entries: vec![],
+        });
+        let make_entry = |name: &str, offset: u64| Entry {
+            part: 0,
+            name: name.into(),
+            size: total - offset - 30,
+            offset,
+            packed: total - offset - 30,
+            method: 0,
+            supported: true,
+        };
+        let make_media = |e: Entry| {
+            Arc::new(Media {
+                prefetch: Default::default(),
+                config: Default::default(),
+                near_skip: AtomicBool::new(false),
+                cache: Default::default(),
+                disk: Default::default(),
+                meter: Default::default(),
+                active_pos: std::sync::atomic::AtomicU64::new(0),
+                archive: archive.clone(),
+                start: 0,
+                e,
+            })
+        };
+        let ep1 = make_media(make_entry("ep1.mkv", 0));
+        let ep2 = make_media(make_entry("ep2.mkv", 0));
+        let ep3_entry = make_entry("ep3.mkv", 0);
+        *ep1.prefetch.next.lock() = Some(prefetch::Next {
+            route: "/ep2".into(),
+            media: Some(ep2.clone()),
+            ..Default::default()
+        });
+        let mut routes = std::collections::HashMap::new();
+        routes.insert("/ep1".into(), (archive.clone(), ep1.e.clone()));
+        routes.insert("/ep2".into(), (archive.clone(), ep2.e.clone()));
+        routes.insert("/ep3".into(), (archive.clone(), ep3_entry));
+        let playlist = Playlist {
+            cache_changed: AtomicBool::new(false),
+            routes,
+            current: parking_lot::Mutex::new(("/ep1".into(), ep1.clone())),
+            cache: parking_lot::Mutex::new(NetworkCache::default()),
+        };
+
+        let ep1_demand = ep1.clone();
+        let t_demand = thread::spawn(move || ep1_demand.fetch_page(0, None));
+        let ep1_spec = ep1.clone();
+        let ep1_epoch = ep1.epoch();
+        let t_spec = thread::spawn(move || ep1_spec.fetch_page(PAGE, Some(ep1_epoch)));
+        let ep2_spec = ep2.clone();
+        let ep2_epoch = ep2.epoch();
+        let t_next = thread::spawn(move || ep2_spec.fetch_page(0, Some(ep2_epoch)));
+
+        let started = std::time::Instant::now();
+        while ep1.meter.active() < 2 || ep2.meter.active() < 1 {
+            assert!(started.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let promote_at = std::time::Instant::now();
+        playlist.resolve("/ep3", None, true).unwrap();
+        assert!(t_demand.join().unwrap().is_err());
+        assert!(t_spec.join().unwrap().is_err());
+        assert!(t_next.join().unwrap().is_err());
+        assert!(
+            promote_at.elapsed() < Duration::from_secs(2),
+            "episode promotion must cancel stalled old and next requests immediately"
+        );
+        assert_eq!(ep1.meter.active(), 0);
+        assert_eq!(ep2.meter.active(), 0);
+        assert!(ep1.prefetch.pending.lock().is_empty());
+        assert!(ep2.prefetch.pending.lock().is_empty());
+        srv_stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn failed_page_does_not_pause_other_downloads() {
+        let (media, seen, stop, server) = fixture_media(8 * PAGE, Duration::ZERO, vec![], true);
+        enable_test_disk(&media);
+        let started = std::time::Instant::now();
+        loop {
+            *media.prefetch.window.lock() = Some(prefetch::Window {
+                focus: 0,
+                rate: PAGE as f64,
+                until_skip: None,
+                updated: std::time::Instant::now(),
+            });
+            media.fill();
+            if media.disk.lock().as_ref().unwrap().contains(2 * PAGE) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(seen.lock().iter().filter(|&&p| p == 0).count(), 1);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+    #[test]
+    fn low_bitrate_zip_scales_past_one_connection_in_a_short_window() {
+        let (media, seen, stop, srv) = test_media(32 * PAGE, Duration::from_millis(300));
+        let config = NetworkCache { disk_mb: 64, disk_forward_pct: 50, ..Default::default() };
+        let id = Media::disk_identity(&media.archive, &media.e);
+        *media.disk.lock() = crate::disk_cache::PageCache::open(&id, media.e.size, "test", PAGE, config);
+        let start = std::time::Instant::now();
+        let mut peak = 0;
+        loop {
+            *media.prefetch.window.lock() = Some(prefetch::Window {
+                focus: 0, rate: 250_000., until_skip: None, updated: std::time::Instant::now(),
+            });
+            media.fill();
+            peak = peak.max(media.meter.active());
+            if media.disk.lock().as_ref().unwrap().offsets().len() == 16 { break; }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(10));
+        }
+        eprintln!("32 MiB filled in {:?}, peak {peak} requests", start.elapsed());
+        assert!((2..=16).contains(&peak));
+        assert_eq!(seen.lock().len(), 16);
+        media.disk.lock().as_mut().unwrap().discard_on_drop();
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
     #[test]
     fn slow_zip_fills_two_minutes_ahead_without_decoder_reads_and_rolls_forward() {
-        let (media, seen, stop, srv) = test_media(40 * PAGE, true);
+        let (media, seen, stop, srv) = test_media(40 * PAGE, Duration::from_millis(1300));
         let config = NetworkCache { disk_mb: 64, disk_forward_pct: 20, ..Default::default() };
         *media.config.lock() = config;
         let id = Media::disk_identity(&media.archive, &media.e);
@@ -1223,8 +2204,8 @@ mod tests {
             }
         };
         fill(0, None, 6);
-        // The first connection is still blocked when the second starts.
-        assert_eq!(&seen.lock()[..2], &[0, 4 * PAGE]);
+        // The first two connections prioritize the earliest missing pages.
+        assert_eq!(&seen.lock()[..2], &[0, PAGE]);
         assert!(media.cache.lock().is_empty());
         assert_eq!(seen.lock().len(), 6);
         media.page(4 * PAGE).unwrap();
@@ -1244,7 +2225,7 @@ mod tests {
 
     #[test]
     fn serve_fetches_active_page_before_prefetch_and_skips_ahead_for_short_range() {
-        let (media, seen, srv_stop, srv) = test_media(3 * PAGE, false);
+        let (media, seen, srv_stop, srv) = test_media(3 * PAGE, Duration::ZERO);
         let (archive, entry) = (media.archive.clone(), media.e.clone());
         let mut routes = std::collections::HashMap::new();
         routes.insert("/ep".to_owned(), (archive, entry));
@@ -1285,6 +2266,272 @@ mod tests {
 
         srv_stop.store(true, Ordering::Relaxed);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn zip_skip_landing_is_cached_before_decoder_seek() {
+        let (media, seen, stop, server) = test_media(8 * PAGE, Duration::ZERO);
+        let config = NetworkCache { disk_enabled: false, ram_mib: 16, ..Default::default() };
+        media.update_cache(config);
+        let url = "http://127.0.0.1:1234/now";
+        let stream = Stream {
+            playlist: Arc::new(Playlist {
+                cache_changed: AtomicBool::new(false),
+                routes: Default::default(),
+                current: parking_lot::Mutex::new(("/now".into(), media.clone())),
+                cache: parking_lot::Mutex::new(config),
+            }),
+            urls: vec![], index: 0, url: url.into(), stop: stop.clone(),
+        };
+        let start = std::time::Instant::now();
+        while !media.cache.lock().iter().any(|(p, _)| *p == 4 * PAGE) {
+            stream.warm_skip(url, 90., 180.);
+            assert!(start.elapsed() < Duration::from_secs(4));
+            thread::sleep(Duration::from_millis(10));
+        }
+        media.page(4 * PAGE).unwrap();
+        assert_eq!(seen.lock().iter().filter(|&&p| p == 4 * PAGE).count(), 1);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn zip_warms_only_terminal_neighbor_and_reuses_page_on_switch() {
+        let (media, seen, stop, server) = test_media(4 * PAGE, Duration::ZERO);
+        let config = NetworkCache { disk_enabled: false, ram_mib: 16, ..Default::default() };
+        media.update_cache(config);
+        let mut entry = media.e.clone();
+        entry.size = PAGE;
+        entry.packed = PAGE;
+        entry.offset = 2 * PAGE;
+        let playlist = Arc::new(Playlist {
+            cache_changed: AtomicBool::new(false),
+            routes: [("/next".into(), (media.archive.clone(), entry))].into(),
+            current: parking_lot::Mutex::new(("/now".into(), media.clone())),
+            cache: parking_lot::Mutex::new(config),
+        });
+        let url = "http://127.0.0.1:1234/now";
+        let stream = Stream {
+            playlist: playlist.clone(), urls: vec![], index: 0, url: url.into(), stop: stop.clone(),
+        };
+        let mut snap = crate::PlayerSnapshot {
+            state: crate::PlaybackState::Playing, duration_secs: 1000., position_secs: 800.,
+            ram_ranges: vec![(790., 820.)],
+            queue: [url, "http://127.0.0.1:1234/next"].map(|path| crate::PlayerQueueEntry {
+                path: path.into(), title: String::new(), duration_secs: None,
+            }).into(),
+            ..Default::default()
+        };
+        for (skip, auto, terminal) in [(None, true, false), (Some(18.), true, false), (Some(18.), false, true)] {
+            stream.update_playback(url, &snap, skip, auto, terminal, &Opening::default());
+            assert!(media.prefetch.next.lock().is_none());
+        }
+        snap.shuffle = true;
+        stream.update_playback(url, &snap, Some(18.), true, true, &Opening::default());
+        assert!(media.prefetch.next.lock().is_none());
+        snap.shuffle = false;
+        media.page(0).unwrap();
+        media.page(PAGE).unwrap();
+        seen.lock().clear();
+        stream.update_playback(url, &snap, Some(18.), true, true, &Opening::default());
+        assert!(media.fill());
+        playlist.warm_next(&media);
+        let start = std::time::Instant::now();
+        loop {
+            if media.prefetch.next.lock().as_ref().and_then(|n| n.media.as_ref())
+                .is_some_and(|m| !m.cache.lock().is_empty()) { break; }
+            assert!(start.elapsed() < Duration::from_secs(3));
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(media.cache.lock().len(), 1);
+        stream.update_playback(url, &snap, Some(0.), true, true, &Opening::default());
+        stream.update_playback(url, &snap, None, true, false, &Opening::default());
+        assert!(media.prefetch.next.lock().as_ref().unwrap().media.is_some());
+        assert_eq!(playlist.current.lock().0, "/now");
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        write!(client, "GET /next HTTP/1.1\r\nRange: bytes=0-63\r\n\r\n").unwrap();
+        serve(proxy.accept().unwrap().0, &playlist, &stop).unwrap();
+        assert_eq!(playlist.current.lock().0, "/next");
+        assert_eq!(*seen.lock(), vec![2 * PAGE, 2 * PAGE + 30]);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn zip_minute_omits_intro_and_promotes_disk_pages_even_without_retention() {
+        check_warmed_minute(true);
+    }
+
+    #[test]
+    fn zip_minute_stops_at_ram_forward_budget_without_disk() {
+        check_warmed_minute(false);
+    }
+
+    fn check_warmed_minute(disk_enabled: bool) {
+        let (media, seen, stop, server) = test_media(64 * PAGE, Duration::ZERO);
+        let config = NetworkCache {
+            disk_enabled,
+            disk_mb: 64,
+            retention_minutes: 0,
+            ram_mib: 40,
+            ram_forward_pct: 80,
+            ..Default::default()
+        };
+        media.update_cache(NetworkCache {
+            disk_enabled: false,
+            ..config
+        });
+        media.update_cache(config);
+        let mut entry = media.e.clone();
+        entry.size = 60 * PAGE;
+        entry.packed = entry.size;
+        entry.offset = 2 * PAGE;
+        let playlist = Arc::new(Playlist {
+            cache_changed: AtomicBool::new(false),
+            routes: [("/next".into(), (media.archive.clone(), entry))].into(),
+            current: parking_lot::Mutex::new(("/now".into(), media.clone())),
+            cache: parking_lot::Mutex::new(config),
+        });
+        let url = "http://127.0.0.1:1234/now";
+        let stream = Stream {
+            playlist: playlist.clone(),
+            urls: vec![],
+            index: 0,
+            url: url.into(),
+            stop: stop.clone(),
+        };
+        let snap = crate::PlayerSnapshot {
+            state: crate::PlaybackState::Playing,
+            duration_secs: 4000.,
+            position_secs: 3800.,
+            ram_ranges: vec![(3790., 3820.)],
+            queue: [url, "http://127.0.0.1:1234/next"]
+                .map(|path| crate::PlayerQueueEntry {
+                    path: path.into(),
+                    title: String::new(),
+                    duration_secs: None,
+                })
+                .into(),
+            ..Default::default()
+        };
+        let mut opening = Opening {
+            duration: 600.,
+            skips: vec![(20., 80.)],
+            pending: true,
+        };
+        let tick = |plan: &Opening| {
+            stream.update_playback(
+                url,
+                &snap,
+                Some(if disk_enabled { 45. } else { 1. }),
+                true,
+                true,
+                plan,
+            );
+            if media.fill() {
+                playlist.warm_next(&media);
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        let start = std::time::Instant::now();
+        while media
+            .prefetch
+            .next
+            .lock()
+            .as_ref()
+            .is_none_or(|n| n.header.is_none())
+        {
+            tick(&opening);
+            assert!(start.elapsed() < Duration::from_secs(5));
+        }
+        tick(&opening);
+        assert_eq!(seen.lock().len(), 2, "header only until markers arrive");
+        opening.pending = false;
+        let expected = if disk_enabled {
+            vec![0, 1, 8, 9, 10, 11]
+        } else {
+            vec![0, 1, 8, 9]
+        };
+        while seen.lock().len() < expected.len() + 1
+            || !media
+                .prefetch
+                .next
+                .lock()
+                .as_ref()
+                .unwrap()
+                .running
+                .is_empty()
+        {
+            tick(&opening);
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "{:?}",
+                seen.lock()
+            );
+        }
+        for _ in 0..5 {
+            tick(&opening);
+        }
+        let mut offsets: Vec<_> = seen
+            .lock()
+            .iter()
+            .skip(1)
+            .map(|a| (a - 2 * PAGE - 30) / PAGE)
+            .collect();
+        offsets.sort_unstable();
+        assert_eq!(offsets, expected);
+        if disk_enabled {
+            let next = media
+                .prefetch
+                .next
+                .lock()
+                .as_ref()
+                .unwrap()
+                .media
+                .clone()
+                .unwrap();
+            assert_eq!(next.cache.lock().len(), 1);
+            assert!(media
+                .disk
+                .lock()
+                .as_ref()
+                .unwrap()
+                .staged()
+                .unwrap()
+                .contains(8 * PAGE));
+            stream.update_playback(url, &snap, Some(5.), true, true, &opening);
+            while !next.cache.lock().iter().any(|(base, _)| *base == 8 * PAGE) {
+                playlist.warm_next(&media);
+                thread::sleep(Duration::from_millis(5));
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            assert!(media.cache.lock().len() + next.cache.lock().len() <= ram_budget(config).0);
+            let id = next.prefetch.generation.load(Ordering::Relaxed);
+            assert!(playlist.resolve("/next", Some(id + 1), true).is_err());
+            assert_eq!(playlist.current.lock().0, "/now");
+        }
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        let pos = 8 * PAGE;
+        write!(
+            client,
+            "GET /next HTTP/1.1\r\nRange: bytes={pos}-{}\r\n\r\n",
+            pos + 31
+        )
+        .unwrap();
+        serve(proxy.accept().unwrap().0, &playlist, &stop).unwrap();
+        assert_eq!(
+            seen.lock().len(),
+            expected.len() + 1,
+            "reuse warm landing page"
+        );
+        assert_eq!(
+            playlist.current.lock().1.disk.lock().is_some(),
+            disk_enabled
+        );
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
     }
 
     #[test]

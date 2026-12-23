@@ -1,0 +1,44 @@
+Valor Share • Apple M6 • 16 GiB • ARM64 • macOS • release • local loopback
+Milliseconds unless noted. Run scripts/share_playback_bench.py via the Rust playback_benchmark test.
+BASELINE Caramel = in-process engine without HTTP, sorted times.
+CARAMEL = upstream HTTP handlers, HTTP = Valor Share including PlaybackInfo.
+HLS rows give output bytes, fragment count (Valor only), five totals and five first-fragment times.
+COLD = first trial (0 Valor, 1 Caramel), total and first-fragment time.
+RANGE = length, [Caramel, Valor] medians of 15 fresh connections.
+ORIGINAL = size and median over five downloads via Valor.
+DV = direct synthetic sample median over 15 requests. Range correctness is separate.
+PCM = source and decoded bytes with strict length equality. Only trailing zeroes are allowed.
+FFMPEG = standalone CLI output size and median including process launch.
+
+BASELINE Caramel remux [1.343958, 1.3539999999999999, 1.3892920000000002, 1.399041, 1.748334] ms
+BASELINE Caramel surround [55.5215, 55.918542, 56.2215, 56.967, 57.036625] ms
+CARAMEL HTTP DV 0.412
+RANGE 65536 [0.387, 0.379]
+RANGE 1048576 [0.877, 0.84]
+RANGE 8001069 [4.202, 4.317]
+DV 7731 bytes 0.536 ms 69 ranges
+ORIGINAL remux 8001069 4.143
+COLD remux 0 8.511 4.17
+COLD remux 1 7.824 3.35
+CARAMEL remux 8005835 [7.398, 7.838, 7.485, 8.104, 7.503] [3.176, 3.453, 3.277, 3.741, 3.199]
+HTTP remux 8005835 3 [8.12, 9.084, 7.614, 9.083, 7.971] [3.784, 3.958, 3.505, 3.712, 3.801] [('h264', None, 1920), ('aac', 2, None)]
+FFMPEG remux 8001793 37.317
+ORIGINAL surround 21635721 9.78
+COLD surround 0 92.956 53.465
+COLD surround 1 60.998 23.28
+CARAMEL surround 11110619 [61.553, 61.765, 62.122, 61.185, 61.536] [22.751, 23.321, 22.95, 23.116, 22.491]
+HTTP surround 11110619 3 [61.965, 61.803, 63.346, 62.816, 61.108] [24.105, 23.787, 24.417, 23.454, 23.808] [('h264', None, 1920), ('flac', 8, None)]
+PCM 13824000 13860864 False
+LPCM 21640303 13824000 True
+FFMPEG surround 12494420 88.096
+ORIGINAL hevc 52837 0.413
+COLD hevc 0 175.621 175.444
+COLD hevc 1 79.459 79.448
+CARAMEL hevc 136623 [78.176, 86.265, 86.169, 86.54, 93.412] [78.165, 86.232, 86.162, 86.524, 93.375]
+HTTP hevc 136623 1 [85.687, 87.846, 86.207, 85.249, 87.298] [85.649, 87.84, 86.189, 85.234, 87.274] [('h264', None, 640)]
+ORIGINAL uhd 2707082 1.912
+COLD uhd 0 260.996 260.965
+COLD uhd 1 209.881 209.864
+CARAMEL uhd 227763 [220.513, 218.93, 208.509, 211.652, 213.378] [220.489, 218.912, 208.484, 211.642, 213.372]
+HTTP uhd 227763 1 [213.341, 211.44, 217.661, 216.294, 213.95] [213.322, 211.433, 217.654, 216.28, 213.934] [('h264', None, 1280)]
+UHD {'width': 1280, 'height': 720, 'color_transfer': 'bt709', 'color_primaries': 'bt709', 'pix_fmt': 'yuv420p'}

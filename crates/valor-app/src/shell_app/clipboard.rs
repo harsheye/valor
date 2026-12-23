@@ -1,3 +1,4 @@
+use super::stream_ui;
 use std::path::Path;
 pub(super) type Result = std::result::Result<String, &'static str>;
 
@@ -50,6 +51,7 @@ pub(super) struct StreamBar {
     extra: Vec<String>,
     resume: bool,
     focused: bool,
+    raw_edit: bool,
     error: Option<&'static str>,
 }
 
@@ -128,96 +130,49 @@ impl StreamBar {
             ..Default::default()
         }
     }
-    pub(super) fn with_parts(input: &str) -> Self {
+    pub(super) fn with_parts(input: &str, resume: bool, add_part: bool) -> Self {
         let mut parts = input.split_whitespace();
         let mut extra: Vec<_> = parts.clone().skip(1).map(String::from).collect();
-        extra.push(String::new());
+        if add_part { extra.push(String::new()); }
         Self {
             input: parts.next().unwrap_or_default().into(),
             extra,
+            resume,
+            raw_edit: !add_part,
             ..Default::default()
         }
     }
     pub(super) fn show(&mut self, ctx: &egui::Context) -> StreamAction {
         use egui::{
-            vec2, Align, Align2, Button, Color32, CornerRadius, Frame, Id, Key, Layout, Margin,
-            Modal, RichText, Stroke, TextEdit,
+            vec2, Align, Button, Color32, CornerRadius, Frame, Id, Key, Layout, Margin,
+            RichText, Stroke, TextEdit,
         };
         let id = Id::unique("network_stream_bar");
         let mut close = false;
         let mut submit = false;
-        let accent = Color32::from_rgb(229, 9, 20);
-        let panel_bg = Color32::from_rgb(20, 20, 20);
-        let surface = Color32::from_rgb(12, 12, 12);
-        let border = Color32::from_rgb(48, 48, 48);
-        let muted = Color32::from_rgb(168, 168, 168);
-        let modal = Modal::new(id)
-            .area(Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0., 56.)))
-            .backdrop_color(Color32::from_black_alpha(170))
-            .frame(
-                Frame::new()
-                    .fill(panel_bg)
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::same(24))
-                    .stroke(Stroke::new(1., border)),
-            )
-            .show(ctx, |ui| {
-                let width = (ctx.content_rect().width() - 72.).clamp(280., 660.);
+        let surface = Color32::from_gray(12);
+        let border = Color32::from_gray(74);
+        let modal = stream_ui::dialog(id).show(ctx, |ui| {
+                let width = stream_ui::width(ctx, 500.);
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = vec2(8., 10.);
                 ui.visuals_mut().override_text_color = Some(Color32::WHITE);
-
-                // Header
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.;
-                        ui.label(
-                            RichText::new("NETWORK STREAM")
-                                .size(11.)
-                                .strong()
-                                .color(accent),
-                        );
-                        ui.label(RichText::new("Open stream, torrent, or ZIP archive").size(22.).strong().color(Color32::WHITE));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        let (rect, response) =
-                            ui.allocate_exact_size(vec2(32., 32.), egui::Sense::click());
-                        let center = rect.center();
-                        if response.hovered() {
-                            ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(44, 44, 44));
-                        }
-                        for y in [-5.5, 5.5] {
-                            ui.painter().line_segment(
-                                [center + vec2(-5.5, -y), center + vec2(5.5, y)],
-                                Stroke::new(1.8, if response.hovered() { Color32::WHITE } else { muted }),
-                            );
-                        }
-                        close = response
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Close (Esc)")
-                            .clicked();
-                    });
-                });
-
-                ui.label(
-                    RichText::new(if self.resume {
-                        "The previous stream has closed. Paste fresh ZIP links to resume at your saved position."
-                    } else {
-                        "Paste a direct video, HLS/DASH, RTSP/RTMP, magnet, .torrent, or multi-part ZIP URL."
-                    })
-                    .size(13.)
-                    .color(muted),
-                );
-                ui.add_space(6.);
+                let muted = stream_ui::SECONDARY;
+                close = stream_ui::header(ui, if self.resume { "Resume playback" } else { "Open a stream" }, false);
+                ui.label(RichText::new(if self.resume {
+                    "Add a fresh archive link to continue from your saved position."
+                } else {
+                    "Paste a video, playlist, magnet, torrent or ZIP link."
+                }).size(14.).color(muted));
+                ui.add_space(4.);
 
                 // Primary link box: compact single-line summary card with strict
                 // non-overlapping left/right columns when a long valid URL is loaded.
                 let first_line = self.input.lines().map(str::trim).find(|l| !l.is_empty());
-                let raw_edit_id = Id::unique("network_stream_raw_edit");
-                let mut raw_edit = ctx.data(|d| d.get_temp::<bool>(raw_edit_id)).unwrap_or(false);
-                let show_card = !raw_edit
+                let mut raw_edit = self.raw_edit;
+                let show_card = width >= 300. && !raw_edit
                     && first_line.is_some_and(|l| l.len() > 80 && valor_ui::media_stats::inspect_url(l).is_remote);
-                let mut field_focused = false;
+
                 let mut field_enter = false;
                 if show_card {
                     let meta = valor_ui::media_stats::inspect_url(first_line.unwrap());
@@ -229,7 +184,7 @@ impl StreamBar {
                     };
                     Frame::new()
                         .fill(surface)
-                        .corner_radius(CornerRadius::same(4))
+                        .corner_radius(CornerRadius::same(8))
                         .stroke(Stroke::new(1., border))
                         .inner_margin(Margin::symmetric(14, 12))
                         .show(ui, |ui| {
@@ -289,13 +244,14 @@ impl StreamBar {
                                     Button::new(RichText::new("Clear").size(12.5).color(Color32::from_rgb(220, 220, 220)))
                                         .fill(Color32::from_rgb(40, 40, 40))
                                         .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(4))
+                                        .corner_radius(CornerRadius::same(8))
                                         .min_size(vec2(58., 32.)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
                                 self.input.clear();
+                                self.focused = false;
                                 self.error = None;
                                 raw_edit = false;
                             }
@@ -304,21 +260,23 @@ impl StreamBar {
                                     Button::new(RichText::new("Edit").size(12.5).color(Color32::WHITE))
                                         .fill(Color32::from_rgb(56, 56, 56))
                                         .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(4))
+                                        .corner_radius(CornerRadius::same(8))
                                         .min_size(vec2(54., 32.)),
                                 )
                                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                                 .clicked()
                             {
                                 raw_edit = true;
+                                self.focused = false;
                             }
                         });
                 } else {
+                    let active = !self.focused || ui.memory(|m| m.has_focus(id.with("url")));
                     let field_frame = Frame::new()
                         .fill(surface)
-                        .corner_radius(CornerRadius::same(4))
-                        .stroke(Stroke::new(1., border))
-                        .inner_margin(Margin::symmetric(12, 10));
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1., if active { Color32::from_gray(176) } else { border }))
+                        .inner_margin(Margin::symmetric(14, 14));
                     let field = field_frame
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
@@ -327,11 +285,12 @@ impl StreamBar {
                                 .show(ui, |ui| {
                                     ui.add(
                                         TextEdit::multiline(&mut self.input)
+                                            .id(id.with("url"))
                                             .desired_rows(2)
                                             .desired_width(f32::INFINITY)
                                             .frame(Frame::NONE)
-                                            .font(egui::FontId::monospace(12.0))
-                                            .hint_text("https://... (or paste multiple ZIP links, one per line)"),
+                                            .font(egui::FontId::proportional(14.0))
+                                            .hint_text("https://…   ·   One link per line"),
                                     )
                                 })
                                 .inner
@@ -344,14 +303,13 @@ impl StreamBar {
                     if field.changed() {
                         self.error = None;
                     }
-                    field_focused = field.has_focus();
-                    field_enter = field_focused
+                    field_enter = field.has_focus()
                         && ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter));
                     if raw_edit && ui.add(Button::new("Done").fill(Color32::from_rgb(48, 48, 48)).corner_radius(4)).clicked() {
                         raw_edit = false;
                     }
                 }
-                ctx.data_mut(|d| d.insert_temp(raw_edit_id, raw_edit));
+                self.raw_edit = raw_edit;
 
                 // Multi-part ZIP rows
                 let mut remove = None;
@@ -428,48 +386,15 @@ impl StreamBar {
                 }
 
                 ui.add_space(6.);
-                let _ = field_focused;
-                let enter = field_enter;
                 let enabled = !self.input.trim().is_empty();
-
-                // Bottom footer bar: Add part on left, Cancel + Netflix-red Play on right
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.extra.len() < 15,
-                            Button::new(RichText::new("+ Add part").size(13.).color(Color32::WHITE))
-                                .fill(Color32::from_rgb(40, 40, 40))
-                                .stroke(Stroke::NONE)
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(vec2(104., 38.)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .clicked()
-                    {
+                    if ui.add_enabled(self.extra.len() < 15, stream_ui::button("+ Add part", false, 100.)).clicked() {
                         self.extra.push(String::new());
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let play = ui
-                            .add_enabled(
-                                enabled,
-                                Button::new(RichText::new("Play").size(14.).strong().color(Color32::WHITE))
-                                    .fill(accent)
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .min_size(vec2(96., 38.)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        let cancel = ui
-                            .add(
-                                Button::new(RichText::new("Cancel").size(13.5).color(Color32::from_rgb(220, 220, 220)))
-                                    .fill(Color32::from_rgb(40, 40, 40))
-                                    .stroke(Stroke::NONE)
-                                    .corner_radius(CornerRadius::same(4))
-                                    .min_size(vec2(84., 38.)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        submit = enabled && (play.clicked() || enter);
-                        if cancel.clicked() {
+                        let play = ui.add_enabled(enabled, stream_ui::button("Play", true, if width < 250. { 80. } else { 112. }));
+                        submit = enabled && (play.clicked() || field_enter);
+                        if width >= 335. && ui.add(stream_ui::button("Cancel", false, 84.)).clicked() {
                             close = true;
                         }
                     });

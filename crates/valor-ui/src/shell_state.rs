@@ -25,6 +25,9 @@ pub struct ServerMediaItem {
     pub title: String,
     pub kind: String,
     pub stream_url: String,
+    // Session-only. A restored proxy address is not itself a playable link.
+    #[serde(skip)]
+    pub source_unavailable: bool,
     pub thumb_url: Option<String>,
     pub year: Option<u32>,
     pub duration_secs: f64,
@@ -78,6 +81,10 @@ pub struct ServerMediaItem {
 }
 
 impl ServerMediaItem {
+    pub fn playable(&self) -> bool {
+        !self.source_unavailable && !self.stream_url.trim().is_empty()
+    }
+
     pub fn peer_metadata(&self) -> Option<valor_core::models::PeerMetadata> {
         use valor_core::models::{MediaCategory, PeerMetadata};
         if !matches!(self.server_kind.as_str(),"valor"|"network-zip") { return None; }
@@ -625,6 +632,7 @@ pub struct ShellState {
     pub exclude_modal_root: Option<PathBuf>,
     pub exclude_modal_current: Option<PathBuf>,
     pub scan_modal_open: bool,
+    pub notices: Vec<(&'static str, String, std::time::Instant)>,
     pub status_toast: Option<(String, std::time::Instant)>,
     pub library_filter: crate::view_models::FilterPill,
     pub library_sort: crate::view_models::SortOption,
@@ -975,6 +983,7 @@ impl ShellState {
             exclude_modal_root: None,
             exclude_modal_current: None,
             scan_modal_open: false,
+            notices: Vec::new(),
             status_toast: None,
             library_filter: crate::view_models::FilterPill::All,
             library_sort: crate::view_models::SortOption::DateAddedDesc,
@@ -1423,6 +1432,20 @@ impl ShellState {
         });
     }
 
+    pub fn notify(&mut self, title: &'static str, body: impl Into<String>) {
+        let body = body.into();
+        self.notices.retain(|(t, b, _)| *t != title || *b != body);
+        self.notices.insert(0, (title, body, std::time::Instant::now()));
+        self.notices.truncate(3);
+    }
+
+    pub fn save_preferences(&mut self) {
+        match self.settings.save() {
+            Ok(_) => self.notify("Settings saved", "Your changes are saved on this device."),
+            Err(_) => self.notify("Save failed", "Could not save your settings."),
+        }
+    }
+
     pub fn set_server_connected(&mut self, id: &str, connected: bool) {
         let changed = if connected {
             self.connected_server_ids.insert(id.to_owned())
@@ -1430,6 +1453,9 @@ impl ShellState {
             self.connected_server_ids.remove(id)
         };
         if changed {
+            if let Some(server) = self.settings.media_servers.iter().find(|s| s.id == id) {
+                self.notify(if connected { "Server connected" } else { "Server disconnected" }, server.name.clone());
+            }
             self.bump_data_revision();
         }
     }
@@ -1514,7 +1540,11 @@ impl ShellState {
                     continue;
                 }
                 active.push(valor_core::models::MediaItem {
-                    peer_metadata: r.peer_metadata(),
+                    peer_metadata: if r.server_kind == "network-zip" && self.tmdb_overrides.contains_key(&fp) {
+                        None
+                    } else {
+                        r.peer_metadata()
+                    },
                     id: format!("remote:{}:{}", r.server_id, r.id),
                     fingerprint: fp,
                     file_path: r.stream_url.clone(),
@@ -1529,7 +1559,7 @@ impl ShellState {
                     series_id: r.series_name.clone(),
                     season_number: r.season_number,
                     episode_number: r.episode_number,
-                    is_missing: false,
+                    is_missing: !r.playable(),
                     created_at: chrono::Utc::now(),
                     updated_at: chrono::Utc::now(),
                 });
@@ -1555,6 +1585,13 @@ impl ShellState {
         for it in active.iter_mut() {
             if let Some(ov) = overrides.get(&it.fingerprint) {
                 crate::view_models::accept_override_locally(it, ov);
+                if valor_core::network_history::is_network(&it.file_path) && ov.title.is_some()
+                    && ov.series_title.is_none() && ov.episode_number.is_none() && ov.season_number.is_none()
+                {
+                    it.series_id = None;
+                    it.season_number = None;
+                    it.episode_number = None;
+                }
             }
         }
         // Consolidate identical movies / episodes available from multiple links
@@ -1572,6 +1609,11 @@ impl ShellState {
                 .or_else(|| self.tmdb_library_details.get(&it.fingerprint).map(|d| d.tmdb_id));
             let cat = crate::view_models::classify_media_item_with_overrides(it, &overrides);
             if cat == crate::view_models::MediaCategory::OtherMedia && tmdb_id.is_none() {
+                continue;
+            }
+            // An unassigned stream has no episode identity yet. Do not merge it
+            // with another unassigned link (or a movie with the same numeric ID).
+            if cat == crate::view_models::MediaCategory::Series && crate::view_models::needs_episode_mapping(it) {
                 continue;
             }
             let key = crate::media_stats::canonical_media_key(it, tmdb_id);
@@ -1596,7 +1638,7 @@ impl ShellState {
                     let has_tmdb = self.tmdb_library_details.contains_key(&m.fingerprint) as u8;
                     let is_local = (!valor_core::network_history::is_network(&m.file_path)) as u8;
                     let is_live = (!m.file_path.contains("127.0.0.1:0/")) as u8;
-                    (has_tmdb, is_live, is_local, m.height.unwrap_or(0), m.size_bytes)
+                    (!m.is_missing, has_tmdb, is_live, is_local, m.height.unwrap_or(0), m.size_bytes)
                 })
                 .unwrap();
             let mut opts: Vec<crate::media_stats::MediaSourceOption> = Vec::new();
@@ -1605,7 +1647,7 @@ impl ShellState {
                 let m = &active[i];
                 source_key_by_path.insert(m.file_path.clone(), key.clone());
                 source_key_by_fp.insert(m.fingerprint.clone(), key.clone());
-                if seen_urls.insert(m.file_path.clone()) {
+                if !m.is_missing && seen_urls.insert(m.file_path.clone()) {
                     opts.push(crate::media_stats::MediaSourceOption::from_media_item(m));
                 }
                 if i != best_idx {

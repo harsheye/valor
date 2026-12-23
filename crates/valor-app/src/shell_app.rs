@@ -11,6 +11,8 @@ mod torrent_ui;
 mod mounts;
 pub(crate) mod offline;
 mod clipboard;
+mod stream_ui;
+mod episode_mapping;
 mod music;
 mod sound;
 mod lan;
@@ -211,6 +213,7 @@ pub struct ValorShellApp {
     /// current session only (never persisted to SQLite).
     remote_stream_urls: HashMap<String, String>,
     clipboard_check: Option<Receiver<clipboard::Result>>,
+    clipboard_since: std::time::Instant,
     clipboard_error: Option<&'static str>,
     /// Media name while a magnet is resolving (metadata + first pieces).
     resolving_magnet: Option<String>,
@@ -220,6 +223,7 @@ pub struct ValorShellApp {
     video_fade_started: Option<std::time::Instant>,
     resume_save_state: ResumeSaveState,
     preloaded_fp: Option<String>,
+    zip_marker_lookup: Option<std::time::Instant>,
     hero_autoplay: valor_ui::hero_preview::HeroAutoplay,
     pre_pip_inner_size: Option<egui::Vec2>,
     file_dialog: Option<(FileDialogKind, String)>,
@@ -279,7 +283,7 @@ impl valor_ui::hero_preview::HeroPreviewSource for AppHeroPreviewSource<'_> {
         if !self.gate.update(ui, rect, path) { return None; }
         self.request = Some((path.to_owned(), start));
         let bridge = self.bridge.clone();
-        Some(video_surface(rect, self.error.clone(), None, self.radius, SurfaceFit::Original,
+        Some(video_surface(rect, self.error.clone(), None, self.radius, SurfaceFit::Original, None,
             move |fbo, w, h, _| bridge.render_frame(fbo, w, h)))
     }
 }
@@ -317,7 +321,38 @@ fn fullscreen_padding_requires_matching_black_edges() {
 enum SurfaceFit {
     Original,
     TrimHeight,
-    Cinema(CinemaZoom, i64, i64),
+    Cinema { trim: f32, fill: f32, video: (i64, i64), transition_source: Option<egui::Vec2> },
+}
+
+fn player_transition(ctx: &egui::Context, id: &'static str, active: bool, reduced: bool) -> f32 {
+    ctx.animate_bool_with_time_and_easing(egui::Id::unique(id), active,
+        if reduced { 0. } else { 0.22 }, |t| t * t * (3. - 2. * t))
+}
+
+#[test]
+fn player_motion_reverses_and_respects_reduced_motion() {
+    let ctx = egui::Context::default();
+    let mut time = 0.;
+    let mut frame = |active, reduced| {
+        time += 1. / 60.;
+        let mut value = 0.;
+        let mut output = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |_| {
+            value = player_transition(&ctx, "test_motion", active, reduced);
+        });
+        output.textures_delta.clear();
+        value
+    };
+    assert_eq!(frame(false, false), 0.);
+    let mut progress = 0.;
+    for _ in 0..6 {
+        let next = frame(true, false);
+        assert!(next > progress && next < 1.);
+        progress = next;
+    }
+    let reversed = frame(false, false);
+    assert!(reversed > 0. && reversed < progress);
+    assert_eq!(frame(true, true), 1.);
+    assert_eq!(frame(false, true), 0.);
 }
 
 // Framebuffer coordinates, with the origin at the bottom left.
@@ -338,15 +373,17 @@ impl PictureBounds {
         Self(x, y, x + width, y + height)
     }
 
-    fn destination(self, w: i32, h: i32, zoom: CinemaZoom) -> Self {
+    fn interpolate(self, target: Self, t: f32) -> Self {
+        let mix = |a: i32, b: i32| (a as f32 + (b - a) as f32 * t).round() as i32;
+        Self(mix(self.0, target.0), mix(self.1, target.1),
+             mix(self.2, target.2), mix(self.3, target.3))
+    }
+
+    fn destination(self, w: i32, h: i32, fill: f32) -> Self {
         let Self(left, bottom, right, top) = self;
         let sx = w as f64 / (right - left) as f64;
         let sy = h as f64 / (top - bottom) as f64;
-        let scale = match zoom {
-            CinemaZoom::Fit => sx.min(sy),
-            CinemaZoom::Fill => sx.max(sy),
-            CinemaZoom::Off => return Self(0, 0, w, h),
-        };
+        let scale = sx.min(sy) + (sx - sy).abs() * f64::from(fill);
         let dx = ((w as f64 - (right - left) as f64 * scale) / 2.0).round() as i32;
         let dy = ((h as f64 - (top - bottom) as f64 * scale) / 2.0).round() as i32;
         Self(dx, dy, w - dx, h - dy)
@@ -356,44 +393,77 @@ impl PictureBounds {
 // Look for solid black bars, including borders encoded into the video.
 // Reject dark frames where we cannot identify a clear picture edge.
 fn picture_span(peaks: &[u8]) -> Option<(i32, i32)> {
-    let edge = |peak: &u8| *peak > 12;
+    let edge = |peak: &u8| *peak > 6;
     let first = peaks.iter().position(edge)?;
     let last = peaks.iter().rposition(edge)?;
-    if peaks[first] < 20 || peaks[last] < 20 || last + 1 - first < peaks.len() / 3 {
+    if last + 1 - first < peaks.len() / 3 || !peaks.iter().any(|&v| v >= 20) {
         return None;
     }
     Some((first as i32, last as i32 + 1))
 }
 
-fn sample_picture(gl: &egui_glow::glow::Context, w: i32, h: i32) -> Option<PictureBounds> {
+// A shadow at one edge must not crop the opposite side or veto the other axis.
+fn picture_edges(x: &[u8], y: &[u8], fallback: PictureBounds) -> Option<PictureBounds> {
+    let inset = |p: &[u8]| {
+        let (start, end) = picture_span(p)?;
+        let far = p.len() as i32 - end;
+        ((start - far).abs() <= (p.len() as i32 / 50).max(4)).then_some(start.min(far))
+    };
+    let (horizontal, vertical) = (inset(x), inset(y));
+    if horizontal.is_none() && vertical.is_none() { return None; }
+    let l = horizontal.unwrap_or(fallback.0);
+    let b = vertical.unwrap_or(fallback.1);
+    Some(PictureBounds(l, b, x.len() as i32 - l, y.len() as i32 - b))
+}
+
+fn sample_picture(gl: &egui_glow::glow::Context, w: i32, h: i32, fallback: PictureBounds) -> Option<PictureBounds> {
     use egui_glow::glow::{self, HasContext};
-    let mut strip = vec![0; 32 * w.max(h) as usize * 4];
+    let mut strip = vec![0; 8 * w.max(h) as usize * 4];
     let mut sample = |width: i32, height: i32, vertical: bool| {
         let mut peaks = vec![0u8; if vertical { height } else { width } as usize];
-        unsafe {
-            gl.read_pixels((w - width) / 2, (h - height) / 2, width, height,
-                glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut strip)));
+        for i in 1..=3 {
+            unsafe {
+                gl.read_pixels((w - width) * i / 4, (h - height) * i / 4, width, height,
+                    glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelPackData::Slice(Some(&mut strip)));
+            }
+            for (j, pixel) in strip[..(width * height * 4) as usize].chunks_exact(4).enumerate() {
+                let n = if vertical { j / width as usize } else { j % width as usize };
+                peaks[n] = peaks[n].max(pixel[0]).max(pixel[1]).max(pixel[2]);
+            }
         }
-        for (i, pixel) in strip[..(width * height * 4) as usize].chunks_exact(4).enumerate() {
-            let n = if vertical { i / width as usize } else { i % width as usize };
-            peaks[n] = peaks[n].max(pixel[0]).max(pixel[1]).max(pixel[2]);
-        }
-        picture_span(&peaks)
+        peaks
     };
-    let (left, right) = sample(w, 32, false)?;
-    let (bottom, top) = sample(32, h, true)?;
-    Some(PictureBounds(left, bottom, right, top))
+    picture_edges(&sample(w, 8, false), &sample(8, h, true), fallback)
+}
+
+#[test]
+fn ultrawide_fit_with_dark_right_edge_and_encoded_bars() {
+    let mut x = vec![0; 3440];
+    x[440..2700].fill(55);
+    let mut y = vec![0; 1440];
+    y[80..1360].fill(15);
+    y[600] = 120;
+    let frame = PictureBounds::contained(3440, 1440, 1920, 1080);
+    let picture = picture_edges(&x, &y, frame).unwrap();
+    assert_eq!(picture, PictureBounds(440, 80, 3000, 1360));
+    assert_eq!(picture.destination(3440, 1440, 0.), PictureBounds(280, 0, 3160, 1440));
+    assert_eq!(picture.destination(3440, 1440, 1.), PictureBounds(0, -140, 3440, 1580));
 }
 
 #[test]
 fn cinema_zoom_preserves_picture_or_covers_viewport() {
     let picture = PictureBounds(69, 80, 2629, 1360);
-    assert_eq!(picture.destination(2940, 1440, CinemaZoom::Fit), PictureBounds(30, 0, 2910, 1440));
-    assert_eq!(picture.destination(2940, 1440, CinemaZoom::Fill), PictureBounds(0, -15, 2940, 1455));
+    let fit = picture.destination(2940, 1440, 0.);
+    assert_eq!(picture.interpolate(fit, 0.), picture);
+    assert_eq!(picture.interpolate(fit, 1.), fit);
+    assert_eq!(picture.destination(2940, 1440, 0.), PictureBounds(30, 0, 2910, 1440));
+    assert_eq!(picture.destination(2940, 1440, 1.), PictureBounds(0, -15, 2940, 1455));
     let wide = PictureBounds::contained(1920, 1080, 2400, 1000);
     assert_eq!(wide, PictureBounds(0, 140, 1920, 940));
-    assert_eq!(wide.destination(1920, 1080, CinemaZoom::Fit), PictureBounds(0, 140, 1920, 940));
-    assert_eq!(wide.destination(1920, 1080, CinemaZoom::Fill), PictureBounds(-336, 0, 2256, 1080));
+    assert_eq!(wide.destination(1920, 1080, 0.), PictureBounds(0, 140, 1920, 940));
+    assert_eq!(wide.destination(1920, 1080, 1.), PictureBounds(-336, 0, 2256, 1080));
+    assert_eq!(wide.destination(1920, 1080, 0.5), PictureBounds(-168, 70, 2088, 1010));
+    assert_eq!(wide.destination(336, 189, 0.), PictureBounds(0, 25, 336, 164));
     assert_eq!(picture_span(&[0, 55, 60, 70, 0, 0]), Some((1, 4)));
     assert_eq!(picture_span(&[0; 16]), None);
 }
@@ -406,6 +476,7 @@ fn video_surface(
     token: Option<u64>,
     radius: f32,
     fit: SurfaceFit,
+    subtitle_ctx: Option<egui::Context>,
     render: impl Fn(i32, i32, i32, bool) -> Result<bool, String> + Send + Sync + 'static,
 ) -> egui::Shape {
         let video_callback = egui_glow::CallbackFn::new(move |info, painter| {
@@ -430,7 +501,15 @@ fn video_surface(
                 .unwrap_or(prev_fbo);
             let viewport = info.viewport_in_pixels();
             let clip = info.clip_rect_in_pixels();
-            let (w, h) = (viewport.width_px.max(1), viewport.height_px.max(1));
+            let (out_w, out_h) = (viewport.width_px.max(1), viewport.height_px.max(1));
+            // Keep the mpv framebuffer stable while the destination moves into the corner.
+            let (w, h) = match fit {
+                SurfaceFit::Cinema { transition_source: Some(size), .. } => (
+                    (size.x * info.pixels_per_point).round().max(1.) as i32,
+                    (size.y * info.pixels_per_point).round().max(1.) as i32,
+                ),
+                _ => (out_w, out_h),
+            };
 
             // Render mpv into an offscreen FBO of size (w, h) and blit into `fbo`
             // at `viewport`, because mpv's OpenGL FBO renderer always draws at (0, 0, w, h)
@@ -438,6 +517,7 @@ fn video_surface(
             struct VideoSurface {
                 last_frame: Option<u64>,
                 picture: Option<PictureBounds>,
+                trimming: bool,
                 attempts: u32,
                 padding: Option<i32>,
                 samples: u32,
@@ -479,7 +559,7 @@ fn video_surface(
                             );
                             gl.bind_renderbuffer(glow::RENDERBUFFER, None);
                             gl.bind_framebuffer(glow::FRAMEBUFFER, std::num::NonZeroU32::new(fbo as u32).map(glow::NativeFramebuffer));
-                            *slot = Some(VideoSurface { picture: None, attempts: 0, last_frame: None, padding: None, samples: 0, fbo: new_fbo, rbo: new_rbo, w, h });
+                            *slot = Some(VideoSurface { trimming: false, picture: None, attempts: 0, last_frame: None, padding: None, samples: 0, fbo: new_fbo, rbo: new_rbo, w, h });
                         }
                     }
                 }
@@ -555,8 +635,8 @@ fn video_surface(
                     // Restrict the actual framebuffer copy, including partially scrolled previews.
                     let left = viewport.left_px;
                     let bottom = viewport.from_bottom_px;
-                    let right = (left+w).min(clip.left_px+clip.width_px);
-                    let top = (bottom+h).min(clip.from_bottom_px+clip.height_px);
+                    let right = (left+out_w).min(clip.left_px+clip.width_px);
+                    let top = (bottom+out_h).min(clip.from_bottom_px+clip.height_px);
                     gl.scissor(left.max(clip.left_px), bottom.max(clip.from_bottom_px),
                         (right-left.max(clip.left_px)).max(0), (top-bottom.max(clip.from_bottom_px)).max(0));
                     let radius = ((radius * info.pixels_per_point).round() as i32).min(w/2).min(h/2);
@@ -564,26 +644,21 @@ fn video_surface(
                         gl.blit_framebuffer(x,y,w-x,end,left+x,bottom+y,left+w-x,bottom+end,
                             glow::COLOR_BUFFER_BIT,glow::NEAREST);
                     };
-                    if let SurfaceFit::Cinema(zoom, vw, vh) = fit {
+                    let mut vertical = (padding, h - padding, 0, h);
+                    if let SurfaceFit::Cinema { trim, fill, video: (vw, vh), .. } = fit {
                         let picture = SURFACES.with(|cell| {
                             let mut surfaces = cell.borrow_mut();
                             let s = surfaces[index].as_mut().unwrap();
-                            // Sample cached paused frames too, but bound GPU readbacks on dark scenes.
-                            if w >= 32 && h >= 32 && s.attempts < 180
-                                && (fresh || s.attempts == 0)
-                            {
+                            // Recheck the displayed frame on every None → Fit, even when paused.
+                            let entering = trim > 0. && !s.trimming;
+                            s.trimming = trim > 0.;
+                            if entering { s.attempts = 0; }
+                            if s.trimming && w >= 32 && h >= 32 && (entering || (fresh && s.attempts < 180)) {
                                 if s.attempts % 15 == 0 {
-                                    if let Some(frame) = sample_picture(gl, w, h) {
-                                        // Keep the widest picture seen across opening fades.
-                                        s.picture = Some(match s.picture {
-                                            Some(PictureBounds(l, b, r, t)) => PictureBounds(
-                                                l.min(frame.0), b.min(frame.1), r.max(frame.2), t.max(frame.3),
-                                            ),
-                                            None => frame,
-                                        });
-                                        if s.picture == Some(PictureBounds(0, 0, w, h)) {
-                                            s.attempts = 180;
-                                        }
+                                    let base = PictureBounds::contained(w, h, vw, vh);
+                                    if let Some(frame) = sample_picture(gl, w, h, base) {
+                                        s.picture = Some(frame);
+                                        s.attempts = 180;
                                     }
                                 }
                                 s.attempts += 1;
@@ -592,8 +667,19 @@ fn video_surface(
                         });
                         let bounds = picture.unwrap_or_else(|| PictureBounds::contained(w, h, vw, vh));
                         let PictureBounds(x, y, x2, y2) = bounds;
-                        if bounds != PictureBounds(0, 0, w, h) {
-                            let PictureBounds(dx, dy, dx2, dy2) = bounds.destination(w, h, zoom);
+                        if (trim > 0. && bounds != PictureBounds(0, 0, w, h)) || (w, h) != (out_w, out_h) {
+                            let original = if (w, h) == (out_w, out_h) {
+                                bounds
+                            } else {
+                                let scale = (out_w as f32 / w as f32).min(out_h as f32 / h as f32);
+                                let dx = (out_w as f32 - w as f32 * scale) * 0.5;
+                                let dy = (out_h as f32 - h as f32 * scale) * 0.5;
+                                let map = |v: i32, offset: f32| (offset + v as f32 * scale).round() as i32;
+                                PictureBounds(map(x, dx), map(y, dy), map(x2, dx), map(y2, dy))
+                            };
+                            let PictureBounds(dx, dy, dx2, dy2) = original.interpolate(
+                                bounds.destination(out_w, out_h, fill), trim);
+                            vertical = (y, y2, dy, dy2);
                             if dx > 0 || dy > 0 {
                                 gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0., 0., 0., 1.]);
                             }
@@ -608,6 +694,13 @@ fn video_surface(
                             glow::COLOR_BUFFER_BIT, glow::LINEAR);
                     } else {
                         copy(0,radius,h-radius);
+                    }
+                    if let (Some(ctx), Some(token)) = (&subtitle_ctx, token) {
+                        let (src, end, dst, top) = vertical;
+                        let scale = (end - src) as f32 / (top - dst).max(1) as f32;
+                        let units = 720. / h as f32;
+                        valor_ui::cnx_player::set_subtitle_transform(ctx, token,
+                            (src as f32 - dst as f32 * scale) * units, scale, src as f32 * units);
                     }
                     // Adjacent scanlines with the same inset share a single blit.
                     let mut start = 0;
@@ -898,6 +991,7 @@ impl ValorShellApp {
             remote_name_cache: HashMap::new(),
             remote_stream_urls: HashMap::new(),
             clipboard_check: None,
+            clipboard_since: std::time::Instant::now(),
             clipboard_error: None,
             resolving_magnet: None,
             progress_poll: None,
@@ -906,6 +1000,7 @@ impl ValorShellApp {
             video_fade_started: None,
             resume_save_state: ResumeSaveState::default(),
             preloaded_fp: None,
+            zip_marker_lookup: None,
             hero_autoplay: Default::default(),
             pre_pip_inner_size: None,
             file_dialog: None,
@@ -1229,7 +1324,7 @@ impl ValorShellApp {
     /// Plex/Valor Share stream links), an HLS playlist, or a magnet.
     /// Direct sources open immediately (preflight-warm in the
     /// background, never blocking the UI thread); magnets resolve on a
-    /// worker thread via aria2 and open when the first pieces land.
+    /// worker thread via librqbit before entry selection.
     /// Everything flows through the same resume + loading-overlay path
     /// as library playback, so behavior is identical everywhere.
     fn play_any_source(&mut self, input: &str) {
@@ -1316,6 +1411,7 @@ impl ValorShellApp {
     fn leave_video(&mut self, ctx: &egui::Context, snapshot: &valor_player::PlayerSnapshot) {
         if self.state.settings.network_cache.retention_minutes == 0 {
             self.network.stream = None;
+            self.network.refresh_availability(&mut self.state);
             self.network.stream_idle_since = None;
         } else if self.network.stream.is_some() {
             // Keep the local ZIP proxy and its in-RAM pages warm across Library
@@ -1355,7 +1451,7 @@ impl ValorShellApp {
             && !ctx.egui_wants_keyboard_input()
             && !self.state.search_focused
             && self.file_dialog.is_none()
-            && self.stream_bar.is_none() && !self.network.busy()
+            && self.stream_bar.is_none() && !self.network.busy() && self.clipboard_check.is_none()
             && !self.state.settings_modal_open
             && !self.state.cast_modal_open
             && self.state.active_popup.is_none()
@@ -1370,16 +1466,12 @@ impl ValorShellApp {
                 })?;
                 input.events.remove(index);
                 input.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
+                input.consume_key(egui::Modifiers::CTRL, egui::Key::V);
                 Some(link)
             });
             if let Some(link) = link {
                 self.player_error = None;
-                let low = link.to_ascii_lowercase();
-                if low.starts_with("magnet:?") || low.ends_with(".torrent") {
-                    self.play_any_source(&link);
-                } else {
-                    self.network.open(link);
-                }
+                self.play_any_source(&link);
             }
         }
 
@@ -1473,7 +1565,8 @@ impl ValorShellApp {
     }
 
     fn open_from_clipboard(&mut self) {
-        if self.clipboard_check.is_some() { return; }
+        if self.clipboard_check.is_some() || self.network.busy() || self.stream_bar.is_some() { return; }
+        self.clipboard_since = std::time::Instant::now();
         self.clipboard_error = None;
         let (tx,rx) = mpsc::channel();
         self.clipboard_check = Some(rx);
@@ -1485,16 +1578,11 @@ impl ValorShellApp {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                    egui::Area::new(egui::Id::unique("media_check")).anchor(egui::Align2::CENTER_BOTTOM,[0.,-36.])
-                        .order(egui::Order::Foreground).show(ctx, |ui| {
-                            egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label("Checking media…");
-                                    if ui.button("Cancel").clicked() { self.clipboard_check = None; }
-                                });
-                            });
-                        });
+                    if self.clipboard_since.elapsed() >= stream_ui::DELAY
+                        && stream_ui::pending(ctx, "Reading clipboard", self.state.settings.prefers_reduced_motion)
+                    {
+                        self.clipboard_check = None;
+                    }
                 }
                 result => {
                     self.clipboard_check = None;
@@ -1506,8 +1594,11 @@ impl ValorShellApp {
             }
         }
         if let Some(error) = self.clipboard_error {
-            use valor_ui::playback_dialog::{show, Choice};
-            match show(ctx,error,true) {
+            use valor_ui::playback_dialog::{show, themed, Choice};
+            let choice = if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                themed(ctx, error, true)
+            } else { show(ctx, error, true) };
+            match choice {
                 Some(Choice::Retry) => self.open_from_clipboard(),
                 Some(Choice::Back) => self.clipboard_error = None,
                 None => {}
@@ -1636,7 +1727,7 @@ impl ValorShellApp {
             }
             return Some(valor_core::network_history::key(&r.stream_url));
         }
-        if let Some((hash, file_id, _)) = valor_cast::parse_proxy_route(&path_str) {
+        if let Some((hash, file_id, _)) = valor_cast::torrent::parse_stream_url(&path_str) {
             return Some(format!("torrent-{hash}-{file_id}"));
         }
         valor_player::is_network_source(path).then(|| valor_core::network_history::key(&path_str))
@@ -2064,6 +2155,9 @@ impl ValorShellApp {
                 self.resume_save_state.last_saved_at = std::time::Instant::now();
                 self.resume_save_state.last_completed = position.completed;
                 if position.completed {
+                    if !self.positions.get(&fingerprint).is_some_and(|p| p.completed) {
+                        self.state.notify("Marked watched", session.item_title.clone());
+                    }
                     self.state.discovered_media.remove(&fingerprint);
                     if trakt_watch::should_sync(&self.state.settings, &position, self.positions.get(&fingerprint)) {
                         self.mark_played_on_trakt(&fingerprint, &session.item_title, true);
@@ -2287,6 +2381,11 @@ impl ValorShellApp {
         self.stop_foreground_activities(ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         ctx.request_repaint();
+    }
+
+    fn update_playback_power(&mut self, state: PlaybackState) {
+        let watching = matches!(state, PlaybackState::Playing | PlaybackState::Seeking | PlaybackState::Buffering);
+        self.playback_power.update(watching || self.music.playing(), watching);
     }
 
     fn handle_window_events(&mut self, ctx: &egui::Context) {
@@ -2778,6 +2877,7 @@ impl ValorShellApp {
             self.state.data_revision,
             self.state.settings.valor_share.enabled,
             self.state.settings.valor_share.private_sharing,
+            self.state.settings.valor_share.client_compatibility,
             self.state.settings.valor_share.port,
             (self.state.settings.valor_share.rules.len(), enabled_rules_count),
             self.items.len(),
@@ -2785,7 +2885,7 @@ impl ValorShellApp {
         );
         let share_sig_id = egui::Id::new("valor_share_sync_sig");
         let prev_share_sig = ctx.data_mut(|d| {
-            d.get_temp::<(u64, bool, bool, u16, (usize, usize), usize, usize)>(share_sig_id)
+            d.get_temp::<(u64, bool, bool, bool, u16, (usize, usize), usize, usize)>(share_sig_id)
         });
         if prev_share_sig != Some(share_sig) {
             ctx.data_mut(|d| d.insert_temp(share_sig_id, share_sig));
@@ -2829,7 +2929,20 @@ impl eframe::App for ValorShellApp {
         self.handle_window_events(ctx);
         self.update_permissions(ctx);
         if self.quit_requested { return; }
+        // eframe may skip ui() entirely while the window is minimized.
+        self.player.pump();
+        if ctx.input(|i| i.viewport().minimized.unwrap_or(false) || !i.viewport().visible().unwrap_or(true)) {
+            self.was_focused = false;
+            let state = self.player.snapshot().read().state;
+            self.update_playback_power(state);
+            if matches!(state, PlaybackState::Playing | PlaybackState::Seeking | PlaybackState::Loading | PlaybackState::Buffering) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
         self.poll_download(ctx);
+        self.player_ui.downloading = self.state.downloading;
+        self.player_ui.download_is_resumable = self.download.as_ref().is_some_and(|job| job.resumable);
+        self.player_ui.download_message.clone_from(&self.state.download_message);
         self.update_mounts(ctx);
         self.process_library_scans(ctx);
         self.process_peer_updates();
@@ -2859,10 +2972,12 @@ impl eframe::App for ValorShellApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.quit_requested { return; }
+        ShellRenderer::new(&self.tokens, &self.icons).show_notices(ui, &mut self.state);
         self.player.set_network_cache(self.state.settings.network_cache);
         if let Some(stream) = &self.network.stream {
             stream.set_network_cache(self.state.settings.network_cache);
         }
+        let casting = self.state.cast_snapshot.device.is_some();
         self.sound.update(ui.ctx(), &self.player, &self.state.settings);
         self.handle_media_input(ui.ctx());
         ui.ctx().all_styles_mut(|s| {
@@ -2962,7 +3077,7 @@ impl eframe::App for ValorShellApp {
                     break;
                 }
                 CastUiAction::SavePrefs => {
-                    let _ = self.state.settings.save();
+                    self.state.save_preferences();
                 }
             }
         }
@@ -3008,15 +3123,21 @@ impl eframe::App for ValorShellApp {
         self.poll_clipboard(&ctx);
         self.poll_network(&ctx);
         self.poll_torrent_ui(&ctx);
-        let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
+        let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)
+            && !i.viewport().minimized.unwrap_or(false));
+        if is_focused && !self.was_focused {
+            ctx.request_repaint();
+        }
         if self.is_fullscreen && !self.was_focused && is_focused {
             let viewport_is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             if !viewport_is_fullscreen {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
             }
         }
+        if casting != self.state.cast_snapshot.device.is_some() {
+            self.state.notify(if casting { "Device disconnected" } else { "Device connected" }, "Valor Cast");
+        }
         self.was_focused = is_focused;
-        self.player.pump();
         while let Ok((service_id, status)) = self.api_check_rx.try_recv() {
             self.state.api_connection_checking.remove(&service_id);
             self.state.api_connection_status.insert(service_id, status);
@@ -3036,12 +3157,7 @@ impl eframe::App for ValorShellApp {
                     self.state.history_ui.cached_snapshot = None;
                     let error = self.state.history_ui.trakt.apply_event(other);
                     if let Some(err_msg) = error.or_else(|| success.then(|| "Marked watched on Trakt".into())) {
-                        self.state.history_ui.toast = Some(valor_ui::ui_kit::ToastState {
-                            message: err_msg,
-                            action_label: None,
-                            undo_session_id: None,
-                            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(4),
-                        });
+                        self.state.notify(if success { "Marked watched" } else { "Trakt sync failed" }, err_msg);
                     }
                 }
             }
@@ -3138,6 +3254,7 @@ impl eframe::App for ValorShellApp {
         }
         while let Ok(res) = self.bookmark_sync_rx.try_recv() {
             if self.player_ui.bookmark_fingerprint.as_deref() == Some(res.fingerprint.as_str()) {
+                self.zip_marker_lookup = None;
                 if res.tmdb_rating.is_some() {
                     self.player_ui.active_tmdb_rating = res.tmdb_rating;
                 }
@@ -3438,6 +3555,7 @@ impl eframe::App for ValorShellApp {
         self.pending_leave_confirm = None;
                 }
                 PlayerEvent::ItemChanged { path, .. } => {
+                    self.focus_torrent_item(&path);
                     self.playback_started_at = chrono::Utc::now();
                     self.resume_save_state.last_completed = false;
                     self.ensure_media_item_registered(&path);
@@ -3498,10 +3616,8 @@ impl eframe::App for ValorShellApp {
                     state: PlaybackState::Buffering,
                     ..
                 } => {
-                    // Automatic retry in flight: keep the friendly
-                    // message available but don't treat it as terminal.
-                    if let Some(msg) = self.player.snapshot().read().error_message.clone() {
-                        self.player_error = Some(msg);
+                    if self.player.snapshot().read().retry_in_progress {
+                        self.player_error = None;
                     }
                 }
                 PlayerEvent::Toast(message) => tracing::info!("Player: {message}"),
@@ -3511,6 +3627,10 @@ impl eframe::App for ValorShellApp {
         let mut snapshot = self.player.snapshot().read().clone();
         // Local proxies report loopback traffic to mpv. Use upstream counters instead.
         let source = snapshot.path.as_deref().and_then(|p| p.to_str()).unwrap_or_default();
+        let torrent_hash = source.strip_prefix("http://127.0.0.1:")
+            .and_then(|s| s.split_once("/valor-torrent/"))
+            .and_then(|(_, route)| route.split('/').next());
+        let torrent_playback = torrent_hash.is_some();
         if source.starts_with("http://127.0.0.1:") && source.contains("/valor-zip/") {
             if let Some(stream) = &self.network.stream {
                 snapshot.transfer = stream.transfer(source);
@@ -3519,15 +3639,31 @@ impl eframe::App for ValorShellApp {
                 // and the player core's seek validation independent.
                 snapshot.disk_ranges = stream.buffered(source, snapshot.duration_secs);
             }
+        } else if let Some(hash) = torrent_hash {
+            snapshot.transfer = self.torrent.progress().filter(|p| p.info_hash == hash)
+                .and_then(|p| Some(valor_player::TransferStats {
+                    bytes: p.fetched_bytes?,
+                    bytes_per_second: p.download_speed_bps,
+                    estimated: false,
+                }));
         }
-        let watching = snapshot.state == PlaybackState::Playing ||
-            (matches!(snapshot.state, PlaybackState::Seeking | PlaybackState::Buffering) &&
-             self.playback_power.mode() == crate::power::WakeMode::DisplayAndSystem);
+        if snapshot.state == PlaybackState::Playing && snapshot.path.as_deref().is_some_and(valor_player::is_network_source) {
+            let id = egui::Id::new("valor_link_notice");
+            if ctx.data_mut(|d| {
+                let changed = d.get_temp::<u64>(id) != Some(snapshot.token);
+                d.insert_temp(id, snapshot.token);
+                changed
+            }) {
+                let title = snapshot.title.as_deref().filter(|s| !s.is_empty() && !s.contains("://") && !s.contains('?'))
+                    .unwrap_or("Network playback started");
+                self.state.notify("Playing from link", title);
+            }
+        }
         valor_ui::motion::player(ui, snapshot.state != PlaybackState::Idle || self.opening_media.is_some(),
             matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Paused),
             self.state.settings_reduce_motion);
         self.music.tick(&ctx, snapshot.state != PlaybackState::Idle || self.opening_media.is_some());
-        self.playback_power.update(watching || self.music.playing(), watching);
+        self.update_playback_power(snapshot.state);
         // Do not append remote_zip::Stream::buffered (linear byte->time estimate) into
         // snapshot.ram_ranges: mpv's demuxer-cache-state.seekable-ranges already provides
         // exact PTS-aligned RAM ranges for /valor-zip/ streams without VBR offset gaps.
@@ -3630,13 +3766,21 @@ impl eframe::App for ValorShellApp {
                 self.record_link_stat(p_str, peer_index, &snapshot, true, false);
             }
         }
-        let mini_video_active = self.player_ui.mini_player
-            && !self.is_pip
-            && !self.is_fullscreen
-            && snapshot.state != PlaybackState::Idle;
+        let cinema_video = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
+        let available = !self.is_pip && snapshot.state != PlaybackState::Idle;
+        let reduced = self.state.settings.prefers_reduced_motion;
+        let mini_requested = available && self.player_ui.mini_player;
+        let mini_t = player_transition(&ctx, "video_corner", mini_requested,
+            reduced || !available || !cinema_video);
+        let trim = player_transition(&ctx, "cinema_trim",
+            self.player_ui.cinema_zoom != CinemaZoom::Off, reduced);
+        let fill = player_transition(&ctx, "cinema_fill",
+            self.player_ui.cinema_zoom == CinemaZoom::Fill, reduced);
+        // Keep the library behind the moving picture until expansion completes.
+        let mini_video_active = available && (mini_requested || mini_t > 0.);
         if snapshot.state != PlaybackState::Idle && !mini_video_active {
             let fullscreen = self.is_fullscreen || ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
-            let pinned = pin_video_window(self.state.settings.always_on_top, fullscreen);
+            let pinned = pin_video_window(self.is_pip || self.state.settings.always_on_top, fullscreen);
             self.set_window_pinned(&ctx, pinned);
             self.hero_preview.stop();
             self.hero_autoplay = Default::default();
@@ -3801,6 +3945,7 @@ impl eframe::App for ValorShellApp {
                     });
                     entry.last_played_at = Some(chrono::Utc::now());
                 }
+                self.zip_marker_lookup = fingerprint.as_ref().map(|_| std::time::Instant::now());
                 self.player_ui.bookmark_fingerprint = fingerprint.clone();
                 self.player_ui.active_tmdb_rating = None;
                 self.player_ui.active_tidb_synced = false;
@@ -3815,6 +3960,10 @@ impl eframe::App for ValorShellApp {
                     .unwrap_or_default();
 
                 if let Some(fp) = fingerprint.clone() {
+                    for b in self.network.take_zip_markers(&fp) {
+                        self.player_ui.bookmarks.retain(|old| old.id != b.id);
+                        self.player_ui.bookmarks.push(b);
+                    }
                     let tx = self.bookmark_sync_tx.clone();
                     let tmdb_token = load_tmdb_token(&self.state.settings.tmdb_api_key);
                     let local = matched_item.and_then(|i| library_match(i, &self.state));
@@ -3964,6 +4113,7 @@ impl eframe::App for ValorShellApp {
                     }
                 }
             }
+            let zip_opening = self.zip_opening(&snapshot);
             let tokens = &self.tokens;
             let icons = &self.icons;
             let full_layout = !self.is_pip && valor_ui::player_ui::fullscreen_layout(&ctx, self.is_fullscreen);
@@ -4005,17 +4155,14 @@ impl eframe::App for ValorShellApp {
             if full_layout { player_ui.set_clip_rect(player_rect); }
             let bridge = self.player.render_bridge();
             let callback_error = std::sync::Arc::clone(&self.player_render_error);
-            let fit = if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-                match self.player_ui.cinema_zoom {
-                    CinemaZoom::Off => SurfaceFit::Original,
-                    zoom => SurfaceFit::Cinema(zoom, snapshot.video_width, snapshot.video_height),
-                }
+            let fit = if cinema_video {
+                SurfaceFit::Cinema { trim, fill, video: (snapshot.video_width, snapshot.video_height), transition_source: None }
             } else if full_layout && !snapshot.zoom_to_fill {
                 SurfaceFit::TrimHeight
             } else {
                 SurfaceFit::Original
             };
-            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., fit,
+            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., fit, Some(ctx.clone()),
                 move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached));
             let player = &self.player;
             // Prefer the player core's friendly message (set with retry
@@ -4068,6 +4215,7 @@ impl eframe::App for ValorShellApp {
             self.player_ui.timeline_peek = self.state.settings.timeline_peek;
             self.player_ui.ambiance_glow = self.state.settings.ambiance_glow;
             self.player_ui.hdr_tm_enabled = self.state.settings.tone_mapping_mode != "clip";
+            self.player_ui.vlc_subtitle_gap = self.state.settings.vlc_subtitle_gap.clamp(4, 44);
             self.player_ui.player_skin = if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
                 "cinema".to_string()
             } else if self.state.settings.skin_id.eq_ignore_ascii_case("vlc") {
@@ -4177,10 +4325,18 @@ impl eframe::App for ValorShellApp {
                 ctx.data(|d| d.get_temp(ser_sig_id));
             if prev_ser_sig.as_ref() != Some(&ser_sig) {
                 ctx.data_mut(|d| d.insert_temp(ser_sig_id, ser_sig));
+                // Direct links live in history and archive entries can have stale server metadata.
+                // Use the same mapped inventory as the show detail page.
+                let mapped = if valor_core::network_history::is_network(&cur_path_str) {
+                    self.state.library_cache.series.iter().find(|card| card.episodes.iter().any(|ep| {
+                        ep.file_path == cur_path_str && self.state.tmdb_overrides.get(&ep.fingerprint)
+                            .is_some_and(|ov| ov.series_title.is_some())
+                    }))
+                } else { None };
                 self.player_ui.series_data = valor_ui::series_provider::build_series_data(
                     snapshot.path.as_deref(),
-                    &self.items,
-                    &self.state.all_remote_items,
+                    mapped.map_or(self.items.as_slice(), |card| card.episodes.as_slice()),
+                    if mapped.is_some() { &[] } else { &self.state.all_remote_items },
                     &self.positions,
                     &self.player_ui.bookmarks,
                     &self.state.tmdb_series_cache,
@@ -4214,10 +4370,19 @@ impl eframe::App for ValorShellApp {
                 Some(&mut artwork),
             );
             if cur_path_str.starts_with("http://127.0.0.1:") && cur_path_str.contains("/valor-zip/") {
-                let until_skip = self.player_ui.zip_auto_skip(&snapshot, &mut |cmd| {
+                let marker = self.player_ui.zip_auto_skip(&snapshot, &mut |cmd| {
                     action.skips_delta = action.skips_delta.saturating_add(1);
                     send(cmd);
                 });
+                // Do not fill the intro while the asynchronous lookup is in flight.
+                // Bound the wait so a slow metadata service cannot hold back playback.
+                let pending = self.player_ui.auto_skip_intro && snapshot.position_secs < 30.
+                    && self.zip_marker_lookup.is_some_and(|t| t.elapsed().as_secs() < 5);
+                let until_skip = if pending || self.player_ui.skip_transition.is_some() {
+                    Some(0.)
+                } else {
+                    marker.map(|(distance, _)| distance)
+                };
                 // Keep the small startup/skip window until the decoder has
                 // moved off the old range, even if the UI already shows the target.
                 let ready = snapshot.duration_secs > 1.0
@@ -4226,7 +4391,12 @@ impl eframe::App for ValorShellApp {
                     player.update_zip_buffer(snapshot.token, until_skip);
                 }
                 if let Some(stream) = &self.network.stream {
-                    stream.update_playback(&cur_path_str, &snapshot, until_skip);
+                    if let Some(end) = self.player_ui.zip_landing {
+                        stream.warm_skip(&cur_path_str, end, snapshot.duration_secs);
+                    }
+                    stream.update_playback(&cur_path_str, &snapshot, until_skip,
+                        self.player_ui.auto_next, marker.is_some_and(|(_, terminal)| terminal) && !pending, &zip_opening);
+                    player.prepare_zip_next(stream, &cur_path_str, snapshot.token);
                 }
             }
             if let Some(ref sk) = active_series_key {
@@ -4264,6 +4434,13 @@ impl eframe::App for ValorShellApp {
                 self.state.cast_target_start_secs = snapshot.position_secs.max(0.0);
             }
             valor_ui::cast_ui::render_player_cast(&mut player_ui, player_rect, &mut self.state, tokens);
+            if action.download_clicked {
+                if self.download.is_some() {
+                    self.state.pause_download = true;
+                } else if let Some(url) = snapshot.path.as_deref().and_then(|p| p.to_str()) {
+                    self.download_current(url, snapshot.title.as_deref(), peer_index);
+                }
+            }
             if refresh_network_tiles {
                 self.rebuild_network_tiles();
             }
@@ -4538,7 +4715,9 @@ impl eframe::App for ValorShellApp {
         // status text stay alive without any input.
         if self.resolving_magnet.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
-            // Refresh aria2 progress for the status line.
+        }
+        if self.resolving_magnet.is_some() || torrent_playback {
+            // Refresh peer transfer counters off the UI thread.
             let poll_due = self.last_progress_poll.is_none_or(|last| {
                 last.elapsed() >= std::time::Duration::from_millis(400)
             });
@@ -4556,22 +4735,23 @@ impl eframe::App for ValorShellApp {
         }
         // While a magnet resolves, the status line shows torrent
         // progress so the wait is informative, not a dead spinner.
-        if let Some(ref media_name) = self.opening_media.clone() {
+        if self.opening_media.is_some() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (self.resolving_magnet.is_none() && self.opening_since.elapsed().as_secs() >= 35) {
                 self.opening_token=self.opening_token.wrapping_add(1);
                     self.opening_media=None;
                 self.resolving_magnet=None;
+                self.network.abort_resume();
                 self.torrent_ui.pending = None;
                 self.torrent_ui.pending_resume = None;
                 (self.remote_resolve_tx,self.remote_resolve_rx)=mpsc::channel();
                 ctx.request_repaint();
                 return;
             }
-            // Fade-in (180ms, arke easing) + poster underneath when ready.
-            // Spinner only appears after 400ms without a first frame.
+            // Avoid flashing a loading indicator for a fast first frame.
             let elapsed = self.opening_since.elapsed().as_secs_f64();
             let fade = valor_ui::ui_helpers::arke_ease_out(((elapsed / 0.18).clamp(0.0, 1.0)) as f32);
             let alpha = (fade * 255.0) as u8;
+            let netflix = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
             let show_spinner = elapsed > 0.12;
             let status_line = if self.resolving_magnet.is_some() {
                 match self.torrent.progress() {
@@ -4587,13 +4767,7 @@ impl eframe::App for ValorShellApp {
                     }
                     _ => "Connecting to peers…".to_string(),
                 }
-            } else if snapshot.state == PlaybackState::Buffering
-                || snapshot.state == PlaybackState::Loading
-            {
-                "Starting playback…".to_string()
-            } else {
-                "Opening media...".to_string()
-            };
+            } else { String::new() };
             let poster = snapshot.path.as_deref().and_then(|path| {
                 if !self.opening_poster.as_ref().is_some_and(|(since, cached, _)| *since == self.opening_since && cached == path) {
                     self.opening_poster = Some((self.opening_since, path.to_owned(), self.fingerprint_for_path(path)));
@@ -4616,26 +4790,23 @@ impl eframe::App for ValorShellApp {
                             egui::Color32::from_white_alpha(alpha),
                         );
                     }
-                    // Same clean centered red circular arc spinner used by the cinema player.
                     if show_spinner {
                         let center = rect.center();
-                        let scale = (rect.height() / 1080.0).clamp(0.55, 1.5);
-                        let r = 36.0 * scale;
-                        let t = ctx.input(|i| i.time) as f32
-                            * if self.state.settings.prefers_reduced_motion { 0.25 } else { 1.0 };
-                        let start = t * 5.0;
-                        let pts: Vec<egui::Pos2> = (0..=24)
-                            .map(|i| {
-                                let a = start + (i as f32 / 24.0) * std::f32::consts::PI * 1.4;
-                                egui::pos2(center.x + r * a.cos(), center.y + r * a.sin())
-                            })
-                            .collect();
-                        ui.painter().add(egui::Shape::line(
-                            pts,
-                            egui::Stroke::new(5.0 * scale, egui::Color32::from_rgb(229, 9, 20)),
-                        ));
+                        let radius = if netflix {
+                            valor_ui::spinner::cinema_radius(rect)
+                        } else {
+                            36. * (rect.height() / 1080.).clamp(0.55, 1.5)
+                        };
+                        if netflix {
+                            ui.painter().rect_filled(rect, 0, egui::Color32::from_black_alpha(155));
+                        }
+                        valor_ui::spinner::playback_spinner(ui, center, radius, stream_ui::RED,
+                            self.state.settings.prefers_reduced_motion);
+                        if netflix && self.resolving_magnet.is_some() {
+                            ui.painter().text(center + egui::vec2(0., radius + 26.), egui::Align2::CENTER_CENTER,
+                                &status_line, egui::FontId::proportional(14.), stream_ui::SECONDARY);
+                        }
                     }
-                    let _ = (media_name, status_line);
                 });
             if self.state.settings.prefers_reduced_motion {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -4858,7 +5029,7 @@ impl eframe::App for ValorShellApp {
                     &self.sessions,
                     &self.positions,
                     &mut self.textures,
-                    Some(&mut hero_source as &mut dyn valor_ui::hero_preview::HeroPreviewSource),
+                    (!mini_video_active).then_some(&mut hero_source as &mut dyn valor_ui::hero_preview::HeroPreviewSource),
                     |ui, state| self.music.library(ui, &self.items, state, &self.icons, &self.tokens, netflix),
                 )
             })
@@ -4935,20 +5106,31 @@ impl eframe::App for ValorShellApp {
         }
         if let Some(mut picker) = self.matcher.take() {
             let mut close = false;
-            let modal = egui::Modal::new(egui::Id::unique("tmdb_picker"))
-                .backdrop_color(egui::Color32::from_black_alpha(170))
-                .frame(
-                    egui::Frame::new()
-                        .fill(egui::Color32::from_rgb(20, 20, 20))
-                        .stroke(egui::Stroke::new(1., egui::Color32::from_rgb(48, 48, 48)))
-                        .inner_margin(egui::Margin::same(24))
-                        .corner_radius(egui::CornerRadius::same(4)),
-                )
+            let modal = stream_ui::dialog(egui::Id::unique("tmdb_picker"))
                 .show(&ctx, |ui| {
                     ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
-                    if let Some(hit) = picker.show(ui, &self.tmdb_token, &mut close) {
+                    if let Some(hit) = picker.show(ui, &self.tmdb_token, &self.state, &mut close) {
                         let id = hit.id;
-                        if let Err(err) = self.db.set_tmdb_matches(&picker.files, id) {
+                        let is_series_match = hit.media_type == "tv";
+                        let selection = picker.mapping.as_ref().and_then(|m| m.selection());
+                        if is_series_match && picker.single_link && selection.is_none() { return; }
+                        let overrides: Vec<_> = picker.files.iter().map(|fp| {
+                            let item = self.state.library_cache.active_items.iter().chain(self.items.iter())
+                                .find(|it| it.fingerprint == *fp);
+                            let numbers = if !is_series_match { (None, None) }
+                                else if let Some((s,e)) = selection { (Some(s), Some(e)) }
+                                else { (item.and_then(|i| i.season_number), item.and_then(|i| i.episode_number)) };
+                            valor_core::models::MetadataOverride {
+                                fingerprint: fp.clone(),
+                                title: Some(hit.title.clone()),
+                                year: hit.year.parse().ok(),
+                                series_title: is_series_match.then(|| hit.title.clone()),
+                                season_number: numbers.0,
+                                episode_number: numbers.1,
+                                updated_at: chrono::Utc::now(),
+                            }
+                        }).collect();
+                        if let Err(err) = self.db.save_tmdb_mapping(&overrides, id) {
                             picker.status = format!("Could not save match — {err}");
                             return;
                         }
@@ -4960,43 +5142,23 @@ impl eframe::App for ValorShellApp {
                             self.player_ui.series_data = None;
                             self.player_ui.active_skip_prompt_started = None;
                         }
-                        let is_series_match = hit.media_type == "tv";
                         let old_series_key = picker.series.clone();
-                        let new_year = hit.year.parse::<u32>().ok();
-                        for fp in &picker.files {
+                        for ov in &overrides {
+                            let fp = &ov.fingerprint;
                             let entry = self.state.media_telemetry.entry(fp.clone()).or_default();
                             entry.fingerprint = fp.clone();
                             entry.tmdb_id = Some(id);
                             entry.genres.clear();
                             entry.vote_average = hit.rating;
-                            self.state.tmdb_library_details.remove(fp);
+                            if selection.is_none() || !self.state.tmdb_library_details.get(fp)
+                                .is_some_and(|info| info.tmdb_id == id && info.media_type == "tv") {
+                                self.state.tmdb_library_details.remove(fp);
+                            }
 
                             let local_item = self.items.iter_mut().find(|it| it.fingerprint == *fp);
-                            let remote_item = self.state.library_cache.active_items.iter().find(|it| it.fingerprint == *fp);
-                            let (season_num, ep_num) = if is_series_match {
-                                if let Some(ref it) = local_item {
-                                    (it.season_number, it.episode_number)
-                                } else if let Some(it) = remote_item {
-                                    (it.season_number, it.episode_number)
-                                } else {
-                                    (None, None)
-                                }
-                            } else {
-                                (None, None)
-                            };
-                            let ov = valor_core::models::MetadataOverride {
-                                fingerprint: fp.clone(),
-                                title: Some(hit.title.clone()),
-                                year: new_year,
-                                series_title: is_series_match.then(|| hit.title.clone()),
-                                season_number: season_num,
-                                episode_number: ep_num,
-                                updated_at: chrono::Utc::now(),
-                            };
-                            let _ = self.db.save_metadata_override(&ov);
                             self.state.tmdb_overrides.insert(fp.clone(), ov.clone());
                             if let Some(item) = local_item {
-                                valor_ui::view_models::accept_override_locally(item, &ov);
+                                valor_ui::view_models::accept_override_locally(item, ov);
                                 if !is_series_match {
                                     item.series_id = None;
                                     item.season_number = None;
@@ -5005,13 +5167,17 @@ impl eframe::App for ValorShellApp {
                                 let _ = self.db.upsert_item(item);
                             }
                         }
-                        self.state.tmdb_overrides = self
-                            .db
-                            .get_all_metadata_overrides()
-                            .unwrap_or_else(|_| self.state.tmdb_overrides.clone());
+                        if let Some((season, _)) = selection {
+                            ctx.data_mut(|d| d.remove::<String>(egui::Id::new("library_movie")));
+                            self.state.selected_series = Some(hit.title.trim().to_lowercase());
+                            self.state.selected_series_season = Some(season);
+                            self.state.selected_media_info = None;
+                        }
                         if let Some(key) = &old_series_key {
                             let canon = valor_ui::shell_state::ShellState::tmdb_cache_key(key);
-                            self.state.tmdb_series_cache.remove(&canon);
+                            if selection.is_none() || !self.state.tmdb_series_cache.get(&canon).is_some_and(|info| info.tmdb_id == id) {
+                                self.state.tmdb_series_cache.remove(&canon);
+                            }
                             self.state.tmdb_attempted_at.remove(key);
                             if !is_series_match {
                                 self.confirmed_series.remove(&canon);
@@ -5019,7 +5185,9 @@ impl eframe::App for ValorShellApp {
                         }
                         if is_series_match {
                             let new_canon = valor_ui::shell_state::ShellState::tmdb_cache_key(&hit.title);
-                            self.state.tmdb_series_cache.remove(&new_canon);
+                            if selection.is_none() || !self.state.tmdb_series_cache.get(&new_canon).is_some_and(|info| info.tmdb_id == id) {
+                                self.state.tmdb_series_cache.remove(&new_canon);
+                            }
                             self.state.tmdb_attempted_at.remove(&hit.title.to_lowercase());
                             self.confirmed_series.insert(new_canon, id);
                         }
@@ -5055,7 +5223,9 @@ impl eframe::App for ValorShellApp {
             ShellAction::ConnectNewServer
         } else { action };
         match action {
-            ShellAction::ChangeTmdb(fp) => {
+            ShellAction::ChangeTmdb(ref fp) | ShellAction::MapEpisode(ref fp) => {
+                let map_only = matches!(action, ShellAction::MapEpisode(_));
+                let fp = fp.clone();
                 let catalog = &self.state.library_cache.active_items;
                 let source_items: Vec<_> = if catalog.is_empty() {
                     self.items.clone()
@@ -5063,12 +5233,27 @@ impl eframe::App for ValorShellApp {
                     catalog.iter().cloned().collect()
                 };
                 if let Some(item) = self.items.iter().chain(source_items.iter()).find(|it| it.fingerprint == fp) {
+                    let direct = valor_core::network_history::is_network(&fp) || self.state.network_tiles.contains_key(&fp);
                     let mut picker = TmdbPicker { query: item.title.clone(), files: vec![fp.clone()], ..Default::default() };
-                    if let Some(card) = valor_ui::view_models::build_series_card_view_models(&source_items, &self.positions, &Default::default())
+                    if let Some(card) = valor_ui::view_models::build_series_card_view_models(&source_items, &self.positions, &self.state.tmdb_overrides)
                         .into_iter().find(|c| c.episodes.iter().any(|ep| ep.fingerprint == fp)) {
+                        picker.primary_fingerprint = Some(card.primary_fingerprint);
                         picker.series = Some(card.series_key);
                         picker.query = card.title;
-                        picker.files = card.episodes.into_iter().map(|ep| ep.fingerprint).collect();
+                        if !direct && !map_only {
+                            picker.files = card.episodes.into_iter().map(|ep| ep.fingerprint).collect();
+                        }
+                    }
+                    picker.single_link = picker.files.len() == 1 && valor_core::network_history::is_network(&item.file_path);
+                    if map_only && picker.single_link {
+                        let id = picker.series_metadata(&self.state).next().map(|info| info.tmdb_id)
+                            .or_else(|| self.state.media_telemetry.get(&fp).and_then(|m| m.tmdb_id));
+                        if let Some(id) = id.filter(|&id| id > 0) {
+                            let hit = TmdbHit { id, media_type: "tv".into(), title: picker.query.clone(),
+                                year: self.state.tmdb_overrides.get(&fp).and_then(|o| o.year).map(|y| y.to_string()).unwrap_or_default(),
+                                rating: self.state.media_telemetry.get(&fp).map_or(0., |m| m.vote_average), overview: String::new() };
+                            picker.mapping = Some(picker.mapping_for(hit, &self.state, &self.tmdb_token, &ctx));
+                        }
                     }
                     self.matcher = Some(picker);
                     ctx.request_repaint();
@@ -5119,6 +5304,7 @@ impl eframe::App for ValorShellApp {
                                 self.state.settings.trakt_username = username.clone();
                             }
                             self.state.trakt_device_code = None;
+                            self.state.notify("App connected", "Trakt.tv");
                             self.state.trakt_status_msg = Some("Connected to Trakt.tv!".to_string());
                             self.state.api_connection_status.insert(
                                 "trakt".to_string(),
@@ -5154,6 +5340,7 @@ impl eframe::App for ValorShellApp {
                 self.state.settings.trakt_refresh_token.clear();
                 self.state.trakt_device_code = None;
                 self.state.api_connection_status.remove("trakt");
+                self.state.notify("App disconnected", "Trakt.tv");
                 self.state.trakt_status_msg = Some("Disconnected from Trakt.tv.".to_string());
                 let _ = self.state.settings.save();
                 self.state.bump_data_revision();
@@ -5217,14 +5404,8 @@ impl eframe::App for ValorShellApp {
                     valor_cast::classify_source(&p_str),
                     valor_cast::PlaySourceKind::Magnet | valor_cast::PlaySourceKind::TorrentFile
                 ) {
-                    if let Some((fp, _)) = self
-                        .state
-                        .saved_torrent_links
-                        .iter()
-                        .find(|(_, src)| src.as_str() == p_str.as_ref())
-                    {
-                        self.torrent_ui.pending_resume = Some((fp.clone(), start_secs));
-                    }
+                    // A raw magnet can describe an entire season. Only a file-specific
+                    // route can identify which episode to resume.
                     self.open_torrent_source(&p_str);
                     return;
                 }
@@ -5399,6 +5580,28 @@ impl eframe::App for ValorShellApp {
                     "Could not remove bookmark"
                 };
                 self.state.status_toast = Some((message.into(), std::time::Instant::now()));
+            }
+            ShellAction::MarkSeriesWatched { series_key, mark_watched } => {
+                if let Some(series) = self.state.library_cache.series.iter().find(|s| s.series_key == series_key) {
+                    let title = series.title.clone();
+                    let now = chrono::Utc::now();
+                    let updates: Vec<_> = series.episodes.iter().map(|ep| {
+                        let duration = self.positions.get(&ep.fingerprint)
+                            .map_or(ep.duration, |old| old.duration_secs.max(ep.duration)).max(0.);
+                        PlaybackPosition {
+                            fingerprint: ep.fingerprint.clone(),
+                            position_secs: if mark_watched { duration } else { 0. },
+                            duration_secs: duration, completed: mark_watched, updated_at: now,
+                        }
+                    }).collect();
+                    if self.db.save_playback_positions(&updates).is_ok() {
+                        for pos in updates { self.positions.insert(pos.fingerprint.clone(), pos); }
+                        self.state.bump_data_revision();
+                        self.state.notify(if mark_watched { "Marked watched" } else { "Marked unwatched" }, title);
+                    } else {
+                        self.state.notify("Could not update series", title);
+                    }
+                }
             }
             ShellAction::MarkTraktWatched(payload) => self.submit_trakt_watch(payload),
             ShellAction::SelectFolder(path) => self.state.selected_folder = Some(path),
@@ -5899,8 +6102,17 @@ impl eframe::App for ValorShellApp {
                 self.state.tmdb_pending.remove(&key);
                 self.state.bump_data_revision();
             }
+            ShellAction::CopyPlexToken(index, rule_id) => {
+                let message = if let Some(token) = self.valor_share.plex_token(index, &rule_id) {
+                    ctx.copy_text(token);
+                    "Plex token copied. Keep it private. Valid for up to 7 days."
+                } else {
+                    "Start sharing and choose an active password rule."
+                };
+                self.state.status_toast = Some((message.into(), std::time::Instant::now()));
+            }
             ShellAction::SaveValorShareSettings | ShellAction::SaveTranscodeSettings => {
-                let _ = self.state.settings.save();
+                self.state.save_preferences();
                 self.refresh_share_catalog();
             }
             ShellAction::SyncAllServers => {
@@ -6226,7 +6438,31 @@ impl eframe::App for ValorShellApp {
             match bar.show(&ctx) {
                 clipboard::StreamAction::Keep => self.stream_bar = Some(bar),
                 clipboard::StreamAction::Close => self.network.cancel_resume(),
-                clipboard::StreamAction::Play(url) => self.play_any_source(&url),
+                clipboard::StreamAction::Play(url) => {
+                    if self.network.resuming() {
+                        self.network.submit(url);
+                    } else {
+                        let is_direct = matches!(
+                            valor_cast::classify_source(url.trim()),
+                            valor_cast::PlaySourceKind::DirectStream
+                                | valor_cast::PlaySourceKind::HlsPlaylist
+                        ) && !url.contains('\n');
+                        self.play_any_source(&url);
+                        if is_direct && self.matcher.is_none() {
+                            let fp = valor_core::network_history::key(&url);
+                            let guess = valor_player::clean_remote_media_title(
+                                &valor_player::display_name_from_url(&url),
+                            );
+                            self.matcher = Some(TmdbPicker {
+                                query: guess,
+                                files: vec![fp],
+                                single_link: true,
+                                ..Default::default()
+                            });
+                            ctx.request_repaint();
+                        }
+                    }
+                }
             }
         }
         if let Some((kind, mut input_val)) = self.file_dialog.take() {
@@ -6318,15 +6554,14 @@ impl eframe::App for ValorShellApp {
                 self.file_dialog = Some((kind, input_val));
             }
         }
-        self.render_in_app_mini_video(&ctx);
+        if mini_video_active {
+            self.render_in_app_mini_video(&ctx, mini_t, trim, fill);
+        }
     }
 }
 
 impl ValorShellApp {
-    fn render_in_app_mini_video(&mut self, ctx: &egui::Context) {
-        if !self.player_ui.mini_player || self.is_pip || self.is_fullscreen {
-            return;
-        }
+    fn render_in_app_mini_video(&mut self, ctx: &egui::Context, mini_t: f32, trim: f32, fill: f32) {
         let snapshot = self.player.snapshot().read().clone();
         if snapshot.state == PlaybackState::Idle {
             self.player_ui.mini_player = false;
@@ -6376,7 +6611,32 @@ impl ValorShellApp {
         let bridge = self.player.render_bridge();
         let callback_error = std::sync::Arc::clone(&self.player_render_error);
 
-        egui::Area::new(egui::Id::unique("valor_in_app_mini_video"))
+        let moving = cinema && mini_t < 1.;
+        let fit = if cinema {
+            SurfaceFit::Cinema {
+                trim: trim + (1. - trim) * mini_t,
+                fill: fill * (1. - mini_t),
+                video: (snapshot.video_width, snapshot.video_height),
+                transition_source: moving.then_some(win.size()),
+            }
+        } else {
+            SurfaceFit::Original
+        };
+        let area_id = egui::Id::unique("valor_in_app_mini_video");
+        if moving {
+            let target = egui::Rect::from_min_size(pos, size);
+            let rect = egui::Rect::from_min_max(win.min.lerp(target.min, mini_t), win.max.lerp(target.max, mini_t));
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, area_id));
+            painter.rect_filled(rect, 0., egui::Color32::BLACK);
+            painter.add(video_surface(rect, callback_error, Some(snapshot.token), 0., fit, None,
+                move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached)));
+            ctx.request_repaint();
+            return;
+        }
+
+        egui::Area::new(area_id)
+            .fade_in(false)
+            .default_size(size)
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -6430,7 +6690,12 @@ impl ValorShellApp {
                     ctx.data_mut(|d| d.insert_temp(offset_id, offset));
                 }
 
-                let p = ui.painter().clone();
+                // The first Area layout hides its widgets. Keep the movie visible on that pass.
+                let p = if ui.is_sizing_pass() {
+                    ctx.layer_painter(ui.layer_id())
+                } else {
+                    ui.painter().clone()
+                };
                 let rad = if cinema { egui::CornerRadius::ZERO } else { egui::CornerRadius::same(12) };
                 p.rect_filled(rect.translate(egui::vec2(0.0, 6.0)), rad, egui::Color32::from_black_alpha(120));
                 p.rect_filled(rect, rad, egui::Color32::BLACK);
@@ -6439,7 +6704,7 @@ impl ValorShellApp {
                     callback_error,
                     Some(snapshot.token),
                     if cinema { 0. } else { 11. },
-                    SurfaceFit::Original,
+                    fit, None,
                     move |fbo, vw, vh, cached| bridge.render_frame(fbo, vw, vh, cached),
                 );
                 p.add(video_shape);
@@ -6613,6 +6878,7 @@ impl ValorShellApp {
             self.leave_video(&ctx, &snapshot);
         } else if expand {
             self.player_ui.mini_player = false;
+            ctx.request_repaint();
         } else if toggle_play {
             let _ = self.player.send(PlayerCommand::Toggle { token: snapshot.token });
         }
@@ -7151,15 +7417,7 @@ fn fetch_tmdb_series_info(
     };
 
     parse_tmdb_details(&mut info, &detail_json, "tv");
-    if let Some(seasons) = detail_json.get("seasons").and_then(|v| v.as_array()) {
-        for s in seasons {
-            let s_num = s.get("season_number").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            let ep_cnt = s.get("episode_count").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if s_num > 0 && ep_cnt > 0 {
-                info.season_episode_counts.insert(s_num, ep_cnt);
-            }
-        }
-    }
+    info.season_episode_counts.extend(episode_mapping::season_counts(&detail_json));
 
     publish(&info);
     load_tmdb_art(&mut info, &detail_json, "tv");
@@ -7168,7 +7426,7 @@ fn fetch_tmdb_series_info(
     seasons_to_fetch.sort_unstable();
     seasons_to_fetch.dedup();
     let mut extras: Vec<_> = info.season_episode_counts.keys().copied()
-        .filter(|s| !seasons_to_fetch.contains(s)).collect();
+        .filter(|s| *s > 0 && !seasons_to_fetch.contains(s)).collect();
     extras.sort_unstable();
     seasons_to_fetch.extend(extras.into_iter().take(12usize.saturating_sub(seasons_to_fetch.len())));
 
@@ -7986,6 +8244,9 @@ type TmdbHits = Vec<TmdbHit>;
 
 #[derive(Default)]
 struct TmdbPicker {
+    single_link: bool,
+    primary_fingerprint: Option<String>,
+    mapping: Option<episode_mapping::Mapping>,
     query: String,
     search_kind: TmdbSearchKind,
     series: Option<String>,
@@ -7999,6 +8260,21 @@ struct TmdbPicker {
 }
 
 impl TmdbPicker {
+    fn series_metadata<'a>(&'a self, state: &'a ShellState) -> impl Iterator<Item = &'a valor_ui::shell_state::TmdbSeriesInfo> {
+        self.series.as_deref().and_then(|key| state.tmdb_info_for(key))
+            .into_iter()
+            .chain(self.primary_fingerprint.iter().chain(&self.files)
+                .filter_map(|fp| state.tmdb_library_details.get(fp)))
+            .filter(|info| info.tmdb_id > 0 && info.media_type != "movie")
+    }
+
+    fn mapping_for(&self, hit: TmdbHit, state: &ShellState, token: &str, ctx: &egui::Context) -> episode_mapping::Mapping {
+        let cached = self.series_metadata(state)
+            .chain(state.tmdb_series_cache.values())
+            .filter(move |info| info.tmdb_id == hit.id && info.media_type != "movie");
+        episode_mapping::Mapping::new(hit, cached, token, ctx)
+    }
+
     fn trigger_search(&mut self, ctx: &egui::Context, token: &str) {
         if self.query.trim().is_empty() {
             return;
@@ -8022,8 +8298,18 @@ impl TmdbPicker {
         });
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, token: &str, close: &mut bool) -> Option<TmdbHit> {
+    fn show(&mut self, ui: &mut egui::Ui, token: &str, state: &ShellState, close: &mut bool) -> Option<TmdbHit> {
         use egui::{vec2, Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, RichText, Stroke, TextEdit};
+        if let Some(mapping) = &mut self.mapping {
+            let mut back = false;
+            if mapping.show(ui, close, &mut back) { return Some(mapping.hit.clone()); }
+            if back {
+                self.mapping = None;
+                self.status.clear();
+            }
+            if !self.status.is_empty() { ui.colored_label(stream_ui::SECONDARY, &self.status); }
+            return None;
+        }
         let accent = Color32::from_rgb(229, 9, 20);
         let surface = Color32::from_rgb(12, 12, 12);
         let border = Color32::from_rgb(48, 48, 48);
@@ -8290,6 +8576,7 @@ impl TmdbPicker {
         // Footer
         ui.add_space(4.);
         let picked = self.selected.and_then(|i| self.results.get(i)).cloned();
+        let needs_episode = self.single_link && picked.as_ref().is_some_and(|h| h.media_type == "tv");
         ui.horizontal(|ui| {
             if let Some(ref h) = picked {
                 let kind_lbl = if h.media_type == "tv" { "TV" } else { "Movie" };
@@ -8306,7 +8593,7 @@ impl TmdbPicker {
                 let confirm = ui
                     .add_enabled(
                         picked.is_some(),
-                        Button::new(RichText::new("Apply Match").size(13.).strong().color(Color32::WHITE))
+                        Button::new(RichText::new(if needs_episode { "Choose episode" } else { "Apply Match" }).size(13.).strong().color(Color32::WHITE))
                             .fill(accent)
                             .corner_radius(CornerRadius::same(10))
                             .min_size(vec2(114., 36.)),
@@ -8326,7 +8613,12 @@ impl TmdbPicker {
                     *close = true;
                 }
                 if confirm.clicked() {
-                    return picked;
+                    if needs_episode {
+                        self.mapping = Some(self.mapping_for(picked?, state, token, ui.ctx()));
+                        ui.ctx().request_repaint();
+                    } else {
+                        return picked;
+                    }
                 }
                 None
             })
@@ -9085,7 +9377,19 @@ fn library_match(item: &valor_core::models::MediaItem, state: &valor_ui::shell_s
         show.episode_details.get(&key).map(|ep| &ep.title)
             .filter(|t| !t.is_empty()).or_else(|| show.episode_titles.get(&key)).cloned()
     });
+    let details = info.map(|d| crate::valor_share::SharedDetails {
+        overview: d.overview.clone(),
+        episode_overview: episode.and_then(|e| series_info.unwrap_or(d).episode_details
+            .get(&(season.unwrap_or(1), e))).map(|ep| ep.overview.clone()).unwrap_or_default(),
+        certification: d.certification.clone(),
+        imdb: d.imdb_id.clone(),
+        directors: d.directors.clone(),
+        cast: d.cast.iter().map(|a| (a.name.clone(), a.role.clone())).collect(),
+        genres: d.genres.clone(),
+        rating: d.vote_average,
+    }).unwrap_or_default();
     Some(crate::valor_share::LibraryMatch {
+        details,
         metadata: PeerMetadata {
             category,
             tmdb_id: known.or_else(|| info.map(|d| d.tmdb_id).filter(|id| *id != 0)),
@@ -9119,6 +9423,7 @@ fn catalog_items(srv: &valor_core::settings::MediaServerConfig, raw_items: Vec<c
             fingerprint: dto.fingerprint,
             title: dto.title,
             kind: dto.kind,
+            source_unavailable: false,
             stream_url,
             thumb_url,
             year: dto.year,
@@ -9418,6 +9723,7 @@ fn fetch_server_library_items(
                     fingerprint: format!("plex:{}:{}", srv.id, id),
                     title,
                     kind: kind.clone(),
+                    source_unavailable: false,
                     stream_url,
                     thumb_url: None,
                     year,
@@ -9530,6 +9836,7 @@ fn fetch_server_library_items(
             fingerprint: format!("jellyfin:{}:{}", srv.id, id),
             title,
             kind: kind.clone(),
+            source_unavailable: false,
             stream_url,
             thumb_url: None,
             year,

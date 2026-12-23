@@ -694,8 +694,9 @@ pub fn build_series_episodes_with_gaps(
     }
 
     let mut map: HashMap<u32, MediaItem> = HashMap::new();
-    let mut max_ep = 1;
+    let mut max_ep = 0;
     for ep in season_episodes {
+        if needs_episode_mapping(ep) { continue; }
         let n = ep.episode_number.unwrap_or(1);
         if n > max_ep {
             max_ep = n;
@@ -1361,11 +1362,18 @@ pub fn resolve_next_episode_to_play(
     series_play_target(&series.episodes, positions).cloned()
 }
 
+pub(crate) fn needs_episode_mapping(ep: &MediaItem) -> bool {
+    ep.episode_number.unwrap_or(0) == 0
+        && valor_core::network_history::is_network(&ep.file_path)
+        && (valor_core::network_history::is_network(&ep.fingerprint)
+            || ep.fingerprint.starts_with("zip-"))
+}
+
 pub(crate) fn series_play_target<'a>(
     episodes: &'a [MediaItem],
     positions: &HashMap<String, PlaybackPosition>,
 ) -> Option<&'a MediaItem> {
-    let available = episodes.iter().filter(|ep| !ep.is_missing);
+    let available = episodes.iter().filter(|ep| !ep.is_missing && !ep.file_path.trim().is_empty() && !needs_episode_mapping(ep));
     let latest = available.clone().filter_map(|ep| {
         let pos = positions.get(&ep.fingerprint)?;
         (pos.completed || pos.position_secs > 0.0).then_some((ep, pos))
@@ -1929,6 +1937,43 @@ mod tests {
         let cards = build_series_card_view_models(&[ep1, ep2, later], &positions, &HashMap::new());
         assert_eq!(cards[0].next_episode_text.as_deref(), Some("Resume S02E01"));
         assert_eq!(cards[0].next_episode_item.as_ref().unwrap().fingerprint, "s2e1");
+    }
+
+    #[test]
+    fn episode_mapping_excludes_unassigned_links_and_resumes_the_selected_episode() {
+        let mut state = crate::shell_state::ShellState::default();
+        let now = Utc::now();
+        let fp = "https://example.org/stream";
+        state.network_tiles.insert(fp.into(), MediaItem {
+            peer_metadata: None, id: "stream".into(), fingerprint: fp.into(), file_path: fp.into(),
+            title: "Stream".into(), duration: 900., size_bytes: 0, width: None, height: None,
+            is_hdr: false, video_codec: None, audio_codec: None, series_id: None,
+            season_number: None, episode_number: None, is_missing: false,
+            created_at: now, updated_at: now,
+        });
+        let positions = HashMap::from([(fp.into(), PlaybackPosition {
+            fingerprint: fp.into(), position_secs: 122., duration_secs: 900.,
+            completed: false, updated_at: now,
+        })]);
+        state.tmdb_overrides.insert(fp.into(), valor_core::models::MetadataOverride {
+            fingerprint: fp.into(), title: Some("Show".into()), year: None,
+            series_title: Some("Show".into()), season_number: None,
+            episode_number: None, updated_at: now,
+        });
+        state.ensure_library_models(&[], &positions);
+        let card = &state.library_cache.series[0];
+        assert!(card.next_episode_item.is_none());
+        assert!(build_series_episodes_with_gaps(&card.episodes, 1, &positions).is_empty());
+        let ov = state.tmdb_overrides.get_mut(fp).unwrap();
+        ov.season_number = Some(2);
+        ov.episode_number = Some(7);
+        state.bump_data_revision();
+        state.ensure_library_models(&[], &positions);
+        let card = &state.library_cache.series[0];
+        assert_eq!(card.next_episode_text.as_deref(), Some("Resume S02E07"));
+        let ep = card.next_episode_item.as_ref().unwrap();
+        assert_eq!(ep.file_path, fp);
+        assert_eq!(ep.fingerprint, fp);
     }
 
     #[test]

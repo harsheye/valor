@@ -1,35 +1,13 @@
 //! ZIP read-ahead runs independently of loopback socket backpressure.
+use super::scheduler::{self, Request, CONNECTIONS};
 use super::{Media, Page, PAGE};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::BTreeMap,
     sync::Arc,
-    thread,
     time::{Duration, Instant},
 };
-
-pub(super) const CONNECTIONS: usize = 16;
-static ACTIVE: Mutex<usize> = Mutex::new(0);
-static AVAILABLE: Condvar = Condvar::new();
-
-// Count actual origin requests, including overlapping seeks and old episodes.
-pub(super) struct Permit;
-impl Permit {
-    pub fn acquire() -> Self {
-        let mut count = ACTIVE.lock();
-        while *count >= CONNECTIONS {
-            AVAILABLE.wait(&mut count);
-        }
-        *count += 1;
-        Self
-    }
-}
-impl Drop for Permit {
-    fn drop(&mut self) {
-        *ACTIVE.lock() -= 1;
-        AVAILABLE.notify_one();
-    }
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct Window {
@@ -45,14 +23,16 @@ impl Window {
         if let Some(seconds) = self.until_skip {
             // Never serve a time estimate as a seek. Leave a margin for VBR
             // and only prefetch whole pages before the marker.
-            let safe = (seconds - 20.).max(0.) * self.rate;
+            // A fixed 20-second cutoff starved slow origins near the skip.
+            let margin = (seconds * 0.1).clamp(3., 20.);
+            let safe = (seconds - margin).max(0.) * self.rate;
             end = end.min(self.focus.saturating_add(safe as u64) / PAGE * PAGE);
         }
         end
     }
 
     fn stride(self) -> u64 {
-        ((120. * self.rate / PAGE as f64).round() as u64)
+        ((60. * self.rate / PAGE as f64).round() as u64)
             .max(1)
             .saturating_mul(PAGE)
     }
@@ -60,46 +40,86 @@ impl Window {
 
 #[derive(Default)]
 pub(super) struct Prefetch {
+    pub epoch: AtomicU64,
+    pub owner: std::sync::OnceLock<std::sync::Weak<Media>>,
+    pub generation: std::sync::atomic::AtomicU64,
+    pub promoted: std::sync::atomic::AtomicBool,
+    pub retired: std::sync::atomic::AtomicBool,
+    pub landing: Mutex<Option<u64>>,
     pub window: Mutex<Option<Window>>,
     pub offsets: Mutex<Vec<u64>>,
-    pub pending: Mutex<BTreeMap<u64, Page>>,
+    pub pending: Mutex<BTreeMap<u64, (Page, Arc<Request>)>>,
     state: Mutex<State>,
+    pub next: Mutex<Option<Next>>,
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct Next {
+    pub enabled: bool,
+    pub prepare: bool,
+    pub handoff: Option<Instant>,
+    pub opening: super::Opening,
+    pub header: Option<Option<f64>>,
+    pub running: Vec<u64>,
+    pub disk_jobs: bool,
+    pub state: State,
+    pub route: String,
+    // Each attempt owns a unique reservation. Failed attempts release
+    // their slot without retrying on every playback tick.
+    pub reservation: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub probe: Arc<Request>,
+    pub opening_media: Arc<std::sync::OnceLock<super::Result<Arc<Media>>>>,
+    pub media: Option<Arc<Media>>,
+}
+
+#[derive(Default)]
+pub(super) struct State {
     running: Vec<u64>,
     workers: usize,
     sample: Option<Instant>,
-    cooldown: Option<Instant>,
+    retry: BTreeMap<u64, Instant>,
     last_focus: Option<u64>,
     published: Option<Instant>,
 }
 
 impl State {
-    fn adjust(&mut self, now: Instant, slow: bool) {
+    fn adjust(&mut self, now: Instant) {
         self.workers = self.workers.max(1);
         if now.duration_since(*self.sample.get_or_insert(now)) >= Duration::from_secs(1) {
             self.sample = Some(now);
-            // Reserve one connection for demand. Fast origins return to one.
-            self.workers = if slow {
-                (self.workers * 2).min(CONNECTIONS - 1)
-            } else {
-                self.workers.saturating_sub(1).max(1)
-            };
+            // Ramp with outstanding work, independent of measured throughput.
+            self.workers = (self.workers * 2).min(CONNECTIONS - 1);
         }
     }
 
-    fn failed(&mut self, now: Instant) {
-        self.workers = 1;
-        self.sample = None;
-        self.cooldown = Some(now + Duration::from_secs(5));
+    fn failed(&mut self, base: u64, now: Instant) {
+        self.retry.insert(base, now + Duration::from_secs(5));
+    }
+
+    fn reset(
+        &mut self,
+        epoch: &AtomicU64,
+        pending: &Mutex<BTreeMap<u64, (Page, Arc<Request>)>>,
+        cancel_all: bool,
+    ) {
+        epoch.fetch_add(1, Ordering::AcqRel);
+        self.running.clear();
+        self.retry.clear();
+        self.last_focus = None;
+        for (_, request) in pending.lock().values() {
+            if cancel_all {
+                request.cancel();
+            } else {
+                request.cancel_speculative();
+            }
+        }
+        scheduler::wake();
     }
 }
 
-// Each additional reader starts roughly two minutes beyond the previous one.
-// Walk the first missing page of each stripe. Completed stripes release their
-// workers to subsequent gaps even if an earlier request is still outstanding.
+// The first two connections always hold highest priority on the earliest
+// missing pages near the playhead. Additional readers stripe every 60 seconds
+// beyond the active window so completed stripes release workers to later gaps.
 fn targets(
     start: u64,
     end: u64,
@@ -109,10 +129,32 @@ fn targets(
     mut cached: impl FnMut(u64) -> bool,
 ) -> Vec<u64> {
     let mut result = Vec::new();
+    // Priority 1 & 2: fill the earliest two missing pages closest to playback.
+    let mut priority_running = 0usize;
+    let mut page = start;
+    while page < end && result.len() < count {
+        if cached(page) {
+            page = page.saturating_add(PAGE);
+            continue;
+        }
+        if running.contains(&page) {
+            priority_running += 1;
+        } else if priority_running + result.len() < 2 {
+            result.push(page);
+        } else {
+            break;
+        }
+        if priority_running + result.len() >= 2 {
+            break;
+        }
+        page = page.saturating_add(PAGE);
+    }
     let mut stripe = start;
     while stripe < end && result.len() < count {
         let limit = stripe.saturating_add(stride).min(end);
-        if !running.iter().any(|&p| p >= stripe && p < limit) {
+        if !running.iter().any(|&p| p >= stripe && p < limit)
+            && !result.iter().any(|&p| p >= stripe && p < limit)
+        {
             let mut page = stripe;
             while page < limit && cached(page) {
                 page = page.saturating_add(PAGE);
@@ -123,10 +165,38 @@ fn targets(
         }
         stripe = limit;
     }
+    // A short disk window may hold less than 60 seconds. Use spare
+    // connections on the earliest gaps rather than serializing the tail.
+    let mut page = start;
+    while result.len() < count && page < end {
+        if !running.contains(&page) && !result.contains(&page) && !cached(page) {
+            result.push(page);
+        }
+        page = page.saturating_add(PAGE);
+    }
     result
 }
 
 impl Media {
+    pub(super) fn cancel_reads(&self) {
+        self.prefetch
+            .state
+            .lock()
+            .reset(&self.prefetch.epoch, &self.prefetch.pending, false);
+    }
+
+    pub(super) fn retire(&self) {
+        self.prefetch.retired.store(true, Ordering::Release);
+        self.prefetch
+            .state
+            .lock()
+            .reset(&self.prefetch.epoch, &self.prefetch.pending, true);
+    }
+
+    pub(super) fn epoch(&self) -> u64 {
+        self.prefetch.epoch.load(Ordering::Acquire)
+    }
+
     pub(super) fn disk_focus(&self) -> u64 {
         self.prefetch.window.lock().map_or_else(
             || self.active_pos.load(std::sync::atomic::Ordering::Relaxed),
@@ -134,24 +204,31 @@ impl Media {
         )
     }
 
-    pub(super) fn fill(self: &Arc<Self>) {
-        let Some(window) = *self.prefetch.window.lock() else {
-            return;
+    // Only yield the downloader when the active forward window is full.
+    pub(super) fn fill(self: &Arc<Self>) -> bool {
+        let Some(mut window) = *self.prefetch.window.lock() else {
+            return false;
         };
         let now = Instant::now();
         if window.updated.elapsed() > Duration::from_secs(2) {
-            return;
+            return false;
         }
         let mut state = self.prefetch.state.lock();
-        if state.cooldown.is_some_and(|until| now < until) {
-            return;
+        window.focus = window.focus / PAGE * PAGE;
+        if state
+            .last_focus
+            .is_some_and(|last| last.abs_diff(window.focus) > 2 * PAGE)
+        {
+            state.reset(&self.prefetch.epoch, &self.prefetch.pending, false);
         }
+        state.last_focus = Some(window.focus);
+        state.retry.retain(|_, until| *until > now);
         let Some(guard) = self.disk.try_lock() else {
-            return;
+            return false;
         };
         let Some(disk) = guard.as_ref() else {
             self.prefetch.offsets.lock().clear();
-            return;
+            return state.running.is_empty();
         };
         if state
             .published
@@ -161,48 +238,202 @@ impl Media {
             state.published = Some(now);
         }
         let end = window.end(disk.forward_bytes(), self.e.size);
-        if state
-            .last_focus
-            .replace(window.focus)
-            .is_some_and(|last| last.abs_diff(window.focus) > 2 * PAGE)
-        {
-            state.workers = 1;
-            state.sample = None;
-        }
+        // A disk eviction can leave a valid RAM page. Skip it until it
+        // leaves RAM too, otherwise each tick would submit the same hit.
+        let ram = self
+            .cache
+            .lock()
+            .iter()
+            .map(|(p, _)| *p)
+            .collect::<Vec<_>>();
         let mut first = window.focus;
-        while first < end && disk.contains(first) {
+        while first < end && (disk.contains(first) || ram.contains(&first)) {
             first += PAGE;
         }
         if first >= end {
             state.workers = 1;
             state.sample = None;
-            return;
+            return state.running.is_empty();
         }
-        let speed = self.meter.stats().bytes_per_second as f64;
-        let slow = speed < window.rate * 2. || ((first - window.focus) as f64) < window.rate * 15.;
-        state.adjust(now, slow);
+        state.adjust(now);
         let count = state.workers.saturating_sub(state.running.len());
         if count == 0 {
-            return;
+            return false;
         }
         let pending = self.prefetch.pending.lock();
+        // Keep a reader close to playback even when another request in
+        // this two-minute region is slow.
         let jobs = targets(first, end, window.stride(), count, &state.running, |p| {
-            disk.contains(p) || pending.contains_key(&p)
+            disk.contains(p)
+                || ram.contains(&p)
+                || pending.contains_key(&p)
+                || state.retry.contains_key(&p)
         });
         drop(pending);
         drop(guard);
+        let epoch = self.epoch();
         for base in jobs {
-            state.running.push(base);
             let media = self.clone();
-            thread::spawn(move || {
-                let ok = media.fetch_page(base, true).is_ok()
-                    && media.disk.lock().as_ref().is_some_and(|d| d.contains(base));
+            if !scheduler::submit(move || {
+                let result = media.fetch_page(base, Some(epoch));
                 let mut state = media.prefetch.state.lock();
-                state.running.retain(|&p| p != base);
-                if !ok {
-                    state.failed(Instant::now());
+                if media.epoch() != epoch {
+                    return;
                 }
-            });
+                state.running.retain(|&p| p != base);
+                if matches!(result, Err(super::RANGE)) {
+                    state.failed(base, Instant::now());
+                }
+            }) {
+                break;
+            }
+            state.running.push(base);
+        }
+        false
+    }
+}
+
+impl Next {
+    pub fn cancel(slot: &mut Option<Self>) {
+        if let Some(next) = slot.take() {
+            if let Some(media) = next.media {
+                media.retire();
+            }
+            next.probe.cancel();
+        }
+    }
+
+    pub fn matches(&self, media: &Media) -> bool {
+        self.media
+            .as_deref()
+            .is_some_and(|m| std::ptr::eq(m, media))
+    }
+
+    // Limit speculation while the current episode is still downloading.
+    pub(super) fn advance(&mut self, current: &Arc<Media>) {
+        let Some(media) = self.media.clone() else {
+            return;
+        };
+        if !self.enabled || self.opening.pending {
+            return;
+        }
+        let now = Instant::now();
+        self.state.retry.retain(|_, until| *until > now);
+        let Some(header_duration) = self.header else {
+            return;
+        };
+        let config = *current.config.lock();
+        let focus = current.disk_focus();
+        let Some(mut disk) = current.disk.try_lock() else {
+            return;
+        };
+        let mut available;
+        let mut jobs = Vec::new();
+        let pages = self.opening.pages(media.e.size, header_duration);
+        let mut cache = current.cache.lock();
+        let warm = media.cache.lock();
+        let limit = super::ram_budget(config).0;
+        let forward =
+            (limit * config.normalized().ram_forward_pct as usize / 100).clamp(1, limit - 1);
+        let on_disk = disk.is_some();
+        self.disk_jobs = on_disk;
+        let staged = if let Some(d) = disk.as_mut() {
+            let identity = Media::disk_identity(&media.archive, &media.e);
+            if !d.stage(
+                &identity,
+                media.e.size,
+                media.archive.tag.as_deref().unwrap_or(""),
+            ) {
+                return;
+            }
+            available = (d.spare_forward(focus) / PAGE) as usize;
+            d.staged()
+        } else {
+            available = forward.saturating_sub(warm.len());
+            None
+        };
+        // Page in the opening before handoff even when the disk window is full.
+        // Use the same pending map as decoder probes and network workers.
+        if self.prepare
+            && on_disk
+            && warm.len() < forward
+            && self.running.is_empty()
+            && (cache.len() + warm.len() < limit || cache.iter().any(|(p, _)| *p < focus))
+        {
+            if let Some(&base) = pages.iter().find(|&&base| {
+                !warm.iter().any(|(p, _)| *p == base) && staged.is_some_and(|d| d.contains(base))
+            }) {
+                jobs.push(base);
+            }
+        }
+        available = available.saturating_sub(self.running.len()).max(jobs.len());
+        if available == 0 {
+            return;
+        }
+        let now = Instant::now();
+        self.state.adjust(now);
+        let count = available.min(self.state.workers.saturating_sub(self.running.len()));
+        if count == 0 {
+            return;
+        }
+        for base in pages {
+            if jobs.len() == count {
+                break;
+            }
+            if self.state.retry.contains_key(&base)
+                || self.running.contains(&base)
+                || warm.iter().any(|(p, _)| *p == base)
+                || staged.as_ref().is_some_and(|d| d.contains(base))
+            {
+                continue;
+            }
+            if !on_disk && cache.len() + warm.len() + self.running.len() + jobs.len() >= limit {
+                let Some(index) = cache
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (p, _))| *p < focus)
+                    .min_by_key(|(_, (p, _))| *p)
+                    .map(|(i, _)| i)
+                else {
+                    break;
+                };
+                cache.remove(index);
+            }
+            jobs.push(base);
+            if jobs.len() == count {
+                break;
+            }
+        }
+        drop(warm);
+        drop(cache);
+        drop(disk);
+        for base in jobs {
+            let owner = Arc::downgrade(current);
+            let media = media.clone();
+            let epoch = media.epoch();
+            if !scheduler::submit(move || {
+                // A scheduled job may not have started when promotion happens.
+                if media
+                    .prefetch
+                    .promoted
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return;
+                }
+                let result = media.fetch_page(base, Some(epoch));
+                let Some(owner) = owner.upgrade() else { return };
+                let mut slot = owner.prefetch.next.lock();
+                let Some(next) = slot.as_mut().filter(|n| n.matches(&media)) else {
+                    return;
+                };
+                if matches!(result, Err(super::RANGE)) {
+                    next.state.failed(base, Instant::now());
+                }
+                next.running.retain(|&p| p != base);
+            }) {
+                break;
+            }
+            self.running.push(base);
         }
     }
 }
@@ -212,19 +443,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adaptive_readers_reserve_playback_and_back_off_after_errors() {
+    fn near_skip_keeps_complete_lead_in_pages_without_crossing_marker() {
+        let mut window = Window {
+            focus: PAGE,
+            rate: PAGE as f64 / 4.,
+            until_skip: Some(15.),
+            updated: Instant::now(),
+        };
+        assert_eq!(window.end(16 * PAGE, 32 * PAGE), 4 * PAGE);
+        window.until_skip = Some(3.);
+        assert_eq!(window.end(16 * PAGE, 32 * PAGE), PAGE);
+    }
+
+    #[test]
+    fn readers_ramp_and_back_off_only_the_failed_page() {
         let mut state = State::default();
         let start = Instant::now();
         for (i, expected) in [1, 2, 4, 8, 15, 15].into_iter().enumerate() {
-            state.adjust(start + Duration::from_secs(i as u64), true);
+            state.adjust(start + Duration::from_secs(i as u64));
             assert_eq!(state.workers, expected);
         }
         let now = start + Duration::from_secs(6);
-        state.adjust(now, false);
-        assert_eq!(state.workers, 14);
-        state.failed(now);
-        assert_eq!(state.workers, 1);
-        assert!(state.cooldown.unwrap() > now);
+        state.adjust(now);
+        assert_eq!(state.workers, 15);
+        state.failed(PAGE, now);
+        assert_eq!(state.workers, 15);
+        assert!(state.retry[&PAGE] > now);
+        assert!(!state.retry.contains_key(&0));
+    }
+
+    #[test]
+    fn short_window_still_supports_parallel_fetches() {
+        let jobs = targets(0, 5 * PAGE, 60 * PAGE, 4, &[0], |p| p == 2 * PAGE);
+        assert_eq!(jobs, vec![PAGE, 3 * PAGE, 4 * PAGE]);
     }
 
     #[test]
@@ -232,6 +483,19 @@ mod tests {
         let jobs = targets(0, 15 * PAGE, 4 * PAGE, 3, &[0], |p| {
             (4 * PAGE..9 * PAGE).contains(&p)
         });
-        assert_eq!(jobs, vec![9 * PAGE, 12 * PAGE]);
+        assert_eq!(jobs, vec![PAGE, 9 * PAGE, 12 * PAGE]);
+    }
+
+    #[test]
+    fn first_two_connections_prioritize_earliest_gaps_and_stride_is_60s() {
+        let window = Window {
+            focus: 0,
+            rate: PAGE as f64 / 30.,
+            until_skip: None,
+            updated: Instant::now(),
+        };
+        assert_eq!(window.stride(), 2 * PAGE);
+        let jobs = targets(0, 12 * PAGE, 4 * PAGE, 3, &[], |_| false);
+        assert_eq!(jobs, vec![0, PAGE, 4 * PAGE]);
     }
 }

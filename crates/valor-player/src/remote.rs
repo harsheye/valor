@@ -41,6 +41,17 @@ pub(crate) struct Remote {
     audio: bool,
 }
 impl Remote {
+    pub fn pause_wait(&self, remaining: f64) -> f64 {
+        let wait = pause_wait_for_stalls(self.stalls, remaining);
+        // Allow a quick start after a ZIP seek. Keep the longer recovery
+        // threshold once the connection has actually stalled.
+        if self.stalls == 0 && self.zip_buffer.is_some_and(|(_, seconds)| seconds == 2) {
+            return 0.5;
+        }
+        // A marker can shrink the read window while mpv is already stalled.
+        self.zip_buffer.map_or(wait, |(_, seconds)| wait.min(seconds as f64 - 0.5))
+    }
+
     pub fn detach_disk(&mut self) {
         if let Some(cache) = self.disk.take() {
             if let Some(stats) = cache.transfer() {
@@ -127,7 +138,7 @@ impl Remote {
         // so slow connections buffer cleanly instead of oscillating into timeouts.
         if self.last_profile != Some(self.stalls) || (stalled && remaining > 0.0 && remaining < 16.0) {
             self.last_profile = Some(self.stalls);
-            let _ = m.set_property("cache-pause-wait", pause_wait_for_stalls(self.stalls, remaining));
+            let _ = m.set_property("cache-pause-wait", self.pause_wait(remaining));
         }
         Some(draining)
     }
@@ -271,6 +282,15 @@ fn cache_state<T>(m: &Mpv, read: impl FnOnce(&sys::mpv_node) -> Option<T>) -> Op
         let result = read(&node);
         sys::mpv_free_node_contents(&mut node);
         result
+    }
+}
+
+#[test]
+fn zip_recovery_fits_the_active_read_window() {
+    let mut remote = Remote { stalls: 2, ..Default::default() };
+    for (seconds, expected) in [(2, 1.5), (9, 8.5), (30, 15.)] {
+        remote.zip_buffer = Some((Default::default(), seconds));
+        assert_eq!(remote.pause_wait(100.), expected);
     }
 }
 

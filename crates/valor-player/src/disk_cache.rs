@@ -460,6 +460,7 @@ impl Drop for Store {
 
 pub(crate) struct PageCache {
     _guard: File,
+    staged: Option<Box<PageCache>>,
     dir: PathBuf,
     key: String,
     meta_path: PathBuf,
@@ -480,6 +481,8 @@ impl PageCache {
         let dir = root();
         let url_hash = blake3::hash(identity.as_bytes()).to_hex().to_string();
         let key = format!("{}-", blake3::hash(format!("{identity}\n{page_size}").as_bytes()).to_hex());
+        #[cfg(test)]
+        let dir = dir.with_extension(&url_hash);
         let meta = meta_path(&dir, &url_hash);
         let limits = Limits::from(config);
         let cache = Self::open_in(dir, meta, key, total_size, etag, page_size, limits).ok()?;
@@ -507,6 +510,7 @@ impl PageCache {
             .is_some_and(|m| m.key == key && m.size == total_size && m.ranges && m.etag == etag);
         let mut cache = Self {
             _guard: guard,
+            staged: None,
             dir,
             key,
             meta_path,
@@ -594,18 +598,124 @@ impl PageCache {
         self.heartbeat = Instant::now();
     }
 
+    // A second entry can share this directory lease. Only the active cache
+    // owns the budget and can evict pages from the staged entry.
+    pub fn read_staged(&mut self, base: u64) -> Option<Vec<u8>> {
+        self.staged.as_mut()?.read(base)
+    }
+
+    pub fn staged(&self) -> Option<&PageCache> {
+        self.staged.as_deref()
+    }
+
+    pub fn stage(&mut self, identity: &str, size: u64, etag: &str) -> bool {
+        let key = format!("{}-", blake3::hash(format!("{identity}\n{}", self.page_size).as_bytes()).to_hex());
+        if key == self.key { return false; }
+        if self.staged.as_ref().is_none_or(|s| s.key != key) {
+            self.cancel_stage();
+            let meta = meta_path(&self.dir, &blake3::hash(identity.as_bytes()).to_hex().to_string());
+            let manifest = Manifest {
+                key: key.clone(), size, ranges: true,
+                etag: etag.chars().filter(|c| !c.is_control()).collect(),
+                last_modified: String::new(),
+            };
+            let valid = Manifest::load(&meta).as_ref() == Some(&manifest);
+            let Ok(guard) = self._guard.try_clone() else { return false };
+            let mut staged = Box::new(Self {
+                _guard: guard, dir: self.dir.clone(),
+                key, meta_path: meta, page_size: self.page_size, total_size: size,
+                pages: BTreeMap::new(), older: Vec::new(), staged: None,
+                limits: self.limits, heartbeat: Instant::now(), discard_on_drop: false,
+            });
+            self.older.retain(|(path, bytes)| {
+                let Some(index) = path.file_stem().and_then(|s| s.to_str())
+                    .and_then(|s| s.strip_prefix(&staged.key))
+                    .and_then(|s| s.parse::<u64>().ok()) else { return true };
+                let base = index.saturating_mul(staged.page_size);
+                if valid && base < size && *bytes == staged.page_size.min(size - base) {
+                    staged.pages.insert(index, *bytes);
+                } else {
+                    let _ = fs::remove_file(path);
+                }
+                false
+            });
+            let _ = manifest.save(&staged.meta_path);
+            self.staged = Some(staged);
+        }
+        true
+    }
+
+    fn release_pages(&mut self, dest: &mut Vec<(PathBuf, u64)>) {
+        if !self.discard_on_drop && !self.limits.ttl.is_zero() {
+            for (index, bytes) in std::mem::take(&mut self.pages) {
+                dest.push((self.path(index), bytes));
+            }
+        }
+    }
+
+    pub fn cancel_stage(&mut self) {
+        if let Some(mut staged) = self.staged.take() {
+            staged.release_pages(&mut self.older);
+        }
+    }
+
+    pub fn promote(mut self, identity: &str) -> Option<Self> {
+        let mut staged = self.staged.take()?;
+        if staged.meta_path != meta_path(&self.dir, &blake3::hash(identity.as_bytes()).to_hex().to_string()) {
+            return None;
+        }
+        self.release_pages(&mut staged.older);
+        staged.older.append(&mut self.older);
+        Some(*staged)
+    }
+
+    pub fn spare_forward(&self, focus: u64) -> u64 {
+        let ahead: u64 = self.pages.range(focus / self.page_size..).map(|(_, n)| *n).sum();
+        let staged = self.staged.as_ref().map_or(0, |s| s.pages.values().sum::<u64>());
+        self.limits.ahead.saturating_sub(ahead + staged)
+    }
+
+    pub fn write_staged(&mut self, base: u64, data: &[u8], focus: u64) -> bool {
+        let bytes = data.len() as u64;
+        if self.staged.is_none() || bytes > self.spare_forward(focus) { return false; }
+        // Reclaim old files and excess history only. The current forward
+        // window and configured backward share remain available.
+        let budget = self.limits.slots as u64 * BLOCK;
+        let mut used = self.pages.values().sum::<u64>() + self.older.iter().map(|(_, n)| n).sum::<u64>()
+            + self.staged.as_ref().unwrap().pages.values().sum::<u64>() + bytes;
+        while used > budget {
+            if let Some((file, n)) = self.older.pop() {
+                let _ = fs::remove_file(file);
+                used -= n;
+            } else if let Some((&index, _)) = self.pages.first_key_value().filter(|(i, _)| **i * self.page_size < focus) {
+                let _ = fs::remove_file(self.path(index));
+                used -= self.pages.remove(&index).unwrap();
+            } else {
+                return false;
+            }
+        }
+        let staged = self.staged.as_mut().unwrap();
+        staged.write(base, data, 0);
+        staged.contains(base)
+    }
+
     pub fn set_config(&mut self, config: NetworkCache, focus: u64) {
+        self.cancel_stage();
         self.limits = Limits::from(config);
         self.trim(focus, 0);
     }
 
     fn trim(&mut self, focus: u64, incoming: u64) {
         let budget = self.limits.slots as u64 * BLOCK;
-        let mut used = incoming + self.pages.values().sum::<u64>()
+        let mut used = incoming + self.staged.as_ref().map_or(0, |s| s.pages.values().sum::<u64>()) + self.pages.values().sum::<u64>()
             + self.older.iter().map(|(_, n)| n).sum::<u64>();
         while used > budget {
             if let Some((path, bytes)) = self.older.pop() {
                 let _ = fs::remove_file(path);
+                used -= bytes;
+            } else if let Some(stage) = self.staged.as_mut().filter(|s| !s.pages.is_empty()) {
+                let (index, bytes) = stage.pages.pop_last().unwrap();
+                let _ = fs::remove_file(stage.path(index));
                 used -= bytes;
             } else if let Some(&victim) = self.pages.keys().max_by_key(|&&index| {
                 let pos = index * self.page_size;
@@ -622,6 +732,7 @@ impl PageCache {
 
     pub fn discard_on_drop(&mut self) {
         self.discard_on_drop = true;
+        if let Some(stage) = self.staged.as_mut() { stage.discard_on_drop = true; }
     }
 
     pub fn read(&mut self, base: u64) -> Option<Vec<u8>> {
@@ -1171,16 +1282,313 @@ pub(crate) fn media_agent() -> ureq::Agent {
         .into()
 }
 
-fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits, disk: bool) -> io::Result<()> {
+fn direct_runtime() -> Option<&'static tokio::runtime::Runtime> {
+    static RT: std::sync::OnceLock<Option<tokio::runtime::Runtime>> = std::sync::OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .thread_name("direct-http")
+            .enable_all()
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+fn direct_http_client() -> Option<reqwest::Client> {
+    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .ok()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(25))
+        .build()
+        .ok()
+}
+
+/// First two connections prioritize the earliest missing blocks closest to
+/// playback; additional connections stripe every 60s (or `stride_blocks`).
+fn direct_targets(
+    start_block: u64,
+    end_block: u64,
+    stride_blocks: u64,
+    count: usize,
+    running: &std::collections::HashSet<u64>,
+    mut cached: impl FnMut(u64) -> bool,
+) -> Vec<u64> {
+    let mut result = Vec::new();
+    let stride = stride_blocks.max(1);
+    let mut priority_running = 0usize;
+    let mut b = start_block;
+    while b < end_block && result.len() < count {
+        if cached(b) {
+            b += 1;
+            continue;
+        }
+        if running.contains(&b) {
+            priority_running += 1;
+        } else if priority_running + result.len() < 2 {
+            result.push(b);
+        } else {
+            break;
+        }
+        if priority_running + result.len() >= 2 {
+            break;
+        }
+        b += 1;
+    }
+    let mut stripe = start_block;
+    while stripe < end_block && result.len() < count {
+        let limit = stripe.saturating_add(stride).min(end_block);
+        if !(stripe..limit).any(|x| running.contains(&x) || result.contains(&x)) {
+            let mut b = stripe;
+            while b < limit && cached(b) {
+                b += 1;
+            }
+            if b < limit {
+                result.push(b);
+            }
+        }
+        stripe = limit;
+    }
+    let mut b = start_block;
+    while result.len() < count && b < end_block {
+        if !running.contains(&b) && !result.contains(&b) && !cached(b) {
+            result.push(b);
+        }
+        b += 1;
+    }
+    result
+}
+
+const DIRECT_CONNECTIONS: usize = 16;
+const BOUNDED_RANGE_CHUNK: u64 = 8 * 1024 * 1024;
+
+struct DirectPool {
+    client: reqwest::Client,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    token: tokio_util::sync::CancellationToken,
+    running: Arc<parking_lot::Mutex<std::collections::HashSet<u64>>>,
+    retry: Arc<parking_lot::Mutex<std::collections::BTreeMap<u64, Instant>>>,
+    workers: usize,
+    sample: Option<Instant>,
+    last_focus_block: Option<u64>,
+}
+
+impl DirectPool {
+    fn new() -> Option<Self> {
+        Some(Self {
+            client: direct_http_client()?,
+            epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            token: tokio_util::sync::CancellationToken::new(),
+            running: Default::default(),
+            retry: Default::default(),
+            workers: 2,
+            sample: None,
+            last_focus_block: None,
+        })
+    }
+
+    fn cancel_all(&mut self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.token.cancel();
+        self.token = tokio_util::sync::CancellationToken::new();
+        self.running.lock().clear();
+        self.retry.lock().clear();
+        self.last_focus_block = None;
+    }
+
+    fn adjust(&mut self, now: Instant) {
+        self.workers = self.workers.max(2);
+        if now.duration_since(*self.sample.get_or_insert(now)) >= Duration::from_secs(1) {
+            self.sample = Some(now);
+            self.workers = (self.workers * 2).min(DIRECT_CONNECTIONS - 1);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn schedule(
+        &mut self,
+        shared: &Arc<Shared>,
+        source: &str,
+        validator: &str,
+        size: u64,
+        offset: u64,
+        ahead: u64,
+        primary_block: u64,
+    ) {
+        let Some(rt) = direct_runtime() else { return };
+        let focus_block = offset / BLOCK;
+        if self
+            .last_focus_block
+            .is_some_and(|last| last.abs_diff(focus_block) > 2)
+        {
+            self.cancel_all();
+        }
+        self.last_focus_block = Some(focus_block);
+        let now = Instant::now();
+        self.retry.lock().retain(|_, until| *until > now);
+        self.adjust(now);
+        let active = self.running.lock().len();
+        let avail = self.workers.saturating_sub(active);
+        if avail == 0 {
+            return;
+        }
+        let end_block = offset.saturating_add(ahead).min(size).div_ceil(BLOCK);
+        // Approximate 60s stride using observed transfer rate when available.
+        let bps = shared.meter.stats().bytes_per_second;
+        let stride_blocks = if bps > 0 {
+            (bps.saturating_mul(60) / BLOCK).max(1)
+        } else {
+            4
+        };
+        let mut running = self.running.lock();
+        let retry = self.retry.lock();
+        let blocks = {
+            let s = shared.state.lock();
+            let Some(store) = s.store.as_ref() else {
+                return;
+            };
+            direct_targets(focus_block, end_block, stride_blocks, avail, &running, |b| {
+                b == primary_block
+                    || retry.contains_key(&b)
+                    || store.sizes.get(&b).copied().unwrap_or(0)
+                        >= BLOCK.min(size.saturating_sub(b * BLOCK))
+            })
+        };
+        drop(retry);
+        let epoch_val = self.epoch.load(Ordering::Acquire);
+        for b in blocks {
+            let block_start = b * BLOCK;
+            let block_len = BLOCK.min(size.saturating_sub(block_start));
+            if block_len == 0 {
+                continue;
+            }
+            running.insert(b);
+            let client = self.client.clone();
+            let url = source.to_owned();
+            let validator = validator.to_owned();
+            let shared = shared.clone();
+            let epoch = self.epoch.clone();
+            let stop = self.token.clone();
+            let running_ref = self.running.clone();
+            let retry_ref = self.retry.clone();
+            rt.spawn(async move {
+                let res = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => Err(io::ErrorKind::Interrupted),
+                    r = fetch_direct_block(&client, &url, &validator, block_start, block_len, size, &shared, &epoch, epoch_val) => r,
+                };
+                if epoch.load(Ordering::Acquire) == epoch_val {
+                    running_ref.lock().remove(&b);
+                    if res.is_err() {
+                        retry_ref.lock().insert(b, Instant::now() + Duration::from_secs(5));
+                    }
+                }
+            });
+        }
+    }
+}
+
+impl Drop for DirectPool {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_direct_block(
+    client: &reqwest::Client,
+    url: &str,
+    validator: &str,
+    start: u64,
+    len: u64,
+    size: u64,
+    shared: &Arc<Shared>,
+    epoch: &Arc<std::sync::atomic::AtomicU64>,
+    epoch_val: u64,
+) -> Result<(), io::ErrorKind> {
+    let end = start + len - 1;
+    let range = format!("bytes={start}-{end}");
+    let mut attempt = 0u32;
+    let mut response = loop {
+        let mut req = client
+            .get(url)
+            .header("Accept-Encoding", "identity")
+            .header("Range", &range);
+        if !validator.is_empty() {
+            req = req.header("If-Match", validator);
+        }
+        match tokio::time::timeout(Duration::from_secs(15), req.send()).await {
+            Ok(Ok(r)) if r.status().as_u16() == 206 => break r,
+            Ok(Ok(r)) if r.status().as_u16() == 403 && attempt < 2 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+            }
+            _ => return Err(io::ErrorKind::ConnectionAborted),
+        }
+    };
+    let ok_range = response
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| parse_content_range_size(v, start))
+        == Some(size);
+    if !ok_range {
+        return Err(io::ErrorKind::InvalidData);
+    }
+    let mut data = Vec::with_capacity(len as usize);
+    while data.len() < len as usize {
+        if shared.stopped.load(Ordering::Acquire) || epoch.load(Ordering::Acquire) != epoch_val {
+            return Err(io::ErrorKind::Interrupted);
+        }
+        let chunk = response
+            .chunk()
+            .await
+            .map_err(|_| io::ErrorKind::ConnectionReset)?
+            .ok_or(io::ErrorKind::UnexpectedEof)?;
+        let need = len as usize - data.len();
+        let take = chunk.len().min(need);
+        shared.meter.record(take);
+        data.extend_from_slice(&chunk[..take]);
+    }
+    if shared.stopped.load(Ordering::Acquire) || epoch.load(Ordering::Acquire) != epoch_val {
+        return Err(io::ErrorKind::Interrupted);
+    }
+    let mut s = shared.state.lock();
+    let offset = s.offset;
+    let Some(store) = s.store.as_mut() else {
+        return Err(io::ErrorKind::Interrupted);
+    };
+    let block = start / BLOCK;
+    let existing = store.sizes.get(&block).copied().unwrap_or(0);
+    if existing < len {
+        let _ = store.append_near(start + existing, &data[existing as usize..], Some(offset / BLOCK));
+        shared.wake.notify_all();
+    }
+    Ok(())
+}
+
+fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Limits, disk: bool) -> io::Result<()> {
     use ureq::ResponseExt;
     let agent = media_agent();
     let mut source = url.to_owned();
+    let mut bounded_ranges = false;
     let mut open = |at: u64, startup: bool| {
-        let request = |target: &str| {
+        let request = |target: &str, end: Option<u64>| {
+            let range = match end {
+                Some(e) => format!("bytes={at}-{e}"),
+                None => format!("bytes={at}-"),
+            };
             agent.get(target)
                 .config().save_redirect_history(true).build()
                 .header("Accept-Encoding", "identity")
-                .header("Range", format!("bytes={at}-"))
+                .header("Range", range)
                 .call()
         };
         let reject = |code| {
@@ -1192,12 +1600,29 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
         };
         // Keep the same local socket open while a cold origin becomes ready.
         // Retry at the requested byte, including partially cached resumes.
+        // Some CDN/Drive workers return 403 (downloadQuotaExceeded) on
+        // open-ended ranges while serving bounded byte ranges normally.
         let started = Instant::now();
         let mut delays = [400, 800, 1600, 3000, 4000].into_iter();
+        let mut forbidden_retries = 0u32;
         let mut response = loop {
-            match request(&source) {
+            let req_end = bounded_ranges.then(|| at.saturating_add(BOUNDED_RANGE_CHUNK - 1));
+            match request(&source, req_end) {
                 Ok(r) => break r,
-                Err(ureq::Error::StatusCode(401 | 403)) => return Err(reject("VAL-102")),
+                Err(ureq::Error::StatusCode(401)) => return Err(reject("VAL-102")),
+                Err(ureq::Error::StatusCode(403)) if forbidden_retries < 3 => {
+                    forbidden_retries += 1;
+                    bounded_ranges = true;
+                    let deadline = Instant::now() + Duration::from_millis(250 * u64::from(forbidden_retries));
+                    let mut state = shared.state.lock();
+                    while Instant::now() < deadline {
+                        if shared.stopped.load(Ordering::Acquire) {
+                            return Err(io::ErrorKind::Interrupted.into());
+                        }
+                        shared.wake.wait_until(&mut state, deadline);
+                    }
+                }
+                Err(ureq::Error::StatusCode(403)) => return Err(reject("VAL-102")),
                 Err(ureq::Error::StatusCode(404 | 410)) => return Err(reject("VAL-104")),
                 Err(ureq::Error::StatusCode(429)) => return Err(reject("VAL-115")),
                 Err(ureq::Error::StatusCode(400..=407 | 409..=499)) =>
@@ -1220,7 +1645,7 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
         };
         if matches!(media_type(&response).as_str(), "text/html" | "application/xhtml+xml") {
             let history = response.get_redirect_history().unwrap_or_default();
-            (source, response) = resolve_page(history, request).map_err(reject)?;
+            (source, response) = resolve_page(history, |target| request(target, None)).map_err(reject)?;
             // Retain the selected URL if the disk store cannot open or length is unknown.
             shared.state.lock().redirect = Some(source.clone());
         }
@@ -1358,6 +1783,8 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
     let mut failures: u32 = 0;
     let mut retry_at: Option<Instant> = None;
     let mut last_offset = u64::MAX;
+    let pool_source = shared.state.lock().redirect.clone().unwrap_or_else(|| url.to_owned());
+    let mut pool = if ranges { DirectPool::new() } else { None };
     let mut reader = response.body_mut().as_reader();
     while !shared.stopped.load(Ordering::Acquire) {
         let mut s = shared.state.lock();
@@ -1405,6 +1832,11 @@ fn download(shared: &Shared, url: &str, dir: &Path, meta: &Path, limits: Limits,
         };
         let cached = store.next_gap(write_at);
         drop(s);
+        if ranges {
+            if let Some(p) = pool.as_mut() {
+                p.schedule(shared, &pool_source, &validator, size, offset, ahead, write_at / BLOCK);
+            }
+        }
         if !connected || at != write_at {
             match open(write_at, false) {
                 Ok(resp) => {
@@ -1531,6 +1963,17 @@ mod tests {
         assert_eq!(pgs_bottom_margin(&packet), Some(1222));
         packet[29] = 0;
         assert_eq!(pgs_bottom_margin(&packet), None);
+    }
+
+    #[test]
+    fn direct_targets_prioritize_first_two_blocks_and_stripe() {
+        let running = std::collections::HashSet::new();
+        let jobs = direct_targets(0, 12, 4, 3, &running, |_| false);
+        assert_eq!(jobs, vec![0, 1, 4]);
+        let mut busy = std::collections::HashSet::new();
+        busy.insert(0);
+        let next = direct_targets(0, 12, 4, 2, &busy, |_| false);
+        assert_eq!(next, vec![1, 4]);
     }
 
     #[test]
@@ -1675,6 +2118,31 @@ mod tests {
         assert_eq!(session.cached_span_at(80., 65.), Some((60., 70.)));
         assert_eq!(session.cached_span_at(80., 50.), None);
         drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn zip_staged_pages_yield_to_playback_and_share_one_lease() {
+        let dir = test_dir();
+        let page = BLOCK / 2;
+        let limits = Limits { slots: 1, ahead: page, ..limits(1) };
+        let mut cache = PageCache::open_in(dir.clone(), meta_path(&dir, "now"),
+            "now-".into(), 4 * page, "v1", page, limits).unwrap();
+        let data = vec![1; page as usize];
+        cache.write(0, &data, page);
+        assert!(cache.stage("later", 4 * page, "v2"));
+        assert!(cache.write_staged(0, &data, page));
+        assert!(!cache.write_staged(page, &data, page));
+        assert_eq!(blocks(&dir).unwrap().len(), 2);
+        cache.write(page, &data, page);
+        assert!(!cache.staged().unwrap().contains(0));
+        assert!(cache.contains(0) && cache.contains(page));
+        assert!(cache.write_staged(page, &data, 2 * page));
+        let mut next = cache.promote("later").unwrap();
+        assert!(expire(&dir, limits).is_err());
+        assert_eq!(next.read(page), Some(data));
+        assert_eq!(blocks(&dir).unwrap().len(), 2);
+        drop(next);
         fs::remove_dir_all(dir).unwrap();
     }
 

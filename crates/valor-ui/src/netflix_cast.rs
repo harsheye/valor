@@ -542,19 +542,10 @@ fn select<T: PartialEq + Clone>(
             .font(font_outfit_medium(12.))
             .color(t.text_secondary),
     );
-    ui.spacing_mut().interact_size.y = 30.;
-    ui.visuals_mut().widgets.inactive.weak_bg_fill = t.card_fill;
-    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1., t.card_border);
-    ui.visuals_mut().selection.bg_fill = t.soft_accent;
-    ui.visuals_mut().override_text_color = Some(t.text_primary);
-    egui::ComboBox::from_id_salt(name)
-        .selected_text(RichText::new(text).font(font_outfit_medium(13.)))
-        .width(ui.available_width())
-        .show_ui(ui, |ui| {
-            for (k, label) in items {
-                ui.selectable_value(value, k.clone(), *label);
-            }
-        });
+    let labels: Vec<_> = items.iter().map(|item| item.1).collect();
+    if let Some(idx) = crate::cnx_kit::cnx_select(ui, ui.make_persistent_id(name), ui.available_width(), 34., text, &labels, false) {
+        value.clone_from(&items[idx].0);
+    }
 }
 
 fn setting_switch(ui: &mut Ui, name: &str, on: &mut bool, t: &ShellTokens) {

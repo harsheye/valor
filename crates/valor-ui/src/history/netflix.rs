@@ -107,14 +107,14 @@ fn text_w(ui: &Ui, t: &str, font: &egui::FontId) -> f32 {
 
 pub(super) fn history_menu<'a>(button: &'a egui::Response) -> egui::Popup<'a> {
     egui::Popup::menu(button).frame(egui::Frame::popup(&button.ctx.global_style())
-        .fill(Color32::from_rgb(31, 26, 32)).stroke(Stroke::new(1., Color32::from_rgb(70, 53, 62)))
-        .corner_radius(11).inner_margin(5))
+        .fill(Color32::from_gray(37)).stroke(Stroke::new(1., Color32::from_gray(58)))
+        .corner_radius(5).inner_margin(3))
 }
 
 pub(super) fn menu_item(ui: &mut Ui, icon: &'static str, label: &str, selected: bool) -> bool {
-    let color = if icon == "trash" || selected { Color32::from_rgb(255, 131, 145) } else { TEXT };
+    let color = if icon == "trash" { Color32::from_rgb(255, 131, 145) } else { TEXT };
     crate::ui_kit::menu_action(ui, if selected { "check" } else { icon }, label, color,
-        Color32::from_rgb(56, 43, 51), selected.then_some(ACCENT_SURFACE))
+        Color32::from_gray(58), selected.then_some(Color32::from_gray(46)))
 }
 
 fn filter_choices<T: Copy + PartialEq>(ui: &mut Ui, title: &str, options: &[(&str, T)], selected: &mut T) {

@@ -9,6 +9,8 @@ pub enum WakeMode {
 
 #[derive(Debug)]
 pub struct PowerWakeLock {
+    #[cfg(target_os = "macos")]
+    assertions: [u32; 2],
     current_mode: WakeMode,
     last_refresh: Instant,
     #[cfg(windows)]
@@ -24,6 +26,8 @@ impl Default for PowerWakeLock {
 impl PowerWakeLock {
     pub fn new() -> Self {
         Self {
+            #[cfg(target_os = "macos")]
+            assertions: [0; 2],
             current_mode: WakeMode::None,
             last_refresh: Instant::now(),
             #[cfg(windows)]
@@ -92,22 +96,31 @@ impl PowerWakeLock {
             SetThreadExecutionState(flags);
         }
 
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
         {
-            apply_unix_power(mode);
+            let required = [mode != WakeMode::None, mode == WakeMode::DisplayAndSystem];
+            for (index, id) in self.assertions.iter_mut().enumerate() {
+                if required[index] && *id == 0 {
+                    // IOKit keeps each assertion active until released or process exit.
+                    *id = unsafe { valor_assert_awake(index == 1) };
+                    if *id == 0 {
+                        tracing::warn!("Could not acquire macOS playback assertion {index}");
+                    }
+                } else if !required[index] && *id != 0 {
+                    unsafe { IOPMAssertionRelease(*id) };
+                    *id = 0;
+                }
+            }
         }
         self.current_mode = mode;
     }
 }
 
-/// macOS: IOPMAssertion (via `caffeinate`-equivalent FFI is overkill; the
-/// portable, dependency-free route is spawning nothing and instead relying
-/// on mpv's own screensaver inhibitor — service.rs sets
-/// `stop-screensaver=yes`). What we CAN do cheaply and correctly here is
-/// nothing harmful: track mode only. Linux: same (mpv inhibits idle).
-/// Kept as a named fn so a future IOKit/sd-bus backend slots in cleanly.
-#[cfg(not(windows))]
-fn apply_unix_power(_mode: WakeMode) {}
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn valor_assert_awake(display: bool) -> u32;
+    fn IOPMAssertionRelease(id: u32) -> i32;
+}
 
 impl Drop for PowerWakeLock {
     fn drop(&mut self) {
@@ -171,10 +184,19 @@ mod tests {
         lock.update(true, true);
         assert_eq!(lock.mode(), WakeMode::DisplayAndSystem);
 
+        #[cfg(target_os = "macos")]
+        {
+            assert!(lock.assertions.iter().all(|id| *id != 0));
+            let ids = lock.assertions;
+            lock.update(true, false);
+            assert_eq!(lock.assertions, [ids[0], 0]);
+        }
         lock.update(true, false);
         assert_eq!(lock.mode(), WakeMode::SystemOnly);
 
         lock.update(false, false);
+        #[cfg(target_os = "macos")]
+        assert_eq!(lock.assertions, [0, 0]);
         assert_eq!(lock.mode(), WakeMode::None);
     }
 }

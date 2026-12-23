@@ -121,6 +121,11 @@ impl ValorShellApp {
             self.torrent_ui
                 .saved_sources
                 .insert(r.fingerprint.clone(), col.source.clone());
+            if self.torrent_ui.remember {
+                self.state.saved_torrent_links.insert(r.fingerprint.clone(), col.source.clone());
+            } else {
+                self.state.saved_torrent_links.remove(&r.fingerprint);
+            }
             self.state.all_remote_items.push(r);
         }
         let rows: Vec<Item> = self
@@ -144,15 +149,7 @@ impl ValorShellApp {
                 r
             })
             .collect();
-        if self.torrent_ui.remember {
-            self.state.saved_torrent_links = self.torrent_ui.saved_sources.clone();
-        }
-        let saved = if self.torrent_ui.remember {
-            self.torrent_ui.saved_sources.clone()
-        } else {
-            HashMap::new()
-        };
-        if let Ok(json) = serde_json::to_string(&(rows, saved)) {
+        if let Ok(json) = serde_json::to_string(&(rows, &self.state.saved_torrent_links)) {
             let _ = self.db.set_kv(TORRENT_CATALOG_KV, &json);
         }
         self.state.bump_data_revision();
@@ -170,6 +167,7 @@ impl ValorShellApp {
             .unwrap_or_else(|| "Torrent stream".to_string());
         self.player_error = None;
         self.resolving_magnet = Some(title.clone());
+        self.torrent_ui.pending_resume = None;
         self.torrent_ui.remember = true;
         self.torrent_ui.picker_open = false;
         self.torrent_ui.search.clear();
@@ -188,7 +186,7 @@ impl ValorShellApp {
     }
 
     pub(super) fn torrent_part_label(&self, url: &str) -> Option<String> {
-        let (hash, file_id, _) = valor_cast::parse_proxy_route(url)?;
+        let (hash, file_id, _) = valor_cast::torrent::parse_stream_url(url)?;
         let col = self.torrent_ui.collection.as_ref()?;
         if col.info_hash != hash {
             return None;
@@ -211,7 +209,7 @@ impl ValorShellApp {
         else {
             return false;
         };
-        let Some((hash, file_id, _)) = valor_cast::parse_proxy_route(url) else {
+        let Some((hash, file_id, _)) = valor_cast::torrent::parse_stream_url(url) else {
             return false;
         };
         let fp = format!("torrent-{hash}-{file_id}");
@@ -230,13 +228,15 @@ impl ValorShellApp {
             .clone()
             .filter(|c| c.info_hash == hash)
         {
+            self.torrent_ui.remember = self.state.saved_torrent_links.contains_key(&fp);
             self.start_torrent_entry(&col, file_id, seconds);
             return true;
         }
         // Slow path: re-resolve saved magnet/.torrent source in the background and auto-resume.
         if let Some(saved_src) = self.torrent_ui.saved_sources.get(&fp).cloned() {
-            self.torrent_ui.pending_resume = Some((fp, seconds));
             self.open_torrent_source(&saved_src);
+            self.torrent_ui.remember = self.state.saved_torrent_links.contains_key(&fp);
+            self.torrent_ui.pending_resume = Some((fp, seconds));
             return true;
         }
         self.opening_media = None;
@@ -244,12 +244,13 @@ impl ValorShellApp {
         true
     }
 
-    fn start_torrent_entry(&mut self, col: &TorrentCollection, file_id: usize, start_secs: f64) {
-        let playable: Vec<&TorrentEntry> = col.playable_entries();
-        let Some(start_index) = playable.iter().position(|e| e.file_id == file_id) else {
-            return;
-        };
-        let selected = playable[start_index];
+    // ItemChanged also fires for queue advances and retries that bypass the picker.
+    pub(super) fn focus_torrent_item(&mut self, path: &std::path::Path) {
+        self.torrent_ui.pending_subs = None;
+        let Some(url) = path.to_str() else { return };
+        let Some(col) = self.torrent_ui.collection.as_ref() else { return };
+        let Some(selected) = col.entries.iter().find(|e| e.stream_url == url && e.kind.is_playable())
+            else { return };
         let focus_ids = col.focus_ids_for(selected.file_id);
         let streamer = Arc::clone(&self.torrent);
         let hash = col.info_hash.clone();
@@ -268,6 +269,14 @@ impl ValorShellApp {
             Some((selected.stream_url.clone(), sub_urls))
         };
 
+    }
+
+    fn start_torrent_entry(&mut self, col: &TorrentCollection, file_id: usize, start_secs: f64) {
+        let playable: Vec<&TorrentEntry> = col.playable_entries();
+        let Some(start_index) = playable.iter().position(|e| e.file_id == file_id) else {
+            return;
+        };
+        let selected = playable[start_index];
         let paths: Vec<PathBuf> = playable.iter().map(|e| PathBuf::from(&e.stream_url)).collect();
         let title = valor_player::clean_remote_media_title(&selected.file_name);
         let fp = format!("torrent-{}-{}", col.info_hash, selected.file_id);
@@ -306,7 +315,6 @@ impl ValorShellApp {
                     self.resolving_magnet = None;
                     let resume = self.torrent_ui.pending_resume.take();
                     self.torrent_ui.collection = Some(col.clone());
-                    self.persist_torrent_catalog(&col);
                     let quota_gb = self.state.settings.network_cache.torrent_cache_gb;
                     if quota_gb > 0 {
                         let streamer = Arc::clone(&self.torrent);
@@ -317,23 +325,23 @@ impl ValorShellApp {
                     self.state.torrent_cache_bytes = self.torrent.cache_size_bytes();
 
                     if let Some((fp, secs)) = resume {
-                        let target_id = fp
-                            .rsplit('-')
-                            .next()
-                            .and_then(|s| s.parse::<usize>().ok());
-                        if let Some(fid) = target_id
-                            .filter(|id| col.entries.iter().any(|e| e.file_id == *id))
+                        if let Some(entry) = col.playable_entries().into_iter()
+                            .find(|e| format!("torrent-{}-{}", col.info_hash, e.file_id) == fp)
                         {
-                            self.start_torrent_entry(&col, fid, secs);
+                            self.start_torrent_entry(&col, entry.file_id, secs);
                             return;
                         }
+                        self.opening_media = None;
+                        self.player_error = Some("The saved file was not found in this torrent.".into());
+                        return;
                     }
 
                     let playable = col.playable_entries();
                     if playable.len() == 1 && col.archives.is_empty() {
                         let only_id = playable[0].file_id;
                         self.start_torrent_entry(&col, only_id, 0.0);
-                    } else if playable.is_empty() && col.archives.len() == 1 {
+                    } else if playable.is_empty() && col.archives.len() == 1
+                        && col.archives[0].kind == TorrentEntryKind::ZipArchive {
                         // Single nested ZIP inside torrent: open straight through remote_zip!
                         let zip_url = col.archives[0].stream_url.clone();
                         let fid = col.archives[0].file_id;
@@ -812,6 +820,12 @@ mod tests {
         let aitem = torrent_item(&col, &audio, audio.stream_url.clone());
         assert_eq!(aitem.kind, "music");
         assert_eq!(aitem.fingerprint, "torrent-deadbeef-5");
+    }
+
+    #[test]
+    fn signed_torrent_url_stays_on_the_torrent_path() {
+        let link = clipboard::pasted_link("https://example.org/show.torrent?ticket=abc").unwrap();
+        assert_eq!(valor_cast::classify_source(&link), valor_cast::PlaySourceKind::TorrentFile);
     }
 
     #[test]

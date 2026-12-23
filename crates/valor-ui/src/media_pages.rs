@@ -1922,7 +1922,7 @@ fn render_series_grid(
                             if row_resp.clicked() {
                                 state.selected_series = Some(item.series_key.clone());
                             }
-                            if let Some(ep) = item.next_episode_item.as_ref().or_else(|| item.episodes.first()) {
+                            if let Some(ep) = item.next_episode_item.as_ref() {
                                 attach_media_context_menu(
                                     &row_resp,
                                     &ep.file_path,
@@ -1978,7 +1978,7 @@ fn render_series_grid(
                             }
                             if let Some(ep) = item.next_episode_item.as_ref().or_else(|| item.episodes.first()) {
                                 if state.settings.skin_id.eq_ignore_ascii_case("netflix"){
-                                    attach_media_context_menu(&response,&ep.file_path,&ep.fingerprint,&mut state.selected_media_info,_action);
+                                    if !ep.is_missing { attach_media_context_menu(&response,&ep.file_path,&ep.fingerprint,&mut state.selected_media_info,_action); }
                                     if crate::showcase::resume(ui,state,textures,ep,Some(&item.series_key),&item.title,rect,&response,positions.get(&ep.fingerprint).filter(|p| !p.completed).map_or(0., |p| p.position_secs),ep.duration,_action){
                                         state.selected_series=Some(item.series_key.clone());
                                         state.selected_series_season=None;
@@ -3950,13 +3950,17 @@ fn render_series_detail_page(
             let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
             let key = egui::Id::new(("episode_layout", netflix));
             let mut tiles = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(netflix);
-            ui.horizontal_wrapped(|ui| {
+            let series_back = |ui: &mut Ui, state: &mut ShellState| {
                 if detail_back(ui, "← All series") {
                     state.selected_series = None;
                     state.selected_series_season = None;
                 }
-            });
-            ui.add_space(12.);
+                ui.add_space(14.);
+            };
+            // On narrow screens the poster stacks above the title. Keep Back in reach.
+            if stack_hero {
+                series_back(ui, state);
+            }
             let wide = next_ep_air.is_some() && avail_w >= 970.;
             let next_width = if wide {
                 (avail_w * 0.22).clamp(200., metrics::NEXT_EP_CARD_WIDTH)
@@ -4015,6 +4019,9 @@ fn render_series_detail_page(
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(middle_w);
+                        if !stack_hero {
+                            series_back(ui, state);
+                        }
                         let title = tmdb_info.as_ref().map(|i| i.name.as_str())
                             .filter(|name| !name.is_empty()).unwrap_or(&item.title);
                         if let Some(logo) = tmdb_info.as_ref().and_then(|i| i.logo_path.as_ref())
@@ -4130,10 +4137,17 @@ fn render_series_detail_page(
                                     action = ShellAction::PlayMediaFromMiniBar { path:ep.file_path.clone().into(), start_secs:start, audio_only:false };
                                 }
                             }
-                            if !item.episodes.is_empty()
+                            if let Some(link) = item.episodes.iter().find(|ep| !ep.is_missing && crate::view_models::needs_episode_mapping(ep)) {
+                                if ActionButton::primary(ui.scope_id().with("map_episode"), None, "Map episode").show(ui).clicked() {
+                                    action = ShellAction::MapEpisode(link.fingerprint.clone());
+                                }
+                            } else if play_target.is_none() && netflix {
+                                ui.weak("Unavailable");
+                            }
+                            if play_target.is_some()
                                 && crate::icons::round_action(ui, "queue", "Queue all", false, colors::TEXT).clicked()
                             {
-                                let mut eps = item.episodes.clone();
+                                let mut eps: Vec<_> = item.episodes.iter().filter(|e| !e.is_missing && !e.file_path.trim().is_empty() && !crate::view_models::needs_episode_mapping(e)).cloned().collect();
                                 eps.sort_by_key(|e| (e.season_number.unwrap_or(0), e.episode_number.unwrap_or(0)));
                                 action = ShellAction::EnqueueMedia(
                                     eps.into_iter()
@@ -4273,6 +4287,7 @@ fn render_series_detail_page(
             let mut local_by_se: HashMap<(u32, u32), MediaItem> = HashMap::new();
             let mut seasons_present: Vec<u32> = Vec::new();
             for ep in &item.episodes {
+                if crate::view_models::needs_episode_mapping(ep) { continue; }
                 let parsed = parse_sxxexx_from_filename(&ep.file_path);
                 let s_num = ep
                     .season_number
@@ -4285,7 +4300,11 @@ fn render_series_detail_page(
                 if !seasons_present.contains(&s_num) {
                     seasons_present.push(s_num);
                 }
-                local_by_se.entry((s_num, e_num)).or_insert_with(|| ep.clone());
+                let slot = local_by_se.entry((s_num, e_num)).or_insert_with(|| ep.clone());
+                if slot.file_path.trim().is_empty() { slot.is_missing = true; }
+                if slot.is_missing && !ep.is_missing && !ep.file_path.trim().is_empty() {
+                    *slot = ep.clone();
+                }
             }
             if let Some(ref info) = tmdb_info {
                 for &s_num in info.season_episode_counts.keys() {
@@ -4320,26 +4339,15 @@ fn render_series_detail_page(
                 ui.spacing_mut().item_spacing.x = 4.;
                 let label = season_label(active_season);
                 let multi = seasons_present.len() > 1;
-                let text = ui.painter().layout_no_wrap(label.clone(), FontId::proportional(17.), colors::TEXT);
-                let (r,response) = ui.allocate_exact_size(Vec2::new(text.size().x + if multi { 24. } else { 0. },34.),
-                    if multi {Sense::click()} else {Sense::hover()});
-                ui.painter().galley(r.left_center()-Vec2::new(0.,text.size().y/2.),text,colors::TEXT);
                 if multi {
-                    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button,true,&label));
-                    crate::icons::paint_asset(ui.painter(),Rect::from_center_size(r.right_center()-Vec2::new(8.,0.),Vec2::splat(16.)),"caret-down",colors::TEXT);
-                    egui::Popup::menu(&response).show(|ui| {
-                        ui.set_min_width(144.);
-                        egui::ScrollArea::vertical().max_height(260.).show(ui,|ui| {
-                            for &n in &seasons_present {
-                                if ui.selectable_label(n==active_season,season_label(n)).clicked() {
-                                    state.selected_series_season=Some(n);
-                                    state.tmdb_attempted_at.remove(&item.series_key);
-                                    ui.close();
-                                }
-                            }
-                        });
-                    });
+                    let labels: Vec<_> = seasons_present.iter().copied().map(season_label).collect();
+                    let choices: Vec<_> = labels.iter().map(String::as_str).collect();
+                    if let Some(i) = crate::cnx_kit::cnx_select(ui, ui.make_persistent_id("series_season"), 150., 34., &label, &choices, false) {
+                        state.selected_series_season=Some(seasons_present[i]);
+                        state.tmdb_attempted_at.remove(&item.series_key);
+                    }
+                } else {
+                    ui.label(RichText::new(label).size(17.).color(colors::TEXT));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                     for (mode,icon,label) in [(true,"view-grid","Tiles"),(false,"view-list","List")] {
@@ -4368,7 +4376,7 @@ fn render_series_detail_page(
                 .map(|&(_, e)| e)
                 .max()
                 .unwrap_or(0);
-            let max_ep = tmdb_season_cnt.max(local_max_ep).max(1);
+            let max_ep = tmdb_season_cnt.max(local_max_ep);
             if tiles {
                 let cols = (((ui.available_width()+14.)/234.).floor() as usize).max(1);
                 let width = ((ui.available_width()+14.)/cols as f32-14.).min(380.);
@@ -4385,10 +4393,11 @@ fn render_series_detail_page(
                         let future = ep.is_none() && detail.is_some_and(|d| is_air_date_future(&d.air_date));
                         ui.vertical(|ui| {
                             ui.set_width(width);
-                            let sense = if future { Sense::hover() } else { Sense::click() };
+                            let disabled = future || (netflix && ep.is_none());
+                            let sense = if disabled { Sense::hover() } else { Sense::click() };
                             let (surface,resp) = ui.allocate_exact_size(Vec2::new(width,width*0.5625+58.),sense);
                             let r = Rect::from_min_size(surface.min, Vec2::new(width,width*0.5625));
-                            if !future && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
+                            if !disabled && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
                             ui.painter().rect_filled(surface,12,ui.visuals().faint_bg_color);
                             ui.painter().rect_filled(r,12,colors::BTN);
                                 if ui.is_rect_visible(r) {
@@ -4397,16 +4406,22 @@ fn render_series_detail_page(
                                     if let Some(t)=path.as_ref().and_then(|p|textures.get_or_request(ui.ctx(),&p.to_string_lossy(),Some(p))) {
                                         if resp.clicked() { crate::motion::origin(ui.ctx(), r, Some(t)); }
                                         paint_cover_image(ui,t,crate::motion::reveal(ui,r),CornerRadius::same(12));
-                                    } else {
+                                    } else if !disabled {
                                         ui.painter().text(r.center(),Align2::CENTER_CENTER,format!("Episode {n}"),FontId::proportional(16.),colors::TEXT);
                                     }
+                                }
+                                if disabled {
+                                    ui.painter().rect_filled(r, 12, Color32::from_black_alpha(144));
+                                    ui.painter().text(r.center(), Align2::CENTER_CENTER,
+                                        if future { "Unaired" } else { "Unavailable" },
+                                        FontId::proportional(15.), Color32::WHITE);
                                 }
                                 let progress=ep.and_then(|e|positions.get(&e.fingerprint));
                                 let minutes=detail.and_then(|d|d.runtime_mins).unwrap_or_else(||ep.map_or(0,|e|(e.duration/60.).round() as u32));
                             if let Some(e)=ep.filter(|_|netflix) {
                                     crate::showcase::tile(ui,state,e,Some(&item.series_key),&item.title,r,&resp,progress.filter(|p|!p.completed).map_or(0.,|p|p.position_secs));
                                 }
-                            if !future && resp.hovered() {ui.painter().rect_stroke(surface,12,Stroke::new(1.,ui.visuals().selection.bg_fill),StrokeKind::Inside);}
+                            if !disabled && resp.hovered() {ui.painter().rect_stroke(surface,12,Stroke::new(1.,ui.visuals().selection.bg_fill),StrokeKind::Inside);}
                                 if resp.clicked() {
                                     if let Some(e)=ep {action=ShellAction::PlayMedia(e.file_path.clone().into());}
                                     else {action=ShellAction::LocateEpisodeFile{series_key:item.series_key.clone(),season:active_season,episode:n};}
@@ -4414,7 +4429,7 @@ fn render_series_detail_page(
                                 if let Some(e)=ep {attach_media_context_menu(&resp,&e.file_path,&e.fingerprint,&mut state.selected_media_info,&mut action);}
                             let name=detail.map(|d|d.title.clone()).filter(|t|!t.is_empty()).unwrap_or_else(||format!("Episode {n}"));
                             let runtime=if minutes>0 {format!(" · {minutes}m")}else{String::new()};
-                            let status=if future {"Unaired"} else if ep.is_none() {"Locate file"} else if progress.is_some_and(|p|p.completed) {"Watched"}else{"Play"};
+                            let status=if future {"Unaired"} else if disabled {"Unavailable"} else if ep.is_none() {"Locate file"} else if progress.is_some_and(|p|p.completed) {"Watched"}else{"Play"};
                             let origin = r.left_bottom()+Vec2::new(10.,17.);
                             for (offset,text,size,color) in [
                                 (0.,name,14.,ui.visuals().strong_text_color()),
@@ -4450,7 +4465,8 @@ fn render_series_detail_page(
                 }
             }
 
-            section_label(ui, &format!("{available_cnt} AVAILABLE · {missing_cnt} MISSING"));
+            let missing_label = if netflix { "UNAVAILABLE" } else { "MISSING" };
+            section_label(ui, &format!("{available_cnt} AVAILABLE · {missing_cnt} {missing_label}"));
             ui.add_space(10.0);
 
             for ep_num in 1..=max_ep {
@@ -4461,7 +4477,7 @@ fn render_series_detail_page(
                 let air_date_str = ep_detail
                     .map(|d| d.air_date.as_str())
                     .filter(|s| !s.trim().is_empty());
-                let is_unaired = local.is_none() && air_date_str.is_some_and(is_air_date_future);
+                let is_unaired = !local.is_some_and(|m| !m.is_missing) && air_date_str.is_some_and(is_air_date_future);
 
                 let ep_title = ep_detail
                     .map(|d| d.title.trim())
@@ -4507,6 +4523,7 @@ fn render_series_detail_page(
                     local_fingerprint: local.map(|m| m.fingerprint.as_str()),
                     local_size_bytes: local.map(|m| m.size_bytes).unwrap_or(0),
                     is_missing_file: local.is_some_and(|m| m.is_missing),
+                    unavailable: netflix && !local.is_some_and(|m| !m.is_missing),
                     is_unaired,
                     progress_ratio,
                 };
@@ -4619,12 +4636,14 @@ mod series_detail_tests {
             out.textures_delta.clear();
             let mut actions = Vec::new();
             let mut back = None;
+            let mut heading = None;
             let mut season = None;
             let mut view_modes = Vec::new();
             for shape in out.shapes {
                 match &shape.shape {
                     egui::Shape::Text(t) => match t.galley.text() {
-                        "← All series" => back = Some(t.pos),
+                        "← All series" => assert!(back.replace(t.pos).is_none()),
+                        name if name == title => heading = Some(t.pos),
                         "Season 1" => season = Some(egui::pos2(t.pos.x, t.pos.y + t.galley.size().y * 0.5)),
                         "Resume S1 E7" => {
                             assert!(t.pos.x + t.galley.size().x <= width, "{title} {width} {:?} {}", t.pos, t.galley.text());
@@ -4640,7 +4659,31 @@ mod series_detail_tests {
                 }
             }
             let back = back.expect("missing series navigation");
-            assert!(back.x < 100. && back.y < 80., "{title} {width}: {back:?}");
+            assert!(back.y < 80., "{title} {width}: {back:?}");
+            if width < 660. {
+                assert!(back.x < 100.);
+            } else {
+                let heading = heading.expect("series title");
+                assert!((back.x - heading.x).abs() < 5. && back.y < heading.y,
+                    "{title} {width}: {back:?} {heading:?}");
+            }
+            state.selected_series = Some(cards[0].series_key.clone());
+            state.selected_series_season = Some(1);
+            for pressed in [true, false] {
+                let pos = back + egui::vec2(20., 7.);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width,1100.))),
+                    events: vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                    }], ..Default::default()
+                };
+                input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                let mut out = ctx.run_ui(input, |ui| {
+                    super::render_series_detail_page(ui, &cards[0], &mut state, &positions, &mut textures);
+                });
+                out.textures_delta.clear();
+            }
+            assert!(state.selected_series.is_none() && state.selected_series_season.is_none(), "back click at {width}");
             assert_eq!(view_modes.len(), 2, "{width} {season:?} {view_modes:?}");
             let season = season.expect("season heading");
             assert!(view_modes.iter().all(|p| p.x > season.x && p.x < width && (p.y-season.y).abs() < 8.),

@@ -262,7 +262,91 @@ pub(crate) fn transfer(
     })
 }
 
+fn suggested_name(url: &str, title: Option<&str>) -> String {
+    let leaf = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .split_once("://")
+        .and_then(|(_, rest)| rest.split_once('/'))
+        .and_then(|(_, path)| path.rsplit('/').next())
+        .unwrap_or_default();
+    let name = title
+        .filter(|t| !t.trim().is_empty() && !t.contains("://"))
+        .unwrap_or(leaf);
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !"/\\:*?\"<>|".contains(*c))
+        .take(140)
+        .collect();
+    let clean = clean.trim_matches([' ', '.']);
+    let mut result = if clean.is_empty() {
+        "Media".to_owned()
+    } else {
+        clean.to_owned()
+    };
+    let media_ext = |s: &str| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "mp4"
+                | "mkv"
+                | "avi"
+                | "mov"
+                | "m4v"
+                | "webm"
+                | "ts"
+                | "m2ts"
+                | "flac"
+                | "mp3"
+                | "aac"
+                | "m4a"
+                | "ogg"
+                | "opus"
+                | "wav"
+        )
+    };
+    if !result
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| media_ext(ext))
+    {
+        result.push('.');
+        result.push_str(
+            leaf.rsplit_once('.')
+                .map(|(_, ext)| ext)
+                .filter(|ext| media_ext(ext))
+                .unwrap_or("media"),
+        );
+    }
+    result
+}
+
+fn save_media(
+    url: &str,
+    dest: &Path,
+    stop: &AtomicBool,
+    progress: impl Fn(u64, Option<u64>, usize) + Sync,
+) -> Result<(), &'static str> {
+    let mut output = tempfile::Builder::new()
+        .suffix(".part")
+        .tempfile_in(dest.parent().ok_or("Choose a folder")?)
+        .map_err(|_| "Cannot write to this folder")?;
+    valor_player::download::save(url, output.as_file_mut(), stop, progress)?;
+
+    output
+        .as_file()
+        .sync_all()
+        .map_err(|_| "Could not finish saving")?;
+    if stop.load(Ordering::Relaxed) {
+        return Err("Download cancelled");
+    }
+    output
+        .persist_noclobber(dest)
+        .map_err(|_| "Cannot save. Choose a new name")?;
+    Ok(())
+}
+
 pub(super) struct Job {
+    pub(super) resumable: bool,
     stop: Arc<AtomicBool>,
     pub result: std::sync::mpsc::Receiver<String>,
 }
@@ -311,6 +395,7 @@ impl super::ValorShellApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         self.download = Some(Job {
+            resumable: true,
             stop: stop.clone(),
             result: rx,
         });
@@ -363,6 +448,68 @@ impl super::ValorShellApp {
             );
         });
     }
+    pub(super) fn download_current(
+        &mut self,
+        url: &str,
+        title: Option<&str>,
+        peer_index: Option<usize>,
+    ) {
+        let peer = peer_index.and_then(|i| self.state.all_remote_items.get(i));
+        if url.contains("/api/valor/") {
+            if let Some(item) = peer.filter(|r| r.server_kind == "valor") {
+                self.start_download(item.server_id.clone(), item.fingerprint.clone());
+            } else {
+                self.state.download_message = "Reconnect to save the original".into();
+            }
+            return;
+        }
+        let source_name = peer
+            .and_then(|r| r.file_name.as_deref())
+            .or_else(|| self.remote_name_cache.get(url).and_then(|n| n.as_deref()));
+        let name = suggested_name(url, source_name.or(title));
+        let Some(dest) = rfd::FileDialog::new().set_file_name(name).save_file() else {
+            return;
+        };
+        if dest.exists() {
+            self.state.download_message = "Choose a new file name".into();
+            return;
+        }
+        let url = url.to_owned();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        self.download = Some(Job {
+            resumable: false,
+            stop: stop.clone(),
+            result: rx,
+        });
+        self.state.downloading = true;
+        self.state.download_message = "Connecting…".into();
+        std::thread::spawn(move || {
+            let last = std::sync::Mutex::new(None::<std::time::Instant>);
+            let result = save_media(&url, &dest, &stop, |done, total, count| {
+                let mut at = last.lock().unwrap();
+                if at.is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+                    && total != Some(done)
+                {
+                    return;
+                }
+                *at = Some(std::time::Instant::now());
+                let amount = total.filter(|&n| n > 0).map_or_else(
+                    || valor_ui::media_stats::fmt_bytes(done),
+                    |n| format!("{}%", done.saturating_mul(100) / n),
+                );
+                let unit = if count == 1 {
+                    "connection"
+                } else {
+                    "connections"
+                };
+                let _ = tx.send(format!("{amount} · {count} {unit}"));
+            });
+            let message = result.err().unwrap_or("Download complete");
+            let _ = tx.send(message.to_owned());
+        });
+    }
+
     pub(super) fn poll_download(&mut self, ctx: &eframe::egui::Context) {
         if let Some(job) = &self.download {
             if self.state.pause_download {
@@ -381,6 +528,156 @@ impl super::ValorShellApp {
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(300));
+        }
+    }
+}
+
+#[cfg(test)]
+mod media_download_tests {
+    use super::*;
+    use std::{net::TcpListener, thread, time::Instant};
+
+    fn request(stream: &mut std::net::TcpStream) -> Option<(usize, usize)> {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(4)))
+            .unwrap();
+        let mut range = None;
+        for line in BufReader::new(stream).lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("range: bytes=") {
+                let (a, b) = value.split_once('-').unwrap();
+                range = Some((a.parse().unwrap(), b.parse().unwrap()));
+            }
+        }
+        range
+    }
+
+    fn accept(listener: &TcpListener) -> std::net::TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        loop {
+            if let Ok((stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                return stream;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "Missing connection"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn cancelled_download_removes_staging_file_and_preserves_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("movie.mkv");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut s = accept(&listener);
+            request(&mut s);
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+            )
+            .unwrap();
+        });
+        let stop = AtomicBool::new(false);
+        let result = save_media(&url, &dest, &stop, |_, _, _| {
+            stop.store(true, Ordering::Relaxed)
+        });
+        server.join().unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(
+            suggested_name("https://example.org/movie.mkv?token=secret", None),
+            "movie.mkv"
+        );
+    }
+
+    #[test]
+    fn four_concurrent_ranges_reassemble_out_of_order() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file.mkv", listener.local_addr().unwrap());
+        let data = (0..4 * 1024 * 1024 + 19)
+            .map(|i| (i % 251) as u8)
+            .collect::<Vec<_>>();
+        let mut file = tempfile::tempfile().unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let total=data.len();
+                let mut probe=accept(&listener);
+                assert_eq!(request(&mut probe),Some((0,0)));
+                write!(probe,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{total}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n\0").unwrap();
+                drop(probe);
+                // Hold all four requests until they are concurrently in flight.
+                let mut pending = Vec::new();
+                for _ in 0..4 {
+                    let mut s=accept(&listener);
+                    let (a,b)=request(&mut s).unwrap();
+                    pending.push((a,b,s));
+                }
+                pending.sort_by_key(|p|p.0);
+                for (a,b,mut s) in pending.into_iter().rev() {
+                    write!(s,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",b-a+1).unwrap();
+                    s.write_all(&data[a..=b]).unwrap();
+                }
+            });
+            valor_player::download::save(&url, &mut file, &AtomicBool::new(false), |_, _, n| {
+                assert_eq!(n, 4)
+            })
+            .unwrap();
+        });
+        use std::io::Seek;
+        file.rewind().unwrap();
+        let mut got = Vec::new();
+        file.read_to_end(&mut got).unwrap();
+        assert!(got == data);
+    }
+
+    #[test]
+    fn ignored_range_and_changed_response_fall_back_to_one_complete_file() {
+        for changed in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/file", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let mut s = accept(&listener);
+                assert_eq!(request(&mut s), Some((0, 0)));
+                if changed {
+                    write!(s,"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/9\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").unwrap();
+                    drop(s);
+                    s = accept(&listener);
+                    assert_eq!(request(&mut s), Some((1, 8)));
+                    write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc"
+                    )
+                    .unwrap();
+                    drop(s);
+                    s = accept(&listener);
+                    assert_eq!(request(&mut s), None);
+                }
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest"
+                )
+                .unwrap();
+            });
+            let mut file = tempfile::tempfile().unwrap();
+            valor_player::download::save(&url, &mut file, &AtomicBool::new(false), |_, _, n| {
+                assert_eq!(n, 1)
+            })
+            .unwrap();
+            server.join().unwrap();
+            use std::io::Seek;
+            file.rewind().unwrap();
+            let mut data = String::new();
+            file.read_to_string(&mut data).unwrap();
+            assert_eq!(data, "test");
         }
     }
 }

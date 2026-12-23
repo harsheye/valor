@@ -521,8 +521,9 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         || state.last_mouse_move.elapsed() < Duration::from_secs(3);
 
     let alpha = crate::cnx_player::controls_alpha(&ctx, chrome_visible, prefers_reduced);
-    let drop = crate::cnx_player::subtitle_drop(alpha, prefers_reduced);
-    if let Some(cmd) = crate::cnx_player::subtitle_margin_change(ui, controller.snapshot().token, 106, drop) {
+    tk.sub_bottom_offset = tk.seekbar_bottom + tk.px(20.);
+    let margin = (tk.sub_bottom_offset * 720. / win_rect.height().max(1.)).ceil() as i64;
+    if let Some(cmd) = crate::cnx_player::subtitle_margin_change(ui, controller.snapshot().token, margin) {
         controller.raw_command(cmd);
     }
     if let Some(delay) = Duration::from_secs(3).checked_sub(state.last_mouse_move.elapsed()) {
@@ -533,24 +534,13 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     }
 
     if !controller.cues.trim().is_empty() {
-        render_subtitles(ui.painter(), win_rect.translate(Vec2::new(0., drop * win_rect.height() / 720.)), &tk, &controller.cues, controller);
+        render_subtitles(ui.painter(), win_rect, &tk, &controller.cues, controller);
     }
 
     draw_cinema_volume_osd(ui, win_rect, &tk, &mut state, prefers_reduced);
 
     if controller.buffering && controller.error().is_none() {
-        let center = win_rect.center();
-        let r = tk.px(36.0);
-        let t = ctx.input(|i| i.time) as f32 * if prefers_reduced { 0.25 } else { 1.0 };
-        ctx.request_repaint_after(std::time::Duration::from_millis(if prefers_reduced { 80 } else { 16 }));
-        let start = t * 5.0;
-        let pts: Vec<Pos2> = (0..=20)
-            .map(|i| {
-                let a = start + (i as f32 / 20.0) * std::f32::consts::PI * 1.4;
-                Pos2::new(center.x + r * a.cos(), center.y + r * a.sin())
-            })
-            .collect();
-        ui.painter().add(Shape::line(pts, Stroke::new(tk.px(5.0), tk.accent)));
+        crate::spinner::playback_spinner(ui, win_rect.center(), crate::spinner::cinema_radius(win_rect), tk.accent, prefers_reduced);
     }
 
     if controller.snapshot().state == PlaybackState::Finished && next_ep_opt.is_none() {
@@ -712,9 +702,9 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             let [mini, stats, zoom_rect, cast] = utility_rects(win_rect, &tk);
             let zoom = controller.ui_state().cinema_zoom;
             let zoom_lbl = match zoom {
-                CinemaZoom::Off => "No zoom → Fit",
-                CinemaZoom::Fit => "Fit → Zoom to fill",
-                CinemaZoom::Fill => "Zoom to fill → No zoom",
+                CinemaZoom::Off => "None → Fit to sides",
+                CinemaZoom::Fit => "Fit to sides → Fill",
+                CinemaZoom::Fill => "Fill → None",
             };
             let (response, size, color) = utility_button(ui, zoom_rect, Id::new("cinema_top_zoom_fill"),
                 zoom_lbl, zoom != CinemaZoom::Off, &tk, prefers_reduced);
@@ -722,6 +712,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 if zoom == CinemaZoom::Fill { CinemaIcon::ZoomFit } else { CinemaIcon::ZoomFill });
             if response.on_hover_text(zoom_lbl).clicked() {
                 controller.ui_state_mut().cinema_zoom = zoom.next();
+                ctx.request_repaint();
             }
 
             let stats_open = state.active_panel == Some(CinemaPanel::Stats);
@@ -757,6 +748,7 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 begin_panel_close(&mut state);
                 controller.ui_state_mut().stats_open = false;
                 controller.ui_state_mut().mini_player = true;
+                ctx.request_repaint();
             }
 
             let (response, size, color) = utility_button(ui, cast, Id::new("cinema_top_cast"),
@@ -1678,6 +1670,47 @@ mod tests {
     }
 
     #[test]
+    fn repeated_zoom_clicks_and_fullscreen_mini_player() {
+        use crate::player_ui::CinemaZoom;
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let snap = sample_snapshot("movie.mp4");
+        let mut player = PlayerUiState::default();
+        player.is_fullscreen = true;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1440., 900.));
+        let [mini, _, zoom, _] = utility_rects(screen, &panel_tokens(screen, &tokens));
+        let mut time = 0.;
+        for (target, expected) in [
+            (zoom, CinemaZoom::Fit), (zoom, CinemaZoom::Fill),
+            (zoom, CinemaZoom::Off), (mini, CinemaZoom::Off),
+        ] {
+            for pressed in [None, Some(true), Some(false)] {
+                let pos = target.center();
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton {
+                        pos, pressed, button: egui::PointerButton::Primary,
+                        modifiers: Default::default(),
+                    });
+                }
+                time += 0.025;
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), time: Some(time), events, ..Default::default()
+                }, |ui| {
+                    let mut send = |_| {};
+                    let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                    render_cinema(ui, &mut ctrl);
+                    assert!(ctrl.action_mut().toggle_fullscreen.is_none());
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(player.cinema_zoom, expected);
+        }
+        assert!(player.mini_player);
+    }
+
+    #[test]
     fn cast_hover_crosses_gap_and_closes_without_disconnecting() {
         use crate::cast_ui::{begin_player_cast, render_player_cast};
         let ctx = egui::Context::default();
@@ -1771,6 +1804,49 @@ mod tests {
             } else {
                 assert!(requests.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn stats_download_button_dispatches_start_and_cancel() {
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
+        let tk = panel_tokens(screen, &tokens);
+        let anchor = utility_rects(screen, &tk)[1];
+        for (busy, resumable) in [(false, false), (true, false), (true, true)] {
+            let ctx = egui::Context::default();
+            let snap = sample_snapshot("https://example.org/video.mkv");
+            let mut player = PlayerUiState::default();
+            player.downloading = busy;
+            player.download_is_resumable = resumable;
+            let mut state = CinemaState::default();
+            let mut pos = anchor.center();
+            let mut clicked = false;
+            for frame in 0..5 {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if frame >= 3 {
+                    events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: frame == 3,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut output = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen), events, ..Default::default()
+                }, |_| {
+                    let mut send = |_| {};
+                    let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                    let rect = render_stats_panel(&ctx,screen,&tk,anchor,&mut ctrl,&mut state,1.);
+                    pos = rect.right_top() + Vec2::new(-tk.px(84.),tk.px(36.));
+                    clicked |= ctrl.action_mut().download_clicked;
+                });
+                output.textures_delta.clear();
+                if frame == 2 && !busy {
+                    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                        egui::Shape::Mesh(mesh) if mesh.calc_bounds().contains(pos))),
+                        "Download icon was not drawn beside Close");
+                }
+            }
+            assert!(clicked, "Download button did not respond, busy={busy}");
         }
     }
 
@@ -2020,6 +2096,7 @@ mod tests {
                     fingerprint: "fp_ep1".into(),
                     title: "Ep One".into(),
                     kind: "episode".into(),
+                    source_unavailable: false,
                     stream_url: format!("http://host/{kind}/1"),
                     thumb_url: None,
                     year: None,
@@ -2061,6 +2138,7 @@ mod tests {
                     fingerprint: "fp_ep2".into(),
                     title: "Ep Two".into(),
                     kind: "episode".into(),
+                    source_unavailable: false,
                     stream_url: format!("http://host/{kind}/2"),
                     thumb_url: None,
                     year: None,

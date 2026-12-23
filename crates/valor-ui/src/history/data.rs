@@ -98,8 +98,16 @@ impl HistoryItem {
         if self.playback_unavailable().is_none() {
             return Ok(self.file_path.clone());
         }
-        if let Some(src) = saved_torrent_links.get(&self.fingerprint) {
-            return Ok(PathBuf::from(src));
+        if saved_torrent_links.contains_key(&self.fingerprint) {
+            // Multiple files share a magnet. Preserve the file index until the
+            // shell has resolved the saved source into a live proxy URL.
+            if let Some((hash, id)) = self.fingerprint.strip_prefix("torrent-")
+                .and_then(|s| s.rsplit_once('-'))
+                .filter(|(hash, id)| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    && id.parse::<usize>().is_ok())
+            {
+                return Ok(PathBuf::from(format!("http://127.0.0.1:0/valor-torrent/{hash}/{id}/stream")));
+            }
         }
         if let Some((url, expires_at)) = live_temp_links.get(&self.fingerprint) {
             if expires_at.is_none_or(|exp| exp > now_unix) {
@@ -1172,8 +1180,14 @@ mod watch_time_tests {
         );
         assert_eq!(
             titem.resolve_resume_target(&live, &torrents, 1_000),
-            Ok(PathBuf::from("magnet:?xt=urn:btih:deadbeef"))
+            Ok(PathBuf::from("http://127.0.0.1:0/valor-torrent/deadbeef/0/stream"))
         );
+        let mut second = titem.clone();
+        second.fingerprint = "torrent-deadbeef-7".into();
+        torrents.insert(second.fingerprint.clone(), torrents[&titem.fingerprint].clone());
+        let target = second.resolve_resume_target(&live, &torrents, 1_000).unwrap();
+        let (hash, file, _) = valor_cast::torrent::parse_stream_url(target.to_str().unwrap()).unwrap();
+        assert_eq!((hash.as_str(), file), ("deadbeef", 7));
     }
 
     #[test]

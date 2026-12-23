@@ -410,27 +410,17 @@ pub fn draw_now_playing_bars(
     anim: f32,
 ) {
     let lane_factors = [0.55f32, 1.0f32, 0.75f32];
-    let lane_phases = [0.0f64, 1.9f64, 3.6f64];
     let max_h = tk.px(22.0);
     let min_h = tk.px(3.5);
-    let raw_peak = peak.clamp(0.0, 1.0);
-    let time = painter.ctx().input(|i| i.time);
+    // Expand quiet dialogue while leaving headroom for louder transients.
+    let level = if !active { 0. } else if prefers_reduced { 0.55 } else {
+        peak.clamp(0., 1.).sqrt()
+    };
     for b in 0..3 {
-        let level = if !active {
-            0.0
-        } else if raw_peak > 0.03 {
-            raw_peak
-        } else if prefers_reduced {
-            0.55
-        } else {
-            // Smooth fallback wave when the platform audio meter reports silence/0.
-            let s = (time * (4.2 + b as f64 * 0.9) + lane_phases[b]).sin() as f32;
-            0.28 + 0.52 * (s * 0.5 + 0.5)
-        };
         let target = (min_h + (max_h - min_h) * level * lane_factors[b]).max(min_h);
         let cur = peaks[b];
         // Fast attack so loud hits register, gentle release so bars fall naturally.
-        let next = if prefers_reduced || target > cur {
+        let next = if !active { min_h } else if prefers_reduced || target > cur {
             if prefers_reduced { target } else { cur + (target - cur) * 0.65 }
         } else {
             cur + (target - cur) * 0.22
@@ -762,7 +752,7 @@ pub fn render_episodes_panel(
                                         prefers_reduced,
                                         anim,
                                     );
-                                    if audio_active && !prefers_reduced {
+                                    if controller.playing && !controller.muted && !prefers_reduced {
                                         ctx.request_repaint_after(Duration::from_millis(33));
                                     }
                                     ui.painter().galley(
@@ -813,7 +803,7 @@ pub fn render_episodes_panel(
                                 ui.painter().galley(Pos2::new(left, center - title.size().y * 0.5), title, color);
                                 if unavailable {
                                     ui.painter().text(Pos2::new(row_rect.right() - tk.px(28.), center),
-                                        Align2::RIGHT_CENTER, "Not downloaded", FontId::proportional(tk.px(18.)), color);
+                                        Align2::RIGHT_CENTER, "Unavailable", FontId::proportional(tk.px(18.)), color);
                                     continue;
                                 }
 
@@ -1229,7 +1219,7 @@ pub fn render_stats_panel(
     win_rect: Rect,
     tk: &CinemaTokens,
     anchor_rect: Rect,
-    controller: &PlayerController<'_>,
+    controller: &mut PlayerController<'_>,
     state: &mut CinemaState,
     anim: f32,
 ) -> Rect {
@@ -1273,6 +1263,14 @@ pub fn render_stats_panel(
         }
     };
 
+    let mut download_clicked = false;
+    let download = controller.ui_state();
+    let can_save = snapshot.path.as_deref().and_then(|p| p.to_str()).is_some_and(|url| {
+        let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+        (path.starts_with("https://") || path.starts_with("http://"))
+            && !path.ends_with(".m3u8") && !path.ends_with(".mpd") && !path.ends_with(".m3u")
+            && !path.contains("/api/valor/hls/")
+    });
     egui::Area::new(Id::new("cinema_panel_stats"))
         .fade_in(false)
         .order(Order::Foreground)
@@ -1314,8 +1312,34 @@ pub fn render_stats_panel(
                 begin_panel_close(state);
             }
 
+            let mut body_top = panel_rect.top() + pad_top + tk.px(54.0);
+            if can_save || download.downloading {
+                let rect = close_rect.translate(egui::vec2(-tk.px(50.), 0.));
+                let busy = download.downloading;
+                let label = if !busy { "Download" } else if download.download_is_resumable { "Pause download" } else { "Cancel download" };
+                let resp = accessible_button(ui, rect, Id::unique("stats_download"), label, tk).on_hover_text(label);
+                download_clicked = resp.clicked();
+                if resp.hovered() { ui.painter().circle_filled(rect.center(), rect.width()/2., hov); }
+                let color = if resp.hovered() { fg } else { fg2 };
+                if !busy {
+                    crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.center(), Vec2::splat(tk.px(25.))), "settings.download", color);
+                } else if download.download_is_resumable {
+                    draw_icon(ui.painter(), rect.center(), tk.px(22.), tk.px(2.8), color, CinemaIcon::Pause);
+                } else {
+                    ui.painter().rect_filled(Rect::from_center_size(rect.center(), Vec2::splat(tk.px(16.))), 2, color);
+                }
+                let status = &download.download_message;
+                if !status.is_empty() {
+                    let text_rect = Rect::from_min_max(Pos2::new(panel_rect.left()+pad_x,body_top), Pos2::new(panel_rect.right()-pad_x,body_top+tk.px(30.)));
+                    let font = FontId::proportional(tk.px(18.));
+                    let text = crate::ui_helpers::truncate_text_exact(ui.painter(),status,font.clone(),text_rect.width().max(0.));
+                    ui.painter().text(text_rect.left_center(), Align2::LEFT_CENTER, text, font, fg2);
+                    ui.interact(text_rect, Id::unique("stats_download_status"), Sense::hover()).on_hover_text(status);
+                    body_top = text_rect.bottom() + tk.px(10.);
+                }
+            }
             let body_rect = Rect::from_min_max(
-                Pos2::new(panel_rect.left() + pad_x, panel_rect.top() + pad_top + tk.px(54.0)),
+                Pos2::new(panel_rect.left() + pad_x, body_top),
                 Pos2::new(panel_rect.right() - pad_x + tk.px(10.0), panel_rect.bottom() - tk.px(18.0)),
             );
             let mut body_ui = ui.new_child(egui::UiBuilder::new().max_rect(body_rect));
@@ -1568,6 +1592,9 @@ pub fn render_stats_panel(
             );
         });
 
+    if download_clicked {
+        controller.action_mut().download_clicked = true;
+    }
     panel_rect
 }
 

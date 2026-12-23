@@ -196,6 +196,8 @@ impl TorrentCollection {
 /// Live progress for the active torrent stream.
 #[derive(Debug, Clone, Default)]
 pub struct TorrentProgress {
+    pub info_hash: String,
+    pub fetched_bytes: Option<u64>,
     pub download_speed_bps: u64,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
@@ -678,6 +680,8 @@ impl TorrentStreamer {
         };
         Some((
             TorrentProgress {
+                info_hash: info_hash.to_owned(),
+                fetched_bytes: stats.live.as_ref().map(|live| live.snapshot.fetched_bytes),
                 download_speed_bps: speed_bps,
                 downloaded_bytes: dl,
                 total_bytes: total,
@@ -942,6 +946,14 @@ fn collect_files(path: &Path, out: &mut Vec<(PathBuf, u64, std::time::SystemTime
             out.push((p, meta.len(), mtime));
         }
     }
+}
+
+/// Recover an entry from a live loopback URL or a persisted port-zero placeholder.
+pub fn parse_stream_url(url: &str) -> Option<(String, usize, String)> {
+    let rest = url.strip_prefix("http://127.0.0.1:")?;
+    let (port, _) = rest.split_once('/')?;
+    port.parse::<u16>().ok()?;
+    parse_proxy_route(&rest[port.len()..])
 }
 
 /// Parses `/valor-torrent/<infohash>/<file_id>/<optional-name>`.
@@ -1341,6 +1353,16 @@ mod tests {
         assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
         assert_eq!(parse_range("bytes=200-99999", 1000), Some((200, 999)));
         assert_eq!(parse_range("bytes=1000-", 1000), None);
+    }
+
+    #[test]
+    fn stream_identity_survives_port_changes() {
+        for port in [0, 49152] {
+            let url = build_stream_url(port, "deadbeef", 7, "Show/episode 8.mkv");
+            assert_eq!(parse_stream_url(&url), Some(("deadbeef".into(), 7, "episode_8.mkv".into())));
+        }
+        assert!(parse_stream_url("http://remote:90/valor-torrent/hash/3/file").is_none());
+        assert!(parse_stream_url("http://127.0.0.1:90/valor-zip/hash/3/file").is_none());
     }
 
     #[test]

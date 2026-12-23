@@ -332,7 +332,17 @@ fn install_finder_open(sender: Sender<IpcMessage>) {
     use std::{ffi::{CStr, OsStr, c_char}, os::unix::ffi::OsStrExt, sync::OnceLock};
     static SENDER: OnceLock<Sender<IpcMessage>> = OnceLock::new();
     extern "C" {
-        fn valor_install_documents(callback: extern "C" fn(*const *const c_char, usize));
+        fn valor_install_documents(
+            callback: extern "C" fn(*const *const c_char, usize),
+            restored: extern "C" fn(),
+        );
+    }
+    extern "C" fn restored() {
+        // egui-winit only queries the minimized flag at startup on macOS.
+        // Activate queues Minimized(false) even when eframe skips App::ui.
+        if let Some(tx) = SENDER.get() {
+            let _ = tx.send(IpcMessage::Activate);
+        }
     }
     extern "C" fn receive(paths: *const *const c_char, count: usize) {
         // mac_documents.m owns the array and NSURLs for the duration of this call.
@@ -347,7 +357,7 @@ fn install_finder_open(sender: Sender<IpcMessage>) {
     }
     if SENDER.set(sender).is_ok() {
         // Called once on the main thread before the AppKit event loop starts.
-        unsafe { valor_install_documents(receive) };
+        unsafe { valor_install_documents(receive, restored) };
     }
 }
 

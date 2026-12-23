@@ -12,7 +12,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.1.1"
+version = "1.1.2"
 edition = "2021"
 license = "MIT"
 
@@ -27,3 +27,7 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Match Caramel’s bounded Dolby metadata parser.
+[patch.crates-io]
+dolby_vision = { git = "https://github.com/Zouhairmaj/caramel", rev = "051d7f489224dc0c024af040f7f7d611a6c0e798" }

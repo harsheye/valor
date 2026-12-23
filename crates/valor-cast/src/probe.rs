@@ -49,6 +49,13 @@ pub struct SourceProbe {
     pub size_bytes: u64,
     pub total_bitrate_bps: u64,
     pub video: Option<VideoStreamInfo>,
+    /// Channel counts in audio stream order. Zero means unknown.
+    #[serde(default)]
+    pub audio_channels: Vec<u32>,
+    #[serde(default)]
+    pub dv_compatibility_id: Option<u32>,
+    #[serde(default)]
+    pub hdr10_plus: bool,
     pub audio_tracks: Vec<CastTrackInfo>,
     pub subtitle_tracks: Vec<CastTrackInfo>,
 }
@@ -270,6 +277,9 @@ pub(crate) fn parse_ffprobe_json(path: &Path, size_bytes: u64, json_str: &str) -
         .to_ascii_lowercase();
 
     let mut video: Option<VideoStreamInfo> = None;
+    let mut audio_channels = Vec::new();
+    let mut dv_compatibility_id = None;
+    let mut hdr10_plus = false;
     let mut audio_tracks = Vec::new();
     let mut subtitle_tracks = Vec::new();
     let mut audio_ord = 0usize;
@@ -335,20 +345,22 @@ pub(crate) fn parse_ffprobe_json(path: &Path, size_bytes: u64, json_str: &str) -
                         || pix_fmt.contains("10be")
                         || pix_fmt.contains("p010")
                         || pix_fmt.contains("p10");
-                    let has_dovi = stream
-                        .get("side_data_list")
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|arr| {
-                            arr.iter().any(|sd| {
-                                sd.get("side_data_type")
-                                    .and_then(|v| v.as_str())
-                                    .is_some_and(|t| t.to_ascii_lowercase().contains("dolby"))
-                            })
-                        });
+                    let mut dolby_vision_profile = 0;
+                    let mut has_dovi = false;
+                    for side in stream["side_data_list"].as_array().into_iter().flatten() {
+                        let kind = side["side_data_type"].as_str().unwrap_or("").to_ascii_lowercase();
+                        hdr10_plus |= kind.contains("hdr10+") || kind.contains("2094-40");
+                        if kind.contains("dovi") || kind.contains("dolby vision") || side.get("dv_profile").is_some() {
+                            has_dovi = true;
+                            let field = |key: &str| side[key].as_u64().and_then(|v| u32::try_from(v).ok())
+                                .or_else(||side[key].as_str()?.parse().ok());
+                            dolby_vision_profile = field("dv_profile").unwrap_or(0);
+                            dv_compatibility_id = field("dv_bl_signal_compatibility_id");
+                        }
+                    }
                     let is_hdr = matches!(color_trc.as_str(), "smpte2084" | "arib-std-b67")
                         || has_dovi
                         || (color_primaries == "bt2020" && is_10bit);
-                    let dolby_vision_profile = if has_dovi { 5 } else { 0 };
                     let peak_nits = parse_mastering_peak_nits(stream);
                     let fps = stream
                         .get("avg_frame_rate")
@@ -372,6 +384,7 @@ pub(crate) fn parse_ffprobe_json(path: &Path, size_bytes: u64, json_str: &str) -
                     });
                 }
                 "audio" => {
+                    audio_channels.push(stream["channels"].as_u64().unwrap_or(0) as u32);
                     audio_tracks.push(CastTrackInfo {
                         index: audio_ord,
                         kind: "audio".into(),
@@ -411,6 +424,9 @@ pub(crate) fn parse_ffprobe_json(path: &Path, size_bytes: u64, json_str: &str) -
         size_bytes,
         total_bitrate_bps,
         video,
+        audio_channels,
+        dv_compatibility_id,
+        hdr10_plus,
         audio_tracks,
         subtitle_tracks,
     })
@@ -493,6 +509,7 @@ fn fallback_probe(
             0
         },
         video: None,
+        audio_channels: vec![], dv_compatibility_id: None, hdr10_plus: false,
         audio_tracks,
         subtitle_tracks,
     }
@@ -537,6 +554,19 @@ pub fn find_sidecar_subtitles(media_path: &Path) -> Vec<PathBuf> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reads_dovi_and_surround_without_guessing_profile_five() {
+        for profile in [0, 5, 7, 8] {
+            let input = serde_json::json!({"streams":[
+                {"codec_type":"video","codec_name":"hevc","side_data_list":[
+                    {"side_data_type":"DOVI configuration record","dv_profile":profile,"dv_bl_signal_compatibility_id":1}]},
+                {"codec_type":"audio","codec_name":"truehd","channels":8}]});
+            let probe = parse_ffprobe_json(Path::new("test.mkv"), 1, &input.to_string()).unwrap();
+            assert_eq!(probe.video.unwrap().dolby_vision_profile, profile);
+            assert_eq!(probe.audio_channels, [8]);
+            assert_eq!(probe.dv_compatibility_id, Some(1));
+        }
+    }
     #[test]
     fn parses_ffprobe_streams() {
         let json = r#"{

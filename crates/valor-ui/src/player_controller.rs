@@ -158,7 +158,7 @@ impl<'a> PlayerController<'a> {
 
         let finished = matches!(snapshot.state, PlaybackState::Finished | PlaybackState::Ending);
         let audio_peak = snapshot.audio_peak.clamp(0.0, 1.0);
-        let audio_active = playing && !muted && audio_peak > 0.004;
+        let audio_active = playing && !muted && snapshot.volume > 0. && audio_peak > 0.004;
         let events = ui_state.controller_events.poll(
             current_time,
             finished,
@@ -415,6 +415,22 @@ impl<'a> PlayerController<'a> {
 
     pub fn split_for_legacy(&mut self) -> (&PlayerSnapshot, &ShellTokens, &mut PlayerUiState) {
         (self.snapshot, self.tokens, self.ui_state)
+    }
+
+    pub(crate) fn show_options(&mut self, ui: &mut egui::Ui, opened: bool) {
+        use crate::cnx_player::{self, PanelKind};
+        let kind = if self.ui_state.subtitles_popup_open {
+            PanelKind::SubsAudio
+        } else if self.ui_state.panel == Some(crate::player_ui::PlayerPanel::Viewing) {
+            PanelKind::Viewing
+        } else { return };
+        let layout = cnx_player::compute_layout(ui.max_rect(), 1., self.fullscreen, Some(kind), false);
+        if let Some(rect) = layout.panel {
+            let draw = if kind == PanelKind::Viewing {
+                cnx_player::show_viewing_panel
+            } else { cnx_player::show_subs_audio_panel };
+            draw(ui, rect, layout.is_sheet, self.snapshot, self.ui_state, &mut self.action, self.command_sender, opened);
+        }
     }
 
     pub fn show_window_actions(&mut self, ui: &egui::Ui, rect: egui::Rect) {

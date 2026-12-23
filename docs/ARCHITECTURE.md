@@ -1,5 +1,7 @@
 # Valor: Pure Native Rust Architecture & Technical Specification
 
+See [ZIP, torrent and magnet playback](ZIP_AND_TORRENT_PLAYBACK.md) for source routing, range servers, buffering, storage and resume.
+
 ## 1. Executive Summary & Hard Constraints
 - **Native Rust**: Built with Rust, `eframe`/`egui`, and `libmpv` rendering directly into OpenGL.
 - **Unified GPU Surface**: Native `libmpv` OpenGL Render API (`mpv_render_context`) rendering directly into the application's OpenGL context. Video frames render directly into an offscreen Framebuffer Object (FBO), while native GPU-accelerated UI panels are drawn on top in the same window.

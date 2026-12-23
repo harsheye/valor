@@ -347,6 +347,7 @@ pub struct EpisodeRowData<'a> {
     pub local_fingerprint: Option<&'a str>,
     pub local_size_bytes: u64,
     pub is_missing_file: bool,
+    pub unavailable: bool,
     pub is_unaired: bool,
     pub progress_ratio: Option<f32>,
 }
@@ -374,13 +375,13 @@ impl EpisodeRow {
         ));
         let row_h = 72.0 + description.as_ref().map_or(0.0, |g| g.size().y);
         let (row_rect, row_resp) =
-            ui.allocate_exact_size(vec2(w, row_h), Sense::click());
+            ui.allocate_exact_size(vec2(w, row_h), if ep.unavailable || ep.is_unaired { Sense::hover() } else { Sense::click() });
         if !ui.is_rect_visible(row_rect) {
             return outcome;
         }
 
         let has_playable_file = ep.local_file_path.is_some() && !ep.is_missing_file;
-        let hovered = row_resp.hovered();
+        let hovered = !ep.unavailable && row_resp.hovered();
         let focused = row_resp.has_focus();
 
         if hovered && has_playable_file {
@@ -414,7 +415,7 @@ impl EpisodeRow {
             colors::ACCENT,
         );
 
-        let btn_w = if has_playable_file { 108.0 } else if !ep.is_unaired { 126.0 } else { 0.0 };
+        let btn_w = if has_playable_file { 108.0 } else if !ep.is_unaired && !ep.unavailable { 126.0 } else { 0.0 };
         let rating_w = if ep.imdb_rating.is_some_and(|r| r > 0.0) { 64.0 } else { 0.0 };
         let right_reserved = btn_w + rating_w + 36.0;
 
@@ -459,7 +460,8 @@ impl EpisodeRow {
 
         let (status_txt, status_col) = if has_playable_file {
             let size_s = crate::shell::format_file_size(ep.local_size_bytes);
-            (format!("On this PC · {size_s}"), colors::SUCCESS)
+            let source = if ep.local_file_path.is_some_and(|p| p.contains("://")) { "Stream" } else { "On this PC" };
+            (format!("{source} · {size_s}"), colors::SUCCESS)
         } else if ep.is_unaired {
             (
                 ep.air_date
@@ -468,7 +470,8 @@ impl EpisodeRow {
                 colors::MUTED,
             )
         } else {
-            ("Missing locally".to_string(), colors::WARNING)
+            if ep.unavailable { ("Unavailable".to_string(), colors::MUTED) }
+            else { ("Missing locally".to_string(), colors::WARNING) }
         };
         ui.painter().text(
             Pos2::new(meta_x, meta_y),
@@ -513,7 +516,7 @@ impl EpisodeRow {
             if clicked {
                 if let Some(p) = ep.local_file_path.filter(|_| has_playable_file) {
                     outcome = EpisodeRowOutcome::Play(PathBuf::from(p));
-                } else if !ep.is_unaired {
+                } else if !ep.is_unaired && !ep.unavailable {
                     outcome = EpisodeRowOutcome::Locate {
                         season: ep.season,
                         episode: ep.episode,
@@ -553,7 +556,7 @@ impl EpisodeRow {
         if matches!(outcome, EpisodeRowOutcome::None) && (row_resp.clicked() || enter_triggered) {
             if let Some(p) = ep.local_file_path.filter(|_| has_playable_file) {
                 outcome = EpisodeRowOutcome::Play(PathBuf::from(p));
-            } else if !ep.is_unaired {
+            } else if !ep.is_unaired && !ep.unavailable {
                 outcome = EpisodeRowOutcome::Locate {
                     season: ep.season,
                     episode: ep.episode,
@@ -1317,4 +1320,37 @@ pub fn show_dashed_create_playlist_card(
     });
 
     resp.clicked() || (focused && ui.input(|i| i.key_pressed(Key::Enter)))
+}
+
+#[test]
+fn unavailable_episode_row_cannot_play_or_prompt_for_a_file() {
+    let ctx = egui::Context::default();
+    let ep = EpisodeRowData {
+        season: 1, episode: 4, title: "Episode 4", description: None, air_date: None,
+        runtime_mins: Some(59), imdb_rating: None, local_size_bytes: 0,
+        local_file_path: Some("http://127.0.0.1:0/valor-zip/stale"),
+        local_fingerprint: Some("zip-stale"), is_missing_file: true,
+        unavailable: true, is_unaired: false, progress_ratio: Some(0.2),
+    };
+    let pos = egui::pos2(90., 32.);
+    for click in [None, Some(true), Some(false)] {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = click {
+            events.push(egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            });
+        }
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 200.))),
+            events, ..Default::default()
+        }, |ui| {
+            let outcome = EpisodeRow::show(ui, "series", &ep, &mut None, &mut ShellAction::None);
+            assert!(matches!(outcome, EpisodeRowOutcome::None));
+        });
+        out.textures_delta.clear();
+        let contains = |s: &str| out.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(t) if t.galley.text() == s));
+        assert!(contains("Unavailable"));
+        assert!(!contains("Play") && !contains("Locate file"));
+    }
 }

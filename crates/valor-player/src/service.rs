@@ -83,11 +83,18 @@ pub struct RenderBridge {
     core: Arc<Mutex<PlayerCore>>,
 }
 
+mod standby;
+
 struct PlayerCore {
+    standby: Option<standby::Standby>,
+    retired: Vec<standby::Standby>,
     network_cache: Arc<RwLock<NetworkCache>>,
     // Stable address for libmpv until the render context is freed.
     repaint: Option<Box<Sender<()>>>,
     refresh_frame: bool,
+    timeline_sub_pos: f64,
+    preferred_sub_pos: f64,
+    authored_sub_inset: f64,
     mpv: Option<Mpv>,
     render_context: Option<NonNull<mpv_sys::mpv_render_context>>,
     snapshot: SharedSnapshot,
@@ -190,10 +197,8 @@ impl PlayerService {
         Self::spawn(Some(tx))
     }
 
-    pub fn spawn(repaint: Option<Sender<()>>) -> Self {
-        let (event_tx, events) = unbounded();
-        let snapshot = Arc::new(RwLock::new(PlayerSnapshot::default()));
-        let mpv = Mpv::with_initializer(|init| {
+    fn create_mpv() -> libmpv2::Result<Mpv> {
+        Mpv::with_initializer(|init| {
             init.set_option("volume-max", crate::MAX_VOLUME as i64)?;
             init.set_option("vo", VIDEO_OUTPUT)?;
             #[cfg(test)]
@@ -288,10 +293,17 @@ impl PlayerService {
             let _ = init.set_option("network-timeout", 60.0_f64);
             let _ = init.set_option("demuxer-seekable-cache", "yes");
             let _ = init.set_option("audio-buffer", 0.2_f64);
+            let _ = init.set_option("af", AUDIO_METER);
             let _ = init.set_option("hr-seek", "no");
             let _ = init.set_option("hr-seek-framedrop", "yes");
             Ok(())
-        });
+        })
+    }
+
+    pub fn spawn(repaint: Option<Sender<()>>) -> Self {
+        let (event_tx, events) = unbounded();
+        let snapshot = Arc::new(RwLock::new(PlayerSnapshot::default()));
+        let mpv = Self::create_mpv();
         let mpv = match mpv {
             Ok(mpv) => {
                 let _ = mpv.observe_property("time-pos", Format::Double, 1);
@@ -323,11 +335,16 @@ impl PlayerService {
         let seek_guard = Arc::new(Mutex::new(None));
         let network_cache = Arc::new(RwLock::new(NetworkCache::default()));
         let core = PlayerCore {
+            standby: None,
+            retired: Vec::new(),
             network_cache: network_cache.clone(),
             mpv,
             render_context: None,
             repaint: repaint.map(Box::new),
             refresh_frame: true,
+            timeline_sub_pos: sub_pos_from_margin_y(106),
+            preferred_sub_pos: 100.,
+            authored_sub_inset: 0.,
             snapshot: Arc::clone(&snapshot),
             event_tx,
             queue: PlaybackQueue::default(),
@@ -469,12 +486,18 @@ impl PlayerService {
         }
         match command {
             PlayerCommand::Open {
-                paths,
+                mut paths,
                 start_index,
                 start_position_secs,
                 origin,
                 server_started,
             } => {
+                // File dialogs, IPC and queues can bypass the network link detector.
+                for path in &mut paths {
+                    if let Some(file) = path.to_str().and_then(crate::remote_zip::pixeldrain_file) {
+                        *path = PathBuf::from(file);
+                    }
+                }
                 let generation = self.open_generation.clone();
                 let ticket = generation.fetch_add(1, AtomicOrdering::AcqRel).wrapping_add(1);
                 if let Some(path) = paths.get(start_index).cloned() {
@@ -684,9 +707,15 @@ impl PlayerService {
         let config = *self.network_cache.read();
         let seconds = zip_ahead_seconds(config, until_skip);
         if core.remote.zip_buffer != Some((config, seconds)) {
-            if let Some(mpv) = core.mpv.as_ref() {
+            let PlayerCore { mpv, remote, standby, .. } = &mut *core;
+            if let Some(mpv) = mpv.as_ref() {
                 configure_zip_buffer(mpv, config, seconds);
-                core.remote.zip_buffer = Some((config, seconds));
+                if let Some(s) = standby {
+                    let (_, ahead, _) = crate::remote_zip::ram_budget(config);
+                    let _ = mpv.set_property("demuxer-max-bytes", i64::from(ahead-s.reserved(ahead))*1_048_576);
+                }
+                remote.zip_buffer = Some((config, seconds));
+                let _ = mpv.set_property("cache-pause-wait", remote.pause_wait(until_skip.unwrap_or_default()));
             }
         }
     }
@@ -853,6 +882,9 @@ impl PlayerCore {
             PlayerCommand::SelectTrack{..}|PlayerCommand::DisableSubtitles{..}|PlayerCommand::LoadSubtitle{..}=>self.remote.switch=None,
             PlayerCommand::Open{..}|PlayerCommand::Stop{..}|PlayerCommand::Shutdown=>self.remote=Default::default(),
             _=>{}
+        }
+        if matches!(command, PlayerCommand::Open { .. } | PlayerCommand::Stop { .. }) {
+            self.retire_standby();
         }
         let queue_changed = matches!(
             command,
@@ -1318,8 +1350,8 @@ impl PlayerCore {
             }
             PlayerCommand::SetBoostTier { token, tier } if token == active_token => {
                 let chain = crate::audio_graph::boost_chain(tier)
-                    .map(|(_, chain)| chain)
-                    .unwrap_or_default();
+                    .map(|(_, chain)| format!("{chain},{AUDIO_METER}"))
+                    .unwrap_or_else(|| AUDIO_METER.to_owned());
                 self.mpv()?
                     .command("af", &["set", &chain])
                     .map_err(|e| e.to_string())?;
@@ -1358,9 +1390,11 @@ impl PlayerCore {
                 bold,
                 box_bg,
             } if token == active_token => {
+                self.preferred_sub_pos = pos.clamp(0, 100) as f64;
+                let position = subtitle_position(self.preferred_sub_pos, self.timeline_sub_pos, self.authored_sub_inset);
                 if let Ok(mpv) = self.mpv() {
                     let _ = mpv.set_property("sub-scale", scale.clamp(0.4, 2.5));
-                    let _ = mpv.set_property("sub-pos", pos.clamp(0, 100));
+                    let _ = mpv.set_property("sub-pos", position);
                     let _ = mpv.set_property("sub-color", color.as_str());
                     let _ = mpv.set_property("sub-bold", bold);
                     if box_bg {
@@ -1510,9 +1544,11 @@ impl PlayerCore {
                 }
             }
             PlayerCommand::SetSubMarginY { token, margin_y } if token == active_token => {
+                self.timeline_sub_pos = sub_pos_from_margin_y(margin_y);
+                let position = subtitle_position(self.preferred_sub_pos, self.timeline_sub_pos, self.authored_sub_inset);
                 if let Ok(mpv) = self.mpv() {
-                    let _ = mpv.set_property("sub-margin-y", 0_i64);
-                    let _ = mpv.set_property("sub-pos", sub_pos_from_margin_y(margin_y));
+                    let _ = mpv.set_property("sub-pos", position);
+                    self.refresh_frame = true;
                 }
             }
             PlayerCommand::SetAudioDevice { token, device }
@@ -2013,7 +2049,7 @@ impl PlayerCore {
             {
                 let mut snap = self.snapshot.write();
                 snap.state = PlaybackState::Buffering;
-                snap.error_message = Some(friendly.clone());
+                snap.error_message = None;
                 snap.retry_count = self.retry_count;
                 snap.retry_in_progress = true;
                 snap.next_retry_at_ms = unix_millis_from_now(backoff_ms);
@@ -2097,6 +2133,7 @@ impl PlayerCore {
     fn play_queue_path(&mut self, path: Option<PathBuf>, token: u64) -> Result<(), String> {
         self.remote=Default::default();
         if let Some(path) = path {
+            let standby = self.standby.take();
             if is_remote_stream_path(&path) {self.remote.open(token);}
             let _ = self.ensure_render_context();
             self.pending_seek_secs = 0.0;
@@ -2116,6 +2153,9 @@ impl PlayerCore {
             let sub_lang = self.preferred_sub_lang.clone();
             let subs_on = self.subtitles_enabled;
             let audio_dev = self.preferred_audio_device.clone();
+            if let Some(prepared) = standby {
+                if self.activate(prepared, &path, token) { return Ok(()); }
+            }
             let PlayerCore {
                 mpv,
                 active_path,
@@ -2141,6 +2181,7 @@ impl PlayerCore {
                 &audio_dev,
             )?;
         } else {
+            self.retire_standby();
             self.remote.disk = None;
             *self.snapshot.write() = PlayerSnapshot {
                 state: PlaybackState::Finished,
@@ -2396,7 +2437,7 @@ impl PlayerCore {
         }
         // The origin can return a web page before mpv finishes probing the socket.
         // Publish that result immediately, even if mpv has not sent EndFile yet.
-        if !self.ever_loaded && self.active_path.is_some()
+        if self.active_path.is_some()
             && self.remote.disk.as_ref().is_some_and(|cache| cache.issue().is_some())
         {
             if self.snapshot.read().state != PlaybackState::Error {
@@ -2636,10 +2677,9 @@ impl PlayerCore {
                 if let Ok(value) = mpv.get_property::<bool>("mute") {
                     self.snapshot.write().muted = value;
                 }
-                // Some mpv builds expose no meter. Retry after a track change
-                // or delayed audio startup without polling 16 missing keys per tick.
-                if self.last_meter_miss.is_none_or(|t| t.elapsed().as_secs() >= 1) {
-                    let peak = meter_peak(|key| mpv.get_property::<f64>(key).ok());
+                // Metadata is unavailable until the first decoded audio frame.
+                if self.last_meter_miss.is_none_or(|t| t.elapsed().as_millis() >= 150) {
+                    let peak = meter_peak(mpv);
                     self.last_meter_miss = peak.is_none().then(Instant::now);
                     self.snapshot.write().audio_peak = peak.unwrap_or_default();
                 }
@@ -2747,6 +2787,21 @@ impl PlayerCore {
                         }
                         self.auto_sub_resolved_path = self.active_path.clone();
                     }
+                    // PGS already positions its pixels within a full-frame canvas.
+                    // Only use the measured window when the track is unambiguous.
+                    let pgs = |t: &&crate::PlayerTrack| t.kind == "sub" && !t.external
+                        && matches!(t.codec.as_deref(), Some("hdmv_pgs_subtitle" | "pgs"));
+                    let mut bitmap_tracks = tracks.iter().filter(pgs);
+                    let inset = if bitmap_tracks.next().is_some_and(|t| t.selected)
+                        && bitmap_tracks.next().is_none()
+                    {
+                        self.remote.disk.as_ref().map_or(0., |cache| cache.pgs_margin_percent())
+                    } else { 0. };
+                    if self.authored_sub_inset != inset {
+                        self.authored_sub_inset = inset;
+                        let position = subtitle_position(self.preferred_sub_pos, self.timeline_sub_pos, inset);
+                        let _ = mpv.set_property("sub-pos", position);
+                    }
                     self.snapshot.write().tracks = tracks;
                     self.last_tracks = Instant::now();
                 }
@@ -2793,6 +2848,7 @@ impl PlayerCore {
     }
 
     fn ensure_render_context(&mut self) -> Result<(), String> {
+        if cfg!(test) { return Ok(()); }
         if self.render_context.is_some() {
             return Ok(());
         }
@@ -2800,6 +2856,11 @@ impl PlayerCore {
             .mpv
             .as_ref()
             .ok_or_else(|| "libmpv is unavailable".to_owned())?;
+        self.render_context = Some(Self::create_context(mpv, self.repaint.as_deref())?);
+        Ok(())
+    }
+
+    fn create_context(mpv: &Mpv, repaint: Option<&Sender<()>>) -> Result<NonNull<mpv_sys::mpv_render_context>, String> {
         let api_type = mpv_sys::MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void;
         let mut init_params = mpv_sys::mpv_opengl_init_params {
             get_proc_address: Some(mpv_get_gl_proc),
@@ -2843,7 +2904,7 @@ impl PlayerCore {
             mpv_sys::mpv_render_context_set_update_callback(
                 context,
                 Some(on_mpv_update),
-                self.repaint.as_deref().map_or(std::ptr::null_mut(), |tx|
+                repaint.map_or(std::ptr::null_mut(), |tx|
                     std::ptr::from_ref(tx).cast_mut().cast()),
             );
         }
@@ -2852,8 +2913,7 @@ impl PlayerCore {
         let _ = mpv.set_property("hr-seek", "no");
         let _ = mpv.set_property("hr-seek-framedrop", "yes");
         // Render context creation can follow load_path. Keep its per-source cache limits.
-        self.render_context = NonNull::new(context);
-        Ok(())
+        NonNull::new(context).ok_or_else(|| "missing render context".into())
     }
 
     fn render_frame(&mut self, fbo: i32, width: i32, height: i32, cached: bool) -> Result<bool, String> {
@@ -2861,6 +2921,7 @@ impl PlayerCore {
             return Ok(false);
         }
         self.ensure_render_context()?;
+        self.drive_standby();
         let context = self
             .render_context
             .as_ref()
@@ -2873,7 +2934,10 @@ impl PlayerCore {
             h: height,
             internal_format: 0,
         };
-        let mut block_for_target = i32::from(self.snapshot.read().state == PlaybackState::Playing);
+        // The macOS window thread must keep dispatching events even if the
+        // display clock stalls during a minimize/restore transition.
+        let mut block_for_target = i32::from(!cfg!(target_os = "macos")
+            && self.snapshot.read().state == PlaybackState::Playing);
         let mut flip_y = 1;
         let mut params = [
             mpv_sys::mpv_render_param {
@@ -2905,6 +2969,8 @@ impl PlayerCore {
     }
 
     fn shutdown(&mut self) {
+        self.standby.take();
+        self.retired.clear();
         self.remote.disk = None;
         if let Some(context) = self.render_context.take() {
             unsafe { mpv_sys::mpv_render_context_free(context.as_ptr()) };
@@ -2920,14 +2986,15 @@ fn media_position(time_pos: f64, stream_start: f64) -> f64 {
     time_pos + stream_start
 }
 
-fn meter_peak(mut sample: impl FnMut(&str) -> Option<f64>) -> Option<f32> {
-    let mut peak = None::<f64>;
-    for i in 0..16 {
-        if let Some(value) = sample(&format!("audio-1024/{i}/peak")) {
-            peak = Some(peak.unwrap_or_default().max(value));
-        }
-    }
-    peak.map(|value| value.min(1.0) as f32)
+// Measure only the overall peak, resetting each audio frame so a loud
+// sample cannot pin the indicator for the rest of the episode.
+const AUDIO_METER: &str = "@valor-meter:lavfi=[astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level]";
+
+fn meter_peak(mpv: &Mpv) -> Option<f32> {
+    let db = mpv.get_property::<String>("af-metadata/valor-meter/lavfi.astats.Overall.Peak_level")
+        .ok()?.parse::<f32>().ok()?;
+    if db == f32::NEG_INFINITY { return Some(0.); }
+    db.is_finite().then(|| 10_f32.powf(db.min(0.) / 20.))
 }
 
 fn read_tracks(mpv: &Mpv) -> Vec<crate::PlayerTrack> {
@@ -4172,12 +4239,17 @@ fn percent_decode_uri_component(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
+// sub-pos shifts a bitmap relative to its authored position. Subtract the
+// built-in padding from the requested lift and never push it below native.
+fn subtitle_position(preferred: f64, timeline: f64, authored_inset: f64) -> f64 {
+    preferred.min(timeline + authored_inset)
+}
+
 /// Converts a 720-unit bottom margin into mpv's `sub-pos` percentage (0=top, 100=bottom).
 /// Using `sub-pos` ensures ASS and bitmap (PGS/VobSub) subtitles lift above the timeline
 /// just like SRT subtitles, which `sub-margin-y` alone does not move in mpv 0.42.
-fn sub_pos_from_margin_y(margin_y: i64) -> i64 {
-    let pct = margin_y.clamp(0, 300) as f64 * 100.0 / 720.0;
-    (100.0 - pct).round().clamp(50.0, 100.0) as i64
+fn sub_pos_from_margin_y(margin_y: i64) -> f64 {
+    100.0 - margin_y.clamp(0, 360) as f64 * 100.0 / 720.0
 }
 
 fn configure_local_buffer(mpv: &Mpv) {
@@ -4213,6 +4285,7 @@ fn configure_stream_buffer(mpv: &Mpv, config: NetworkCache, remote: &mut crate::
     remote.zip_buffer = zip.then(|| {
         // Avoid filling the whole buffer before the first bookmark lookup.
         configure_zip_buffer(mpv, config, 2);
+        let _ = mpv.set_property("cache-pause-wait", 0.5_f64);
         (config, 2)
     });
 }
@@ -4289,10 +4362,17 @@ fn load_path(
     let source = remote.disk.as_ref().map_or(original.as_ref(), |cache| cache.url.as_str());
     mpv.command("loadfile", &[source, "replace"])
         .map_err(|error| error.to_string())?;
+    publish_item(mpv, snapshot, events, token, path, title, resume_secs, audio_device, PlaybackState::Loading);
+    Ok(())
+}
+
+fn publish_item(mpv: &Mpv, snapshot: &SharedSnapshot, events: &Sender<PlayerEvent>,
+    token: u64, path: PathBuf, title: String, resume_secs: f64, audio_device: &str, initial: PlaybackState) {
+    let is_remote = is_remote_stream_path(&path);
     let devices = read_audio_devices(mpv);
     let mut state = snapshot.write();
     state.token = token;
-    state.state = PlaybackState::Loading;
+    state.state = initial;
     state.seek_blocked = is_remote;
     state.zip_byte_position = None;
     state.buffered_seek = None; state.ram_ranges.clear(); state.disk_ranges.clear();
@@ -4318,10 +4398,9 @@ fn load_path(
     };
     let _ = events.send(PlayerEvent::StateChanged {
         token,
-        state: PlaybackState::Loading,
+        state: initial,
     });
     let _ = events.send(PlayerEvent::ItemChanged { token, path, title });
-    Ok(())
 }
 
 #[cfg(windows)]
@@ -4383,6 +4462,28 @@ fn native_gl_proc(_: &(), _: &str) -> *mut c_void {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn transient_stream_failure_stays_in_buffering_until_retries_are_exhausted() {
+        use super::*;
+        let player = PlayerService::spawn(None);
+        let mut core = player.core.lock();
+        core.active_path = Some(PathBuf::from("https://example.org/episode.mkv"));
+        core.snapshot.write().position_secs = 42.;
+        for attempt in 1..=3 {
+            core.handle_load_failure(-13, "");
+            assert!(core.next_retry_at.take().is_some());
+            let snap = core.snapshot.read();
+            assert_eq!(snap.state, PlaybackState::Buffering);
+            assert!(snap.retry_in_progress && snap.error_message.is_none());
+            assert_eq!(snap.retry_count, attempt);
+            assert_eq!(snap.position_secs, 42.);
+        }
+        core.handle_load_failure(-13, "");
+        let snap = core.snapshot.read();
+        assert_eq!(snap.state, PlaybackState::Error);
+        assert!(!snap.retry_in_progress && snap.error_message.is_some());
+    }
+
+    #[test]
     fn web_response_ends_loading_without_retries() {
         use super::*;
         use std::io::{Read, Write};
@@ -4391,6 +4492,7 @@ mod tests {
             ("401 Unauthorized", "VAL-102"),
             ("403 Forbidden", "VAL-102"),
             ("404 Not Found", "VAL-104"),
+            ("429 Too Many Requests", "VAL-115"),
         ] {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let path = PathBuf::from(format!(
@@ -4454,15 +4556,29 @@ mod tests {
     }
 
     #[test]
+    fn pgs_padding_is_not_added_twice() {
+        let timeline = super::sub_pos_from_margin_y(82);
+        assert_eq!(super::subtitle_position(100., timeline, 12.03), 100.);
+        assert_eq!(super::subtitle_position(100., timeline, 0.), timeline);
+        assert_eq!(super::subtitle_position(100., timeline, 5.), timeline + 5.);
+        assert_eq!(super::subtitle_position(75., timeline, 12.03), 75.);
+    }
+
+    #[test]
     fn subtitle_margin_maps_to_sub_pos_for_all_formats() {
-        assert_eq!(super::sub_pos_from_margin_y(106), 85);
-        assert_eq!(super::sub_pos_from_margin_y(82), 89);
-        assert_eq!(super::sub_pos_from_margin_y(0), 100);
         let player = super::PlayerService::spawn(None);
-        let core = player.core.lock();
-        let mpv = core.mpv.as_ref().unwrap();
-        assert_eq!(mpv.get_property::<i64>("sub-margin-y").unwrap(), 0);
-        assert_eq!(mpv.get_property::<i64>("sub-pos").unwrap(), 85);
+        let mut core = player.core.lock();
+        let token = core.snapshot.read().token;
+        let position = |core: &super::PlayerCore| core.mpv.as_ref().unwrap().get_property::<f64>("sub-pos").unwrap();
+        assert_eq!(core.mpv.as_ref().unwrap().get_property::<i64>("sub-margin-y").unwrap(), 0);
+        assert!((position(&core) - 85.27778).abs() < 0.001);
+        assert!((super::sub_pos_from_margin_y(82) - 88.61111).abs() < 0.001);
+        core.handle_command(super::PlayerCommand::SetSubMarginY { token, margin_y: 144 }).unwrap();
+        core.handle_command(super::PlayerCommand::SetSubtitleAppearance {
+            token, scale: 1., pos: 100, color: "#FFFFFF".into(), bold: false, box_bg: false,
+        }).unwrap();
+        assert_eq!(position(&core), 80.);
+        assert_eq!(super::sub_pos_from_margin_y(0), 100.);
     }
 
     #[test]
@@ -4628,10 +4744,22 @@ mod tests {
     }
 
     #[test]
-    fn meter_distinguishes_missing_samples_from_silence() {
-        assert_eq!(super::meter_peak(|_| None), None);
-        assert_eq!(super::meter_peak(|_| Some(0.0)), Some(0.0));
-        assert_eq!(super::meter_peak(|key| (key == "audio-1024/15/peak").then_some(0.75)), Some(0.75));
+    fn meter_tracks_decoded_tone_and_returns_to_silence() {
+        let player = super::PlayerService::spawn(None);
+        let core = player.core.lock();
+        let mpv = core.mpv.as_ref().unwrap();
+        assert_eq!(super::meter_peak(mpv), None);
+        mpv.command("loadfile", &["av://lavfi:sine=frequency=440:duration=1,apad=pad_dur=1"]).unwrap();
+        let start = std::time::Instant::now();
+        let mut heard = false;
+        while start.elapsed().as_secs() < 4 {
+            if let Some(peak) = super::meter_peak(mpv) {
+                if peak > 0.05 { heard = true; }
+                if heard && peak == 0. { return; }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("expected tone followed by silence, heard tone = {heard}");
     }
 
     #[test]

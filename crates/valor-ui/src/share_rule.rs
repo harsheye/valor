@@ -46,30 +46,10 @@ fn candidates(state: &ShellState, items: &[MediaItem], files: bool) -> Vec<(Stri
 
 fn dropdown<T: Copy + PartialEq>(ui: &mut Ui, label: &str, current: T, options: &[(T, &str)]) -> T {
     ui.strong(label);
-    let mut value = current;
-    let width = ui.available_width();
-    ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = 34.;
-        ui.spacing_mut().button_padding.x = 10.;
-        egui::ComboBox::from_id_salt(("share_rule", label))
-            .width(width)
-            .height(252.)
-            .selected_text(
-                options
-                    .iter()
-                    .find(|(v, _)| *v == current)
-                    .map_or("Choose…", |o| o.1),
-            )
-            .show_ui(ui, |ui| {
-                let t = crate::motion::popup(ui, ui.id().with(label), crate::motion::reduced(ui.ctx()));
-                crate::motion::dropdown(ui, egui::vec2(width, (options.len() as f32 * 40.).min(252.)), t);
-                ui.set_min_width((width - 16.).max(1.));
-                for &(v, name) in options {
-                    ui.selectable_value(&mut value, v, name);
-                }
-            });
-    });
-    value
+    let names: Vec<_> = options.iter().map(|o| o.1).collect();
+    let selected = options.iter().find(|o| o.0 == current).map_or("Choose…", |o| o.1);
+    crate::cnx_kit::cnx_select(ui, ui.make_persistent_id(label), ui.available_width(), 34., selected, &names, false)
+        .map_or(current, |idx| options[idx].0)
 }
 
 fn choose(

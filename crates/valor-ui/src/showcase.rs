@@ -358,18 +358,27 @@ pub fn lane(
         let resp = ui
             .interact(r, id.with(("lane_tile",index)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
-        crate::media_pages::attach_media_context_menu(
-            &resp,
-            &m.file_path,
-            &m.fingerprint,
-            &mut state.selected_media_info,
-            action,
-        );
+        if !m.is_missing {
+            crate::media_pages::attach_media_context_menu(
+                &resp, &m.file_path, &m.fingerprint, &mut state.selected_media_info, action,
+            );
+        }
         let clicked = resume(ui, state, cache, m, key, title, r, &resp, start, dur, action);
         if clicked && !ui
             .ctx()
             .data(|d| d.get_temp::<bool>(Id::new("nf_arrow")).unwrap_or(false))
         {
+            if key.is_some() && !m.is_missing && crate::view_models::needs_episode_mapping(m) {
+                *action = crate::shell::ShellAction::MapEpisode(m.fingerprint.clone());
+                continue;
+            }
+            if m.is_missing {
+                if let Some(key) = key {
+                    state.selected_series = Some(key.to_owned());
+                    state.selected_series_season = m.season_number;
+                }
+                continue;
+            }
             *action = crate::shell::ShellAction::PlayMediaFromMiniBar {
                 path: m.file_path.clone().into(),
                 start_secs: start,
@@ -393,7 +402,7 @@ pub fn resume(
     action: &mut crate::shell::ShellAction,
 ) -> bool {
     if !ui.is_rect_visible(r) { return false; }
-    if candidate(ui, response) {
+    if !item.is_missing && (key.is_none() || !crate::view_models::needs_episode_mapping(item)) && candidate(ui, response) {
         let mut current = item.clone();
         current.duration = duration;
         tile(ui, state, &current, key, title, r, response, start);
@@ -421,6 +430,12 @@ pub fn resume(
         if state.settings_reduce_motion { 0. } else { 0.09 });
     let visual = crate::motion::reveal(ui, r.expand(3. * hover));
     draw(ui, visual, tex.as_ref());
+    if item.is_missing {
+        ui.painter().rect_filled(visual, 12, Color32::from_black_alpha(140));
+        ui.painter().text(visual.center(), Align2::CENTER_CENTER, "Unavailable",
+            FontId::proportional(15.), Color32::WHITE);
+        return response.clicked();
+    }
     if response.clicked() {
         crate::motion::origin(ui.ctx(), visual, tex.as_ref());
     }
