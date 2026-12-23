@@ -18,6 +18,11 @@ use std::{
 use valor_core::settings::{NetworkCache, Settings};
 
 const BLOCK: u64 = 4 * 1024 * 1024;
+const SEGMENT: u64 = 8 * 1024 * 1024;
+const MAX_POOL_CONNS: usize = 5;
+const STALL_TIMEOUT: Duration = Duration::from_secs(4);
+const THROTTLE_RECOVERY: Duration = Duration::from_secs(30);
+const FALLBACK_BITRATE_BPS: f64 = 2.0 * 1024.0 * 1024.0;
 #[derive(Clone, Copy)]
 struct Limits {
     slots: usize,
@@ -395,9 +400,15 @@ impl Store {
     }
     #[cfg(test)]
     fn append(&mut self, pos: u64, bytes: &[u8]) -> io::Result<()> {
-        self.append_near(pos, bytes, None)
+        self.append_near(pos, bytes, None, |_| false)
     }
-    fn append_near(&mut self, pos: u64, bytes: &[u8], anchor: Option<u64>) -> io::Result<()> {
+    fn append_near(
+        &mut self,
+        pos: u64,
+        bytes: &[u8],
+        anchor: Option<u64>,
+        is_owned: impl Fn(u64) -> bool,
+    ) -> io::Result<()> {
         let i = pos / BLOCK;
         if !self.sizes.contains_key(&i) {
             while self.sizes.len() + self.older.len() >= self.limits.slots {
@@ -409,7 +420,7 @@ impl Store {
                     let victim = *self
                         .sizes
                         .keys()
-                        .filter(|&&k| k != i && (!pin_header || k != 0))
+                        .filter(|&&k| k != i && !is_owned(k) && (!pin_header || k != 0))
                         .max_by_key(|k| k.abs_diff(target))
                         .ok_or(io::ErrorKind::StorageFull)?;
                     fs::remove_file(self.path(victim))?;
@@ -807,6 +818,8 @@ struct State {
     store: Option<Store>,
     size: u64,
     offset: u64,
+    duration_secs: f64,
+    outro_secs: Option<f64>,
     ranges: bool,
     resuming: bool,
     resume_deadline: Option<Instant>,
@@ -816,6 +829,7 @@ struct State {
     handshake_failed: bool,
     warm_manifest: Option<Manifest>,
     frontier: u64,
+    owners: BTreeMap<u64, u64>,
 }
 #[derive(Default)]
 struct Shared {
@@ -938,14 +952,23 @@ impl Session {
         thread::Builder::new()
             .name("valor-cache-download".into())
             .spawn(move || {
-                if download(&shared, &original, &dir, &meta, limits, config.disk_enabled).is_err() {
+                while !shared.stopped.load(Ordering::Acquire) {
+                    if download(&shared, &original, &dir, &meta, limits, config.disk_enabled).is_ok() {
+                        break;
+                    }
                     let mut s = shared.state.lock();
-                    if s.warm_manifest.is_some() || s.store.is_some() {
+                    let retry = s.warm_manifest.is_some() && s.store.is_some();
+                    if retry || s.store.is_some() {
                         s.handshake_failed = true;
                     } else {
                         s.failed = true;
                     }
                     shared.wake.notify_all();
+                    drop(s);
+                    if !retry {
+                        break;
+                    }
+                    thread::sleep(Duration::from_secs(3));
                 }
             })
             .ok()?;
@@ -970,6 +993,25 @@ impl Session {
         let mut s = self.shared.state.lock();
         if s.resuming {
             s.resume_deadline = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    pub fn set_duration(&self, duration_secs: f64) {
+        if duration_secs.is_finite() && duration_secs > 0.0 {
+            let mut s = self.shared.state.lock();
+            if (s.duration_secs - duration_secs).abs() > 0.1 {
+                s.duration_secs = duration_secs;
+                self.shared.wake.notify_all();
+            }
+        }
+    }
+
+    pub fn set_outro_secs(&self, outro_secs: Option<f64>) {
+        let mut s = self.shared.state.lock();
+        let next = outro_secs.filter(|&v| v.is_finite() && v > 0.0);
+        if s.outro_secs != next {
+            s.outro_secs = next;
+            self.shared.wake.notify_all();
         }
     }
 
@@ -1092,18 +1134,33 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
         return Ok(());
     }
     let generation = shared.reader.fetch_add(1, Ordering::AcqRel) + 1;
+    {
+        let mut s = shared.state.lock();
+        s.offset = pos;
+        shared.wake.notify_all();
+    }
     let mut block = vec![0; 128 * 1024];
     while pos < end
         && !shared.stopped.load(Ordering::Acquire)
         && shared.reader.load(Ordering::Acquire) == generation
     {
         let mut s = shared.state.lock();
+        let prev_block = s.offset / BLOCK;
         s.offset = pos;
-        let Some(store) = &s.store else { break };
+        if pos / BLOCK != prev_block {
+            shared.wake.notify_all();
+        }
+        if s.failed {
+            break;
+        }
+        let Some(store) = &s.store else {
+            shared.wake.wait_for(&mut s, Duration::from_millis(50));
+            continue;
+        };
         let len = (end - pos).min(block.len() as u64) as usize;
         let n = store.read(pos, &mut block[..len])?;
         if n == 0 {
-            if s.failed || s.handshake_failed || (!s.ranges && pos < s.frontier) {
+            if s.failed || (!s.ranges && (s.handshake_failed || pos < s.frontier)) {
                 break;
             }
             shared.wake.notify_all();
@@ -1178,22 +1235,6 @@ fn heartbeat_until_stopped(shared: &Shared) {
         }
         shared.wake.wait_for(&mut s, Duration::from_secs(2));
     }
-}
-
-fn validate_range_response(
-    response: &ureq::http::Response<ureq::Body>,
-    write_at: u64,
-    size: u64,
-    validator: &str,
-) -> bool {
-    response.status().as_u16() == 206
-        && (validator.is_empty()
-            || response.headers().get("etag").and_then(|v| v.to_str().ok()) == Some(validator))
-        && response
-            .headers()
-            .get("content-range")
-            .and_then(|s| s.to_str().ok())
-            .and_then(|s| parse_content_range_size(s, write_at)) == Some(size)
 }
 
 fn is_gofile(url: &str) -> bool {
@@ -1311,266 +1352,866 @@ fn direct_http_client() -> Option<reqwest::Client> {
         .ok()
 }
 
-/// First two connections prioritize the earliest missing blocks closest to
-/// playback; additional connections stripe every 60s (or `stride_blocks`).
-fn direct_targets(
-    start_block: u64,
-    end_block: u64,
-    stride_blocks: u64,
-    count: usize,
-    running: &std::collections::HashSet<u64>,
-    mut cached: impl FnMut(u64) -> bool,
-) -> Vec<u64> {
-    let mut result = Vec::new();
-    let stride = stride_blocks.max(1);
-    let mut priority_running = 0usize;
-    let mut b = start_block;
-    while b < end_block && result.len() < count {
-        if cached(b) {
-            b += 1;
+/// Write a contiguous slice starting at `pos` across 4 MiB `Store` block boundaries.
+/// Returns an error on a write gap or evicted block instead of skipping.
+fn write_span_to_store(
+    store: &mut Store,
+    mut pos: u64,
+    mut data: &[u8],
+    anchor: Option<u64>,
+) -> io::Result<u64> {
+    let mut written_total = 0u64;
+    while !data.is_empty() {
+        let block = pos / BLOCK;
+        let in_block = pos % BLOCK;
+        let room = (BLOCK - in_block) as usize;
+        let take = data.len().min(room);
+        let piece = &data[..take];
+        let existing = store.sizes.get(&block).copied().unwrap_or(0);
+        if in_block > existing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "write gap or evicted block",
+            ));
+        }
+        let skip = (existing - in_block) as usize;
+        if skip < take {
+            store.append_near(block * BLOCK + existing, &piece[skip..], anchor, |_| false)?;
+            written_total += (take - skip) as u64;
+        }
+        pos += take as u64;
+        data = &data[take..];
+    }
+    Ok(written_total)
+}
+
+/// Write a contiguous slice for an owned pool request. Any ownership loss,
+/// write gap, or evicted block returns an error so the caller requeues.
+fn write_pool_span(
+    store: &mut Store,
+    mut pos: u64,
+    mut data: &[u8],
+    anchor: Option<u64>,
+    owners: &BTreeMap<u64, u64>,
+    req_id: u64,
+) -> io::Result<u64> {
+    let mut written_total = 0u64;
+    while !data.is_empty() {
+        let block = pos / BLOCK;
+        if owners.get(&block) != Some(&req_id) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let in_block = pos % BLOCK;
+        let room = (BLOCK - in_block) as usize;
+        let take = data.len().min(room);
+        let piece = &data[..take];
+        let existing = store.sizes.get(&block).copied().unwrap_or(0);
+        if in_block != existing {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "write gap or evicted block",
+            ));
+        }
+        store.append_near(block * BLOCK + existing, piece, anchor, |k| {
+            owners.contains_key(&k)
+        })?;
+        written_total += take as u64;
+        pos += take as u64;
+        data = &data[take..];
+    }
+    Ok(written_total)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WindowPlan {
+    playhead: u64,
+    end_limit: u64,
+    window_end: u64,
+    buffer_secs: f64,
+    target_conns: usize,
+}
+
+fn compute_window_plan(
+    playhead: u64,
+    size: u64,
+    duration_secs: f64,
+    outro_secs: Option<f64>,
+    limits_ahead: u64,
+    contiguous_bytes: u64,
+    speed_bps: f64,
+    warmup_elapsed: bool,
+) -> WindowPlan {
+    let playhead = playhead.min(size);
+    let bitrate = if duration_secs > 0.0 && duration_secs.is_finite() {
+        (size as f64 / duration_secs).max(1.0)
+    } else {
+        FALLBACK_BITRATE_BPS
+    };
+    let end_limit = outro_secs
+        .filter(|&o| o.is_finite() && o > 0.0 && duration_secs > 0.0)
+        .map(|o| ((o * bitrate).ceil() as u64).min(size))
+        .filter(|&ob| playhead < ob)
+        .unwrap_or(size);
+    let buffer_secs = contiguous_bytes as f64 / bitrate;
+    let max_window_end = playhead.saturating_add(limits_ahead).min(end_limit);
+    let (window_end, target_conns) = if buffer_secs < 30.0 {
+        let win = (30.0 * bitrate).ceil() as u64;
+        let conns = if warmup_elapsed && speed_bps < 1.5 * bitrate {
+            4
+        } else {
+            2
+        };
+        (playhead.saturating_add(win).min(max_window_end), conns)
+    } else if buffer_secs <= 60.0 {
+        let win = (60.0 * bitrate).ceil() as u64;
+        (playhead.saturating_add(win).min(max_window_end), 3)
+    } else {
+        let min_win = (90.0 * bitrate).ceil() as u64;
+        let grow = contiguous_bytes
+            .saturating_add(MAX_POOL_CONNS as u64 * SEGMENT)
+            .max(min_win);
+        (
+            playhead.saturating_add(grow).min(max_window_end),
+            MAX_POOL_CONNS,
+        )
+    };
+    WindowPlan {
+        playhead,
+        end_limit,
+        window_end,
+        buffer_secs,
+        target_conns,
+    }
+}
+
+/// Pick the missing, unowned segment (up to 8 MiB / 2 blocks) nearest `playhead`
+/// within `[playhead, window_end)`. Never assigns a block that already has an owner.
+#[allow(clippy::too_many_arguments)]
+fn find_nearest_segment(
+    store: &Store,
+    owners: &BTreeMap<u64, u64>,
+    retry_after: &BTreeMap<u64, (Instant, u32)>,
+    playhead: u64,
+    window_end: u64,
+    end_limit: u64,
+    max_ahead_end: u64,
+    now: Instant,
+) -> Option<(u64, u64, Vec<u64>)> {
+    let effective_end = end_limit.min(max_ahead_end);
+    if playhead >= window_end || playhead >= effective_end {
+        return None;
+    }
+    let start_block = playhead / BLOCK;
+    let end_block = window_end.min(effective_end).div_ceil(BLOCK);
+    let hard_end_block = effective_end.div_ceil(BLOCK);
+
+    let mut chosen = None;
+    for b in start_block..end_block {
+        let block_limit = BLOCK.min(effective_end.saturating_sub(b * BLOCK));
+        let existing = store.sizes.get(&b).copied().unwrap_or(0);
+        if existing >= block_limit || owners.contains_key(&b) {
             continue;
         }
-        if running.contains(&b) {
-            priority_running += 1;
-        } else if priority_running + result.len() < 2 {
-            result.push(b);
-        } else {
-            break;
+        if retry_after.get(&b).is_some_and(|(until, _)| *until > now) {
+            continue;
         }
-        if priority_running + result.len() >= 2 {
-            break;
-        }
-        b += 1;
+        chosen = Some((b, existing));
+        break;
     }
-    let mut stripe = start_block;
-    while stripe < end_block && result.len() < count {
-        let limit = stripe.saturating_add(stride).min(end_block);
-        if !(stripe..limit).any(|x| running.contains(&x) || result.contains(&x)) {
-            let mut b = stripe;
-            while b < limit && cached(b) {
-                b += 1;
-            }
-            if b < limit {
-                result.push(b);
-            }
-        }
-        stripe = limit;
+    let (b, existing) = chosen?;
+    let req_start = b * BLOCK + existing;
+    let include_next = b + 1 < hard_end_block
+        && store.sizes.get(&(b + 1)).copied().unwrap_or(0) == 0
+        && !owners.contains_key(&(b + 1))
+        && retry_after
+            .get(&(b + 1))
+            .is_none_or(|(until, _)| *until <= now);
+    let span_end_block = if include_next { b + 2 } else { b + 1 };
+    let req_end = (span_end_block * BLOCK).min(effective_end);
+    let req_len = req_end.saturating_sub(req_start);
+    if req_len == 0 {
+        return None;
     }
-    let mut b = start_block;
-    while result.len() < count && b < end_block {
-        if !running.contains(&b) && !result.contains(&b) && !cached(b) {
-            result.push(b);
-        }
-        b += 1;
-    }
-    result
+    let blocks = if include_next {
+        vec![b, b + 1]
+    } else {
+        vec![b]
+    };
+    Some((req_start, req_len, blocks))
 }
 
-const DIRECT_CONNECTIONS: usize = 16;
-const BOUNDED_RANGE_CHUNK: u64 = 8 * 1024 * 1024;
-
-struct DirectPool {
-    client: reqwest::Client,
-    epoch: Arc<std::sync::atomic::AtomicU64>,
+struct ActiveRequest {
+    id: u64,
+    start: u64,
+    len: u64,
+    blocks: Vec<u64>,
+    started_at: Instant,
+    first_byte_ms: AtomicU64,
+    last_byte_ms: AtomicU64,
+    bytes: AtomicU64,
+    status: std::sync::atomic::AtomicU16,
     token: tokio_util::sync::CancellationToken,
-    running: Arc<parking_lot::Mutex<std::collections::HashSet<u64>>>,
-    retry: Arc<parking_lot::Mutex<std::collections::BTreeMap<u64, Instant>>>,
-    workers: usize,
-    sample: Option<Instant>,
-    last_focus_block: Option<u64>,
+    cancel_reason: Mutex<Option<&'static str>>,
 }
 
-impl DirectPool {
+impl ActiveRequest {
+    fn end_byte(&self) -> u64 {
+        self.start.saturating_add(self.len)
+    }
+
+    fn last_activity(&self) -> Instant {
+        let ms = self.last_byte_ms.load(Ordering::Acquire);
+        if ms == u64::MAX {
+            self.started_at
+        } else {
+            self.started_at + Duration::from_millis(ms)
+        }
+    }
+}
+
+enum OutcomeKind {
+    Completed,
+    Throttled { active_at_send: usize },
+    Cancelled,
+    Failed { requeue_immediate: bool },
+}
+
+struct RequestOutcome {
+    id: u64,
+    blocks: Vec<u64>,
+    bytes: u64,
+    kind: OutcomeKind,
+}
+
+struct RequestLogGuard {
+    req: Arc<ActiveRequest>,
+    end_reason: &'static str,
+}
+
+impl Drop for RequestLogGuard {
+    fn drop(&mut self) {
+        let status = self.req.status.load(Ordering::Acquire);
+        let fb = self.req.first_byte_ms.load(Ordering::Acquire);
+        let bytes = self.req.bytes.load(Ordering::Acquire);
+        eprintln!(
+            "disk_cache: req id={} start={} length={} status={} first_byte_ms={} bytes={} end_reason={}",
+            self.req.id,
+            self.req.start,
+            self.req.len,
+            if status == 0 {
+                "-".to_owned()
+            } else {
+                status.to_string()
+            },
+            if fb == u64::MAX {
+                "-".to_owned()
+            } else {
+                fb.to_string()
+            },
+            bytes,
+            self.end_reason,
+        );
+    }
+}
+
+struct RangePool {
+    client: reqwest::Client,
+    next_req_id: u64,
+    started_at: Instant,
+    active: BTreeMap<u64, Arc<ActiveRequest>>,
+    retry_after: BTreeMap<u64, (Instant, u32)>,
+    conn_limit: usize,
+    throttle_backoff_level: u32,
+    throttle_until: Option<Instant>,
+    last_throttle_at: Option<Instant>,
+    success_since_throttle: bool,
+    done_tx: crossbeam_channel::Sender<RequestOutcome>,
+    done_rx: crossbeam_channel::Receiver<RequestOutcome>,
+}
+
+impl RangePool {
     fn new() -> Option<Self> {
+        let (done_tx, done_rx) = crossbeam_channel::unbounded();
         Some(Self {
             client: direct_http_client()?,
-            epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            token: tokio_util::sync::CancellationToken::new(),
-            running: Default::default(),
-            retry: Default::default(),
-            workers: 2,
-            sample: None,
-            last_focus_block: None,
+            next_req_id: 1,
+            started_at: Instant::now(),
+            active: BTreeMap::new(),
+            retry_after: BTreeMap::new(),
+            conn_limit: MAX_POOL_CONNS,
+            throttle_backoff_level: 0,
+            throttle_until: None,
+            last_throttle_at: None,
+            success_since_throttle: false,
+            done_tx,
+            done_rx,
         })
     }
 
-    fn cancel_all(&mut self) {
-        self.epoch.fetch_add(1, Ordering::AcqRel);
-        self.token.cancel();
-        self.token = tokio_util::sync::CancellationToken::new();
-        self.running.lock().clear();
-        self.retry.lock().clear();
-        self.last_focus_block = None;
-    }
-
-    fn adjust(&mut self, now: Instant) {
-        self.workers = self.workers.max(2);
-        if now.duration_since(*self.sample.get_or_insert(now)) >= Duration::from_secs(1) {
-            self.sample = Some(now);
-            self.workers = (self.workers * 2).min(DIRECT_CONNECTIONS - 1);
+    fn cancel_request(
+        &mut self,
+        id: u64,
+        reason: &'static str,
+        owners: &mut BTreeMap<u64, u64>,
+    ) {
+        if let Some(req) = self.active.remove(&id) {
+            for &b in &req.blocks {
+                if owners.get(&b) == Some(&id) {
+                    owners.remove(&b);
+                }
+            }
+            *req.cancel_reason.lock() = Some(reason);
+            req.token.cancel();
         }
     }
 
+    fn cancel_all(&mut self, reason: &'static str, owners: &mut BTreeMap<u64, u64>) {
+        let ids: Vec<u64> = self.active.keys().copied().collect();
+        for id in ids {
+            self.cancel_request(id, reason, owners);
+        }
+    }
+
+    fn record_throttle(&mut self, active_at_send: usize, now: Instant) {
+        // Avoid double-decrementing past the lowest failing concurrency in the same wave.
+        let same_wave = self
+            .last_throttle_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(250));
+        if same_wave {
+            self.conn_limit = self.conn_limit.min(active_at_send.saturating_sub(1).max(1));
+        } else {
+            let base = self.conn_limit.min(active_at_send.max(1));
+            self.conn_limit = base.saturating_sub(1).max(1);
+            self.throttle_backoff_level = (self.throttle_backoff_level + 1).min(5);
+        }
+        let delay_ms = (500u64 << (self.throttle_backoff_level.saturating_sub(1))).min(8000);
+        self.throttle_until = Some(now + Duration::from_millis(delay_ms));
+        self.last_throttle_at = Some(now);
+        self.success_since_throttle = false;
+    }
+
+    fn maybe_recover_limit(&mut self, now: Instant) {
+        if self.conn_limit < MAX_POOL_CONNS
+            && self.success_since_throttle
+            && self
+                .last_throttle_at
+                .is_some_and(|t| now.duration_since(t) >= THROTTLE_RECOVERY)
+        {
+            self.conn_limit = (self.conn_limit + 1).min(MAX_POOL_CONNS);
+            self.throttle_backoff_level = 0;
+            self.last_throttle_at = (self.conn_limit < MAX_POOL_CONNS).then_some(now);
+        }
+    }
+
+    fn drain_outcomes(&mut self, shared: &Arc<Shared>, now: Instant) {
+        while let Ok(outcome) = self.done_rx.try_recv() {
+            let was_active = self.active.remove(&outcome.id).is_some();
+            let mut cleared_issue = false;
+            {
+                let mut s = shared.state.lock();
+                for &b in &outcome.blocks {
+                    if s.owners.get(&b) == Some(&outcome.id) {
+                        s.owners.remove(&b);
+                    }
+                }
+                if outcome.bytes > 0 && s.issue == Some("VAL-107") {
+                    s.issue = None;
+                    cleared_issue = true;
+                }
+            }
+            if cleared_issue {
+                shared.wake.notify_all();
+            }
+            if !was_active {
+                // Already cancelled/removed by coordinator; its blocks were already released.
+                continue;
+            }
+            match outcome.kind {
+                OutcomeKind::Completed => {
+                    for b in &outcome.blocks {
+                        self.retry_after.remove(b);
+                    }
+                    if outcome.bytes > 0 {
+                        self.success_since_throttle = true;
+                        self.throttle_backoff_level = 0;
+                    }
+                }
+                OutcomeKind::Throttled { active_at_send } => {
+                    for b in &outcome.blocks {
+                        self.retry_after.remove(b);
+                    }
+                    self.record_throttle(active_at_send, now);
+                }
+                OutcomeKind::Cancelled => {
+                    for b in &outcome.blocks {
+                        self.retry_after.remove(b);
+                    }
+                }
+                OutcomeKind::Failed { requeue_immediate } => {
+                    if outcome.bytes > 0 {
+                        self.success_since_throttle = true;
+                    }
+                    if requeue_immediate {
+                        for b in &outcome.blocks {
+                            self.retry_after.remove(b);
+                        }
+                    } else {
+                        for &b in &outcome.blocks {
+                            let fails = self
+                                .retry_after
+                                .get(&b)
+                                .map_or(0, |(_, c)| *c)
+                                .saturating_add(1);
+                            let delay_ms = (200u64 << fails.saturating_sub(1).min(3)).min(2000);
+                            self.retry_after
+                                .insert(b, (now + Duration::from_millis(delay_ms), fails));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn furthest_active(&self, playhead: u64, exclude: Option<u64>) -> Option<u64> {
+        self.active
+            .values()
+            .filter(|r| Some(r.id) != exclude)
+            .max_by_key(|r| (r.start.abs_diff(playhead), r.id))
+            .map(|r| r.id)
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn schedule(
+    fn tick(
         &mut self,
         shared: &Arc<Shared>,
         source: &str,
         validator: &str,
         size: u64,
-        offset: u64,
-        ahead: u64,
-        primary_block: u64,
-    ) {
-        let Some(rt) = direct_runtime() else { return };
-        let focus_block = offset / BLOCK;
-        if self
-            .last_focus_block
-            .is_some_and(|last| last.abs_diff(focus_block) > 2)
-        {
-            self.cancel_all();
-        }
-        self.last_focus_block = Some(focus_block);
+        limits: Limits,
+    ) -> Duration {
         let now = Instant::now();
-        self.retry.lock().retain(|_, until| *until > now);
-        self.adjust(now);
-        let active = self.running.lock().len();
-        let avail = self.workers.saturating_sub(active);
-        if avail == 0 {
-            return;
-        }
-        let end_block = offset.saturating_add(ahead).min(size).div_ceil(BLOCK);
-        // Approximate 60s stride using observed transfer rate when available.
-        let bps = shared.meter.stats().bytes_per_second;
-        let stride_blocks = if bps > 0 {
-            (bps.saturating_mul(60) / BLOCK).max(1)
-        } else {
-            4
+        self.drain_outcomes(shared, now);
+        self.maybe_recover_limit(now);
+        self.retry_after.retain(|_, (until, _)| *until > now);
+
+        let Some(rt) = direct_runtime() else {
+            return Duration::from_millis(250);
         };
-        let mut running = self.running.lock();
-        let retry = self.retry.lock();
-        let blocks = {
-            let s = shared.state.lock();
-            let Some(store) = s.store.as_ref() else {
-                return;
-            };
-            direct_targets(focus_block, end_block, stride_blocks, avail, &running, |b| {
-                b == primary_block
-                    || retry.contains_key(&b)
-                    || store.sizes.get(&b).copied().unwrap_or(0)
-                        >= BLOCK.min(size.saturating_sub(b * BLOCK))
-            })
-        };
-        drop(retry);
-        let epoch_val = self.epoch.load(Ordering::Acquire);
-        for b in blocks {
-            let block_start = b * BLOCK;
-            let block_len = BLOCK.min(size.saturating_sub(block_start));
-            if block_len == 0 {
-                continue;
+
+        let mut to_spawn = Vec::new();
+        let mut stall_wait = None;
+        let speed_bps = shared.meter.stats().bytes_per_second as f64;
+        let warmup_elapsed = self.started_at.elapsed() >= Duration::from_millis(250);
+
+        {
+            let mut s = shared.state.lock();
+            if s.resuming && s.resume_deadline.is_some_and(|t| now >= t) {
+                s.resuming = false;
+                s.resume_deadline = None;
             }
-            running.insert(b);
+            let resuming = s.resuming;
+            let playhead = s.offset.min(size);
+            let duration_secs = s.duration_secs;
+            let outro_secs = s.outro_secs;
+            let State { store, owners, .. } = &mut *s;
+            let Some(store) = store.as_mut() else {
+                return Duration::from_millis(100);
+            };
+            if store.heartbeat.elapsed() > Duration::from_secs(10) {
+                store.touch();
+            }
+            let ahead = if resuming && !store.sizes.is_empty() {
+                limits.ahead.min(2 * BLOCK)
+            } else {
+                limits.ahead
+            };
+            let contiguous = store.next_gap(playhead).min(size).saturating_sub(playhead);
+            let plan = compute_window_plan(
+                playhead,
+                size,
+                duration_secs,
+                outro_secs,
+                ahead,
+                contiguous,
+                speed_bps,
+                warmup_elapsed,
+            );
+
+            // 8. After a seek, cancel requests outside the new window.
+            let outside_ids: Vec<u64> = self
+                .active
+                .values()
+                .filter(|r| r.end_byte() <= plan.playhead || r.start >= plan.window_end)
+                .map(|r| r.id)
+                .collect();
+            for id in outside_ids {
+                self.cancel_request(id, "seek", owners);
+            }
+
+            // 5. If the first missing segment gets no bytes for 4s, cancel it and
+            // re-request from its last written byte. If buffer < 30s, cancel the
+            // furthest request first.
+            let first_missing = store.next_gap(plan.playhead).min(plan.end_limit);
+            if first_missing < plan.end_limit {
+                if let Some(&stalled_id) = owners.get(&(first_missing / BLOCK)) {
+                    if let Some(stalled_req) = self.active.get(&stalled_id).cloned() {
+                        let elapsed = now.duration_since(stalled_req.last_activity());
+                        if elapsed >= STALL_TIMEOUT {
+                            if plan.buffer_secs < 30.0 {
+                                if let Some(furthest_id) =
+                                    self.furthest_active(plan.playhead, Some(stalled_id))
+                                {
+                                    self.cancel_request(furthest_id, "preempt", owners);
+                                }
+                            }
+                            for &b in &stalled_req.blocks {
+                                self.retry_after.remove(&b);
+                            }
+                            self.cancel_request(stalled_id, "stall", owners);
+                        } else {
+                            stall_wait = Some(STALL_TIMEOUT - elapsed);
+                        }
+                    }
+                }
+            }
+
+            // Enforce current throttle connection limit, cancelling furthest first.
+            while self.active.len() > self.conn_limit {
+                let Some(furthest_id) = self.furthest_active(plan.playhead, None) else {
+                    break;
+                };
+                self.cancel_request(furthest_id, "preempt", owners);
+            }
+
+            let desired = plan.target_conns.min(self.conn_limit);
+            let throttle_ready = self.throttle_until.is_none_or(|u| now >= u);
+            if throttle_ready {
+                self.throttle_until = None;
+                let max_ahead_end = plan.playhead.saturating_add(ahead);
+                while self.active.len() < desired {
+                    let Some((req_start, req_len, blocks)) = find_nearest_segment(
+                        store,
+                        owners,
+                        &self.retry_after,
+                        plan.playhead,
+                        plan.window_end,
+                        plan.end_limit,
+                        max_ahead_end,
+                        now,
+                    ) else {
+                        break;
+                    };
+                    let req_id = self.next_req_id;
+                    self.next_req_id += 1;
+                    for &b in &blocks {
+                        debug_assert!(!owners.contains_key(&b));
+                        owners.insert(b, req_id);
+                    }
+                    let req_state = Arc::new(ActiveRequest {
+                        id: req_id,
+                        start: req_start,
+                        len: req_len,
+                        blocks,
+                        started_at: Instant::now(),
+                        first_byte_ms: AtomicU64::new(u64::MAX),
+                        last_byte_ms: AtomicU64::new(u64::MAX),
+                        bytes: AtomicU64::new(0),
+                        status: std::sync::atomic::AtomicU16::new(0),
+                        token: tokio_util::sync::CancellationToken::new(),
+                        cancel_reason: Mutex::new(None),
+                    });
+                    self.active.insert(req_id, req_state.clone());
+                    let active_at_send = self.active.len();
+                    to_spawn.push((req_state, active_at_send));
+                }
+            }
+        }
+
+        for (req_state, active_at_send) in to_spawn {
             let client = self.client.clone();
             let url = source.to_owned();
             let validator = validator.to_owned();
             let shared = shared.clone();
-            let epoch = self.epoch.clone();
-            let stop = self.token.clone();
-            let running_ref = self.running.clone();
-            let retry_ref = self.retry.clone();
+            let done_tx = self.done_tx.clone();
             rt.spawn(async move {
-                let res = tokio::select! {
-                    biased;
-                    _ = stop.cancelled() => Err(io::ErrorKind::Interrupted),
-                    r = fetch_direct_block(&client, &url, &validator, block_start, block_len, size, &shared, &epoch, epoch_val) => r,
-                };
-                if epoch.load(Ordering::Acquire) == epoch_val {
-                    running_ref.lock().remove(&b);
-                    if res.is_err() {
-                        retry_ref.lock().insert(b, Instant::now() + Duration::from_secs(5));
-                    }
-                }
+                run_segment_request(
+                    client,
+                    url,
+                    validator,
+                    size,
+                    req_state,
+                    active_at_send,
+                    shared,
+                    done_tx,
+                )
+                .await;
             });
         }
-    }
-}
 
-impl Drop for DirectPool {
-    fn drop(&mut self) {
-        self.cancel_all();
+        let mut wait = if self.active.is_empty() && self.retry_after.is_empty() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(200)
+        };
+        if let Some(sw) = stall_wait {
+            wait = wait.min(sw.max(Duration::from_millis(20)));
+        }
+        if let Some(u) = self.throttle_until {
+            if u > now {
+                wait = wait.min(u - now);
+            }
+        }
+        for &(until, _) in self.retry_after.values() {
+            if until > now {
+                wait = wait.min(until - now);
+            }
+        }
+        if self.conn_limit < MAX_POOL_CONNS {
+            if let Some(t) = self.last_throttle_at {
+                let rec = THROTTLE_RECOVERY.saturating_sub(now.duration_since(t));
+                if !rec.is_zero() {
+                    wait = wait.min(rec);
+                }
+            }
+        }
+        wait
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn fetch_direct_block(
+async fn run_segment_request(
+    client: reqwest::Client,
+    url: String,
+    validator: String,
+    size: u64,
+    req_state: Arc<ActiveRequest>,
+    active_at_send: usize,
+    shared: Arc<Shared>,
+    done_tx: crossbeam_channel::Sender<RequestOutcome>,
+) {
+    let _active_meter = shared.meter.begin();
+    let mut log_guard = RequestLogGuard {
+        req: req_state.clone(),
+        end_reason: "stopped",
+    };
+    let stop = req_state.token.clone();
+    let outcome = tokio::select! {
+        biased;
+        _ = stop.cancelled() => {
+            let reason = req_state.cancel_reason.lock().unwrap_or("stopped");
+            log_guard.end_reason = reason;
+            OutcomeKind::Cancelled
+        }
+        res = fetch_segment(&client, &url, &validator, size, &req_state, active_at_send, &shared) => {
+            match res {
+                Ok(()) => {
+                    log_guard.end_reason = "complete";
+                    OutcomeKind::Completed
+                }
+                Err((reason, kind)) => {
+                    log_guard.end_reason = reason;
+                    kind
+                }
+            }
+        }
+    };
+    let bytes = req_state.bytes.load(Ordering::Acquire);
+    let _ = done_tx.send(RequestOutcome {
+        id: req_state.id,
+        blocks: req_state.blocks.clone(),
+        bytes,
+        kind: outcome,
+    });
+    let _guard = shared.state.lock();
+    shared.wake.notify_all();
+}
+
+async fn fetch_segment(
     client: &reqwest::Client,
     url: &str,
     validator: &str,
-    start: u64,
-    len: u64,
     size: u64,
+    req_state: &ActiveRequest,
+    active_at_send: usize,
     shared: &Arc<Shared>,
-    epoch: &Arc<std::sync::atomic::AtomicU64>,
-    epoch_val: u64,
-) -> Result<(), io::ErrorKind> {
-    let end = start + len - 1;
-    let range = format!("bytes={start}-{end}");
-    let mut attempt = 0u32;
-    let mut response = loop {
-        let mut req = client
-            .get(url)
-            .header("Accept-Encoding", "identity")
-            .header("Range", &range);
-        if !validator.is_empty() {
-            req = req.header("If-Match", validator);
+) -> Result<(), (&'static str, OutcomeKind)> {
+    let end = req_state.start + req_state.len - 1;
+    let range = format!("bytes={}-{end}", req_state.start);
+    let mut req = client
+        .get(url)
+        .header("Accept-Encoding", "identity")
+        .header("Range", &range);
+    if !validator.is_empty() && !validator.starts_with("W/") {
+        req = req.header("If-Range", validator);
+    }
+    let mut response = match tokio::time::timeout(Duration::from_secs(15), req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => {
+            return Err((
+                "connect_error",
+                OutcomeKind::Failed {
+                    requeue_immediate: false,
+                },
+            ));
         }
-        match tokio::time::timeout(Duration::from_secs(15), req.send()).await {
-            Ok(Ok(r)) if r.status().as_u16() == 206 => break r,
-            Ok(Ok(r)) if r.status().as_u16() == 403 && attempt < 2 => {
-                attempt += 1;
-                tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
-            }
-            _ => return Err(io::ErrorKind::ConnectionAborted),
+        Err(_) => {
+            return Err((
+                "timeout",
+                OutcomeKind::Failed {
+                    requeue_immediate: false,
+                },
+            ));
         }
     };
-    let ok_range = response
+    let status = response.status().as_u16();
+    req_state.status.store(status, Ordering::Release);
+    if status == 403 || status == 429 {
+        let reason = if status == 403 {
+            "http_403"
+        } else {
+            "http_429"
+        };
+        return Err((reason, OutcomeKind::Throttled { active_at_send }));
+    }
+    if status != 206 {
+        return Err((
+            "http_status",
+            OutcomeKind::Failed {
+                requeue_immediate: false,
+            },
+        ));
+    }
+    let content_range = response
         .headers()
         .get("content-range")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| parse_content_range_size(v, start))
-        == Some(size);
-    if !ok_range {
-        return Err(io::ErrorKind::InvalidData);
+        .and_then(|v| v.to_str().ok());
+    let cr_total = content_range.and_then(|v| parse_content_range_size(v, req_state.start));
+    let etag = response.headers().get("etag").and_then(|v| v.to_str().ok());
+    let etag_ok = validator.is_empty() || etag.is_none_or(|e| e == validator);
+    if cr_total != Some(size) || !etag_ok {
+        return Err((
+            "invalid_range",
+            OutcomeKind::Failed {
+                requeue_immediate: false,
+            },
+        ));
     }
-    let mut data = Vec::with_capacity(len as usize);
-    while data.len() < len as usize {
-        if shared.stopped.load(Ordering::Acquire) || epoch.load(Ordering::Acquire) != epoch_val {
-            return Err(io::ErrorKind::Interrupted);
+    let mut pos = req_state.start;
+    let limit = req_state.start + req_state.len;
+    while pos < limit {
+        if shared.stopped.load(Ordering::Acquire) {
+            return Err(("stopped", OutcomeKind::Cancelled));
         }
-        let chunk = response
-            .chunk()
-            .await
-            .map_err(|_| io::ErrorKind::ConnectionReset)?
-            .ok_or(io::ErrorKind::UnexpectedEof)?;
-        let need = len as usize - data.len();
+        let chunk = match response.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                let bytes = req_state.bytes.load(Ordering::Acquire);
+                return Err((
+                    "eof",
+                    OutcomeKind::Failed {
+                        requeue_immediate: bytes > 0,
+                    },
+                ));
+            }
+            Err(_) => {
+                let bytes = req_state.bytes.load(Ordering::Acquire);
+                return Err((
+                    "read_error",
+                    OutcomeKind::Failed {
+                        requeue_immediate: bytes > 0,
+                    },
+                ));
+            }
+        };
+        let need = (limit - pos) as usize;
         let take = chunk.len().min(need);
-        shared.meter.record(take);
-        data.extend_from_slice(&chunk[..take]);
+        if take == 0 {
+            continue;
+        }
+        let elapsed_ms = req_state
+            .started_at
+            .elapsed()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        let _ = req_state.first_byte_ms.compare_exchange(
+            u64::MAX,
+            elapsed_ms,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        req_state.last_byte_ms.store(elapsed_ms, Ordering::Release);
+        let write_res = {
+            let mut s = shared.state.lock();
+            let anchor = if s.ranges && s.resuming {
+                s.store.as_ref().and_then(Store::median_block)
+            } else {
+                Some(s.offset / BLOCK)
+            };
+            let State {
+                store,
+                owners,
+                frontier,
+                ..
+            } = &mut *s;
+            match store.as_mut() {
+                Some(store) => {
+                    let r =
+                        write_pool_span(store, pos, &chunk[..take], anchor, owners, req_state.id);
+                    if r.is_ok() {
+                        *frontier = store.next_gap(0);
+                        shared.wake.notify_all();
+                    }
+                    r
+                }
+                None => Err(io::ErrorKind::Interrupted.into()),
+            }
+        };
+        match write_res {
+            Ok(n) => {
+                if n > 0 {
+                    shared.meter.record(n as usize);
+                    req_state.bytes.fetch_add(n, Ordering::AcqRel);
+                }
+                pos += take as u64;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                let reason = req_state.cancel_reason.lock().unwrap_or("stopped");
+                return Err((reason, OutcomeKind::Cancelled));
+            }
+            Err(_) => {
+                return Err((
+                    "write_gap",
+                    OutcomeKind::Failed {
+                        requeue_immediate: true,
+                    },
+                ));
+            }
+        }
     }
-    if shared.stopped.load(Ordering::Acquire) || epoch.load(Ordering::Acquire) != epoch_val {
-        return Err(io::ErrorKind::Interrupted);
+    Ok(())
+}
+
+fn run_range_pool(shared: &Arc<Shared>, url: &str, validator: &str, size: u64, limits: Limits) -> io::Result<()> {
+    let mut pool = RangePool::new().ok_or(io::ErrorKind::Other)?;
+    while !shared.stopped.load(Ordering::Acquire) {
+        let target = shared
+            .state
+            .lock()
+            .redirect
+            .clone()
+            .unwrap_or_else(|| url.to_owned());
+        let wait_for = pool.tick(shared, &target, validator, size, limits);
+        let mut s = shared.state.lock();
+        if shared.stopped.load(Ordering::Acquire) {
+            break;
+        }
+        if !pool.done_rx.is_empty() {
+            continue;
+        }
+        shared.wake.wait_for(&mut s, wait_for);
     }
     let mut s = shared.state.lock();
-    let offset = s.offset;
-    let Some(store) = s.store.as_mut() else {
-        return Err(io::ErrorKind::Interrupted);
-    };
-    let block = start / BLOCK;
-    let existing = store.sizes.get(&block).copied().unwrap_or(0);
-    if existing < len {
-        let _ = store.append_near(start + existing, &data[existing as usize..], Some(offset / BLOCK));
-        shared.wake.notify_all();
-    }
+    pool.cancel_all("stopped", &mut s.owners);
     Ok(())
 }
 
@@ -1578,7 +2219,6 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
     use ureq::ResponseExt;
     let agent = media_agent();
     let mut source = url.to_owned();
-    let mut bounded_ranges = false;
     let mut open = |at: u64, startup: bool| {
         let request = |target: &str, end: Option<u64>| {
             let range = match end {
@@ -1599,30 +2239,16 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             io::Error::from(io::ErrorKind::Unsupported)
         };
         // Keep the same local socket open while a cold origin becomes ready.
-        // Retry at the requested byte, including partially cached resumes.
-        // Some CDN/Drive workers return 403 (downloadQuotaExceeded) on
-        // open-ended ranges while serving bounded byte ranges normally.
+        // Startup probes use a 1-byte bounded range so range servers return
+        // 206 without streaming unconsumed body bytes, while non-range servers
+        // ignore Range and stream 200 OK from byte 0.
         let started = Instant::now();
         let mut delays = [400, 800, 1600, 3000, 4000].into_iter();
-        let mut forbidden_retries = 0u32;
         let mut response = loop {
-            let req_end = bounded_ranges.then(|| at.saturating_add(BOUNDED_RANGE_CHUNK - 1));
+            let req_end = startup.then_some(at);
             match request(&source, req_end) {
                 Ok(r) => break r,
-                Err(ureq::Error::StatusCode(401)) => return Err(reject("VAL-102")),
-                Err(ureq::Error::StatusCode(403)) if forbidden_retries < 3 => {
-                    forbidden_retries += 1;
-                    bounded_ranges = true;
-                    let deadline = Instant::now() + Duration::from_millis(250 * u64::from(forbidden_retries));
-                    let mut state = shared.state.lock();
-                    while Instant::now() < deadline {
-                        if shared.stopped.load(Ordering::Acquire) {
-                            return Err(io::ErrorKind::Interrupted.into());
-                        }
-                        shared.wake.wait_until(&mut state, deadline);
-                    }
-                }
-                Err(ureq::Error::StatusCode(403)) => return Err(reject("VAL-102")),
+                Err(ureq::Error::StatusCode(401 | 403)) => return Err(reject("VAL-102")),
                 Err(ureq::Error::StatusCode(404 | 410)) => return Err(reject("VAL-104")),
                 Err(ureq::Error::StatusCode(429)) => return Err(reject("VAL-115")),
                 Err(ureq::Error::StatusCode(400..=407 | 409..=499)) =>
@@ -1645,7 +2271,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         };
         if matches!(media_type(&response).as_str(), "text/html" | "application/xhtml+xml") {
             let history = response.get_redirect_history().unwrap_or_default();
-            (source, response) = resolve_page(history, |target| request(target, None)).map_err(reject)?;
+            (source, response) = resolve_page(history, |target| request(target, Some(at))).map_err(reject)?;
             // Retain the selected URL if the disk store cannot open or length is unknown.
             shared.state.lock().redirect = Some(source.clone());
         }
@@ -1689,8 +2315,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                     s.handshake_failed = false;
                     shared.wake.notify_all();
                     drop(s);
-                    heartbeat_until_stopped(shared);
-                    return Ok(());
+                    return run_range_pool(shared, url, &m.etag, m.size, limits);
                 } else {
                     let resp = open(0, true)?;
                     (resp, 0, 0, false, String::new())
@@ -1777,14 +2402,20 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             shared.wake.notify_all();
         }
     }
+
+    // For range sources, the pool is the ONLY writer.
+    if ranges {
+        drop(response);
+        return run_range_pool(shared, url, &validator, size, limits);
+    }
+
+    // Non-range sequential ureq read loop.
     let mut buf = vec![0; 128 * 1024];
     let mut connected = true;
-    let max_failures = if ranges { 10 } else { 3 };
+    let max_failures: u32 = 3;
     let mut failures: u32 = 0;
     let mut retry_at: Option<Instant> = None;
     let mut last_offset = u64::MAX;
-    let pool_source = shared.state.lock().redirect.clone().unwrap_or_else(|| url.to_owned());
-    let mut pool = if ranges { DirectPool::new() } else { None };
     let mut reader = response.body_mut().as_reader();
     while !shared.stopped.load(Ordering::Acquire) {
         let mut s = shared.state.lock();
@@ -1798,7 +2429,6 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             retry_at = None;
             last_offset = offset;
         }
-        let guard_resume = s.ranges && s.resuming;
         let Some(store) = s.store.as_mut() else { break };
         if store.heartbeat.elapsed() > Duration::from_secs(10) {
             store.touch();
@@ -1812,39 +2442,18 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             }
             retry_at = None;
         }
-        let ahead = if guard_resume && !store.sizes.is_empty() {
-            limits.ahead.min(2 * BLOCK)
-        } else {
-            limits.ahead
-        };
         let gap = store.next_gap(offset);
-        if gap >= size || gap >= offset.saturating_add(ahead) {
+        if gap >= size || gap >= offset.saturating_add(limits.ahead) {
             shared.wake.wait_for(&mut s, Duration::from_millis(250));
             continue;
         }
-        let write_at = if ranges {
-            let index = gap / BLOCK;
-            index * BLOCK + store.sizes.get(&index).copied().unwrap_or(0)
-        } else if connected {
-            at
-        } else {
-            0
-        };
+        let write_at = if connected { at } else { 0 };
         let cached = store.next_gap(write_at);
         drop(s);
-        if ranges {
-            if let Some(p) = pool.as_mut() {
-                p.schedule(shared, &pool_source, &validator, size, offset, ahead, write_at / BLOCK);
-            }
-        }
         if !connected || at != write_at {
             match open(write_at, false) {
                 Ok(resp) => {
-                    if ranges {
-                        if !validate_range_response(&resp, write_at, size, &validator) {
-                            return Err(io::ErrorKind::InvalidData.into());
-                        }
-                    } else if resp.status().as_u16() != 200
+                    if resp.status().as_u16() != 200
                         || (!validator.is_empty()
                             && resp.headers().get("etag").and_then(|v| v.to_str().ok())
                                 != Some(validator.as_str()))
@@ -1863,7 +2472,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                     if failures >= max_failures {
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     }
-                    let delay_ms = (250u64 << failures.min(3)).min(2000);
+                    let delay_ms = (250u64 << failures.min(4)).min(4000);
                     retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
                     let mut s = shared.state.lock();
                     if let Some(store) = s.store.as_mut() {
@@ -1895,7 +2504,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                 if failures >= max_failures {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-                let delay_ms = (250u64 << failures.min(3)).min(2000);
+                let delay_ms = (250u64 << failures.min(4)).min(4000);
                 retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
                 let mut s = shared.state.lock();
                 shared.wake.wait_for(&mut s, Duration::from_millis(delay_ms.min(250)));
@@ -1908,7 +2517,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                 if failures >= max_failures {
                     return Err(io::ErrorKind::ConnectionReset.into());
                 }
-                let delay_ms = (250u64 << failures.min(3)).min(2000);
+                let delay_ms = (250u64 << failures.min(4)).min(4000);
                 retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
                 let mut s = shared.state.lock();
                 if let Some(store) = s.store.as_mut() {
@@ -1923,14 +2532,12 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         shared.meter.record(n);
         failures = 0;
         let mut s = shared.state.lock();
-        let anchor = if s.ranges && s.resuming {
-            s.store.as_ref().and_then(Store::median_block)
-        } else {
-            None
-        };
         let Some(store) = s.store.as_mut() else { break };
-        if cached == at {
-            store.append_near(at, &buf[..n], anchor)?;
+        if write_span_to_store(store, at, &buf[..n], None).is_err() {
+            drop(s);
+            connected = false;
+            retry_at = Some(Instant::now() + Duration::from_millis(250));
+            continue;
         }
         at += n as u64;
         s.frontier = s.frontier.max(at);
@@ -1966,14 +2573,131 @@ mod tests {
     }
 
     #[test]
-    fn direct_targets_prioritize_first_two_blocks_and_stripe() {
-        let running = std::collections::HashSet::new();
-        let jobs = direct_targets(0, 12, 4, 3, &running, |_| false);
-        assert_eq!(jobs, vec![0, 1, 4]);
-        let mut busy = std::collections::HashSet::new();
-        busy.insert(0);
-        let next = direct_targets(0, 12, 4, 2, &busy, |_| false);
-        assert_eq!(next, vec![1, 4]);
+    fn range_pool_never_disables_permanently_and_recovers_limit_after_30s() {
+        let mut pool = RangePool::new().unwrap();
+        let now = Instant::now();
+        assert_eq!(pool.conn_limit, MAX_POOL_CONNS);
+        // Simulate 429 when 3 connections were active -> drops limit to 2.
+        pool.record_throttle(3, now);
+        assert_eq!(pool.conn_limit, 2);
+        // Another 429 later drops to minimum 1, never 0 or disabled.
+        pool.record_throttle(2, now + Duration::from_secs(1));
+        assert_eq!(pool.conn_limit, 1);
+        pool.record_throttle(1, now + Duration::from_secs(2));
+        assert_eq!(pool.conn_limit, 1);
+        // 30s without success does not raise limit yet.
+        pool.maybe_recover_limit(now + Duration::from_secs(33));
+        assert_eq!(pool.conn_limit, 1);
+        // After 30s of success, limit raises by 1.
+        pool.success_since_throttle = true;
+        pool.maybe_recover_limit(now + Duration::from_secs(33));
+        assert_eq!(pool.conn_limit, 2);
+    }
+
+    #[test]
+    fn write_span_to_store_crosses_block_boundaries_without_dropping_bytes() {
+        let _guard = shared_root_lock();
+        let dir = std::env::temp_dir().join(format!("valor-span-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut store = Store::open(dir.clone(), "span-".into(), limits(4)).unwrap();
+        let start = BLOCK - 6;
+        let payload = b"0123456789ab";
+        // Pre-seed block 0 up to BLOCK - 2 so we also test overlap skipping across the boundary.
+        let prefix = vec![b'x'; (BLOCK - 6) as usize];
+        store.append_near(0, &prefix, Some(0), |_| false).unwrap();
+        store.append_near(start, b"0123", Some(0), |_| false).unwrap();
+        let written = write_span_to_store(&mut store, start, payload, Some(0)).unwrap();
+        assert_eq!(written, 8);
+        let mut out = vec![0u8; payload.len()];
+        let read = store.read(start, &mut out[..6]).unwrap();
+        assert_eq!(read, 6);
+        let read2 = store.read(BLOCK, &mut out[6..]).unwrap();
+        assert_eq!(read2, 6);
+        assert_eq!(&out, payload);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_pool_span_rejects_write_gap_and_never_evicts_owned_block() {
+        let dir = test_dir();
+        let mut store = Store::open(dir.clone(), "gap-".into(), limits(3)).unwrap();
+        let mut owners = BTreeMap::new();
+        owners.insert(0, 1);
+        owners.insert(1, 2);
+        owners.insert(2, 3);
+        store.append_near(0, b"aaaa", Some(2), |k| owners.contains_key(&k)).unwrap();
+        store.append_near(BLOCK, b"bbbb", Some(2), |k| owners.contains_key(&k)).unwrap();
+        store.append_near(2 * BLOCK, b"cccc", Some(2), |k| owners.contains_key(&k)).unwrap();
+        // Block 3 needs eviction, but blocks 0..=2 are all owned -> StorageFull, never evicts owned.
+        let err = store.append_near(3 * BLOCK, b"dddd", Some(3), |k| owners.contains_key(&k)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        // Unown block 0 -> now block 0 can be evicted, while owned blocks 1 & 2 stay intact.
+        owners.remove(&0);
+        owners.insert(3, 4);
+        store.append_near(3 * BLOCK, b"dddd", Some(3), |k| owners.contains_key(&k)).unwrap();
+        assert!(!store.sizes.contains_key(&0));
+        assert!(store.sizes.contains_key(&1) && store.sizes.contains_key(&2));
+        // Writing to block 0 at offset > 0 (simulating evicted block / write gap) is an error.
+        owners.insert(0, 5);
+        let gap_err = write_pool_span(&mut store, 1024, b"oops", Some(0), &owners, 5).unwrap_err();
+        assert_eq!(gap_err.kind(), io::ErrorKind::InvalidData);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn nearest_segment_assigns_8mib_without_striping_and_single_owner() {
+        let dir = test_dir();
+        let mut store = Store::open(dir.clone(), "seg-".into(), limits(16)).unwrap();
+        let mut owners = BTreeMap::new();
+        let retry = BTreeMap::new();
+        let now = Instant::now();
+        let size = 12 * BLOCK; // 48 MiB
+        // First assignment at playhead 0: blocks [0, 1] (8 MiB).
+        let (s1, l1, b1) = find_nearest_segment(&store, &owners, &retry, 0, 8 * BLOCK, size, size, now).unwrap();
+        assert_eq!((s1, l1, b1.as_slice()), (0, SEGMENT, &[0, 1][..]));
+        for b in b1 {
+            owners.insert(b, 1);
+        }
+        // Second assignment must take nearest unowned [2, 3], not 60s-striped far blocks.
+        let (s2, l2, b2) = find_nearest_segment(&store, &owners, &retry, 0, 8 * BLOCK, size, size, now).unwrap();
+        assert_eq!((s2, l2, b2.as_slice()), (2 * BLOCK, SEGMENT, &[2, 3][..]));
+        // Partial progress in block 4 + empty block 5 -> starts at last written byte in block 4.
+        store.sizes.insert(4, 1024);
+        owners.insert(2, 2);
+        owners.insert(3, 2);
+        let (s3, l3, b3) = find_nearest_segment(&store, &owners, &retry, 0, 8 * BLOCK, size, size, now).unwrap();
+        assert_eq!((s3, l3, b3.as_slice()), (4 * BLOCK + 1024, SEGMENT - 1024, &[4, 5][..]));
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn window_plan_tiers_and_eof_outro_clamping() {
+        let size = 100 * 1024 * 1024;
+        let duration = 100.0; // 1 MiB/s
+        // <30s: 2 conns (4 if slow), 30s window.
+        let p_fast = compute_window_plan(0, size, duration, None, size, 10 * 1024 * 1024, 2.0 * 1024.0 * 1024.0, true);
+        assert_eq!(p_fast.target_conns, 2);
+        assert_eq!(p_fast.window_end, 30 * 1024 * 1024);
+        let p_slow = compute_window_plan(0, size, duration, None, size, 10 * 1024 * 1024, 1.0 * 1024.0 * 1024.0, true);
+        assert_eq!(p_slow.target_conns, 4);
+        // 30-60s: 3 conns, 60s window.
+        let p_mid = compute_window_plan(0, size, duration, None, size, 35 * 1024 * 1024, 2.0 * 1024.0 * 1024.0, true);
+        assert_eq!(p_mid.target_conns, 3);
+        assert_eq!(p_mid.window_end, 60 * 1024 * 1024);
+        // >60s: up to 5 conns, 90s+ window.
+        let p_high = compute_window_plan(0, size, duration, None, size, 65 * 1024 * 1024, 2.0 * 1024.0 * 1024.0, true);
+        assert_eq!(p_high.target_conns, 5);
+        assert!(p_high.window_end >= 90 * 1024 * 1024);
+        // Clamp to outro.
+        let p_outro = compute_window_plan(10 * 1024 * 1024, size, duration, Some(25.0), size, 0, 0.0, true);
+        assert_eq!(p_outro.end_limit, 25 * 1024 * 1024);
+        assert_eq!(p_outro.window_end, 25 * 1024 * 1024);
+        // Clamp to EOF.
+        let p_eof = compute_window_plan(90 * 1024 * 1024, size, duration, None, size, 0, 0.0, true);
+        assert_eq!(p_eof.window_end, size);
     }
 
     #[test]
@@ -2034,21 +2758,39 @@ mod tests {
         let _guard = shared_root_lock();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/referral", listener.local_addr().unwrap());
-        thread::spawn(move || {
-            for reply in [
-                "302 Found\r\nLocation: /video.mkv\r\nContent-Length: 0\r\n\r\n",
-                "206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Type: video/x-matroska\r\nContent-Length: 4\r\n\r\ntest",
-            ] {
-                let (mut conn, _) = listener.accept().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut conn, _)) = listener.accept() else { break };
                 let mut buf = [0; 2048];
-                let _ = conn.read(&mut buf).unwrap();
-                write!(conn, "HTTP/1.1 {reply}").unwrap();
+                let n = conn.read(&mut buf).unwrap_or(0);
+                if n == 0 { continue; }
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let path = text.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("/");
+                if path == "/referral" {
+                    let _ = write!(conn, "HTTP/1.1 302 Found\r\nLocation: /video.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                } else {
+                    let range = text.lines()
+                        .filter_map(|l| l.split_once(':'))
+                        .find(|(k, _)| k.eq_ignore_ascii_case("Range"))
+                        .and_then(|(_, v)| v.trim().strip_prefix("bytes=")?.split_once('-'));
+                    let start = range.and_then(|(a, _)| a.parse::<usize>().ok()).unwrap_or(0);
+                    let end = range.and_then(|(_, b)| b.parse::<usize>().ok()).unwrap_or(3).min(3);
+                    let body = &b"test"[start..=end];
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/4\r\nContent-Type: video/x-matroska\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = conn.write_all(body);
+                }
             }
         });
         let session = Session::start(&url, NetworkCache::default()).unwrap();
         let response = ureq::get(&session.url).call().unwrap();
         assert_eq!(response.into_body().read_to_vec().unwrap(), b"test");
         assert_eq!(session.issue(), None);
+        drop(session);
+        let _ = server.join();
     }
 
     #[test]
@@ -2405,27 +3147,36 @@ mod tests {
 
         let server = thread::spawn(move || {
             let mut req_num = 0;
-            while req_num < 4 {
+            while req_num < 5 {
                 let Ok((mut s, _)) = origin.accept() else { break };
                 req_num += 1;
                 let mut req = [0u8; 1024];
                 let n = s.read(&mut req).unwrap_or(0);
                 let text = String::from_utf8_lossy(&req[..n]);
-                let start = text
+                let (start, req_end) = text
                     .lines()
                     .filter_map(|l| l.split_once(':'))
                     .find(|(k, _)| k.eq_ignore_ascii_case("Range"))
                     .and_then(|(_, v)| v.trim().strip_prefix("bytes=")?.split_once('-'))
-                    .and_then(|(a, _)| a.parse::<usize>().ok())
-                    .unwrap_or(0);
-                let end = payload.len() - 1;
+                    .map(|(a, b)| (a.parse::<usize>().unwrap_or(0), b.parse::<usize>().ok()))
+                    .unwrap_or((0, None));
                 if req_num <= 2 {
                     assert_eq!(start, 0);
                     write!(s, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     continue;
                 }
                 if req_num == 3 {
+                    let end = req_end.unwrap_or(0).min(payload.len() - 1);
+                    let slice = &payload[start..=end];
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        slice.len()
+                    );
+                    let _ = s.write_all(slice);
+                } else if req_num == 4 {
                     // Send only the first 300 bytes and drop the connection abruptly.
+                    let end = payload.len() - 1;
                     let slice = &payload[start..start + 300];
                     let _ = write!(
                         s,
@@ -2435,6 +3186,7 @@ mod tests {
                     let _ = s.write_all(slice);
                 } else {
                     assert_eq!(start, 300);
+                    let end = payload.len() - 1;
                     let slice = &payload[start..];
                     let _ = write!(
                         s,
@@ -2479,13 +3231,380 @@ mod tests {
             store.append(index * BLOCK, b"cached").unwrap();
         }
         let anchor = store.median_block();
-        store.append_near(0, b"header", anchor).unwrap();
+        store.append_near(0, b"header", anchor, |_| false).unwrap();
         // Only one edge block should be evicted to fit the header probe.
         assert_eq!(blocks(&dir).unwrap().len(), 4);
         assert!(store.sizes.contains_key(&0));
         assert!(store.sizes.contains_key(&11));
         assert!(store.sizes.contains_key(&12));
         drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn parse_http_range(text: &str, total: usize) -> Option<(usize, usize)> {
+        let (a, b) = text
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("Range"))?
+            .1
+            .trim()
+            .strip_prefix("bytes=")?
+            .split_once('-')?;
+        let start = a.parse::<usize>().ok()?;
+        let end = b
+            .parse::<usize>()
+            .ok()
+            .unwrap_or(total.saturating_sub(1))
+            .min(total.saturating_sub(1));
+        (start <= end).then_some((start, end))
+    }
+
+    fn make_pattern_payload(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i >> 12) ^ (i * 31)) as u8).collect()
+    }
+
+    #[test]
+    fn mock_server_slow_first_segment_cancels_at_4s_and_never_gets_early_eof() {
+        let _dir_guard = shared_root_lock();
+        let payload = Arc::new(make_pattern_payload(24 * 1024 * 1024));
+        let total = payload.len();
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/slow-first.bin", origin.local_addr().unwrap());
+        let dir = root();
+        let _ = fs::remove_dir_all(&dir);
+
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop_server.clone();
+        let first_seg_starts = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let first_seg_starts_srv = first_seg_starts.clone();
+        let payload_srv = payload.clone();
+
+        let server = thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match origin.accept() {
+                    Ok((mut s, _)) => {
+                        let data = payload_srv.clone();
+                        let starts = first_seg_starts_srv.clone();
+                        let stop = stop_srv.clone();
+                        handles.push(thread::spawn(move || {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            if n == 0 { return; }
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            let Some((start, end)) = parse_http_range(&text, data.len()) else { return; };
+                            let len = end - start + 1;
+                            if start == 0 && end == 0 {
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = s.write_all(&data[0..1]);
+                                return;
+                            }
+                            if start < SEGMENT as usize {
+                                let attempt = {
+                                    let mut g = starts.lock();
+                                    g.push(start);
+                                    g.len()
+                                };
+                                if attempt == 1 {
+                                    // Send headers and 64 KiB, then stall > 4s so the pool cancels and re-requests from 64 KiB.
+                                    let _ = write!(
+                                        s,
+                                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+                                        data.len()
+                                    );
+                                    let partial = 65536.min(len);
+                                    let _ = s.write_all(&data[start..start + partial]);
+                                    let _ = s.flush();
+                                    for _ in 0..70 {
+                                        if stop.load(Ordering::Acquire) { break; }
+                                        thread::sleep(Duration::from_millis(100));
+                                    }
+                                    return;
+                                }
+                            }
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = s.write_all(&data[start..=end]);
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        session.set_duration(24.0); // 1 MiB/s -> 30s window covers full 24 MiB
+        let resp = ureq::get(&session.url).call().unwrap();
+        let got = resp
+            .into_body()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_vec()
+            .unwrap();
+        assert_eq!(got.len(), total, "playback must never get early EOF");
+        assert_eq!(got, *payload);
+        let starts = first_seg_starts.lock().clone();
+        assert!(starts.len() >= 2, "expected stalled first segment to be cancelled and re-requested, starts={starts:?}");
+        assert_eq!(starts[0], 0);
+        assert_eq!(starts[1], 65536, "re-request must resume from last written byte");
+
+        stop_server.store(true, Ordering::Release);
+        drop(session);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mock_server_mid_body_disconnect_429_on_third_and_seek_never_get_early_eof() {
+        let _dir_guard = shared_root_lock();
+        let payload = Arc::new(make_pattern_payload(32 * 1024 * 1024));
+        let total = payload.len();
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/resilient-multi.bin", origin.local_addr().unwrap());
+        let dir = root();
+        let _ = fs::remove_dir_all(&dir);
+
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop_server.clone();
+        let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_429 = Arc::new(AtomicBool::new(false));
+        let saw_429_srv = saw_429.clone();
+        let mid_disconnect_done = Arc::new(AtomicBool::new(false));
+        let seg0_starts = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let seg0_starts_srv = seg0_starts.clone();
+        let payload_srv = payload.clone();
+
+        let server = thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match origin.accept() {
+                    Ok((mut s, _)) => {
+                        let data = payload_srv.clone();
+                        let conc = concurrent.clone();
+                        let saw_429 = saw_429_srv.clone();
+                        let disc_done = mid_disconnect_done.clone();
+                        let starts = seg0_starts_srv.clone();
+                        let stop = stop_srv.clone();
+                        handles.push(thread::spawn(move || {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            if n == 0 { return; }
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            let Some((start, end)) = parse_http_range(&text, data.len()) else { return; };
+                            let len = end - start + 1;
+                            if start == 0 && end == 0 {
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = s.write_all(&data[0..1]);
+                                return;
+                            }
+                            let active = conc.fetch_add(1, Ordering::AcqRel) + 1;
+                            struct Dec(Arc<std::sync::atomic::AtomicUsize>);
+                            impl Drop for Dec {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _dec = Dec(conc.clone());
+
+                            if active >= 3 {
+                                saw_429.store(true, Ordering::Release);
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                                return;
+                            }
+
+                            if start < SEGMENT as usize {
+                                starts.lock().push(start);
+                            }
+
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+
+                            // Mid-body disconnect on first request for byte 0: send 512 KiB and drop.
+                            if start == 0 && !disc_done.swap(true, Ordering::AcqRel) {
+                                let cut = 512 * 1024.min(len);
+                                let _ = s.write_all(&data[0..cut]);
+                                return;
+                            }
+
+                            // Pace chunks slightly so multiple connections overlap (< 1.5x bitrate triggers 3rd conn).
+                            let mut pos = start;
+                            let limit = end + 1;
+                            while pos < limit && !stop.load(Ordering::Acquire) {
+                                let take = (limit - pos).min(512 * 1024);
+                                if s.write_all(&data[pos..pos + take]).is_err() {
+                                    break;
+                                }
+                                pos += take;
+                                thread::sleep(Duration::from_millis(25));
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        // 32 MiB / 2s = 16 MiB/s bitrate -> slow paced server (< 1.5x bitrate) opens 3rd connection and triggers 429.
+        session.set_duration(2.0);
+        // Read initial 1 MiB (verifies mid-body disconnect at 512 KiB recovered cleanly).
+        let mut resp = ureq::get(&session.url).call().unwrap();
+        let mut head = vec![0u8; 1024 * 1024];
+        resp.body_mut().as_reader().read_exact(&mut head).unwrap();
+        assert_eq!(head, payload[..1024 * 1024]);
+        drop(resp);
+
+        // Wait briefly to ensure 3rd connection 429 is observed if not already.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !saw_429.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_429.load(Ordering::Acquire), "expected 429 on 3rd connection");
+
+        // Seek to 24 MiB and read through EOF (8 MiB). Must cancel old requests outside window and never get early EOF.
+        let seek_pos = 24 * 1024 * 1024;
+        let seek_resp = ureq::get(&session.url)
+            .header("Range", format!("bytes={seek_pos}-"))
+            .call()
+            .unwrap();
+        let tail = seek_resp.into_body().read_to_vec().unwrap();
+        assert_eq!(tail.len(), total - seek_pos, "seek playback must never get early EOF");
+        assert_eq!(tail, payload[seek_pos..]);
+
+        let starts = seg0_starts.lock().clone();
+        assert!(starts.contains(&0));
+        assert!(starts.contains(&(512 * 1024)), "expected resume from 512 KiB after mid-body drop, got {starts:?}");
+
+        stop_server.store(true, Ordering::Release);
+        drop(session);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_range_source_still_uses_sequential_ureq_loop() {
+        let _dir_guard = shared_root_lock();
+        let payload = make_pattern_payload(128 * 1024);
+        let total = payload.len();
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/sequential.bin", origin.local_addr().unwrap());
+        let dir = root();
+        let _ = fs::remove_dir_all(&dir);
+        let expected = payload.clone();
+
+        let server = thread::spawn(move || {
+            let (mut s, _) = origin.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = s.write_all(&payload);
+        });
+
+        let session = Session::start(&url, NetworkCache::default()).unwrap();
+        let resp = ureq::get(&session.url).call().unwrap();
+        let got = resp.into_body().read_to_vec().unwrap();
+        assert_eq!(got, expected);
+        assert!(session.is_sequential());
+        drop(session);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stall_4s_cancels_furthest_request_first_when_buffer_under_30s() {
+        let dir = test_dir();
+        let store = Store::open(dir.clone(), "stall-".into(), limits(16)).unwrap();
+        let shared = Arc::new(Shared::default());
+        let size = 12 * BLOCK; // 48 MiB
+        {
+            let mut s = shared.state.lock();
+            s.store = Some(store);
+            s.size = size;
+            s.ranges = true;
+            s.duration_secs = 48.0; // 1 MiB/s -> buffer < 30s at 0
+        }
+        let mut pool = RangePool::new().unwrap();
+        let old = Instant::now() - Duration::from_secs(5);
+        let make_req = |id, start, blocks: Vec<u64>, started_at| {
+            Arc::new(ActiveRequest {
+                id,
+                start,
+                len: SEGMENT,
+                blocks,
+                started_at,
+                first_byte_ms: AtomicU64::new(u64::MAX),
+                last_byte_ms: AtomicU64::new(u64::MAX),
+                bytes: AtomicU64::new(0),
+                status: std::sync::atomic::AtomicU16::new(0),
+                token: tokio_util::sync::CancellationToken::new(),
+                cancel_reason: Mutex::new(None),
+            })
+        };
+        let req1 = make_req(1, 0, vec![0, 1], old);
+        let req2 = make_req(2, 2 * BLOCK, vec![2, 3], Instant::now());
+        let req3 = make_req(3, 4 * BLOCK, vec![4, 5], Instant::now());
+        pool.active.insert(1, req1.clone());
+        pool.active.insert(2, req2.clone());
+        pool.active.insert(3, req3.clone());
+        pool.next_req_id = 4;
+        {
+            let mut s = shared.state.lock();
+            for b in [0, 1] { s.owners.insert(b, 1); }
+            for b in [2, 3] { s.owners.insert(b, 2); }
+            for b in [4, 5] { s.owners.insert(b, 3); }
+        }
+        // Tick with an unreachable dummy URL: should cancel req3 ("preempt") and req1 ("stall"),
+        // keep req2, and immediately re-request blocks [0, 1] as id=4.
+        let _ = pool.tick(&shared, "http://127.0.0.1:1/dummy", "", size, limits(16));
+        assert_eq!(*req3.cancel_reason.lock(), Some("preempt"));
+        assert_eq!(*req1.cancel_reason.lock(), Some("stall"));
+        assert_eq!(*req2.cancel_reason.lock(), None);
+        assert!(pool.active.contains_key(&2));
+        assert!(pool.active.contains_key(&4));
+        assert_eq!(pool.active[&4].start, 0);
+        {
+            let mut s = shared.state.lock();
+            pool.cancel_all("stopped", &mut s.owners);
+        }
+        drop(shared);
         fs::remove_dir_all(dir).unwrap();
     }
 }

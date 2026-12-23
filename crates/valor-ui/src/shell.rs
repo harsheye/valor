@@ -938,40 +938,55 @@ impl<'a> ShellRenderer<'a> {
         state.notices.retain(|(_, _, at)| at.elapsed().as_secs() < 5);
         if state.notices.is_empty() { return; }
         let bounds = ui.ctx().content_rect();
-        let width = (bounds.width() - 32.).clamp(160., 350.);
-        let mut top = bounds.top() + if state.status_toast.is_some() { 180. } else { 48. };
+        let max_w = (bounds.width() - 32.).clamp(150., 256.);
+        let mut top = bounds.top() + if state.status_toast.is_some() { 132. } else { 14. };
         for (title, body, at) in &state.notices {
             let age = at.elapsed().as_secs();
+            let age_text = if age == 0 { "now".into() } else { format!("{age}s") };
+            let ink = Color32::from_rgb(21, 24, 32);
+            let muted = Color32::from_rgb(57, 65, 81);
+            let painter = ui.painter();
+            let age_w = painter
+                .layout_no_wrap(age_text.clone(), FontId::proportional(10.5), muted)
+                .size()
+                .x;
+            let title_g = painter.layout_no_wrap((*title).to_owned(), FontId::proportional(12.5), ink);
+            let text_max_w = (max_w - 50.).max(80.);
+            let mut body_job = egui::text::LayoutJob::simple(
+                body.clone(),
+                FontId::proportional(11.5),
+                muted,
+                text_max_w,
+            );
+            body_job.wrap.max_rows = 2;
+            let body_g = painter.layout_job(body_job);
+            let content_w = (title_g.size().x + age_w + 14.).max(body_g.size().x);
+            let width = (content_w + 54.).clamp(156., max_w);
+            let height = (body_g.size().y + 30.).clamp(46., 64.);
             let response = egui::Area::new(egui::Id::new(("valor-notice", at)))
                 .order(egui::Order::Tooltip).interactable(false).movable(false)
-                .fixed_pos(egui::pos2(bounds.right() - width - 16., top))
+                .fixed_pos(egui::pos2(bounds.right() - width - 12., top))
                 .show(ui.ctx(), |ui| {
-                    let (rect, _) = ui.allocate_exact_size(vec2(width, 80.), Sense::hover());
+                    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
                     let p = ui.painter().clone();
-                    let ink = Color32::from_rgb(21, 24, 32);
-                    let muted = Color32::from_rgb(57, 65, 81);
-                    p.add(egui::Shadow { offset: [0,4], blur: 14, spread: 0,
-                        color: Color32::from_black_alpha(48) }.as_shape(rect, 12));
-                    p.rect_filled(rect, 12, Color32::from_rgb(233,233,235));
-                    let icon = Rect::from_min_size(rect.min + vec2(12., 12.), vec2(46.,46.));
-                    p.rect_filled(icon, 11, ink);
+                    p.add(egui::Shadow { offset: [0,3], blur: 10, spread: 0,
+                        color: Color32::from_black_alpha(44) }.as_shape(rect, 9));
+                    p.rect_filled(rect, 9, Color32::from_rgb(233,233,235));
+                    let icon = Rect::from_min_size(rect.min + vec2(8., (height - 28.) * 0.5), vec2(28., 28.));
+                    p.rect_filled(icon, 7, ink);
                     let glyph = match *title {
                         "Playing from link" => "play",
                         "Marked watched" => "check",
                         "Settings saved" => "settings",
                         _ => "info",
                     };
-                    self.icons.paint_icon(ui, glyph, icon.shrink(10.), Color32::WHITE);
-                    p.text(rect.right_top() + vec2(-12.,12.), Align2::RIGHT_TOP,
-                        if age == 0 { "now".into() } else { format!("{age}s") }, FontId::proportional(13.), muted);
-                    for (text, y, size, rows, color) in [(*title, 11., 15., 1, ink), (body.as_str(), 33., 14., 2, muted)] {
-                        let mut job = egui::text::LayoutJob::simple(text.into(), FontId::proportional(size), color,
-                            width - if rows == 1 { 116. } else { 82. });
-                        job.wrap.max_rows = rows;
-                        p.galley(rect.min + vec2(70.,y), p.layout_job(job), color);
-                    }
+                    self.icons.paint_icon(ui, glyph, icon.shrink(6.), Color32::WHITE);
+                    p.text(rect.right_top() + vec2(-9., 8.), Align2::RIGHT_TOP,
+                        age_text, FontId::proportional(10.5), muted);
+                    p.galley(rect.min + vec2(44., 8.), title_g, ink);
+                    p.galley(rect.min + vec2(44., 24.), body_g, muted);
                 });
-            top = response.response.rect.bottom() + 12.;
+            top = response.response.rect.bottom() + 8.;
         }
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }

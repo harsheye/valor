@@ -36,5 +36,13 @@
   - Displays the **link URL** (truncated cleanly with full URL on hover) and a **`Last used`** badge with relative age on the most recently played source.
 - **Direct-link TMDB tagging prompt**:
   - Pasting a direct stream URL starts playback immediately and opens the TMDB matcher modal pre-filled with the guessed title so you can search/tag it (auto force-syncing metadata) or dismiss with `×`.
-- **Share compatibility & packaging updates**:
-  - Updated macOS DMG bundle (`dist/macos/Valor.dmg`) with 50 shared libraries bundled and verified.
+- **Compact `"Playing from link"` toast (`shell.rs`)**:
+  - Replaced the oversized `350×80` toast with a compact, content-fitted notification (`156–256px` wide, `46–64px` high, `28×28` icon) positioned cleanly away from the top-right player controls.
+
+## Post-Release Downloader & Stability Fixes (Included in v1.1.2 DMG)
+- **Fatal primary write race fixed**: Replaced `store.append_near(at, &buf[..n], anchor)?;` with overlap-safe `write_span_to_store(...)` so concurrent writes/evictions trigger a clean reconnect (`retry_at = 250ms`) instead of killing the download thread permanently at `0 B/s`.
+- **Warm-cache handshake retry**: The `valor-cache-download` thread now retries every 3s while `warm_manifest.is_some() && store.is_some()` and `!shared.stopped`.
+- **Silent EOF player exit eliminated**: Failed `validate_range_response()` on range-capable streams now surfaces `VAL-107`, logs diagnostics (`status`, `expected_start`, `size`, `content_range`, `etag`, `expected_etag`), backs off, and retries instead of closing the loopback socket to `mpv`. `serve()` no longer breaks out on `handshake_failed` for range-capable streams.
+- **32 MiB coalesced spans & `If-Range`**: `DirectPool` now coalesces up to **32 MiB** (`DIRECT_SPAN_BLOCKS = 8`) per worker, uses `If-Range` (skipping weak ETags `W/"..."`) instead of `If-Match`, caps at `DIRECT_CONNECTIONS = 5` (1 primary + up to 4 workers), and falls back to 1 linear connection at runtime only after `>= 4` consecutive errors.
+- **Cushion-gated background workers**: `DirectPool` only schedules cache-ahead workers once playback is not resuming and has built a contiguous cushion (`MIN_PLAYBACK_CUSHION.min(limits.ahead / 2)`).
+- **Updated macOS DMG**: `dist/macos/Valor.dmg` rebuilt with `1.1.2` baked into `Info.plist` (SHA-256 `68723e4d33752256d0492cdb4c1a8182999346c9aa926430b877eb8c6bde1141`).
