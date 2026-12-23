@@ -4398,6 +4398,26 @@ impl eframe::App for ValorShellApp {
                         self.player_ui.auto_next, marker.is_some_and(|(_, terminal)| terminal) && !pending, &zip_opening);
                     player.prepare_zip_next(stream, &cur_path_str, snapshot.token);
                 }
+            } else if (cur_path_str.starts_with("http://") || cur_path_str.starts_with("https://"))
+                && snapshot.duration_secs > 1.0
+            {
+                let outro_secs = (self.player_ui.auto_skip_outro && !self.player_ui.no_outro)
+                    .then(|| {
+                        self.player_ui
+                            .bookmarks
+                            .iter()
+                            .filter(|b| {
+                                !self.player_ui.skipped_segment_ids.contains(&b.id)
+                                    && !self.player_ui.dismissed_segment_ids.contains(&b.id)
+                                    && matches!(b.category.to_ascii_lowercase().as_str(), "credits" | "outro")
+                                    && b.end_secs.unwrap_or(snapshot.duration_secs)
+                                        >= snapshot.duration_secs - 0.5
+                            })
+                            .map(|b| b.start_secs)
+                            .min_by(f64::total_cmp)
+                    })
+                    .flatten();
+                player.update_disk_outro(snapshot.token, outro_secs);
             }
             if let Some(ref sk) = active_series_key {
                 for tc in track_changes {

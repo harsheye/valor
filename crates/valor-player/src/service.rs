@@ -720,6 +720,16 @@ impl PlayerService {
         }
     }
 
+    pub fn update_disk_outro(&self, token: u64, outro_secs: Option<f64>) {
+        let Some(core) = self.core.try_lock() else { return };
+        if core.token != token {
+            return;
+        }
+        if let Some(cache) = &core.remote.disk {
+            cache.set_outro_secs(outro_secs);
+        }
+    }
+
     pub fn pump(&self) {
         if let Some(mut core) = self.core.try_lock() { core.pump(); }
     }
@@ -2492,6 +2502,9 @@ impl PlayerCore {
                         Some(pos.saturating_sub(queued))
                     });
                     let duration = self.snapshot.read().duration_secs;
+                    if let Some(cache) = &self.remote.disk {
+                        cache.set_duration(duration);
+                    }
                     let disk = self.remote.disk.as_ref().map(|cache| cache.timeline(duration)).unwrap_or_default();
                     let ram = crate::remote::packet_ranges(mpv).into_iter()
                         .map(|(a,b)| (a + self.start_offset_secs, b + self.start_offset_secs)).collect();
@@ -2623,7 +2636,11 @@ impl PlayerCore {
                     }
                 }
                 if let Ok(value) = mpv.get_property::<f64>("duration") {
-                    self.snapshot.write().duration_secs = value + self.start_offset_secs;
+                    let duration = value + self.start_offset_secs;
+                    self.snapshot.write().duration_secs = duration;
+                    if let Some(cache) = &self.remote.disk {
+                        cache.set_duration(duration);
+                    }
                 }
                 if self.last_tracks.elapsed().as_millis() >= 250 {
                     if let Ok(gamma) = mpv.get_property::<String>("video-params/gamma") {
