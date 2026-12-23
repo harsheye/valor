@@ -255,7 +255,17 @@ impl Media {
             state.sample = None;
             return state.running.is_empty();
         }
-        state.adjust(now);
+        let contiguous_ahead = first.saturating_sub(window.focus);
+        let min_cushion = (16 * PAGE).min(end.saturating_sub(window.focus));
+        // When resuming or starving below the contiguous cushion, prioritize the
+        // playback head (at most 2 workers on the earliest gaps) instead of
+        // ramping speculative stripes far ahead.
+        if contiguous_ahead < min_cushion && window.until_skip.is_none() {
+            state.workers = 2;
+            state.sample = None;
+        } else {
+            state.adjust(now);
+        }
         let count = state.workers.saturating_sub(state.running.len());
         if count == 0 {
             return false;

@@ -63,7 +63,9 @@ impl Archive {
             .header("Accept-Encoding", "identity")
             .header("Range", format!("bytes={start}-{end}"));
         if let Some(tag) = &self.tag {
-            req = req.header("If-Match", tag);
+            if !tag.starts_with("W/") {
+                req = req.header("If-Range", tag);
+            }
         }
         let expected = format!("bytes {start}-{end}/{}", self.len);
         let meter = media.map(|m| m.meter.clone());
@@ -91,22 +93,30 @@ async fn download(
     meter: Option<Arc<crate::transfer::Meter>>,
 ) -> Result<Vec<u8>> {
     let _active = meter.as_ref().map(|m| m.begin());
-    let mut response = tokio::time::timeout(Duration::from_secs(20), req.send())
-        .await
-        .map_err(|_| RANGE)?
-        .map_err(|_| RANGE)?;
-    if response.status() != 206
-        || response
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok())
-            != Some(&expected)
-        || response
-            .content_length()
-            .is_some_and(|len| len != size as u64)
-    {
-        return Err(RANGE);
-    }
+    let mut attempt = 0u32;
+    let mut response = loop {
+        let cloned = req.try_clone();
+        let builder = match cloned {
+            Some(b) => b,
+            None => {
+                break tokio::time::timeout(Duration::from_secs(20), req.send())
+                    .await
+                    .map_err(|_| RANGE)?
+                    .map_err(|_| RANGE)
+                    .and_then(|r| validate_zip_response(r, &expected, size))?;
+            }
+        };
+        let resp = tokio::time::timeout(Duration::from_secs(20), builder.send())
+            .await
+            .map_err(|_| RANGE)?
+            .map_err(|_| RANGE)?;
+        if resp.status().as_u16() == 403 && attempt < 3 {
+            attempt += 1;
+            tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
+            continue;
+        }
+        break validate_zip_response(resp, &expected, size)?;
+    };
     let mut data = Vec::with_capacity(size);
     while data.len() < size {
         let bytes = response.chunk().await.map_err(|_| RANGE)?.ok_or(RANGE)?;
@@ -119,4 +129,27 @@ async fn download(
         data.extend_from_slice(&bytes);
     }
     Ok(data)
+}
+
+fn validate_zip_response(
+    response: reqwest::Response,
+    expected: &str,
+    size: usize,
+) -> Result<reqwest::Response> {
+    let status = response.status().as_u16();
+    let content_range = response
+        .headers()
+        .get("content-range")
+        .and_then(|v| v.to_str().ok());
+    let content_length = response.content_length();
+    let ok = status == 206
+        && content_range == Some(expected)
+        && content_length.is_none_or(|len| len == size as u64);
+    if !ok {
+        eprintln!(
+            "remote_zip: range rejected status={status} expected={expected} content_range={content_range:?} content_length={content_length:?} expected_size={size}"
+        );
+        return Err(RANGE);
+    }
+    Ok(response)
 }

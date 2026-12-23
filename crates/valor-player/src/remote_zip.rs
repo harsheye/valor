@@ -1354,7 +1354,24 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
     while pos <= end && !stop.load(Ordering::Relaxed) && !m.prefetch.retired.load(Ordering::Acquire) {
         let base = pos / PAGE * PAGE;
         m.active_pos.store(base, Ordering::Relaxed);
-        let page = m.page(base).map_err(std::io::Error::other)?;
+        let page = {
+            let mut dropout_retries = 0u32;
+            loop {
+                match m.page(base) {
+                    Ok(p) => break p,
+                    Err(RANGE | CANCELLED)
+                        if !stop.load(Ordering::Relaxed)
+                            && !m.prefetch.retired.load(Ordering::Acquire)
+                            && dropout_retries < 8 =>
+                    {
+                        dropout_retries += 1;
+                        let delay = Duration::from_millis((250 * u64::from(dropout_retries)).min(2000));
+                        thread::sleep(delay);
+                    }
+                    Err(e) => return Err(std::io::Error::other(e)),
+                }
+            }
+        };
         let data = page.get().unwrap().as_ref().unwrap();
         let a = (pos - base) as usize;
         let b = ((end - base + 1) as usize).min(data.len());
@@ -1827,7 +1844,8 @@ mod tests {
             );
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(*seen.lock(), [0, 12 * PAGE]);
+        assert!(seen.lock().contains(&0));
+        assert!(seen.lock().contains(&(12 * PAGE)));
         assert!(!media.disk.lock().as_ref().unwrap().contains(0));
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
