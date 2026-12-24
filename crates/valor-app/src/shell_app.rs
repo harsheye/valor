@@ -1259,6 +1259,48 @@ impl ValorShellApp {
         self.state.settings.valor_share.enabled || self.valor_share.listen_url.is_some()
     }
 
+    fn poll_auto_update(&mut self, ctx: &egui::Context) {
+        if !self.state.settings.auto_update_enabled {
+            return;
+        }
+        let started_id = egui::Id::unique("valor_auto_update_started");
+        let rx_id = egui::Id::unique("valor_auto_update_rx");
+        if !ctx.data(|d| d.get_temp::<bool>(started_id).unwrap_or(false)) {
+            ctx.data_mut(|d| d.insert_temp(started_id, true));
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            let slot = std::sync::Arc::new(parking_lot::Mutex::new(rx));
+            ctx.data_mut(|d| d.insert_temp(rx_id, slot));
+            let repaint = ctx.clone();
+            std::thread::spawn(move || {
+                let url = "https://api.github.com/repos/harsheye/valor/releases/latest";
+                if let Some(json) = http_get_json(url, "") {
+                    if let Some(tag) = json["tag_name"].as_str() {
+                        let remote = tag.trim_start_matches(['v', 'V']);
+                        if is_newer_version(remote, env!("CARGO_PKG_VERSION")) {
+                            let _ = tx.send(tag.to_owned());
+                            repaint.request_repaint();
+                        }
+                    }
+                }
+            });
+            return;
+        }
+        let maybe_slot = ctx.data(|d| {
+            d.get_temp::<std::sync::Arc<parking_lot::Mutex<std::sync::mpsc::Receiver<String>>>>(rx_id)
+        });
+        if let Some(slot) = maybe_slot {
+            if let Ok(tag) = slot.lock().try_recv() {
+                ctx.data_mut(|d| {
+                    d.remove::<std::sync::Arc<parking_lot::Mutex<std::sync::mpsc::Receiver<String>>>>(rx_id)
+                });
+                self.state.notify(
+                    "Update available",
+                    format!("Valor {tag} is available on GitHub."),
+                );
+            }
+        }
+    }
+
     fn maybe_resolve_remote_name(&mut self, url: &str) {
         maybe_queue_remote_head(url, &mut self.remote_name_cache, &self.remote_name_tx);
     }
@@ -3124,6 +3166,7 @@ impl eframe::App for ValorShellApp {
 
         self.poll_clipboard(&ctx);
         self.poll_network(&ctx);
+        self.poll_auto_update(&ctx);
         self.poll_torrent_ui(&ctx);
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)
             && !i.viewport().minimized.unwrap_or(false));
@@ -7077,6 +7120,19 @@ fn curl_get_json(args: &[&str], url: &str) -> CurlJson {
         },
         Err(_) => CurlJson::Unreachable,
     }
+}
+
+fn is_newer_version(remote: &str, current: &str) -> bool {
+    let parse = |s: &str| -> Vec<u32> {
+        s.split('.')
+            .take(3)
+            .map(|p| p.parse::<u32>().unwrap_or(0))
+            .collect()
+    };
+    let r = parse(remote);
+    let c = parse(current);
+    (r.first().copied().unwrap_or(0), r.get(1).copied().unwrap_or(0), r.get(2).copied().unwrap_or(0))
+        > (c.first().copied().unwrap_or(0), c.get(1).copied().unwrap_or(0), c.get(2).copied().unwrap_or(0))
 }
 
 thread_local! { static FRESH_TMDB: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }

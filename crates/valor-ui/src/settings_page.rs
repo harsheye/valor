@@ -4156,6 +4156,14 @@ fn render_general_tab(
                 });
             });
             hairline(ui, tokens);
+            flat_toggle_row(
+                ui,
+                tokens,
+                Id::unique("settings_auto_update_enabled"),
+                "Check for updates automatically",
+                &mut state.settings.auto_update_enabled,
+            );
+            hairline(ui, tokens);
 
             let (tour_r, tour_resp) =
                 ui.allocate_exact_size(vec2(w, 50.0), Sense::click());

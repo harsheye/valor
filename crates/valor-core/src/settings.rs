@@ -533,6 +533,8 @@ pub struct Settings {
     #[serde(default)]
     pub valor_share: ValorShareSettings,
 
+    #[serde(default = "default_true")]
+    pub auto_update_enabled: bool,
     #[serde(default)]
     pub cast: CastPreferences,
 }
@@ -618,6 +620,7 @@ impl Default for Settings {
             window_maximized: false,
             media_servers: Vec::new(),
             valor_share: ValorShareSettings::default(),
+            auto_update_enabled: true,
             cast: CastPreferences::default(),
         }
     }
