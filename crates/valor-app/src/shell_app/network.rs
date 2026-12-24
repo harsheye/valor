@@ -453,6 +453,9 @@ impl ValorShellApp {
                         let start_index = stream.index;
                         self.network.stream = Some(stream);
                         self.network.stream_idle_since = None;
+                        self.register_archives();
+                        self.state.bump_data_revision();
+                        self.state.ensure_library_models(&self.items, &self.positions);
                         self.player_error = None;
                         self.playback_started_at = chrono::Utc::now();
                         self.begin_opening(display_title);
@@ -1185,6 +1188,18 @@ impl ValorShellApp {
                 Err(mpsc::TryRecvError::Empty) => {
                     self.network.bg_check = Some((target, input, rx));
                     ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                }
+                Ok(Ok(Source::List(a))) => {
+                    save_zip_collection(
+                        &self.db,
+                        self.state.settings.network_cache.retention_minutes,
+                        input.as_str(),
+                        &a,
+                    );
+                    self.network.entries = a.entries;
+                    self.register_archives();
+                    self.state.bump_data_revision();
+                    self.state.ensure_library_models(&self.items, &self.positions);
                 }
                 Ok(Ok(_)) | Err(mpsc::TryRecvError::Disconnected) => {
                     // Saved link is still valid (or worker ended); keep playing uninterrupted.

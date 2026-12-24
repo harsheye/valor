@@ -4164,6 +4164,82 @@ fn render_general_tab(
                 &mut state.settings.auto_update_enabled,
             );
             hairline(ui, tokens);
+            let whats_new_id = Id::unique("settings_whats_new_open");
+            let mut whats_new_open = ui.ctx().data(|d| d.get_temp::<bool>(whats_new_id).unwrap_or(false));
+            let (wn_r, wn_resp) = ui.allocate_exact_size(vec2(w, 48.0), Sense::click());
+            if wn_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                ui.painter().rect_filled(wn_r, CornerRadius::same(8), tokens.hover_fill);
+            }
+            let wn_ir = Rect::from_center_size(
+                pos2(wn_r.left() + 10.0, wn_r.center().y),
+                vec2(16.0, 16.0),
+            );
+            icons.paint_icon(ui, "info", wn_ir, tokens.accent);
+            ui.painter().text(
+                pos2(wn_r.left() + 30.0, wn_r.center().y),
+                Align2::LEFT_CENTER,
+                format!("What's new in v{}", env!("CARGO_PKG_VERSION")),
+                FontId::proportional(14.5),
+                tokens.text_primary,
+            );
+            ui.painter().text(
+                pos2(wn_r.right() - 10.0, wn_r.center().y),
+                Align2::RIGHT_CENTER,
+                "›",
+                FontId::proportional(18.0),
+                tokens.text_secondary,
+            );
+            if wn_resp.clicked() {
+                whats_new_open = true;
+                ui.ctx().data_mut(|d| d.insert_temp(whats_new_id, true));
+            }
+            if whats_new_open {
+                let mut close_wn = false;
+                let modal = egui::Modal::new(Id::unique("valor_whats_new_modal"))
+                    .backdrop_color(Color32::from_black_alpha(180))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(20, 20, 24))
+                            .corner_radius(14)
+                            .inner_margin(24)
+                            .stroke(Stroke::new(1.0, Color32::from_white_alpha(24))),
+                    )
+                    .show(ui.ctx(), |ui| {
+                        ui.set_width((ui.ctx().content_rect().width() - 80.0).clamp(280.0, 480.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("What's new in Valor v{}", env!("CARGO_PKG_VERSION")))
+                                    .size(18.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if outline_icon_button(ui, tokens, Some(icons), None, "Close", 72.0).clicked() {
+                                    close_wn = true;
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        ui.separator();
+                        ui.add_space(10.0);
+                        let notes = [
+                            ("Automatic updates", "Background GitHub release checks with a toggle right under Settings → General → About Valor."),
+                            ("Redesigned Netflix pages", "Underline header tabs with smooth side fades, full-bleed ambient washes, and scrolling hero backdrops."),
+                            ("Compact ZIP Episode Picker", "Instant shimmer skeleton morph, borderless TMDB poster card, live search, and spelling suggestions."),
+                            ("Faster streaming & 5-min disk cache", "Up to 15 parallel prefetch connections, pause_prefetch across Library visits, and instant resume after restart."),
+                        ];
+                        for (title, desc) in notes {
+                            ui.label(RichText::new(title).size(14.0).strong().color(Color32::WHITE));
+                            ui.label(RichText::new(desc).size(12.5).color(tokens.text_secondary));
+                            ui.add_space(8.0);
+                        }
+                    });
+                if close_wn || modal.should_close() {
+                    ui.ctx().data_mut(|d| d.insert_temp(whats_new_id, false));
+                }
+            }
+            hairline(ui, tokens);
 
             let (tour_r, tour_resp) =
                 ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
