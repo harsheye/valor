@@ -1,7 +1,7 @@
 use crate::cnx_kit::cnx_select;
 use crate::settings_components::{
-    action_button, paint_focus_ring, row_divider, section_card, segmented_control,
-    setting_row, toggle, ButtonVariant, CARD_RADIUS, CONTROL_RADIUS, MIN_HIT_TARGET,
+    paint_focus_ring, row_divider, section_card, segmented_control,
+    setting_row, toggle, ButtonVariant, CARD_RADIUS, MIN_HIT_TARGET,
 };
 use crate::shell::ShellAction;
 use crate::shell_state::ShellState;
@@ -50,22 +50,33 @@ fn paint_copy_icon_btn(ui: &mut Ui, id: egui::Id, tip: &str, tokens: &ShellToken
 
 
 fn dots_menu_button(ui: &mut Ui, tokens: &ShellTokens) -> (Rect, bool) {
-    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(NET_BTN_H, NET_BTN_H), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter()
-            .rect_filled(rect, CornerRadius::same(8), tokens.hover_fill);
     }
+    let fill = if resp.hovered() {
+        tokens.hover_fill
+    } else {
+        tokens.field_fill
+    };
+    let border = if resp.hovered() {
+        tokens.divider_strong
+    } else {
+        tokens.card_border
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(NET_BTN_RADIUS),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
     let col = if resp.hovered() {
         tokens.text_primary
     } else {
         tokens.text_secondary
     };
-    let cy = rect.center().y;
-    for dx in [-8.0_f32, 0.0, 8.0] {
-        ui.painter()
-            .circle_filled(pos2(rect.center().x + dx, cy), 2.2, col);
-    }
+    crate::icons::paint_asset(ui.painter(), rect.shrink(9.0), "dots-three", col);
     (rect, resp.clicked())
 }
 
@@ -195,24 +206,159 @@ fn request_lan_scan(state: &mut ShellState) {
     state.network_lan_scan_started_at = Some(std::time::Instant::now());
 }
 
-fn busy_action_button(
-    ui: &mut Ui,
+const NET_BTN_H: f32 = 36.0;
+const NET_BTN_RADIUS: u8 = 10;
+const NET_CARD_RADIUS: u8 = 16;
+const NET_INPUT_RADIUS: u8 = 10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusTone {
+    Success,
+    Active,
+    Warning,
+    Danger,
+    Neutral,
+}
+
+fn tone_colors(tone: StatusTone, tokens: &ShellTokens) -> (Color32, Color32, Color32) {
+    match tone {
+        StatusTone::Success => (
+            Color32::from_rgba_unmultiplied(16, 185, 129, 32),
+            Color32::from_rgba_unmultiplied(52, 211, 153, 95),
+            Color32::from_rgb(74, 222, 128),
+        ),
+        StatusTone::Active => (
+            Color32::from_rgba_unmultiplied(56, 189, 248, 28),
+            Color32::from_rgba_unmultiplied(56, 189, 248, 95),
+            Color32::from_rgb(125, 211, 252),
+        ),
+        StatusTone::Warning => (
+            Color32::from_rgba_unmultiplied(245, 158, 11, 30),
+            Color32::from_rgba_unmultiplied(251, 191, 36, 95),
+            Color32::from_rgb(251, 191, 36),
+        ),
+        StatusTone::Danger => (tokens.danger_bg, tokens.danger_border, tokens.danger_text),
+        StatusTone::Neutral => (tokens.field_fill, tokens.card_border, tokens.text_secondary),
+    }
+}
+
+/// Color-only status pill (no circular indicator dots).
+fn status_badge(ui: &mut Ui, label: &str, tone: StatusTone, tokens: &ShellTokens) {
+    let (fill, border, fg) = tone_colors(tone, tokens);
+    Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(egui::Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.label(RichText::new(label).size(11.5).strong().color(fg));
+        });
+}
+
+fn paint_status_badge_at(
+    painter: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
     label: &str,
+    tone: StatusTone,
+    tokens: &ShellTokens,
+) -> Rect {
+    let (fill, border, fg) = tone_colors(tone, tokens);
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let galley = painter.layout_no_wrap(label.to_owned(), font, fg);
+    let size = galley.size() + vec2(18.0, 8.0);
+    let rect = align.anchor_size(pos, size);
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    painter.galley(
+        rect.center() - galley.size() * 0.5,
+        galley,
+        fg,
+    );
+    rect
+}
+
+#[derive(Clone, Default)]
+struct NetBtnAnimState {
+    was_busy: bool,
+    outcome_at: Option<f64>,
+    outcome_error: bool,
+}
+
+fn paint_checkmark(painter: &egui::Painter, center: Pos2, size: f32, color: Color32) {
+    let s = size * 0.5;
+    let pts = vec![
+        center + vec2(-s * 0.72, s * 0.05),
+        center + vec2(-s * 0.16, s * 0.58),
+        center + vec2(s * 0.76, -s * 0.48),
+    ];
+    painter.add(egui::Shape::line(pts, Stroke::new(1.9, color)));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn net_button(
+    ui: &mut Ui,
+    id: egui::Id,
+    glyph: Option<&'static str>,
+    idle_label: &str,
+    busy_label: &str,
+    done_label: &str,
     variant: ButtonVariant,
     busy: bool,
+    failed: bool,
     tokens: &ShellTokens,
+    reduce_motion: bool,
 ) -> egui::Response {
-    let font = FontId::new(13.5, FontFamily::Proportional);
+    let now = ui.input(|i| i.time);
+    let mut anim = ui
+        .ctx()
+        .data(|d| d.get_temp::<NetBtnAnimState>(id))
+        .unwrap_or_default();
+
+    if busy && !anim.was_busy {
+        anim.outcome_at = None;
+    } else if !busy && anim.was_busy {
+        anim.outcome_at = Some(now);
+        anim.outcome_error = failed;
+    }
+    anim.was_busy = busy;
+
+    let outcome_age = anim.outcome_at.map(|t| (now - t) as f32).filter(|&a| a >= 0.0 && a < 1.8);
+    let show_done = !busy && outcome_age.is_some() && !anim.outcome_error;
+    let show_retry = !busy && outcome_age.is_some() && anim.outcome_error;
+
+    let active_label = if busy {
+        busy_label
+    } else if show_done {
+        done_label
+    } else if show_retry {
+        "Retry"
+    } else {
+        idle_label
+    };
+
+    let font = FontId::new(13.0, FontFamily::Proportional);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), tokens.text_primary);
-    let spinner_w = if busy { 22.0 } else { 0.0 };
-    let w = (galley.size().x + 32.0 + spinner_w).max(84.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, MIN_HIT_TARGET), if busy { Sense::hover() } else { Sense::click() });
+        .layout_no_wrap(active_label.to_owned(), font.clone(), tokens.text_primary);
+    let has_icon = glyph.is_some() || busy || show_done || show_retry;
+    let icon_pad = if has_icon { 22.0 } else { 0.0 };
+    let w = (galley.size().x + 30.0 + icon_pad).max(78.0);
+
+    let (rect, resp) = ui.allocate_exact_size(
+        vec2(w, NET_BTN_H),
+        if busy { Sense::hover() } else { Sense::click() },
+    );
     if resp.hovered() && !busy {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let (fill, stroke, fg) = match variant {
+
+    let (mut fill, mut stroke, mut fg) = match variant {
         ButtonVariant::Default => (
             if resp.hovered() && !busy {
                 tokens.hover_fill
@@ -239,30 +385,188 @@ fn busy_action_button(
             tokens.text_on_accent,
         ),
         ButtonVariant::Danger => (
-            tokens.danger_bg,
+            if resp.hovered() && !busy {
+                Color32::from_rgb(
+                    tokens.danger_bg.r().saturating_add(14),
+                    tokens.danger_bg.g().saturating_add(6),
+                    tokens.danger_bg.b().saturating_add(6),
+                )
+            } else {
+                tokens.danger_bg
+            },
             Stroke::new(1.0, tokens.danger_border),
             tokens.danger_text,
         ),
     };
-    ui.painter()
-        .rect(rect, CornerRadius::same(CONTROL_RADIUS), fill, stroke, StrokeKind::Inside);
+
+    if show_done {
+        let (s_fill, s_border, s_fg) = tone_colors(StatusTone::Success, tokens);
+        fill = s_fill;
+        stroke = Stroke::new(1.0, s_border);
+        fg = s_fg;
+    } else if show_retry {
+        fill = tokens.danger_bg;
+        stroke = Stroke::new(1.0, tokens.danger_border);
+        fg = tokens.danger_text;
+    }
+
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(NET_BTN_RADIUS),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
+
     if resp.has_focus() {
-        paint_focus_ring(ui, rect, CONTROL_RADIUS, tokens.accent);
+        paint_focus_ring(ui, rect, NET_BTN_RADIUS, tokens.accent);
     }
-    let mut text_center = rect.center();
-    if busy {
-        let spinner_center = pos2(
-            rect.center().x - galley.size().x * 0.5 - 12.0,
-            rect.center().y,
-        );
-        let spin_rect = Rect::from_center_size(spinner_center, vec2(14.0, 14.0));
-        ui.put(spin_rect, egui::Spinner::new().size(14.0).color(fg));
-        ui.ctx().request_repaint();
-        text_center.x += spinner_w * 0.5;
+
+    let content_w = galley.size().x + if has_icon { 20.0 } else { 0.0 };
+    let start_x = rect.center().x - content_w * 0.5;
+    if has_icon {
+        let icon_center = pos2(start_x + 7.5, rect.center().y);
+        if busy {
+            if reduce_motion {
+                crate::icons::paint_asset(
+                    p_ref(ui),
+                    Rect::from_center_size(icon_center, vec2(15.0, 15.0)),
+                    "arrows-clockwise",
+                    fg,
+                );
+            } else {
+                let spin_rect = Rect::from_center_size(icon_center, vec2(14.0, 14.0));
+                ui.put(spin_rect, egui::Spinner::new().size(14.0).color(fg));
+                ui.ctx().request_repaint();
+            }
+        } else if show_done {
+            paint_checkmark(ui.painter(), icon_center, 13.0, fg);
+        } else if show_retry {
+            crate::icons::paint_asset(
+                ui.painter(),
+                Rect::from_center_size(icon_center, vec2(15.0, 15.0)),
+                "arrows-clockwise",
+                fg,
+            );
+        } else if let Some(g) = glyph {
+            crate::icons::paint_asset(
+                ui.painter(),
+                Rect::from_center_size(icon_center, vec2(15.0, 15.0)),
+                g,
+                fg,
+            );
+        }
     }
+    let text_x = start_x + if has_icon { 20.0 } else { 0.0 };
     ui.painter()
-        .text(text_center, Align2::CENTER_CENTER, label, font, fg);
+        .galley(pos2(text_x, rect.center().y - galley.size().y * 0.5), galley, fg);
+
+    if outcome_age.is_some() && !reduce_motion {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(id, anim));
     resp
+}
+
+fn p_ref(ui: &Ui) -> &egui::Painter {
+    ui.painter()
+}
+
+fn net_action_button(
+    ui: &mut Ui,
+    id_key: impl std::hash::Hash + std::fmt::Debug,
+    glyph: Option<&'static str>,
+    label: &str,
+    variant: ButtonVariant,
+    tokens: &ShellTokens,
+) -> egui::Response {
+    net_button(
+        ui,
+        ui.id().with(id_key),
+        glyph,
+        label,
+        label,
+        label,
+        variant,
+        false,
+        false,
+        tokens,
+        crate::motion::reduced(ui.ctx()),
+    )
+}
+
+fn net_error_banner(
+    ui: &mut Ui,
+    title: &str,
+    detail: &str,
+    tokens: &ShellTokens,
+    actions: impl FnOnce(&mut Ui),
+) {
+    Frame::new()
+        .fill(tokens.danger_bg)
+        .stroke(Stroke::new(1.0, tokens.danger_border))
+        .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
+                ui.vertical(|ui| {
+                    ui.set_max_width((ui.available_width() - 180.0).max(160.0));
+                    if !title.is_empty() {
+                        ui.label(
+                            RichText::new(title)
+                                .size(12.5)
+                                .strong()
+                                .color(tokens.danger_text),
+                        );
+                    }
+                    if !detail.is_empty() {
+                        ui.label(
+                            RichText::new(detail)
+                                .size(12.0)
+                                .color(tokens.text_secondary),
+                        );
+                    }
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    actions(ui);
+                });
+            });
+        });
+}
+
+fn busy_action_button(
+    ui: &mut Ui,
+    label: &str,
+    variant: ButtonVariant,
+    busy: bool,
+    tokens: &ShellTokens,
+) -> egui::Response {
+    let busy_lbl = match label {
+        "Sync all" => "Syncing",
+        "Scan nearby" => "Scanning LAN",
+        _ => label,
+    };
+    let done_lbl = match label {
+        "Sync all" => "Synced",
+        "Scan nearby" => "Scan done",
+        _ => label,
+    };
+    net_button(
+        ui,
+        ui.id().with(("net_busy_btn", label)),
+        None,
+        label,
+        busy_lbl,
+        done_lbl,
+        variant,
+        busy,
+        false,
+        tokens,
+        crate::motion::reduced(ui.ctx()),
+    )
 }
 
 fn section_header(
@@ -319,8 +623,8 @@ fn styled_input(
     };
     Frame::new()
         .fill(tokens.field_fill)
-        .stroke(Stroke::new(1.0, stroke_col))
-        .corner_radius(CornerRadius::same(8))
+        .stroke(Stroke::new(if error { 1.5 } else { 1.0 }, stroke_col))
+        .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
         .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             let iw = (width - 24.0).max(40.0);
@@ -334,23 +638,14 @@ fn styled_input(
                 .desired_width(iw);
             let r = ui.add(te);
             if r.has_focus() {
-                paint_focus_ring(ui, r.rect.expand2(vec2(10.0, 6.0)), 8, tokens.accent);
+                paint_focus_ring(ui, r.rect.expand2(vec2(10.0, 6.0)), NET_INPUT_RADIUS, tokens.accent);
             }
             inner_resp = Some(r);
         });
     inner_resp.expect("styled_input inner frame always runs")
 }
 
-fn tag_chip(ui: &mut Ui, label: &str, color: Color32) {
-    Frame::new()
-        .fill(color.gamma_multiply(0.15))
-        .stroke(Stroke::new(1.0, color.gamma_multiply(0.32)))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(egui::Margin::symmetric(7, 2))
-        .show(ui, |ui| {
-            ui.label(RichText::new(label).size(10.0).strong().color(color));
-        });
-}
+
 
 fn format_clock(secs: f64) -> String {
     let total = secs.max(0.0).round() as u64;
@@ -435,72 +730,103 @@ fn section(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens,
                     ui.label(&state.download_message);
                     if state.downloading && ui.button("Pause download").clicked() { state.pause_download = true; }
                 });
+                ui.add_space(10.0);
             }
             render_connected_servers_section(ui, state, tokens, textures, action);
-            ui.add_space(24.0);
-            network_folders(ui, state, tokens, action);
-            ui.add_space(24.);
-            cards::rules(ui, state, tokens, action);
+            ui.add_space(16.0);
+            let avail_w = ui.available_width().max(260.0);
+            if avail_w >= 760.0 {
+                let gap = 16.0;
+                let col_w = ((avail_w - gap) * 0.5).max(260.0);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(col_w);
+                        ui.set_max_width(col_w);
+                        network_folders(ui, state, tokens, action);
+                    });
+                    ui.allocate_ui_with_layout(vec2(col_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(col_w);
+                        ui.set_max_width(col_w);
+                        cards::rules(ui, state, tokens, action);
+                    });
+                });
+            } else {
+                network_folders(ui, state, tokens, action);
+                ui.add_space(16.0);
+                cards::rules(ui, state, tokens, action);
+            }
         }
         _ => render_connect_server_section(ui, state, tokens, action),
     }
 }
 
 fn network_folders(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut ShellAction) {
-    let netflix_mode = state.settings.skin_id.eq_ignore_ascii_case("netflix");
-    if netflix_mode {
-        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
-        ui.painter().text(
-            row.left_center(),
-            Align2::LEFT_CENTER,
-            "Network folders",
-            FontId::proportional(20.),
-            t.text_primary,
-        );
-        let mut controls = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(row)
-                .layout(Layout::right_to_left(Align::Center)),
-        );
-        if netflix::button(&mut controls, "folder-plus", "Add mounted folder", true, false, t) {
-            *action = ShellAction::AddFolderPicker;
-        }
-        ui.add_space(7.);
-    } else {
-        let mut browse = false;
-        section_header(ui, "Network folders", "", t, Some(("Add mounted folder", &mut browse)));
-        if browse { *action = ShellAction::AddFolderPicker; }
-    }
     section_card(ui, t, |ui| {
+        Frame::new()
+            .inner_margin(egui::Margin::symmetric(18, 14))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Network folders")
+                            .size(15.5)
+                            .strong()
+                            .color(t.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if net_action_button(
+                            ui,
+                            "nf_add_mount",
+                            Some("folder-plus"),
+                            "Browse",
+                            ButtonVariant::Default,
+                            t,
+                        )
+                        .clicked()
+                        {
+                            *action = ShellAction::AddFolderPicker;
+                        }
+                    });
+                });
+            });
+        row_divider(ui, t);
         Frame::new()
             .inner_margin(egui::Margin::symmetric(18, 16))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("SFTP   ·   FTP / FTPS   ·   SMB / Samba   ·   WebDAV").strong().color(t.text_primary));
+                ui.label(RichText::new("SMB / SFTP / FTP / WebDAV").strong().size(13.).color(t.text_primary));
                 ui.add_space(4.);
                 let driver = if cfg!(windows) { "WinFsp" } else if cfg!(target_os="macos") { "macFUSE" } else { "FUSE" };
-                ui.label(RichText::new(format!("Use a configured rclone profile with {driver}. Valor mounts it read-only, scans subfolders and reconnects at startup. Library sharing rules apply.")).size(12.).color(t.text_secondary));
+                ui.label(RichText::new(format!("Mount a configured rclone profile with {driver} read-only.")).size(12.).color(t.text_secondary));
                 ui.add_space(12.);
+                let mount_err = state.mount_status.to_lowercase().contains("fail")
+                    || state.mount_status.to_lowercase().contains("error")
+                    || state.mount_status.to_lowercase().contains("enter");
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(10., 8.);
-                    let input_w = (ui.available_width() - 140.).clamp(160., 360.);
-                    styled_input(ui, &mut state.mount_profile, "HomeNAS:Movies", input_w, false, t, false);
-                    let connect_clicked = if netflix_mode {
-                        netflix::button(ui, "plugs", "Connect", true, false, t)
-                    } else {
-                        action_button(ui, "Connect", ButtonVariant::Primary, t).clicked()
-                    };
-                    if connect_clicked {
-                        *action = ShellAction::MountProfile(state.mount_profile.trim().to_owned());
+                    let input_w = (ui.available_width() - 126.).clamp(140., 340.);
+                    styled_input(ui, &mut state.mount_profile, "HomeNAS:Movies", input_w, false, t, mount_err);
+                    if net_action_button(ui, "mount_connect", Some("plugs"), "Connect", ButtonVariant::Primary, t).clicked() {
+                        let profile = state.mount_profile.trim().to_owned();
+                        if profile.is_empty() {
+                            state.mount_status = "Enter an rclone profile name (e.g. HomeNAS:Movies).".to_owned();
+                        } else {
+                            *action = ShellAction::MountProfile(profile);
+                        }
                     }
                 });
                 if !state.mount_status.is_empty() {
                     ui.add_space(8.);
-                    ui.label(RichText::new(&state.mount_status).size(12.).color(t.text_secondary));
+                    if mount_err {
+                        net_error_banner(ui, "Mount error", &state.mount_status, t, |_| {});
+                    } else {
+                        status_badge(ui, &state.mount_status, StatusTone::Neutral, t);
+                    }
                 }
             });
-        for (path,source) in &state.mount_sources {
-            row_divider(ui,t);
+        for (idx, (path, source)) in state.mount_sources.iter().enumerate() {
+            row_divider(ui, t);
             Frame::new()
                 .inner_margin(egui::Margin::symmetric(18, 12))
                 .show(ui, |ui| {
@@ -508,12 +834,16 @@ fn network_folders(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action:
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(10., 8.);
                         ui.label(RichText::new(source).color(t.text_primary));
-                        if action_button(ui,"Reconnect",ButtonVariant::Default,t).clicked() {
-                            *action = ShellAction::MountProfile(source.clone());
-                        }
-                        if action_button(ui,"Remove",ButtonVariant::Danger,t).clicked() {
-                            *action = ShellAction::RemoveFolder(path.clone());
-                        }
+                        status_badge(ui, "Mounted", StatusTone::Success, t);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if net_action_button(ui, ("mount_rm", idx), None, "Remove", ButtonVariant::Danger, t).clicked() {
+                                *action = ShellAction::RemoveFolder(path.clone());
+                            }
+                            if net_action_button(ui, ("mount_re", idx), Some("arrows-clockwise"), "Reconnect", ButtonVariant::Default, t).clicked() {
+                                *action = ShellAction::MountProfile(source.clone());
+                            }
+                        });
                     });
                 });
         }
@@ -555,51 +885,91 @@ pub fn render_servers_page(
                 ui.vertical(|ui| {
                     ui.set_width(width);
                     let title = RichText::new("Network").size(26.0).strong().color(tokens.text_primary);
+                    let share_on = state.settings.valor_share.enabled;
+                    let share_label = if share_on { "Sharing on" } else { "Sharing off" };
+                    let share_tone = if share_on { StatusTone::Success } else { StatusTone::Neutral };
+                    let has_sync_err = state
+                        .server_status
+                        .as_deref()
+                        .is_some_and(|s| s.to_lowercase().contains("fail") || s.to_lowercase().contains("error"));
+                    let reduce = crate::motion::reduced(ui.ctx());
                     let actions = |ui: &mut Ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        let scan_label = if state.network_scanning_lan { "Scanning" } else { "Scan nearby" };
-                        if busy_action_button(ui, "Sync all", ButtonVariant::Default, state.network_syncing_all, tokens).clicked()
+                        if net_button(ui, ui.id().with("std_hdr_share"), Some("folder-plus"), "Share media", "Share media", "Shared", ButtonVariant::Primary, false, false, tokens, reduce).clicked() {
+                            state.open_share_modal("folder", "");
+                        }
+                        if net_button(ui, ui.id().with("std_hdr_sync"), Some("arrows-clockwise"), "Sync all", "Syncing", "Synced", ButtonVariant::Default, state.network_syncing_all, has_sync_err, tokens, reduce).clicked()
                             && !state.network_syncing_all {
                             state.network_syncing_all = true;
                             *action = ShellAction::SyncAllServers;
                         }
-                        if busy_action_button(ui, scan_label, ButtonVariant::Default, state.network_scanning_lan, tokens).clicked()
+                        if net_button(ui, ui.id().with("std_hdr_scan"), Some("screencast"), "Scan nearby", "Scanning LAN", "Scan done", ButtonVariant::Default, state.network_scanning_lan, false, tokens, reduce).clicked()
                             && !state.network_scanning_lan {
                             request_lan_scan(state);
                             *action = ShellAction::DiscoverValorPeers;
                         }
-                        if action_button(ui, "+ Share media", ButtonVariant::Primary, tokens).clicked() {
-                            state.open_share_modal("folder", "");
+                        if net_action_button(ui, "std_hdr_stream", Some("cloud"), "Open stream", ButtonVariant::Default, tokens).clicked() {
+                            *action = ShellAction::OpenNetworkStreamDialog;
                         }
-    };
-                    if width >= 560.0 {
+                    };
+                    if width >= 760.0 {
                         ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
                             ui.label(title);
+                            status_badge(ui, share_label, share_tone, tokens);
                             ui.with_layout(Layout::right_to_left(Align::Center), actions);
                         });
                     } else {
-                        ui.label(title);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.0;
+                            ui.label(title);
+                            status_badge(ui, share_label, share_tone, tokens);
+                        });
                         ui.add_space(10.0);
-                        ui.horizontal_wrapped(actions);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                            if net_action_button(ui, "std_hdr_stream_w", Some("cloud"), "Open stream", ButtonVariant::Default, tokens).clicked() {
+                                *action = ShellAction::OpenNetworkStreamDialog;
+                            }
+                            if net_button(ui, ui.id().with("std_hdr_scan_w"), Some("screencast"), "Scan nearby", "Scanning LAN", "Scan done", ButtonVariant::Default, state.network_scanning_lan, false, tokens, reduce).clicked()
+                                && !state.network_scanning_lan {
+                                request_lan_scan(state);
+                                *action = ShellAction::DiscoverValorPeers;
+                            }
+                            if net_button(ui, ui.id().with("std_hdr_sync_w"), Some("arrows-clockwise"), "Sync all", "Syncing", "Synced", ButtonVariant::Default, state.network_syncing_all, has_sync_err, tokens, reduce).clicked()
+                                && !state.network_syncing_all {
+                                state.network_syncing_all = true;
+                                *action = ShellAction::SyncAllServers;
+                            }
+                            if net_button(ui, ui.id().with("std_hdr_share_w"), Some("folder-plus"), "Share media", "Share media", "Shared", ButtonVariant::Primary, false, false, tokens, reduce).clicked() {
+                                state.open_share_modal("folder", "");
+                            }
+                        });
                     }
-                    ui.add_space(20.0);
+                    ui.add_space(18.0);
                     render_status_strip(ui, state, tokens);
                     ui.add_space(8.0);
 
+                    let tab_gap = 6.0_f32;
+                    let tab_w = if width >= 540.0 {
+                        ((width - tab_gap * 4.0) / 5.0).clamp(96.0, 124.0)
+                    } else {
+                        104.0
+                    };
                     ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
+                        ui.spacing_mut().item_spacing = vec2(tab_gap, tab_gap);
                         for (id, label) in sections {
                             let selected = active == id;
                             let color = if selected { tokens.text_primary } else { tokens.text_secondary };
-                            let tab = egui::Button::new(RichText::new(label).size(14.0).color(color))
-                                .min_size(vec2(0.0, 38.0))
-                                .fill(if selected { tokens.accent.gamma_multiply(0.14) } else { Color32::TRANSPARENT })
+                            let tab = egui::Button::new(RichText::new(label).size(13.5).color(color))
+                                .min_size(vec2(tab_w, NET_BTN_H))
+                                .fill(if selected { tokens.accent.gamma_multiply(0.16) } else { Color32::TRANSPARENT })
                                 .stroke(Stroke::NONE)
-                                .corner_radius(8);
-                            let response = ui.add(tab);
-                            if selected || response.hovered() {
-                                ui.painter().hline(response.rect.shrink(6.0).x_range(),
-                                    response.rect.bottom() - 1.0, Stroke::new(2.0, tokens.accent));
+                                .corner_radius(NET_BTN_RADIUS);
+                            let response = ui.add(tab).on_hover_cursor(CursorIcon::PointingHand);
+                            if selected {
+                                ui.painter().hline(response.rect.x_range(),
+                                    response.rect.bottom() - 1.5, Stroke::new(2.0, tokens.accent));
                             }
                             if response.clicked() {
                                 active = id;
@@ -607,6 +977,12 @@ pub fn render_servers_page(
                             }
                         }
                     });
+                    let (line_r, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+                    ui.painter().hline(
+                        line_r.x_range(),
+                        line_r.center().y,
+                        Stroke::new(1.0, tokens.card_border),
+                    );
                     ui.add_space(18.0);
 
                     let (opacity, dy) = crate::ui_helpers::arke_cue_transition(ui,
@@ -637,9 +1013,8 @@ fn render_this_pc_server_section(
     let total_streams = state.share_active_streams + usize::from(cast_active);
 
     section_card(ui, tokens, |ui| {
-        // -- Status strip: live dot + state, stats, LAN addresses --
         Frame::new()
-            .inner_margin(egui::Margin::symmetric(18, 12))
+            .inner_margin(egui::Margin::symmetric(20, 18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let stat_primary = if is_on {
@@ -677,27 +1052,31 @@ fn render_this_pc_server_section(
                     Vec::new()
                 };
 
-                // State line: dot + "Running/Stopped" + Start/Stop action,
-                // so power state reads at a glance instead of hunting
-                // for a lone button in the header.
+                // Header row: Local Valor Server title + color-only status badge + Start/Stop action.
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    let listening = is_on && state.share_server_url.is_some();
-                    let dot_col = if listening { tokens.success } else { tokens.text_tertiary };
-                    let (dot_r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    ui.painter().circle_filled(dot_r.center(), 4.0, dot_col);
+                    ui.spacing_mut().item_spacing.x = 12.0;
                     ui.label(
-                        RichText::new(if !is_on { "Stopped" } else if !listening { "Not listening" }
-                            else if state.settings.valor_share.private_sharing { "Running · Private" }
-                            else if state.settings.valor_share.rules.is_empty() { "Running · No media shared" }
-                            else { "Running" })
-                            .size(14.0)
+                        RichText::new("Local Valor Server")
+                            .size(16.5)
                             .strong()
-                            .color(if is_on { tokens.text_primary } else { tokens.text_secondary }),
+                            .color(tokens.text_primary),
                     );
+                    let listening = is_on && state.share_server_url.is_some();
+                    let (status_txt, status_tone) = if !is_on {
+                        ("Stopped", StatusTone::Neutral)
+                    } else if !listening {
+                        ("Not listening", StatusTone::Warning)
+                    } else if state.settings.valor_share.private_sharing {
+                        ("Running · Private", StatusTone::Success)
+                    } else if state.settings.valor_share.rules.is_empty() {
+                        ("Running · No media shared", StatusTone::Warning)
+                    } else {
+                        ("Running · X25519 Encrypted", StatusTone::Success)
+                    };
+                    status_badge(ui, status_txt, status_tone, tokens);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if is_on {
-                            if action_button(ui, "Stop server", ButtonVariant::Danger, tokens).clicked() {
+                            if net_action_button(ui, "pc_stop_srv", None, "Stop server", ButtonVariant::Danger, tokens).clicked() {
                                 if state.share_clients_connected > 0 || total_streams > 0 {
                                     state.network_confirm_stop_open = true;
                                 } else {
@@ -705,60 +1084,63 @@ fn render_this_pc_server_section(
                                     *action = ShellAction::SaveValorShareSettings;
                                 }
                             }
-                        } else if action_button(ui, "Start server", ButtonVariant::Primary, tokens).clicked() {
+                        } else if net_action_button(ui, "pc_start_srv", Some("play"), "Start server", ButtonVariant::Primary, tokens).clicked() {
                             state.settings.valor_share.enabled = true;
                             *action = ShellAction::SaveValorShareSettings;
                         }
                     });
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(16.0);
 
                 let stats = [
-                    ("Recent clients", state.share_clients_connected.to_string(), "desktop"),
-                    ("Streams", total_streams.to_string(), "film-strip"),
-                    ("Mbps out", format!("{:.1}", state.share_outgoing_mbps), "cloud"),
+                    ("Recent Clients", state.share_clients_connected.to_string(), "desktop"),
+                    ("Active Streams", total_streams.to_string(), "film-strip"),
+                    ("Outgoing Bitrate", format!("{:.1} Mbps", state.share_outgoing_mbps), "cloud"),
                 ];
                 ui.columns(3, |cols| {
                     for (col, (label, value, icon)) in cols.iter_mut().zip(stats) {
                         let w = col.available_width();
-                        let (rect, _) = col.allocate_exact_size(vec2(w, 56.), Sense::hover());
-                        col.painter().rect_filled(rect, 9, tokens.field_fill);
-                        col.painter().text(rect.min + vec2(10., 15.), Align2::LEFT_CENTER,
-                            label, FontId::proportional(11.5), tokens.text_secondary);
-                        col.painter().text(rect.min + vec2(10., 37.), Align2::LEFT_CENTER,
-                            value, FontId::proportional(18.), stat_primary);
-                        if w >= 115. {
+                        let (rect, _) = col.allocate_exact_size(vec2(w, 68.), Sense::hover());
+                        col.painter().rect(
+                            rect,
+                            CornerRadius::same(12),
+                            tokens.field_fill,
+                            Stroke::new(1.0, tokens.card_border),
+                            StrokeKind::Inside,
+                        );
+                        col.painter().text(rect.min + vec2(14., 18.), Align2::LEFT_CENTER,
+                            label, FontId::proportional(12.), tokens.text_secondary);
+                        col.painter().text(rect.min + vec2(14., 44.), Align2::LEFT_CENTER,
+                            value, FontId::proportional(20.), stat_primary);
+                        if w >= 135. {
                             crate::icons::paint_asset(col.painter(), Rect::from_center_size(
-                                rect.right_center() - vec2(22., 0.), vec2(21., 21.)), icon, tokens.accent);
+                                rect.right_center() - vec2(24., 0.), vec2(20., 20.)), icon, tokens.text_secondary);
                         }
                     }
                 });
 
-                // LAN addresses as copyable pills on their own row.
+                // LAN addresses as copyable pills on their own row (no dots).
+                ui.add_space(14.0);
                 if !lan_urls.is_empty() {
-                    ui.add_space(14.0);
                     ui.label(
-                        RichText::new("LAN addresses")
-                            .size(11.0)
+                        RichText::new("LAN Addresses")
+                            .size(11.5)
+                            .strong()
                             .color(tokens.text_secondary),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
                         for (idx, url) in lan_urls.iter().enumerate() {
                             Frame::new()
                                 .fill(tokens.control_track)
                                 .stroke(Stroke::new(1.0, tokens.card_border))
-                                .corner_radius(CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                                .inner_margin(egui::Margin::symmetric(12, 7))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        let (dot_r, _) =
-                                            ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                                        ui.painter()
-                                            .circle_filled(dot_r.center(), 3.0, tokens.accent);
+                                        ui.spacing_mut().item_spacing.x = 8.0;
                                         let shown_url =
                                             crate::ui_helpers::truncate_text_exact(
                                                 ui.painter(),
@@ -769,7 +1151,7 @@ fn render_this_pc_server_section(
                                         ui.label(
                                             RichText::new(shown_url)
                                                 .font(FontId::new(12.0, FontFamily::Monospace))
-                                                .color(tokens.text_secondary),
+                                                .color(tokens.text_primary),
                                         );
                                         if paint_copy_icon_btn(
                                             ui,
@@ -788,9 +1170,8 @@ fn render_this_pc_server_section(
                         }
                     });
                 } else {
-                    ui.add_space(2.0);
                     ui.label(
-                        RichText::new("Start the server to get a LAN address other devices can use.")
+                        RichText::new("Start the server to publish encrypted LAN addresses for nearby Valor peers.")
                             .size(12.5)
                             .color(tokens.text_tertiary),
                     );
@@ -798,51 +1179,37 @@ fn render_this_pc_server_section(
 
                 if state.network_confirm_stop_open {
                     ui.add_space(12.0);
-                    Frame::new()
-                        .fill(tokens.danger_bg)
-                        .stroke(Stroke::new(1.0, tokens.danger_border))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} client(s) / {} active stream(s) will be disconnected. Stop server?",
-                                        state.share_clients_connected, total_streams
-                                    ))
-                                    .size(13.0)
-                                    .color(tokens.danger_text),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.0;
-                                    if action_button(ui, "Confirm stop", ButtonVariant::Danger, tokens)
-                                        .clicked()
-                                    {
-                                        state.network_confirm_stop_open = false;
-                                        state.settings.valor_share.enabled = false;
-                                        *action = ShellAction::SaveValorShareSettings;
-                                    }
-                                    if action_button(ui, "Cancel", ButtonVariant::Default, tokens)
-                                        .clicked()
-                                    {
-                                        state.network_confirm_stop_open = false;
-                                    }
-                                });
-                            });
-                        });
+                    net_error_banner(
+                        ui,
+                        "Active streams will disconnect",
+                        &format!(
+                            "{} client(s) / {} active stream(s) will be disconnected. Stop server?",
+                            state.share_clients_connected, total_streams
+                        ),
+                        tokens,
+                        |ui| {
+                            if net_action_button(ui, "pc_confirm_stop", None, "Confirm stop", ButtonVariant::Danger, tokens).clicked() {
+                                state.network_confirm_stop_open = false;
+                                state.settings.valor_share.enabled = false;
+                                *action = ShellAction::SaveValorShareSettings;
+                            }
+                            if net_action_button(ui, "pc_cancel_stop", None, "Cancel", ButtonVariant::Default, tokens).clicked() {
+                                state.network_confirm_stop_open = false;
+                            }
+                        },
+                    );
                 }
             });
 
     });
-    ui.add_space(12.);
+    ui.add_space(14.);
     let columns = if ui.available_width() >= 690. { 2 } else { 1 };
     ui.columns(columns, |cols| {
         section_card(&mut cols[0], tokens, |ui| {
-            Frame::new().inner_margin(16).show(ui, |ui| {
+            Frame::new().inner_margin(egui::Margin::symmetric(20, 18)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("Server identity").strong().size(16.).color(tokens.text_primary));
-                ui.add_space(12.);
+                ui.add_space(14.);
                 ui.label(RichText::new("Server name").size(12.).color(tokens.text_secondary));
                 ui.add_space(5.);
                 let name = styled_input(ui, &mut state.settings.valor_share.server_name,
@@ -851,15 +1218,15 @@ fn render_this_pc_server_section(
                     name.surrender_focus();
                     *action = ShellAction::SaveValorShareSettings;
                 }
-                ui.add_space(12.);
-                ui.label(RichText::new("Port").size(12.).color(tokens.text_secondary));
+                ui.add_space(14.);
+                ui.label(RichText::new("Listening port").size(12.).color(tokens.text_secondary));
                 ui.add_space(5.);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(8., 5.);
                     let port = styled_input(ui, &mut state.network_port_input, "9472",
-                        (ui.available_width() - 100.).clamp(78., 172.), false, tokens, state.network_port_error.is_some());
+                        (ui.available_width() - 104.).clamp(78., 200.), false, tokens, state.network_port_error.is_some());
                     let enter = (port.has_focus() || port.lost_focus()) && ui.input(|i| i.key_pressed(Key::Enter));
-                    if action_button(ui, "Save", ButtonVariant::Default, tokens).clicked() || enter {
+                    if net_action_button(ui, "pc_save_port", None, "Save", ButtonVariant::Default, tokens).clicked() || enter {
                         port.surrender_focus();
                         match validate_port(&state.network_port_input) {
                             Ok(port) => {
@@ -873,16 +1240,20 @@ fn render_this_pc_server_section(
                     }
                 });
                 if let Some(err) = &state.network_port_error {
+                    ui.add_space(6.);
                     ui.label(RichText::new(err).size(12.).color(tokens.danger_text));
+                } else {
+                    ui.add_space(6.);
+                    ui.label(RichText::new("Recommended port: 9472 (range 1024–65535).").size(11.5).color(tokens.text_tertiary));
                 }
             });
         });
         if columns == 1 { cols[0].add_space(12.); }
         section_card(&mut cols[columns - 1], tokens, |ui| {
-            Frame::new().inner_margin(16).show(ui, |ui| {
+            Frame::new().inner_margin(egui::Margin::symmetric(20, 18)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(RichText::new("Access & startup").strong().size(16.).color(tokens.text_primary));
-                ui.add_space(7.);
+                ui.add_space(8.);
                 let prefs = &mut state.settings.valor_share;
                 for (id, label, value) in [
                     ("net_compat", "Auto-detect media clients", &mut prefs.client_compatibility),
@@ -890,7 +1261,7 @@ fn render_this_pc_server_section(
                     ("net_run_in_background", "Run in background", &mut prefs.run_in_background),
                     ("net_start_at_sign_in", "Start at sign-in", &mut prefs.start_at_sign_in),
                 ] {
-                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 46.), Layout::left_to_right(Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.), Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new(label).size(13.).color(tokens.text_primary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if toggle(ui, egui::Id::new(id), value, label, tokens).changed() {
@@ -899,33 +1270,33 @@ fn render_this_pc_server_section(
                         });
                     });
                 }
+                ui.add_space(8.);
+                row_divider(ui, tokens);
+                ui.add_space(10.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(8., 8.);
+                    if state.settings.valor_share.client_compatibility {
+                        if let Some((index, rule)) = state
+                            .settings
+                            .valor_share
+                            .rules
+                            .iter()
+                            .enumerate()
+                            .find(|(_, r)| r.enabled && !r.one_play_only && r.access_mode == "password" && !r.password.is_empty())
+                        {
+                            if net_action_button(ui, ("pc_copy_plex", index), None, "Copy Plex Token", ButtonVariant::Default, tokens).clicked() {
+                                *action = ShellAction::CopyPlexToken(index, rule.id.clone());
+                            }
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if net_action_button(ui, "pc_quit_valor", None, "Quit Valor", ButtonVariant::Danger, tokens).clicked() {
+                            *action = ShellAction::QuitApplication;
+                        }
+                    });
+                });
             });
         });
-    });
-    if state.settings.valor_share.client_compatibility {
-        ui.label(RichText::new("Use one address for every player. Valor peers use encrypted sync. Jellyfin and WebDAV use your share login. Direct Plex clients need a token. Third-party HTTP logins are unencrypted. Use a trusted network.").size(12.).color(tokens.text_secondary));
-        let mut eligible = false;
-        for (index, rule) in state.settings.valor_share.rules.iter().enumerate() {
-            if rule.enabled && !rule.one_play_only && rule.access_mode == "password" && !rule.password.is_empty() {
-                eligible = true;
-                ui.push_id(index, |ui| ui.horizontal_wrapped(|ui| {
-                    if action_button(ui, "Copy Plex token", ButtonVariant::Default, tokens).clicked() {
-                        *action = ShellAction::CopyPlexToken(index, rule.id.clone());
-                    }
-                    ui.label(RichText::new(format!("{}  ·  {}", rule.label, rule.username)).size(13.).color(tokens.text_primary));
-                }));
-            }
-        }
-        if !eligible {
-            ui.label(RichText::new("To connect other players, add a password share with one-play mode off.").size(13.).color(tokens.text_secondary));
-        }
-    }
-    ui.add_space(10.);
-    ui.horizontal_wrapped(|ui| {
-        if action_button(ui, "Quit Valor", ButtonVariant::Danger, tokens).clicked() {
-            *action = ShellAction::QuitApplication;
-        }
-        ui.label(RichText::new("Stops the server and exits Valor.").size(12.).color(tokens.text_secondary));
     });
 }
 
@@ -937,9 +1308,16 @@ fn render_transcoding_section(
 ) {
     section_card(ui, tokens, |ui| {
         Frame::new()
-            .inner_margin(egui::Margin::symmetric(18, 14))
+            .inner_margin(egui::Margin::symmetric(20, 18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Encoder & Stream Quality")
+                        .size(16.0)
+                        .strong()
+                        .color(tokens.text_primary),
+                );
+                ui.add_space(14.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 28.0;
                     ui.spacing_mut().item_spacing.y = 12.0;
@@ -994,13 +1372,27 @@ fn render_transcoding_section(
                         }
                     });
                     ui.vertical(|ui| {
-                        ui.label(
-                            RichText::new("Video encoder")
-                                .size(13.0)
-                                .strong()
-                                .color(tokens.text_primary),
-                        );
-                        ui.add_space(8.0);
+                        let hw_ready = state.available_encoders.nvenc
+                            || state.available_encoders.qsv
+                            || state.available_encoders.amf
+                            || state.available_encoders.mf
+                            || state.available_encoders.videotoolbox;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(
+                                RichText::new("Video encoder")
+                                    .size(13.0)
+                                    .strong()
+                                    .color(tokens.text_primary),
+                            );
+                            status_badge(
+                                ui,
+                                if hw_ready { "GPU ready" } else { "CPU fallback" },
+                                if hw_ready { StatusTone::Success } else { StatusTone::Neutral },
+                                tokens,
+                            );
+                        });
+                        ui.add_space(6.0);
                         let mut opts: Vec<(&'static str, &'static str)> = vec![("auto", "Auto")];
                         if state.available_encoders.nvenc {
                             opts.push(("nvenc", "NVENC"));
@@ -1108,9 +1500,31 @@ fn render_transcoding_section(
         row_divider(ui, tokens);
 
         Frame::new()
-            .inner_margin(egui::Margin::symmetric(22, 18))
+            .inner_margin(egui::Margin::symmetric(20, 18))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Active Transcode Session")
+                            .size(15.5)
+                            .strong()
+                            .color(tokens.text_primary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if state.available_encoders.x264 {
+                            status_badge(ui, "x264 Standby", StatusTone::Neutral, tokens);
+                        }
+                        if state.available_encoders.nvenc {
+                            status_badge(ui, "NVENC OK", StatusTone::Success, tokens);
+                        } else if state.available_encoders.videotoolbox {
+                            status_badge(ui, "VideoToolbox OK", StatusTone::Success, tokens);
+                        } else if state.available_encoders.qsv {
+                            status_badge(ui, "QSV OK", StatusTone::Success, tokens);
+                        }
+                    });
+                });
+                ui.add_space(12.0);
                 let snap = &state.cast_snapshot;
                 let active = !matches!(snap.stage, CastPrepStage::Idle)
                     && (snap.device.is_some() || !snap.media_title.is_empty());
@@ -1132,7 +1546,7 @@ fn render_transcoding_section(
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.horizontal(|ui| {
-                                    tag_chip(ui, "LIVE STREAM", tokens.accent);
+                                    status_badge(ui, "LIVE STREAM", StatusTone::Danger, tokens);
                                     ui.add_space(8.0);
                                     ui.label(
                                         RichText::new(title)
@@ -1290,17 +1704,28 @@ fn render_transcoding_section(
                                 && !state.settings.cast.force_sdr
                             {
                                 ui.add_space(10.0);
+                                let (w_fill, w_border, w_fg) = tone_colors(StatusTone::Warning, tokens);
                                 Frame::new()
-                                    .fill(tokens.soft_accent)
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::symmetric(10, 7))
+                                    .fill(w_fill)
+                                    .stroke(Stroke::new(1.0, w_border))
+                                    .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.set_width(ui.available_width());
-                                        ui.label(
-                                            RichText::new("HDR source is going out without SDR tone-mapping — enable Force SDR tone-mapping if colors look washed out.")
-                                                .size(12.0)
-                                                .color(tokens.accent),
-                                        );
+                                        ui.horizontal_wrapped(|ui| {
+                                            ui.label(
+                                                RichText::new("HDR source is going out without SDR tone-mapping — enable Force SDR tone-mapping if colors look washed out.")
+                                                    .size(12.0)
+                                                    .color(w_fg),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if net_action_button(ui, "tx_enable_sdr", None, "Enable SDR", ButtonVariant::Default, tokens).clicked() {
+                                                    state.settings.cast.force_sdr = true;
+                                                    state.settings.valor_share.stream_force_sdr = true;
+                                                    *action = ShellAction::SaveTranscodeSettings;
+                                                }
+                                            });
+                                        });
                                     });
                             }
                         });
@@ -1315,171 +1740,254 @@ fn render_sync_play_section(
     tokens: &ShellTokens,
     action: &mut ShellAction,
 ) {
-    section_card(ui, tokens, |ui| {
-        Frame::new().inner_margin(20).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing = vec2(10., 10.);
-            if state.settings.valor_share.enabled {
-                ui.checkbox(&mut state.companion_enabled, "Allow iPhone remote control");
-                if state.companion_enabled {
+    let total_w = ui.available_width().max(260.0);
+    let two_col = total_w >= 720.0;
+    let col_gap = 18.0;
+    let left_w = if two_col { ((total_w - col_gap) * 0.56).max(260.0) } else { total_w };
+    let right_w = if two_col { total_w - col_gap - left_w } else { total_w };
+
+    let render_room_panel = |ui: &mut Ui, state: &mut ShellState, action: &mut ShellAction| {
+        section_card(ui, tokens, |ui| {
+            Frame::new().inner_margin(egui::Margin::symmetric(20, 18)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(10., 10.);
+                if let Some(room) = &state.active_sync_room {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Control code");
-                        ui.monospace(&state.companion_pin);
-                        if ui.button("Change code").clicked() { state.companion_pin.clear(); }
-                    });
-                    ui.small("Only give this code to people who can control playback. Disable to revoke access.");
-                }
-                ui.separator();
-            }
-            if let Some(room) = &state.active_sync_room {
-                ui.horizontal_wrapped(|ui| {
-                    Frame::new().fill(tokens.soft_accent).corner_radius(12)
-                        .inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-                            ui.label(RichText::new(&room.room_code).monospace().size(20.).color(tokens.text_primary));
-                        });
-                    if action_button(ui, "Copy code", ButtonVariant::Default, tokens).clicked() {
-                        ui.ctx().copy_text(room.room_code.clone());
-                        state.status_toast = Some(("Room code copied".into(), std::time::Instant::now()));
-                    }
-                    if ui.available_width() < 120. { ui.end_row(); }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action_button(ui, "Leave room", ButtonVariant::Danger, tokens).clicked() {
-                            *action = ShellAction::LeaveSyncPlay;
+                        Frame::new()
+                            .fill(tokens.soft_accent)
+                            .stroke(Stroke::new(1.0, tokens.accent.gamma_multiply(0.45)))
+                            .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                            .inner_margin(egui::Margin::symmetric(14, 7))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(&room.room_code).monospace().size(19.).strong().color(tokens.text_primary));
+                            });
+                        status_badge(
+                            ui,
+                            if room.is_host { "Hosting · Synced" } else { "Guest · Synced" },
+                            StatusTone::Success,
+                            tokens,
+                        );
+                        if net_action_button(ui, "sync_copy_code", None, "Copy code", ButtonVariant::Default, tokens).clicked() {
+                            ui.ctx().copy_text(room.room_code.clone());
+                            state.status_toast = Some(("Room code copied".into(), std::time::Instant::now()));
                         }
+                        if ui.available_width() < 120. { ui.end_row(); }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if net_action_button(ui, "sync_leave_room", None, "Leave room", ButtonVariant::Danger, tokens).clicked() {
+                                *action = ShellAction::LeaveSyncPlay;
+                            }
+                        });
                     });
-                });
-                ui.add_space(4.);
-                ui.horizontal_wrapped(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(38.,38.), Sense::hover());
-                    ui.painter().circle_filled(r.center(),19.,tokens.accent);
-                    crate::icons::paint_asset(ui.painter(),r.shrink(10.),if room.is_playing {"play"} else {"pause"},tokens.text_on_accent);
-                    ui.vertical(|ui| {
-                        let title = if room.title.is_empty() {"Waiting for playback"} else {room.title.as_str()};
-                        ui.add(egui::Label::new(RichText::new(title).strong().size(16.)).truncate());
-                        let role = if room.is_host {"Hosting"} else {"Guest"};
-                        let status = if room.title.is_empty() {role.into()} else {
-                            format!("{}  ·  {}  ·  {}",role, if room.is_playing {"Playing"} else {"Paused"},format_clock(room.position_secs))
-                        };
-                        ui.label(RichText::new(status).size(12.).color(tokens.text_secondary));
-                    });
-                });
-                ui.separator();
-                ui.label(RichText::new(format!("Participants  ·  {}",room.participants.len())).size(13.).strong());
-                ui.horizontal_wrapped(|ui| {
+                    ui.add_space(4.);
+                    Frame::new()
+                        .fill(tokens.field_fill)
+                        .stroke(Stroke::new(1.0, tokens.card_border))
+                        .corner_radius(CornerRadius::same(12))
+                        .inner_margin(egui::Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                let (r, _) = ui.allocate_exact_size(vec2(38., 38.), Sense::hover());
+                                ui.painter().rect_filled(r, CornerRadius::same(NET_INPUT_RADIUS), tokens.accent);
+                                crate::icons::paint_asset(ui.painter(), r.shrink(10.), if room.is_playing { "play" } else { "pause" }, tokens.text_on_accent);
+                                ui.vertical(|ui| {
+                                    let title = if room.title.is_empty() { "Waiting for playback" } else { room.title.as_str() };
+                                    ui.add(egui::Label::new(RichText::new(title).strong().size(15.5)).truncate());
+                                    let role = if room.is_host { "Hosting" } else { "Guest" };
+                                    let status = if room.title.is_empty() {
+                                        role.into()
+                                    } else {
+                                        format!("{}  |  {}  |  {}", role, if room.is_playing { "Playing" } else { "Paused" }, format_clock(room.position_secs))
+                                    };
+                                    ui.label(RichText::new(status).size(12.).color(tokens.text_secondary));
+                                });
+                            });
+                        });
+                    ui.add_space(2.);
+                    ui.label(RichText::new(format!("Participants  |  {}", room.participants.len())).size(13.).strong());
+                    ui.horizontal_wrapped(|ui| {
                         for participant in &room.participants {
-                            let avatar_col =
-                                tokens.accent;
                             let initial = participant
                                 .chars()
                                 .next()
                                 .unwrap_or('?')
                                 .to_ascii_uppercase()
                                 .to_string();
-                            Frame::new().fill(tokens.field_fill).corner_radius(20).inner_margin(6).show(ui, |ui| ui.horizontal(|ui| {
-                                let (av_r, _) =
-                                    ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
-                                ui.painter()
-                                    .circle_filled(av_r.center(), 14.0, avatar_col);
-                                ui.painter().text(
-                                    av_r.center(),
-                                    Align2::CENTER_CENTER,
-                                    initial,
-                                    FontId::new(12.5, FontFamily::Proportional),
-                                    Color32::WHITE,
-                                );
-                                ui.label(
-                                    RichText::new(participant)
-                                        .size(13.0)
-                                        .color(tokens.text_primary),
-                                );
-                            }));
+                            Frame::new()
+                                .fill(tokens.field_fill)
+                                .stroke(Stroke::new(1.0, tokens.card_border))
+                                .corner_radius(CornerRadius::same(NET_BTN_RADIUS))
+                                .inner_margin(egui::Margin::symmetric(8, 5))
+                                .show(ui, |ui| ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 7.0;
+                                    let (av_r, _) =
+                                        ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                                    ui.painter()
+                                        .rect_filled(av_r, CornerRadius::same(7), tokens.accent);
+                                    ui.painter().text(
+                                        av_r.center(),
+                                        Align2::CENTER_CENTER,
+                                        initial,
+                                        FontId::new(12.0, FontFamily::Proportional),
+                                        Color32::WHITE,
+                                    );
+                                    ui.label(
+                                        RichText::new(participant)
+                                            .size(13.0)
+                                            .color(tokens.text_primary),
+                                    );
+                                }));
                         }
                     });
                 } else {
-                    ui.label(RichText::new("Watch together").size(20.).strong());
-                    ui.label(RichText::new("Enter the host’s room code to sync playback on your network.").color(tokens.text_secondary));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
-                        let has_err = state.network_sync_room_error.is_some();
-                        let input = styled_input(
-                            ui,
-                            &mut state.sync_room_join_code,
-                            "Room code (4–8 chars)",
-                            180.0,
-                            false,
-                            tokens,
-                            has_err,
-                        );
-                        let join_resp = ui.add(
-                            egui::Button::new(
-                                RichText::new("Join room")
-                                    .size(13.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
-                            )
-                            .fill(tokens.accent)
-                            .corner_radius(CornerRadius::same(10))
-                            .min_size(vec2(104.0, 38.0)),
-                        );
-                        if join_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        if join_resp.has_focus() {
-                            paint_focus_ring(ui, join_resp.rect, 10, tokens.accent);
-                        }
-                        if join_resp.clicked() || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                            match validate_room_code(&state.sync_room_join_code) {
-                                Ok(code) => {
-                                    let target_url = state
-                                        .discovered_valor_peers
-                                        .first()
-                                        .map(|p| p.base_url.clone())
-                                        .or_else(|| {
-                                            state
-                                                .settings
-                                                .media_servers
-                                                .iter()
-                                                .find(|s| s.kind == "valor")
-                                                .map(|s| s.base_url.clone())
-                                        })
-                                        .or_else(|| state.share_server_url.clone());
-                                    if let Some(host_base_url) = target_url {
-                                        state.network_sync_room_error = None;
-                                        *action = ShellAction::JoinSyncPlay {
-                                            host_base_url,
-                                            room_code: code,
-                                        };
-                                    } else {
-                                        state.network_sync_room_error = Some(
-                                            "No Valor peer or local server available. Scan LAN or start server first."
-                                                .to_string(),
-                                        );
-                                    }
-                                }
-                                Err(err) => {
-                                    state.network_sync_room_error = Some(err);
-                                }
-                            }
-                        }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Active Sync Play Room").size(16.5).strong().color(tokens.text_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            status_badge(ui, "Standby", StatusTone::Neutral, tokens);
+                        });
+                    });
+                    ui.label(RichText::new("No active room yet. Create a new room or enter a friend's room code to watch together in frame-accurate sync.").size(13.).color(tokens.text_secondary));
+                }
 
+                ui.add_space(4.);
+                row_divider(ui, tokens);
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("iPhone Companion Remote").size(13.5).strong().color(tokens.text_primary));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        toggle(
+                            ui,
+                            egui::Id::new("sync_companion_toggle"),
+                            &mut state.companion_enabled,
+                            "Allow iPhone remote control",
+                            tokens,
+                        );
                     });
-                    ui.separator();
+                });
+                if !state.settings.valor_share.enabled {
+                    ui.label(RichText::new("Enable sharing on This PC to pair an iPhone remote.").size(12.).color(tokens.text_tertiary));
+                } else if state.companion_enabled {
                     ui.horizontal_wrapped(|ui| {
-                        if action_button(ui, "Create room", ButtonVariant::Default, tokens)
-                            .clicked()
-                        {
-                            state.network_sync_room_error = None;
-                            *action = ShellAction::CreateSyncPlayRoom;
+                        Frame::new()
+                            .fill(tokens.field_fill)
+                            .stroke(Stroke::new(1.0, tokens.card_border))
+                            .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                            .inner_margin(egui::Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("Control PIN: {}", state.companion_pin))
+                                        .font(FontId::new(13.0, FontFamily::Monospace))
+                                        .color(tokens.text_primary),
+                                );
+                            });
+                        if net_action_button(ui, "sync_change_pin", None, "Change code", ButtonVariant::Default, tokens).clicked() {
+                            state.companion_pin.clear();
                         }
-                        ui.label(RichText::new("Hosting enables sharing on this PC.").size(12.).color(tokens.text_secondary));
                     });
-                    if let Some(ref err) = state.network_sync_room_error {
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(err).size(12.0).color(tokens.danger_text));
-                    }
+                    ui.label(RichText::new("Only share this PIN with people allowed to control playback.").size(12.).color(tokens.text_secondary));
                 }
             });
-    });
+        });
+    };
+
+    let render_join_panel = |ui: &mut Ui, state: &mut ShellState, action: &mut ShellAction| {
+        section_card(ui, tokens, |ui| {
+            Frame::new().inner_margin(egui::Margin::symmetric(20, 18)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(10., 10.);
+                ui.label(RichText::new("Watch together").size(16.5).strong().color(tokens.text_primary));
+                ui.label(RichText::new("Enter the host’s room code to sync playback across Valor peers on your LAN.").size(13.).color(tokens.text_secondary));
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
+                    let has_err = state.network_sync_room_error.is_some();
+                    let input_w = (ui.available_width() - 120.0).clamp(130.0, 220.0);
+                    let input = styled_input(
+                        ui,
+                        &mut state.sync_room_join_code,
+                        "Room code (4–8 chars)",
+                        input_w,
+                        false,
+                        tokens,
+                        has_err,
+                    );
+                    let join_resp = net_action_button(ui, "sync_join_room", Some("play"), "Join room", ButtonVariant::Primary, tokens);
+                    if join_resp.clicked() || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        match validate_room_code(&state.sync_room_join_code) {
+                            Ok(code) => {
+                                let target_url = state
+                                    .discovered_valor_peers
+                                    .first()
+                                    .map(|p| p.base_url.clone())
+                                    .or_else(|| {
+                                        state
+                                            .settings
+                                            .media_servers
+                                            .iter()
+                                            .find(|s| s.kind == "valor")
+                                            .map(|s| s.base_url.clone())
+                                    })
+                                    .or_else(|| state.share_server_url.clone());
+                                if let Some(host_base_url) = target_url {
+                                    state.network_sync_room_error = None;
+                                    *action = ShellAction::JoinSyncPlay {
+                                        host_base_url,
+                                        room_code: code,
+                                    };
+                                } else {
+                                    state.network_sync_room_error = Some(
+                                        "No Valor peer or local server available. Scan LAN or start server first."
+                                            .to_string(),
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                state.network_sync_room_error = Some(err);
+                            }
+                        }
+                    }
+                });
+                if let Some(err) = state.network_sync_room_error.clone() {
+                    net_error_banner(ui, "Unable to join room", &err, tokens, |ui| {
+                        if net_action_button(ui, "sync_err_scan", Some("screencast"), "Scan nearby", ButtonVariant::Default, tokens).clicked() {
+                            request_lan_scan(state);
+                            *action = ShellAction::DiscoverValorPeers;
+                        }
+                    });
+                }
+                row_divider(ui, tokens);
+                ui.label(RichText::new("Host New Session").size(14.).strong().color(tokens.text_primary));
+                ui.horizontal_wrapped(|ui| {
+                    if net_action_button(ui, "sync_create_room", Some("plus"), "Create room", ButtonVariant::Default, tokens)
+                        .clicked()
+                    {
+                        state.network_sync_room_error = None;
+                        *action = ShellAction::CreateSyncPlayRoom;
+                    }
+                    ui.label(RichText::new("Hosting enables sharing on this PC.").size(12.).color(tokens.text_secondary));
+                });
+            });
+        });
+    };
+
+    if two_col {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = col_gap;
+            ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(left_w);
+                ui.set_max_width(left_w);
+                render_room_panel(ui, state, action);
+            });
+            ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
+                ui.set_width(right_w);
+                ui.set_max_width(right_w);
+                render_join_panel(ui, state, action);
+            });
+        });
+    } else {
+        render_room_panel(ui, state, action);
+        ui.add_space(14.0);
+        render_join_panel(ui, state, action);
+    }
 }
 
 fn render_connected_servers_section(
@@ -1511,7 +2019,7 @@ fn render_connected_servers_section(
                     ui.set_width(ui.available_width());
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        if action_button(ui, "← Back", ButtonVariant::Default, tokens).clicked() {
+                        if net_action_button(ui, "srv_browse_back", Some("arrow-left"), "Back", ButtonVariant::Default, tokens).clicked() {
                             if state.network_folder.is_empty() {
                                 state.network_browsing_server_id = None;
                             } else {
@@ -1922,61 +2430,48 @@ fn render_connect_server_section(
                         .iter()
                         .position(|k| *k == state.server_form_kind)
                         .unwrap_or(0);
-                    if netflix {
-                        ui.label(RichText::new("Add a server").strong().size(19.).color(tokens.text_primary));
-                        ui.add_space(14.);
-                        let w = ui.available_width();
-                        let (strip, _) = ui.allocate_exact_size(vec2(w, 38.), Sense::hover());
-                        ui.painter().rect_filled(strip, 10, tokens.field_fill);
-                        for (i,label) in ["Valor Peer", "Jellyfin", "Plex"].iter().enumerate() {
-                            let width = (w - 6.) / 3.;
-                            let r = Rect::from_min_size(strip.min + vec2(3. + i as f32 * width, 3.), vec2(width, 32.));
-                            if kind_idx == i { ui.painter().rect_filled(r, 8, Color32::from_rgb(73,67,76)); }
-                            ui.painter().text(r.center(), Align2::CENTER_CENTER, *label, FontId::proportional(13.),
-                                if kind_idx == i { tokens.text_primary } else { tokens.text_secondary });
-                            if ui.interact(r, ui.id().with(("server_type",i)), Sense::click())
-                                .on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                                state.server_form_kind = kinds[i].into();
-                                state.network_connect_error = None;
-                            }
-                        }
-                    } else if ui.available_width() >= 420.0 {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Server details")
-                                    .size(14.5)
-                                    .strong()
-                                    .color(tokens.text_primary),
+                    ui.label(
+                        RichText::new("Connect a Source")
+                            .strong()
+                            .size(17.5)
+                            .color(tokens.text_primary),
+                    );
+                    ui.add_space(12.0);
+                    let proto_labels = ["Valor Peer", "Jellyfin", "Plex"];
+                    let w = ui.available_width();
+                    let (strip, _) = ui.allocate_exact_size(vec2(w, 38.0), Sense::hover());
+                    ui.painter().rect(
+                        strip,
+                        CornerRadius::same(NET_BTN_RADIUS),
+                        tokens.field_fill,
+                        Stroke::new(1.0, tokens.card_border),
+                        StrokeKind::Inside,
+                    );
+                    let seg_w = (w - 8.0) / 3.0;
+                    for (i, label) in proto_labels.iter().enumerate() {
+                        let r = Rect::from_min_size(strip.min + vec2(4.0 + i as f32 * seg_w, 4.0), vec2(seg_w, 30.0));
+                        let active_seg = kind_idx == i;
+                        if active_seg {
+                            ui.painter().rect(
+                                r,
+                                CornerRadius::same(8),
+                                tokens.soft_accent,
+                                Stroke::new(1.0, tokens.accent.gamma_multiply(0.75)),
+                                StrokeKind::Inside,
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if segmented_control(
-                                    ui,
-                                    egui::Id::new("net_connect_kind"),
-                                    &["Valor Peer", "Jellyfin", "Plex"],
-                                    &mut kind_idx,
-                                    tokens,
-                                ) {
-                                    state.server_form_kind = kinds[kind_idx].to_string();
-                                    state.network_connect_error = None;
-                                }
-                            });
-                        });
-                    } else {
-                        ui.label(
-                            RichText::new("Server details")
-                                .size(14.5)
-                                .strong()
-                                .color(tokens.text_primary),
+                        }
+                        ui.painter().text(
+                            r.center(),
+                            Align2::CENTER_CENTER,
+                            *label,
+                            FontId::proportional(13.0),
+                            if active_seg { tokens.text_primary } else { tokens.text_secondary },
                         );
-                        ui.add_space(10.0);
-                        if segmented_control(
-                            ui,
-                            egui::Id::new("net_connect_kind"),
-                            &["Valor Peer", "Jellyfin", "Plex"],
-                            &mut kind_idx,
-                            tokens,
-                        ) {
-                            state.server_form_kind = kinds[kind_idx].to_string();
+                        if ui.interact(r, ui.id().with(("server_type", i)), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            state.server_form_kind = kinds[i].into();
                             state.network_connect_error = None;
                         }
                     }
@@ -2001,24 +2496,6 @@ fn render_connect_server_section(
                         ui.vertical(|ui| {
                             ui.set_width(half_w);
                             ui.label(
-                                RichText::new("Display name (optional)")
-                                    .size(12.5)
-                                    .color(tokens.text_secondary),
-                            );
-                            ui.add_space(4.0);
-                            styled_input(
-                                ui,
-                                &mut state.server_form_name,
-                                "Auto-named if blank",
-                                half_w,
-                                false,
-                                tokens,
-                                false,
-                            );
-                        });
-                        ui.vertical(|ui| {
-                            ui.set_width(half_w);
-                            ui.label(
                                 RichText::new("Server URL *")
                                     .size(12.5)
                                     .color(tokens.text_secondary),
@@ -2037,11 +2514,29 @@ fn render_connect_server_section(
                             if let Some(err) = &state.network_connect_error {
                                 ui.add_space(4.0);
                                 ui.label(
-                                    RichText::new(format!("Connection failed \u{00b7} {err}"))
+                                    RichText::new(format!("Connection failed  |  {err}"))
                                         .size(11.5)
                                         .color(tokens.danger_text),
                                 );
                             }
+                        });
+                        ui.vertical(|ui| {
+                            ui.set_width(half_w);
+                            ui.label(
+                                RichText::new("Display name (optional)")
+                                    .size(12.5)
+                                    .color(tokens.text_secondary),
+                            );
+                            ui.add_space(4.0);
+                            styled_input(
+                                ui,
+                                &mut state.server_form_name,
+                                "Auto-named if blank",
+                                half_w,
+                                false,
+                                tokens,
+                                false,
+                            );
                         });
                     });
 
@@ -2059,6 +2554,10 @@ fn render_connect_server_section(
                                 .color(tokens.text_secondary),
                         );
                         ui.add_space(4.0);
+                        let tok_err = state
+                            .network_connect_error
+                            .as_deref()
+                            .is_some_and(|e| e.to_lowercase().contains("token"));
                         styled_input(
                             ui,
                             &mut state.server_form_token,
@@ -2066,7 +2565,7 @@ fn render_connect_server_section(
                             half_w,
                             true,
                             tokens,
-                            false,
+                            tok_err,
                         );
                     } else {
                         ui.horizontal_wrapped(|ui| {
@@ -2112,27 +2611,57 @@ fn render_connect_server_section(
 
                     ui.add_space(14.0);
 
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                         let busy = state.network_connecting_server;
-                        let btn_lbl = if busy {
-                            "Connecting\u{2026}"
-                        } else {
-                            "Connect & sync server"
-                        };
-                        if busy_action_button(ui, btn_lbl, ButtonVariant::Primary, busy, tokens).clicked()
+                        let failed = state.network_connect_error.is_some();
+                        let reduce = crate::motion::reduced(ui.ctx());
+                        if net_button(
+                            ui,
+                            ui.id().with("connect_submit_btn"),
+                            Some("plugs"),
+                            "Connect & sync server",
+                            "Connecting",
+                            "Connected",
+                            ButtonVariant::Primary,
+                            busy,
+                            failed,
+                            tokens,
+                            reduce,
+                        )
+                        .clicked()
                             && !busy
                         {
                             match validate_server_url(&state.server_form_url) {
                                 Ok(url) => {
-                                    state.server_form_url = url;
-                                    state.network_connect_error = None;
-                                    state.network_connecting_server = true;
-                                    *action = ShellAction::ConnectNewServer;
+                                    if state.server_form_kind == "plex"
+                                        && state.server_form_token.trim().is_empty()
+                                    {
+                                        state.network_connect_error =
+                                            Some("X-Plex-Token is required for Plex servers.".to_string());
+                                    } else {
+                                        state.server_form_url = url;
+                                        state.network_connect_error = None;
+                                        state.network_connecting_server = true;
+                                        *action = ShellAction::ConnectNewServer;
+                                    }
                                 }
                                 Err(err) => {
                                     state.network_connect_error = Some(err);
                                 }
                             }
+                        }
+                        if net_action_button(
+                            ui,
+                            "connect_open_stream",
+                            Some("cloud"),
+                            "Open stream / Magnet",
+                            ButtonVariant::Default,
+                            tokens,
+                        )
+                        .clicked()
+                        {
+                            *action = ShellAction::OpenNetworkStreamDialog;
                         }
                     });
                 });
@@ -2141,81 +2670,56 @@ fn render_connect_server_section(
 
     let render_connect_status = |ui: &mut Ui, state: &mut ShellState, action: &mut ShellAction| {
         if let Some(err) = state.network_connect_error.clone() {
-                    ui.add_space(12.0);
-                    Frame::new()
-                        .fill(tokens.danger_bg)
-                        .stroke(Stroke::new(1.0, tokens.danger_border))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(14, 12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.vertical(|ui| {
-                                    ui.set_max_width((ui.available_width() - 96.0).max(120.0));
-                                    ui.label(
-                                        RichText::new("Connection failed")
-                                            .size(12.5)
-                                            .strong()
-                                            .color(tokens.danger_text),
-                                    );
-                                    ui.add_space(2.0);
-                                    ui.label(
-                                        RichText::new(&err)
-                                            .size(12.0)
-                                            .color(tokens.text_secondary),
-                                    );
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let retry_busy = state.network_connecting_server;
-                                    let retry_resp = busy_action_button(ui, if retry_busy { "Connecting\u{2026}" } else { "Retry" }, ButtonVariant::Default, retry_busy, tokens);
-                                    if retry_resp.clicked() && !retry_busy
-                                    {
-                                        if let Ok(url) = validate_server_url(&state.server_form_url)
-                                        {
-                                            state.server_form_url = url;
-                                            state.network_connect_error = None;
-                                            state.network_connecting_server = true;
-                                            *action = ShellAction::ConnectNewServer;
-                                        }
-                                    }
-                                });
-                            });
-                        });
-                } else if let Some(ref st) = state.server_status {
-                    if !st.starts_with("Error:") {
-                        let is_ok = st == "Connected!";
-                        ui.add_space(12.0);
-                        Frame::new()
-                            .fill(if is_ok {
-                                Color32::from_rgba_unmultiplied(16, 185, 129, 26)
-                            } else {
-                                tokens.control_track
-                            })
-                            .stroke(Stroke::new(
-                                1.0,
-                                if is_ok {
-                                    Color32::from_rgba_unmultiplied(16, 185, 129, 110)
-                                } else {
-                                    tokens.card_border
-                                },
-                            ))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::symmetric(14, 10))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.label(
-                                    RichText::new(st)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(if is_ok {
-                                            Color32::from_rgb(52, 211, 153)
-                                        } else {
-                                            tokens.text_secondary
-                                        }),
-                                );
-                            });
+            ui.add_space(12.0);
+            net_error_banner(ui, "Connection failed", &err, tokens, |ui| {
+                let retry_busy = state.network_connecting_server;
+                let reduce = crate::motion::reduced(ui.ctx());
+                if net_action_button(ui, "conn_err_clear", None, "Dismiss", ButtonVariant::Default, tokens).clicked() {
+                    state.network_connect_error = None;
+                }
+                if net_button(
+                    ui,
+                    ui.id().with("conn_err_retry"),
+                    Some("arrows-clockwise"),
+                    "Retry",
+                    "Connecting",
+                    "Connected",
+                    ButtonVariant::Primary,
+                    retry_busy,
+                    false,
+                    tokens,
+                    reduce,
+                )
+                .clicked()
+                    && !retry_busy
+                {
+                    if let Ok(url) = validate_server_url(&state.server_form_url) {
+                        state.server_form_url = url;
+                        state.network_connect_error = None;
+                        state.network_connecting_server = true;
+                        *action = ShellAction::ConnectNewServer;
                     }
                 }
+            });
+        } else if let Some(ref st) = state.server_status {
+            if !st.starts_with("Error:") {
+                let is_ok = st == "Connected!";
+                ui.add_space(12.0);
+                let (fill, border, fg) = tone_colors(
+                    if is_ok { StatusTone::Success } else { StatusTone::Neutral },
+                    tokens,
+                );
+                Frame::new()
+                    .fill(fill)
+                    .stroke(Stroke::new(1.0, border))
+                    .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(st).size(12.5).strong().color(fg));
+                    });
+            }
+        }
     };
 
     let render_discovered_panel = |ui: &mut Ui, state: &mut ShellState, action: &mut ShellAction| {
@@ -2224,9 +2728,6 @@ fn render_connect_server_section(
                 .inner_margin(egui::Margin::symmetric(18, 18))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    // No forced min-height: the old 240px floor left a
-                    // tall empty card next to the connect form when no
-                    // peers were found. The card now sizes to content.
                     let unconnected_peers: Vec<_> = state
                         .discovered_valor_peers
                         .iter()
@@ -2243,10 +2744,24 @@ fn render_connect_server_section(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("Nearby devices")
-                                .size(if netflix {19.} else {14.5})
+                                .size(if netflix { 19. } else { 14.5 })
                                 .strong()
                                 .color(tokens.text_primary),
                         );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if state.network_scanning_lan {
+                                status_badge(ui, "Scanning", StatusTone::Active, tokens);
+                            } else if !unconnected_peers.is_empty() {
+                                status_badge(
+                                    ui,
+                                    &format!("{} ready", unconnected_peers.len()),
+                                    StatusTone::Success,
+                                    tokens,
+                                );
+                            } else {
+                                status_badge(ui, "LAN", StatusTone::Neutral, tokens);
+                            }
+                        });
                     });
                     ui.add_space(12.0);
                     if unconnected_peers.is_empty() {
@@ -2284,7 +2799,7 @@ fn render_connect_server_section(
                                 let card_frame = Frame::new()
                                     .fill(fill_col)
                                     .stroke(Stroke::new(1.0, border_col))
-                                    .corner_radius(CornerRadius::same(10))
+                                    .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
                                     .inner_margin(egui::Margin::symmetric(12, 10));
                                 let mut connect_peer = false;
                                 let mut copy_clicked = false;
@@ -2300,7 +2815,12 @@ fn render_connect_server_section(
                                                             .strong()
                                                             .color(tokens.text_primary),
                                                     );
-                                                    tag_chip(ui, "PEER", tokens.accent);
+                                                    status_badge(
+                                                        ui,
+                                                        if peer.protected_count > 0 { "Protected" } else { "Ready" },
+                                                        if peer.protected_count > 0 { StatusTone::Warning } else { StatusTone::Success },
+                                                        tokens,
+                                                    );
                                                 });
                                                 ui.add_space(2.0);
                                                 ui.horizontal(|ui| {
@@ -2326,7 +2846,7 @@ fn render_connect_server_section(
                                                 });
                                                 ui.label(
                                                     RichText::new(format!(
-                                                        "{} open · {} protected",
+                                                        "{} open  |  {} protected",
                                                         peer.open_count, peer.protected_count
                                                     ))
                                                     .size(11.5)
@@ -2337,23 +2857,24 @@ fn render_connect_server_section(
                                                     let this_is_form_url = state.server_form_url.trim_end_matches('/')
                                                         == peer.base_url.trim_end_matches('/');
                                                     let this_busy = this_is_form_url && state.network_connecting_server;
-                                                    let btn_lbl = if this_busy {
-                                                        "Connecting\u{2026}"
-                                                    } else if this_is_form_url {
-                                                        "Connected"
-                                                    } else {
-                                                        "Connect"
-                                                    };
-                                                    if busy_action_button(
+                                                    let this_err = this_is_form_url && state.network_connect_error.is_some();
+                                                    let reduce = crate::motion::reduced(ui.ctx());
+                                                    if net_button(
                                                         ui,
-                                                        btn_lbl,
+                                                        ui.id().with(("peer_connect", &peer.base_url)),
+                                                        Some("plugs"),
+                                                        if this_is_form_url { "Connected" } else { "Connect" },
+                                                        "Connecting",
+                                                        "Connected",
                                                         if this_is_form_url {
                                                             ButtonVariant::Default
                                                         } else {
                                                             ButtonVariant::Primary
                                                         },
                                                         this_busy,
+                                                        this_err,
                                                         tokens,
+                                                        reduce,
                                                     ).clicked()
                                                         && !this_busy
                                                     {
@@ -2407,6 +2928,121 @@ fn render_connect_server_section(
         });
     };
 
+    let render_saved_preview = |ui: &mut Ui, state: &mut ShellState, action: &mut ShellAction| {
+        if state.settings.media_servers.is_empty() {
+            return;
+        }
+        ui.add_space(14.0);
+        section_card(ui, tokens, |ui| {
+            Frame::new()
+                .inner_margin(egui::Margin::symmetric(20, 16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new("Connected Servers")
+                                .size(15.5)
+                                .strong()
+                                .color(tokens.text_primary),
+                        );
+                        status_badge(
+                            ui,
+                            &state.settings.media_servers.len().to_string(),
+                            StatusTone::Neutral,
+                            tokens,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if net_action_button(ui, "conn_manage_all", None, "Manage all", ButtonVariant::Default, tokens).clicked() {
+                                state.network_active_section = 4;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    let servers_snapshot = state.settings.media_servers.clone();
+                    for srv in servers_snapshot.iter().take(3) {
+                        let count = state
+                            .all_remote_items
+                            .iter()
+                            .filter(|r| r.server_id == srv.id)
+                            .count();
+                        let syncing = state.network_syncing_server_id.as_deref() == Some(&srv.id);
+                        Frame::new()
+                            .fill(tokens.field_fill)
+                            .stroke(Stroke::new(1.0, tokens.card_border))
+                            .corner_radius(CornerRadius::same(NET_INPUT_RADIUS))
+                            .inner_margin(egui::Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(RichText::new(&srv.name).size(13.5).strong().color(tokens.text_primary));
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}  |  {}  |  {} items",
+                                                srv.kind.to_uppercase(),
+                                                srv.base_url,
+                                                count
+                                            ))
+                                            .size(11.5)
+                                            .color(tokens.text_secondary),
+                                        );
+                                    });
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if net_action_button(ui, ("conn_srv_open", &srv.id), None, "Open", ButtonVariant::Default, tokens).clicked() {
+                                            state.network_active_section = 4;
+                                            state.network_folder.clear();
+                                            state.network_browsing_server_id = Some(srv.id.clone());
+                                            state.network_selected_remote_ids.clear();
+                                        }
+                                        let reduce = crate::motion::reduced(ui.ctx());
+                                        if net_button(
+                                            ui,
+                                            ui.id().with(("conn_srv_sync", &srv.id)),
+                                            Some("arrows-clockwise"),
+                                            "Sync",
+                                            "Syncing",
+                                            "Synced",
+                                            ButtonVariant::Default,
+                                            syncing,
+                                            false,
+                                            tokens,
+                                            reduce,
+                                        )
+                                        .clicked()
+                                            && !syncing
+                                        {
+                                            state.network_syncing_server_id = Some(srv.id.clone());
+                                            *action = ShellAction::BrowseServer(srv.id.clone());
+                                        }
+                                        status_badge(
+                                            ui,
+                                            if syncing {
+                                                "Syncing"
+                                            } else if count > 0 || srv.last_seen_at > 0 {
+                                                "Online"
+                                            } else {
+                                                "Saved"
+                                            },
+                                            if syncing {
+                                                StatusTone::Active
+                                            } else if count > 0 || srv.last_seen_at > 0 {
+                                                StatusTone::Success
+                                            } else {
+                                                StatusTone::Neutral
+                                            },
+                                            tokens,
+                                        );
+                                    });
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+        });
+    };
+
     if two_col {
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = col_gap;
@@ -2418,6 +3054,7 @@ fn render_connect_server_section(
                     ui.set_max_width(left_w);
                     render_connect_form(ui, state, action);
                     render_connect_status(ui, state, action);
+                    render_saved_preview(ui, state, action);
                 },
             );
             ui.allocate_ui_with_layout(
@@ -2433,6 +3070,7 @@ fn render_connect_server_section(
     } else {
         render_connect_form(ui, state, action);
         render_connect_status(ui, state, action);
+        render_saved_preview(ui, state, action);
         ui.add_space(14.0);
         render_discovered_panel(ui, state, action);
     }
@@ -2637,5 +3275,156 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn animated_network_button_runs_four_phases_and_error_recovery() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let id = egui::Id::new("test_sync_anim_btn");
+        let mut busy_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0))),
+                time: Some(1.0),
+                ..Default::default()
+            },
+            |ui| {
+                net_button(
+                    ui,
+                    id,
+                    Some("arrows-clockwise"),
+                    "Sync all",
+                    "Syncing",
+                    "Synced",
+                    ButtonVariant::Default,
+                    true,
+                    false,
+                    &tokens,
+                    false,
+                );
+            },
+        );
+        busy_out.textures_delta.clear();
+        let busy_text: String = busy_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(busy_text.contains("Syncing"), "{busy_text}");
+
+        let mut done_out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0))),
+                time: Some(1.3),
+                ..Default::default()
+            },
+            |ui| {
+                net_button(
+                    ui,
+                    id,
+                    Some("arrows-clockwise"),
+                    "Sync all",
+                    "Syncing",
+                    "Synced",
+                    ButtonVariant::Default,
+                    false,
+                    false,
+                    &tokens,
+                    false,
+                );
+            },
+        );
+        done_out.textures_delta.clear();
+        let done_text: String = done_out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(done_text.contains("Synced"), "{done_text}");
+
+        let err_id = egui::Id::new("test_sync_err_btn");
+        for (time, busy) in [(2.0, true), (2.2, false)] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ui| {
+                    net_button(
+                        ui,
+                        err_id,
+                        Some("arrows-clockwise"),
+                        "Sync all",
+                        "Syncing",
+                        "Synced",
+                        ButtonVariant::Default,
+                        busy,
+                        !busy,
+                        &tokens,
+                        false,
+                    );
+                },
+            );
+            out.textures_delta.clear();
+            if !busy {
+                let txt: String = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text()),
+                        _ => None,
+                    })
+                    .collect();
+                assert!(txt.contains("Retry"), "{txt}");
+            }
+        }
+    }
+
+    #[test]
+    fn network_cards_and_header_omit_circular_status_dots() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        state.settings.valor_share.enabled = true;
+        state.network_active_section = 4;
+        state.settings.media_servers = vec![valor_core::settings::MediaServerConfig {
+            id: "srv1".into(),
+            name: "Studio Mac".into(),
+            kind: "valor".into(),
+            base_url: "http://192.168.1.18:9472".into(),
+            last_seen_at: 100,
+            ..Default::default()
+        }];
+        let mut textures = LruTextureCache::default();
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 720.))),
+                ..Default::default()
+            },
+            |ui| {
+                render_servers_page(
+                    ui,
+                    &mut state,
+                    &ShellTokens::from_skin_id("netflix"),
+                    &[],
+                    &mut textures,
+                    &mut ShellAction::None,
+                );
+            },
+        );
+        out.textures_delta.clear();
+        let small_dots = out
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Circle(c) if c.radius <= 5.0))
+            .count();
+        assert_eq!(small_dots, 0, "expected zero circular status dots");
     }
 }

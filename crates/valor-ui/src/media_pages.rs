@@ -266,7 +266,7 @@ fn format_hms(seconds: f64) -> String {
     format!("{:02}:{:02}:{:02}", h, m, s)
 }
 
-fn truncate_text(ui: &Ui, text: &str, font: FontId, max_width: f32) -> String {
+pub(crate) fn truncate_text(ui: &Ui, text: &str, font: FontId, max_width: f32) -> String {
     if max_width <= 10.0 {
         return String::new();
     }
@@ -802,6 +802,15 @@ pub(crate) fn render_unified_media_card(
             return;
         }
     }
+    if netflix && scope_salt == "videos" && !state.select_mode {
+        if let Some(m) = state.library_cache.path_index.get(card.file_path).and_then(|&idx| state.library_cache.active_items.get(idx)) {
+            if ui.is_enabled() && !m.is_missing && crate::showcase::candidate(ui, &response) {
+                let mut preview_item = m.clone();
+                preview_item.duration = card.duration_secs;
+                crate::showcase::tile(ui, state, &preview_item, None, card.title, thumb_rect, &response, card.resume_pos_secs.unwrap_or(0.0));
+            }
+        }
+    }
     let thumb_rect = crate::motion::reveal(ui, thumb_rect);
     let gallery = matches!(scope_salt, "this_pc" | "videos" | "river");
     if let Some(tip)=card.tooltip.as_ref().filter(|_|gallery || !netflix){
@@ -1139,6 +1148,7 @@ fn render_library_empty_state(
     action: &mut ShellAction,
 ) {
     let has_active_filter = !state.search_query.trim().is_empty()
+        || !state.library_search.trim().is_empty()
         || state.filter_choice.is_active() || state.library_filter != FilterPill::All;
     let msg = if has_active_filter {
         "No items match your active search or filters."
@@ -1202,6 +1212,7 @@ fn render_library_empty_state(
                     .min_size(Vec2::new(104.0, 36.0));
                     if ui.add(cf).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         state.search_query.clear();
+                        state.library_search.clear();
                         state.library_filter = FilterPill::All;
                         state.filter_choice = Default::default();
                     }
@@ -1233,16 +1244,15 @@ fn render_favourites_view(
         )
         .into_iter()
         .collect();
-    sort_movie_cards(&mut fav_cards, state.library_sort);
-    if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Favourites").size(28.).strong().color(tokens.text_primary));
-            let n = fav_cards.len();
-            ui.label(RichText::new(format!("{n} item{}", if n == 1 {""} else {"s"}))
-                .size(13.).color(tokens.text_secondary));
+    let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+    if netflix {
+        let search_q = state.library_search.clone();
+        fav_cards.retain(|m| {
+            movie_matches(m, state.library_filter, &state.filter_choice, &search_q)
+                && library_facets_match(state, &m.primary_fingerprint, &m.primary_file_path, m.duration_secs)
         });
-        ui.add_space(14.);
     }
+    sort_movie_cards(&mut fav_cards, state.library_sort);
     if fav_cards.is_empty() {
         let total_starred = state.favourites.len();
         let center=ui.available_rect_before_wrap().center()-Vec2::new(right_pad*0.5,0.);
@@ -1659,13 +1669,15 @@ fn render_movie_grid(
         });
         return;
     }
+    let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
     let gap = 16.0;
-    let tiles = state.series_tiles && !state.settings.skin_id.eq_ignore_ascii_case("netflix");
-    let min_w = if tiles { 152. } else { 190. };
+    let tiles = state.series_tiles;
+    let min_w = if tiles { 152. } else if netflix { 210. } else { 190. };
     let columns = (((grid_w + gap) / (min_w + gap)).floor() as usize).max(1);
-    let card_w = ((grid_w - (columns - 1) as f32 * gap) / columns as f32).min(if tiles {240.} else {400.});
+    let max_w = if tiles { if netflix { 225. } else { 240. } } else if netflix { 380. } else { 400. };
+    let card_w = ((grid_w - (columns - 1) as f32 * gap) / columns as f32).min(max_w);
     let poster_h = (card_w * if tiles { 1.5 } else { 0.5625 }).round();
-    let row_h=poster_h+if state.settings.skin_id.eq_ignore_ascii_case("netflix"){22.}else{74.};
+    let row_h = poster_h + if netflix { 50. } else { 74. };
     let rows = movies.len().div_ceil(columns);
     let total_rows = if rows > 0 { rows + 1 } else { 0 };
 
@@ -1687,6 +1699,20 @@ fn render_movie_grid(
                     ui.spacing_mut().item_spacing.x = gap;
                     for movie in movies.iter().skip(row * columns).take(columns) {
                         let (_, card_rect) = ui.allocate_space(Vec2::new(card_w, row_h));
+                        if netflix {
+                            crate::netflix_library::render_netflix_movie_card(
+                                ui,
+                                card_rect,
+                                poster_h,
+                                tiles,
+                                movie,
+                                state,
+                                tokens,
+                                textures,
+                                action,
+                            );
+                            continue;
+                        }
                         let size = movie
                             .versions
                             .first()
@@ -1938,17 +1964,18 @@ fn render_series_grid(
         return;
     }
 
-    let tiles = state.series_tiles && !state.settings.skin_id.eq_ignore_ascii_case("netflix");
+    let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+    let tiles = state.series_tiles;
     let grid_w = (ui.available_width() - right_pad).max(1.);
     let gap = if tiles { 18. } else { 16. };
-    let min_w = if tiles { 152. } else { 206. };
+    let min_w = if tiles { 152. } else if netflix { 210. } else { 206. };
     let columns = (((grid_w + gap) / (min_w + gap)).floor() as usize).max(1);
-    let card_w = ((grid_w + gap) / columns as f32 - gap).min(if tiles { 240. } else { 400. });
+    let max_w = if tiles { if netflix { 225. } else { 240. } } else if netflix { 380. } else { 400. };
+    let card_w = ((grid_w + gap) / columns as f32 - gap).min(max_w);
     let card_h = (card_w * if tiles { 1.5 } else { 9. / 16. }).round();
     let rows = series.len().div_ceil(columns);
     let total_rows = if rows > 0 { rows + 1 } else { 0 };
-    let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
-    let row_pitch = card_h + if netflix { 22. } else { 84. };
+    let row_pitch = card_h + if netflix { 62. } else { 84. };
 
     crate::ui_helpers::slim_vscroll_rows(
         ui,
@@ -1967,9 +1994,25 @@ fn render_series_grid(
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = gap;
                     for item in series.iter().skip(row * columns).take(columns) {
+                        if netflix {
+                            let (_, card_rect) = ui.allocate_space(Vec2::new(card_w, row_pitch - 10.0));
+                            crate::netflix_library::render_netflix_series_card(
+                                ui,
+                                card_rect,
+                                card_h,
+                                tiles,
+                                item,
+                                positions,
+                                state,
+                                tokens,
+                                textures,
+                                _action,
+                            );
+                            continue;
+                        }
                         ui.allocate_ui_with_layout(Vec2::new(card_w, row_pitch - 10.0), Layout::top_down(Align::Min), |ui| {
                 let (surface, response) = ui.allocate_exact_size(
-                    Vec2::new(card_w, card_h + if netflix { 0. } else { 64. }), Sense::click());
+                    Vec2::new(card_w, card_h + 64.), Sense::click());
                 let rect = Rect::from_min_size(surface.min, Vec2::new(card_w, card_h));
                 let hovered = ui.rect_contains_pointer(surface);
                 ui.painter().rect_filled(surface, 10, if hovered { tokens.hover_fill } else { tokens.card_fill });
@@ -2245,6 +2288,9 @@ pub fn render_library(
                 return render_series_detail_page(ui, sc, state, positions, textures);
             }
             let start = positions.get(&movie.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
+            if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                return crate::netflix_library::render_netflix_movie_detail(ui, movie, start, state, tokens, textures);
+            }
             crate::ui_helpers::slim_vscroll(ui,"movie_feature",|ui|{
                 let info = state.tmdb_library_details.get(&movie.fingerprint);
                 let tex = crate::showcase::art(ui,state,textures,&movie.fingerprint,None,true);
@@ -2339,7 +2385,7 @@ pub fn render_library(
                 ] {
                     let active = state.library_tab == tab
                         && state.library_subview == crate::shell_state::LibrarySubView::Category;
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(66.0, 26.0), Sense::click());
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(76.0, 28.0), Sense::click());
                     let resp = resp.on_hover_text(format!("{label} ({count})"));
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2383,103 +2429,27 @@ pub fn render_library(
             });
     };
 
+    let is_netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
     let titlebar_has_tabs: bool = ui
         .ctx()
         .data(|d| d.get_temp(egui::Id::new("valor_titlebar_has_lib_tabs")))
         .unwrap_or(false);
     let favourites = state.library_subview == crate::shell_state::LibrarySubView::Favourites;
-    if !favourites && state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-        let width = ui.available_width();
-        let (header, _) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::hover());
-        let slot = ((width - 100.) / 4.).clamp(28., 94.);
-        let tabs = Rect::from_center_size(header.center() - Vec2::new(((slot*4.+184.-width)*0.5).max(0.),0.), Vec2::new(slot*4.+8., 40.));
-        ui.painter().rect_filled(tabs, 20.0, Color32::from_rgb(13, 12, 18));
-        let netflix_tabs = [
-            (LibraryTab::Movies, "Movies"),
-            (LibraryTab::Series, "Shows"),
-            (LibraryTab::Videos, "Videos"),
-            (LibraryTab::Playlists, "Playlists"),
-        ];
-        let mut nf_slots: Vec<(LibraryTab, &str, Rect, egui::Response, bool)> = Vec::with_capacity(4);
-        let mut nf_active_key = None;
-        let mut nf_active_rect = None;
-        for (idx, (tab, label)) in netflix_tabs.into_iter().enumerate() {
-            let r = Rect::from_min_size(tabs.min + Vec2::new(4.0 + idx as f32 * slot, 4.0), Vec2::new(slot-2., 32.0));
-            let response = ui.interact(r, ui.id().with(("netflix_library_tab", idx)), Sense::click());
-            let selected = state.library_tab == tab && state.library_subview == crate::shell_state::LibrarySubView::Category;
-            if selected {
-                nf_active_key = Some(tab);
-                nf_active_rect = Some(r);
-            } else if response.hovered() {
-                ui.painter().rect_filled(r, 17.0, Color32::from_gray(42));
-            }
-            nf_slots.push((tab, label, r, response, selected));
+    if is_netflix {
+        if state.selected_series.is_none() {
+            crate::netflix_library::paint_ambient_wash(ui, available);
+            let header_count = ui
+                .ctx()
+                .data(|d| d.get_temp::<usize>(egui::Id::new("valor_library_active_count")))
+                .unwrap_or(match (favourites, state.library_tab) {
+                    (true, _) => state.favourites.len(),
+                    (false, LibraryTab::Movies) => movies.len(),
+                    (false, LibraryTab::Series) => series.len(),
+                    (false, LibraryTab::Videos) => other_videos.len(),
+                    (false, LibraryTab::Playlists) => playlist_count,
+                });
+            crate::netflix_library::render_header(ui, state, tokens, pad_x, header_count, &mut action);
         }
-        // Same sliding pill as the default library tabs.
-        if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
-            ui,
-            egui::Id::new("valor_netflix_lib_tabs_glide"),
-            nf_active_key,
-            nf_active_rect,
-            state.settings_reduce_motion,
-        ) {
-            ui.painter().rect_filled(glide_r, 17., Color32::from_rgb(84, 16, 29));
-            ui.painter().rect_stroke(glide_r,17.,Stroke::new(1.,Color32::from_rgb(225,41,59)),StrokeKind::Inside);
-        }
-        for (tab, label, r, response, _selected) in nf_slots {
-            let font = FontId::proportional(13.);
-            let label_width = ui.painter().layout_no_wrap(label.into(), font.clone(), tokens.text_primary).size().x;
-            let c = r.center() - Vec2::new(if slot >= 86. { (label_width + 6.) * 0.5 } else { 0. }, 0.);
-            let stroke = Stroke::new(1.4, tokens.text_primary);
-            match tab {
-                LibraryTab::Movies => {
-                    ui.painter().circle_stroke(c, 7., stroke);
-                    for (x,y) in [(-3.,-2.), (2.,-3.), (3.,2.),(-2.,3.)] {
-                        ui.painter().circle_filled(c + Vec2::new(x,y), 1.5, stroke.color);
-                    }
-                }
-                LibraryTab::Series | LibraryTab::Videos => {
-                    ui.painter().rect_stroke(Rect::from_center_size(c, Vec2::new(15.,11.)),2.,stroke,StrokeKind::Inside);
-                    if tab == LibraryTab::Series {
-                        ui.painter().line_segment([c + Vec2::new(-4.,-9.), c + Vec2::new(0.,-5.)],stroke);
-                        ui.painter().line_segment([c + Vec2::new(4.,-9.), c + Vec2::new(0.,-5.)],stroke);
-                    } else { ui.painter().text(c,Align2::CENTER_CENTER,"▶",FontId::proportional(8.),stroke.color); }
-                }
-                LibraryTab::Playlists => for y in [-4.,0.,4.] {
-                    ui.painter().line_segment([c + Vec2::new(-5.,y),c + Vec2::new(5.,y)],stroke);
-                }
-            }
-            if slot >= 86. {
-                ui.painter().text(c + Vec2::new(14.,0.), Align2::LEFT_CENTER, label, font, tokens.text_primary);
-            } else {
-                response.clone().on_hover_text(label);
-            }
-            if response.clicked() {
-                state.library_tab = tab;
-                state.library_tab_user_picked = true;
-                state.library_subview = crate::shell_state::LibrarySubView::Category;
-                state.selected_series = None;
-                ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new("library_movie")));
-            }
-        }
-        let popup = crate::shell_state::ActivePopupMenu::Filter;
-        let r = Rect::from_center_size(header.right_center() - Vec2::new(22., 0.), Vec2::splat(38.));
-        let stream = r.translate(Vec2::new(-40.,0.));
-        if crate::shell::stream_button(ui, stream, tokens) {
-            action = ShellAction::OpenNetworkStreamDialog;
-        }
-        let response = ui.interact(r, ui.scope_id().with("library_filter"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Filters and sorting");
-        let active = state.filter_choice.is_active() || state.active_popup == Some(popup);
-        if active || response.hovered() { ui.painter().rect_filled(r, 19, tokens.hover_fill); }
-        crate::icons::paint_asset(ui.painter(), r.shrink(9.), "sliders",
-            if active || response.hovered() { tokens.accent } else { tokens.text_primary });
-        if response.clicked() {
-            state.titlebar_popup_anchor = Pos2::new(r.left(), r.bottom() + 6.);
-            state.toggle_popup(popup);
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("valor_popup_opened_this_frame"), true));
-        }
-        ui.add_space(12.0);
     } else if !favourites && !titlebar_has_tabs {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
@@ -2488,32 +2458,52 @@ pub fn render_library(
         ui.add_space(spacing::PAD_8);
     }
 
-    #[derive(Clone, PartialEq, Eq)]
-    struct LibraryCueKey {
-        fav_only: bool,
-        tab: LibraryTab,
-        series: Option<String>,
-    }
     let fav_only = state.library_subview == crate::shell_state::LibrarySubView::Favourites;
-    let cue_key = LibraryCueKey {
-        fav_only,
-        tab: state.library_tab,
-        series: if fav_only { None } else { state.selected_series.clone() },
+    let (cue_opacity, cue_dy, nf_cross) = if is_netflix && state.selected_series.is_none() {
+        let cross = crate::netflix_library::tab_cross_transition(
+            ui,
+            crate::netflix_library::TabContentKey {
+                fav_only,
+                tab: state.library_tab,
+                portrait: state.series_tiles,
+            },
+            state.settings_reduce_motion,
+        );
+        (1.0, 0.0, Some(cross))
+    } else {
+        #[derive(Clone, PartialEq, Eq)]
+        struct LibraryCueKey {
+            fav_only: bool,
+            tab: LibraryTab,
+            series: Option<String>,
+        }
+        let cue_key = LibraryCueKey {
+            fav_only,
+            tab: state.library_tab,
+            series: if fav_only { None } else { state.selected_series.clone() },
+        };
+        let (op, dy) = crate::ui_helpers::arke_cue_transition(
+            ui,
+            egui::Id::new("valor_lib_content_cue"),
+            cue_key,
+            state.settings_reduce_motion,
+        );
+        (op, dy, None)
     };
-    let (cue_opacity, cue_dy) = crate::ui_helpers::arke_cue_transition(
-        ui,
-        egui::Id::new("valor_lib_content_cue"),
-        cue_key,
-        state.settings_reduce_motion,
-    );
 
     if let Some(series_key) = state.selected_series.clone() {
-        if let Some(item) = state
+        let resolved_idx = state
             .library_cache
             .series_index
             .get(&series_key)
-            .and_then(|&idx| series.get(idx))
-        {
+            .copied()
+            .or_else(|| {
+                state.tmdb_info_for(&series_key).and_then(|info| {
+                    let canon = info.name.to_lowercase().trim().to_string();
+                    state.library_cache.series_index.get(&canon).copied()
+                })
+            });
+        if let Some(item) = resolved_idx.and_then(|idx| series.get(idx)) {
             let clip_r = ui.available_rect_before_wrap();
             let anim_r = clip_r.translate(Vec2::new(0.0, cue_dy));
             let mut series_ui = ui.new_child(egui::UiBuilder::new().max_rect(anim_r));
@@ -2546,206 +2536,304 @@ pub fn render_library(
             videos: std::sync::Arc<Vec<MovieCardViewModel>>,
         }
 
-        let fav_only = state.library_subview == crate::shell_state::LibrarySubView::Favourites;
-        let cur_key = TabFilterKey {
-            sig: state.library_cache.sig.clone(),
-            fav_only,
-            tab: state.library_tab,
-            filter: state.library_filter,
-            choice: state.filter_choice.clone(),
-            search: String::new(),
-            sort: state.library_sort,
-            fav_count: state.favourites.len(),
-        };
-        let cache_id = egui::Id::new("valor_lib_tab_filter_cache");
-        let cached_opt: Option<TabFilterCache> = ui
-            .ctx()
-            .data(|d| d.get_temp::<TabFilterCache>(cache_id))
-            .filter(|c| c.key == cur_key);
-
-        let cached = if let Some(c) = cached_opt {
-            c
-        } else {
-            let mut f_movies = Vec::new();
-            let mut f_series = Vec::new();
-            let mut f_videos = Vec::new();
-            if !fav_only {
-                match state.library_tab {
-                    LibraryTab::Movies => {
-                        f_movies = movies
-                            .iter()
-                            .filter(|m| {
-                                movie_matches(m, state.library_filter, &state.filter_choice, "") && library_facets_match(state, &m.primary_fingerprint, &m.primary_file_path, m.duration_secs)
-                            })
-                            .cloned()
-                            .collect();
-                        sort_movie_cards(&mut f_movies, state.library_sort);
-                    }
-                    LibraryTab::Series => {
-                        f_series = series
-                            .iter()
-                            .filter(|s| {
-                                series_matches(s, state.library_filter, &state.filter_choice, "") && library_facets_match(state, &s.primary_fingerprint, &s.primary_file_path, s.episodes.first().map_or(0., |e| e.duration))
-                            })
-                            .cloned()
-                            .collect();
-                        match state.library_sort {
-                            crate::view_models::SortOption::TitleAsc => f_series.sort_by(|a, b| {
-                                a.title
-                                    .to_lowercase()
-                                    .cmp(&b.title.to_lowercase())
-                                    .then_with(|| a.series_key.cmp(&b.series_key))
-                            }),
-                            crate::view_models::SortOption::TitleDesc => f_series.sort_by(|a, b| {
-                                b.title
-                                    .to_lowercase()
-                                    .cmp(&a.title.to_lowercase())
-                                    .then_with(|| a.series_key.cmp(&b.series_key))
-                            }),
-                            crate::view_models::SortOption::DateAddedDesc
-                            | crate::view_models::SortOption::RecentlyAdded => f_series.sort_by(|a, b| {
-                                b.created_at
-                                    .cmp(&a.created_at)
-                                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                                    .then_with(|| a.series_key.cmp(&b.series_key))
-                            }),
-                            crate::view_models::SortOption::YearDesc => f_series.sort_by(|a, b| {
-                                b.year
-                                    .unwrap_or(0)
-                                    .cmp(&a.year.unwrap_or(0))
-                                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                                    .then_with(|| a.series_key.cmp(&b.series_key))
-                            }),
-                            crate::view_models::SortOption::YearAsc => f_series.sort_by(|a, b| {
-                                a.year
-                                    .unwrap_or(u32::MAX)
-                                    .cmp(&b.year.unwrap_or(u32::MAX))
-                                    .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
-                                    .then_with(|| a.series_key.cmp(&b.series_key))
-                            }),
-                            crate::view_models::SortOption::DurationDesc => f_series.sort_by(|a, b| {
-                                let da: f64 = a.episodes.iter().map(|e| e.duration).sum();
-                                let db: f64 = b.episodes.iter().map(|e| e.duration).sum();
-                                db.total_cmp(&da).then_with(|| a.series_key.cmp(&b.series_key))
-                            }),
-                            crate::view_models::SortOption::LastWatched => f_series.sort_by(|a, b| {
-                                b.last_watched_at
-                                    .cmp(&a.last_watched_at)
-                                    .then_with(|| a.series_key.cmp(&b.series_key))
-                            }),
-                            crate::view_models::SortOption::Progress => f_series.sort_by(|a, b| {
-                                b.progress
-                                    .total_cmp(&a.progress)
-                                    .then_with(|| a.series_key.cmp(&b.series_key))
-                            }),
-                            crate::view_models::SortOption::FileSizeDesc => f_series.sort_by(|a, b| {
-                                let sa: u64 = a.episodes.iter().map(|e| e.size_bytes).sum();
-                                let sb: u64 = b.episodes.iter().map(|e| e.size_bytes).sum();
-                                sb.cmp(&sa).then_with(|| a.series_key.cmp(&b.series_key))
-                            }),
-                        }
-                    }
-                    LibraryTab::Videos => {
-                        f_videos = other_videos
-                            .iter()
-                            .filter(|m| {
-                                movie_matches(m, state.library_filter, &state.filter_choice, "") && library_facets_match(state, &m.primary_fingerprint, &m.primary_file_path, m.duration_secs)
-                            })
-                            .cloned()
-                            .collect();
-                        sort_movie_cards(&mut f_videos, state.library_sort);
-                    }
-                    LibraryTab::Playlists => {}
-                }
-            }
-            let built = TabFilterCache {
-                key: cur_key,
-                movies: std::sync::Arc::new(f_movies),
-                series: std::sync::Arc::new(f_series),
-                videos: std::sync::Arc::new(f_videos),
-            };
-            ui.ctx().data_mut(|d| d.insert_temp(cache_id, built.clone()));
-            built
-        };
-
         let right_pad = pad_x;
         let content_right = ui.max_rect().max.x.max(ui.cursor().min.x + 200.0);
         let content_rect = Rect::from_min_max(
             ui.cursor().min,
             egui::pos2(content_right, ui.max_rect().bottom().max(ui.cursor().min.y + 100.0)),
         );
-        let anim_content_rect = content_rect.translate(Vec2::new(0.0, cue_dy));
-        let mut content_ui = ui.new_child(egui::UiBuilder::new().max_rect(anim_content_rect));
-        content_ui.set_clip_rect(content_rect);
-        if cue_opacity < 0.999 {
-            content_ui.set_opacity(cue_opacity);
-        }
 
-        let active_tab_count: usize;
+        let active_search = if is_netflix {
+            state.library_search.clone()
+        } else {
+            String::new()
+        };
 
-        if fav_only {
-            active_tab_count = render_favourites_view(
-                &mut content_ui,
-                &active_items,
-                positions,
-                right_pad,
+        let render_layer = |ui: &mut Ui,
+                            state: &mut ShellState,
+                            textures: &mut LruTextureCache,
+                            action: &mut ShellAction,
+                            display_tab: LibraryTab,
+                            fav_only: bool,
+                            display_portrait: bool,
+                            dx: f32,
+                            dy: f32,
+                            opacity: f32,
+                            reveal_t: f32,
+                            disabled: bool|
+         -> usize {
+            let cur_key = TabFilterKey {
+                sig: state.library_cache.sig.clone(),
+                fav_only,
+                tab: display_tab,
+                filter: state.library_filter,
+                choice: state.filter_choice.clone(),
+                search: active_search.clone(),
+                sort: state.library_sort,
+                fav_count: state.favourites.len(),
+            };
+            let cache_id = egui::Id::new(("valor_lib_tab_filter_cache", display_tab as u8, fav_only));
+            let cached_opt: Option<TabFilterCache> = ui
+                .ctx()
+                .data(|d| d.get_temp::<TabFilterCache>(cache_id))
+                .filter(|c| c.key == cur_key);
+
+            let cached = if let Some(c) = cached_opt {
+                c
+            } else {
+                let mut f_movies = Vec::new();
+                let mut f_series = Vec::new();
+                let mut f_videos = Vec::new();
+                if !fav_only {
+                    match display_tab {
+                        LibraryTab::Movies => {
+                            f_movies = movies
+                                .iter()
+                                .filter(|m| {
+                                    movie_matches(m, state.library_filter, &state.filter_choice, &active_search)
+                                        && library_facets_match(state, &m.primary_fingerprint, &m.primary_file_path, m.duration_secs)
+                                })
+                                .cloned()
+                                .collect();
+                            sort_movie_cards(&mut f_movies, state.library_sort);
+                        }
+                        LibraryTab::Series => {
+                            f_series = series
+                                .iter()
+                                .filter(|s| {
+                                    series_matches(s, state.library_filter, &state.filter_choice, &active_search)
+                                        && library_facets_match(state, &s.primary_fingerprint, &s.primary_file_path, s.episodes.first().map_or(0., |e| e.duration))
+                                })
+                                .cloned()
+                                .collect();
+                            match state.library_sort {
+                                crate::view_models::SortOption::TitleAsc => f_series.sort_by(|a, b| {
+                                    a.title
+                                        .to_lowercase()
+                                        .cmp(&b.title.to_lowercase())
+                                        .then_with(|| a.series_key.cmp(&b.series_key))
+                                }),
+                                crate::view_models::SortOption::TitleDesc => f_series.sort_by(|a, b| {
+                                    b.title
+                                        .to_lowercase()
+                                        .cmp(&a.title.to_lowercase())
+                                        .then_with(|| a.series_key.cmp(&b.series_key))
+                                }),
+                                crate::view_models::SortOption::DateAddedDesc
+                                | crate::view_models::SortOption::RecentlyAdded => f_series.sort_by(|a, b| {
+                                    b.created_at
+                                        .cmp(&a.created_at)
+                                        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                                        .then_with(|| a.series_key.cmp(&b.series_key))
+                                }),
+                                crate::view_models::SortOption::YearDesc => f_series.sort_by(|a, b| {
+                                    b.year
+                                        .unwrap_or(0)
+                                        .cmp(&a.year.unwrap_or(0))
+                                        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                                        .then_with(|| a.series_key.cmp(&b.series_key))
+                                }),
+                                crate::view_models::SortOption::YearAsc => f_series.sort_by(|a, b| {
+                                    a.year
+                                        .unwrap_or(u32::MAX)
+                                        .cmp(&b.year.unwrap_or(u32::MAX))
+                                        .then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase()))
+                                        .then_with(|| a.series_key.cmp(&b.series_key))
+                                }),
+                                crate::view_models::SortOption::DurationDesc => f_series.sort_by(|a, b| {
+                                    let da: f64 = a.episodes.iter().map(|e| e.duration).sum();
+                                    let db: f64 = b.episodes.iter().map(|e| e.duration).sum();
+                                    db.total_cmp(&da).then_with(|| a.series_key.cmp(&b.series_key))
+                                }),
+                                crate::view_models::SortOption::LastWatched => f_series.sort_by(|a, b| {
+                                    b.last_watched_at
+                                        .cmp(&a.last_watched_at)
+                                        .then_with(|| a.series_key.cmp(&b.series_key))
+                                }),
+                                crate::view_models::SortOption::Progress => f_series.sort_by(|a, b| {
+                                    b.progress
+                                        .total_cmp(&a.progress)
+                                        .then_with(|| a.series_key.cmp(&b.series_key))
+                                }),
+                                crate::view_models::SortOption::FileSizeDesc => f_series.sort_by(|a, b| {
+                                    let sa: u64 = a.episodes.iter().map(|e| e.size_bytes).sum();
+                                    let sb: u64 = b.episodes.iter().map(|e| e.size_bytes).sum();
+                                    sb.cmp(&sa).then_with(|| a.series_key.cmp(&b.series_key))
+                                }),
+                            }
+                        }
+                        LibraryTab::Videos => {
+                            f_videos = other_videos
+                                .iter()
+                                .filter(|m| {
+                                    movie_matches(m, state.library_filter, &state.filter_choice, &active_search)
+                                        && library_facets_match(state, &m.primary_fingerprint, &m.primary_file_path, m.duration_secs)
+                                })
+                                .cloned()
+                                .collect();
+                            sort_movie_cards(&mut f_videos, state.library_sort);
+                        }
+                        LibraryTab::Playlists => {}
+                    }
+                }
+                let built = TabFilterCache {
+                    key: cur_key,
+                    movies: std::sync::Arc::new(f_movies),
+                    series: std::sync::Arc::new(f_series),
+                    videos: std::sync::Arc::new(f_videos),
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(cache_id, built.clone()));
+                built
+            };
+
+            let anim_content_rect = content_rect.translate(Vec2::new(dx, dy));
+            let mut content_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt(("nf_lib_layer", fav_only, display_tab as u8, display_portrait))
+                    .max_rect(anim_content_rect),
+            );
+            content_ui.set_clip_rect(content_rect);
+            let _ = disabled;
+            if opacity < 0.999 {
+                content_ui.set_opacity(opacity);
+            }
+            if is_netflix {
+                crate::motion::page(ui.ctx(), reveal_t, state.settings_reduce_motion);
+            }
+
+            let saved_tab = state.library_tab;
+            let saved_subview = state.library_subview;
+            let saved_tiles = state.series_tiles;
+            state.library_tab = display_tab;
+            state.library_subview = if fav_only {
+                crate::shell_state::LibrarySubView::Favourites
+            } else {
+                crate::shell_state::LibrarySubView::Category
+            };
+            state.series_tiles = display_portrait;
+
+            let count = if fav_only {
+                render_favourites_view(
+                    &mut content_ui,
+                    &active_items,
+                    positions,
+                    right_pad,
+                    state,
+                    tokens,
+                    textures,
+                    action,
+                )
+            } else {
+                match display_tab {
+                    LibraryTab::Movies => {
+                        render_movie_grid(
+                            &mut content_ui,
+                            &cached.movies,
+                            right_pad,
+                            state,
+                            tokens,
+                            textures,
+                            action,
+                        );
+                        cached.movies.len()
+                    }
+                    LibraryTab::Series => {
+                        render_series_grid(
+                            &mut content_ui,
+                            &cached.series,
+                            positions,
+                            right_pad,
+                            tokens,
+                            state,
+                            textures,
+                            action,
+                        );
+                        cached.series.len()
+                    }
+                    LibraryTab::Videos => {
+                        render_movie_grid(
+                            &mut content_ui,
+                            &cached.videos,
+                            right_pad,
+                            state,
+                            tokens,
+                            textures,
+                            action,
+                        );
+                        cached.videos.len()
+                    }
+                    LibraryTab::Playlists => {
+                        crate::playlists_tab::render_playlists_view(
+                            &mut content_ui,
+                            state,
+                            &active_items,
+                            tokens,
+                            textures,
+                            action,
+                        );
+                        playlist_count
+                    }
+                }
+            };
+
+            state.library_tab = saved_tab;
+            state.library_subview = saved_subview;
+            state.series_tiles = saved_tiles;
+            if is_netflix {
+                crate::motion::page(ui.ctx(), 1.0, state.settings_reduce_motion);
+            }
+            count
+        };
+
+        let active_tab_count = if let Some(cross) = nf_cross {
+            if let Some(out) = cross.outgoing {
+                let mut dummy_action = ShellAction::None;
+                render_layer(
+                    ui,
+                    state,
+                    textures,
+                    &mut dummy_action,
+                    out.key.tab,
+                    out.key.fav_only,
+                    out.key.portrait,
+                    out.dx,
+                    0.0,
+                    out.opacity,
+                    out.reveal_t,
+                    true,
+                );
+            }
+            let inc = cross.incoming;
+            render_layer(
+                ui,
                 state,
-                tokens,
                 textures,
                 &mut action,
-            );
+                inc.key.tab,
+                inc.key.fav_only,
+                inc.key.portrait,
+                inc.dx,
+                0.0,
+                inc.opacity,
+                inc.reveal_t,
+                false,
+            )
         } else {
-            match state.library_tab {
-                LibraryTab::Movies => {
-                    active_tab_count = cached.movies.len();
-                    render_movie_grid(
-                        &mut content_ui,
-                        &cached.movies,
-                        right_pad,
-                        state,
-                        tokens,
-                        textures,
-                        &mut action,
-                    );
-                }
-                LibraryTab::Series => {
-                    active_tab_count = cached.series.len();
-                    render_series_grid(
-                        &mut content_ui,
-                        &cached.series,
-                        positions,
-                        right_pad,
-                        tokens,
-                        state,
-                        textures,
-                        &mut action,
-                    );
-                }
-                LibraryTab::Videos => {
-                    active_tab_count = cached.videos.len();
-                    render_movie_grid(
-                        &mut content_ui,
-                        &cached.videos,
-                        right_pad,
-                        state,
-                        tokens,
-                        textures,
-                        &mut action,
-                    );
-                }
-                LibraryTab::Playlists => {
-                    active_tab_count = playlist_count;
-                    crate::playlists_tab::render_playlists_view(
-                        &mut content_ui,
-                        state,
-                        &active_items,
-                        tokens,
-                        textures,
-                        &mut action,
-                    );
-                }
-            }
-        }
+            render_layer(
+                ui,
+                state,
+                textures,
+                &mut action,
+                state.library_tab,
+                fav_only,
+                state.series_tiles,
+                0.0,
+                cue_dy,
+                cue_opacity,
+                1.0,
+                false,
+            )
+        };
         ui.ctx()
             .data_mut(|d| d.insert_temp(egui::Id::new("valor_library_active_count"), active_tab_count));
 
@@ -3851,7 +3939,7 @@ fn detail_back(ui: &mut Ui, text: &str) -> bool {
     response.clicked() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
 }
 
-fn detail_menu(ui: &mut Ui, fp: &str, action: &mut ShellAction) {
+pub(crate) fn detail_menu(ui: &mut Ui, fp: &str, action: &mut ShellAction) {
     egui::containers::menu::MenuButton::from_button(egui::Button::new(RichText::new("•••").size(18.).color(ui.visuals().text_color())).frame(false).min_size(Vec2::splat(38.)))
         .config(egui::containers::menu::MenuConfig::default())
         .ui(ui, |ui| {
@@ -3864,35 +3952,8 @@ fn detail_menu(ui: &mut Ui, fp: &str, action: &mut ShellAction) {
         }).0.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("More options");
 }
 
-fn cast_strip(ui: &mut Ui, textures: &mut LruTextureCache, info: &crate::shell_state::TmdbSeriesInfo) {
-    if info.cast.is_empty() { return; }
-    ui.add_space(24.);
-    ui.heading("Cast");
-    ui.add_space(12.);
-    egui::ScrollArea::horizontal().id_salt(("cast",info.tmdb_id)).show(ui, |ui| {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 16.;
-            for person in &info.cast {
-                ui.vertical(|ui| {
-                    ui.set_width(112.);
-                    let (r,_) = ui.allocate_exact_size(Vec2::new(112.,150.),Sense::hover());
-                    if ui.is_rect_visible(r) {
-                        let path = person.photo_path.clone().filter(|p|p.is_file()).or_else(||still(ui,person.profile_url.as_deref()));
-                        if let Some(tex) = path.as_ref().and_then(|p| textures.get_or_request(ui.ctx(), &p.to_string_lossy(),Some(p))) {
-                            crate::design_tokens::paint_cover_image(ui,tex,r,CornerRadius::same(12));
-                        } else {
-                            ui.painter().rect_filled(r,12,Color32::from_rgb(44,39,54));
-                            let initials: String = person.name.split_whitespace().filter_map(|n|n.chars().next()).take(2).collect();
-                            ui.painter().text(r.center(),Align2::CENTER_CENTER,initials,FontId::proportional(24.),Color32::WHITE);
-                        }
-                    }
-                    ui.add_space(5.);
-                    ui.label(RichText::new(&person.name).strong());
-                    ui.weak(&person.role);
-                });
-            }
-        });
-    });
+pub(crate) fn cast_strip(ui: &mut Ui, textures: &mut LruTextureCache, info: &crate::shell_state::TmdbSeriesInfo) {
+    crate::netflix_library::render_netflix_cast_strip(ui, textures, info);
 }
 
 fn render_series_detail_page(
@@ -3988,18 +4049,41 @@ fn render_series_detail_page(
                     .map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
                 if netflix {
                     let poster = poster_path.as_ref().and_then(|path|
-                        textures.get_or_request(ui.ctx(), &poster_cache_key, Some(path)));
-                    crate::showcase::ambient(ui, poster, false);
+                        textures.get_or_request(ui.ctx(), &poster_cache_key, Some(path)).cloned());
+                    // Previous Series Detail background design (kept for reference):
+                    // crate::showcase::ambient(ui, poster.as_ref(), false);
+                    let backdrop = tmdb_info
+                        .as_ref()
+                        .and_then(|i| i.backdrop_path.as_ref())
+                        .filter(|p| p.is_file())
+                        .and_then(|p| textures.get_or_request(ui.ctx(), &p.to_string_lossy(), Some(p)).cloned())
+                        .or_else(|| poster.clone());
+                    let win_h = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::new("movie_hero_bg")))
+                        .map(|(_, r)| r.height())
+                        .unwrap_or_else(|| ui.ctx().content_rect().height());
+                    let series_hero_bottom = (ui.cursor().top() + (win_h * 0.60).clamp(360.0, 740.0))
+                        .max(ui.cursor().top() + poster_h + 40.0);
+                    if let Some(bg_tex) = backdrop.as_ref() {
+                        crate::netflix_library::paint_full_bleed_hero_bg(
+                            ui,
+                            bg_tex,
+                            series_hero_bottom,
+                        );
+                    }
+                    crate::showcase::ambient(ui, backdrop.as_ref().or(poster.as_ref()), true);
+                } else {
+                    Poster::show(
+                        ui,
+                        &item.title,
+                        &poster_cache_key,
+                        poster_path.as_ref(),
+                        Vec2::new(poster_w, poster_h),
+                        radii::THUMB_LG,
+                        textures,
+                    );
                 }
-                Poster::show(
-                    ui,
-                    &item.title,
-                    &poster_cache_key,
-                    poster_path.as_ref(),
-                    Vec2::new(poster_w, poster_h),
-                    radii::THUMB_LG,
-                    textures,
-                );
 
                 let next_col_w = if wide {
                     next_width + 24.0
@@ -4015,12 +4099,21 @@ fn render_series_detail_page(
                 };
 
                 ui.allocate_ui_with_layout(
-                    Vec2::new(middle_w, poster_h),
+                    Vec2::new(middle_w, if netflix { 0.0 } else { poster_h }),
                     Layout::top_down(Align::Min),
                     |ui| {
                         ui.set_width(middle_w);
                         if !stack_hero {
                             series_back(ui, state);
+                        }
+                        if netflix {
+                            let win_h = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::new("movie_hero_bg")))
+                                .map(|(_, r)| r.height())
+                                .unwrap_or_else(|| ui.ctx().content_rect().height());
+                            let top_space = (win_h - 520.0).clamp(36.0, 220.0);
+                            ui.add_space(top_space);
                         }
                         let title = tmdb_info.as_ref().map(|i| i.name.as_str())
                             .filter(|name| !name.is_empty()).unwrap_or(&item.title);
@@ -4378,14 +4471,18 @@ fn render_series_detail_page(
                 .unwrap_or(0);
             let max_ep = tmdb_season_cnt.max(local_max_ep);
             if tiles {
-                let cols = (((ui.available_width()+14.)/234.).floor() as usize).max(1);
-                let width = ((ui.available_width()+14.)/cols as f32-14.).min(380.);
+                let gap = 14.0_f32;
+                let avail_w = ui.available_width().max(220.0);
+                let target_w = 248.0_f32;
+                let cols = (((avail_w + gap) / (target_w + gap)).round() as usize).clamp(1, 8);
+                let width = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
+                let thumb_h = (width * 0.5625).round();
                 let range = if netflix {
-                    crate::showcase::lane_range(ui,ui.id().with(("episodes",&item.series_key,active_season)),max_ep as usize,cols,width*0.5625)
+                    crate::showcase::lane_range(ui,ui.id().with(("episodes",&item.series_key,active_season)),max_ep as usize,cols,thumb_h)
                 } else { 0..max_ep as usize };
                 for start in (range.start..range.end).step_by(cols) {
                 ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x=14.;
+                    ui.spacing_mut().item_spacing.x=gap;
                     for idx in start..range.end.min(start+cols) {
                         let n=idx as u32+1;
                             let ep=local_by_se.get(&(active_season,n)).filter(|e| !e.is_missing);
@@ -4395,49 +4492,103 @@ fn render_series_detail_page(
                             ui.set_width(width);
                             let disabled = future || (netflix && ep.is_none());
                             let sense = if disabled { Sense::hover() } else { Sense::click() };
-                            let (surface,resp) = ui.allocate_exact_size(Vec2::new(width,width*0.5625+58.),sense);
-                            let r = Rect::from_min_size(surface.min, Vec2::new(width,width*0.5625));
+                            let (surface,resp) = ui.allocate_exact_size(Vec2::new(width,thumb_h+44.),sense);
+                            let r = Rect::from_min_size(surface.min, Vec2::new(width,thumb_h));
                             if !disabled && resp.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
-                            ui.painter().rect_filled(surface,12,ui.visuals().faint_bg_color);
-                            ui.painter().rect_filled(r,12,colors::BTN);
+                            let progress=ep.and_then(|e|positions.get(&e.fingerprint));
+                            let watched=progress.is_some_and(|p|p.completed);
+                            let in_progress=progress.is_some_and(|p|!p.completed && p.position_secs>0.);
+                            let rad=CornerRadius::same(10);
+                            if !netflix {
+                                ui.painter().rect_filled(surface,12,ui.visuals().faint_bg_color);
+                            }
+                            ui.painter().rect_filled(r,rad,colors::BTN);
                                 if ui.is_rect_visible(r) {
                                     let path=still(ui,detail.and_then(|d|d.still_path.as_deref()))
                                         .or_else(||ep.and_then(|e|thumbnail_path(&e.fingerprint)));
                                     if let Some(t)=path.as_ref().and_then(|p|textures.get_or_request(ui.ctx(),&p.to_string_lossy(),Some(p))) {
                                         if resp.clicked() { crate::motion::origin(ui.ctx(), r, Some(t)); }
-                                        paint_cover_image(ui,t,crate::motion::reveal(ui,r),CornerRadius::same(12));
+                                        paint_cover_image(ui,t,crate::motion::reveal(ui,r),rad);
                                     } else if !disabled {
-                                        ui.painter().text(r.center(),Align2::CENTER_CENTER,format!("Episode {n}"),FontId::proportional(16.),colors::TEXT);
+                                        ui.painter().text(r.center(),Align2::CENTER_CENTER,format!("Episode {n}"),FontId::proportional(15.),colors::TEXT);
                                     }
                                 }
                                 if disabled {
-                                    ui.painter().rect_filled(r, 12, Color32::from_black_alpha(144));
+                                    ui.painter().rect_filled(r, rad, Color32::from_black_alpha(148));
                                     ui.painter().text(r.center(), Align2::CENTER_CENTER,
                                         if future { "Unaired" } else { "Unavailable" },
-                                        FontId::proportional(15.), Color32::WHITE);
+                                        FontId::proportional(14.), Color32::WHITE);
                                 }
-                                let progress=ep.and_then(|e|positions.get(&e.fingerprint));
                                 let minutes=detail.and_then(|d|d.runtime_mins).unwrap_or_else(||ep.map_or(0,|e|(e.duration/60.).round() as u32));
+                                // Spartacus-style duration pill bottom-left inside thumbnail.
+                                if netflix && minutes > 0 {
+                                    let dur = format!("{minutes}m");
+                                    let font = FontId::proportional(10.5);
+                                    let tw = ui.painter().layout_no_wrap(dur.clone(), font.clone(), Color32::WHITE).size().x;
+                                    let pill = Rect::from_min_size(egui::pos2(r.left()+8., r.bottom()-24.), Vec2::new(tw+12., 18.));
+                                    ui.painter().rect_filled(pill, CornerRadius::same(5), Color32::from_black_alpha(180));
+                                    ui.painter().text(pill.center(), Align2::CENTER_CENTER, dur, font, Color32::WHITE);
+                                }
+                                // Thin progress bar at bottom of thumbnail when in-progress.
+                                if netflix && in_progress {
+                                    if let Some(p) = progress {
+                                        let dur_s = p.duration_secs.max(1.0);
+                                        let frac = (p.position_secs / dur_s).clamp(0.02, 1.0) as f32;
+                                        let bar = Rect::from_min_size(egui::pos2(r.left(), r.bottom()-3.), Vec2::new(r.width(), 3.));
+                                        ui.painter().rect_filled(bar, CornerRadius::ZERO, Color32::from_white_alpha(45));
+                                        let fill = Rect::from_min_size(bar.min, Vec2::new(r.width()*frac, 3.));
+                                        ui.painter().rect_filled(fill, CornerRadius::ZERO, ui.visuals().selection.bg_fill);
+                                    }
+                                }
                             if let Some(e)=ep.filter(|_|netflix) {
                                     crate::showcase::tile(ui,state,e,Some(&item.series_key),&item.title,r,&resp,progress.filter(|p|!p.completed).map_or(0.,|p|p.position_secs));
                                 }
-                            if !disabled && resp.hovered() {ui.painter().rect_stroke(surface,12,Stroke::new(1.,ui.visuals().selection.bg_fill),StrokeKind::Inside);}
+                            if !disabled && (resp.hovered() || (netflix && in_progress)) {
+                                let ring_col = if resp.hovered() {
+                                    ui.visuals().selection.bg_fill
+                                } else {
+                                    ui.visuals().selection.bg_fill.gamma_multiply(0.85)
+                                };
+                                ui.painter().rect_stroke(r,rad,Stroke::new(if netflix {2.0} else {1.0},ring_col),StrokeKind::Inside);
+                            } else if netflix {
+                                ui.painter().rect_stroke(r,rad,Stroke::new(1.0,Color32::from_white_alpha(20)),StrokeKind::Inside);
+                            }
                                 if resp.clicked() {
                                     if let Some(e)=ep {action=ShellAction::PlayMedia(e.file_path.clone().into());}
                                     else {action=ShellAction::LocateEpisodeFile{series_key:item.series_key.clone(),season:active_season,episode:n};}
                                 }
                                 if let Some(e)=ep {attach_media_context_menu(&resp,&e.file_path,&e.fingerprint,&mut state.selected_media_info,&mut action);}
                             let name=detail.map(|d|d.title.clone()).filter(|t|!t.is_empty()).unwrap_or_else(||format!("Episode {n}"));
-                            let runtime=if minutes>0 {format!(" · {minutes}m")}else{String::new()};
-                            let status=if future {"Unaired"} else if disabled {"Unavailable"} else if ep.is_none() {"Locate file"} else if progress.is_some_and(|p|p.completed) {"Watched"}else{"Play"};
-                            let origin = r.left_bottom()+Vec2::new(10.,17.);
+                            let sub = if netflix {
+                                format!("S{active_season} · E{n}")
+                            } else {
+                                let runtime=if minutes>0 {format!(" · {minutes}m")}else{String::new()};
+                                let status=if future {"Unaired"} else if disabled {"Unavailable"} else if ep.is_none() {"Locate file"} else if watched {"Watched"}else{"Play"};
+                                format!("S{active_season:02}E{n:02}{runtime} · {status}")
+                            };
+                            let title_col = if netflix && (resp.hovered() || in_progress) {
+                                ui.visuals().selection.bg_fill
+                            } else {
+                                ui.visuals().strong_text_color()
+                            };
+                            let origin = r.left_bottom()+Vec2::new(if netflix {2.} else {10.},13.);
+                            let max_text_w = if netflix && watched { width - 22. } else { width - if netflix {4.} else {20.} };
                             for (offset,text,size,color) in [
-                                (0.,name,14.,ui.visuals().strong_text_color()),
-                                (22.,format!("S{active_season:02}E{n:02}{runtime} · {status}"),12.,ui.visuals().text_color())
+                                (0.,name,13.,title_col),
+                                (18.,sub,11.5,Color32::from_rgb(156,156,166))
                             ] {
                                 let font = FontId::proportional(size);
-                                let label = truncate_text(ui,&text,font.clone(),width-20.);
+                                let label = truncate_text(ui,&text,font.clone(),max_text_w);
                                 ui.painter().text(origin+Vec2::new(0.,offset),Align2::LEFT_CENTER,label,font,color);
+                            }
+                            if netflix && watched {
+                                ui.painter().text(
+                                    egui::pos2(r.right()-4., origin.y+8.),
+                                    Align2::RIGHT_CENTER,
+                                    "✓",
+                                    FontId::proportional(13.),
+                                    Color32::from_rgb(175,180,190),
+                                );
                             }
                             });
                         }

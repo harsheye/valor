@@ -337,23 +337,27 @@ pub fn segmented_control(
     }
     let pad = 4.0_f32;
     let gap = 4.0_f32;
-    let seg_h = 36.0_f32;
-    let seg_pad_x = 13.0_f32;
+    let seg_h = 32.0_f32;
+    let seg_pad_x = 14.0_f32;
 
-    let widths: Vec<f32> = options
+    let max_label_w: f32 = options
         .iter()
         .map(|opt| {
-            let g = ui.painter().layout_no_wrap(
-                (*opt).to_string(),
-                FontId::new(13.0, FontFamily::Proportional),
-                tokens.text_primary,
-            );
-            (g.size().x + seg_pad_x * 2.0).max(46.0)
+            ui.painter()
+                .layout_no_wrap(
+                    (*opt).to_string(),
+                    FontId::new(13.0, FontFamily::Proportional),
+                    tokens.text_primary,
+                )
+                .size()
+                .x
         })
-        .collect();
+        .fold(0.0_f32, f32::max);
+    let uniform_w = (max_label_w + seg_pad_x * 2.0).max(60.0);
+    let widths: Vec<f32> = vec![uniform_w; options.len()];
 
     let total_w: f32 =
-        pad * 2.0 + widths.iter().sum::<f32>() + gap * (options.len().saturating_sub(1) as f32);
+        pad * 2.0 + uniform_w * options.len() as f32 + gap * (options.len().saturating_sub(1) as f32);
 
     let mut changed = false;
 
@@ -362,7 +366,7 @@ pub fn segmented_control(
         let (track_rect, _) = ui.allocate_exact_size(vec2(total_w, track_h), Sense::hover());
         ui.painter().rect(
             track_rect,
-            CornerRadius::same(TRACK_RADIUS),
+            CornerRadius::same(10),
             tokens.control_track,
             Stroke::new(1.0, tokens.card_border),
             StrokeKind::Inside,
@@ -387,18 +391,18 @@ pub fn segmented_control(
             if active {
                 ui.painter().rect_filled(
                     visual_rect,
-                    CornerRadius::same(9),
+                    CornerRadius::same(8),
                     tokens.accent,
                 );
             } else if resp.hovered() {
                 ui.painter().rect_filled(
                     visual_rect,
-                    CornerRadius::same(9),
+                    CornerRadius::same(8),
                     tokens.hover_fill,
                 );
             }
             if resp.has_focus() {
-                paint_focus_ring(ui, visual_rect, 9, tokens.accent);
+                paint_focus_ring(ui, visual_rect, 8, tokens.accent);
             }
 
             let fg = if active {

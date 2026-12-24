@@ -4003,7 +4003,7 @@ pub fn clean_remote_media_title(raw: &str) -> String {
                 | "viu" | "nf" | "amzn" | "dsnp" | "hmax" | "atvp" | "yts" | "psa" | "rarbg"
                 | "eztv" | "tgx" | "galaxytv" | "bollyflix" | "bilibili"
                 | "dual-audio" | "multi-audio" | "multi-sub" | "esub" | "esubs" | "subs"
-                | "subbed" | "dubbed" | "proper" | "repack" | "rerip"
+                | "subbed" | "dubbed" | "dub" | "dubs" | "proper" | "repack" | "rerip"
                 | "ddp5" | "dd5" | "ddp" | "dd" | "atmos" | "truehd" | "dts" | "dts-hd"
                 | "aac" | "aac2" | "ac3" | "mp3" | "flac" | "eac3"
                 | "ita" | "eng" | "english" | "hindi" | "tamil" | "telugu" | "korean"

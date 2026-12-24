@@ -620,6 +620,7 @@ pub struct ShellState {
     pub pc_anchor: Option<String>,
     pub selected_media: HashSet<String>,
     pub history_search: String,
+    pub library_search: String,
     pub history_filter: crate::view_models::HistoryFilterPill,
     pub history_selected_day: Option<chrono::NaiveDate>,
     pub history_ui: crate::history::HistoryUiState,
@@ -797,6 +798,8 @@ pub struct LibraryModelSig {
     pub positions_len: usize,
     pub excluded_len: usize,
     pub remote_len: usize,
+    pub tmdb_series_len: usize,
+    pub tmdb_details_len: usize,
 }
 
 #[derive(Default)]
@@ -971,6 +974,7 @@ impl ShellState {
             pc_anchor: None,
             selected_media: HashSet::new(),
             history_search: String::new(),
+            library_search: String::new(),
             history_filter: crate::view_models::HistoryFilterPill::All,
             history_selected_day: None,
             history_ui: crate::history::HistoryUiState::default(),
@@ -1510,6 +1514,8 @@ impl ShellState {
             positions_len: positions.len(),
             excluded_len: self.excluded_paths.len(),
             remote_len: self.all_remote_items.len(),
+            tmdb_series_len: self.tmdb_series_cache.len(),
+            tmdb_details_len: self.tmdb_library_details.len(),
         };
         if self.library_cache.sig.as_ref() == Some(&sig) {
             return;
@@ -1594,6 +1600,74 @@ impl ShellState {
                 }
             }
         }
+        // Canonicalize series names & TMDB IDs across alternate links (e.g.
+        // "Nine Puzzles Eng Dub" and "Nine Puzzles" matching the same TMDB TV show)
+        // so they merge into one series card and keep all distinct links in `media_sources`.
+        let raw_series_key_for = |it: &valor_core::models::MediaItem,
+                                  ov_map: &HashMap<String, valor_core::models::MetadataOverride>|
+         -> String {
+            ov_map
+                .get(&it.fingerprint)
+                .and_then(|ov| ov.series_title.as_deref())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_lowercase().trim().to_string())
+                .or_else(|| {
+                    it.series_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.to_lowercase().trim().to_string())
+                })
+                .unwrap_or_else(|| crate::view_models::normalize_series_key(&it.title, &it.file_path))
+        };
+        let mut series_tmdb_by_raw_key: HashMap<String, (u64, String)> = HashMap::new();
+        for it in active.iter() {
+            if crate::view_models::classify_media_item_with_overrides(it, &overrides)
+                != crate::view_models::MediaCategory::Series
+            {
+                continue;
+            }
+            let raw_sk = raw_series_key_for(it, &overrides);
+            let info = self
+                .tmdb_library_details
+                .get(&it.fingerprint)
+                .filter(|d| (d.media_type == "tv" || d.tmdb_id != 0) && !d.name.trim().is_empty())
+                .or_else(|| self.tmdb_info_for(&raw_sk).filter(|d| !d.name.trim().is_empty()));
+            if let Some(d) = info {
+                series_tmdb_by_raw_key
+                    .entry(raw_sk)
+                    .or_insert_with(|| (d.tmdb_id, d.name.clone()));
+            }
+        }
+        let mut resolved_series_tmdb: HashMap<usize, u64> = HashMap::new();
+        for (idx, it) in active.iter_mut().enumerate() {
+            if crate::view_models::classify_media_item_with_overrides(it, &overrides)
+                != crate::view_models::MediaCategory::Series
+            {
+                continue;
+            }
+            let raw_sk = raw_series_key_for(it, &overrides);
+            let resolved = self
+                .tmdb_library_details
+                .get(&it.fingerprint)
+                .filter(|d| (d.media_type == "tv" || d.tmdb_id != 0) && !d.name.trim().is_empty())
+                .or_else(|| self.tmdb_info_for(&raw_sk).filter(|d| !d.name.trim().is_empty()))
+                .map(|d| (d.tmdb_id, d.name.clone()))
+                .or_else(|| series_tmdb_by_raw_key.get(&raw_sk).cloned());
+            if let Some((tmdb_id, canon_name)) = resolved {
+                if !canon_name.trim().is_empty() {
+                    it.series_id = Some(canon_name.clone());
+                    if let Some(ov) = overrides.get_mut(&it.fingerprint) {
+                        if ov.series_title.is_some() {
+                            ov.series_title = Some(canon_name);
+                        }
+                    }
+                }
+                if tmdb_id != 0 {
+                    resolved_series_tmdb.insert(idx, tmdb_id);
+                }
+            }
+        }
+
         // Consolidate identical movies / episodes available from multiple links
         // into one representative item (single card & single TMDB metadata entry)
         // while keeping every distinct link available in `media_sources`.
@@ -1606,7 +1680,9 @@ impl ShellState {
                 .peer_metadata
                 .and_then(|p| p.tmdb_id)
                 .or_else(|| self.media_telemetry.get(&it.fingerprint).and_then(|t| t.tmdb_id))
-                .or_else(|| self.tmdb_library_details.get(&it.fingerprint).map(|d| d.tmdb_id));
+                .or_else(|| self.tmdb_library_details.get(&it.fingerprint).map(|d| d.tmdb_id))
+                .or_else(|| resolved_series_tmdb.get(&idx).copied())
+                .filter(|&id| id != 0);
             let cat = crate::view_models::classify_media_item_with_overrides(it, &overrides);
             if cat == crate::view_models::MediaCategory::OtherMedia && tmdb_id.is_none() {
                 continue;
@@ -2048,5 +2124,58 @@ mod overlay_escape_tests {
         if state.library_cache.movies.is_empty() && state.library_cache.series.is_empty() {
             assert_eq!(state.library_tab, crate::view_models::LibraryTab::Videos);
         }
+    }
+
+    #[test]
+    fn consolidates_duplicate_series_titles_sharing_tmdb_show_into_one_card_and_sources() {
+        let mut state = ShellState::new();
+        let now = chrono::Utc::now();
+        let tmdb_show = TmdbSeriesInfo {
+            tmdb_id: 249983,
+            media_type: "tv".into(),
+            name: "Nine Puzzles".into(),
+            ..Default::default()
+        };
+        state.tmdb_series_cache.insert("nine puzzles".into(), tmdb_show.clone());
+        state.tmdb_series_cache.insert("nine puzzles eng dub".into(), tmdb_show);
+
+        let make_ep = |fp: &str, url: &str, series_name: &str, ep: u32| valor_core::models::MediaItem {
+            peer_metadata: None,
+            id: fp.into(),
+            fingerprint: fp.into(),
+            file_path: url.into(),
+            title: series_name.into(),
+            duration: 3200.0,
+            size_bytes: 1_500_000_000,
+            width: Some(1920),
+            height: Some(1080),
+            is_hdr: false,
+            video_codec: Some("h264".into()),
+            audio_codec: None,
+            series_id: Some(series_name.into()),
+            season_number: Some(1),
+            episode_number: Some(ep),
+            is_missing: false,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let items = vec![
+            make_ep("dub_1", "https://cdn1.example.com/Nine.Puzzles.Eng.Dub.S01E01.mkv", "Nine Puzzles Eng Dub", 1),
+            make_ep("dub_2", "https://cdn1.example.com/Nine.Puzzles.Eng.Dub.S01E02.mkv", "Nine Puzzles Eng Dub", 2),
+            make_ep("dub_3", "https://cdn1.example.com/Nine.Puzzles.Eng.Dub.S01E03.mkv", "Nine Puzzles Eng Dub", 3),
+            make_ep("orig_1", "https://cdn2.example.com/Nine.Puzzles.S01E01.mkv", "Nine Puzzles", 1),
+            make_ep("orig_2", "https://cdn2.example.com/Nine.Puzzles.S01E02.mkv", "Nine Puzzles", 2),
+        ];
+
+        state.ensure_library_models(&items, &HashMap::new());
+        assert_eq!(state.library_cache.series.len(), 1, "expected 1 merged series card");
+        let card = &state.library_cache.series[0];
+        assert_eq!(card.title, "Nine Puzzles");
+        assert_eq!(card.series_key, "nine puzzles");
+        assert_eq!(card.episode_count, 3, "overlapping episodes should deduplicate");
+        let ep1 = card.episodes.iter().find(|e| e.episode_number == Some(1)).unwrap();
+        let sources = state.sources_for_path(&ep1.file_path);
+        assert_eq!(sources.len(), 2, "both links for S01E01 should be preserved");
     }
 }

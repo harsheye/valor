@@ -250,26 +250,69 @@ pub fn probe_speed(url: &str) -> Result<(u32, u32)> {
 }
 
 /// Only single-file share pages have a corresponding direct file endpoint.
-pub(crate) fn pixeldrain_file(input: &str) -> Option<String> {
-    let url = url::Url::parse(input).ok()?;
+pub fn pixeldrain_file(input: &str) -> Option<String> {
+    let url = url::Url::parse(input.trim()).ok()?;
     if !matches!(url.scheme(), "http" | "https")
-        || !matches!(url.host_str(), Some("pixeldrain.com" | "www.pixeldrain.com"))
-        || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
     {
         return None;
     }
-    let id = url.path().strip_prefix("/u/")?;
-    let id = id.strip_suffix('/').unwrap_or(id);
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    let host = url.host_str()?.to_ascii_lowercase();
+    let is_primary = matches!(host.as_str(), "pixeldrain.com" | "www.pixeldrain.com");
+    let is_mirror = matches!(
+        host.as_str(),
+        "pixeldrain.dev" | "www.pixeldrain.dev" | "pixeldrain.eu.cc" | "cdn.pixeldrain.eu.cc"
+    ) || host.starts_with("cdn.pixeldrain.")
+        || (host.starts_with("pixeldrain.") && host.split('.').count() >= 2);
+    if !is_primary && !is_mirror {
         return None;
     }
-    Some(format!("https://pixeldrain.com/api/file/{id}"))
+    let path = url.path().trim_matches('/');
+    let id = if let Some(rest) = path.strip_prefix("u/") {
+        rest
+    } else if let Some(rest) = path.strip_prefix("api/file/") {
+        rest
+    } else if is_mirror && !path.contains('/') {
+        path
+    } else {
+        return None;
+    };
+    if id.is_empty()
+        || id.len() > 32
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    if is_mirror {
+        Some(format!("https://pixeldrain.dev/api/file/{id}?download"))
+    } else {
+        Some(format!("https://pixeldrain.com/api/file/{id}"))
+    }
 }
 
 pub fn detect(input: String) -> Result<Source> {
+    let normalized = pixeldrain_file(&input).unwrap_or_else(|| input.clone());
+    match detect_once(&normalized) {
+        Err(RANGE) => {
+            if let Some(alt) = normalized
+                .strip_prefix("https://pixeldrain.com/api/file/")
+                .map(|id| format!("https://pixeldrain.dev/api/file/{id}?download"))
+            {
+                return detect_once(&alt);
+            }
+            thread::sleep(Duration::from_millis(250));
+            detect_once(&normalized)
+        }
+        other => other,
+    }
+}
+
+fn detect_once(input: &str) -> Result<Source> {
     let links: Vec<_> = input.split_whitespace().collect();
     if links.len() <= 1 {
-        return single(input);
+        return single(input.to_owned());
     }
     if links.len() > 16 {
         return Err("Open up to 16 archives at a time.");
@@ -344,9 +387,9 @@ fn single(input: String) -> Result<Source> {
                 ))
                 .build(),
         )
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_per_read(Some(Duration::from_secs(25)))
+        .timeout_connect(Some(Duration::from_secs(4)))
+        .timeout_recv_response(Some(Duration::from_secs(8)))
+        .timeout_per_read(Some(Duration::from_secs(10)))
         .build()
         .into();
     let mut r = match agent

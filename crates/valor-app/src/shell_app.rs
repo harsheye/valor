@@ -246,6 +246,7 @@ pub struct ValorShellApp {
     lan_scan_rx: Receiver<ScanResult>,
     last_telemetry_tick: std::time::Instant,
     restored_tracks_token: u64,
+    pending_track_restore: Option<(u64, Option<i64>, Option<i64>, std::time::Instant)>,
     last_saved_tracks: Option<(String, Option<i64>, Option<i64>)>,
     last_deleted_session: Option<WatchSession>,
     trakt_tx: Sender<valor_ui::history::trakt::TraktSyncEvent>,
@@ -1023,6 +1024,7 @@ impl ValorShellApp {
             lan_scan_rx,
             last_telemetry_tick: std::time::Instant::now(),
             restored_tracks_token: 0,
+            pending_track_restore: None,
             last_saved_tracks: None,
             last_deleted_session: None,
             trakt_tx: std::sync::mpsc::channel().0,
@@ -4065,28 +4067,49 @@ impl eframe::App for ValorShellApp {
                 if !snapshot.tracks.is_empty() {
                     if self.restored_tracks_token != snapshot.token {
                         self.restored_tracks_token = snapshot.token;
+                        self.pending_track_restore = None;
                         if let Ok(Some((saved_audio, saved_sub))) = self.db.get_track_prefs(fp) {
+                            let mut sent_any = false;
                             if let Some(aid) = saved_audio {
-                                if snapshot.tracks.iter().any(|t| t.kind == "audio" && t.id == aid) {
+                                if snapshot.tracks.iter().any(|t| t.kind == "audio" && t.id == aid)
+                                    && !snapshot.tracks.iter().any(|t| t.kind == "audio" && t.id == aid && t.selected)
+                                {
                                     let _ = self.player.send(PlayerCommand::SelectTrack {
                                         token: snapshot.token,
                                         id: aid,
                                         kind: "audio".to_string(),
                                     });
+                                    sent_any = true;
                                 }
                             }
                             if let Some(sid) = saved_sub {
                                 if sid < 0 {
-                                    let _ = self.player.send(PlayerCommand::DisableSubtitles {
-                                        token: snapshot.token,
-                                    });
-                                } else if snapshot.tracks.iter().any(|t| t.kind == "sub" && t.id == sid) {
+                                    if snapshot.tracks.iter().any(|t| t.kind == "sub" && t.selected) {
+                                        let _ = self.player.send(PlayerCommand::DisableSubtitles {
+                                            token: snapshot.token,
+                                        });
+                                        sent_any = true;
+                                    }
+                                } else if snapshot.tracks.iter().any(|t| t.kind == "sub" && t.id == sid)
+                                    && !snapshot.tracks.iter().any(|t| t.kind == "sub" && t.id == sid && t.selected)
+                                {
                                     let _ = self.player.send(PlayerCommand::SelectTrack {
                                         token: snapshot.token,
                                         id: sid,
                                         kind: "sub".to_string(),
                                     });
+                                    sent_any = true;
                                 }
+                            }
+                            if sent_any {
+                                // Guard against mpv's stale default snapshot overwriting saved prefs
+                                // before the async SelectTrack / DisableSubtitles command settles.
+                                self.pending_track_restore = Some((
+                                    snapshot.token,
+                                    saved_audio,
+                                    saved_sub,
+                                    std::time::Instant::now(),
+                                ));
                             }
                         }
                     } else {
@@ -4094,21 +4117,41 @@ impl eframe::App for ValorShellApp {
                         let cur_sub_track = snapshot.tracks.iter().find(|t| t.kind == "sub" && t.selected);
                         let cur_audio = cur_audio_track.map(|t| t.id as i64);
                         let cur_sub = cur_sub_track.map(|t| t.id as i64).or(Some(-1));
-                        let key = (fp.to_string(), cur_audio, cur_sub);
-                        if self.last_saved_tracks.as_ref() != Some(&key) {
-                            let _ = self.db.save_track_prefs(fp, cur_audio, cur_sub);
-                            let a_lang = cur_audio_track.and_then(|t| t.language.clone()).unwrap_or_default();
-                            let s_lang = cur_sub_track.and_then(|t| t.language.clone()).unwrap_or_else(|| "off".to_string());
-                            let _ = self.db.update_media_langs(fp, &a_lang, &s_lang);
-                            let entry = self.state.media_telemetry.entry(fp.to_string()).or_insert_with(|| valor_core::models::MediaTelemetry {
-                                fingerprint: fp.to_string(),
-                                ..Default::default()
-                            });
-                            if !a_lang.is_empty() {
-                                entry.audio_lang = a_lang;
+                        let mut skip_save = false;
+                        if let Some((tok, exp_a, exp_s, sent_at)) = self.pending_track_restore {
+                            if tok == snapshot.token {
+                                let a_ok = exp_a.is_none() || cur_audio == exp_a;
+                                let s_ok = exp_s.is_none() || cur_sub == exp_s;
+                                if a_ok && s_ok {
+                                    self.pending_track_restore = None;
+                                    self.last_saved_tracks = Some((fp.to_string(), cur_audio, cur_sub));
+                                    skip_save = true;
+                                } else if sent_at.elapsed().as_secs_f32() < 2.5 {
+                                    skip_save = true;
+                                } else {
+                                    self.pending_track_restore = None;
+                                }
+                            } else {
+                                self.pending_track_restore = None;
                             }
-                            entry.sub_lang = s_lang;
-                            self.last_saved_tracks = Some(key);
+                        }
+                        if !skip_save {
+                            let key = (fp.to_string(), cur_audio, cur_sub);
+                            if self.last_saved_tracks.as_ref() != Some(&key) {
+                                let _ = self.db.save_track_prefs(fp, cur_audio, cur_sub);
+                                let a_lang = cur_audio_track.and_then(|t| t.language.clone()).unwrap_or_default();
+                                let s_lang = cur_sub_track.and_then(|t| t.language.clone()).unwrap_or_else(|| "off".to_string());
+                                let _ = self.db.update_media_langs(fp, &a_lang, &s_lang);
+                                let entry = self.state.media_telemetry.entry(fp.to_string()).or_insert_with(|| valor_core::models::MediaTelemetry {
+                                    fingerprint: fp.to_string(),
+                                    ..Default::default()
+                                });
+                                if !a_lang.is_empty() {
+                                    entry.audio_lang = a_lang;
+                                }
+                                entry.sub_lang = s_lang;
+                                self.last_saved_tracks = Some(key);
+                            }
                         }
                     }
                 }
@@ -4150,9 +4193,35 @@ impl eframe::App for ValorShellApp {
                     }
                 }
             }
-            let video_rect = player_rect;
+            let pip_state = ctx.data_mut(|d| {
+                let id = egui::Id::new("cinema_next_ep_pip_state");
+                let v = d.get_temp::<(egui::Rect, f32)>(id);
+                d.remove::<(egui::Rect, f32)>(id);
+                v
+            });
+            let (video_rect, pip_dim) = if let Some((pip_rect, t)) = pip_state.filter(|(_, t)| *t > 0.001) {
+                let t = t.clamp(0.0, 1.0);
+                let min = egui::pos2(
+                    egui::lerp(player_rect.left()..=pip_rect.left(), t),
+                    egui::lerp(player_rect.top()..=pip_rect.top(), t),
+                );
+                let max = egui::pos2(
+                    egui::lerp(player_rect.right()..=pip_rect.right(), t),
+                    egui::lerp(player_rect.bottom()..=pip_rect.bottom(), t),
+                );
+                (egui::Rect::from_min_max(min, max), t)
+            } else {
+                (player_rect, 0.0)
+            };
             let mut player_ui = ui.new_child(egui::UiBuilder::new().max_rect(player_rect));
             if full_layout { player_ui.set_clip_rect(player_rect); }
+            if pip_dim > 0.001 {
+                player_ui.painter().rect_filled(
+                    player_rect,
+                    0,
+                    egui::Color32::from_rgba_unmultiplied(8, 8, 12, (238.0 * pip_dim).round() as u8),
+                );
+            }
             let bridge = self.player.render_bridge();
             let callback_error = std::sync::Arc::clone(&self.player_render_error);
             let fit = if cinema_video {
@@ -6461,6 +6530,8 @@ impl eframe::App for ValorShellApp {
                 clipboard::StreamAction::Play(url) => {
                     if self.network.resuming() {
                         self.network.submit(url);
+                    } else if let Some(pd_url) = valor_player::remote_zip::pixeldrain_file(&url) {
+                        self.network.open(pd_url);
                     } else {
                         let is_direct = matches!(
                             valor_cast::classify_source(url.trim()),
@@ -6473,13 +6544,15 @@ impl eframe::App for ValorShellApp {
                             let guess = valor_player::clean_remote_media_title(
                                 &valor_player::display_name_from_url(&url),
                             );
-                            self.matcher = Some(TmdbPicker {
-                                query: guess,
-                                files: vec![fp],
-                                single_link: true,
-                                ..Default::default()
-                            });
-                            ctx.request_repaint();
+                            if guess.len() > 2 && !guess.chars().all(|c| c.is_ascii_alphanumeric()) {
+                                self.matcher = Some(TmdbPicker {
+                                    query: guess,
+                                    files: vec![fp],
+                                    single_link: true,
+                                    ..Default::default()
+                                });
+                                ctx.request_repaint();
+                            }
                         }
                     }
                 }
@@ -8651,9 +8724,15 @@ impl TmdbPicker {
 fn tmdb_candidates(token: &str, kind: TmdbSearchKind, query: &str) -> Option<TmdbHits> {
     let base = "https://api.themoviedb.org/3";
     let mut hits: Vec<(String, serde_json::Value)> = Vec::new();
-    let encoded = url_encode_query(query);
+    let raw = query.trim();
+    let trimmed = raw
+        .strip_prefix("tmdb:")
+        .or_else(|| raw.strip_prefix("TMDB:"))
+        .unwrap_or(raw)
+        .trim();
+    let encoded = url_encode_query(trimmed);
 
-    if let Ok(id) = query.parse::<u32>() {
+    if let Ok(id) = trimmed.parse::<u32>() {
         let try_kinds: &[&str] = match kind {
             TmdbSearchKind::All => &["movie", "tv"],
             TmdbSearchKind::Movie => &["movie"],
@@ -8665,6 +8744,34 @@ fn tmdb_candidates(token: &str, kind: TmdbSearchKind, query: &str) -> Option<Tmd
                     hits.push(((*k).to_owned(), hit));
                 }
             }
+        }
+        if !hits.is_empty() {
+            return Some(
+                hits.into_iter()
+                    .filter_map(|(media_type, hit)| {
+                        let id = hit["id"].as_u64()?;
+                        let title = hit["name"]
+                            .as_str()
+                            .or_else(|| hit["title"].as_str())?
+                            .to_owned();
+                        let date = hit["first_air_date"]
+                            .as_str()
+                            .or_else(|| hit["release_date"].as_str())
+                            .unwrap_or_default();
+                        let year = date.split('-').next().unwrap_or_default().to_owned();
+                        let rating = hit["vote_average"].as_f64().unwrap_or_default() as f32;
+                        let overview = hit["overview"].as_str().unwrap_or_default().to_owned();
+                        Some(TmdbHit {
+                            id,
+                            media_type,
+                            title,
+                            year,
+                            rating,
+                            overview,
+                        })
+                    })
+                    .collect(),
+            );
         }
     }
 
@@ -8723,6 +8830,65 @@ fn tmdb_candidates(token: &str, kind: TmdbSearchKind, query: &str) -> Option<Tmd
                     overview,
                 })
             })
+            .collect(),
+    )
+}
+
+fn tmdb_poster_candidates(
+    token: &str,
+    query: &str,
+) -> Option<Vec<(u64, String, String, String, f32, Option<PathBuf>)>> {
+    let base = "https://api.themoviedb.org/3";
+    let raw = query.trim();
+    let trimmed = raw
+        .strip_prefix("tmdb:")
+        .or_else(|| raw.strip_prefix("TMDB:"))
+        .unwrap_or(raw)
+        .trim();
+    let mut hits: Vec<(String, serde_json::Value)> = Vec::new();
+    if let Ok(id) = trimmed.parse::<u32>() {
+        for k in ["tv", "movie"] {
+            if let Some(hit) = tmdb_get_json(token, &format!("{base}/{k}/{id}")) {
+                if hit["id"].as_u64().is_some() {
+                    hits.push(((*k).to_owned(), hit));
+                }
+            }
+        }
+    }
+    if hits.is_empty() {
+        let encoded = url_encode_query(trimmed);
+        let json = tmdb_get_json(token, &format!("{base}/search/multi?query={encoded}"))?;
+        if let Some(arr) = json["results"].as_array() {
+            for item in arr {
+                let mt = item["media_type"].as_str().unwrap_or_default();
+                if matches!(mt, "movie" | "tv") {
+                    hits.push((mt.to_owned(), item.clone()));
+                }
+            }
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    Some(
+        hits.into_iter()
+            .filter_map(|(media_type, hit)| {
+                let id = hit["id"].as_u64()?;
+                if !seen.insert((media_type.clone(), id)) {
+                    return None;
+                }
+                let title = hit["name"]
+                    .as_str()
+                    .or_else(|| hit["title"].as_str())?
+                    .to_owned();
+                let date = hit["first_air_date"]
+                    .as_str()
+                    .or_else(|| hit["release_date"].as_str())
+                    .unwrap_or_default();
+                let year = date.split('-').next().unwrap_or_default().to_owned();
+                let rating = hit["vote_average"].as_f64().unwrap_or_default() as f32;
+                let poster_path = tmdb_artwork(id, &media_type, "w342", hit["poster_path"].as_str());
+                Some((id, media_type, title, year, rating, poster_path))
+            })
+            .take(6)
             .collect(),
     )
 }

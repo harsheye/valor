@@ -46,9 +46,10 @@ pub fn ambient(ui: &Ui, tex: Option<&TextureHandle>, home: bool) {
             let u = x as f32 / 24.;
             let v = y as f32 / 16.;
             let glow = if home {
-                0.28 * (1. - v).powi(3)
+                // Rich top ambient glow that settles smoothly into deep obsidian below (no muddy slab).
+                0.40 * (1. - v).powi(3)
             } else {
-                (0.51 - 0.20 * (u * std::f32::consts::PI).sin()) * (1. - v * v)
+                (0.58 - 0.16 * (u * std::f32::consts::PI).sin()) * (1. - v * v * 0.85)
             };
             let channel = |i: usize| {
                 let c = match &palette {
@@ -527,7 +528,12 @@ pub fn tile(
     response: &Response,
     start: f64,
 ) {
-    if !state.settings.skin_id.eq_ignore_ascii_case("netflix") || !ui.is_rect_visible(r) {
+    if !state.settings.skin_id.eq_ignore_ascii_case("netflix")
+        || !ui.is_rect_visible(r)
+        || state.active_popup.is_some()
+        || egui::Popup::is_any_open(ui.ctx())
+        || response.secondary_clicked()
+    {
         return;
     }
     let id = response.id;
@@ -624,6 +630,7 @@ pub fn previews(
         || !state.settings.skin_id.eq_ignore_ascii_case("netflix")
         || state.settings_modal_open
         || state.active_popup.is_some()
+        || egui::Popup::is_any_open(ui.ctx())
     {
         dismiss_preview(ui.ctx());
         return;
@@ -728,6 +735,11 @@ pub fn previews(
     let mut popup = ui.new_child(UiBuilder::new().max_rect(panel).id_salt(("preview_panel",id)));
     if !want { popup.disable(); }
     popup.set_clip_rect(panel);
+    // Swallow clicks on empty preview card surface (and open details for movies/series)
+    // so they never pass through to cards underneath.
+    let bg_shield = popup
+        .interact(panel, id.with("panel_bg"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     let image = Rect::from_min_size(
         panel.min,
         vec2(panel.width(), (panel.height() - tile.footer_height() * t).max(1.)),
@@ -860,7 +872,7 @@ pub fn previews(
             &painter, Rect::from_center_size(details.center(), vec2(21., 21.)),
             "caret-down", Color32::WHITE,
         );
-        if button.clicked() {
+        if button.clicked() || bg_shield.clicked() {
             state.selected_folder = None;
             state.selected_nav = crate::shell_state::NavItem::Library;
             state.library_subview = crate::shell_state::LibrarySubView::Category;

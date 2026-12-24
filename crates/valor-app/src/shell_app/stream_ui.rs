@@ -72,12 +72,9 @@ fn close_icon(ui: &Ui, row: Rect) -> bool {
             39
         }),
     );
-    for dy in [-5., 5.] {
-        painter.line_segment(
-            [close - vec2(5., dy), close + vec2(5., dy)],
-            Stroke::new(1.7, Color32::WHITE),
-        );
-    }
+    let xs = Stroke::new(1.7, Color32::WHITE);
+    painter.line_segment([close + vec2(-4.5, -4.5), close + vec2(4.5, 4.5)], xs);
+    painter.line_segment([close + vec2(4.5, -4.5), close + vec2(-4.5, 4.5)], xs);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -100,36 +97,81 @@ pub(super) fn button(label: &str, primary: bool, width: f32) -> Button<'static> 
 
 pub(super) fn pending(ctx: &Context, label: &str, reduced: bool) -> bool {
     let mut cancel = false;
+    let t = ctx.input(|i| i.time) as f32;
+    let screen = ctx.content_rect();
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Middle,
+        Id::unique("stream_check_dim"),
+    ))
+    .rect_filled(screen, 0., Color32::from_black_alpha(145));
+
     egui::Area::new(Id::unique("stream_check_status"))
         .anchor(Align2::CENTER_CENTER, [0., 0.])
         .movable(false)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            Frame::new()
-                .fill(Color32::from_gray(23))
-                .corner_radius(12)
-                .inner_margin(14)
-                .stroke(Stroke::new(1., Color32::from_gray(58)))
+            let w = width(ctx, 420.);
+            let frame_resp = Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(15, 15, 19, 248))
+                .corner_radius(16)
+                .inner_margin(egui::Margin::symmetric(20, 18))
+                .stroke(Stroke::new(
+                    1.,
+                    Color32::from_rgba_unmultiplied(229, 9, 20, 95),
+                ))
+                .shadow(egui::Shadow {
+                    offset: [0, 16],
+                    blur: 36,
+                    spread: 2,
+                    color: Color32::from_black_alpha(165),
+                })
                 .show(ui, |ui| {
-                    let (row, _) =
-                        ui.allocate_exact_size(vec2(width(ctx, 244.), 36.), Sense::hover());
+                    ui.set_width((w - 40.).max(220.));
+                    let (row, _) = ui.allocate_exact_size(vec2((w - 40.).max(220.), 42.), Sense::hover());
                     valor_ui::spinner::playback_spinner(
                         ui,
                         row.left_center() + vec2(18., 0.),
-                        13.,
+                        15.,
                         RED,
                         reduced,
                     );
                     ui.painter().text(
-                        row.left_center() + vec2(48., 0.),
+                        row.left_center() + vec2(46., -9.),
                         Align2::LEFT_CENTER,
                         label,
-                        egui::FontId::proportional(15.),
+                        egui::FontId::proportional(16.),
                         Color32::WHITE,
                     );
+                    ui.painter().text(
+                        row.left_center() + vec2(46., 11.),
+                        Align2::LEFT_CENTER,
+                        "Resolving mirror and reading archive index · Esc to cancel",
+                        egui::FontId::proportional(11.5),
+                        Color32::from_gray(165),
+                    );
                     cancel = close_icon(ui, row);
+                    ui.add_space(12.);
+                    let (bar_track, _) = ui.allocate_exact_size(vec2((w - 40.).max(220.), 4.), Sense::hover());
+                    let p = ui.painter();
+                    p.rect_filled(bar_track, 2., Color32::from_white_alpha(22));
+                    if !reduced && bar_track.width() > 24. {
+                        let phase = (t * 0.78) % 1.0;
+                        let seg_w = bar_track.width() * 0.36;
+                        let x0 = bar_track.left() + (bar_track.width() + seg_w) * phase - seg_w;
+                        let seg = Rect::from_min_max(
+                            egui::pos2(x0.max(bar_track.left()), bar_track.top()),
+                            egui::pos2((x0 + seg_w).min(bar_track.right()), bar_track.bottom()),
+                        );
+                        if seg.width() > 1. {
+                            p.rect_filled(seg, 2., RED);
+                        }
+                    }
                 });
+            let _ = frame_resp;
         });
+    if !reduced {
+        ctx.request_repaint_after(Duration::from_millis(32));
+    }
     cancel || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 
@@ -152,7 +194,8 @@ mod tests {
     fn checking_link_close_icon_cancels() {
         let ctx = Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 400.));
-        let pos = screen.center() + vec2(106., 0.);
+        // Top-right anchored pill: close icon sits near right edge - 46, top + 45.
+        let pos = egui::pos2(screen.right() - 46., screen.top() + 45.);
         let mut cancelled = false;
         for frame in 0..6 {
             let mut events = vec![egui::Event::PointerMoved(pos)];
@@ -212,8 +255,7 @@ mod tests {
                             assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
                                 egui::Shape::Text(t) if t.galley.text() == "Cancel")));
                             assert!(out.shapes.iter().any(|s| matches!(&s.shape,
-                                egui::Shape::Mesh(m) if (m.calc_bounds().center().y-screen.center().y).abs() < 2.
-                                && m.calc_bounds().center().x < screen.center().x)));
+                                egui::Shape::Mesh(m) if m.calc_bounds().top() < screen.center().y)));
                             &["Checking link"]
                         };
                         for &label in expected {

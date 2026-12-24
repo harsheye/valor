@@ -19,6 +19,8 @@ pub(super) struct SavedLinkStat {
     pub(super) latency_ms: u32,
     pub(super) last_ok: bool,
     pub(super) last_played_unix: i64,
+    #[serde(default)]
+    pub(super) added_unix: i64,
 }
 
 struct SourcePicker {
@@ -47,6 +49,7 @@ pub(super) struct Network {
     resume: Option<(String, f64)>,
     bg_check: Option<(String, Arc<String>, mpsc::Receiver<Outcome>)>,
     source_picker: Option<SourcePicker>,
+    selector_ui: selector::SelectorUiState,
     pub(super) link_stats: HashMap<String, SavedLinkStat>,
     last_stat_saved_at: Option<std::time::Instant>,
 }
@@ -180,6 +183,7 @@ impl Network {
         self.remember = true;
         self.input = input.clone();
         self.entries.clear();
+        self.selector_ui = selector::SelectorUiState::default();
         self.opening = false;
         self.run(move || remote_zip::detect(input))
     }
@@ -708,6 +712,8 @@ impl ValorShellApp {
                                     size_bytes: opt.size_bytes,
                                     is_hdr: opt.is_hdr,
                                     codec: opt.codec.clone(),
+                                    last_played_unix: 0,
+                                    added_unix: chrono::Utc::now().timestamp(),
                                     ..Default::default()
                                 });
                             entry.speed_kbps = kbps;
@@ -805,9 +811,20 @@ impl ValorShellApp {
                         );
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui
-                            .add(egui::Button::new("Close").corner_radius(12))
+                        let (cr, resp) = ui.allocate_exact_size(egui::vec2(32., 32.), egui::Sense::click());
+                        let p = ui.painter();
+                        p.circle_filled(
+                            cr.center(),
+                            15.,
+                            egui::Color32::from_gray(if resp.hovered() || resp.has_focus() { 66 } else { 38 }),
+                        );
+                        let c = cr.center();
+                        let s = egui::Stroke::new(1.7, egui::Color32::WHITE);
+                        p.line_segment([c + egui::vec2(-5., -5.), c + egui::vec2(5., 5.)], s);
+                        p.line_segment([c + egui::vec2(-5., 5.), c + egui::vec2(5., -5.)], s);
+                        if resp
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Close (Esc)")
                             .clicked()
                         {
                             cancel = true;
@@ -823,60 +840,85 @@ impl ValorShellApp {
                         for (i, opt) in picker.options.iter().enumerate() {
                             let is_best = best_speed_idx == Some(i) && !opt.is_local;
                             let is_last_used = last_used_idx == Some(i);
-                            let last_played_unix = self
-                                .network
-                                .link_stats
-                                .get(&opt.url_or_path)
+                            let saved_stat = self.network.link_stats.get(&opt.url_or_path);
+                            let last_played_unix = saved_stat
                                 .map(|s| s.last_played_unix)
                                 .filter(|&t| t > 0);
+                            let added_unix = saved_stat.map(|s| s.added_unix).filter(|&t| t > 0);
+                            // Show real origin URL instead of loopback /valor-zip/ proxy URL.
+                            let display_url = if opt.url_or_path.contains("/valor-zip/") {
+                                self.network
+                                    .saved
+                                    .get(&opt.fingerprint)
+                                    .map(|s| {
+                                        s.as_ref()
+                                            .split_whitespace()
+                                            .next()
+                                            .unwrap_or_default()
+                                            .to_owned()
+                                    })
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| opt.url_or_path.clone())
+                            } else {
+                                opt.url_or_path.clone()
+                            };
+                            let display_host = valor_ui::media_stats::inspect_url(&display_url).host;
                             let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 80.),
+                                egui::vec2(ui.available_width(), 84.),
                                 egui::Sense::click(),
                             );
-                            let resp = resp.on_hover_text(&opt.url_or_path);
+                            let resp = resp.on_hover_text(&display_url);
                             let p = ui.painter_at(rect);
                             let fill = if resp.hovered() {
-                                egui::Color32::from_rgb(42, 42, 42)
+                                egui::Color32::from_rgb(42, 42, 46)
                             } else if is_best {
-                                egui::Color32::from_rgb(24, 34, 28)
+                                egui::Color32::from_rgb(20, 32, 26)
                             } else {
-                                egui::Color32::from_rgb(28, 28, 28)
+                                egui::Color32::from_rgb(26, 26, 30)
                             };
                             let stroke = if is_best {
-                                egui::Stroke::new(1., egui::Color32::from_rgb(98, 200, 134))
+                                egui::Stroke::new(1.2, egui::Color32::from_rgb(78, 204, 128))
                             } else if is_last_used {
-                                egui::Stroke::new(1., egui::Color32::from_rgb(100, 160, 230))
+                                egui::Stroke::new(1.2, egui::Color32::from_rgb(88, 156, 240))
                             } else {
-                                egui::Stroke::new(1., egui::Color32::from_rgb(44, 44, 44))
+                                egui::Stroke::new(1., egui::Color32::from_rgb(48, 48, 54))
                             };
-                            p.rect_filled(rect, 4, fill);
-                            p.rect_stroke(rect, 4, stroke, egui::StrokeKind::Inside);
+                            p.rect_filled(rect, 8, fill);
+                            p.rect_stroke(rect, 8, stroke, egui::StrokeKind::Inside);
 
                             let left_x = rect.left() + 14.;
-                            let left_w = (rect.width() - 150.).max(120.);
-                            // Top line: Quality + HDR + codec + size (+ Last used tag)
-                            let mut title_line = opt.label.clone();
-                            if is_last_used {
-                                title_line.push_str("  ·  Last used");
-                            }
+                            let left_w = (rect.width() - 154.).max(120.);
+                            // Top line: Quality + HDR + codec + size + optional LAST USED pill
                             let title_font = egui::FontId::proportional(14.5);
                             let short_title = valor_ui::ui_helpers::truncate_text_exact(
                                 &p,
-                                &title_line,
+                                &opt.label,
                                 title_font.clone(),
-                                left_w,
+                                if is_last_used { (left_w - 84.).max(60.) } else { left_w },
                             );
-                            p.text(
-                                egui::pos2(left_x, rect.top() + 20.),
-                                egui::Align2::LEFT_CENTER,
-                                short_title,
-                                title_font,
-                                egui::Color32::WHITE,
-                            );
-                            // Middle line: host + auth/expiry + last used age
-                            let mut sub_parts = vec![opt.host.clone()];
-                            if opt.is_tokenized {
-                                sub_parts.push("Tokenized".into());
+                            let tg = p.layout_no_wrap(short_title, title_font, egui::Color32::WHITE);
+                            let title_w = tg.size().x;
+                            p.galley(egui::pos2(left_x, rect.top() + 12.), tg, egui::Color32::WHITE);
+                            if is_last_used {
+                                let badge = egui::Rect::from_min_size(
+                                    egui::pos2(left_x + title_w + 10., rect.top() + 12.),
+                                    egui::vec2(72., 18.),
+                                );
+                                p.rect_filled(badge, 4, egui::Color32::from_rgb(36, 98, 178));
+                                p.text(
+                                    badge.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "LAST USED",
+                                    egui::FontId::proportional(9.5),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            // Middle line: Added date + Used relative age + real host
+                            let mut sub_parts = Vec::new();
+                            if let Some(ts) = added_unix {
+                                if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
+                                    sub_parts.push(format!("Added {}", dt.format("%b %d, %Y")));
+                                }
                             }
                             if let Some(t) = last_played_unix {
                                 let ago = (now - t).max(0);
@@ -890,6 +932,16 @@ impl ValorShellApp {
                                     format!("{}d ago", ago / 86400)
                                 };
                                 sub_parts.push(format!("Used {age}"));
+                            } else {
+                                sub_parts.push("Never played".into());
+                            }
+                            if !display_host.is_empty() {
+                                sub_parts.push(display_host);
+                            } else if !opt.host.is_empty() {
+                                sub_parts.push(opt.host.clone());
+                            }
+                            if opt.is_tokenized {
+                                sub_parts.push("Tokenized".into());
                             }
                             if let Some(exp) = opt.expires_at_unix {
                                 let delta = exp - now;
@@ -904,27 +956,27 @@ impl ValorShellApp {
                             let meta_font = egui::FontId::proportional(11.5);
                             let short_sub = valor_ui::ui_helpers::truncate_text_exact(
                                 &p,
-                                &sub_parts.join(" · "),
+                                &sub_parts.join("  ·  "),
                                 meta_font.clone(),
                                 left_w,
                             );
                             p.text(
-                                egui::pos2(left_x, rect.top() + 41.),
+                                egui::pos2(left_x, rect.top() + 43.),
                                 egui::Align2::LEFT_CENTER,
                                 short_sub,
                                 meta_font,
-                                egui::Color32::from_gray(168),
+                                egui::Color32::from_gray(172),
                             );
-                            // Bottom line: the link itself
+                            // Bottom line: the real origin link itself
                             let url_font = egui::FontId::monospace(10.5);
                             let short_url = valor_ui::ui_helpers::truncate_text_exact(
                                 &p,
-                                &opt.url_or_path,
+                                &display_url,
                                 url_font.clone(),
                                 left_w,
                             );
                             p.text(
-                                egui::pos2(left_x, rect.top() + 61.),
+                                egui::pos2(left_x, rect.top() + 64.),
                                 egui::Align2::LEFT_CENTER,
                                 short_url,
                                 url_font,
@@ -1044,6 +1096,10 @@ impl ValorShellApp {
                 self.network.stream_idle_since = None;
             }
         }
+        // Do not stack competing source/network modals on top of the active TMDB picker.
+        if self.matcher.is_some() {
+            return;
+        }
         self.poll_source_picker(ctx);
         if let Some((target, input, rx)) = self.network.bg_check.take() {
             match rx.try_recv() {
@@ -1101,6 +1157,17 @@ impl ValorShellApp {
                     net.result = Some(Ok(Source::List(a)));
                     self.opening_media = None;
                 }
+            } else if net.stream.is_some()
+                && matches!(
+                    self.player.snapshot().read().state,
+                    valor_player::PlaybackState::Playing
+                        | valor_player::PlaybackState::Buffering
+                        | valor_player::PlaybackState::Paused
+                )
+            {
+                net.resume = None;
+                net.result = None;
+                self.opening_media = None;
             } else {
                 net.result = Some(Err("Paste the original ZIP links to resume this episode."));
                 self.opening_media = None;
@@ -1125,6 +1192,8 @@ impl ValorShellApp {
                 _ => unreachable!(),
             };
             self.register_archives();
+            self.state.bump_data_revision();
+            self.state.ensure_library_models(&self.items, &self.positions);
             self.player_error = None;
             self.playback_started_at = chrono::Utc::now();
             self.begin_opening(valor_player::clean_remote_media_title(
@@ -1150,17 +1219,67 @@ impl ValorShellApp {
             });
             return;
         }
-        // No modal or second spinner while a pasted link is being probed.
+        // Enter the animated player buffering screen immediately while link verification
+        // runs silently in the background — only raise a dialog if validation fails.
         if net.result.is_none() {
-            if net.resume.is_some() && self.opening_media.is_some() { return; }
-            let visible = net.pending_since.is_some_and(|start| start.elapsed() >= stream_ui::DELAY);
-            let label = if net.opening { "Preparing video" } else { "Checking link" };
-            if (visible && stream_ui::pending(ctx, label, self.state.settings.prefers_reduced_motion))
-                || (!visible && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))) {
-                net.pending = None;
-                net.resume = None;
+            if net.pending.is_some() {
+                if !net.opening && net.resume.is_none() {
+                    let hint = valor_player::clean_remote_media_title(
+                        &valor_player::display_name_from_url(&net.input),
+                    );
+                    let mut cancel_load = false;
+                    let modal = stream_ui::dialog(egui::Id::unique("network_contents"))
+                        .show(ctx, |ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(8., 10.);
+                            ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+                            cancel_load = selector::show_loading(
+                                ui,
+                                &hint,
+                                self.state.settings_reduce_motion,
+                            );
+                        });
+                    if cancel_load || modal.should_close() {
+                        net.pending = None;
+                        net.resume = None;
+                    }
+                    return;
+                }
+                if self.opening_media.is_some() {
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                        net.pending = None;
+                        net.resume = None;
+                        self.opening_media = None;
+                    }
+                    return;
+                }
+                let fallback_title = valor_player::clean_remote_media_title(
+                    &valor_player::display_name_from_url(&net.input),
+                );
+                let title = if net.opening {
+                    net.entries
+                        .first()
+                        .map(|e| identify(&e.name).title)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback_title)
+                } else {
+                    fallback_title
+                };
+                self.begin_opening(title);
+                ctx.request_repaint();
+                return;
+            }
+            if self.opening_media.is_some() {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                    net.pending = None;
+                    net.resume = None;
+                    self.opening_media = None;
+                }
+                return;
             }
             return;
+        }
+        if matches!(net.result, Some(Ok(Source::List(_)))) {
+            self.opening_media = None;
         }
         if matches!(net.result, Some(Err(_))) {
             self.opening_media = None;
@@ -1168,6 +1287,9 @@ impl ValorShellApp {
         let mut cancel = false;
         let mut pick = None;
         let mut edit = false;
+        let mut search_tmdb = None;
+        let mut apply_tmdb: Option<selector::TmdbMatchItem> = None;
+        let has_tmdb_key = !self.tmdb_token.trim().is_empty();
         let modal = stream_ui::dialog(egui::Id::unique("network_contents"))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8., 10.);
@@ -1181,14 +1303,82 @@ impl ValorShellApp {
                         cancel |= dismiss;
                     }
                     Some(Ok(Source::List(a))) => {
-                        let action = selector::show(ui, &a.entries, &self.positions, &mut net.remember);
+                        let action = selector::show_with_tmdb(
+                            ui,
+                            &a.entries,
+                            &self.positions,
+                            &mut net.remember,
+                            &mut net.selector_ui,
+                            &mut self.textures,
+                            has_tmdb_key,
+                        );
                         cancel = action.close;
                         edit = action.add_part;
                         pick = action.pick;
+                        search_tmdb = action.search_tmdb;
+                        apply_tmdb = action.apply_tmdb;
                     }
                     _ => {}
                 }
             });
+        if let Some(query) = search_tmdb {
+            let (tx, rx) = mpsc::channel();
+            net.selector_ui.pending = Some(rx);
+            net.selector_ui.status.clear();
+            let token = self.tmdb_token.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let hits = super::tmdb_poster_candidates(&token, &query).map(|list| {
+                    list.into_iter()
+                        .map(|(id, media_type, title, year, rating, poster_path)| {
+                            selector::TmdbMatchItem {
+                                id,
+                                media_type,
+                                title,
+                                year,
+                                rating,
+                                poster_path,
+                            }
+                        })
+                        .collect()
+                });
+                let _ = tx.send(hits);
+                ctx.request_repaint();
+            });
+        }
+        if let Some(matched) = apply_tmdb {
+            if let Some(Ok(Source::List(a))) = &net.result {
+                let is_tv = matched.media_type == "tv";
+                let overrides: Vec<_> = a
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| {
+                        let r = item(&e.name, e.size, String::new());
+                        let s = r.season_number.unwrap_or(1);
+                        let ep = r.episode_number.unwrap_or(i as u32 + 1);
+                        valor_core::models::MetadataOverride {
+                            fingerprint: r.fingerprint,
+                            title: Some(matched.title.clone()),
+                            year: matched.year.parse().ok(),
+                            series_title: is_tv.then(|| matched.title.clone()),
+                            season_number: is_tv.then_some(s),
+                            episode_number: is_tv.then_some(ep),
+                            updated_at: chrono::Utc::now(),
+                        }
+                    })
+                    .collect();
+                let _ = self.db.save_tmdb_mapping(&overrides, matched.id);
+                for ov in &overrides {
+                    let entry = self.state.media_telemetry.entry(ov.fingerprint.clone()).or_default();
+                    entry.fingerprint = ov.fingerprint.clone();
+                    entry.tmdb_id = Some(matched.id);
+                    entry.vote_average = matched.rating;
+                    self.state.tmdb_overrides.insert(ov.fingerprint.clone(), ov.clone());
+                }
+                self.state.bump_data_revision();
+            }
+        }
         if edit {
             self.stream_bar = Some(clipboard::StreamBar::with_parts(&net.input, net.resume.is_some(), matches!(net.result, Some(Ok(Source::List(_))))));
             cancel = true;

@@ -256,6 +256,158 @@ pub fn render_next_episode_panel(
             tk.next_ep_h.min(win_rect.height() - tk.px(132.0)),
         ),
     );
+    if countdown_progress > 0.0 {
+        let pip_w = (win_rect.width() * 0.24).clamp(180., 340.);
+        let pip_h = pip_w * 9. / 16.;
+        let pip_rect = Rect::from_min_size(
+            win_rect.min + Vec2::new(tk.px(32.), tk.px(28.)),
+            Vec2::new(pip_w, pip_h),
+        );
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::new("cinema_next_ep_pip_state"), (pip_rect, anim));
+        });
+        let bg_layer = ctx.layer_painter(egui::LayerId::new(
+            Order::Middle,
+            Id::new("cinema_next_ep_backdrop"),
+        ));
+        bg_layer.rect_stroke(
+            pip_rect,
+            8.0,
+            Stroke::new(1.5, fade_color(Color32::from_white_alpha(72), anim)),
+            egui::StrokeKind::Outside,
+        );
+        let full_rect = Rect::from_min_max(
+            Pos2::new(pip_rect.left(), (pip_rect.bottom() + tk.px(22.)).min(win_rect.bottom() - tk.px(240.))),
+            Pos2::new((win_rect.right() - tk.px(40.)).max(pip_rect.left() + 320.), win_rect.bottom() - tk.px(96.)),
+        );
+        let rating_key = Id::new("cinema_episode_rating").with(
+            controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default(),
+        );
+        let mut rating = ctx.data(|d| d.get_temp::<u8>(rating_key)).unwrap_or(0);
+        egui::Area::new(Id::new("cinema_next_ep_pip_area"))
+            .fade_in(false)
+            .order(Order::Foreground)
+            .fixed_pos(pip_rect.min)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_rect(pip_rect, Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Click to return to credits");
+                let pill = Rect::from_min_size(pip_rect.right_bottom() - Vec2::new(112., 32.), Vec2::new(102., 24.));
+                ui.painter().rect_filled(pill, 12.0, Color32::from_black_alpha(175));
+                ui.painter().text(pill.center(), Align2::CENTER_CENTER, "Watch Credits", FontId::proportional(11.5), Color32::WHITE);
+                if resp.clicked() {
+                    state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default());
+                    state.suppress_next_hover = true;
+                    begin_panel_close(state);
+                    state.next_ep_countdown_started = None;
+                }
+            });
+        egui::Area::new(Id::new("cinema_panel_next_ep"))
+            .fade_in(false)
+            .order(Order::Foreground)
+            .fixed_pos(full_rect.min)
+            .show(ctx, |ui| {
+                ui.set_width((full_rect.width() * 0.56).clamp(320., 560.));
+                let fg = fade_color(tk.text_primary, anim);
+                let fg2 = fade_color(tk.text_secondary, anim);
+                let accent = fade_color(tk.accent, anim);
+                ui.label(egui::RichText::new("NEXT EPISODE").size(11.5).strong().color(accent));
+                ui.add_space(4.);
+                ui.label(egui::RichText::new(format!("Episode {} · {}", next_ep.number, next_ep.title)).size(28.).strong().color(fg));
+                ui.add_space(4.);
+                let description = if !next_ep.description.trim().is_empty() {
+                    next_ep.description.clone()
+                } else {
+                    "Playing next automatically when the countdown ends.".to_owned()
+                };
+                ui.label(egui::RichText::new(description).size(13.5).color(fg2));
+                ui.add_space(12.);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.;
+                    let btn_size = Vec2::new(204., 48.);
+                    let (btn_rect, btn_resp) = ui.allocate_exact_size(btn_size, Sense::click());
+                    let btn_resp = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let p = ui.painter();
+                    p.rect_filled(btn_rect, 8.0, if btn_resp.hovered() { Color32::from_rgb(235, 235, 235) } else { Color32::WHITE });
+                    let rc = btn_rect.left_center() + Vec2::new(26., 0.);
+                    let rr = 13.;
+                    p.circle_stroke(rc, rr, Stroke::new(2.5, Color32::from_gray(205)));
+                    let fill_frac = (1.0 - countdown_progress).clamp(0.0, 1.0);
+                    let steps = 32usize;
+                    let active = ((steps as f32) * fill_frac).round() as usize;
+                    if active > 1 {
+                        let pts: Vec<Pos2> = (0..=active)
+                            .map(|i| {
+                                let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / steps as f32) * std::f32::consts::TAU;
+                                rc + Vec2::new(a.cos(), a.sin()) * rr
+                            })
+                            .collect();
+                        p.add(Shape::line(pts, Stroke::new(3.0, accent)));
+                    }
+                    let secs_left = (fill_frac * 5.0).ceil().max(0.) as u32;
+                    p.text(rc, Align2::CENTER_CENTER, format!("{secs_left}"), FontId::proportional(11.5), Color32::BLACK);
+                    p.text(btn_rect.center() + Vec2::new(14., 0.), Align2::CENTER_CENTER, "Next Episode", FontId::proportional(16.), Color32::BLACK);
+                    if btn_resp.clicked() && state.panel_anim_closing_at.is_none() {
+                        let ep_id = next_ep.id.clone();
+                        state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default());
+                        state.suppress_next_hover = true;
+                        begin_panel_close(state);
+                        ctx.request_repaint();
+                        state.next_ep_countdown_started = None;
+                        if queue_fallback {
+                            controller.next();
+                        } else {
+                            controller.play_item(&ep_id);
+                        }
+                    }
+                    let wc = ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Watch Credits").size(14.5).color(Color32::WHITE))
+                                .fill(Color32::from_white_alpha(28))
+                                .stroke(Stroke::new(1.0, Color32::from_white_alpha(70)))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(148., 48.)),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    if wc.clicked() {
+                        state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default());
+                        state.suppress_next_hover = true;
+                        begin_panel_close(state);
+                        state.next_ep_countdown_started = None;
+                    }
+                });
+                ui.add_space(10.);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.label(egui::RichText::new("Rate this episode").size(12.5).color(fg2));
+                    for star in 1..=5u8 {
+                        let filled = star <= rating;
+                        let r = ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if filled { "★" } else { "☆" })
+                                        .size(19.)
+                                        .color(if filled { Color32::from_rgb(255, 204, 51) } else { Color32::from_gray(140) }),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE)
+                                .min_size(Vec2::new(24., 24.)),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text(format!("Rate {star}/5"));
+                        if r.clicked() {
+                            rating = if rating == star { 0 } else { star };
+                            ctx.data_mut(|d| d.insert_temp(rating_key, rating));
+                        }
+                    }
+                    if rating > 0 {
+                        ui.label(egui::RichText::new(format!("{rating}/5")).size(11.5).color(fg2));
+                    }
+                });
+            });
+        return full_rect;
+    }
+
     let panel_rect = panel_rect_with_anim(base_rect, anim, tk);
 
     egui::Area::new(Id::new("cinema_panel_next_ep"))

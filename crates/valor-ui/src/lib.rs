@@ -13,6 +13,7 @@ mod exclusion_picker;
 mod pc_selection;
 pub mod media_pages;
 pub mod media_stats;
+pub mod netflix_library;
 pub mod music_eq;
 pub mod playback_dialog;
 mod page_style;

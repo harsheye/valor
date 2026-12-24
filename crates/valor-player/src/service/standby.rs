@@ -178,8 +178,16 @@ impl PlayerCore {
             &core.preferred_audio_device,
         );
         let _ = mpv.set_property("sub-auto", "no");
-        if !core.subtitles_enabled || core.preferred_sub_lang.eq_ignore_ascii_case("off") {
+        if core.user_subs_off
+            || !core.subtitles_enabled
+            || core.preferred_sub_lang.eq_ignore_ascii_case("off")
+        {
             let _ = mpv.set_property("sid", "no");
+        } else if let Some(sid) = core.user_sub_track_id {
+            let _ = mpv.set_property("sid", sid);
+        }
+        if let Some(aid) = core.user_audio_track_id {
+            let _ = mpv.set_property("aid", aid);
         }
         // Divide the existing ZIP packet allocation while both demuxers live.
         let reserve = packet_reserve(ahead);
@@ -231,6 +239,23 @@ impl PlayerCore {
             }
             if let Ok(mute) = old.get_property::<bool>("mute") {
                 let _ = mpv.set_property("mute", mute);
+            }
+            // Carry the user's selected audio & subtitle tracks across episode transitions.
+            if let Some(aid) = self
+                .user_audio_track_id
+                .or_else(|| old.get_property::<i64>("aid").ok())
+            {
+                let _ = mpv.set_property("aid", aid);
+                self.user_audio_track_id = Some(aid);
+            }
+            if self.user_subs_off || !self.subtitles_enabled {
+                let _ = mpv.set_property("sid", "no");
+            } else if let Some(sid) = self
+                .user_sub_track_id
+                .or_else(|| old.get_property::<i64>("sid").ok())
+            {
+                let _ = mpv.set_property("sid", sid);
+                self.user_sub_track_id = Some(sid);
             }
             let _ = old.set_property("pause", true);
         }

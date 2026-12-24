@@ -8,22 +8,29 @@ use std::{
 use tokio::runtime::Runtime;
 
 pub(super) fn client() -> Result<reqwest::Client> {
-    // Match the archive probe's WebPKI roots and explicit provider even in
-    // builds that link multiple rustls providers.
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|_| RANGE)?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|_| RANGE)
+    static CLIENT: OnceLock<Result<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            // Reuse one pooled TLS client across probes and archive reads to avoid
+            // repeated root-store builds and redundant TLS handshakes.
+            let roots = rustls::RootCertStore::from_iter(
+                webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+            );
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| RANGE)?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            reqwest::Client::builder()
+                .tls_backend_preconfigured(tls)
+                .connect_timeout(Duration::from_secs(6))
+                .read_timeout(Duration::from_secs(15))
+                .build()
+                .map_err(|_| RANGE)
+        })
+        .clone()
 }
 
 fn runtime() -> Result<&'static Runtime> {

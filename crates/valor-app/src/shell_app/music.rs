@@ -1326,6 +1326,29 @@ impl Music {
             self.queue = songs.clone();
             self.load(0);
         }
+        let clip_bounds = bounds;
+        let (slide_dx, slide_op) = if netflix {
+            let s = valor_ui::netflix_library::tab_slide_transition(
+                ui,
+                egui::Id::unique("valor_music_tab_slide"),
+                state.music_tab as i32,
+                state.settings_reduce_motion,
+            );
+            (s.incoming.dx, s.incoming.opacity)
+        } else {
+            (0.0, 1.0)
+        };
+        let mut body_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(("music_tab_body", state.music_tab, state.music_inside_list))
+                .max_rect(clip_bounds.translate(vec2(slide_dx, 0.0))),
+        );
+        body_ui.set_clip_rect(clip_bounds);
+        if slide_op < 0.999 {
+            body_ui.set_opacity(slide_op);
+        }
+        let ui = &mut body_ui;
+        let mut bounds = clip_bounds.translate(vec2(slide_dx, 0.0));
         if playlists {
             self.playlist_browser(ui, icons, bounds, t, panel, accent, state);
             return;

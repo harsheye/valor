@@ -638,19 +638,75 @@ impl<'a> ShellRenderer<'a> {
             }
             let slot = ui.painter().rect_filled(body_rect,0,self.tokens.window_bg);
             ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("showcase_bg"),(slot,body_rect)));
+            let hero_slot = ui.painter().add(egui::Shape::Noop);
+            ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("movie_hero_bg"),(hero_slot,body_rect)));
         }
+        let movie = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new("library_movie")));
+        let detail = (movie, state.selected_series.clone(),
+            state.selected_series_season, state.selected_folder.clone(), state.selected_playlist_id.clone());
+        let pc = state.selected_folder.is_some()
+            || (state.selected_nav == NavItem::Library
+                && state.library_subview == crate::shell_state::LibrarySubView::Folders);
+        let netflix_lib_browse = is_netflix_theme
+            && state.selected_nav == NavItem::Library
+            && !pc
+            && detail.0.is_none()
+            && detail.1.is_none();
         let music_page = state.selected_nav == NavItem::Music && state.selected_folder.is_none();
-        if music_page {
-            let bg = if is_netflix_theme {Color32::from_rgb(15,15,17)} else {self.tokens.content_surface};
-            ui.painter().rect_filled(body_rect,0,bg);
-            if is_netflix_theme {
+        let network_page = is_netflix_theme
+            && state.selected_nav == NavItem::Servers
+            && state.selected_folder.is_none();
+        let this_pc_page = is_netflix_theme && pc;
+        let netflix_ambient_glow = if is_netflix_theme {
+            if music_page {
+                Some(Color32::from_rgb(98, 22, 36)) // Rich Crimson (Music)
+            } else if netflix_lib_browse {
+                Some(Color32::from_rgb(52, 30, 108)) // Rich Indigo-Violet (Library)
+            } else if network_page {
+                Some(Color32::from_rgb(16, 76, 94)) // Rich Ocean Teal (Network)
+            } else if this_pc_page {
+                Some(Color32::from_rgb(18, 80, 56)) // Rich Emerald (This PC)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if music_page || netflix_ambient_glow.is_some() {
+            let bg = if is_netflix_theme {
+                Color32::from_rgb(12, 12, 15)
+            } else {
+                self.tokens.content_surface
+            };
+            ui.painter().rect_filled(body_rect, 0, bg);
+            if let Some(glow) = netflix_ambient_glow {
                 let mut mesh = egui::Mesh::default();
-                for (point,color) in [(body_rect.left_top(),Color32::from_rgb(63,18,26)),
-                    (body_rect.right_top(),bg),(body_rect.right_bottom(),bg),(body_rect.left_bottom(),bg)] {
-                    mesh.colored_vertex(point,color);
+                let cols = 8u32;
+                let rows = 5u32;
+                for y in 0..=rows {
+                    for x in 0..=cols {
+                        let u = x as f32 / cols as f32;
+                        let v = y as f32 / rows as f32;
+                        // Full-bleed smooth radial-diagonal wash spanning behind sidebar and top bar.
+                        let d_tl = (u * 0.78).powi(2) + (v * 0.88).powi(2);
+                        let t = (1.0 - d_tl.sqrt()).max(0.0).powf(1.35);
+                        let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
+                        let c = Color32::from_rgb(
+                            mix(bg.r(), glow.r()),
+                            mix(bg.g(), glow.g()),
+                            mix(bg.b(), glow.b()),
+                        );
+                        mesh.colored_vertex(
+                            body_rect.min + vec2(u * body_rect.width(), v * body_rect.height()),
+                            c,
+                        );
+                        if x > 0 && y > 0 {
+                            let n = y * (cols + 1) + x;
+                            mesh.add_triangle(n - (cols + 2), n - (cols + 1), n);
+                            mesh.add_triangle(n - (cols + 2), n, n - 1);
+                        }
+                    }
                 }
-                mesh.add_triangle(0,1,2);
-                mesh.add_triangle(0,2,3);
                 ui.painter().add(mesh);
             }
         } else if !is_netflix_theme {
@@ -678,8 +734,7 @@ impl<'a> ShellRenderer<'a> {
                 vec2(nav_w, body_rect.height()),
             );
             if is_netflix_theme && state.selected_folder.is_none()
-                && (matches!(state.selected_nav, NavItem::History | NavItem::Servers | NavItem::Scans)
-                    || (state.selected_nav == NavItem::Library && state.library_subview == crate::shell_state::LibrarySubView::Favourites)) {
+                && matches!(state.selected_nav, NavItem::History | NavItem::Scans) {
                 crate::history::netflix::paint_background(ui, body_rect);
             }
             let nav_action = if is_netflix_theme {
@@ -695,16 +750,24 @@ impl<'a> ShellRenderer<'a> {
                 Pos2::new(available_rect.max.x, body_bottom),
             )
         };
-        let content_rect = if state.selected_folder.is_none()
-            && matches!(state.selected_nav, NavItem::History | NavItem::Servers | NavItem::Scans | NavItem::Music) {
-            let width = if state.selected_nav == NavItem::Music {1440.} else {1280.};
+        let content_rect = if netflix_lib_browse || (state.selected_folder.is_none()
+            && matches!(state.selected_nav, NavItem::History | NavItem::Servers | NavItem::Scans | NavItem::Music)) {
+            let width = if state.selected_nav == NavItem::Music || netflix_lib_browse {1440.} else {1280.};
             Rect::from_center_size(content_rect.center(),vec2(content_rect.width().min(width),content_rect.height()))
         } else { content_rect };
-        let movie = ui.ctx().data(|d| d.get_temp::<String>(egui::Id::new("library_movie")));
-        let detail = (movie, state.selected_series.clone(),
-            state.selected_series_season, state.selected_folder.clone(), state.selected_playlist_id.clone());
-        let page = (state.selected_nav, state.library_subview, detail, state.library_tab,
-            state.music_tab, state.music_inside_list, state.music_grid, state.network_folder.clone(), state.library_view);
+        let netflix_music = is_netflix_theme && music_page;
+        let netflix_network = is_netflix_theme && network_page;
+        let page = (
+            state.selected_nav,
+            if netflix_lib_browse { None } else { Some(state.library_subview) },
+            detail,
+            if netflix_lib_browse { None } else { Some(state.library_tab) },
+            if netflix_music { None } else { Some(state.music_tab) },
+            if netflix_music { None } else { Some(state.music_inside_list) },
+            if netflix_music { None } else { Some(state.music_grid) },
+            if netflix_network { None } else { Some(state.network_folder.clone()) },
+            state.library_view,
+        );
         let (page_opacity, offset) = crate::ui_helpers::arke_cue_transition(
             ui, egui::Id::new("shell_navigation_transition"), page, state.settings_reduce_motion);
         let (page_opacity, offset) = if is_netflix_theme {
@@ -719,7 +782,6 @@ impl<'a> ShellRenderer<'a> {
         content_ui.set_opacity(page_opacity);
         crate::motion::page(ui.ctx(), page_opacity, state.settings_reduce_motion);
         let original_view=state.library_view;
-        let pc=state.selected_folder.is_some() || (state.selected_nav==NavItem::Library && state.library_subview==crate::shell_state::LibrarySubView::Folders);
         if is_netflix_theme && !pc {state.library_view=crate::view_models::ViewMode::Grid;}
         let scanning = items.is_empty() && state.scan_status.values().any(|s| s.starts_with("Scanning"));
         let content_action = if scanning && matches!(state.selected_nav, NavItem::Home | NavItem::Library) && !pc {
