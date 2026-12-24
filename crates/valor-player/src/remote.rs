@@ -45,8 +45,8 @@ impl Remote {
         let wait = pause_wait_for_stalls(self.stalls, remaining);
         // Allow a quick start after a ZIP seek. Keep the longer recovery
         // threshold once the connection has actually stalled.
-        if self.stalls == 0 && self.zip_buffer.is_some_and(|(_, seconds)| seconds == 2) {
-            return 0.5;
+        if self.stalls == 0 && self.zip_buffer.is_some() {
+            return 0.2;
         }
         // A marker can shrink the read window while mpv is already stalled.
         self.zip_buffer.map_or(wait, |(_, seconds)| wait.min(seconds as f64 - 0.5))

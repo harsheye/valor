@@ -3,6 +3,47 @@ use super::*;
 use valor_player::remote_zip::{self, Source, Stream};
 type Outcome = Result<Source, &'static str>;
 const LINK_STATS_KV: &str = "link_stats_v1";
+const ZIP_ARCHIVE_CACHE_KV: &str = "network_zip_archive_cache_v1";
+
+fn save_zip_collection(
+    db: &valor_core::db::Database,
+    retention_minutes: i32,
+    input: &str,
+    col: &remote_zip::Collection,
+) {
+    if retention_minutes <= 0 {
+        return;
+    }
+    let mut map: HashMap<String, remote_zip::CachedCollection> = db
+        .get_kv(ZIP_ARCHIVE_CACHE_KV)
+        .ok()
+        .flatten()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let now = chrono::Utc::now().timestamp();
+    map.retain(|_, v| remote_zip::is_cached_fresh(v, retention_minutes, now));
+    map.insert(input.to_owned(), col.to_cached(now));
+    if let Ok(json) = serde_json::to_string(&map) {
+        let _ = db.set_kv(ZIP_ARCHIVE_CACHE_KV, &json);
+    }
+}
+
+fn load_zip_collection(
+    db: &valor_core::db::Database,
+    retention_minutes: i32,
+    input: &str,
+) -> Option<remote_zip::Collection> {
+    if retention_minutes <= 0 {
+        return None;
+    }
+    let json = db.get_kv(ZIP_ARCHIVE_CACHE_KV).ok().flatten()?;
+    let map: HashMap<String, remote_zip::CachedCollection> = serde_json::from_str(&json).ok()?;
+    let cached = map.get(input)?;
+    if !remote_zip::is_cached_fresh(cached, retention_minutes, chrono::Utc::now().timestamp()) {
+        return None;
+    }
+    remote_zip::Collection::from_cached(cached.clone()).ok()
+}
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct SavedLinkStat {
@@ -394,6 +435,44 @@ impl ValorShellApp {
             }
         }
         if let Some(input) = self.network.saved.get(&target).cloned() {
+            // Fast restart path: if a fresh cached ZIP index exists (within
+            // retention_minutes), spawn the local proxy immediately against the
+            // warm playback-v1 disk cache and verify the link in the background.
+            let mins = self.state.settings.network_cache.retention_minutes;
+            if let Some(col) = load_zip_collection(&self.db, mins, input.as_str()) {
+                let mut matches = col.entries.iter().enumerate().filter(|(_, e)| {
+                    e.supported
+                        && (item(&e.name, e.size, String::new()).fingerprint == target
+                            || proxy_name(&e.name) == basename)
+                });
+                if let Some((idx, _)) = matches.next().filter(|_| matches.next().is_none()) {
+                    let cache = self.state.settings.network_cache;
+                    self.network.entries = col.entries.clone();
+                    if let Ok(remote_zip::Source::Play(stream)) = col.select_with_cache(idx, cache) {
+                        let paths: Vec<PathBuf> = stream.urls.iter().map(PathBuf::from).collect();
+                        let start_index = stream.index;
+                        self.network.stream = Some(stream);
+                        self.network.stream_idle_since = None;
+                        self.player_error = None;
+                        self.playback_started_at = chrono::Utc::now();
+                        self.begin_opening(display_title);
+                        let _ = self.player.send(PlayerCommand::Open {
+                            paths,
+                            start_index,
+                            start_position_secs: seconds,
+                            origin: valor_player::OpenOrigin::default(),
+                            server_started: false,
+                        });
+                        let (tx, rx) = mpsc::channel();
+                        let link = input.as_ref().clone();
+                        self.network.bg_check = Some((target, input, rx));
+                        std::thread::spawn(move || {
+                            let _ = tx.send(remote_zip::detect(link));
+                        });
+                        return true;
+                    }
+                }
+            }
             // Reopen the saved link in the background while showing the normal
             // playback opening state — only show a dialog if validation fails.
             self.network.resume = Some((target, seconds));
@@ -1141,6 +1220,12 @@ impl ValorShellApp {
         {
             let target = &net.resume.as_ref().unwrap().0;
             if let Some(Ok(Source::List(a))) = net.result.take() {
+                save_zip_collection(
+                    &self.db,
+                    self.state.settings.network_cache.retention_minutes,
+                    &net.input,
+                    &a,
+                );
                 let mut matches = a.entries.iter().enumerate().filter(|(_, e)| {
                     e.supported
                         && (item(&e.name, e.size, String::new()).fingerprint == *target
@@ -1391,6 +1476,12 @@ impl ValorShellApp {
             net.result = None;
         } else if let Some(i) = pick {
             if let Some(Ok(Source::List(a))) = net.result.take() {
+                save_zip_collection(
+                    &self.db,
+                    self.state.settings.network_cache.retention_minutes,
+                    &net.input,
+                    &a,
+                );
                 net.entries = a.entries.clone();
                 net.opening = true;
                 let cache = self.state.settings.network_cache;

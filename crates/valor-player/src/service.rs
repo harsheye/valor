@@ -2279,22 +2279,26 @@ impl PlayerCore {
                         }
                     }
                     let duration = self.snapshot.read().duration_secs;
+                    let zip_stream = self.remote.zip_buffer.is_some();
                     let cached_resume = self.pending_seek_secs > 0.0
-                        && self.remote.disk.as_ref().is_some_and(|cache| {
-                            cache.cached_span_at(duration, self.pending_seek_secs).is_some()
-                        });
+                        && (zip_stream
+                            || self.remote.disk.as_ref().is_some_and(|cache| {
+                                cache.cached_span_at(duration, self.pending_seek_secs).is_some()
+                            }));
                     let seek_blocked = self.active_path.as_deref().is_some_and(is_remote_stream_path)
                         && !self.server_started_stream
+                        && !zip_stream
                         && !cached_resume
                         && !self.mpv.as_ref().is_some_and(supports_random_seek);
                     // Sequential sources expose their packet window after FileLoaded.
                     // Keep the checkpoint until the target becomes seekable, unless
-                    // the disk cache already holds the resume position.
+                    // the disk cache or local ZIP proxy already holds the resume position.
                     if (!seek_blocked || cached_resume) && self.pending_seek_secs > 0.0 {
                         let target = self.pending_seek_secs;
+                        let seek_mode = if zip_stream { "absolute+keyframes" } else { "absolute+exact" };
                         if let Some(mpv) = self.mpv.as_mut() {
                             if mpv
-                                .command("seek", &[&target.to_string(), "absolute+exact"])
+                                .command("seek", &[&target.to_string(), seek_mode])
                                 .is_ok()
                             {
                                 *self.seek_guard.lock() =
@@ -2567,17 +2571,20 @@ impl PlayerCore {
                 }
                 if !skip_running && self.pending_seek_secs > 0. {
                     let target = self.pending_seek_secs;
+                    let zip_stream = self.remote.zip_buffer.is_some();
                     let disk_ready = self.remote.disk.as_ref().is_some_and(|cache| {
                         cache.cached_span_at(duration, target).is_some()
                     });
                     let snap = self.snapshot.read();
                     if snap.state == PlaybackState::Error { return; }
-                    let ready = disk_ready
+                    let ready = zip_stream
+                        || disk_ready
                         || (!snap.seek_blocked
                             && snap.buffered_seek.is_none_or(|(a, b)| (a..=b).contains(&target)));
                     let finite = snap.duration_secs > 0.;
                     drop(snap);
-                    let issued = ready && mpv.command("seek", &[&target.to_string(), "absolute+exact"]).is_ok();
+                    let seek_mode = if zip_stream { "absolute+keyframes" } else { "absolute+exact" };
+                    let issued = ready && mpv.command("seek", &[&target.to_string(), seek_mode]).is_ok();
                     if issued || self.load_started_at.elapsed().as_secs() >= 30 {
                         if let Some(cache) = &self.remote.disk {
                             cache.finish_resume();
@@ -4300,11 +4307,16 @@ fn configure_stream_buffer(mpv: &Mpv, config: NetworkCache, remote: &mut crate::
     let zip = url.starts_with("http://127.0.0.1:") && url.contains("/valor-zip/");
     configure_remote_buffer(mpv, config, config.disk_enabled && (zip || remote.disk.is_some()));
     remote.zip_buffer = zip.then(|| {
-        // Avoid filling the whole buffer before the first bookmark lookup.
+        // Avoid filling the whole buffer before the first bookmark lookup, and
+        // start playback as soon as buffered frames arrive.
+        let _ = mpv.set_property("cache-pause-initial", "no");
         configure_zip_buffer(mpv, config, 2);
-        let _ = mpv.set_property("cache-pause-wait", 0.5_f64);
+        let _ = mpv.set_property("cache-pause-wait", 0.2_f64);
         (config, 2)
     });
+    if !zip {
+        let _ = mpv.set_property("cache-pause-initial", "yes");
+    }
 }
 
 fn configure_remote_buffer(mpv: &Mpv, config: NetworkCache, disk: bool) {

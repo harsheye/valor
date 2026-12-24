@@ -42,7 +42,7 @@ pub struct Archive {
     tag: Option<String>,
     pub entries: Vec<Entry>,
 }
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     pub part: usize,
     pub name: String,
@@ -51,6 +51,27 @@ pub struct Entry {
     packed: u64,
     method: u16,
     pub supported: bool,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct CachedArchive {
+    pub url: String,
+    pub len: u64,
+    pub tag: Option<String>,
+    pub entries: Vec<Entry>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct CachedCollection {
+    pub archives: Vec<CachedArchive>,
+    pub entries: Vec<Entry>,
+    pub saved_at_epoch_secs: i64,
+}
+
+pub fn is_cached_fresh(cached: &CachedCollection, retention_minutes: i32, now_epoch_secs: i64) -> bool {
+    retention_minutes > 0
+        && now_epoch_secs >= cached.saved_at_epoch_secs
+        && (now_epoch_secs - cached.saved_at_epoch_secs) < i64::from(retention_minutes) * 60
 }
 // Some ZIP writers align the end of the file with zero padding. Only allow
 // a short zero suffix after the complete comment, never arbitrary trailing data.
@@ -936,6 +957,15 @@ impl Stream {
         });
     }
 
+    /// Pause speculative prefetching while keeping in-flight reads and warm
+    /// RAM/disk pages intact across short visits to the Library.
+    pub fn pause_prefetch(&self) {
+        if let Some(current) = self.playlist.current.try_lock() {
+            *current.1.prefetch.window.lock() = None;
+            prefetch::Next::cancel(&mut current.1.prefetch.next.lock());
+        }
+    }
+
     pub fn stop_prefetch(&self) {
         if let Some(current) = self.playlist.current.try_lock() {
             *current.1.prefetch.window.lock() = None;
@@ -1105,6 +1135,44 @@ impl Playlist {
 }
 
 impl Collection {
+    pub fn to_cached(&self, saved_at_epoch_secs: i64) -> CachedCollection {
+        CachedCollection {
+            archives: self
+                .archives
+                .iter()
+                .map(|a| CachedArchive {
+                    url: a.url.clone(),
+                    len: a.len,
+                    tag: a.tag.clone(),
+                    entries: a.entries.clone(),
+                })
+                .collect(),
+            entries: self.entries.clone(),
+            saved_at_epoch_secs,
+        }
+    }
+
+    pub fn from_cached(cached: CachedCollection) -> Result<Self> {
+        let agent = origin::client()?;
+        let archives = cached
+            .archives
+            .into_iter()
+            .map(|a| {
+                Arc::new(Archive {
+                    agent: agent.clone(),
+                    url: a.url,
+                    len: a.len,
+                    tag: a.tag,
+                    entries: a.entries,
+                })
+            })
+            .collect();
+        Ok(Self {
+            archives,
+            entries: cached.entries,
+        })
+    }
+
     pub fn select(self, index: usize) -> Result<Source> {
         self.select_with_cache(index, NetworkCache::default())
     }

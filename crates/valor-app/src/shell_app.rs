@@ -1411,6 +1411,10 @@ impl ValorShellApp {
     }
 
     fn leave_video(&mut self, ctx: &egui::Context, snapshot: &valor_player::PlayerSnapshot) {
+        let waiting = matches!(
+            snapshot.state,
+            PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking | PlaybackState::Error
+        );
         if self.state.settings.network_cache.retention_minutes == 0 {
             self.network.stream = None;
             self.network.refresh_availability(&mut self.state);
@@ -1419,14 +1423,10 @@ impl ValorShellApp {
             // Keep the local ZIP proxy and its in-RAM pages warm across Library
             // visits until `network_cache.retention_minutes` expires or another stream opens.
             if let Some(stream) = &self.network.stream {
-                stream.stop_prefetch();
+                stream.pause_prefetch();
             }
             self.network.stream_idle_since = Some(std::time::Instant::now());
         }
-        let waiting = matches!(
-            snapshot.state,
-            PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking | PlaybackState::Error
-        );
         self.opening_media = None;
         self.pending_leave_confirm = None;
         self.opening_token = self.opening_token.wrapping_add(1);
