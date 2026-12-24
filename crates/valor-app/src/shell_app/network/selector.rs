@@ -889,9 +889,14 @@ fn paint_row(
     let watched = supported && progress.is_some_and(|p| p.completed);
     let resume = progress.filter(|p| supported && !watched && p.position_secs > 0.);
     let compact = rect.width() < 390.;
+    let green = Color32::from_rgb(48, 209, 88);
     let status = if let Some(p) = resume {
         let secs = p.position_secs as u64;
-        format!("Resume at {}:{:02}", secs / 60, secs % 60)
+        if compact {
+            format!("{}:{:02}", secs / 60, secs % 60)
+        } else {
+            format!("Resume at {}:{:02}", secs / 60, secs % 60)
+        }
     } else if watched {
         "Watched".to_owned()
     } else {
@@ -900,7 +905,13 @@ fn paint_row(
     let paint = ui.painter_at(rect);
     let gray = Color32::from_gray;
     let white = Color32::WHITE;
-    let bg = if active {
+    let bg = if watched {
+        if active {
+            Color32::from_rgb(28, 64, 42)
+        } else {
+            Color32::from_rgb(20, 46, 30)
+        }
+    } else if active {
         gray(55)
     } else if resume.is_some() {
         Color32::from_rgb(48, 32, 35)
@@ -915,7 +926,9 @@ fn paint_row(
         10,
         Stroke::new(
             1.,
-            if active {
+            if watched {
+                green.gamma_multiply(if active { 0.78 } else { 0.48 })
+            } else if active {
                 if response.has_focus() { ROSE } else { gray(92) }
             } else if resume.is_some() {
                 Color32::from_rgba_unmultiplied(229, 9, 20, 110)
@@ -930,7 +943,13 @@ fn paint_row(
     paint.circle_filled(
         center,
         17.,
-        if highlight { stream_ui::RED } else { gray(51) },
+        if watched {
+            if active { Color32::from_rgb(64, 224, 102) } else { green }
+        } else if highlight {
+            stream_ui::RED
+        } else {
+            gray(51)
+        },
     );
     if supported {
         paint.add(egui::Shape::convex_polygon(
@@ -939,7 +958,7 @@ fn paint_row(
                 center + vec2(-3.5, 6.),
                 center + vec2(6., 0.),
             ],
-            white,
+            if watched { Color32::from_rgb(10, 26, 15) } else { white },
             Stroke::NONE,
         ));
     } else {
@@ -949,52 +968,39 @@ fn paint_row(
         );
     }
     let mut width = rect.width() - 72.;
-    let ink = if watched {
-        Color32::from_rgb(145, 215, 182)
-    } else {
-        ROSE
-    };
-    if !compact && !status.is_empty() {
-        if watched {
-            let dot = rect.right_center() - vec2(24., 0.);
-            paint.circle_filled(dot, 10., Color32::from_rgb(48, 209, 88));
-            let s = Stroke::new(1.8, Color32::from_rgb(10, 24, 14));
-            paint.line_segment([dot + vec2(-4.2, 0.2), dot + vec2(-1.2, 3.2)], s);
-            paint.line_segment([dot + vec2(-1.2, 3.2), dot + vec2(4.5, -3.2)], s);
-            let bounds = paint.text(
-                dot - vec2(16., 0.),
-                Align2::RIGHT_CENTER,
-                &status,
-                FontId::proportional(12.),
-                Color32::from_rgb(145, 215, 182),
-            );
-            width -= bounds.width() + 44.;
-        } else {
-            let font = FontId::proportional(11.5);
-            let galley = paint.layout_no_wrap(status.clone(), font, Color32::from_rgb(255, 130, 136));
-            let pill_w = galley.size().x + 20.;
-            let pill = Rect::from_min_size(
-                egui::pos2(rect.right() - 14. - pill_w, rect.center().y - 12.),
-                vec2(pill_w, 24.),
-            );
-            paint.rect_filled(pill, 12, Color32::from_rgba_unmultiplied(229, 9, 20, 48));
-            paint.rect_stroke(
-                pill,
-                12,
-                Stroke::new(1., Color32::from_rgba_unmultiplied(229, 9, 20, 110)),
-                egui::StrokeKind::Inside,
-            );
-            paint.galley(
-                egui::pos2(pill.left() + 10., pill.center().y - galley.size().y * 0.5),
-                galley,
-                Color32::from_rgb(255, 130, 136),
-            );
-            width -= pill_w + 18.;
-        }
+    if watched {
+        let dot = rect.right_center() - vec2(20., 0.);
+        paint.circle_filled(dot, 9., green.gamma_multiply(0.24));
+        let s = Stroke::new(1.7, Color32::from_rgb(138, 240, 166));
+        paint.line_segment([dot + vec2(-3.8, 0.2), dot + vec2(-1.0, 2.9)], s);
+        paint.line_segment([dot + vec2(-1.0, 2.9), dot + vec2(4.0, -2.9)], s);
+        width -= 30.;
+    } else if resume.is_some() {
+        let font = FontId::proportional(if compact { 11. } else { 11.5 });
+        let galley = paint.layout_no_wrap(status.clone(), font, Color32::from_rgb(255, 130, 136));
+        let pad_x = if compact { 8. } else { 10. };
+        let pill_w = galley.size().x + pad_x * 2.;
+        let pill = Rect::from_min_size(
+            egui::pos2(rect.right() - 10. - pill_w, rect.center().y - 11.),
+            vec2(pill_w, 22.),
+        );
+        paint.rect_filled(pill, 11, Color32::from_rgba_unmultiplied(229, 9, 20, 48));
+        paint.rect_stroke(
+            pill,
+            11,
+            Stroke::new(1., Color32::from_rgba_unmultiplied(229, 9, 20, 110)),
+            egui::StrokeKind::Inside,
+        );
+        paint.galley(
+            egui::pos2(pill.left() + pad_x, pill.center().y - galley.size().y * 0.5),
+            galley,
+            Color32::from_rgb(255, 130, 136),
+        );
+        width -= pill_w + 14.;
     }
     let line = |offset, text: &str, size, color| {
         let font = FontId::proportional(size);
-        let text = truncate_text_exact(&paint, text, font.clone(), width);
+        let text = truncate_text_exact(&paint, text, font.clone(), width.max(24.));
         paint.text(
             rect.left_center() + vec2(56., offset),
             Align2::LEFT_CENTER,
@@ -1004,11 +1010,7 @@ fn paint_row(
         );
     };
     line(
-        if compact && !status.is_empty() {
-            -18.
-        } else {
-            -10.
-        },
+        -9.,
         label,
         if compact { 14. } else { 16. },
         if supported { white } else { gray(165) },
@@ -1018,15 +1020,15 @@ fn paint_row(
     } else {
         "Unsupported compression or encryption"
     };
-    if compact && !status.is_empty() {
-        line(0., detail, 12., stream_ui::SECONDARY);
-        line(16., &status, 12., ink);
-    } else {
-        line(10., detail, 12., stream_ui::SECONDARY);
-    }
+    line(
+        9.,
+        detail,
+        11.5,
+        if watched { Color32::from_rgb(164, 220, 180) } else { stream_ui::SECONDARY },
+    );
     if let Some(p) = resume.filter(|p| p.duration_secs > 0.) {
         let start = rect.left_bottom() + vec2(56., -5.);
-        let track = Rect::from_min_size(start, vec2(rect.width() - 72., 2.));
+        let track = Rect::from_min_size(start, vec2(rect.width() - 68., 2.));
         paint.rect_filled(track, 1, gray(78));
         let fraction = (p.position_secs / p.duration_secs).clamp(0., 1.) as f32;
         paint.rect_filled(

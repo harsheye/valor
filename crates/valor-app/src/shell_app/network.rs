@@ -186,10 +186,14 @@ impl Network {
     pub(super) fn refresh_availability(&self, state: &mut valor_ui::shell_state::ShellState) {
         let live: std::collections::HashSet<_> = self.stream.iter()
             .flat_map(|stream| stream.urls.iter().map(String::as_str)).collect();
+        let live_names: std::collections::HashSet<_> = live.iter()
+            .filter_map(|u| u.rsplit('/').next()).collect();
         let mut changed = false;
         for row in state.all_remote_items.iter_mut().filter(|r| r.server_kind == "network-zip") {
-            let missing = !live.contains(row.stream_url.as_str())
-                && !self.saved.get(&row.fingerprint).is_some_and(|link| !link.trim().is_empty());
+            let matches_live = live.contains(row.stream_url.as_str())
+                || row.file_name.as_deref().is_some_and(|n| live_names.contains(proxy_name(n).as_str()));
+            let has_saved = self.saved.get(&row.fingerprint).is_some_and(|link| !link.trim().is_empty());
+            let missing = !matches_live && !has_saved;
             changed |= row.source_unavailable != missing;
             row.source_unavailable = missing;
         }
@@ -331,7 +335,9 @@ impl ValorShellApp {
             self.state
                 .all_remote_items
                 .retain(|old| old.fingerprint != r.fingerprint);
-            net.saved.insert(r.fingerprint.clone(), input.clone());
+            if !input.is_empty() {
+                net.saved.insert(r.fingerprint.clone(), input.clone());
+            }
             persistent.push(r.fingerprint.clone());
             self.state.all_remote_items.push(r);
         }
@@ -356,10 +362,8 @@ impl ValorShellApp {
             .map(|x| x.1)
             .unwrap_or_default();
         for id in persistent {
-            if net.remember {
+            if net.remember && !net.input.trim().is_empty() {
                 remembered.insert(id, net.input.clone());
-            } else {
-                remembered.remove(&id);
             }
         }
         net.remembered = remembered.values().cloned().collect();
@@ -451,6 +455,8 @@ impl ValorShellApp {
                     if let Ok(remote_zip::Source::Play(stream)) = col.select_with_cache(idx, cache) {
                         let paths: Vec<PathBuf> = stream.urls.iter().map(PathBuf::from).collect();
                         let start_index = stream.index;
+                        self.network.input = input.as_ref().clone();
+                        self.network.remember = self.network.remembered.contains(input.as_str());
                         self.network.stream = Some(stream);
                         self.network.stream_idle_since = None;
                         self.register_archives();
@@ -1196,6 +1202,8 @@ impl ValorShellApp {
                         input.as_str(),
                         &a,
                     );
+                    self.network.input = input.as_ref().clone();
+                    self.network.remember = self.network.remembered.contains(input.as_str());
                     self.network.entries = a.entries;
                     self.register_archives();
                     self.state.bump_data_revision();
@@ -1205,9 +1213,12 @@ impl ValorShellApp {
                     // Saved link is still valid (or worker ended); keep playing uninterrupted.
                 }
                 Ok(Err(err)) => {
-                    // A stale probe must not interrupt playback or raise another modal.
+                    // Never wipe saved links or mark a live/warm series Unavailable
+                    // from a transient background probe error.
                     if self.network.saved.get(&target) == Some(&input) {
-                        self.network.reject_saved_link(&input, err, &mut self.state);
+                        if self.network.stream.is_none() {
+                            self.network.reject_saved_link(&input, err, &mut self.state);
+                        }
                         tracing::warn!("Background link validation failed for {target}: {err}");
                     }
                 }

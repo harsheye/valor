@@ -4165,11 +4165,14 @@ fn render_general_tab(
             );
             hairline(ui, tokens);
             let whats_new_id = Id::unique("settings_whats_new_open");
-            let mut whats_new_open = ui.ctx().data(|d| d.get_temp::<bool>(whats_new_id).unwrap_or(false));
-            let (wn_r, wn_resp) = ui.allocate_exact_size(vec2(w, 48.0), Sense::click());
+            let mut whats_new_open = ui
+                .ctx()
+                .data(|d| d.get_temp::<bool>(whats_new_id).unwrap_or(false));
+            let (wn_r, wn_resp) = ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
             if wn_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().rect_filled(wn_r, CornerRadius::same(8), tokens.hover_fill);
+                ui.painter()
+                    .rect_filled(wn_r, CornerRadius::same(8), tokens.hover_fill);
             }
             let wn_ir = Rect::from_center_size(
                 pos2(wn_r.left() + 10.0, wn_r.center().y),
@@ -4179,9 +4182,37 @@ fn render_general_tab(
             ui.painter().text(
                 pos2(wn_r.left() + 30.0, wn_r.center().y),
                 Align2::LEFT_CENTER,
-                format!("What's new in v{}", env!("CARGO_PKG_VERSION")),
+                "What's new in this version",
                 FontId::proportional(14.5),
                 tokens.text_primary,
+            );
+            let ver_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
+            let ver_font = FontId::proportional(11.0);
+            let ver_galley =
+                ui.painter()
+                    .layout_no_wrap(ver_tag.clone(), ver_font.clone(), Color32::from_rgb(255, 118, 126));
+            let pill_w = ver_galley.size().x + 14.0;
+            let pill_r = Rect::from_center_size(
+                pos2(wn_r.right() - 26.0 - pill_w * 0.5, wn_r.center().y),
+                vec2(pill_w, 20.0),
+            );
+            ui.painter().rect_filled(
+                pill_r,
+                CornerRadius::same(10),
+                Color32::from_rgba_unmultiplied(229, 9, 20, 38),
+            );
+            ui.painter().rect_stroke(
+                pill_r,
+                CornerRadius::same(10),
+                Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 9, 20, 95)),
+                StrokeKind::Inside,
+            );
+            ui.painter().text(
+                pill_r.center(),
+                Align2::CENTER_CENTER,
+                ver_tag,
+                ver_font,
+                Color32::from_rgb(255, 132, 138),
             );
             ui.painter().text(
                 pos2(wn_r.right() - 10.0, wn_r.center().y),
@@ -4196,44 +4227,301 @@ fn render_general_tab(
             }
             if whats_new_open {
                 let mut close_wn = false;
+                let modal_w = (ui.ctx().content_rect().width() - 64.0).clamp(300.0, 520.0);
+                let max_list_h = (ui.ctx().content_rect().height() - 240.0).clamp(180.0, 360.0);
                 let modal = egui::Modal::new(Id::unique("valor_whats_new_modal"))
-                    .backdrop_color(Color32::from_black_alpha(180))
+                    .backdrop_color(Color32::from_black_alpha(196))
                     .frame(
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(20, 20, 24))
-                            .corner_radius(14)
-                            .inner_margin(24)
-                            .stroke(Stroke::new(1.0, Color32::from_white_alpha(24))),
+                            .fill(Color32::from_rgb(16, 16, 20))
+                            .corner_radius(18)
+                            .inner_margin(egui::Margin::same(24))
+                            .stroke(Stroke::new(1.0, Color32::from_white_alpha(28)))
+                            .shadow(egui::Shadow {
+                                offset: [0, 22],
+                                blur: 52,
+                                spread: 2,
+                                color: Color32::from_black_alpha(180),
+                            }),
                     )
                     .show(ui.ctx(), |ui| {
-                        ui.set_width((ui.ctx().content_rect().width() - 80.0).clamp(280.0, 480.0));
+                        ui.set_width(modal_w);
+                        let (hdr_rect, _) = ui.allocate_exact_size(vec2(modal_w, 78.0), Sense::hover());
+                        let hp = ui.painter_at(hdr_rect.expand(24.0));
+                        // Soft ambient crimson glow behind the hero header.
+                        let glow_c = pos2(hdr_rect.left() + 64.0, hdr_rect.top() + 18.0);
+                        for (radius, alpha) in [(130.0, 10), (88.0, 16), (48.0, 22)] {
+                            hp.circle_filled(
+                                glow_c,
+                                radius,
+                                Color32::from_rgba_unmultiplied(229, 9, 20, alpha),
+                            );
+                        }
+                        // Eyebrow pill badge.
+                        let badge_text = format!("NEW IN v{}", env!("CARGO_PKG_VERSION"));
+                        let badge_font = FontId::proportional(10.5);
+                        let badge_galley = ui.painter().layout_no_wrap(
+                            badge_text.clone(),
+                            badge_font.clone(),
+                            Color32::from_rgb(255, 132, 138),
+                        );
+                        let bw = badge_galley.size().x + 26.0;
+                        let br = Rect::from_min_size(hdr_rect.min, vec2(bw, 22.0));
+                        ui.painter().rect_filled(
+                            br,
+                            CornerRadius::same(11),
+                            Color32::from_rgba_unmultiplied(229, 9, 20, 40),
+                        );
+                        ui.painter().rect_stroke(
+                            br,
+                            CornerRadius::same(11),
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 9, 20, 110)),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().circle_filled(
+                            pos2(br.left() + 10.0, br.center().y),
+                            3.0,
+                            Color32::from_rgb(255, 78, 88),
+                        );
+                        ui.painter().text(
+                            pos2(br.left() + 18.0, br.center().y),
+                            Align2::LEFT_CENTER,
+                            badge_text,
+                            badge_font,
+                            Color32::from_rgb(255, 148, 152),
+                        );
+                        // Circular close button top-right.
+                        let close_r = Rect::from_center_size(
+                            pos2(hdr_rect.right() - 14.0, hdr_rect.top() + 14.0),
+                            vec2(30.0, 30.0),
+                        );
+                        let close_resp = ui
+                            .interact(close_r, Id::unique("valor_wn_close_x"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Close (Esc)");
+                        ui.painter().circle_filled(
+                            close_r.center(),
+                            14.0,
+                            Color32::from_white_alpha(if close_resp.hovered() { 38 } else { 18 }),
+                        );
+                        let xs = Stroke::new(1.6, Color32::from_white_alpha(230));
+                        ui.painter().line_segment(
+                            [close_r.center() + vec2(-4.2, -4.2), close_r.center() + vec2(4.2, 4.2)],
+                            xs,
+                        );
+                        ui.painter().line_segment(
+                            [close_r.center() + vec2(4.2, -4.2), close_r.center() + vec2(-4.2, 4.2)],
+                            xs,
+                        );
+                        if close_resp.clicked() {
+                            close_wn = true;
+                        }
+                        // Title + subtitle.
+                        ui.painter().text(
+                            pos2(hdr_rect.left(), hdr_rect.top() + 42.0),
+                            Align2::LEFT_CENTER,
+                            "What's new in Valor",
+                            FontId::proportional(23.0),
+                            Color32::WHITE,
+                        );
+                        ui.painter().text(
+                            pos2(hdr_rect.left(), hdr_rect.top() + 67.0),
+                            Align2::LEFT_CENTER,
+                            "Cinematic redesign, faster streaming, and instant cache resume.",
+                            FontId::proportional(13.0),
+                            Color32::from_gray(172),
+                        );
+
+                        ui.add_space(12.0);
+                        let notes: [(&str, &str, &str, Color32, u8); 4] = [
+                            (
+                                "Automatic updates",
+                                "Background GitHub release checks with a live Settings toggle so you stay in control.",
+                                "NEW",
+                                Color32::from_rgb(48, 209, 88),
+                                0,
+                            ),
+                            (
+                                "Redesigned Netflix pages",
+                                "Underline tabs with gliding indicator, smooth side fades, ambient washes, and scrolling hero backdrops.",
+                                "REDESIGN",
+                                Color32::from_rgb(229, 9, 20),
+                                1,
+                            ),
+                            (
+                                "Compact ZIP Episode Picker",
+                                "Instant shimmer skeleton morph, borderless TMDB poster card, live search, and spelling suggestions.",
+                                "UPDATED",
+                                Color32::from_rgb(138, 92, 255),
+                                2,
+                            ),
+                            (
+                                "Faster streaming & 5-min cache",
+                                "Ramps up to 15 parallel connections, keeps warm pages across Library visits, and resumes after restart.",
+                                "FASTER",
+                                Color32::from_rgb(56, 189, 248),
+                                3,
+                            ),
+                        ];
+
+                        egui::ScrollArea::vertical()
+                            .id_salt("valor_whats_new_scroll")
+                            .max_height(max_list_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                for (idx, (title, desc, tag, accent, icon_kind)) in
+                                    notes.iter().enumerate()
+                                {
+                                    let card_w = ui.available_width();
+                                    let (cr, cresp) = ui.allocate_exact_size(
+                                        vec2(card_w, 72.0),
+                                        Sense::hover(),
+                                    );
+                                    let p = ui.painter();
+                                    let fill = if cresp.hovered() {
+                                        Color32::from_rgb(29, 29, 36)
+                                    } else {
+                                        Color32::from_rgb(23, 23, 29)
+                                    };
+                                    let stroke = if cresp.hovered() {
+                                        accent.gamma_multiply(0.55)
+                                    } else {
+                                        Color32::from_white_alpha(16)
+                                    };
+                                    p.rect_filled(cr, CornerRadius::same(12), fill);
+                                    p.rect_stroke(
+                                        cr,
+                                        CornerRadius::same(12),
+                                        Stroke::new(1.0, stroke),
+                                        StrokeKind::Inside,
+                                    );
+                                    // Accent icon square.
+                                    let icon_box = Rect::from_center_size(
+                                        pos2(cr.left() + 30.0, cr.center().y),
+                                        vec2(38.0, 38.0),
+                                    );
+                                    p.rect_filled(
+                                        icon_box,
+                                        CornerRadius::same(10),
+                                        accent.gamma_multiply(0.18),
+                                    );
+                                    p.rect_stroke(
+                                        icon_box,
+                                        CornerRadius::same(10),
+                                        Stroke::new(1.0, accent.gamma_multiply(0.38)),
+                                        StrokeKind::Inside,
+                                    );
+                                    let ic = icon_box.center();
+                                    let ist = Stroke::new(1.6, *accent);
+                                    match icon_kind {
+                                        0 => {
+                                            // Circular refresh arrow
+                                            p.circle_stroke(ic, 7.0, ist);
+                                            p.line_segment(
+                                                [ic + vec2(4.5, -5.8), ic + vec2(8.0, -5.5)],
+                                                ist,
+                                            );
+                                            p.line_segment(
+                                                [ic + vec2(7.0, -2.0), ic + vec2(8.0, -5.5)],
+                                                ist,
+                                            );
+                                        }
+                                        1 => {
+                                            // Layered cinema screen
+                                            let r = Rect::from_center_size(ic, vec2(15.0, 11.0));
+                                            p.rect_stroke(r, CornerRadius::same(2), ist, StrokeKind::Inside);
+                                            p.add(egui::Shape::convex_polygon(
+                                                vec![
+                                                    ic + vec2(-2.0, -3.0),
+                                                    ic + vec2(-2.0, 3.0),
+                                                    ic + vec2(3.2, 0.0),
+                                                ],
+                                                *accent,
+                                                Stroke::NONE,
+                                            ));
+                                        }
+                                        2 => {
+                                            // Compact episode picker grid
+                                            for (dx, dy) in [(-4.5, -4.5), (4.5, -4.5), (-4.5, 4.5), (4.5, 4.5)] {
+                                                p.rect_filled(
+                                                    Rect::from_center_size(ic + vec2(dx, dy), vec2(6.0, 6.0)),
+                                                    CornerRadius::same(2),
+                                                    *accent,
+                                                );
+                                            }
+                                        }
+                                        _ => {
+                                            // Lightning bolt for speed
+                                            p.line_segment([ic + vec2(1.5, -8.0), ic + vec2(-4.5, 1.0)], ist);
+                                            p.line_segment([ic + vec2(-4.5, 1.0), ic + vec2(1.5, 1.0)], ist);
+                                            p.line_segment([ic + vec2(1.5, 1.0), ic + vec2(-1.5, 8.0)], ist);
+                                        }
+                                    }
+                                    // Title + tag pill.
+                                    let tx = cr.left() + 62.0;
+                                    let title_bounds = p.text(
+                                        pos2(tx, cr.top() + 22.0),
+                                        Align2::LEFT_CENTER,
+                                        *title,
+                                        FontId::proportional(14.5),
+                                        Color32::WHITE,
+                                    );
+                                    let tf = FontId::proportional(9.5);
+                                    let tg = p.layout_no_wrap((*tag).to_owned(), tf.clone(), *accent);
+                                    let tw = tg.size().x + 12.0;
+                                    let tr = Rect::from_center_size(
+                                        pos2(title_bounds.right() + 8.0 + tw * 0.5, cr.top() + 22.0),
+                                        vec2(tw, 17.0),
+                                    );
+                                    if tr.right() <= cr.right() - 12.0 {
+                                        p.rect_filled(tr, CornerRadius::same(8), accent.gamma_multiply(0.16));
+                                        p.text(tr.center(), Align2::CENTER_CENTER, *tag, tf, *accent);
+                                    }
+                                    // Wrapped description.
+                                    let desc_w = (cr.right() - 14.0 - tx).max(120.0);
+                                    let desc_galley = p.layout(
+                                        (*desc).to_owned(),
+                                        FontId::proportional(12.0),
+                                        Color32::from_gray(172),
+                                        desc_w,
+                                    );
+                                    p.galley(
+                                        pos2(tx, cr.top() + 36.0),
+                                        desc_galley,
+                                        Color32::from_gray(172),
+                                    );
+                                    let _ = idx;
+                                }
+                            });
+
+                        ui.add_space(16.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(format!("What's new in Valor v{}", env!("CARGO_PKG_VERSION")))
-                                    .size(18.0)
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                RichText::new(format!("Valor v{} · GitHub Releases", env!("CARGO_PKG_VERSION")))
+                                    .size(11.5)
+                                    .color(Color32::from_gray(132)),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if outline_icon_button(ui, tokens, Some(icons), None, "Close", 72.0).clicked() {
+                                let got_it = egui::Button::new(
+                                    RichText::new("Got it")
+                                        .size(13.5)
+                                        .strong()
+                                        .color(Color32::WHITE),
+                                )
+                                .fill(Color32::from_rgb(229, 9, 20))
+                                .stroke(Stroke::NONE)
+                                .corner_radius(9)
+                                .min_size(vec2(92.0, 36.0));
+                                if ui
+                                    .add(got_it)
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
                                     close_wn = true;
                                 }
                             });
                         });
-                        ui.add_space(10.0);
-                        ui.separator();
-                        ui.add_space(10.0);
-                        let notes = [
-                            ("Automatic updates", "Background GitHub release checks with a toggle right under Settings → General → About Valor."),
-                            ("Redesigned Netflix pages", "Underline header tabs with smooth side fades, full-bleed ambient washes, and scrolling hero backdrops."),
-                            ("Compact ZIP Episode Picker", "Instant shimmer skeleton morph, borderless TMDB poster card, live search, and spelling suggestions."),
-                            ("Faster streaming & 5-min disk cache", "Up to 15 parallel prefetch connections, pause_prefetch across Library visits, and instant resume after restart."),
-                        ];
-                        for (title, desc) in notes {
-                            ui.label(RichText::new(title).size(14.0).strong().color(Color32::WHITE));
-                            ui.label(RichText::new(desc).size(12.5).color(tokens.text_secondary));
-                            ui.add_space(8.0);
-                        }
                     });
                 if close_wn || modal.should_close() {
                     ui.ctx().data_mut(|d| d.insert_temp(whats_new_id, false));

@@ -981,10 +981,16 @@ impl PlayerCore {
                     // Original/direct streams ignore `t` server-side, so the
                     // client must apply the resume seek after FileLoaded;
                     // transcoded sessions start at the offset themselves.
-                    let is_original = quality_token_of(&path.to_string_lossy())
+                    let path_str = path.to_string_lossy();
+                    let is_original = quality_token_of(&path_str)
                         .map(|q| q.eq_ignore_ascii_case("original"))
                         .unwrap_or(false);
-                    self.pending_seek_secs = if server_started && !is_original {
+                    let is_zip = path_str.starts_with("http://127.0.0.1:")
+                        && path_str.contains("/valor-zip/");
+                    // ZIP proxy streams pass `start=<secs>` directly to mpv so it jumps
+                    // straight to the resume cluster on open instead of loading 0:00 and
+                    // issuing a second seek behind the buffering spinner.
+                    self.pending_seek_secs = if (server_started && !is_original) || is_zip {
                         0.0
                     } else {
                         start_position_secs.max(0.0)
@@ -4389,6 +4395,11 @@ fn load_path(
     let _ = mpv.set_property("aid", "auto");
     let original = path.to_string_lossy();
     let source = remote.disk.as_ref().map_or(original.as_ref(), |cache| cache.url.as_str());
+    if remote.zip_buffer.is_some() && resume_secs > 0.0 {
+        let _ = mpv.set_property("start", format!("{resume_secs:.3}"));
+    } else {
+        let _ = mpv.set_property("start", "none");
+    }
     mpv.command("loadfile", &[source, "replace"])
         .map_err(|error| error.to_string())?;
     publish_item(mpv, snapshot, events, token, path, title, resume_secs, audio_device, PlaybackState::Loading);
