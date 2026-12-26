@@ -8,7 +8,10 @@ pub enum Choice {
 pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
     let s = raw.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|key| s.contains(key));
-    if has(&["val-115", "http 429"]) {
+    if has(&["val-116", "hotlink"]) {
+        ("VAL-116", "External playback blocked",
+         "The host restricts streaming in other apps. Open the file in your browser or use a link that allows direct playback.")
+    } else if has(&["val-115", "http 429"]) {
         ("VAL-115", "Streaming limit reached",
          "The host limited requests or transfers. Wait for the limit to reset before retrying.")
     } else if has(&["val-114"]) {
@@ -436,7 +439,7 @@ fn mpv_codes_have_actionable_messages() {
 #[test]
 fn browser_action_for_page_and_access_errors_in_both_layouts() {
     for cinema in [true, false] {
-        for code in ["VAL-114", "VAL-102"] {
+        for code in ["VAL-114", "VAL-102", "VAL-116"] {
             let ctx = Context::default();
             let mut labels = Vec::new();
             for _ in 0..3 {

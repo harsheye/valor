@@ -32,6 +32,7 @@ pub(crate) struct Remote {
     estimated_bytes: f64,
     last_rate_sample: Option<Instant>,
     pub disk: Option<crate::disk_cache::Session>,
+    pub direct_config: Option<valor_core::settings::NetworkCache>,
     pub zip_buffer: Option<(valor_core::settings::NetworkCache, u32)>,
     pub zip_disk_ahead: f64,
     stalls: u8,
@@ -63,6 +64,7 @@ impl Remote {
     }
 
     pub fn detach_disk(&mut self) {
+        self.direct_config = None;
         if let Some(cache) = self.disk.take() {
             if let Some(stats) = cache.transfer() {
                 self.previous_bytes += stats.bytes;
@@ -110,6 +112,8 @@ impl Remote {
         self.last_profile = None;
         self.zip_disk_ahead = 0.;
         self.buffer = 0.;
+        self.stalls = 0;
+        self.stalled = false;
         self.mark("seek");
         self.frame = self.trace.is_some();
     }
@@ -134,16 +138,18 @@ impl Remote {
         let buf = buffered.unwrap_or_default();
         let stalled = m.get_property::<bool>("paused-for-cache").unwrap_or(false);
         let disk_backed = !stalled && buf >= 1.0 && disk_ahead.max(self.zip_disk_ahead) >= 5.0;
+        let stalled_disk_ready = stalled && buf >= 2.0 && disk_ahead.max(self.zip_disk_ahead) >= 5.0;
         // A live stream may never expose a cache duration. Missing telemetry
         // alone must not suspend a background save indefinitely.
         self.starving = !disk_backed && (stalled || buffered.is_some_and(|seconds| {
             let speed = m.get_property::<f64>("speed").unwrap_or(1.).clamp(0.1, 4.);
             playback_pressure(self.starving, false, seconds / speed, remaining / speed)
         }));
-        // Only shorten recovery when actual contiguous packets are arriving
-        // faster than playback. Do not extrapolate from aggregate traffic.
-        let recovering = stalled && self.stalled && buf >= 2.0
-            && elapsed.is_some_and(|d| buf - self.buffer >= 1.5 * d.as_secs_f64());
+        // Shorten recovery when contiguous packets are arriving rapidly or when
+        // the disk cache already holds >= 5s ahead and >= 2s are decoded.
+        let recovering = stalled_disk_ready
+            || (stalled && self.stalled && buf >= 2.0
+                && elapsed.is_some_and(|d| buf - self.buffer >= 1.5 * d.as_secs_f64()));
         self.buffer = buf;
         if disk_backed {
             self.stalls = 0;
@@ -154,10 +160,11 @@ impl Remote {
             }
             return Some(false);
         }
-        if stalled && !self.stalled {
+        // Escalate stall recovery threshold after a stall completes so the first
+        // stall after open or seek uses the 2s threshold rather than jumping to 10s.
+        if self.stalled && !stalled {
             self.stalls = (self.stalls + 1).min(2);
-        }
-        if !stalled && buf > 15. {
+        } else if !stalled && buf > 15. {
             self.stalls = self.stalls.saturating_sub(1);
         }
         self.stalled = stalled;
@@ -429,4 +436,25 @@ fn download_pressure_has_separate_pause_and_resume_thresholds() {
     assert!(!playback_pressure(true, false, 7., 100.));
     assert!(!playback_pressure(true, false, 2., 2.));
     assert!(playback_pressure(false, true, 8., 100.));
+}
+
+#[test]
+fn seek_resets_stall_profile_and_first_stall_stays_two_seconds() {
+    let m = Mpv::with_initializer(|init| {
+        init.set_option("vo", "null")?;
+        init.set_option("ao", "null")?;
+        Ok(())
+    })
+    .unwrap();
+    let mut r = Remote {
+        stalls: 2,
+        stalled: true,
+        ..Remote::default()
+    };
+    r.seek();
+    assert_eq!(r.stalls, 0);
+    assert!(!r.stalled);
+    assert_eq!(r.pause_wait(120.0), 2.0);
+    r.sample_with_disk(&m, 120.0, 0.0);
+    assert_eq!(r.stalls, 0);
 }

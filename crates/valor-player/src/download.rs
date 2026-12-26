@@ -37,7 +37,9 @@ fn get(
         }
     }
     let response = req.call().map_err(|e| match e {
-        ureq::Error::StatusCode(401 | 403) => "Download access denied",
+        ureq::Error::StatusCode(401) => "Download access denied",
+        ureq::Error::StatusCode(403) if range.is_some() => RANGE,
+        ureq::Error::StatusCode(403) => "Download access denied",
         ureq::Error::StatusCode(429) => "Download rate limited. Try later.",
         ureq::Error::StatusCode(416 | 400 | 501 | 503) if range.is_some() => RANGE,
         _ => CONNECTION,
@@ -71,6 +73,18 @@ pub fn worker_budget(snapshot: &crate::PlayerSnapshot) -> usize {
     }
 }
 
+// Share the allowance across concurrent saves. Permits cover one bounded
+// range or a single sequential response and are released on every error path.
+static SAVING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct SavePermit;
+
+impl Drop for SavePermit {
+    fn drop(&mut self) {
+        SAVING.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct Sink<'a, F> {
     file: Mutex<(&'a mut File, u64)>,
     stop: &'a AtomicBool,
@@ -97,6 +111,18 @@ impl<F: Fn(u64, Option<u64>, usize) + Sync> Sink<'_, F> {
         }
     }
 
+    fn acquire(&self) -> Result<SavePermit> {
+        loop {
+            let limit = self.wait_for_budget()?;
+            if SAVING.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+                (used < limit).then_some(used + 1)
+            }).is_ok() {
+                return Ok(SavePermit);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
     fn copy(
         &self,
         mut response: Response<Body>,
@@ -109,7 +135,7 @@ impl<F: Fn(u64, Option<u64>, usize) + Sync> Sink<'_, F> {
         let mut buf = vec![0; 256 * 1024];
         let mut written = 0;
         loop {
-            self.wait_for_budget()?;
+            let active = workers.min(self.wait_for_budget()?);
             let n = reader.read(&mut buf).map_err(|_| INCOMPLETE)?;
             if n == 0 {
                 break;
@@ -123,7 +149,7 @@ impl<F: Fn(u64, Option<u64>, usize) + Sync> Sink<'_, F> {
             out.0.write_all(&buf[..n]).map_err(|_| WRITE)?;
             pos += n as u64;
             out.1 += n as u64;
-            (self.progress)(out.1, total, workers);
+            (self.progress)(out.1, total, active);
         }
         if written == 0 || length.is_some_and(|len| written != len) {
             return Err(INCOMPLETE);
@@ -167,7 +193,7 @@ pub fn save_with_playback(
         abort: AtomicBool::new(false),
         progress,
     };
-    sink.wait_for_budget()?;
+    let probe_permit = sink.acquire()?;
     let direct = direct_candidate(url);
     let probe = match get(&agent, url, Some((0, 0)), "") {
         Err(NOT_MEDIA) if direct.is_some() => {
@@ -205,6 +231,7 @@ pub fn save_with_playback(
     }
     let workers = (total - 1).div_ceil(1024 * 1024).clamp(1, sink.wait_for_budget()? as u64) as usize;
     sink.copy(probe, 0, Some(1), Some(total), workers)?;
+    drop(probe_permit);
     if total == 1 {
         return Ok(());
     }
@@ -214,7 +241,7 @@ pub fn save_with_playback(
     let wave = |start: u64, end: u64, workers: usize| {
         let span = (end - start).div_ceil(workers as u64);
         let part = |start, end| {
-            sink.wait_for_budget()?;
+            let _permit = sink.acquire()?;
             let r = get(&agent, &source, Some((start, end)), validator)?;
             if r.status() != 206
                 || header(&r, "content-range") != format!("bytes {start}-{end}/{total}")
@@ -279,7 +306,7 @@ pub fn save_with_playback(
         out.1 = 0;
         drop(out);
         sink.abort.store(false, Ordering::Relaxed);
-        sink.wait_for_budget()?;
+        let _permit = sink.acquire()?;
         return sink.single(get(&agent, &source, None, "")?);
     }
     result

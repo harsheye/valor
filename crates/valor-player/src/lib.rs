@@ -36,6 +36,15 @@ pub enum PlaybackState {
     Error,
 }
 
+/// Render feedback for a buffered skip or a prepared decoder handoff.
+/// Kept separate from the optimistic position reported to the timeline.
+#[derive(Debug, Clone, Copy)]
+pub enum VideoTransition {
+    Seeking(std::time::Instant),
+    AwaitingFrame(std::time::Instant),
+    Presented(std::time::Instant),
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PlayerSnapshot {
     pub token: u64,
@@ -127,9 +136,17 @@ pub struct PlayerSnapshot {
     pub next_retry_at_ms: u64,
     /// Keep the playhead at the requested destination while mpv seeks.
     pub seek_in_progress: bool,
+    #[serde(skip)]
+    pub video_transition: Option<VideoTransition>,
 }
 
 impl PlayerSnapshot {
+    /// Only demuxed packet timestamps can confirm a playable seek destination.
+    pub fn playable_landing(&self, target: f64) -> bool {
+        !self.remote_starving && !self.seek_blocked && self.seek_target(target) == target
+            && self.ram_ranges.iter().any(|&(a, b)| a <= target && b >= target + 1.)
+    }
+
     pub fn effective_seek_window(&self) -> Option<(f64, f64)> {
         if let Some(window) = self.buffered_seek {
             return Some(window);

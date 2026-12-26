@@ -3664,7 +3664,7 @@ mod tests {
             position_secs: 58.0,
             duration_secs: 1500.0,
             // Seed a buffered RAM range covering the intro window so network readiness passes.
-            ram_ranges: if zip { vec![(50.0, 90.0)] } else { Vec::new() },
+            ram_ranges: if zip { vec![(50.0, 150.0)] } else { Vec::new() },
             ..Default::default()
         };
         let mut ui_state = PlayerUiState {
@@ -3764,7 +3764,23 @@ mod tests {
         let mut commands = Vec::new();
         ui_state.zip_auto_skip(&unbuffered, &mut |cmd| commands.push(cmd));
         assert!(commands.is_empty(), "must not auto-skip before buffer exists");
-        assert!(ui_state.skipped_segment_ids.is_empty(), "intro must stay armed until buffered");
+        assert!(ui_state.skipped_segment_ids.is_empty(), "manual skip remains available");
+        let mut warm = unbuffered.clone();
+        warm.ram_ranges = vec![(0., 95.)];
+        ui_state.zip_auto_skip(&warm, &mut |cmd| commands.push(cmd));
+        assert!(commands.is_empty(), "no surprise skip after committing to the intro");
+        for ranges in [vec![(0., 10.)], vec![(0., 90.1)], vec![(0., 10.), (91., 110.)]] {
+            warm.token += 1;
+            warm.ram_ranges = ranges;
+            warm.disk_ranges = vec![(0., 180.)];
+            warm.buffered_seek = Some((0., 180.));
+            assert_eq!(ui_state.zip_auto_skip(&warm, &mut |cmd| commands.push(cmd)), None);
+            assert!(commands.is_empty());
+        }
+        warm.token += 1;
+        warm.ram_ranges = vec![(0., 10.), (88., 110.)];
+        ui_state.zip_auto_skip(&warm, &mut |cmd| commands.push(cmd));
+        assert!(matches!(commands.as_slice(), [PlayerCommand::Skip { seconds: 90., .. }]));
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
             ..Default::default()

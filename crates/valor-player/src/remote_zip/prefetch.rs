@@ -39,6 +39,29 @@ impl Window {
 }
 
 #[derive(Default)]
+pub(super) struct BatchSignal {
+    done: Mutex<bool>,
+    wake: parking_lot::Condvar,
+}
+
+impl BatchSignal {
+    pub fn mark_done(&self) {
+        let mut done = self.done.lock();
+        *done = true;
+        self.wake.notify_all();
+    }
+
+    pub fn wait(&self) {
+        let mut done = self.done.lock();
+        while !*done {
+            self.wake.wait(&mut done);
+        }
+    }
+}
+
+type PendingPages = BTreeMap<u64, (Page, Arc<Request>, Option<Arc<BatchSignal>>)>;
+
+#[derive(Default)]
 pub(super) struct Prefetch {
     pub epoch: AtomicU64,
     pub owner: std::sync::OnceLock<std::sync::Weak<Media>>,
@@ -48,9 +71,11 @@ pub(super) struct Prefetch {
     pub landing: Mutex<Option<u64>>,
     pub window: Mutex<Option<Window>>,
     pub streaming: std::sync::atomic::AtomicBool,
+    pub reader: AtomicU64,
+    pub pressure: std::sync::atomic::AtomicBool,
     pub anchor: Mutex<Option<(f64, u64)>>,
     pub offsets: Mutex<Vec<u64>>,
-    pub pending: Mutex<BTreeMap<u64, (Page, Arc<Request>)>>,
+    pub pending: Mutex<PendingPages>,
     state: Mutex<State>,
     pub next: Mutex<Option<Next>>,
 }
@@ -78,6 +103,8 @@ pub(super) struct Next {
 pub(super) struct State {
     // Page offsets currently being fetched by background workers.
     running: Vec<u64>,
+    // Exact count of active background jobs (single-page or coalesced batch).
+    running_workers: usize,
     // Current concurrency target; starts at 1 and only grows when throughput improves.
     workers: usize,
     // Timestamp of the last throughput measurement sample.
@@ -132,6 +159,12 @@ impl State {
         if self.probe_cooldown_until.is_some_and(|until| now < until) {
             return;
         }
+        // Re-establish a baseline after congestion. A stale high-water mark
+        // otherwise prevents a slow connection from ever probing again.
+        if self.probe_cooldown_until.take().is_some() {
+            self.prev_bps = 0;
+            self.stagnant = 0;
+        }
         // Record the 1-connection baseline first, then carefully step up by +1 (not x2).
         if self.prev_bps == 0 {
             self.prev_bps = bps;
@@ -144,7 +177,7 @@ impl State {
         if bps >= self.prev_bps.saturating_mul(115) / 100 {
             self.prev_bps = bps;
             self.stagnant = 0;
-            self.workers = (self.workers + 1).min(4).min(CONNECTIONS - 1);
+            self.workers = (self.workers + 1).min(6).min(CONNECTIONS - 1);
         // Step back down by -1 when adding a connection hurt speed by > 10% (contention/throttling).
         } else if bps.saturating_mul(110) / 100 < self.prev_bps {
             self.prev_bps = bps;
@@ -155,6 +188,7 @@ impl State {
         } else {
             self.stagnant = self.stagnant.saturating_add(1);
             if self.stagnant >= 2 {
+                self.workers = self.workers.saturating_sub(1).max(1);
                 self.stagnant = 0;
                 self.probe_cooldown_until = Some(now + Self::PROBE_COOLDOWN);
             }
@@ -168,7 +202,7 @@ impl State {
     fn reset(
         &mut self,
         epoch: &AtomicU64,
-        pending: &Mutex<BTreeMap<u64, (Page, Arc<Request>)>>,
+        pending: &Mutex<PendingPages>,
         cancel_all: bool,
     ) {
         epoch.fetch_add(1, Ordering::AcqRel);
@@ -179,9 +213,10 @@ impl State {
         self.stagnant = 0;
         self.probe_cooldown_until = None;
         self.running.clear();
+        self.running_workers = 0;
         self.retry.clear();
         self.last_focus = None;
-        for (_, request) in pending.lock().values() {
+        for (_, request, _) in pending.lock().values() {
             if cancel_all {
                 request.cancel();
             } else {
@@ -303,13 +338,20 @@ impl Media {
             .reset(&self.prefetch.epoch, &self.prefetch.pending, false);
     }
 
-    pub(super) fn retire(&self) {
-        self.prefetch.retired.store(true, Ordering::Release);
+    // Leaving playback releases origin work without destroying the warm
+    // proxy. A fresh GET can still reuse the completed pages.
+    pub(super) fn release_readers(&self) {
+        self.prefetch.reader.fetch_add(1, Ordering::AcqRel);
         self.prefetch.streaming.store(false, Ordering::Relaxed);
         self.prefetch
             .state
             .lock()
             .reset(&self.prefetch.epoch, &self.prefetch.pending, true);
+    }
+
+    pub(super) fn retire(&self) {
+        self.prefetch.retired.store(true, Ordering::Release);
+        self.release_readers();
     }
 
     pub(super) fn epoch(&self) -> u64 {
@@ -396,7 +438,138 @@ impl Media {
         // Start with 1 connection and adapt strictly from measured upstream throughput,
         // rather than immediately jumping to 4+ competing requests at initial loadup.
         state.adjust(now, self.meter.stats().bytes);
-        let count = state.workers.saturating_sub(state.running.len());
+        let pressure = self.prefetch.pressure.load(Ordering::Relaxed);
+        let workers = if pressure { 1 } else { state.workers };
+        let batch_pages: u64 = if !pressure && self.e.size >= 128 * PAGE
+            && first >= 2 * PAGE
+            && end.saturating_sub(first) >= 2 * PAGE
+        {
+            let bps = self.meter.stats().bytes_per_second;
+            if self.e.size >= 512 * PAGE && state.workers >= 3 && bps >= 1_500_000 {
+                16
+            } else if state.workers >= 2 && bps >= 900_000 {
+                8
+            } else if bps == 0 || bps >= 900_000 {
+                4
+            } else {
+                2
+            }
+        } else {
+            1
+        };
+        if batch_pages > 1 {
+            // Coalesce contiguous missing 512 KiB pages into 2-8 MiB origin range reads
+            // so high-RTT origins/Workers sustain browser-class throughput without
+            // sacrificing 512 KiB random-seek granularity.
+            let count = workers.saturating_sub(state.running_workers);
+            if count == 0 {
+                return false;
+            }
+            let mut cursor = first;
+            let mut batches: Vec<Vec<u64>> = Vec::with_capacity(count);
+            let mut pending = self.prefetch.pending.lock();
+            while batches.len() < count && cursor < end {
+                while cursor < end
+                    && (disk.contains(cursor)
+                        || ram.contains(&cursor)
+                        || pending.contains_key(&cursor)
+                        || state.running.contains(&cursor)
+                        || state.retry.contains_key(&cursor))
+                {
+                    cursor += PAGE;
+                }
+                if cursor >= end {
+                    break;
+                }
+                let mut group = Vec::with_capacity(batch_pages as usize);
+                while (group.len() as u64) < batch_pages
+                    && cursor < end
+                    && !disk.contains(cursor)
+                    && !ram.contains(&cursor)
+                    && !pending.contains_key(&cursor)
+                    && !state.running.contains(&cursor)
+                    && !state.retry.contains_key(&cursor)
+                {
+                    group.push(cursor);
+                    cursor += PAGE;
+                }
+                if !group.is_empty() {
+                    batches.push(group);
+                }
+            }
+            let epoch = self.epoch();
+            let mut to_spawn = Vec::with_capacity(batches.len());
+            for bases in batches {
+                if bases.len() == 1 {
+                    to_spawn.push((bases, None));
+                } else {
+                    let req = Arc::new(Request::new(epoch, false));
+                    let mut pages = Vec::with_capacity(bases.len());
+                    let mut sigs = Vec::with_capacity(bases.len());
+                    for &b in &bases {
+                        let page = Page::default();
+                        let sig = Arc::new(BatchSignal::default());
+                        pending.insert(b, (page.clone(), req.clone(), Some(sig.clone())));
+                        pages.push(page);
+                        sigs.push(sig);
+                    }
+                    to_spawn.push((bases, Some((pages, req, sigs))));
+                }
+            }
+            drop(pending);
+            drop(guard);
+            for (bases, batch) in to_spawn {
+                let media = self.clone();
+                let bases_job = bases.clone();
+                let batch_job = batch.clone();
+                if !scheduler::submit(move || {
+                    if let Some((pages, req, sigs)) = batch_job {
+                        let result = media.fetch_page_batch(&bases_job, &pages, &req, &sigs, epoch);
+                        let mut state = media.prefetch.state.lock();
+                        if media.epoch() != epoch {
+                            return;
+                        }
+                        state.running.retain(|p| !bases_job.contains(p));
+                        state.running_workers = state.running_workers.saturating_sub(1);
+                        if let Err(failed_at) = result {
+                            state.failed(failed_at, Instant::now());
+                        }
+                    } else {
+                        let base = bases_job[0];
+                        let result = media.fetch_page(base, Some(epoch));
+                        let mut state = media.prefetch.state.lock();
+                        if media.epoch() != epoch {
+                            return;
+                        }
+                        state.running.retain(|&p| p != base);
+                        state.running_workers = state.running_workers.saturating_sub(1);
+                        if result.is_err() {
+                            state.failed(base, Instant::now());
+                        }
+                    }
+                }) {
+                    if let Some((pages, _, sigs)) = batch {
+                        let mut pending = self.prefetch.pending.lock();
+                        for (&b, page) in bases.iter().zip(pages.iter()) {
+                            if pending
+                                .get(&b)
+                                .is_some_and(|(p, _, _)| Arc::ptr_eq(p, page))
+                            {
+                                pending.remove(&b);
+                            }
+                        }
+                        for sig in sigs {
+                            sig.mark_done();
+                        }
+                    }
+                    break;
+                }
+                state.running.extend(bases);
+                state.running_workers += 1;
+            }
+            return false;
+        }
+        let count = workers.saturating_sub(state.running_workers);
         if count == 0 {
             return false;
         }
@@ -429,6 +602,7 @@ impl Media {
                     return;
                 }
                 state.running.retain(|&p| p != base);
+                state.running_workers = state.running_workers.saturating_sub(1);
                 if result.is_err() {
                     state.failed(base, Instant::now());
                 }
@@ -436,6 +610,7 @@ impl Media {
                 break;
             }
             state.running.push(base);
+            state.running_workers += 1;
         }
         false
     }
@@ -521,7 +696,9 @@ impl Next {
         let now = Instant::now();
         // Gate next-episode prewarm concurrency on measured throughput as well.
         self.state.adjust(now, media.meter.stats().bytes);
-        let count = available.min(self.state.workers.saturating_sub(self.running.len()));
+        // Current playback and staged reads share the same link.
+        let available_workers = 3usize.saturating_sub(current.meter.active());
+        let count = available.min(self.state.workers.min(available_workers).saturating_sub(self.running.len()));
         if count == 0 {
             return;
         }
@@ -628,6 +805,20 @@ mod tests {
         state.failed(PAGE, now);
         assert!(state.retry[&PAGE] > now);
         assert!(!state.retry.contains_key(&0));
+    }
+
+    #[test]
+    fn flat_link_releases_extra_worker_and_probes_again_after_cooldown() {
+        let mut state = State::default();
+        let now = Instant::now();
+        for secs in [0, 2, 4, 6] {
+            state.adjust(now + Duration::from_secs(secs), secs * 1_000_000);
+        }
+        assert_eq!(state.workers, 1);
+        state.adjust(now + Duration::from_secs(8), 7_000_000);
+        assert_eq!(state.workers, 1);
+        state.adjust(now + Duration::from_secs(16), 11_000_000);
+        assert_eq!(state.workers, 2);
     }
 
     #[test]

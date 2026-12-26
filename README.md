@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.1.0-E50914" alt="Valor v1.1.0">
+  <img src="https://img.shields.io/badge/Version-1.1.5-E50914" alt="Valor v1.1.5">
   <img src="https://img.shields.io/badge/Rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/UI-eframe%20%2F%20egui-blue" alt="eframe / egui">
   <img src="https://img.shields.io/badge/Video-libmpv-green" alt="libmpv">
@@ -19,8 +19,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/harsheye/valor/releases/tag/v1.1.0"><strong>Download v1.1.0</strong></a> ·
-  <a href="docs/releases/v1.1.0.md">Release Notes</a> ·
+  <a href="https://github.com/harsheye/valor/releases/tag/v1.1.5"><strong>Download v1.1.5</strong></a> ·
+  <a href="docs/releases/v1.1.5.md">Release Notes</a> ·
   <a href="#-how-to-use">How to Use</a> ·
   <a href="#-quick-start">Build from Source</a>
 </p>
@@ -98,7 +98,7 @@ This guide showcases the **Netflix theme** and **Cinema player** — Valor's fla
 ## 🧭 How to Use
 
 ### 1. Download &amp; Install
-Grab the latest builds from [**Releases (v1.1.0)**](https://github.com/harsheye/valor/releases/tag/v1.1.0):
+Grab the latest builds from [**Releases (v1.1.5)**](https://github.com/harsheye/valor/releases/tag/v1.1.5):
 - **Apple Silicon Mac:** Open `Valor.dmg` and drag **Valor** into **Applications**. (Ad hoc signed, not notarized.)
 - **Windows x64 (Installer):** Run `Valor-Setup.exe`. Choose **Install** on a fresh PC, or **Update** if Valor is already in `%LOCALAPPDATA%\Valor` (quit from the system tray first — your library, history, and settings stay intact).
 - **Windows x64 (Portable):** Extract `Valor-Windows-x64-Portable.zip` and run `valor-app.exe` keeping `libmpv-2.dll` and `tools\` beside it.
@@ -252,7 +252,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs formatting, cli
 
 ## 📖 Documentation
 
-- [`docs/releases/v1.1.0.md`](docs/releases/v1.1.0.md) — latest release notes.
+- [`docs/releases/v1.1.5.md`](docs/releases/v1.1.5.md) — latest release notes.
 - [`docs/REMOTE_ZIP_PLAYBACK.md`](docs/REMOTE_ZIP_PLAYBACK.md) — remote ZIP archive streaming architecture and tests.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — toolkit decisions, database schema, HDR analysis, benchmarks.
 - [`docs/SHELL_SPEC.md`](docs/SHELL_SPEC.md) — shell layout, surfaces, typography, and spacing tokens.

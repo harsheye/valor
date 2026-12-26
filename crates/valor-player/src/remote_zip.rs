@@ -17,7 +17,7 @@ use std::{
 };
 type Result<T> = std::result::Result<T, &'static str>;
 pub const ACCESS_DENIED: &str = "This link requires permission. Sign in to the provider or use a fresh link.";
-pub const LINK_GONE: &str = "The provider could not find this archive. Try a new link.";
+pub const LINK_GONE: &str = "The provider could not find this file. Try a new link.";
 const BAD: &str = "Invalid or incomplete ZIP directory.";
 const RANGE: &str = "The server must support byte ranges and return a consistent archive.";
 const LAYOUT: &str = "This episode uses variable compression. Direct seeking is unavailable.";
@@ -203,10 +203,23 @@ fn video(name: &str) -> bool {
             | "mpeg"
     )
 }
+#[derive(Clone, Debug)]
+pub struct DirectMedia {
+    pub url: String,
+    pub raw_name: Option<String>,
+    pub file_name: Option<String>,
+    pub size_bytes: Option<u64>,
+}
+
 pub enum Source {
     Direct(String),
     List(Collection),
     Play(Stream),
+}
+
+pub enum InspectedSource {
+    Direct(DirectMedia),
+    List(Collection),
 }
 #[derive(Clone)]
 pub struct Collection {
@@ -299,19 +312,222 @@ pub fn pixeldrain_file(input: &str) -> Option<String> {
 
 pub fn detect(input: String) -> Result<Source> {
     let normalized = pixeldrain_file(&input).unwrap_or_else(|| input.clone());
-    match detect_once(&normalized) {
-        Err(RANGE) => {
-            if let Some(alt) = normalized
-                .strip_prefix("https://pixeldrain.com/api/file/")
-                .map(|id| format!("https://pixeldrain.dev/api/file/{id}?download"))
-            {
-                return detect_once(&alt);
+    let mut attempt = 0;
+    loop {
+        match detect_once(&normalized) {
+            Err(error @ (RANGE | CONNECTION)) => {
+                // Keep retries on the supplied origin, including signed download URLs.
+                attempt += 1;
+                if attempt >= 3 {
+                    return Err(error);
+                }
+                thread::sleep(Duration::from_millis(if attempt == 1 { 250 } else { 600 }));
             }
-            thread::sleep(Duration::from_millis(250));
-            detect_once(&normalized)
+            other => return other,
         }
-        other => other,
     }
+}
+
+const CONNECTION: &str = "Couldn’t connect to the file host. Retry or open the file in your browser.";
+pub const WEB_PAGE: &str = "This link opened a web page. Valor can’t use your browser session. Use a direct media link or download the file in your browser and open it locally.";
+pub const HOTLINK: &str = "The host blocked external playback. Open the file on the provider’s site or use a link that allows streaming in other apps.";
+pub const LIMIT: &str = "The host limited requests or transfers. Wait for the limit to reset before retrying.";
+
+fn check_probe(p: &origin::ProbeResponse) -> Result<()> {
+    let ct = p.content_type.as_deref().unwrap_or_default()
+        .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if matches!(p.status, 404 | 410) {
+        return Err(LINK_GONE);
+    }
+    if p.status == 429 {
+        return Err(LIMIT);
+    }
+    if p.status == 403 || ct.contains("json") || ct == "text/plain" {
+        let body = String::from_utf8_lossy(&p.body[..p.body.len().min(2048)]);
+        if crate::disk_cache::hotlink_denied(&body) {
+            return Err(HOTLINK);
+        }
+        if crate::disk_cache::is_rate_limited_body(&ct, &body) {
+            return Err(LIMIT);
+        }
+    }
+    match p.status {
+        401 | 403 => Err(ACCESS_DENIED),
+        200 | 206 if matches!(ct.as_str(), "text/html" | "application/xhtml+xml") => Err(WEB_PAGE),
+        200 | 206 if ct.contains("json") => Err(ACCESS_DENIED),
+        _ => Ok(()),
+    }
+}
+
+/// Only offer public file pages. Never forward signed query parameters.
+pub fn provider_page(input: &str) -> Option<String> {
+    let u = url::Url::parse(input.trim()).ok()?;
+    let (base, id) = match u.host_str()? {
+        "pixeldrain.com" | "www.pixeldrain.com" | "pixeldrain.dev" => (
+            "https://pixeldrain.com/u/",
+            u.path().strip_prefix("/api/file/").or_else(|| u.path().strip_prefix("/u/"))?,
+        ),
+        host if host == "gofile.io" || host.ends_with(".gofile.io") => (
+            "https://gofile.io/d/",
+            u.path().strip_prefix("/download/web/").or_else(|| u.path().strip_prefix("/d/"))?
+                .split('/').next()?,
+        ),
+        _ => return None,
+    };
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .then(|| format!("{base}{id}"))
+}
+
+/// Inspect any pasted link (ZIP archive or normal direct remote media URL),
+/// seeding direct prefix bytes and extracting filename/size metadata when available.
+pub fn inspect_source(input: String) -> Result<InspectedSource> {
+    let normalized = pixeldrain_file(&input).unwrap_or(input);
+    let links = split_links(&normalized);
+    if links.len() <= 1 {
+        let single_url = links.into_iter().next().unwrap_or_else(|| normalized.clone());
+        let resolved_single = pixeldrain_file(&single_url).unwrap_or(single_url);
+        if is_direct_stream_fast_path(&resolved_single) {
+            return inspect_direct_media(resolved_single).map(InspectedSource::Direct);
+        }
+    }
+    match detect(normalized)? {
+        Source::List(col) => Ok(InspectedSource::List(col)),
+        Source::Direct(url) => {
+            let file_name = crate::disk_cache::cached_remote_filename(&url);
+            let size_bytes = crate::disk_cache::peek_direct_seed_meta(&url).map(|(_, sz)| sz);
+            Ok(InspectedSource::Direct(DirectMedia {
+                raw_name: crate::disk_cache::cached_raw_filename(&url),
+                url,
+                file_name,
+                size_bytes,
+            }))
+        }
+        Source::Play(_) => Err(BAD),
+    }
+}
+
+fn inspect_direct_media(url: String) -> Result<DirectMedia> {
+    let Ok(u) = url::Url::parse(&url) else {
+        return Ok(DirectMedia {
+            url,
+            raw_name: None,
+            file_name: None,
+            size_bytes: None,
+        });
+    };
+    let path = u.path().to_ascii_lowercase();
+    if !matches!(u.scheme(), "http" | "https") || path.ends_with(".m3u8") || path.ends_with(".mpd") {
+        return Ok(DirectMedia {
+            url,
+            raw_name: None,
+            file_name: None,
+            size_bytes: None,
+        });
+    }
+    let startup_range = format!("bytes=0-{}", crate::disk_cache::STARTUP_BYTES as u64 - 1);
+    let mut probe = None;
+    for delay in [0u64, 250] {
+        if delay > 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
+        if let Ok(p) = origin::probe_range(
+            u.as_str(),
+            &startup_range,
+            crate::disk_cache::STARTUP_BYTES,
+            false,
+            0,
+            None,
+        ) {
+            if p.status >= 500 {
+                continue;
+            }
+            let checked = check_probe(&p);
+            if checked == Err(WEB_PAGE) {
+                if let Some(candidate) = crate::disk_cache::direct_candidate(&url) {
+                    let direct = origin::probe_range(
+                        &candidate, &startup_range, crate::disk_cache::STARTUP_BYTES, false, 0, None,
+                    ).map_err(|_| WEB_PAGE)?;
+                    let mime = direct.content_type.as_deref().unwrap_or_default().to_ascii_lowercase();
+                    if !matches!(direct.status, 200 | 206)
+                        || !(mime.starts_with("video/") || mime.starts_with("audio/")
+                            || mime.starts_with("application/octet-stream"))
+                    {
+                        return Err(WEB_PAGE);
+                    }
+                    return direct_preview(candidate, direct);
+                }
+            }
+            checked?;
+            probe = Some(p);
+            break;
+        }
+    }
+    let Some(probe) = probe else {
+        let file_name = crate::disk_cache::cached_remote_filename(&url);
+        return Ok(DirectMedia {
+            raw_name: crate::disk_cache::cached_raw_filename(&url),
+            url,
+            file_name,
+            size_bytes: None,
+        });
+    };
+    direct_preview(url, probe)
+}
+
+fn direct_preview(url: String, probe: origin::ProbeResponse) -> Result<DirectMedia> {
+    let raw_name = probe
+        .content_disposition
+        .as_deref()
+        .and_then(crate::service::parse_content_disposition);
+    let mut file_name = raw_name
+        .as_deref()
+        .map(crate::service::clean_remote_media_title)
+        .filter(|clean| !crate::service::is_generic_or_opaque_remote_title(clean));
+    if let (Some(raw), Some(_)) = (&raw_name, &file_name) {
+        crate::disk_cache::record_remote_filename(&url, &probe.final_url, raw.clone());
+    } else {
+        file_name = crate::disk_cache::cached_remote_filename(&url);
+    }
+    let size_bytes = if probe.status == 206 {
+        probe
+            .content_range
+            .as_deref()
+            .and_then(parse_prefix_range)
+            .map(|(end, size)| {
+                let kind = probe
+                    .content_type
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let is_media = !kind.contains("mpegurl")
+                    && !kind.contains("dash+xml")
+                    && !kind.starts_with("text/")
+                    && !kind.contains("xhtml")
+                    && identity_encoding(probe.content_encoding.as_deref());
+                let expected_end = size.min(crate::disk_cache::STARTUP_BYTES as u64) - 1;
+                if is_media && end == expected_end && probe.body.len() == (end + 1) as usize {
+                    crate::disk_cache::register_direct_seed(
+                        &url,
+                        crate::disk_cache::DirectSeed {
+                            final_url: probe.final_url.clone(),
+                            size,
+                            etag: probe.etag.clone().unwrap_or_default(),
+                            last_modified: probe.last_modified.clone().unwrap_or_default(),
+                            prefix: probe.body.clone(),
+                        },
+                    );
+                }
+                size
+            })
+    } else {
+        None
+    };
+    Ok(DirectMedia {
+        url,
+        raw_name,
+        file_name,
+        size_bytes,
+    })
 }
 
 /// Check whether a URL points to a ZIP archive by path, wrapper host, or query filename hints
@@ -384,12 +600,30 @@ pub fn split_links(input: &str) -> Vec<String> {
     out
 }
 
+/// Returns true when a URL is definitely a direct stream/playlist rather than a ZIP
+/// archive and does not require an HTTP detection probe before opening playback.
+pub fn is_direct_stream_fast_path(input: &str) -> bool {
+    let trimmed = input.trim();
+    if url_hints_zip(trimmed) {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    let path = u.path().to_ascii_lowercase();
+    !matches!(u.scheme(), "http" | "https")
+        || video(&path)
+        || path.ends_with(".m3u8")
+        || path.ends_with(".mpd")
+        || u.domain().is_some_and(|s| s == "gofile.io" || s.ends_with(".gofile.io"))
+}
+
 fn detect_once(input: &str) -> Result<Source> {
     // Use query-aware splitting so single signed URLs with spaces stay intact.
     let links = split_links(input);
     if links.len() <= 1 {
         let single_input = links.into_iter().next().unwrap_or_else(|| input.to_owned());
-        return single(single_input);
+        return single(single_input, None);
     }
     if links.len() > 16 {
         return Err("Open up to 16 archives at a time.");
@@ -398,19 +632,28 @@ fn detect_once(input: &str) -> Result<Source> {
         archives: vec![],
         entries: vec![],
     };
-    // Bound independent probes and merge in input order, even on a slow first host.
+    // Probe all archive parts in parallel and merge in input order; cancel
+    // siblings immediately if any part fails fatally or is not a ZIP.
     let mut seen = std::collections::HashSet::new();
     let links: Vec<_> = links.into_iter().filter(|url| seen.insert(url.clone())).collect();
+    let cancel = tokio_util::sync::CancellationToken::new();
     let results = {
         let queue = parking_lot::Mutex::new(links.into_iter().enumerate());
         let mut results = Vec::new();
         // The queue must outlive every scoped worker.
         std::thread::scope(|workers| {
-            let handles: Vec<_> = (0..4.min(seen.len())).map(|_| workers.spawn(|| {
+            let handles: Vec<_> = (0..seen.len().min(16)).map(|_| workers.spawn(|| {
                 let mut done = Vec::new();
                 loop {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
                     let Some((index, link)) = queue.lock().next() else { break };
-                    done.push((index, single(link)));
+                    let outcome = single(link, Some(&cancel));
+                    if !matches!(outcome, Ok(Source::List(_))) {
+                        cancel.cancel();
+                    }
+                    done.push((index, outcome));
                 }
                 done
             })).collect();
@@ -422,6 +665,13 @@ fn detect_once(input: &str) -> Result<Source> {
         results.sort_by_key(|(i, _)| *i);
         results
     };
+    if let Some(err) = results.iter().find_map(|(_, r)| match r {
+        Err(e) if *e != CANCELLED => Some(*e),
+        Ok(Source::Direct(_)) => Some("All links must point to ZIP archives."),
+        _ => None,
+    }) {
+        return Err(err);
+    }
     for (_, result) in results {
         let Source::List(list) = result? else {
             return Err("All links must point to ZIP archives.");
@@ -445,7 +695,14 @@ fn detect_once(input: &str) -> Result<Source> {
     });
     Ok(Source::List(combined))
 }
-fn single(input: String) -> Result<Source> {
+fn identity_encoding(encoding: Option<&str>) -> bool {
+    encoding.is_none_or(|v| v.trim().eq_ignore_ascii_case("identity") || v.trim().is_empty())
+}
+fn parse_prefix_range(value: &str) -> Option<(u64, u64)> {
+    let (end, total) = value.strip_prefix("bytes 0-")?.split_once('/')?;
+    Some((end.parse().ok()?, total.parse().ok()?))
+}
+fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> Result<Source> {
     let input = pixeldrain_file(&input).unwrap_or(input);
     let Ok(mut u) = url::Url::parse(&input) else {
         return Ok(Source::Direct(input));
@@ -478,94 +735,139 @@ fn single(input: String) -> Result<Source> {
             || video(&path)
             || path.ends_with(".m3u8")
             || path.ends_with(".mpd")
-            || u.domain().is_some_and(|s| s.ends_with("gofile.io")))
+            || u.domain().is_some_and(|s| s == "gofile.io" || s.ends_with(".gofile.io")))
     {
         return Ok(Source::Direct(input));
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .tls_config(
-            ureq::tls::TlsConfig::builder()
-                .unversioned_rustls_crypto_provider(Arc::new(
-                    rustls::crypto::aws_lc_rs::default_provider(),
-                ))
-                .build(),
-        )
-        .timeout_connect(Some(Duration::from_secs(4)))
-        .timeout_recv_response(Some(Duration::from_secs(8)))
-        .timeout_per_read(Some(Duration::from_secs(10)))
-        .build()
-        .into();
     let suffix = if known {
         let limit = 65633 + MAX_PADDING as u64;
-        match agent.get(u.as_str())
-            .header("Range", format!("bytes=-{limit}"))
-            .header("Accept-Encoding", "identity").call() {
-            Err(ureq::Error::StatusCode(401 | 403)) => return Err(ACCESS_DENIED),
-            Err(ureq::Error::StatusCode(404 | 410)) => return Err(LINK_GONE),
-            Err(ureq::Error::StatusCode(429 | 503)) => return Err(RANGE),
-            Ok(mut response) if response.status() == 206 => (|| {
-                let headers = response.headers();
-                let range = headers.get("content-range")?.to_str().ok()?;
+        let probe = origin::probe_range(
+            u.as_str(),
+            &format!("bytes=-{limit}"),
+            limit as usize + 1,
+            true,
+            0,
+            stop,
+        )?;
+        check_probe(&probe)?;
+        match probe.status {
+            503 => return Err(RANGE),
+            206 => (|| {
+                let range = probe.content_range.as_deref()?;
                 let len = range.split_once('/')?.1.parse::<u64>().ok()?;
                 let n = len.min(limit);
-                if len == 0 || range != format!("bytes {}-{}/{len}", len - n, len - 1)
-                    || headers.get("content-encoding").is_some_and(|v| v != "identity")
+                if len == 0
+                    || range != format!("bytes {}-{}/{len}", len - n, len - 1)
+                    || !identity_encoding(probe.content_encoding.as_deref())
                 {
                     return None;
                 }
-                let tag = headers.get("etag").and_then(|v| v.to_str().ok())
-                    .filter(|s| s.starts_with('"')).map(String::from);
-                let mut bytes = Vec::with_capacity(n as usize);
-                response.body_mut().as_reader().take(n + 1).read_to_end(&mut bytes).ok()?;
-                (bytes.len() == n as usize).then_some((len, tag, Some(bytes)))
+                let tag = probe
+                    .etag
+                    .filter(|s| s.starts_with('"'));
+                (probe.body.len() == n as usize).then_some((len, tag, Some(probe.body)))
             })(),
             _ => None,
         }
-    } else { None };
+    } else {
+        None
+    };
     let (len, tag, tail) = if let Some(info) = suffix {
         info
     } else {
-        let mut r = match agent
-            .get(u.as_str())
-            .header("Range", "bytes=0-3")
-            .header("Accept-Encoding", "identity")
-            .call()
-        {
-            Ok(r) => r,
+        let startup_end = crate::disk_cache::STARTUP_BYTES as u64 - 1;
+        let startup_range = format!("bytes=0-{startup_end}");
+        let probe = match origin::probe_range(
+            u.as_str(),
+            if known { "bytes=0-3" } else { &startup_range },
+            if known { 4 } else { crate::disk_cache::STARTUP_BYTES },
+            known,
+            4,
+            stop,
+        ) {
+            Ok(p) => p,
+            Err(CANCELLED) => return Err(CANCELLED),
+            Err(_) if !known && provider_page(&input).is_some() => return Err(CONNECTION),
             Err(_) if !known => return Ok(Source::Direct(input)),
-            Err(ureq::Error::StatusCode(401 | 403)) => return Err(ACCESS_DENIED),
-            Err(ureq::Error::StatusCode(404 | 410)) => return Err(LINK_GONE),
-            Err(_) => return Err(RANGE),
+            Err(e) => return Err(e),
         };
+        check_probe(&probe)?;
+        if !known && probe.status >= 500 && provider_page(&input).is_some() {
+            return Err(CONNECTION);
+        }
+        if !known && probe.status == 503 {
+            return Ok(Source::Direct(input));
+        }
         if !known {
-            // Also recognize extensionless archive URLs via the server's Content-Disposition header.
-            let header_is_zip = r
-                .headers()
-                .get("content-disposition")
-                .and_then(|v| v.to_str().ok())
+            let header_is_zip = probe
+                .content_disposition
+                .as_deref()
                 .is_some_and(header_hints_zip);
-            let mut magic = [0; 4];
-            if !header_is_zip
-                && (r.body_mut().as_reader().read_exact(&mut magic).is_err() || &magic != b"PK\x03\x04")
-            {
+            let magic_is_zip = probe.body.get(..4) == Some(b"PK\x03\x04");
+            if !header_is_zip && !magic_is_zip {
+                if let Some(cd_name) = probe
+                    .content_disposition
+                    .as_deref()
+                    .and_then(crate::service::parse_content_disposition)
+                {
+                    let clean = crate::service::clean_remote_media_title(&cd_name);
+                    if !crate::service::is_generic_or_opaque_remote_title(&clean) {
+                        crate::disk_cache::record_remote_filename(&input, &probe.final_url, cd_name);
+                    }
+                }
+                let kind = probe
+                    .content_type
+                    .as_deref()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let is_media = !kind.contains("mpegurl")
+                    && !kind.contains("dash+xml")
+                    && !kind.starts_with("text/")
+                    && !kind.contains("xhtml")
+                    && identity_encoding(probe.content_encoding.as_deref());
+                if probe.status == 206 && is_media {
+                    if let Some((end, size)) = probe.content_range.as_deref().and_then(parse_prefix_range) {
+                        let expected_end = size.min(crate::disk_cache::STARTUP_BYTES as u64) - 1;
+                        if end == expected_end && probe.body.len() == (end + 1) as usize {
+                            crate::disk_cache::register_direct_seed(
+                                &input,
+                                crate::disk_cache::DirectSeed {
+                                    final_url: probe.final_url,
+                                    size,
+                                    etag: probe.etag.unwrap_or_default(),
+                                    last_modified: probe.last_modified.unwrap_or_default(),
+                                    prefix: probe.body,
+                                },
+                            );
+                        }
+                    }
+                }
                 return Ok(Source::Direct(input));
             }
         }
-        if r.status() != 206 {
+        if probe.status != 206 {
             return Err(RANGE);
         }
-        let len = r
-            .headers()
-            .get("content-range")
-            .and_then(|v| v.to_str().ok()?.strip_prefix("bytes 0-3/")?.parse().ok())
+        if !identity_encoding(probe.content_encoding.as_deref()) {
+            return Err(RANGE);
+        }
+        let (end, len) = probe
+            .content_range
+            .as_deref()
+            .and_then(parse_prefix_range)
+            .filter(|&(end, len)| {
+                let want_end = if known {
+                    len.min(4).saturating_sub(1)
+                } else {
+                    len.min(crate::disk_cache::STARTUP_BYTES as u64).saturating_sub(1)
+                };
+                len >= 22 && end >= len.min(4).saturating_sub(1) && end <= want_end && end < len
+            })
             .ok_or(RANGE)?;
-        let tag = r
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .filter(|s| s.starts_with('"'))
-            .map(String::from);
-        (len, tag, None)
+        let tag = probe.etag.filter(|s| s.starts_with('"'));
+        let tail = (!known && end + 1 == len && probe.body.len() as u64 == len)
+            .then_some(probe.body);
+        (len, tag, tail)
     };
     let mut archive = Archive {
         agent: origin::client()?,
@@ -627,7 +929,8 @@ impl Media {
         let enable = !current.disk_enabled && config.disk_enabled;
         *current = config;
         drop(current);
-        let focus = self.active_pos.load(Ordering::Relaxed);
+        let focus = self.disk_focus();
+        self.cancel_reads();
         prefetch::Next::cancel(&mut self.prefetch.next.lock());
         self.trim_ram(&mut self.cache.lock(), config, focus, 0);
         let mut disk = self.disk.lock();
@@ -660,6 +963,7 @@ impl Media {
     // Share in-flight reads across demuxer probes, seeks and playback.
     // Evict the page farthest from the active playhead instead of FIFO so
     // distant probes/prefetches never punch holes near the current position.
+    #[cfg(test)]
     fn page(&self, base: u64) -> Result<Page> {
         if let Some((_, page)) = self.cache.lock().iter().find(|(b, _)| *b == base) {
             return Ok(page.clone());
@@ -669,12 +973,12 @@ impl Media {
 
     fn remember(&self, base: u64, focus: u64, page: Page) {
         if self.disk.try_lock().is_some_and(|g| g.is_some()) {
-            const HOT_DISK_PAGES: usize = 32;
+            let hot_pages = ram_budget(*self.config.lock()).0.min(32);
             let mut cache = self.cache.lock();
             if let Some(pos) = cache.iter().position(|(b, _)| *b == base) {
                 cache.remove(pos);
             } else {
-                while cache.len() >= HOT_DISK_PAGES {
+                while cache.len() >= hot_pages {
                     let victim = cache
                         .iter()
                         .enumerate()
@@ -705,13 +1009,22 @@ impl Media {
     // Distant disk writes must not displace the active RAM window. A decoder
     // arriving mid-fetch joins the same page and can retry a failed prefetch.
     fn fetch_page(&self, base: u64, epoch: Option<u64>) -> Result<Page> {
+        self.fetch_for_reader(base, epoch, None)
+    }
+
+    fn fetch_for_reader(&self, base: u64, epoch: Option<u64>, reader: Option<u64>) -> Result<Page> {
         let speculative = epoch.is_some();
         let demand = !speculative
             && (self.prefetch.owner.get().is_none()
                 || self.prefetch.promoted.load(Ordering::Acquire));
         for delay in [0, 250, 750, 1500, 2500] {
-            if delay > 0 {
-                thread::sleep(Duration::from_millis(delay));
+            for _ in 0..delay / 50 {
+                if self.prefetch.retired.load(Ordering::Acquire)
+                    || reader.is_some_and(|id| self.prefetch.reader.load(Ordering::Acquire) != id)
+                {
+                    return Err(CANCELLED);
+                }
+                thread::sleep(Duration::from_millis(50));
             }
             if self.prefetch.retired.load(Ordering::Acquire) {
                 return Err(BAD);
@@ -719,7 +1032,7 @@ impl Media {
             if epoch.is_some_and(|e| e != self.epoch()) {
                 return Err(CANCELLED);
             }
-            let (page, request) = {
+            let (page, request, batch) = {
                 let mut pending = self.prefetch.pending.lock();
                 if let Some((_, page)) = self.cache.lock().iter().find(|(p, _)| *p == base) {
                     return Ok(page.clone());
@@ -730,6 +1043,7 @@ impl Media {
                         (
                             Page::default(),
                             Arc::new(Request::new(epoch.unwrap_or_else(|| self.epoch()), demand)),
+                            None,
                         )
                     })
                     .clone()
@@ -737,28 +1051,34 @@ impl Media {
             if demand {
                 request.promote();
             }
-            let result = page.get_or_init(|| {
-                if let Some(data) = self.staged_read(base)? {
-                    return Ok(data);
-                }
-                if let Some(cached) = self.disk.lock().as_mut().and_then(|d| d.read(base)) {
-                    return Ok(cached);
-                }
-                let data = self.read(base, PAGE.min(self.e.size - base), &request)?;
-                if request.cancelled(Some(self)) {
-                    return Err(CANCELLED);
-                }
-                if !self.store_staged(base, &data)? {
-                    let focus = self.disk_focus();
-                    if let Some(disk) = self.disk.lock().as_mut() {
-                        if request.cancelled(Some(self)) {
-                            return Err(CANCELLED);
-                        }
-                        disk.write(base, &data, focus);
+            let result = if let Some(sig) = batch {
+                sig.wait();
+                page.get().ok_or(RANGE).and_then(|r| r.as_ref().map(|_| ()).map_err(|e| *e))
+            } else {
+                page.get_or_init(|| {
+                    if let Some(data) = self.staged_read(base)? {
+                        return Ok(data);
                     }
-                }
-                Ok(data)
-            });
+                    if let Some(cached) = self.disk.lock().as_mut().and_then(|d| d.read(base)) {
+                        return Ok(cached);
+                    }
+                    let data = self.read(base, PAGE.min(self.e.size - base), &request)?;
+                    if request.cancelled(Some(self)) {
+                        return Err(CANCELLED);
+                    }
+                    if !self.store_staged(base, &data)? {
+                        let focus = self.disk_focus();
+                        if let Some(disk) = self.disk.lock().as_mut() {
+                            if request.cancelled(Some(self)) {
+                                return Err(CANCELLED);
+                            }
+                            disk.write(base, &data, focus);
+                        }
+                    }
+                    Ok(data)
+                })
+                .as_ref().map(|_| ()).map_err(|e| *e)
+            };
             if result.is_ok() && !self.reserve_staged(base, &page) {
                 let focus = self.disk_focus();
                 if !speculative || (base >= focus && base <= focus.saturating_add(8 * PAGE)) {
@@ -768,17 +1088,193 @@ impl Media {
             let mut pending = self.prefetch.pending.lock();
             if pending
                 .get(&base)
-                .is_some_and(|(p, _)| Arc::ptr_eq(p, &page))
+                .is_some_and(|(p, _, _)| Arc::ptr_eq(p, &page))
             {
                 pending.remove(&base);
             }
             match result {
                 Ok(_) => return Ok(page),
                 Err(RANGE | CANCELLED) if !speculative => continue,
-                Err(e) => return Err(*e),
+                Err(e) => return Err(e),
             }
         }
         Err(RANGE)
+    }
+
+    fn fetch_page_batch(
+        self: &Arc<Self>,
+        bases: &[u64],
+        pages: &[Page],
+        request: &Arc<Request>,
+        sigs: &[Arc<prefetch::BatchSignal>],
+        epoch: u64,
+    ) -> std::result::Result<(), u64> {
+        let published = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct CleanupGuard<'a> {
+            media: &'a Media,
+            bases: &'a [u64],
+            pages: &'a [Page],
+            sigs: &'a [Arc<prefetch::BatchSignal>],
+            published: &'a std::sync::atomic::AtomicUsize,
+        }
+        impl Drop for CleanupGuard<'_> {
+            fn drop(&mut self) {
+                let done = self.published.load(Ordering::Acquire);
+                let mut pending = self.media.prefetch.pending.lock();
+                for ((&b, page), sig) in self
+                    .bases
+                    .iter()
+                    .zip(self.pages.iter())
+                    .zip(self.sigs.iter())
+                    .skip(done)
+                {
+                    let _ = page.set(Err(RANGE));
+                    if pending
+                        .get(&b)
+                        .is_some_and(|(p, _, _)| Arc::ptr_eq(p, page))
+                    {
+                        pending.remove(&b);
+                    }
+                    sig.mark_done();
+                }
+            }
+        }
+        let _guard = CleanupGuard {
+            media: self,
+            bases,
+            pages,
+            sigs,
+            published: &published,
+        };
+        if self.prefetch.retired.load(Ordering::Acquire)
+            || request.cancelled(Some(self))
+            || epoch != self.epoch()
+        {
+            return Err(bases[0]);
+        }
+
+        let start = bases[0];
+        let last = *bases.last().unwrap();
+        let total_end = (last + PAGE).min(self.e.size);
+        let bases_owned = bases.to_vec();
+        let pages_owned = pages.to_vec();
+        let sigs_owned = sigs.to_vec();
+        let media = self.clone();
+        let req_chk = request.clone();
+        let published_cb = published.clone();
+        let publish = move |slice: Vec<u8>| -> Result<()> {
+            let idx = published_cb.load(Ordering::Acquire);
+            if idx >= bases_owned.len() {
+                return Err(BAD);
+            }
+            if req_chk.cancelled(Some(&media)) || media.epoch() != epoch {
+                return Err(CANCELLED);
+            }
+            let b = bases_owned[idx];
+            let page = &pages_owned[idx];
+            let sig = &sigs_owned[idx];
+            let focus = media.disk_focus();
+            if let Some(disk) = media.disk.lock().as_mut() {
+                if req_chk.cancelled(Some(&media)) || media.epoch() != epoch {
+                    return Err(CANCELLED);
+                }
+                disk.write(b, &slice, focus);
+            }
+            let _ = page.set(Ok(slice));
+            if b >= focus && b <= focus.saturating_add(8 * PAGE) {
+                media.remember(b, focus, page.clone());
+            }
+            {
+                let mut pending = media.prefetch.pending.lock();
+                if pending
+                    .get(&b)
+                    .is_some_and(|(p, _, _)| Arc::ptr_eq(p, page))
+                {
+                    pending.remove(&b);
+                }
+            }
+            published_cb.store(idx + 1, Ordering::Release);
+            sig.mark_done();
+            Ok(())
+        };
+
+        let bases_lens: Vec<usize> = bases
+            .iter()
+            .map(|&b| PAGE.min(self.e.size - b) as usize)
+            .collect();
+        let res = if self.e.method == 0 {
+            let mut buf = Vec::with_capacity(PAGE as usize);
+            let mut idx = 0usize;
+            self.archive.fetch_metered_stream(
+                self.start + start,
+                total_end - start,
+                Some(self),
+                request,
+                move |chunk| {
+                    buf.extend_from_slice(chunk);
+                    while idx < bases_lens.len() && buf.len() >= bases_lens[idx] {
+                        let rest = buf.split_off(bases_lens[idx]);
+                        let page_bytes = std::mem::replace(&mut buf, rest);
+                        idx += 1;
+                        publish(page_bytes)?;
+                    }
+                    Ok(())
+                },
+            )
+        } else {
+            let first_block = start / BLOCK;
+            let last_block = (total_end - 1) / BLOCK;
+            let from = first_block * (BLOCK + 5);
+            let to = ((last_block + 1) * (BLOCK + 5)).min(self.e.packed);
+            let total_size = self.e.size;
+            let mut packed_buf = Vec::with_capacity(BLOCK as usize + 5);
+            let mut decoded = Vec::with_capacity(PAGE as usize);
+            let mut parsed_blocks = 0u64;
+            let mut idx = 0usize;
+            self.archive.fetch_metered_stream(
+                self.start + from,
+                to - from,
+                Some(self),
+                request,
+                move |chunk| {
+                    packed_buf.extend_from_slice(chunk);
+                    loop {
+                        let cur_block = first_block + parsed_blocks;
+                        if cur_block > last_block {
+                            break;
+                        }
+                        let base_b = cur_block * BLOCK;
+                        let blen = (total_size - base_b).min(BLOCK) as usize;
+                        if packed_buf.len() < 5 + blen {
+                            break;
+                        }
+                        if packed_buf[0] != u8::from(base_b + blen as u64 == total_size)
+                            || word(&packed_buf, 1) != blen as u16
+                            || word(&packed_buf, 3) != !(blen as u16)
+                        {
+                            return Err(LAYOUT);
+                        }
+                        decoded.extend_from_slice(&packed_buf[5..5 + blen]);
+                        let rest = packed_buf.split_off(5 + blen);
+                        packed_buf = rest;
+                        parsed_blocks += 1;
+                        while idx < bases_lens.len() && decoded.len() >= bases_lens[idx] {
+                            let d_rest = decoded.split_off(bases_lens[idx]);
+                            let page_bytes = std::mem::replace(&mut decoded, d_rest);
+                            idx += 1;
+                            publish(page_bytes)?;
+                        }
+                    }
+                    Ok(())
+                },
+            )
+        };
+        let done = published.load(Ordering::Acquire);
+        if res.is_ok() && done == bases.len() {
+            Ok(())
+        } else {
+            Err(bases[done.min(bases.len() - 1)])
+        }
     }
     fn obsolete(&self) -> bool {
         if self.prefetch.retired.load(Ordering::Acquire) {
@@ -1002,6 +1498,7 @@ impl Stream {
     }
 
     pub fn set_network_cache(&self, config: NetworkCache) {
+        let config = config.normalized();
         let mut settings = self.playlist.cache.lock();
         if *settings == config { return; }
         *settings = config;
@@ -1040,6 +1537,9 @@ impl Stream {
         if !url.ends_with(&current.0) { return; }
         let media = &current.1;
         let duration = snapshot.duration_secs;
+        let pressure = snapshot.remote_starving || snapshot.state == PlaybackState::Buffering
+            || snapshot.seek_in_progress;
+        media.prefetch.pressure.store(pressure, Ordering::Relaxed);
         let ready = matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Paused)
             && !snapshot.seek_in_progress && duration.is_finite() && duration > 1.
             && snapshot.position_secs.is_finite();
@@ -1126,11 +1626,13 @@ impl Stream {
         });
     }
 
-    /// Pause speculative prefetching while keeping in-flight reads and warm
-    /// RAM/disk pages intact across short visits to the Library.
+    /// Called when leaving video for the Library. Keep completed pages and
+    /// the loopback listener, but no active origin downloads.
     pub fn pause_prefetch(&self) {
         if let Some(current) = self.playlist.current.try_lock() {
             *current.1.prefetch.window.lock() = None;
+            current.1.near_skip.store(true, Ordering::Relaxed);
+            current.1.release_readers();
             prefetch::Next::cancel(&mut current.1.prefetch.next.lock());
         }
     }
@@ -1172,7 +1674,20 @@ impl Archive {
         let start = if let Some(s) = cached_start {
             s
         } else {
-            let h = self.fetch_metered(e.offset, 30, None, request)?;
+            let mut h_res = Err(RANGE);
+            for delay in [0u64, 250, 600] {
+                if delay > 0 {
+                    if request.cancelled(None) {
+                        return Err(CANCELLED);
+                    }
+                    thread::sleep(Duration::from_millis(delay));
+                }
+                h_res = self.fetch_metered(e.offset, 30, None, request);
+                if !matches!(h_res, Err(RANGE)) {
+                    break;
+                }
+            }
+            let h = h_res?;
             if long(&h, 0) != 0x04034b50 || word(&h, 8) != e.method || word(&h, 6) & 1 != 0 {
                 return Err(BAD);
             }
@@ -1219,7 +1734,22 @@ impl Archive {
             std::thread::scope(|scope| {
                 let media = &media;
                 let probes: Vec<_> = blocks.into_iter().map(|block| {
-                    scope.spawn(move || media.read(block * BLOCK, 1, request))
+                    scope.spawn(move || {
+                        let mut last = Err(RANGE);
+                        for delay in [0u64, 250, 600] {
+                            if delay > 0 {
+                                if request.cancelled(Some(media)) {
+                                    return Err(CANCELLED);
+                                }
+                                thread::sleep(Duration::from_millis(delay));
+                            }
+                            last = media.read(block * BLOCK, 1, request).map(|_| ());
+                            if !matches!(last, Err(RANGE)) {
+                                break;
+                            }
+                        }
+                        last
+                    })
                 }).collect();
                 for probe in probes {
                     probe.join().map_err(|_| RANGE)??;
@@ -1414,10 +1944,22 @@ impl Collection {
             urls.push(format!("http://{addr}{route}"));
             routes.insert(route, (archive, e));
         }
+        let selected_media = selected.ok_or(BAD)?;
+        // Warm page 0 asynchronously right away so container header bytes overlap
+        // UI state transitions and mpv startup instead of waiting sequentially.
+        if selected_media.1.disk.lock().as_ref().is_none_or(|d| !d.contains(0)) {
+            let preload = selected_media.1.clone();
+            let epoch = preload.epoch();
+            scheduler::submit(move || {
+                if let Ok(page) = preload.fetch_page(0, Some(epoch)) {
+                    preload.remember(0, 0, page);
+                }
+            });
+        }
         let media = Arc::new(Playlist {
             cache_changed: AtomicBool::new(false),
             routes,
-            current: parking_lot::Mutex::new(selected.ok_or(BAD)?),
+            current: parking_lot::Mutex::new(selected_media),
             cache: parking_lot::Mutex::new(config),
         });
         let url = urls[index].clone();
@@ -1458,6 +2000,11 @@ impl Collection {
                 }
                 thread::sleep(Duration::from_millis(15));
             }
+            // The UI can drop a stream during an episode switch. Finish
+            // cancellation here even if its nonblocking cleanup missed the lock.
+            let current = media.current.lock();
+            current.1.retire();
+            prefetch::Next::cancel(&mut current.1.prefetch.next.lock());
         });
         Ok(Source::Play(stream))
     }
@@ -1658,32 +2205,30 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
     if verb == "HEAD" {
         return Ok(());
     }
-    let streaming_read = end + 1 == size || end.saturating_sub(pos) >= PAGE;
+    // A tiny suffix ending at EOF is often an index probe. It must not
+    // supersede the main reader, even though its last byte is at EOF.
+    let streaming_read = pos == 0 && end + 1 == size || end - pos + 1 >= PAGE;
+    // Only the newest long read owns the cursor. Short probes and standby
+    // decoders must never interrupt a playback socket.
+    let reader = (streaming_read && generation.is_none()).then(|| {
+        m.prefetch.reader.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
+    });
+    let superseded = || reader.is_some_and(|id| m.prefetch.reader.load(Ordering::Acquire) != id);
     let mut ahead = pos / PAGE * PAGE;
     while pos <= end && !stop.load(Ordering::Relaxed) && !m.prefetch.retired.load(Ordering::Acquire) {
         let base = pos / PAGE * PAGE;
+        if superseded() { break; }
         if streaming_read {
             m.active_pos.store(base, Ordering::Relaxed);
             m.prefetch.streaming.store(true, Ordering::Relaxed);
         }
-        let page = {
-            let mut dropout_retries = 0u32;
-            loop {
-                match m.page(base) {
-                    Ok(p) => break p,
-                    Err(RANGE | CANCELLED)
-                        if !stop.load(Ordering::Relaxed)
-                            && !m.prefetch.retired.load(Ordering::Acquire)
-                            && dropout_retries < 8 =>
-                    {
-                        dropout_retries += 1;
-                        let delay = Duration::from_millis((250 * u64::from(dropout_retries)).min(2000));
-                        thread::sleep(delay);
-                    }
-                    Err(e) => return Err(std::io::Error::other(e)),
-                }
-            }
+        // fetch_page already retries transient failures with backoff. A
+        // second loop here kept obsolete sockets retrying the same gap.
+        let page = match m.fetch_for_reader(base, None, reader) {
+            Err(CANCELLED) if superseded() => break,
+            result => result.map_err(std::io::Error::other)?,
         };
+        if superseded() { break; }
         let data = page.get().unwrap().as_ref().unwrap();
         let a = (pos - base) as usize;
         let b = ((end - base + 1) as usize).min(data.len());
@@ -1692,30 +2237,40 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         if pos > end || stop.load(Ordering::Relaxed) {
             break;
         }
-        // The disk scheduler owns read-ahead when a lease is available.
+        // The disk scheduler owns read-ahead once an active window is established.
+        // During initial loading (before FileLoaded) allow a 1-page head start
+        // on page 0 so page 1 pipelines while mpv reads headers.
         if generation.is_some() && !m.prefetch.promoted.load(Ordering::Acquire) { continue; }
-        if m.disk.try_lock().is_some_and(|g| g.is_some()) {
+        let disk_active = m.disk.try_lock().is_some_and(|g| g.is_some());
+        if disk_active && (m.prefetch.window.lock().is_some() || base > 0 || !streaming_read) {
             continue;
         }
         ahead = ahead.max(base + PAGE);
         let config = *m.config.lock();
         let pages = ram_budget(config).0 as u64;
-        let depth = (pages * config.normalized().ram_forward_pct as u64 / 100)
-            .clamp(1, if base == 0 { 1 } else { 3 });
+        let depth = if disk_active || base == 0 {
+            1
+        } else {
+            (pages * config.normalized().ram_forward_pct as u64 / 100).clamp(1, 3)
+        };
         while ahead <= end
-            && !m.near_skip.load(Ordering::Relaxed)
+            && (!m.near_skip.load(Ordering::Relaxed) || (disk_active && base == 0 && streaming_read))
             && ahead <= base.saturating_add(depth * PAGE)
             && Arc::strong_count(m) < 8
         {
             let at = ahead;
             ahead += PAGE;
-            if m.cache.lock().iter().any(|(b, _)| *b == at) {
+            if m.cache.lock().iter().any(|(b, _)| *b == at)
+                || (disk_active && m.disk.lock().as_ref().is_some_and(|d| d.contains(at)))
+            {
                 continue;
             }
             let media = m.clone();
             let epoch = media.epoch();
             scheduler::submit(move || {
-                if !media.near_skip.load(Ordering::Relaxed) {
+                if !media.near_skip.load(Ordering::Relaxed)
+                    || (media.prefetch.window.lock().is_none() && at == PAGE)
+                {
                     if let Ok(page) = media.fetch_page(at, Some(epoch)) {
                         media.remember(at, media.disk_focus(), page);
                     }
@@ -1760,6 +2315,38 @@ mod tests {
         }
         println!("{} videos, {} seekable", list.entries.len(),
             list.entries.iter().filter(|e| e.supported).count());
+    }
+
+    #[test]
+    fn remote_rejections_do_not_reach_the_selector() {
+        for (path, status, mime, body, expected) in [
+            ("video.mkv", 200, "text/html; charset=utf-8", "<html>", WEB_PAGE),
+            ("api/file/id", 403, "application/json", "hotlinking is not allowed", HOTLINK),
+            ("api/file/id", 403, "text/html", "<p>Hotlinking requires premium</p>", HOTLINK),
+            ("api/file/id", 200, "text/plain", "hot_link disabled", HOTLINK),
+            ("video.zip", 403, "application/json", "rate_limit", LIMIT),
+            ("video.mkv", 429, "text/plain", "", LIMIT),
+            ("video.zip", 404, "text/html", "", LINK_GONE),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/{path}", listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            });
+            assert_eq!(inspect_source(url).err(), Some(expected), "{path} {status}");
+            server.join().unwrap();
+        }
+        assert_eq!(provider_page("https://pixeldrain.com/api/file/abc?download").as_deref(),
+            Some("https://pixeldrain.com/u/abc"));
+        assert_eq!(provider_page("https://file.gofile.io/download/web/id/a.mkv?token=secret").as_deref(),
+            Some("https://gofile.io/d/id"));
+        assert_eq!(provider_page("https://fakegofile.io/download/web/id/a.mkv"), None);
     }
 
     #[test]
@@ -1992,6 +2579,8 @@ mod tests {
             if snapshot.queue_index == 1 {
                 if cancel {
                     assert_eq!(player.active_decoder(), original);
+                    assert!(snapshot.video_transition.is_none());
+                    assert!(snapshot.position_secs < 1.25, "cold entry must play the opening");
                     if snapshot.state == PlaybackState::Playing && snapshot.position_secs > 0.1 {
                         break;
                     }
@@ -1999,6 +2588,7 @@ mod tests {
                     continue;
                 }
                 assert_eq!(player.active_decoder(), decoder);
+                assert!(matches!(snapshot.video_transition, Some(crate::VideoTransition::AwaitingFrame(_))));
                 assert_eq!(snapshot.state, PlaybackState::Playing);
                 assert!(snapshot.position_secs >= 1.2);
                 if snapshot.position_secs > 1.45 {
@@ -2567,6 +3157,82 @@ mod tests {
     }
 
     #[test]
+    fn proxy_uses_one_retry_budget_for_a_persistent_outage() {
+        let (media, seen, stop, server) = fixture_media(PAGE, Duration::ZERO, vec![], true);
+        let playlist = Playlist {
+            cache_changed: AtomicBool::new(false),
+            routes: [("/ep".into(), (media.archive.clone(), media.e.clone()))].into(),
+            current: parking_lot::Mutex::new(("/ep".into(), media)),
+            cache: Default::default(),
+        };
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).unwrap();
+        write!(client, "GET /ep HTTP/1.1\r\nRange: bytes=0-63\r\n\r\n").unwrap();
+        assert!(serve(proxy.accept().unwrap().0, &playlist, &stop).is_err());
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+        assert_eq!(*seen.lock(), vec![0; 5]);
+    }
+
+    #[test]
+    fn disk_hits_respect_small_ram_budget_and_keep_the_playhead() {
+        let (media, _, stop, server) = test_media(40 * PAGE, Duration::ZERO);
+        enable_test_disk(&media);
+        assert!(media.disk.lock().is_some());
+        let config = NetworkCache { ram_mib: 16, ..Default::default() };
+        *media.config.lock() = config;
+        for index in 0..40 {
+            media.remember(index * PAGE, 0, Page::default());
+        }
+        let cache = media.cache.lock();
+        assert_eq!(cache.len(), ram_budget(config).0);
+        assert!(cache.iter().any(|(offset, _)| *offset == 0));
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn idle_proxy_releases_requests_but_preserves_cached_pages() {
+        let (media, seen, stop, srv) = test_media(4 * PAGE, Duration::ZERO);
+        let cached = media.page(0).unwrap();
+        let reader = media.prefetch.reader.load(Ordering::Acquire);
+        let request = Arc::new(Request::new(media.epoch(), true));
+        media.prefetch.pending.lock().insert(PAGE, (Page::default(), request.clone(), None));
+        media.release_readers();
+        assert!(request.cancelled(Some(&media)));
+        assert_ne!(media.prefetch.reader.load(Ordering::Acquire), reader);
+        assert!(!media.prefetch.retired.load(Ordering::Acquire));
+        assert!(Arc::ptr_eq(&cached, &media.page(0).unwrap()));
+        assert_eq!(*seen.lock(), vec![0]);
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn zip_footer_probe_keeps_the_playback_reader_and_cursor() {
+        let (media, _, stop, server) = test_media(3 * PAGE, Duration::ZERO);
+        let playlist = Playlist {
+            cache_changed: AtomicBool::new(false),
+            routes: [("/ep".into(), (media.archive.clone(), media.e.clone()))].into(),
+            current: parking_lot::Mutex::new(("/ep".into(), media.clone())),
+            cache: Default::default(),
+        };
+        media.active_pos.store(PAGE, Ordering::Relaxed);
+        media.prefetch.reader.store(42, Ordering::Release);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        write!(client, "GET /ep HTTP/1.1\r\nRange: bytes=-64\r\n\r\n").unwrap();
+        serve(listener.accept().unwrap().0, &playlist, &stop).unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+        assert!(response.starts_with(b"HTTP/1.1 206"));
+        assert_eq!(media.active_pos.load(Ordering::Relaxed), PAGE);
+        assert_eq!(media.prefetch.reader.load(Ordering::Acquire), 42);
+        stop.store(true, Ordering::Relaxed);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn serve_fetches_active_page_before_prefetch_and_skips_ahead_for_short_range() {
         let (media, seen, srv_stop, srv) = test_media(3 * PAGE, Duration::ZERO);
         let (archive, entry) = (media.archive.clone(), media.e.clone());
@@ -3103,6 +3769,276 @@ mod tests {
         srv.join().unwrap();
     }
 
+    fn stored_zip(name: &str, payload: &[u8]) -> Vec<u8> {
+        let nb = name.as_bytes();
+        let nlen = nb.len() as u16;
+        let plen = payload.len() as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&plen.to_le_bytes());
+        out.extend_from_slice(&plen.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(nb);
+        out.extend_from_slice(payload);
+        let cd_offset = out.len() as u32;
+        out.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&plen.to_le_bytes());
+        out.extend_from_slice(&plen.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(nb);
+        let cd_size = out.len() as u32 - cd_offset;
+        out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn suffix_rejection_falls_back_to_explicit_range_and_lists_entries() {
+        let raw = stored_zip("Show.S01E01.mkv", b"fake-video-payload-bytes");
+        let data = Arc::new(raw);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let ranges = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let ranges_srv = ranges.clone();
+        listener.set_nonblocking(true).unwrap();
+        let srv = thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let data = data.clone();
+                let ranges_srv = ranges_srv.clone();
+                handles.push(thread::spawn(move || {
+                    let mut req = String::new();
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    let range = req
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("Range: bytes=")
+                                .or_else(|| l.strip_prefix("range: bytes="))
+                        })
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default();
+                    ranges_srv.lock().push(range.clone());
+                    // Reject suffix requests (`bytes=-N`) just like servers/CDNs that refuse negative ranges.
+                    if range.starts_with('-') {
+                        let _ = write!(
+                            s,
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        return;
+                    }
+                    let Some((a, b)) = range.split_once('-') else { return };
+                    let a: usize = a.parse().unwrap();
+                    let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    let body = &data[a..=b];
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        body.len()
+                    );
+                    let _ = s.write_all(body);
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        let url = format!("http://{addr}/season.zip");
+        let Source::List(col) = detect(url).unwrap() else {
+            panic!("expected ZIP collection after suffix fallback");
+        };
+        assert_eq!(col.entries.len(), 1);
+        assert_eq!(col.entries[0].name, "Show.S01E01.mkv");
+        assert!(col.entries[0].supported);
+        let seen = ranges.lock().clone();
+        assert!(seen.iter().any(|r| r.starts_with('-')), "expected initial suffix probe: {seen:?}");
+        assert!(seen.iter().any(|r| r == "0-3"), "expected 0-3 fallback probe: {seen:?}");
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn separate_archive_links_open_in_parallel() {
+        let mut servers = Vec::new();
+        let mut urls = Vec::new();
+        let stop = Arc::new(AtomicBool::new(false));
+        for idx in 1..=6 {
+            let raw = stored_zip(&format!("Show.S01E{idx:02}.mkv"), b"payload");
+            let data = Arc::new(raw);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let stop_srv = stop.clone();
+            listener.set_nonblocking(true).unwrap();
+            servers.push(thread::spawn(move || {
+                while !stop_srv.load(Ordering::Relaxed) {
+                    let Ok((mut s, _)) = listener.accept() else {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    let _ = s.set_nonblocking(false);
+                    let mut req = String::new();
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    // Simulate 250ms per archive origin latency.
+                    thread::sleep(Duration::from_millis(250));
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len() - 1,
+                        data.len(),
+                        data.len()
+                    );
+                    let _ = s.write_all(&data);
+                }
+            }));
+            urls.push(format!("http://{addr}/part{idx}.zip"));
+        }
+        let started = std::time::Instant::now();
+        let Source::List(col) = detect(urls.join("\n")).unwrap() else {
+            panic!("expected multi-part ZIP collection");
+        };
+        let elapsed = started.elapsed();
+        assert_eq!(col.entries.len(), 6);
+        assert!(
+            elapsed < Duration::from_millis(650),
+            "6 archive links at 250ms each must open in one parallel wave, took {elapsed:?}"
+        );
+        stop.store(true, Ordering::Relaxed);
+        for h in servers {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn extensionless_direct_probe_seeds_disk_cache_and_filename() {
+        let _dir_guard = crate::disk_cache::test_root_lock();
+        let total = 65536usize;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let expected = payload.clone();
+        let data = Arc::new(payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let reqs = Arc::new(parking_lot::Mutex::new(Vec::<(usize, usize)>::new()));
+        let reqs_srv = reqs.clone();
+        listener.set_nonblocking(true).unwrap();
+        let srv = thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let data = data.clone();
+                let reqs_srv = reqs_srv.clone();
+                handles.push(thread::spawn(move || {
+                    let mut req = String::new();
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    let range = req
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("Range: bytes=")
+                                .or_else(|| l.strip_prefix("range: bytes="))
+                        })
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default();
+                    let (a, b) = range.split_once('-').unwrap();
+                    let a: usize = a.parse().unwrap();
+                    let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    reqs_srv.lock().push((a, b));
+                    let body = &data[a..=b];
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Disposition: attachment; filename=\"My.Show.S01E02.mkv\"\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        body.len()
+                    );
+                    let _ = s.write_all(body);
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        let url = format!("http://{addr}/dl/opaque-token");
+        let Source::Direct(resolved) = detect(url.clone()).unwrap() else {
+            panic!("expected direct source");
+        };
+        assert_eq!(resolved, url);
+        assert_eq!(
+            crate::disk_cache::cached_remote_filename(&url).as_deref(),
+            Some("My Show · S01E02")
+        );
+        let session = crate::disk_cache::Session::start(&url, NetworkCache {
+            disk_enabled: true,
+            retention_minutes: 0,
+            ..Default::default()
+        }).unwrap();
+        let resp = ureq::get(&session.url).call().unwrap();
+        let got = resp.into_body().read_to_vec().unwrap();
+        assert_eq!(got, expected);
+        // First request 0..32767 was done in detect(); Session starts directly at 32768 without re-fetching 0..32767.
+        let seen = reqs.lock().clone();
+        assert_eq!(seen.iter().filter(|(a, _)| *a == 0).count(), 1, "expected zero duplicate byte-0 handshake: {seen:?}");
+        assert!(seen.iter().any(|(a, _)| *a == 32768), "expected pool to resume directly at 32768: {seen:?}");
+        drop(session);
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
     #[test]
     fn buffered_aligns_vbr_bytes_to_playhead_anchor() {
         let (media, _seen, stop, srv) = test_media(10 * PAGE, Duration::ZERO);
@@ -3134,6 +4070,111 @@ mod tests {
         assert_eq!(ranges.len(), 1);
         assert!((ranges[0].0 - 300.).abs() < 0.01, "expected playhead-aligned start ~300s, got {:?}", ranges);
         assert!((ranges[0].1 - 580.).abs() < 0.01, "expected piecewise-linear end ~580s, got {:?}", ranges);
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn coalesced_prefetch_batches_large_files_while_serving_decoder_reads() {
+        let _dir_guard = crate::disk_cache::test_root_lock();
+        let total = 140 * PAGE;
+        let (media, seen, stop, srv) = test_media(total, Duration::from_millis(5));
+        let config = NetworkCache { disk_mb: 64, disk_forward_pct: 50, ..Default::default() };
+        *media.config.lock() = config;
+        let id = Media::disk_identity(&media.archive, &media.e);
+        *media.disk.lock() = crate::disk_cache::PageCache::open(&id, total, "test", PAGE, config);
+        let target_end = 14 * PAGE;
+        let started = std::time::Instant::now();
+        loop {
+            *media.prefetch.window.lock() = Some(prefetch::Window {
+                focus: 0,
+                rate: PAGE as f64,
+                until_skip: None,
+                updated: std::time::Instant::now(),
+            });
+            media.fill();
+            let offsets = media.disk.lock().as_ref().unwrap().offsets();
+            if (0..14u64).all(|i| offsets.contains(&(i * PAGE))) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(6), "timed out waiting for {target_end}: {offsets:?}");
+            thread::sleep(Duration::from_millis(10));
+        }
+        // Pages 0 and PAGE fetch individually, then pages 2..14 coalesce into batches instead of 12 separate GETs.
+        let reqs = seen.lock().clone();
+        assert!(reqs.len() <= 7, "expected coalesced multi-page requests, got {}: {reqs:?}", reqs.len());
+        media.page(6 * PAGE).unwrap();
+        assert_eq!(seen.lock().len(), reqs.len(), "decoder read must hit cached batch pages");
+        media.disk.lock().as_mut().unwrap().discard_on_drop();
+        stop.store(true, Ordering::Relaxed);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn inspect_source_reuses_probe_for_direct_links_and_detects_zips() {
+        let _dir_guard = crate::disk_cache::test_root_lock();
+        let total = 65536usize;
+        let payload: Vec<u8> = (0..total).map(|i| (i % 241) as u8).collect();
+        let data = Arc::new(payload);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop.clone();
+        let req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let req_srv = req_count.clone();
+        listener.set_nonblocking(true).unwrap();
+        let srv = thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_srv.load(Ordering::Relaxed) {
+                let Ok((mut s, _)) = listener.accept() else {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                let _ = s.set_nonblocking(false);
+                let data = data.clone();
+                let req_srv = req_srv.clone();
+                handles.push(thread::spawn(move || {
+                    let mut req = String::new();
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        req.push_str(&line);
+                    }
+                    let range = req
+                        .lines()
+                        .find_map(|l| l.strip_prefix("Range: bytes=").or_else(|| l.strip_prefix("range: bytes=")))
+                        .map(|s| s.trim().to_owned())
+                        .unwrap_or_default();
+                    req_srv.fetch_add(1, Ordering::Relaxed);
+                    let (a, b) = range.split_once('-').unwrap();
+                    let a: usize = a.parse().unwrap();
+                    let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
+                    let body = &data[a..=b];
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Disposition: attachment; filename=\"Anatomy.of.a.Fall.2024.1080p.mkv\"\r\nContent-Range: bytes {a}-{b}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len(),
+                        body.len()
+                    );
+                    let _ = s.write_all(body);
+                }));
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+        let url = format!("http://{addr}/api/file/opaque?download");
+        let InspectedSource::Direct(info) = inspect_source(url.clone()).unwrap() else {
+            panic!("expected InspectedSource::Direct");
+        };
+        assert_eq!(info.url, url);
+        assert_eq!(info.size_bytes, Some(total as u64));
+        assert_eq!(info.raw_name.as_deref(), Some("Anatomy.of.a.Fall.2024.1080p.mkv"));
+        assert_eq!(info.file_name.as_deref(), Some("Anatomy of a Fall (2024)"));
+        assert_eq!(req_count.load(Ordering::Relaxed), 1);
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();
     }

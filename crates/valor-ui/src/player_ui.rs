@@ -444,8 +444,10 @@ pub struct PlayerUiState {
     pub position_preview: Option<f64>,
     pub is_seeking: bool,
     pub seek_hold: Option<(f64, Instant)>,
-    /// Pending destination used to accumulate rapid relative skips.
     pub zip_landing: Option<f64>,
+    // Once playback commits to a cold opening, don't jump halfway through it.
+    pub(crate) cold_opening: Option<(u64, f64)>,
+    /// Pending destination used to accumulate rapid relative skips.
     pub skip_transition: Option<SkipTransitionState>,
     pub bookmarks: Vec<Bookmark>,
     pub bookmark_fingerprint: Option<String>,
@@ -584,7 +586,7 @@ impl PlayerUiState {
         self.zip_landing = None;
         let duration = snapshot.duration_secs;
         let pos = snapshot.position_secs;
-        if duration <= 1.0 || !duration.is_finite() || snapshot.seek_blocked { return None; }
+        if duration <= 1.0 || !duration.is_finite() { return None; }
         let (bm, end, credits) = self.bookmarks.iter().filter_map(|bm| {
             if self.skipped_segment_ids.contains(&bm.id) || self.dismissed_segment_ids.contains(&bm.id) {
                 return None;
@@ -596,6 +598,11 @@ impl PlayerUiState {
                 _ => return None,
             };
             let end = self.segment_end(bm, duration)?;
+            if matches!(bm.category.as_str(), "intro" | "recap")
+                && self.cold_opening.is_some_and(|(token, through)| token == snapshot.token && end <= through)
+            {
+                return None;
+            }
             (bm.start_secs >= 0.0 && end <= duration && end > bm.start_secs + 1.0 && pos < end - 0.5)
                 .then_some((bm, end, credits))
         }).min_by(|a, b| a.0.start_secs.total_cmp(&b.0.start_secs))?;
@@ -606,13 +613,22 @@ impl PlayerUiState {
             _ => 0.0,
         };
         let distance = (bm.start_secs + lead - pos).max(0.0);
-        if distance <= 60. && end < duration - 0.5 { self.zip_landing = Some(end); }
-        // Require actual downloaded buffer on network streams before firing an auto-skip,
-        // so opening a new file at 0:00 never aborts the initial fetch to jump into unbuffered data.
-        if distance == 0.0 && snapshot.state == PlaybackState::Playing
-            && !self.is_seeking && !snapshot.seek_in_progress && self.skip_transition.is_none()
-            && has_buffered_playback(snapshot)
-        {
+        let opening = matches!(bm.category.as_str(), "intro" | "recap")
+            && snapshot.path.as_deref().is_some_and(valor_player::is_network_source);
+        let due = distance == 0. && snapshot.state == PlaybackState::Playing
+            && !self.is_seeking && !snapshot.seek_in_progress && self.skip_transition.is_none();
+        if opening {
+            // Keep ordinary read-ahead running. Capping it at the marker makes
+            // it impossible for the demuxer to build a playable landing.
+            if !due { return None; }
+            if !snapshot.playable_landing(end) || !has_buffered_playback(snapshot) {
+                self.cold_opening = Some((snapshot.token, end));
+                return None;
+            }
+        }
+        if snapshot.seek_blocked { return None; }
+        if !opening && distance <= 60. && end < duration - 0.5 { self.zip_landing = Some(end); }
+        if due && has_buffered_playback(snapshot) {
             self.skipped_segment_ids.insert(bm.id.clone());
             self.active_skip_prompt_started = None;
             if credits && end >= duration - 0.5 && self.auto_next && snapshot.queue_index + 1 < snapshot.queue.len() {
@@ -648,6 +664,7 @@ impl Default for PlayerUiState {
             is_seeking: false,
             seek_hold: None,
             zip_landing: None,
+            cold_opening: None,
             skip_transition: None,
             bookmarks: Vec::new(),
             bookmark_fingerprint: None,

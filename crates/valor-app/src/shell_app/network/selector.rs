@@ -1,4 +1,4 @@
-use super::{identify, item, remote_zip, stream_ui, HashMap, PlaybackPosition};
+use super::{identify, stream_ui, HashMap, PlaybackPosition};
 use egui::{vec2, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, Ui};
 use std::sync::mpsc::Receiver;
 use valor_ui::ui_helpers::truncate_text_exact;
@@ -20,6 +20,7 @@ pub(super) struct TmdbMatchItem {
 pub(super) struct SelectorUiState {
     pub query: String,
     pub auto_searched: bool,
+    pending_auto_match: bool,
     pub show_search: bool,
     pub last_searched_query: String,
     pub last_typed_at: Option<f64>,
@@ -60,10 +61,22 @@ fn close_button(ui: &mut Ui, close_rect: Rect, salt: &str, tooltip: &str) -> boo
     close_resp.clicked()
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct SelectorItem {
+    pub raw_name: String,
+    pub display_name: String,
+    pub fingerprint: String,
+    pub detail: String,
+    pub supported: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show_with_tmdb(
     ui: &mut Ui,
-    entries: &[remote_zip::Entry],
+    items: &[SelectorItem],
+    parts: usize,
+    is_zip: bool,
+    direct_summary: &str,
     positions: &HashMap<String, PlaybackPosition>,
     remember: &mut bool,
     sel: &mut SelectorUiState,
@@ -71,19 +84,27 @@ pub(super) fn show_with_tmdb(
     has_tmdb_key: bool,
 ) -> Action {
     let mut action = Action::default();
+    let single = items.len() == 1;
+    let first = items.first().map(|item| identify(&item.raw_name));
+    let episodic = first.as_ref().is_some_and(|info| info.episode.is_some());
+    let expected_kind = if episodic { "tv" } else { "movie" };
     if let Some(rx) = &sel.pending {
         if let Ok(res) = rx.try_recv() {
             sel.pending = None;
+            let auto_match = std::mem::take(&mut sel.pending_auto_match);
             match res {
                 Some(list) if list.is_empty() => {
                     sel.results.clear();
                     sel.status = "No matches found. Try a title or numeric TMDB ID.".into();
                 }
                 Some(list) => {
-                    // Auto-select the top match on the initial automatic lookup so the whole archive
-                    // receives its TMDB ID immediately without requiring manual clicks.
-                    if sel.active_match.is_none() {
-                        if let Some(first) = list.first().cloned() {
+                    // A manual search must never persist an unconfirmed result.
+                    if auto_match && sel.active_match.is_none()
+                        && sel.last_searched_query == sel.query.trim()
+                        && (single || episodic)
+                    {
+                        if let Some(first) = list.iter().find(|m| m.media_type == expected_kind
+                            && m.title.eq_ignore_ascii_case(sel.query.trim())).cloned() {
                             sel.active_match = Some(first.clone());
                             action.apply_tmdb = Some(first);
                         }
@@ -99,15 +120,35 @@ pub(super) fn show_with_tmdb(
         }
     }
 
-    let base_title = entries
+    let base_title = items
         .first()
-        .map(|e| identify(&e.name).title)
+        .map(|e| {
+            let parsed = identify(&e.raw_name).title;
+            let fallback = if !e.display_name.is_empty() {
+                e.display_name.clone()
+            } else {
+                e.raw_name.clone()
+            };
+            let chosen = if parsed.trim().is_empty()
+                || valor_player::is_generic_or_opaque_remote_title(&parsed)
+            {
+                fallback
+            } else {
+                parsed
+            };
+            if valor_player::is_generic_or_opaque_remote_title(&chosen) {
+                String::new()
+            } else {
+                chosen
+            }
+        })
         .unwrap_or_default();
-    if sel.query.is_empty() && !base_title.is_empty() {
+    if !sel.auto_searched && sel.query.is_empty() && !base_title.is_empty() {
         sel.query = base_title.clone();
     }
     if !sel.auto_searched && has_tmdb_key && !sel.query.trim().is_empty() {
         sel.auto_searched = true;
+        sel.pending_auto_match = true;
         let q = sel.query.trim().to_owned();
         sel.last_searched_query = q.clone();
         action.search_tmdb = Some(q);
@@ -117,8 +158,7 @@ pub(super) fn show_with_tmdb(
         .as_ref()
         .map(|m| m.title.as_str())
         .filter(|s| !s.is_empty())
-        .unwrap_or(&base_title);
-    let parts = entries.iter().map(|e| e.part + 1).max().unwrap_or_default();
+        .unwrap_or(&base_title).to_owned();
     let screen = ui.ctx().content_rect();
     let wide = screen.width() >= 580.;
     let modal_w = (screen.width() - 56.).clamp(300., if wide { 540. } else { 420. });
@@ -126,16 +166,22 @@ pub(super) fn show_with_tmdb(
     ui.set_max_width(modal_w);
 
     let header_title = if display_title.is_empty() {
-        "Choose a video"
+        if is_zip { "Choose a video" } else { "Remote stream" }
     } else {
-        display_title
+        display_title.as_str()
     };
-    let summary = format!(
-        "{} video{} · {parts} part{}",
-        entries.len(),
-        if entries.len() == 1 { "" } else { "s" },
-        if parts == 1 { "" } else { "s" }
-    );
+    let summary = if single && is_zip {
+        "ZIP archive".to_owned()
+    } else if is_zip {
+        format!(
+            "{} video{} · {parts} part{}",
+            items.len(),
+            if items.len() == 1 { "" } else { "s" },
+            if parts == 1 { "" } else { "s" }
+        )
+    } else {
+        direct_summary.to_owned()
+    };
     let (hrow, _) = ui.allocate_exact_size(vec2(modal_w, 34.), Sense::hover());
     let badge_c = hrow.left_center() + vec2(15., 0.);
     ui.painter()
@@ -150,8 +196,9 @@ pub(super) fn show_with_tmdb(
         egui::pos2(close_rect.left() - 8., hrow.center().y + 15.),
     );
     let title_x = badge_c.x + 26.;
-    let right_limit = add_rect.left() - 10.;
-    let title_max_w = (right_limit - title_x - if wide { 170. } else { 0. }).max(70.);
+    let right_limit = if is_zip { add_rect.left() - 10. } else { close_rect.left() - 10. };
+    let summary_w = ui.painter().layout_no_wrap(summary.clone(), FontId::proportional(11.5), stream_ui::SECONDARY).size().x;
+    let title_max_w = (right_limit - title_x - if wide { summary_w + 14. } else { 0. }).max(32.);
     let title_font = FontId::proportional(19.);
     let title_trunc = truncate_text_exact(ui.painter(), header_title, title_font.clone(), title_max_w);
     let title_bounds = ui.painter().text(
@@ -182,24 +229,26 @@ pub(super) fn show_with_tmdb(
             ui.painter().text(pr.center(), Align2::CENTER_CENTER, "TMDB matched", pill_font, pill_col);
         }
     }
-    let add_resp = ui
-        .interact(add_rect, ui.scope_id().with("zip_hdr_add_part"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Add another ZIP part");
-    ui.painter().rect_filled(
-        add_rect,
-        CornerRadius::same(7),
-        Color32::from_gray(if add_resp.hovered() { 62 } else { 44 }),
-    );
-    ui.painter().text(
-        add_rect.center(),
-        Align2::CENTER_CENTER,
-        "+ Add part",
-        FontId::proportional(12.),
-        Color32::WHITE,
-    );
-    if add_resp.clicked() {
-        action.add_part = true;
+    if is_zip {
+        let add_resp = ui
+            .interact(add_rect, ui.scope_id().with("zip_hdr_add_part"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Add another ZIP part");
+        ui.painter().rect_filled(
+            add_rect,
+            CornerRadius::same(7),
+            Color32::from_gray(if add_resp.hovered() { 62 } else { 44 }),
+        );
+        ui.painter().text(
+            add_rect.center(),
+            Align2::CENTER_CENTER,
+            "+ Add part",
+            FontId::proportional(12.),
+            Color32::WHITE,
+        );
+        if add_resp.clicked() {
+            action.add_part = true;
+        }
     }
     if close_button(ui, close_rect, "zip_hdr_close", "Close (Esc)") {
         action.close = true;
@@ -211,10 +260,21 @@ pub(super) fn show_with_tmdb(
     }
 
     ui.add_space(8.);
-    let reserved = 178.;
-    let body_h = (screen.height() - reserved).clamp(180., 380.);
+    let reserved = if wide { 178. } else { 205. };
+    let body_h = (screen.height() - reserved).clamp(150., 380.);
 
     let mut render_tmdb_panel = |ui: &mut Ui, panel_w: f32, sel: &mut SelectorUiState, action: &mut Action| {
+        if !has_tmdb_key && sel.active_match.is_none() {
+            ui.set_width(panel_w);
+            ui.label(egui::RichText::new("File details").size(13.).strong());
+            if let Some(item) = items.first().filter(|_| single) {
+                ui.add(egui::Label::new(egui::RichText::new(&item.raw_name).size(12.).color(stream_ui::SECONDARY)).wrap());
+            } else {
+                ui.label(egui::RichText::new(&summary).size(12.).color(stream_ui::SECONDARY));
+            }
+            ui.label(egui::RichText::new("Add a TMDB key in Settings for posters and title matching.").size(11.).color(stream_ui::SECONDARY));
+            return;
+        }
         let expand_search = sel.active_match.is_none() || sel.show_search;
         ui.set_width(panel_w);
         egui::Frame::NONE
@@ -228,7 +288,7 @@ pub(super) fn show_with_tmdb(
                 if !expand_search {
                     if let Some(m) = sel.active_match.clone() {
                         let poster_w = inner_w;
-                        let poster_h = (poster_w * 1.42).min((body_h - 104.).max(200.));
+                        let poster_h = (poster_w * 1.42).min((body_h - 130.).max(50.));
                         let (pr, _) = ui.allocate_exact_size(vec2(poster_w, poster_h), Sense::hover());
                         if let Some(tex) = m.poster_path.as_ref().and_then(|p| {
                             textures.get_or_request(ui.ctx(), &p.to_string_lossy(), Some(p))
@@ -422,6 +482,7 @@ pub(super) fn show_with_tmdb(
                         let q = sel.query.trim().to_owned();
                         sel.last_searched_query = q.clone();
                         sel.last_typed_at = None;
+                        sel.pending_auto_match = false;
                         action.search_tmdb = Some(q);
                     }
                 }
@@ -442,6 +503,7 @@ pub(super) fn show_with_tmdb(
                         sel.last_searched_query = suggested.clone();
                         sel.last_typed_at = None;
                         if has_tmdb_key {
+                            sel.pending_auto_match = false;
                             action.search_tmdb = Some(suggested);
                         }
                     }
@@ -557,40 +619,90 @@ pub(super) fn show_with_tmdb(
             });
     };
 
-    let render_episodes = |ui: &mut Ui, list_w: f32, action: &mut Action| {
+    let render_media = |ui: &mut Ui, list_w: f32, sel: &SelectorUiState, action: &mut Action| {
         ui.allocate_ui_with_layout(
-            vec2(list_w, body_h),
+            vec2(list_w, if !wide && single { 150. } else { body_h }),
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_width(list_w);
                 let inner_w = (list_w - 8.).max(180.);
+                if let (true, Some(info)) = (single, &first) {
+                    let matched = sel.active_match.as_ref();
+                    let tv = matched.map_or(episodic, |m| m.media_type == "tv");
+                    let year = matched.and_then(|m| m.year.parse().ok()).or(info.year);
+                    let category = if tv {
+                        "TV EPISODE".to_owned()
+                    } else if let Some(year) = year {
+                        format!("MOVIE   ·   {year}")
+                    } else {
+                        "MOVIE".to_owned()
+                    };
+                    ui.label(egui::RichText::new(category).strong().size(11.).color(ROSE));
+                    let heading = if tv {
+                        match info.episode {
+                            Some(n) => format!("Season {}  ·  Episode {n:02}", info.season.unwrap_or(1)),
+                            None => "Episode".to_owned(),
+                        }
+                    } else if display_title.is_empty() {
+                        "Remote video".to_owned()
+                    } else {
+                        display_title.to_owned()
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(heading).size(20.).strong()).truncate());
+                    let format = [&info.source, &info.video_codec, &info.audio_codec]
+                        .into_iter().flatten().cloned().collect::<Vec<_>>().join("  ·  ");
+                    if !format.is_empty() {
+                        ui.label(egui::RichText::new(format).size(12.).color(stream_ui::SECONDARY));
+                    }
+                    ui.add_space(3.);
+                }
                 egui::ScrollArea::vertical()
                     .id_salt(("zip_videos", &base_title))
                     .min_scrolled_height(HEIGHT)
-                    .max_height(body_h)
-                    .auto_shrink([false, false])
+                    .max_height(if single { HEIGHT } else { body_h })
+                    .auto_shrink([false, single])
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.set_width(inner_w);
                             ui.spacing_mut().item_spacing.y = 6.;
-                            for (i, e) in entries.iter().enumerate() {
-                                let info = identify(&e.name);
-                                let label = match info.episode {
+                            for (i, e) in items.iter().enumerate() {
+                                let info = identify(&e.raw_name);
+                                let progress = positions.get(&e.fingerprint);
+                                let label = if single {
+                                    let tv = sel.active_match.as_ref().map_or(episodic, |m| m.media_type == "tv");
+                                    let verb = match progress {
+                                        Some(p) if p.completed => "Replay",
+                                        Some(p) if p.position_secs > 0. => "Resume",
+                                        _ => "Play",
+                                    };
+                                    if !e.supported { "Unavailable".into() }
+                                    else if tv { format!("{verb} episode") }
+                                    else { format!("{verb} movie") }
+                                } else { match info.episode {
                                     Some(n) => format!("S{} · E{n:02}", info.season.unwrap_or(1)),
-                                    None if info.title.is_empty() => e.name.clone(),
-                                    None => info.title,
-                                };
-                                let mut detail = format!("P{} · {:.2} GB", e.part + 1, e.size as f64 / 1e9);
-                                if let Some(res) = info.resolution.filter(|s| !s.is_empty()) {
-                                    detail.push_str(&format!(" · {res}"));
-                                }
-                                let progress = positions.get(&item(&e.name, e.size, String::new()).fingerprint);
+                                    None => {
+                                        if !info.title.is_empty()
+                                            && !valor_player::is_generic_or_opaque_remote_title(&info.title)
+                                        {
+                                            info.title
+                                        } else if !e.display_name.is_empty()
+                                            && !valor_player::is_generic_or_opaque_remote_title(&e.display_name)
+                                        {
+                                            e.display_name.clone()
+                                        } else if let Some(m) = sel.active_match.as_ref().filter(|m| !m.title.is_empty()) {
+                                            m.title.clone()
+                                        } else {
+                                            e.raw_name.clone()
+                                        }
+                                    }
+                                }};
                                 let (rect, response) = ui.allocate_exact_size(
                                     vec2(inner_w, HEIGHT),
                                     if e.supported { Sense::click() } else { Sense::hover() },
                                 );
-                                paint_row(ui, rect, &response, &label, &detail, e.supported, progress);
-                                if response.on_hover_text(&e.name).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && e.supported {
+                                paint_row(ui, rect, &response, &label, &e.detail, e.supported, progress);
+                                let response = response.on_hover_text(&e.raw_name);
+                                if e.supported && response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                     action.pick = Some(i);
                                 }
                             }
@@ -613,13 +725,12 @@ pub(super) fn show_with_tmdb(
                     render_tmdb_panel(ui, left_w, sel, &mut action);
                 },
             );
-            render_episodes(ui, right_w, &mut action);
+            render_media(ui, right_w, sel, &mut action);
         });
     } else {
-        ui.vertical(|ui| {
-            render_tmdb_panel(ui, modal_w, sel, &mut action);
-            ui.add_space(10.);
-            render_episodes(ui, modal_w, &mut action);
+        egui::ScrollArea::vertical().id_salt("compact_media").max_height(body_h).show(ui, |ui| {
+            render_media(ui, modal_w - 10., sel, &mut action);
+            render_tmdb_panel(ui, modal_w - 10., sel, &mut action);
         });
     }
 
@@ -630,215 +741,50 @@ pub(super) fn show_with_tmdb(
     action
 }
 
-pub(super) fn show_loading(ui: &mut Ui, title_hint: &str, reduced: bool) -> bool {
-    let mut close = false;
-    let t = ui.ctx().input(|i| i.time) as f32;
-    let screen = ui.ctx().content_rect();
-    let wide = screen.width() >= 580.;
-    let modal_w = (screen.width() - 56.).clamp(300., if wide { 540. } else { 420. });
-    ui.set_width(modal_w);
-    ui.set_max_width(modal_w);
-
-    let shimmer_fill = |phase_offset: f32| -> Color32 {
-        if reduced {
-            return Color32::from_rgb(38, 38, 45);
-        }
-        let wave = ((t * 2.2 - phase_offset).sin() * 0.5 + 0.5).clamp(0., 1.);
-        let v = (32.0 + wave * 24.0) as u8;
-        Color32::from_rgb(v, v, v.saturating_add(6))
-    };
-
-    let (hrow, _) = ui.allocate_exact_size(vec2(modal_w, 34.), Sense::hover());
-    let badge_c = hrow.left_center() + vec2(15., 0.);
-    ui.painter()
-        .circle_filled(badge_c, 15., Color32::from_rgba_unmultiplied(229, 9, 20, 42));
-    let gs = Stroke::new(1.3, stream_ui::RED);
-    ui.painter().circle_stroke(badge_c, 8.0, gs);
-    ui.painter().line_segment([badge_c - vec2(8.0, 0.), badge_c + vec2(8.0, 0.)], gs);
-    ui.painter().add(egui::Shape::ellipse_stroke(badge_c, vec2(4.0, 8.0), gs));
-
-    let title_x = badge_c.x + 26.;
-    let close_rect = Rect::from_center_size(hrow.right_center() - vec2(15., 0.), vec2(30., 30.));
-    let right_limit = close_rect.left() - 12.;
-    if !title_hint.trim().is_empty() && title_hint.len() > 2 && title_hint.contains(' ') {
-        let font = FontId::proportional(17.5);
-        let max_tw = (right_limit - title_x - 120.).max(80.);
-        let trunc = truncate_text_exact(ui.painter(), title_hint, font.clone(), max_tw);
-        let tb = ui.painter().text(
-            egui::pos2(title_x, hrow.center().y),
-            Align2::LEFT_CENTER,
-            trunc,
-            font,
-            Color32::from_white_alpha(220),
-        );
-        if tb.right() + 100. <= right_limit {
-            ui.painter().text(
-                egui::pos2(tb.right() + 10., hrow.center().y + 1.),
-                Align2::LEFT_CENTER,
-                "Reading archive…",
-                FontId::proportional(11.5),
-                stream_ui::SECONDARY,
-            );
-        }
-    } else {
-        let bar_w = (right_limit - title_x - 118.).clamp(90., 180.);
-        let bar = Rect::from_min_size(egui::pos2(title_x, hrow.center().y - 8.), vec2(bar_w, 16.));
-        ui.painter().rect_filled(bar, CornerRadius::same(6), shimmer_fill(0.0));
-        if bar.right() + 106. <= right_limit {
-            ui.painter().text(
-                egui::pos2(bar.right() + 10., hrow.center().y + 1.),
-                Align2::LEFT_CENTER,
-                "Reading archive…",
-                FontId::proportional(11.5),
-                stream_ui::SECONDARY,
-            );
+pub(super) fn show_loading(ui: &mut Ui, title_hint: &str, direct: bool, reduced: bool) -> bool {
+    let width = stream_ui::width(ui.ctx(), 430.);
+    ui.set_width(width);
+    let (row, _) = ui.allocate_exact_size(vec2(width, 72.), Sense::hover());
+    let close = Rect::from_center_size(row.right_center() - vec2(15., 15.), vec2(30., 30.));
+    let p = ui.painter();
+    // A small portrait tile keeps the layout stable even without artwork or metadata.
+    let tile = Rect::from_min_size(row.min, vec2(48., 72.));
+    p.rect_filled(tile, 9., Color32::from_rgb(49, 27, 36));
+    p.rect_stroke(tile, 9., Stroke::new(1., Color32::from_white_alpha(24)), egui::StrokeKind::Inside);
+    let c = tile.center();
+    for x in [-18., 18.] {
+        for y in [-24., -12., 0., 12., 24.] {
+            p.rect_filled(Rect::from_center_size(c + vec2(x, y), vec2(4., 6.)), 1., Color32::from_white_alpha(40));
         }
     }
+    p.add(egui::Shape::convex_polygon(
+        vec![c + vec2(-6., -9.), c + vec2(9., 0.), c + vec2(-6., 9.)], ROSE, Stroke::NONE,
+    ));
 
-    if close_button(ui, close_rect, "zip_skel_close", "Cancel (Esc)") {
-        close = true;
-    }
+    let x = tile.right() + 16.;
+    let title = if title_hint.trim().is_empty() || valor_player::is_generic_or_opaque_remote_title(title_hint) {
+        if direct { "Video link" } else { "ZIP archive" }
+    } else { title_hint.trim() };
+    let font = FontId::proportional(17.);
+    let title = truncate_text_exact(p, title, font.clone(), close.left() - x - 8.);
+    p.text(egui::pos2(x, row.top() + 20.), Align2::LEFT_CENTER, title, font, Color32::WHITE);
+    p.text(egui::pos2(x, row.top() + 43.), Align2::LEFT_CENTER,
+        if direct { "Checking link…" } else { "Finding videos in ZIP…" },
+        FontId::proportional(12.), stream_ui::SECONDARY);
 
-    ui.add_space(4.);
-    let (track, _) = ui.allocate_exact_size(vec2(modal_w, 2.), Sense::hover());
-    ui.painter().rect_filled(track, 1., Color32::from_white_alpha(18));
-    if !reduced && track.width() > 24. {
-        let phase = (t * 0.72) % 1.0;
-        let seg_w = track.width() * 0.34;
-        let x0 = track.left() + (track.width() + seg_w) * phase - seg_w;
-        let seg = Rect::from_min_max(
-            egui::pos2(x0.max(track.left()), track.top()),
-            egui::pos2((x0 + seg_w).min(track.right()), track.bottom()),
-        );
-        if seg.width() > 1. {
-            ui.painter().rect_filled(seg, 1., stream_ui::RED);
-        }
-    } else {
-        ui.painter().rect_filled(track, 1., stream_ui::RED.gamma_multiply(0.55));
-    }
-
-    ui.add_space(8.);
-    let reserved = 178.;
-    let body_h = (screen.height() - reserved).clamp(180., 380.);
-
-    let paint_left = |ui: &mut Ui, w: f32| {
-        ui.set_width(w);
-        ui.spacing_mut().item_spacing.y = 6.;
-        let poster_h = (w * 1.42).min((body_h - 104.).max(200.));
-        let (pr, _) = ui.allocate_exact_size(vec2(w, poster_h), Sense::hover());
-        ui.painter().rect_filled(pr, CornerRadius::same(10), shimmer_fill(0.15));
-        if !reduced {
-            let sweep = (t * 0.68) % 1.0;
-            let gx = pr.left() + (pr.width() + 90.) * sweep - 45.;
-            let band = Rect::from_min_max(
-                egui::pos2(gx.max(pr.left()), pr.top()),
-                egui::pos2((gx + 46.).min(pr.right()), pr.bottom()),
-            );
-            if band.width() > 1. {
-                ui.painter().rect_filled(
-                    band,
-                    CornerRadius::same(10),
-                    Color32::from_white_alpha(12),
-                );
-            }
-        }
-        ui.add_space(2.);
-        let (t1, _) = ui.allocate_exact_size(vec2(w, 15.), Sense::hover());
-        ui.painter().rect_filled(
-            Rect::from_min_size(t1.min, vec2(w * 0.78, 15.)),
-            CornerRadius::same(5),
-            shimmer_fill(0.3),
-        );
-        let (t2, _) = ui.allocate_exact_size(vec2(w, 11.), Sense::hover());
-        ui.painter().rect_filled(
-            Rect::from_min_size(t2.min, vec2(w * 0.50, 11.)),
-            CornerRadius::same(4),
-            shimmer_fill(0.45),
-        );
-        let (t3, _) = ui.allocate_exact_size(vec2(w, 10.), Sense::hover());
-        ui.painter().rect_filled(
-            Rect::from_min_size(t3.min, vec2(w * 0.36, 10.)),
-            CornerRadius::same(4),
-            shimmer_fill(0.55),
-        );
-        ui.add_space(2.);
-        let (btn_r, _) = ui.allocate_exact_size(vec2(w, 36.), Sense::hover());
-        ui.painter().rect_filled(btn_r, CornerRadius::same(8), Color32::from_gray(36));
-    };
-
-    let paint_right = |ui: &mut Ui, list_w: f32| {
-        ui.allocate_ui_with_layout(
-            vec2(list_w, body_h),
-            egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                ui.set_width(list_w);
-                let inner_w = (list_w - 8.).max(180.);
-                let rows = ((body_h + 6.) / (HEIGHT + 6.)).floor().clamp(3., 7.) as usize;
-                ui.spacing_mut().item_spacing.y = 6.;
-                for idx in 0..rows {
-                    let phase = 0.25 + idx as f32 * 0.22;
-                    let (rect, _) = ui.allocate_exact_size(vec2(inner_w, HEIGHT), Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(rect, 10, Color32::from_rgb(29, 29, 34));
-                    p.rect_stroke(rect, 10, Stroke::new(1., Color32::from_rgb(42, 42, 50)), egui::StrokeKind::Inside);
-                    let dot_c = rect.left_center() + vec2(29., 0.);
-                    p.circle_filled(dot_c, 16., shimmer_fill(phase));
-                    let lw = (rect.width() - 78.).max(60.);
-                    p.rect_filled(
-                        Rect::from_min_size(rect.left_center() + vec2(56., -13.), vec2(lw * 0.42, 11.)),
-                        CornerRadius::same(4),
-                        shimmer_fill(phase + 0.08),
-                    );
-                    p.rect_filled(
-                        Rect::from_min_size(rect.left_center() + vec2(56., 4.), vec2(lw * 0.68, 9.)),
-                        CornerRadius::same(4),
-                        shimmer_fill(phase + 0.16),
-                    );
-                }
-            },
-        );
-    };
-
-    if wide {
-        let left_w = 240.0;
-        let gap = 12.0;
-        let right_w = (modal_w - left_w - gap).max(220.);
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.allocate_ui_with_layout(
-                vec2(left_w, body_h),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| paint_left(ui, left_w),
-            );
-            paint_right(ui, right_w);
-        });
-    } else {
-        ui.vertical(|ui| {
-            paint_left(ui, modal_w);
-            ui.add_space(10.);
-            paint_right(ui, modal_w);
-        });
-    }
-
-    ui.add_space(6.);
-    ui.separator();
-    let (frow, _) = ui.allocate_exact_size(vec2(modal_w, 22.), Sense::hover());
-    ui.painter().text(
-        frow.left_center(),
-        Align2::LEFT_CENTER,
-        "Fetching metadata and episodes · Esc to cancel",
-        FontId::proportional(11.5),
-        stream_ui::SECONDARY,
-    );
-
+    let track = Rect::from_min_size(egui::pos2(x, row.bottom() - 10.), vec2(row.right() - x, 3.));
+    p.rect_filled(track, 2., Color32::from_white_alpha(24));
     if !reduced {
+        let phase = ui.ctx().input(|i| (i.time * 3.6).cos() as f32);
+        let center = track.center() + vec2(phase * track.width() * 0.34, 0.);
+        p.rect_filled(Rect::from_center_size(center, vec2(track.width() * 0.32, 3.)), 2., stream_ui::RED);
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(32));
     }
-    close || ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    close_button(ui, close, "zip_skel_close", "Cancel (Esc)")
+        || ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
 fn row(
     ui: &mut Ui,
     label: &str,
@@ -1117,6 +1063,133 @@ fn zip_status_and_controls_fit_compact_and_desktop_windows() {
                     "Part 1   ·   7.61 GB   ·   2160P",
                 ] {
                     assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()==expected && screen.intersect(s.clip_rect).contains_rect(Rect::from_min_size(t.pos,t.galley.size())))), "{expected} at {width}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn direct_movie_selector_displays_clean_title_without_episode_tags_or_add_part() {
+    let ctx = egui::Context::default();
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 600.));
+    let mut textures = valor_ui::LruTextureCache::default();
+    let mut sel = SelectorUiState {
+        active_match: Some(TmdbMatchItem {
+            id: 915935,
+            media_type: "movie".into(),
+            title: "Anatomy of a Fall".into(),
+            year: "2023".into(),
+            rating: 7.5,
+            poster_path: None,
+        }),
+        ..Default::default()
+    };
+    let mut remember = true;
+    let items = [SelectorItem {
+        raw_name: "Anatomy.of.a.Fall.2024.1080p.BluRay.REMUX.mkv".into(),
+        display_name: "Anatomy of a Fall (2024)".into(),
+        fingerprint: "https://example.org/movie.mkv".into(),
+        detail: "example.org · 35.34 GB · 1080P".into(),
+        supported: true,
+    }];
+    let positions = HashMap::new();
+    let mut texts = Vec::new();
+    for frame in 0..3 {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                stream_ui::dialog(egui::Id::unique("direct_movie_test")).show(ui.ctx(), |ui| {
+                    show_with_tmdb(
+                        ui,
+                        &items,
+                        1,
+                        false,
+                        "Direct stream · 35.34 GB",
+                        &positions,
+                        &mut remember,
+                        &mut sel,
+                        &mut textures,
+                        false,
+                    );
+                });
+            },
+        );
+        if frame == 2 {
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+        }
+        out.textures_delta.clear();
+    }
+    assert!(texts.iter().any(|t| t == "Anatomy of a Fall"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "example.org · 35.34 GB · 1080P"), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "TMDB matched"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "+ Add part"), "direct stream must omit + Add part: {texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("S1 · E")), "movie must not show fake season/episode tags: {texts:?}");
+}
+
+#[test]
+fn single_zip_episode_and_movie_show_distinct_actions() {
+    for width in [360., 960.] {
+        for (name, expected) in [
+            ("Show.S02E03.mkv", ["Season 2  ·  Episode 03", "Play episode"]),
+            ("Film.2024.1080p.mkv", ["MOVIE   ·   2024", "Play movie"]),
+        ] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 450.));
+            let mut textures = valor_ui::LruTextureCache::default();
+            let mut sel = SelectorUiState::default();
+            let items = [SelectorItem {
+                raw_name: name.into(), display_name: String::new(), fingerprint: name.into(),
+                detail: "1.25 GB".into(), supported: true,
+            }];
+            for frame in 0..4 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    stream_ui::dialog(egui::Id::unique("single_zip")).show(ui.ctx(), |ui| {
+                        show_with_tmdb(ui, &items, 1, true, "", &HashMap::new(), &mut true, &mut sel, &mut textures, false);
+                    });
+                });
+                out.textures_delta.clear();
+                if frame == 3 {
+                    for text in expected {
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Text(t) if t.galley.text() == text && screen.intersect(s.clip_rect)
+                            .contains_rect(Rect::from_min_size(t.pos, t.galley.size())))), "{text} at {width}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn loading_card_fits_and_identifies_source() {
+    for width in [360., 960.] {
+        for direct in [true, false] {
+            let ctx = egui::Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 450.));
+            for frame in 0..3 {
+                let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| {
+                    stream_ui::dialog(egui::Id::unique("loading_test")).show(ui.ctx(), |ui| {
+                        show_loading(ui, "Arrival", direct, true);
+                    });
+                });
+                out.textures_delta.clear();
+                if frame == 2 {
+                    for label in ["Arrival", if direct { "Checking link…" } else { "Finding videos in ZIP…" }] {
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Text(t) if t.galley.text() == label
+                            && screen.contains_rect(Rect::from_min_size(t.pos, t.galley.size())))));
+                    }
                 }
             }
         }

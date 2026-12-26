@@ -85,7 +85,7 @@ impl ServerMediaItem {
         if self.fingerprint.is_empty() { &self.stream_url } else { &self.fingerprint }
     }
 
-    fn media_item(&self) -> valor_core::models::MediaItem {
+    pub fn media_item(&self) -> valor_core::models::MediaItem {
         valor_core::models::MediaItem {
             peer_metadata: self.peer_metadata(),
             id: format!("remote:{}:{}", self.server_id, self.id),
@@ -123,7 +123,7 @@ impl ServerMediaItem {
 
     pub fn peer_metadata(&self) -> Option<valor_core::models::PeerMetadata> {
         use valor_core::models::{MediaCategory, PeerMetadata};
-        if !matches!(self.server_kind.as_str(),"valor"|"network-zip") { return None; }
+        if !matches!(self.server_kind.as_str(),"valor"|"network-zip"|"network-direct") { return None; }
         let category = match self.media_kind.as_deref().unwrap_or(&self.kind).trim().to_ascii_lowercase().as_str() {
             "movie" => MediaCategory::Movie,
             "series" | "episode" => MediaCategory::Series,
@@ -1596,7 +1596,7 @@ impl ShellState {
                     continue;
                 }
                 let mut item = r.media_item();
-                if r.server_kind == "network-zip" && self.tmdb_overrides.contains_key(fp) {
+                if matches!(r.server_kind.as_str(), "network-zip" | "network-direct") && self.tmdb_overrides.contains_key(fp) {
                     item.peer_metadata = None;
                 }
                 active.push(item);

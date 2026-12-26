@@ -223,8 +223,7 @@ pub struct CastPlan {
     /// complete instead of showing only the one pre-selected track.
     pub audio_track_count: usize,
     /// Embedded text subtitle count in the source (image subs excluded).
-    /// Mapped as muxed renditions in the master playlist when > 0 and no
-    /// subtitle is being burned in.
+    /// Single-variant HLS can carry one WebVTT stream per output.
     pub subtitle_track_count: usize,
 }
 
@@ -277,8 +276,7 @@ pub fn plan_cast_route(
         .map(|v| v.codec.as_str())
         .unwrap_or("h264");
     let v_height = probe.video.as_ref().map(|v| v.height).unwrap_or(0);
-    #[allow(unused_variables)]
-    let is_hdr = probe.video.as_ref().map(|v| v.is_hdr).unwrap_or(false); // info only; needs_tonemap() re-derives it
+    let is_hdr = probe.video.as_ref().is_some_and(|v| v.is_hdr);
     let container = probe.container.as_str();
     let audio_track_count = probe.audio_tracks.len();
     let subtitle_track_count = probe
@@ -541,7 +539,10 @@ fn hls_args(
         args.push("-map".into());
         args.push(format!("0:a:{}?", ai));
     }
-    for si in 0..hls_subtitle_map_count(plan) {
+    // FFmpeg rejects the entire playlist if two tracks share one WebVTT output.
+    let mux_subtitle = !plan.burn_subtitles && plan.subtitle_track_count > 0;
+    if mux_subtitle {
+        let si = plan.selected_subtitle_idx.unwrap_or(0);
         args.push("-map".into());
         args.push(format!("0:s:{}?", si));
     }
@@ -736,7 +737,7 @@ fn hls_args(
             args.push("loudnorm".into());
         }
     }
-    if hls_subtitle_map_count(plan) > 0 {
+    if mux_subtitle {
         args.push("-c:s".into());
         args.push("webvtt".into());
     }
@@ -996,16 +997,6 @@ fn hls_audio_map_count(plan: &CastPlan) -> usize {
         plan.audio_track_count
     } else {
         plan.selected_audio_idx + 1
-    }
-}
-
-/// Embedded text subtitle count to mux into HLS when subtitles are not
-/// being burned in (burn-in already rasterises the selected one).
-fn hls_subtitle_map_count(plan: &CastPlan) -> usize {
-    if plan.burn_subtitles {
-        0
-    } else {
-        plan.subtitle_track_count
     }
 }
 
@@ -1614,6 +1605,20 @@ mod tests {
             capped: false,
             audio_track_count: 1,
             subtitle_track_count: 0,
+        }
+    }
+
+    #[test]
+    fn single_variant_hls_maps_one_webvtt_track_and_keeps_both_audio_tracks() {
+        let mut plan = nvenc_1080p_plan();
+        plan.audio_track_count = 2;
+        plan.subtitle_track_count = 2;
+        for (selection, expected) in [(None, "0:s:0?"), (Some(1), "0:s:1?")] {
+            plan.selected_subtitle_idx = selection;
+            let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
+            let maps: Vec<_> = args.windows(2).filter(|w| w[0] == "-map").map(|w| w[1].as_str()).collect();
+            assert_eq!(maps, ["0:v:0?", "0:a:0?", "0:a:1?", expected]);
+            assert_eq!(arg_after(&args, "-c:s"), Some("webvtt"));
         }
     }
 

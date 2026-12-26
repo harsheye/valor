@@ -18,13 +18,13 @@ use std::{
 use valor_core::settings::{NetworkCache, Settings};
 
 const BLOCK: u64 = 512 * 1024;
-const STARTUP_BYTES: usize = 32 * 1024;
+pub(crate) const STARTUP_BYTES: usize = 32 * 1024;
 const SEGMENT: u64 = 8 * 1024 * 1024;
 const MAX_POOL_CONNS: usize = 5;
 const STALL_TIMEOUT: Duration = Duration::from_secs(4);
 const THROTTLE_RECOVERY: Duration = Duration::from_secs(30);
 const FALLBACK_BITRATE_BPS: f64 = 2.0 * 1024.0 * 1024.0;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Limits {
     slots: usize,
     ahead: u64,
@@ -50,6 +50,11 @@ const TICK: Duration = Duration::from_secs(2);
 #[cfg(not(test))]
 fn root() -> PathBuf {
     crate::service::valor_cache_root().join("playback-v1")
+}
+#[cfg(test)]
+pub(crate) fn test_root_lock() -> parking_lot::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock()
 }
 #[cfg(test)]
 fn root() -> PathBuf {
@@ -402,6 +407,33 @@ impl Store {
         let count = self.sizes.len();
         (count > 0).then(|| *self.sizes.keys().nth(count / 2).unwrap())
     }
+    // Runs on the writer, never on the settings/UI thread. Rank victims
+    // once so a large slider change does not repeatedly scan the entire cache.
+    fn resize(&mut self, limits: Limits, cursor: u64) -> io::Result<()> {
+        self.limits = limits;
+        let mut remove = (self.sizes.len() + self.older.len()).saturating_sub(limits.slots);
+        while remove > 0 {
+            let Some(path) = self.older.last() else { break };
+            fs::remove_file(path)?;
+            self.older.pop();
+            remove -= 1;
+        }
+        if remove == 0 { return Ok(()); }
+        let mut candidates: Vec<_> = self.sizes.keys().copied().collect();
+        let ahead = (limits.ahead / BLOCK).max(1);
+        let back = (limits.slots as u64).saturating_sub(ahead).max(1);
+        candidates.sort_unstable_by_key(|&index| {
+            let weight = if index >= cursor { back } else { ahead };
+            (index == cursor, Some(index) == self.playback_block, index == 0,
+                std::cmp::Reverse(index.abs_diff(cursor).saturating_mul(weight)))
+        });
+        for victim in candidates.into_iter().take(remove) {
+            fs::remove_file(self.path(victim))?;
+            self.sizes.remove(&victim);
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn append(&mut self, pos: u64, bytes: &[u8]) -> io::Result<()> {
         self.append_near(pos, bytes, None, |_| false)
@@ -858,6 +890,7 @@ struct State {
     store: Option<Store>,
     size: u64,
     offset: u64,
+    seek_start: Option<u64>,
     duration_secs: f64,
     outro_secs: Option<f64>,
     ranges: bool,
@@ -873,6 +906,8 @@ struct State {
 }
 #[derive(Default)]
 struct Shared {
+    requested_limits: Mutex<Option<Limits>>,
+    scrubbing: AtomicBool,
     meter: crate::transfer::Meter,
     stopped: AtomicBool,
     reader: AtomicU64,
@@ -892,7 +927,10 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.shared.stopped.store(true, Ordering::Release);
         self.shared.wake.notify_all();
-        let store = self.shared.state.lock().store.take();
+        let mut store = self.shared.state.lock().store.take();
+        if let (Some(store), Some(limits)) = (&mut store, *self.shared.requested_limits.lock()) {
+            store.limits.ttl = limits.ttl;
+        }
         drop(store);
     }
 }
@@ -1015,6 +1053,17 @@ impl Session {
             })
             .ok()?;
         Some(session)
+    }
+
+    pub fn set_scrubbing(&self, active: bool) {
+        if self.shared.scrubbing.swap(active, Ordering::AcqRel) != active {
+            self.shared.wake.notify_all();
+        }
+    }
+
+    pub fn set_config(&self, config: NetworkCache) {
+        *self.shared.requested_limits.lock() = Some(Limits::from(config));
+        self.shared.wake.notify_all();
     }
 
     pub(crate) fn pgs_margin_percent(&self) -> f64 {
@@ -1149,14 +1198,20 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
         return Ok(());
     }
     if state.failed {
-        if state.issue.is_some() {
+        let has_cached = state
+            .store
+            .as_ref()
+            .is_some_and(|st| st.next_gap(pos) > pos);
+        if state.issue.is_some() && !has_cached {
             drop(state);
             return stream.write_all(b"HTTP/1.1 422 Unprocessable Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         }
-        let target = state.redirect.clone();
-        let url = target.as_deref().unwrap_or(url);
-        drop(state);
-        return write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        if !has_cached {
+            let target = state.redirect.clone();
+            let url = target.as_deref().unwrap_or(url);
+            drop(state);
+            return write!(stream,"HTTP/1.1 307 Temporary Redirect\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
     }
     let size = state.size;
     let end = range
@@ -1188,6 +1243,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
     let generation = {
         let mut s = shared.state.lock();
         let generation = shared.reader.fetch_add(1, Ordering::AcqRel) + 1;
+        s.seek_start = (pos.abs_diff(s.offset) >= BLOCK).then_some(pos);
         s.offset = pos;
         shared.wake.notify_all();
         generation
@@ -1206,10 +1262,10 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
         if pos / BLOCK != prev_block {
             shared.wake.notify_all();
         }
-        if s.failed {
-            break;
-        }
         let Some(store) = &s.store else {
+            if s.failed {
+                break;
+            }
             shared.wake.wait_for(&mut s, Duration::from_millis(50));
             continue;
         };
@@ -1334,6 +1390,55 @@ pub(crate) fn media_type(response: &ureq::http::Response<ureq::Body>) -> String 
         .to_ascii_lowercase()
 }
 
+pub(crate) fn is_rate_limited_body(content_type: &str, body: &str) -> bool {
+    let ct = content_type.to_ascii_lowercase();
+    if !(ct.contains("json") || ct.contains("text/plain") || ct.is_empty()) {
+        return false;
+    }
+    let low = body.to_ascii_lowercase();
+    [
+        "rate_limit",
+        "rate limit",
+        "ratelimit",
+        "bandwidth",
+        "quota",
+        "too_many",
+        "too many",
+        "limit_reached",
+        "captcha",
+    ]
+    .iter()
+    .any(|k| low.contains(k))
+}
+
+pub(crate) fn hotlink_denied(body: &str) -> bool {
+    let text = body.to_ascii_lowercase();
+    text.contains("hotlink") || text.contains("hot_link") || text.contains("hot-link")
+}
+
+fn forbidden_issue(
+    content_type: &str,
+    response: &mut ureq::http::Response<ureq::Body>,
+) -> &'static str {
+    if response.headers().contains_key("retry-after") {
+        return "VAL-115";
+    }
+    let mut snippet = Vec::new();
+    let _ = response
+        .body_mut()
+        .as_reader()
+        .take(4096)
+        .read_to_end(&mut snippet);
+    let body = String::from_utf8_lossy(&snippet);
+    if hotlink_denied(&body) {
+        "VAL-116"
+    } else if is_rate_limited_body(content_type, &body) {
+        "VAL-115"
+    } else {
+        "VAL-102"
+    }
+}
+
 fn resolve_page(
     history: &[ureq::http::Uri],
     request: impl FnOnce(&str) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
@@ -1344,12 +1449,20 @@ fn resolve_page(
         .rev()
         .find_map(|uri| direct_candidate(&uri.to_string()))
         .ok_or("VAL-114")?;
-    let media = request(&candidate).map_err(|err| match err {
+    let mut media = request(&candidate).map_err(|err| match err {
         ureq::Error::StatusCode(401 | 403) => "VAL-102",
         _ => "VAL-114",
     })?;
+    let status = media.status().as_u16();
+    if status == 401 {
+        return Err("VAL-102");
+    }
+    if status == 403 {
+        let ct = media_type(&media);
+        return Err(forbidden_issue(&ct, &mut media));
+    }
     let mime = media_type(&media);
-    if matches!(media.status().as_u16(), 200 | 206)
+    if matches!(status, 200 | 206)
         && (mime.starts_with("video/")
             || mime.starts_with("audio/")
             || matches!(
@@ -1363,8 +1476,13 @@ fn resolve_page(
     }
 }
 
+pub(crate) const MEDIA_USER_AGENT: &str =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
 pub(crate) fn media_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
+        .user_agent(MEDIA_USER_AGENT)
+        .max_idle_age(Duration::from_secs(15))
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(Arc::new(
@@ -1391,21 +1509,108 @@ fn direct_runtime() -> Option<&'static tokio::runtime::Runtime> {
     .as_ref()
 }
 
-fn direct_http_client() -> Option<reqwest::Client> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .ok()?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(25))
-        .build()
-        .ok()
+pub(crate) fn direct_http_client() -> Option<reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let roots =
+                rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            reqwest::Client::builder()
+                .user_agent(MEDIA_USER_AGENT)
+                .tls_backend_preconfigured(tls)
+                .http1_only()
+                .tcp_nodelay(true)
+                .pool_max_idle_per_host(MAX_POOL_CONNS)
+                .pool_idle_timeout(Duration::from_secs(15))
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(20))
+                .build()
+                .ok()
+        })
+        .clone()
+}
+
+pub(crate) struct DirectSeed {
+    pub final_url: String,
+    pub size: u64,
+    pub etag: String,
+    pub last_modified: String,
+    pub prefix: Vec<u8>,
+}
+
+fn direct_seeds() -> &'static Mutex<std::collections::HashMap<String, (DirectSeed, Instant)>> {
+    static SEEDS: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<String, (DirectSeed, Instant)>>,
+    > = std::sync::OnceLock::new();
+    SEEDS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn remote_filenames() -> &'static Mutex<std::collections::HashMap<String, (String, Instant)>> {
+    static NAMES: std::sync::OnceLock<
+        Mutex<std::collections::HashMap<String, (String, Instant)>>,
+    > = std::sync::OnceLock::new();
+    NAMES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn register_direct_seed(url: &str, seed: DirectSeed) {
+    if seed.size == 0 || seed.prefix.len() != seed.size.min(STARTUP_BYTES as u64) as usize {
+        return;
+    }
+    let mut map = direct_seeds().lock();
+    let now = Instant::now();
+    map.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(30));
+    if map.len() >= 16 {
+        map.clear();
+    }
+    map.insert(url.to_owned(), (seed, now));
+}
+
+fn take_direct_seed(url: &str) -> Option<DirectSeed> {
+    let mut map = direct_seeds().lock();
+    let now = Instant::now();
+    map.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(30));
+    map.remove(url).map(|(seed, _)| seed)
+}
+
+pub(crate) fn peek_direct_seed_meta(url: &str) -> Option<(String, u64)> {
+    let mut map = direct_seeds().lock();
+    let now = Instant::now();
+    map.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(30));
+    map.get(url).map(|(seed, _)| (seed.final_url.clone(), seed.size))
+}
+
+pub(crate) fn record_remote_filename(url: &str, final_url: &str, title: String) {
+    if title.trim().is_empty() {
+        return;
+    }
+    let mut map = remote_filenames().lock();
+    let now = Instant::now();
+    map.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(600));
+    if map.len() >= 64 {
+        map.clear();
+    }
+    map.insert(url.to_owned(), (title.clone(), now));
+    if final_url != url && !final_url.is_empty() {
+        map.insert(final_url.to_owned(), (title, now));
+    }
+}
+
+pub fn cached_remote_filename(url: &str) -> Option<String> {
+    cached_raw_filename(url).map(|name| crate::service::clean_remote_media_title(&name))
+}
+
+pub(crate) fn cached_raw_filename(url: &str) -> Option<String> {
+    let mut map = remote_filenames().lock();
+    let now = Instant::now();
+    map.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(600));
+    map.get(url.trim()).map(|(name, _)| name.clone())
 }
 
 /// Write a contiguous slice starting at `pos` across 512 KiB `Store` block boundaries.
@@ -1491,6 +1696,22 @@ struct BufferSample {
     contiguous_bytes: u64,
     speed_bps: f64,
     warmup_elapsed: bool,
+}
+
+// A new reader far from the previous cursor needs its landing range first.
+// Count bytes already handed to mpv as well as the contiguous disk buffer.
+// Once the landing is ready, normal playback keeps its parallelism.
+fn prioritize_landing(seek_start: &mut Option<u64>, available_end: u64, size: u64,
+                      duration: f64, speed: f64) -> bool {
+    let Some(start) = *seek_start else { return false };
+    if !duration.is_finite() || duration <= 0.0 { return false; }
+    let rate = size as f64 / duration;
+    let needed = ((2.0 * rate).ceil() as u64).min(SEGMENT);
+    if available_end >= start.saturating_add(needed).min(size) {
+        *seek_start = None;
+        return false;
+    }
+    speed < 1.5 * rate
 }
 
 fn compute_window_plan(
@@ -1631,6 +1852,11 @@ impl ActiveRequest {
 enum OutcomeKind {
     Completed,
     Unavailable(&'static str),
+    Forbidden {
+        active_at_send: usize,
+        retry_after: Option<Duration>,
+        rate_limited: bool,
+    },
     Throttled { active_at_send: usize, retry_after: Option<Duration> },
     Cancelled,
     Failed { requeue_immediate: bool },
@@ -1675,13 +1901,59 @@ impl Drop for RequestLogGuard {
     }
 }
 
+// Compare completed windows of aggregate payload, including all readers.
+// Never override a lower origin limit. Let healthy requests finish when a
+// probe is unproductive unless they are competing with an urgent read.
+#[derive(Default)]
+struct Parallelism {
+    sample: Option<(Instant, u64)>,
+    baseline: Option<(usize, u64)>,
+    ceiling: usize,
+    retry: Option<Instant>,
+}
+
+impl Parallelism {
+    fn target(&mut self, now: Instant, bytes: u64, active: usize, allowed: usize) -> usize {
+        if active == 0 || allowed == 1 {
+            self.sample = None;
+            self.baseline = None;
+            return if self.ceiling == 0 { allowed.min(2) } else { allowed.min(self.ceiling) };
+        }
+        let (at, previous) = *self.sample.get_or_insert((now, bytes));
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed >= Duration::from_secs(2) {
+            self.sample = Some((now, bytes));
+            let rate = (bytes.saturating_sub(previous) as f64 / elapsed.as_secs_f64()) as u64;
+            let before = self.baseline.replace((active, rate));
+            let lost_speed = before.is_some_and(|(n, old)| {
+                active >= n && rate < old.saturating_mul(70) / 100
+            });
+            let flat_probe = before.is_some_and(|(n, old)| {
+                active > n && rate < old.saturating_mul(110) / 100
+            });
+            if rate == 0 || lost_speed || flat_probe {
+                self.ceiling = active.saturating_sub(1).max(1);
+                self.retry = Some(now + Duration::from_secs(6));
+            } else if self.retry.is_none_or(|until| now >= until) {
+                self.ceiling = (active + 1).min(MAX_POOL_CONNS);
+                self.retry = None;
+            }
+        }
+        if self.ceiling == 0 { allowed } else { allowed.min(self.ceiling) }
+    }
+}
+
 struct RangePool {
+    parallel: Parallelism,
     client: reqwest::Client,
     next_req_id: u64,
     started_at: Instant,
     active: BTreeMap<u64, Arc<ActiveRequest>>,
     retry_after: BTreeMap<u64, (Instant, u32)>,
     conn_limit: usize,
+    conn_cap: usize,
+    forbidden_streak: u32,
+    saw_rate_limited_403: bool,
     throttle_backoff_level: u32,
     throttle_until: Option<Instant>,
     last_throttle_at: Option<Instant>,
@@ -1694,12 +1966,16 @@ impl RangePool {
     fn new() -> Option<Self> {
         let (done_tx, done_rx) = crossbeam_channel::unbounded();
         Some(Self {
+            parallel: Parallelism::default(),
             client: direct_http_client()?,
             next_req_id: 1,
             started_at: Instant::now(),
             active: BTreeMap::new(),
             retry_after: BTreeMap::new(),
             conn_limit: MAX_POOL_CONNS,
+            conn_cap: MAX_POOL_CONNS,
+            forbidden_streak: 0,
+            saw_rate_limited_403: false,
             throttle_backoff_level: 0,
             throttle_until: None,
             last_throttle_at: None,
@@ -1752,16 +2028,16 @@ impl RangePool {
     }
 
     fn maybe_recover_limit(&mut self, now: Instant) {
-        if self.conn_limit < MAX_POOL_CONNS
+        if self.conn_limit < self.conn_cap
             && self.success_since_throttle
             && self
                 .last_throttle_at
                 .is_some_and(|t| now.duration_since(t) >= THROTTLE_RECOVERY)
         {
-            self.conn_limit = (self.conn_limit + 1).min(MAX_POOL_CONNS);
+            self.conn_limit = (self.conn_limit + 1).min(self.conn_cap);
             self.throttle_backoff_level = 0;
             self.success_since_throttle = false;
-            self.last_throttle_at = (self.conn_limit < MAX_POOL_CONNS).then_some(now);
+            self.last_throttle_at = (self.conn_limit < self.conn_cap).then_some(now);
         }
     }
 
@@ -1784,6 +2060,10 @@ impl RangePool {
             if cleared_issue {
                 shared.wake.notify_all();
             }
+            if outcome.bytes > 0 && self.throttle_until.is_none_or(|until| now >= until) {
+                self.forbidden_streak = 0;
+                self.saw_rate_limited_403 = false;
+            }
             if !was_active {
                 // Already cancelled/removed by coordinator; its blocks were already released.
                 continue;
@@ -1796,6 +2076,46 @@ impl RangePool {
                     self.cancel_all("unavailable", &mut s.owners);
                     shared.wake.notify_all();
                     return;
+                }
+                OutcomeKind::Forbidden {
+                    active_at_send,
+                    retry_after,
+                    rate_limited,
+                } => {
+                    for b in &outcome.blocks {
+                        self.retry_after.remove(b);
+                    }
+                    let same_wave = self
+                        .last_throttle_at
+                        .is_some_and(|t| now.duration_since(t) < Duration::from_millis(250));
+                    // Hosts like Pixeldrain reject >N concurrent downloads with 403.
+                    // Permanently cap concurrency below the failing count for this session
+                    // and retry with backoff before treating 403 as terminal.
+                    if active_at_send > 1 {
+                        self.conn_cap = self.conn_cap.min(active_at_send.saturating_sub(1).max(1));
+                    }
+                    self.record_throttle(active_at_send, now);
+                    self.conn_limit = self.conn_limit.min(self.conn_cap);
+                    if let Some(delay) = retry_after {
+                        self.throttle_until = self.throttle_until.max(Some(now + delay));
+                    }
+                    self.saw_rate_limited_403 |= rate_limited;
+                    if !same_wave {
+                        self.forbidden_streak = self.forbidden_streak.saturating_add(1);
+                    }
+                    if self.conn_limit == 1 && self.forbidden_streak >= 4 {
+                        let issue = if self.saw_rate_limited_403 {
+                            "VAL-115"
+                        } else {
+                            "VAL-102"
+                        };
+                        let mut s = shared.state.lock();
+                        s.issue = Some(issue);
+                        s.failed = true;
+                        self.cancel_all("unavailable", &mut s.owners);
+                        shared.wake.notify_all();
+                        return;
+                    }
                 }
                 OutcomeKind::Completed => {
                     for b in &outcome.blocks {
@@ -1875,7 +2195,8 @@ impl RangePool {
 
         let mut to_spawn = Vec::new();
         let mut stall_wait = None;
-        let speed_bps = shared.meter.stats().bytes_per_second as f64;
+        let stats = shared.meter.stats();
+        let speed_bps = stats.bytes_per_second as f64;
         let warmup_elapsed = self.started_at.elapsed() >= Duration::from_millis(250);
 
         {
@@ -1889,7 +2210,23 @@ impl RangePool {
             let playhead = s.offset.min(size);
             let duration_secs = s.duration_secs;
             let outro_secs = s.outro_secs;
-            let State { store, owners, .. } = &mut *s;
+            let limits = shared.requested_limits.lock().unwrap_or(limits);
+            if s.store.as_ref().is_some_and(|store| store.limits != limits) {
+                // Shrinking can remove blocks that a reader still owns.
+                // Unchanged or growing budgets keep useful transfers alive.
+                if s.store.as_ref().is_some_and(|store| limits.slots < store.limits.slots) {
+                    self.cancel_all("resize", &mut s.owners);
+                }
+                if let Some(store) = s.store.as_mut() {
+                    if store.resize(limits, playhead / BLOCK).is_err() {
+                        s.failed = true;
+                        shared.wake.notify_all();
+                        return Duration::ZERO;
+                    }
+                    s.frontier = store.next_gap(0);
+                }
+            }
+            let State { store, owners, seek_start, .. } = &mut *s;
             let Some(store) = store.as_mut() else {
                 return Duration::from_millis(100);
             };
@@ -1914,18 +2251,20 @@ impl RangePool {
             self.retry_after.retain(|&block, _| {
                 block >= playhead / BLOCK && block < plan.window_end.div_ceil(BLOCK)
             });
+            // Reuse overlapping reads unless the new disk budget would be exceeded.
+            let disk_end = (playhead / BLOCK * BLOCK).saturating_add(ahead);
             // After a seek, cancel requests outside the new window.
             let outside_ids: Vec<u64> = self
                 .active
                 .values()
-                .filter(|r| r.end_byte() <= plan.playhead || r.start >= plan.window_end)
+                .filter(|r| r.end_byte() <= plan.playhead || r.start >= plan.window_end || r.end_byte() > disk_end)
                 .map(|r| r.id)
                 .collect();
             for id in outside_ids {
                 self.cancel_request(id, "seek", owners);
             }
 
-            // Only interrupt a stalled reader. The next admission pass reserves
+            // Interrupt a stalled or distant reader. The next admission pass reserves
             // a slot for this gap without discarding another healthy transfer.
             let first_missing = playhead.saturating_add(contiguous).min(plan.end_limit);
             if first_missing < plan.end_limit {
@@ -1953,7 +2292,12 @@ impl RangePool {
             // when its request began several blocks behind the current offset.
             let first_block = first_missing / BLOCK;
             let pinned = owners.get(&first_block).copied();
-            let desired = plan.target_conns.min(self.conn_limit);
+            let landing = prioritize_landing(
+                seek_start, playhead + contiguous, size, duration_secs, speed_bps,
+            );
+            let scrubbing = shared.scrubbing.load(Ordering::Acquire);
+            let allowed = if landing || scrubbing { 1 } else { plan.target_conns.min(self.conn_limit) };
+            let desired = self.parallel.target(now, stats.bytes, self.active.len(), allowed);
             let urgent = plan.buffer_secs < 5.0 && first_missing < plan.window_end;
             let reserve = urgent && pinned.is_none();
             let cap = if urgent { desired } else { self.conn_limit };
@@ -1964,7 +2308,9 @@ impl RangePool {
                 self.cancel_request(furthest_id, "preempt", owners);
             }
 
-            let throttle_ready = self.throttle_until.is_none_or(|u| now >= u);
+            // A moving cursor needs no new speculative transfers. Keep a
+            // decoder miss serviceable, including on a long held key.
+            let throttle_ready = (!scrubbing || urgent) && self.throttle_until.is_none_or(|u| now >= u);
             if throttle_ready {
                 self.throttle_until = None;
                 // Grow a full disk ring by whole blocks. Extending it for
@@ -2053,7 +2399,7 @@ impl RangePool {
                 wait = wait.min(until - now);
             }
         }
-        if self.conn_limit < MAX_POOL_CONNS {
+        if self.conn_limit < self.conn_cap {
             if let Some(t) = self.last_throttle_at {
                 let rec = THROTTLE_RECOVERY.saturating_sub(now.duration_since(t));
                 if !rec.is_zero() {
@@ -2152,9 +2498,50 @@ async fn fetch_segment(
     };
     let status = response.status().as_u16();
     req_state.status.store(status, Ordering::Release);
-    if matches!(status, 401 | 403 | 404 | 410) {
-        let issue = if matches!(status, 401 | 403) { "VAL-102" } else { "VAL-104" };
-        return Err(("unavailable", OutcomeKind::Unavailable(issue)));
+    if status == 401 {
+        return Err(("unavailable", OutcomeKind::Unavailable("VAL-102")));
+    }
+    if matches!(status, 404 | 410) {
+        return Err(("unavailable", OutcomeKind::Unavailable("VAL-104")));
+    }
+    if status == 403 {
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+            .map(|secs| Duration::from_secs(secs.min(60)));
+        let ct = response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        let mut snippet = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while snippet.len() < 4096 {
+                match response.chunk().await {
+                    Ok(Some(c)) => {
+                        let take = (4096 - snippet.len()).min(c.len());
+                        snippet.extend_from_slice(&c[..take]);
+                    }
+                    _ => break,
+                }
+            }
+        })
+        .await;
+        let body = String::from_utf8_lossy(&snippet);
+        if hotlink_denied(&body) {
+            return Err(("hotlink", OutcomeKind::Unavailable("VAL-116")));
+        }
+        let rate_limited = retry_after.is_some() || is_rate_limited_body(&ct, &body);
+        return Err((
+            "forbidden",
+            OutcomeKind::Forbidden {
+                active_at_send,
+                retry_after,
+                rate_limited,
+            },
+        ));
     }
     if matches!(status, 429 | 503) {
         let reason = match status {
@@ -2320,7 +2707,11 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                 Some(e) => format!("bytes={at}-{e}"),
                 None => format!("bytes={at}-"),
             };
-            let config = agent.get(target).config().save_redirect_history(true);
+            let config = agent
+                .get(target)
+                .config()
+                .http_status_as_error(false)
+                .save_redirect_history(true);
             let config = if cold && startup {
                 config.timeout_per_read(Some(STALL_TIMEOUT))
             } else {
@@ -2333,7 +2724,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         };
         let reject = |code| {
             let mut state = shared.state.lock();
-            if state.store.is_none() || code == "VAL-115" {
+            if state.store.is_none() || matches!(code, "VAL-115" | "VAL-116") {
                 state.issue = Some(code);
             }
             io::Error::from(io::ErrorKind::Unsupported)
@@ -2346,13 +2737,23 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         let mut response = loop {
             let req_end = startup.then_some(if cold && at == 0 { STARTUP_BYTES as u64 - 1 } else { at });
             match request(&source, req_end) {
-                Ok(r) => break r,
+                Ok(r) if r.status().as_u16() == 401 => return Err(reject("VAL-102")),
+                Ok(mut r) if r.status().as_u16() == 403 => {
+                    let ct = media_type(&r);
+                    let code = forbidden_issue(&ct, &mut r);
+                    return Err(reject(code));
+                }
+                Ok(r) if matches!(r.status().as_u16(), 404 | 410) => return Err(reject("VAL-104")),
+                Ok(r) if r.status().as_u16() == 429 => return Err(reject("VAL-115")),
+                Ok(r) if matches!(r.status().as_u16(), 400..=407 | 409..=499) =>
+                    return Err(io::ErrorKind::Unsupported.into()),
+                Ok(r) if r.status().as_u16() < 400 => break r,
                 Err(ureq::Error::StatusCode(401 | 403)) => return Err(reject("VAL-102")),
                 Err(ureq::Error::StatusCode(404 | 410)) => return Err(reject("VAL-104")),
                 Err(ureq::Error::StatusCode(429)) => return Err(reject("VAL-115")),
                 Err(ureq::Error::StatusCode(400..=407 | 409..=499)) =>
                     return Err(io::ErrorKind::Unsupported.into()),
-                Err(_) if startup && started.elapsed() < Duration::from_secs(15) => {
+                Ok(_) | Err(_) if startup && started.elapsed() < Duration::from_secs(15) => {
                     let Some(ms) = delays.next() else {
                         return Err(io::ErrorKind::ConnectionAborted.into());
                     };
@@ -2365,7 +2766,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                         shared.wake.wait_until(&mut state, deadline);
                     }
                 }
-                Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
+                Ok(_) | Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
             }
         };
         if matches!(media_type(&response).as_str(), "text/html" | "application/xhtml+xml") {
@@ -2391,6 +2792,73 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         (warm, at)
     };
 
+    // Consume an already-validated startup probe from remote_zip::detect so
+    // extensionless media URLs avoid a second connection setup and handshake.
+    if disk && !is_gofile(url) && initial_at == 0 {
+        if let Some(seed) = take_direct_seed(url) {
+            let key = cache_key(url, seed.size, &seed.etag, &seed.last_modified);
+            let manifest = Manifest {
+                size: seed.size,
+                ranges: true,
+                key: key.clone(),
+                etag: seed.etag.clone(),
+                last_modified: seed.last_modified,
+            };
+            let matched_warm = warm.as_ref().is_some_and(|w| w == &manifest);
+            if matched_warm {
+                let mut s = shared.state.lock();
+                if seed.final_url != url {
+                    s.redirect = Some(seed.final_url);
+                }
+                if let Some(store) = s.store.as_mut() {
+                    if store.next_gap(0) == 0
+                        && write_span_to_store(store, 0, &seed.prefix, Some(0)).is_ok()
+                    {
+                        shared.meter.record(seed.prefix.len());
+                        s.frontier = store.next_gap(0);
+                    }
+                }
+                s.warm_manifest = None;
+                s.handshake_failed = false;
+                s.issue = None;
+                shared.wake.notify_all();
+                drop(s);
+                return run_range_pool(shared, url, &seed.etag, seed.size, limits);
+            } else {
+                if warm.is_some() {
+                    let old = shared.state.lock().store.take();
+                    drop(old);
+                }
+                let mut store = Store::open(dir.to_path_buf(), key, limits)?;
+                if write_span_to_store(&mut store, 0, &seed.prefix, Some(0)).is_ok() {
+                    shared.meter.record(seed.prefix.len());
+                }
+                store.meta_path = Some(meta.to_path_buf());
+                if let Err(error) = manifest.save(meta) {
+                    eprintln!("Could not save streaming cache manifest: {error}");
+                }
+                start_cleanup();
+                let mut s = shared.state.lock();
+                if shared.stopped.load(Ordering::Acquire) {
+                    return Ok(());
+                }
+                if seed.final_url != url {
+                    s.redirect = Some(seed.final_url);
+                }
+                s.size = seed.size;
+                s.ranges = true;
+                s.frontier = store.next_gap(0);
+                s.store = Some(store);
+                s.warm_manifest = None;
+                s.handshake_failed = false;
+                s.issue = None;
+                shared.wake.notify_all();
+                drop(s);
+                return run_range_pool(shared, url, &seed.etag, seed.size, limits);
+            }
+        }
+    }
+
     // If the entire file is already cached on disk, skip fetching a body and
     // run only a lightweight header check (keeping cached playback alive if HEAD fails).
     let (mut response, mut at, mut size, mut ranges, mut validator) =
@@ -2412,6 +2880,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                     let mut s = shared.state.lock();
                     s.warm_manifest = None;
                     s.handshake_failed = false;
+                    s.issue = None;
                     shared.wake.notify_all();
                     drop(s);
                     return run_range_pool(shared, url, &m.etag, m.size, limits);
@@ -2477,6 +2946,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             let mut s = shared.state.lock();
             s.warm_manifest = None;
             s.handshake_failed = false;
+            s.issue = None;
             shared.wake.notify_all();
         } else {
             // Release any prior warm store lock before reopening under the new key.
@@ -2513,6 +2983,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             s.store = Some(store);
             s.warm_manifest = None;
             s.handshake_failed = false;
+            s.issue = None;
             shared.wake.notify_all();
         }
     }
@@ -2543,6 +3014,17 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             retry_at = None;
             last_offset = offset;
         }
+        let limits = shared.requested_limits.lock().unwrap_or(limits);
+        if let Some(store) = s.store.as_mut().filter(|store| store.limits != limits) {
+            store.resize(limits, offset / BLOCK)?;
+            // A sequential origin can only recover an evicted forward
+            // block by reopening at zero and consuming the cached prefix.
+            let gap = store.next_gap(offset);
+            if gap < at {
+                connected = false;
+                s.frontier = gap;
+            }
+        }
         let Some(store) = s.store.as_mut() else { break };
         if store.heartbeat.elapsed() > Duration::from_secs(10) {
             store.touch();
@@ -2557,10 +3039,13 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             retry_at = None;
         }
         let gap = store.next_gap(offset);
-        if gap >= size || gap >= offset.saturating_add(limits.ahead) {
+        if gap >= size || gap >= offset.saturating_add(limits.ahead)
+            || (shared.scrubbing.load(Ordering::Acquire) && gap > offset)
+        {
             shared.wake.wait_for(&mut s, Duration::from_millis(250));
             continue;
         }
+        let forward_end = offset.saturating_add(limits.ahead);
         let write_at = if connected { at } else { 0 };
         let cached = store.next_gap(write_at);
         drop(s);
@@ -2599,7 +3084,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                 }
             }
         }
-        let mut len = (BLOCK - at % BLOCK).min(size - at).min(buf.len() as u64);
+        let mut len = (BLOCK - at % BLOCK).min(size - at).min(buf.len() as u64).min(forward_end.saturating_sub(at));
         if cached > at {
             len = len.min(cached - at);
         }
@@ -2857,6 +3342,104 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_parallelism_retests_flat_links_and_respects_origin_caps() {
+        let mut p = Parallelism::default();
+        let t = Instant::now();
+        let mut target = |secs, bytes, active, cap| {
+            p.target(t + Duration::from_secs(secs), bytes, active, cap)
+        };
+        assert_eq!(target(0, 0, 2, 2), 2);
+        assert_eq!(target(2, 2000, 2, 5), 3);
+        assert_eq!(target(4, 4050, 3, 5), 2);
+        assert_eq!(target(6, 6050, 2, 5), 2);
+        assert_eq!(target(10, 10050, 2, 5), 3);
+        assert_eq!(target(12, 14050, 3, 5), 4);
+        assert_eq!(target(14, 14050, 4, 5), 3);
+        assert_eq!(target(16, 16050, 3, 2), 2);
+        assert_eq!(target(17, 16500, 1, 1), 1);
+    }
+
+    #[test]
+    fn full_forward_window_stops_then_grows_when_user_raises_limit() {
+        let dir = test_dir();
+        let shared = Arc::new(Shared::default());
+        let config = NetworkCache { disk_mb: 64, disk_forward_pct: 10, ..Default::default() };
+        let limits = Limits::from(config);
+        let size = 100 * BLOCK;
+        let mut store = Store::open(dir.clone(), "budget-".into(), limits).unwrap();
+        for index in 0..limits.ahead / BLOCK {
+            store.sizes.insert(index, BLOCK);
+        }
+        shared.state.lock().store = Some(store);
+        let session = Session { shared: shared.clone(), url: String::new() };
+        let mut pool = RangePool::new().unwrap();
+        let url = "http://127.0.0.1:1/test";
+        pool.tick(&shared, url, "", size, limits);
+        assert!(pool.active.is_empty());
+        let expanded = NetworkCache { disk_forward_pct: 20, ..config };
+        session.set_config(expanded);
+        pool.tick(&shared, url, "", size, limits);
+        let request = pool.active.values().next().unwrap();
+        assert_eq!(request.start, limits.ahead);
+        assert_eq!(request.end_byte(), Limits::from(expanded).ahead);
+        session.set_config(config);
+        pool.tick(&shared, url, "", size, limits);
+        assert!(pool.active.is_empty());
+        assert!(shared.state.lock().owners.is_empty());
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn live_disk_resize_keeps_header_cursor_and_presentation() {
+        let dir = test_dir();
+        let shared = Arc::new(Shared::default());
+        let old = Limits::from(NetworkCache::default());
+        let mut store = Store::open(dir.clone(), "live-".into(), old).unwrap();
+        for block in 0..150 { store.append(block * BLOCK, &[42]).unwrap(); }
+        store.playback_block = Some(8);
+        let mut state = shared.state.lock();
+        state.store = Some(store);
+        state.offset = 132 * BLOCK;
+        drop(state);
+        let session = Session { shared: shared.clone(), url: String::new() };
+        let config = NetworkCache {
+            disk_mb: 64, disk_forward_pct: 10, retention_minutes: 0, ..Default::default()
+        };
+        session.set_config(config);
+        let mut pool = RangePool::new().unwrap();
+        pool.throttle_until = Some(Instant::now() + Duration::from_secs(30));
+        pool.tick(&shared, "", "", 150 * BLOCK, old);
+        {
+            let state = shared.state.lock();
+            let store = state.store.as_ref().unwrap();
+            let limits = Limits::from(config);
+            assert_eq!(store.limits, limits);
+            assert_eq!(store.sizes.len(), limits.slots);
+            assert_eq!(blocks(&dir).unwrap().len(), limits.slots);
+            for block in [0, 8, 132] { assert!(store.sizes.contains_key(&block)); }
+        }
+        session.set_config(NetworkCache::default());
+        pool.tick(&shared, "", "", 150 * BLOCK, old);
+        assert_eq!(shared.state.lock().store.as_ref().unwrap().limits, old);
+        drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn constrained_seek_keeps_bandwidth_at_the_head_until_recovered() {
+        let mib = 1 << 20;
+        let mut start = Some(20 * mib);
+        let mut prioritize = |end, speed| prioritize_landing(&mut start, end * mib, 100 * mib, 100., speed);
+        assert!(prioritize(20, 0.));
+        assert!(prioritize(21, 500_000.));
+        assert!(!prioritize(21, 4_000_000.));
+        assert!(!prioritize(22, 500_000.));
+        assert_eq!(start, None);
+        assert!(!prioritize_landing(&mut None, 0, 100 * mib, 100., 0.));
+    }
+
+    #[test]
     fn window_plan_tiers_and_eof_outro_clamping() {
         let size = 100 * 1024 * 1024;
         let duration = 100.0; // 1 MiB/s
@@ -2990,6 +3573,14 @@ mod tests {
             });
             assert_eq!(result.is_ok(), kind == "video/x-matroska");
         }
+        let blocked = resolve_page(&history, |_| {
+            Ok(ureq::http::Response::builder()
+                .status(403)
+                .header("content-type", "application/json")
+                .body(ureq::Body::builder().data(b"Hotlinking requires premium"))
+                .unwrap())
+        });
+        assert!(matches!(blocked, Err("VAL-116")));
         let denied = resolve_page(&history, |_| Err(ureq::Error::StatusCode(403)));
         assert!(matches!(denied, Err("VAL-102")));
     }
@@ -3407,8 +3998,7 @@ mod tests {
     }
 
     fn shared_root_lock() -> parking_lot::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock()
+        super::test_root_lock()
     }
 
     #[test]
@@ -3905,5 +4495,260 @@ mod tests {
         }
         drop(shared);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pool_403_concurrency_cap_lowers_limit_and_recovers() {
+        let _dir_guard = shared_root_lock();
+        let payload = Arc::new(make_pattern_payload(24 * 1024 * 1024));
+        let total = payload.len();
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/cap-403.mkv", origin.local_addr().unwrap());
+        let dir = root();
+        let _ = fs::remove_dir_all(&dir);
+
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop_server.clone();
+        let concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let saw_403 = Arc::new(AtomicBool::new(false));
+        let saw_403_srv = saw_403.clone();
+        let payload_srv = payload.clone();
+
+        let server = thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match origin.accept() {
+                    Ok((mut s, _)) => {
+                        let data = payload_srv.clone();
+                        let conc = concurrent.clone();
+                        let saw_403 = saw_403_srv.clone();
+                        let stop = stop_srv.clone();
+                        handles.push(thread::spawn(move || {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            let Some((start, end)) = parse_http_range(&text, data.len()) else {
+                                return;
+                            };
+                            let len = end - start + 1;
+                            if start == 0 && len == STARTUP_BYTES {
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = s.write_all(&data[..len]);
+                                return;
+                            }
+                            let active = conc.fetch_add(1, Ordering::AcqRel) + 1;
+                            struct Dec(Arc<std::sync::atomic::AtomicUsize>);
+                            impl Drop for Dec {
+                                fn drop(&mut self) {
+                                    self.0.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            }
+                            let _dec = Dec(conc.clone());
+
+                            if active >= 3 {
+                                saw_403.store(true, Ordering::Release);
+                                let body = br#"{"success":false,"value":"file_rate_limited_captcha_required"}"#;
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    body.len()
+                                );
+                                let _ = s.write_all(body);
+                                return;
+                            }
+
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let mut pos = start;
+                            let limit = end + 1;
+                            while pos < limit && !stop.load(Ordering::Acquire) {
+                                let take = (limit - pos).min(512 * 1024);
+                                if s.write_all(&data[pos..pos + take]).is_err() {
+                                    break;
+                                }
+                                pos += take;
+                                thread::sleep(Duration::from_millis(15));
+                            }
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        // 24 MiB / 1.5s = 16 MiB/s -> slow paced server (< 1.5x bitrate) ramps >2 connections and triggers 403.
+        session.set_duration(1.5);
+        let resp = ureq::get(&session.url).call().unwrap();
+        let got = resp
+            .into_body()
+            .with_config()
+            .limit(64 * 1024 * 1024)
+            .read_to_vec()
+            .unwrap();
+        assert_eq!(got.len(), total);
+        assert_eq!(got, *payload);
+        assert_eq!(session.issue(), None);
+        assert!(saw_403.load(Ordering::Acquire), "expected >=3rd connection 403");
+
+        stop_server.store(true, Ordering::Release);
+        drop(session);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pool_persistent_403_rate_limit_maps_to_val_115_and_serves_cached_bytes() {
+        let _dir_guard = shared_root_lock();
+        let payload = Arc::new(make_pattern_payload(8 * 1024 * 1024));
+        let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        origin.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/quota-403.mkv", origin.local_addr().unwrap());
+        let dir = root();
+        let _ = fs::remove_dir_all(&dir);
+
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let stop_srv = stop_server.clone();
+        let payload_srv = payload.clone();
+
+        let server = thread::spawn(move || {
+            let mut handles = Vec::new();
+            while !stop_srv.load(Ordering::Acquire) {
+                match origin.accept() {
+                    Ok((mut s, _)) => {
+                        let data = payload_srv.clone();
+                        handles.push(thread::spawn(move || {
+                            let _ = s.set_nonblocking(false);
+                            let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 2048];
+                            let n = s.read(&mut buf).unwrap_or(0);
+                            if n == 0 {
+                                return;
+                            }
+                            let text = String::from_utf8_lossy(&buf[..n]);
+                            let Some((start, end)) = parse_http_range(&text, data.len()) else {
+                                return;
+                            };
+                            let len = end - start + 1;
+                            if start == 0 && len == STARTUP_BYTES {
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = s.write_all(&data[..len]);
+                                return;
+                            }
+                            let body = br#"{"success":false,"value":"file_rate_limited_captcha_required"}"#;
+                            let _ = write!(
+                                s,
+                                "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                body.len()
+                            );
+                            let _ = s.write_all(body);
+                        }));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in handles {
+                let _ = h.join();
+            }
+        });
+
+        let session = Session::start_with_resume(&url, NetworkCache::default(), false).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while Instant::now() < deadline && session.issue().is_none() {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(session.issue(), Some("VAL-115"));
+
+        // Already-cached prefix bytes must still be served instead of returning 422 prematurely.
+        let mut cached_resp = ureq::get(&session.url)
+            .header("Range", &format!("bytes=0-{}", STARTUP_BYTES - 1))
+            .call()
+            .unwrap();
+        let mut cached_got = Vec::new();
+        cached_resp
+            .body_mut()
+            .as_reader()
+            .read_to_end(&mut cached_got)
+            .unwrap();
+        assert_eq!(cached_got, payload[..STARTUP_BYTES]);
+
+        // Uncached offsets beyond the gap must fail with 422.
+        let err = ureq::get(&session.url)
+            .header("Range", "bytes=1048576-1048600")
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::StatusCode(422)));
+
+        stop_server.store(true, Ordering::Release);
+        drop(session);
+        let _ = server.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn range_pool_403_respects_conn_cap_across_recovery() {
+        let mut pool = RangePool::new().unwrap();
+        let shared = Arc::new(Shared::default());
+        let now = Instant::now();
+        pool.active.insert(
+            1,
+            Arc::new(ActiveRequest {
+                id: 1,
+                start: 0,
+                len: BLOCK,
+                blocks: vec![0],
+                started_at: now,
+                first_byte_ms: AtomicU64::new(u64::MAX),
+                last_byte_ms: AtomicU64::new(u64::MAX),
+                bytes: AtomicU64::new(0),
+                status: Default::default(),
+                token: Default::default(),
+                cancel_reason: Mutex::new(None),
+            }),
+        );
+        pool.done_tx
+            .send(RequestOutcome {
+                id: 1,
+                blocks: vec![0],
+                bytes: 0,
+                kind: OutcomeKind::Forbidden {
+                    active_at_send: 4,
+                    retry_after: None,
+                    rate_limited: false,
+                },
+            })
+            .unwrap();
+        pool.drain_outcomes(&shared, now);
+        assert_eq!(pool.conn_cap, 3);
+        assert_eq!(pool.conn_limit, 3);
+        pool.success_since_throttle = true;
+        pool.maybe_recover_limit(now + THROTTLE_RECOVERY + Duration::from_secs(1));
+        assert_eq!(pool.conn_limit, 3, "must not exceed 403-discovered conn_cap");
     }
 }

@@ -4,10 +4,10 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 static RE_TV: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:s(\d{1,2})e(\d{1,3})(?:[-_eE](\d{1,3}))?|(\d{1,2})x(\d{1,3})(?:[-_](\d{1,3}))?)\b").unwrap()
+    Regex::new(r"(?i)\b(?:(?:season\s*|s)(\d{1,2})[\s-]*(?:episode|ep|e)\s*(\d{1,3})(?:[-_eE](\d{1,3}))?|(\d{1,2})x(\d{1,3})(?:[-_](\d{1,3}))?)\b").unwrap()
 });
 static RE_EP_STANDALONE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\b(?:episode|ep)\s*(\d{1,3})\b").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:(?:episode|ep)[\s-]*|e)(\d{1,3})\b").unwrap());
 /// Bare season-only packs, e.g. `Show.S01.1080p.WEB-DL...E03.mkv` or
 /// `Show.S02.1080p...mkv`. The episode number often sits at the very end
 /// of the filename (`...Com.E01`), long after the quality tags, or is
@@ -405,6 +405,8 @@ fn extract_release_group(input: &str) -> (String, Option<String>) {
     if let Some(pos) = input.rfind('-') {
         let suffix = &input[pos + 1..];
         if !suffix.is_empty()
+            && !RE_TV.is_match(suffix)
+            && !RE_EP_STANDALONE.is_match(suffix)
             && suffix.len() <= 16
             && !suffix.contains(' ')
             && !suffix.eq_ignore_ascii_case("mkv")

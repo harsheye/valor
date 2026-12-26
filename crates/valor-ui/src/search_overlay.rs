@@ -432,8 +432,6 @@ fn run_search_pass<'a>(
 enum FlatRowKind {
     Series {
         series_id: String,
-        #[allow(dead_code)]
-        title: String,
     },
     Episode {
         file_path: String,
@@ -856,7 +854,6 @@ pub fn render_search_overlay(
         for ms in &results.series {
             flat_rows.push(FlatRowKind::Series {
                 series_id: ms.card.series_key.clone(),
-                title: ms.card.title.clone(),
             });
             if expanded.contains(&ms.card.series_key) {
                 for ep in &ms.episodes {

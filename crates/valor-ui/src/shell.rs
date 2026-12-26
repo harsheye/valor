@@ -572,7 +572,6 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
-        let _ = (sessions, history, positions);
         let active_mini = state.now_playing.as_ref().filter(|np| {
             state.mini_bar_dismissed_fingerprint.as_deref() != Some(np.fingerprint.as_str())
         }).cloned();
@@ -2557,7 +2556,6 @@ impl<'a> ShellRenderer<'a> {
             y += pitch;
         }
 
-        let _ = (sidebar_expanded, this_pc_active);
         action
     }
 
@@ -4972,6 +4970,19 @@ impl<'a> ShellRenderer<'a> {
             });
     }
 
+    fn dismiss_on_outside_click(ui: &Ui, state: &mut ShellState, popup: &egui::Response) {
+        let id = egui::Id::unique("valor_popup_opened_this_frame");
+        let just_opened = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+        if !just_opened
+            && ui.input(|i| i.pointer.any_click())
+            && !popup.contains_pointer()
+            && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= dimensions::TITLEBAR_HEIGHT))
+        {
+            state.close_popup();
+        }
+        ui.ctx().data_mut(|d| d.insert_temp(id, false));
+    }
+
     fn render_popups_and_context(
         &self,
         ui: &mut Ui,
@@ -5481,20 +5492,7 @@ impl<'a> ShellRenderer<'a> {
                                 item_y += dimensions::POPUP_ROW_HEIGHT;
                             }
                         });
-                    let opened_this_frame = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<bool>(egui::Id::unique("valor_popup_opened_this_frame")))
-                        .unwrap_or(false);
-                    if !opened_this_frame
-                        && ui.input(|i| i.pointer.any_click())
-                        && !pop_area.response.contains_pointer()
-                        && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= dimensions::TITLEBAR_HEIGHT))
-                    {
-                        state.close_popup();
-                    }
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(egui::Id::unique("valor_popup_opened_this_frame"), false);
-                    });
+                    Self::dismiss_on_outside_click(ui, state, &pop_area.response);
                 }
                 ActivePopupMenu::Filter if state.selected_nav == NavItem::Library => {
                     let mut open = true;
@@ -5788,20 +5786,7 @@ impl<'a> ShellRenderer<'a> {
                                 state.close_popup();
                             }
                         });
-                    let opened_this_frame = ui
-                        .ctx()
-                        .data(|d| d.get_temp::<bool>(egui::Id::unique("valor_popup_opened_this_frame")))
-                        .unwrap_or(false);
-                    if !opened_this_frame
-                        && ui.input(|i| i.pointer.any_click())
-                        && !pop_area.response.contains_pointer()
-                        && ui.input(|i| i.pointer.latest_pos().is_none_or(|p| p.y >= dimensions::TITLEBAR_HEIGHT))
-                    {
-                        state.close_popup();
-                    }
-                    ui.ctx().data_mut(|d| {
-                        d.insert_temp(egui::Id::unique("valor_popup_opened_this_frame"), false);
-                    });
+                    Self::dismiss_on_outside_click(ui, state, &pop_area.response);
                 }
                 ActivePopupMenu::View => {
                     use crate::shell_state::ThisPcViewMode;

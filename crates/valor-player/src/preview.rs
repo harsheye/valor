@@ -2,7 +2,6 @@
 //! advances the main player's watch history or changes system volume.
 
 use libmpv2::{events::Event, Mpv};
-#[allow(unused_imports)]
 use libmpv2_sys as mpv_sys;
 use parking_lot::Mutex;
 use std::{

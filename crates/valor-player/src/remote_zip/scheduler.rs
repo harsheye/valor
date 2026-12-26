@@ -116,7 +116,9 @@ impl Gate {
             if demand {
                 counts.waiting += 1;
             }
-            self.changed.wait(&mut counts);
+            // Multi-link probes can be cancelled by a sibling outside
+            // this gate, so their token may change without a notification.
+            self.changed.wait_for(&mut counts, std::time::Duration::from_millis(100));
             if demand {
                 counts.waiting -= 1;
                 if counts.waiting == 0 {

@@ -67,6 +67,9 @@ impl Standby {
             m.get_property::<bool>("pause").ok() == Some(true)
                 && m.get_property::<bool>("seeking").ok() == Some(false)
                 && m.get_property::<bool>("paused-for-cache").ok() == Some(false)
+                // A decoded still alone cannot sustain an intro landing.
+                && (self.plan.start <= 0. || m.get_property::<f64>("demuxer-cache-duration")
+                    .is_ok_and(|ahead| ahead.is_finite() && ahead >= 0.75))
                 && m.get_property::<f64>("time-pos")
                     .is_ok_and(|pts| pts.is_finite() && (pts - self.plan.start).abs() < 0.25)
         })

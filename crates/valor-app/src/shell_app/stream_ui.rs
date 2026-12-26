@@ -181,14 +181,10 @@ pub(super) fn pending(ctx: &Context, label: &str, reduced: bool) -> bool {
     cancel || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 
-pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, bool, bool) {
+pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, bool, bool, bool) {
     let w = ui.available_width();
     let (hdr, _) = ui.allocate_exact_size(vec2(w, 46.), Sense::hover());
-    let hp = ui.painter_at(hdr.expand(24.));
     let badge_c = hdr.left_center() + vec2(20., 0.);
-    for (r, a) in [(90., 9), (58., 14)] {
-        hp.circle_filled(badge_c, r, Color32::from_rgba_unmultiplied(235, 64, 52, a));
-    }
     let badge_r = Rect::from_center_size(badge_c, vec2(40., 40.));
     ui.painter().rect_filled(
         badge_r,
@@ -215,10 +211,19 @@ pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, boo
         egui::FontId::proportional(20.),
         Color32::WHITE,
     );
-    let status_pill = if message.to_ascii_lowercase().contains("permission")
+    use valor_player::remote_zip;
+    let status_pill = if message == remote_zip::WEB_PAGE {
+        "Browser page"
+    } else if message == remote_zip::HOTLINK {
+        "External playback blocked"
+    } else if message == remote_zip::LIMIT {
+        "Transfer limit"
+    } else if message == remote_zip::LINK_GONE {
+        "File unavailable"
+    } else if message.to_ascii_lowercase().contains("permission")
         || message.to_ascii_lowercase().contains("sign in")
     {
-        "403 · Access denied"
+        "Access denied"
     } else if message.to_ascii_lowercase().contains("expired")
         || message.to_ascii_lowercase().contains("gone")
         || message.to_ascii_lowercase().contains("removed")
@@ -278,17 +283,28 @@ pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, boo
     }
 
     ui.add_space(14.);
+    let mut retry = false;
     let mut paste_new = false;
     let mut edit = false;
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        ui.spacing_mut().item_spacing.x = 8.;
-        let edit_btn = Button::new(
-            RichText::new("Edit links").size(13.5).strong().color(Color32::WHITE),
+    ui.allocate_ui_with_layout(vec2(w, 36.), egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
+        ui.spacing_mut().item_spacing.x = 6.;
+        let retry_btn = Button::new(
+            RichText::new("Retry").size(13.5).strong().color(Color32::WHITE),
         )
         .fill(RED)
         .stroke(Stroke::NONE)
         .corner_radius(9)
-        .min_size(vec2(106., 36.));
+        .min_size(vec2(72., 36.));
+        if ui.add(retry_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            retry = true;
+        }
+        let edit_btn = Button::new(
+            RichText::new("Edit links").size(13.5).color(Color32::WHITE),
+        )
+        .fill(Color32::from_rgb(38, 38, 46))
+        .stroke(Stroke::new(1., Color32::from_white_alpha(26)))
+        .corner_radius(9)
+        .min_size(vec2(84., 36.));
         if ui.add(edit_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             edit = true;
         }
@@ -298,12 +314,12 @@ pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, boo
         .fill(Color32::from_rgb(38, 38, 46))
         .stroke(Stroke::new(1., Color32::from_white_alpha(26)))
         .corner_radius(9)
-        .min_size(vec2(126., 36.));
+        .min_size(vec2(104., 36.));
         if ui.add(paste_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             paste_new = true;
         }
     });
-    (paste_new, edit, close)
+    (retry, paste_new, edit, close)
 }
 
 #[cfg(test)]
@@ -364,8 +380,10 @@ mod tests {
                         |ui| {
                             if error {
                                 dialog(Id::unique("network_contents")).show(ui.ctx(), |ui| {
-                                    ui.set_width(super::width(ui.ctx(), 420.));
+                                    ui.set_width(super::width(ui.ctx(), 430.));
+                                    ui.spacing_mut().item_spacing.y = 10.;
                                     error_dialog(ui, valor_player::remote_zip::ACCESS_DENIED, "example.org");
+                                    assert!(ui.min_rect().height() < 260.);
                                 });
                             } else {
                                 pending(ui.ctx(), "Checking link", true);
@@ -375,7 +393,7 @@ mod tests {
                     out.textures_delta.clear();
                     if frame == 3 {
                         let expected: &[&str] = if error {
-                            &["Edit links", "Paste new link"]
+                            &["Retry", "Edit links", "Paste new link"]
                         } else {
                             assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
                                 egui::Shape::Text(t) if t.galley.text() == "Cancel")));

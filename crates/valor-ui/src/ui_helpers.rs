@@ -480,9 +480,8 @@ pub fn arke_glide_rect<K: PartialEq + Clone + Send + Sync + 'static>(
                     s.anim = None;
                 }
                 s.key = Some(key);
-            } else if let Some((from_rect, ref mut to_rect, started)) = s.anim {
+            } else if let Some((_, to_rect, _)) = &mut s.anim {
                 *to_rect = target;
-                let _ = (from_rect, started);
             }
             s
         }

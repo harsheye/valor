@@ -14,16 +14,6 @@ use egui::{
 use valor_cast::CastPrepStage;
 use valor_core::models::MediaItem;
 
-#[allow(dead_code)]
-const SECTIONS: [(&str, &str); 6] = [
-    ("Connect", "connect new media server scan lan peers url username password token plex jellyfin valor"),
-    ("Server", "server host ip port background sign-in quit encrypt x25519 chacha20"),
-    ("Transcoding", "transcode resolution 4k 1080p 720p 480p bitrate encoder nvenc qsv amf x264 hdr sdr tone-mapping"),
-    ("Sync Play", "sync play watch together room code join create leave participants"),
-    ("Servers", "connected media servers library poster grid open sync delete ftp sftp smb samba webdav rclone"),
-    ("Share rules", "share rules library folder file pause resume remove password open lan"),
-];
-
 fn paint_copy_icon_btn(ui: &mut Ui, id: egui::Id, tip: &str, tokens: &ShellTokens) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
     if resp.hovered() {
@@ -696,19 +686,6 @@ fn validate_room_code(raw: &str) -> Result<String, String> {
         return Err("Room code must be 4–8 letters or numbers.".to_string());
     }
     Ok(code)
-}
-
-#[allow(dead_code)]
-fn match_search_section(query: &str) -> Option<usize> {
-    let q = query.trim().to_ascii_lowercase();
-    if q.is_empty() {
-        return None;
-    }
-    SECTIONS
-        .iter()
-        .position(|(title, keywords)| {
-            title.to_ascii_lowercase().contains(&q) || keywords.contains(&q)
-        })
 }
 
 #[path = "network_cards.rs"]
@@ -3084,7 +3061,7 @@ mod tests {
     use valor_cast::CastProtocol;
 
     #[test]
-    fn validators_and_search_keywords_behave_correctly() {
+    fn validate_server_port_room_code_and_url() {
         assert_eq!(validate_port("9472"), Ok(9472));
         assert!(validate_port("80").is_err());
         assert!(validate_port("70000").is_err());
@@ -3100,11 +3077,6 @@ mod tests {
             Ok("http://192.168.1.10:8096".to_string())
         );
         assert!(validate_server_url("").is_err());
-
-        assert_eq!(match_search_section("tone"), Some(2));
-        assert_eq!(match_search_section("port"), Some(1));
-        assert_eq!(match_search_section("plex"), Some(0));
-        assert_eq!(match_search_section("room"), Some(3));
     }
 
     #[test]

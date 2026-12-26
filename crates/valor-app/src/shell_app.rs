@@ -212,7 +212,6 @@ pub struct ValorShellApp {
     video_fade_started: Option<std::time::Instant>,
     resume_save_state: ResumeSaveState,
     preloaded_fp: Option<String>,
-    zip_marker_lookup: Option<std::time::Instant>,
     hero_autoplay: valor_ui::hero_preview::HeroAutoplay,
     pre_pip_inner_size: Option<egui::Vec2>,
     file_dialog: Option<(FileDialogKind, String)>,
@@ -457,6 +456,33 @@ fn cinema_zoom_preserves_picture_or_covers_viewport() {
     assert_eq!(wide.destination(336, 189, 0.), PictureBounds(0, 25, 336, 164));
     assert_eq!(picture_span(&[0, 55, 60, 70, 0, 0]), Some((1, 4)));
     assert_eq!(picture_span(&[0; 16]), None);
+}
+
+// Fade only the video, leaving subtitles and controls responsive. A stalled
+// renderer must never leave the picture permanently dimmed.
+fn video_fade(transition: valor_player::VideoTransition, now: std::time::Instant) -> u8 {
+    use valor_player::VideoTransition::*;
+    let elapsed = |at| now.saturating_duration_since(at).as_secs_f32();
+    let strength = match transition {
+        Seeking(at) | AwaitingFrame(at) => {
+            let t = elapsed(at);
+            (0.35 + t / 0.09).min(1.) * (1. - (t - 0.35) / 0.14).clamp(0., 1.)
+        }
+        Presented(at) => (1. - elapsed(at) / 0.16).max(0.).powi(2),
+    };
+    (strength * 148.).round() as u8
+}
+
+#[test]
+fn buffered_video_fade_releases_on_render_or_timeout() {
+    use valor_player::VideoTransition::*;
+    let start = std::time::Instant::now();
+    let at = |ms| start + std::time::Duration::from_millis(ms);
+    assert!(video_fade(Seeking(start), at(10)) < video_fade(Seeking(start), at(60)));
+    assert_eq!(video_fade(AwaitingFrame(start), at(90)), video_fade(Presented(at(90)), at(90)));
+    assert!(video_fade(Presented(at(90)), at(170)) < video_fade(Presented(at(90)), at(100)));
+    assert_eq!(video_fade(Presented(at(90)), at(255)), 0);
+    assert_eq!(video_fade(Seeking(start), at(500)), 0);
 }
 
 /// Render into a persistent GPU surface. If the video thread is busy seeking,
@@ -999,7 +1025,6 @@ impl ValorShellApp {
             video_fade_started: None,
             resume_save_state: ResumeSaveState::default(),
             preloaded_fp: None,
-            zip_marker_lookup: None,
             hero_autoplay: Default::default(),
             pre_pip_inner_size: None,
             file_dialog: None,
@@ -2108,7 +2133,6 @@ impl ValorShellApp {
         self.player_ui.skip_toast = None;
         self.player_ui.zip_landing = None;
         self.player_ui.skip_transition = None;
-        self.zip_marker_lookup = None;
         self.opening_media = Some(name);
         self.opening_since = std::time::Instant::now();
         self.opening_token = self.opening_token.wrapping_add(1);
@@ -3573,7 +3597,6 @@ impl eframe::App for ValorShellApp {
         }
         while let Ok(res) = self.bookmark_sync_rx.try_recv() {
             if self.player_ui.bookmark_fingerprint.as_deref() == Some(res.fingerprint.as_str()) {
-                self.zip_marker_lookup = None;
                 if res.tmdb_rating.is_some() {
                     self.player_ui.active_tmdb_rating = res.tmdb_rating;
                 }
@@ -4213,17 +4236,32 @@ impl eframe::App for ValorShellApp {
             // Use the user-supplied URL, never an arbitrary Location header or
             // the local cache proxy address. Only launch after a button click.
             let web_issue = snapshot.error_message.as_deref()
-                .filter(|code| snapshot.state == PlaybackState::Error && matches!(*code, "VAL-102" | "VAL-114"))
+                .filter(|code| snapshot.state == PlaybackState::Error && matches!(*code, "VAL-102" | "VAL-114" | "VAL-116"))
                 .zip(snapshot.path.as_deref().and_then(|path| path.to_str()))
                 .filter(|(_, url)| clipboard::browser_target(url));
             if render_error.is_some() || timed_out || web_issue.is_some() {
+                if !matches!(
+                    snapshot.state,
+                    PlaybackState::Idle | PlaybackState::Paused | PlaybackState::Error
+                ) {
+                    let pause_id = egui::Id::unique(("error_modal_paused", snapshot.token));
+                    let already_paused =
+                        ctx.data(|d| d.get_temp::<bool>(pause_id).unwrap_or(false));
+                    if !already_paused {
+                        ctx.data_mut(|d| d.insert_temp(pause_id, true));
+                        let _ = self.player.send(PlayerCommand::Pause {
+                            token: snapshot.token,
+                        });
+                    }
+                }
                 self.opening_media = None;
         self.pending_leave_confirm = None;
                 let message=render_error.as_deref().unwrap_or("VAL-107");
                 let cinema = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
                 let choice = if let Some((code, url)) = web_issue {
+                    let page = valor_player::remote_zip::provider_page(url);
                     valor_ui::playback_dialog::browser_issue(&ctx, code, cinema, &mut || {
-                        if let Err(err) = open_url_in_browser(url) {
+                        if let Err(err) = open_url_in_browser(page.as_deref().unwrap_or(url)) {
                             tracing::warn!("Could not launch the browser: {err}");
                         }
                     })
@@ -4312,7 +4350,6 @@ impl eframe::App for ValorShellApp {
                         entry.last_played_at = Some(chrono::Utc::now());
                     }
                 }
-                self.zip_marker_lookup = fingerprint.as_ref().map(|_| std::time::Instant::now());
                 self.player_ui.bookmark_fingerprint = fingerprint.clone();
                 self.player_ui.active_tmdb_rating = None;
                 self.player_ui.active_tidb_synced = false;
@@ -4681,8 +4718,32 @@ impl eframe::App for ValorShellApp {
             } else {
                 SurfaceFit::Original
             };
-            let video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., fit, Some(ctx.clone()),
+            let mut video_shape = video_surface(video_rect, callback_error, Some(snapshot.token), 0., fit, Some(ctx.clone()),
                 move |fbo, w, h, cached| bridge.render_frame(fbo, w, h, cached));
+            // Use a single overlay under the controls. A prepared decoder
+            // already has a frame, so it doesn't need the full open animation.
+            let now = std::time::Instant::now();
+            let alpha = if self.state.settings_reduce_motion || snapshot.video_transition.is_some() {
+                self.video_fade_done_token = snapshot.token;
+                self.video_fade_started = None;
+                snapshot.video_transition.filter(|_| !self.state.settings_reduce_motion)
+                    .map_or(0, |transition| video_fade(transition, now))
+            } else if self.video_fade_done_token != snapshot.token {
+                let elapsed = now.duration_since(*self.video_fade_started.get_or_insert(now)).as_secs_f32();
+                if elapsed >= 0.18 {
+                    self.video_fade_done_token = snapshot.token;
+                    self.video_fade_started = None;
+                    0
+                } else {
+                    (255. * (1. - valor_ui::ui_helpers::arke_ease_out(elapsed / 0.18))) as u8
+                }
+            } else { 0 };
+            if alpha > 0 {
+                video_shape = egui::Shape::Vec(vec![video_shape, egui::Shape::rect_filled(
+                    video_rect, 0., egui::Color32::from_black_alpha(alpha),
+                )]);
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
             let player = &self.player;
             // Prefer the player core's friendly message (set with retry
             // state); fall back to event-driven errors.
@@ -4893,11 +4954,8 @@ impl eframe::App for ValorShellApp {
                     action.skips_delta = action.skips_delta.saturating_add(1);
                     send(cmd);
                 });
-                // Do not fill the intro while the asynchronous lookup is in flight.
-                // Bound the wait so a slow metadata service cannot hold back playback.
-                let pending = self.player_ui.auto_skip_intro && snapshot.position_secs < 30.
-                    && self.zip_marker_lookup.is_some_and(|t| t.elapsed().as_secs() < 5);
-                let until_skip = if pending || self.player_ui.skip_transition.is_some() {
+                // Metadata lookup must not throttle playable opening packets.
+                let until_skip = if self.player_ui.skip_transition.is_some() {
                     Some(0.)
                 } else {
                     marker.map(|(distance, _)| distance)
@@ -4914,7 +4972,7 @@ impl eframe::App for ValorShellApp {
                         stream.warm_skip(&cur_path_str, end, snapshot.duration_secs);
                     }
                     stream.update_playback(&cur_path_str, &snapshot, until_skip,
-                        self.player_ui.auto_next, marker.is_some_and(|(_, terminal)| terminal) && !pending, &zip_opening);
+                        self.player_ui.auto_next, marker.is_some_and(|(_, terminal)| terminal), &zip_opening);
                     player.prepare_zip_next(stream, &cur_path_str, snapshot.token);
                 }
             } else if (cur_path_str.starts_with("http://") || cur_path_str.starts_with("https://"))
@@ -5174,26 +5232,6 @@ impl eframe::App for ValorShellApp {
             }
             // 33ms (~30fps) is enough for the seek bar / timecode; 16ms forced
             // a full egui repaint + layout every frame even when nothing moved.
-            // Video-surface fade-in on open/switch: black overlay fades out
-            // over 180ms once the new stream renders (Playing), so switches
-            // crossfade instead of flashing black. Snapshot position/duration
-            // are preserved by the player core on server-started opens.
-            if self.video_fade_done_token != snapshot.token {
-                if self.video_fade_started.is_none() {
-                    self.video_fade_started = Some(std::time::Instant::now());
-                }
-                if let Some(started) = self.video_fade_started {
-                    let e = started.elapsed().as_secs_f64() / 0.18;
-                    if e < 1.0 {
-                        let a = 1.0 - valor_ui::ui_helpers::arke_ease_out(e as f32);
-                        ui.painter().rect_filled(player_ui.max_rect(), egui::CornerRadius::ZERO, egui::Color32::from_black_alpha((255.0 * a) as u8));
-                        ctx.request_repaint_after(std::time::Duration::from_millis(16));
-                    } else {
-                        self.video_fade_done_token = snapshot.token;
-                        self.video_fade_started = None;
-                    }
-                }
-            }
             // mpv wakes the UI for each video frame. Keep a watchdog for audio-only
             // playback, stalled streams and missed notifications.
             if matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Loading | PlaybackState::Buffering) {
@@ -6853,40 +6891,16 @@ impl eframe::App for ValorShellApp {
                         // Normalize Pixeldrain share pages to their direct file endpoint.
                         self.network.open(pd_url);
                     } else {
-                        // Classify the pasted source so magnets, torrents, ZIP archives
-                        // (including multi-part or query-hinted R2/S3 ZIPs), playlists, and
-                        // direct streams each reach the right handler.
+                        // Route magnets, torrents, ZIP archives, playlists, and direct
+                        // remote links through the unified handler.
                         let trimmed = url.trim();
                         let is_zip = url.contains('\n')
                             || valor_player::remote_zip::url_hints_zip(trimmed);
                         if is_zip {
-                            // Open ZIP archives via the archive detector without popping
-                            // up a single-link TMDB picker for the container itself.
                             self.player_error = None;
                             self.network.open(url);
                         } else {
-                            let is_direct = matches!(
-                                valor_cast::classify_source(trimmed),
-                                valor_cast::PlaySourceKind::DirectStream
-                                    | valor_cast::PlaySourceKind::HlsPlaylist
-                            );
-                            // Route magnets/torrents to the torrent handler and streams to network.open.
                             self.play_any_source(&url);
-                            if is_direct && self.matcher.is_none() {
-                                let fp = valor_core::network_history::key(&url);
-                                let guess = valor_player::clean_remote_media_title(
-                                    &valor_player::display_name_from_url(&url),
-                                );
-                                if guess.len() > 2 && !guess.chars().all(|c| c.is_ascii_alphanumeric()) {
-                                    self.matcher = Some(TmdbPicker {
-                                        query: guess,
-                                        files: vec![fp],
-                                        single_link: true,
-                                        ..Default::default()
-                                    });
-                                    ctx.request_repaint();
-                                }
-                            }
                         }
                     }
                 }
@@ -8157,6 +8171,11 @@ fn maybe_queue_remote_head(
         return;
     }
     if !valor_player::display_name_from_url(trimmed).eq_ignore_ascii_case("Remote Media") {
+        return;
+    }
+    if let Some(title) = valor_player::disk_cache::cached_remote_filename(trimmed) {
+        cache.insert(trimmed.to_string(), Some(title.clone()));
+        let _ = tx.send((trimmed.to_string(), Some(title)));
         return;
     }
     cache.insert(trimmed.to_string(), None);

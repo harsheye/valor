@@ -1386,7 +1386,7 @@ fn network_cache_controls(
 ) {
     *cache = cache.normalized();
     group_heading(ui, "Network Media Handler", tokens);
-    ui.label(RichText::new("Drag the divider to balance rewind and playback ahead. Changes apply to the next stream.")
+    ui.label(RichText::new("Drag the divider to balance rewind and playback ahead. Buffer sizes and splits update during playback. For direct links, switching disk caching on or off takes effect on the next open.")
         .size(13.).color(tokens.text_secondary));
     ui.add_space(12.);
     let mut buffer = |ui: &mut Ui, disk: bool| {
@@ -4226,7 +4226,7 @@ fn render_general_tab(
                         ui.painter().text(
                             pos2(hdr_rect.left(), hdr_rect.top() + 67.0),
                             Align2::LEFT_CENTER,
-                            "Cinematic redesign, faster streaming, and instant cache resume.",
+                            "Smoother remote playback and episode changes.",
                             FontId::proportional(13.0),
                             Color32::from_gray(172),
                         );
@@ -4234,29 +4234,29 @@ fn render_general_tab(
                         ui.add_space(12.0);
                         let notes: [(&str, &str, &str, Color32, u8); 4] = [
                             (
-                                "Automatic updates",
-                                "Background GitHub release checks with a live Settings toggle so you stay in control.",
+                                "Smarter episode changes",
+                                "Valor keeps playing the intro if the next scene needs more buffer. You can still skip manually.",
                                 "NEW",
                                 Color32::from_rgb(48, 209, 88),
                                 0,
                             ),
                             (
-                                "Redesigned Netflix pages",
-                                "Underline tabs with gliding indicator, smooth side fades, ambient washes, and scrolling hero backdrops.",
+                                "Smoother skips",
+                                "Buffered jumps and prepared episodes use a short fade that follows the first rendered frame.",
                                 "REDESIGN",
                                 Color32::from_rgb(229, 9, 20),
                                 1,
                             ),
                             (
-                                "Compact ZIP Episode Picker",
-                                "Instant shimmer skeleton morph, borderless TMDB poster card, live search, and spelling suggestions.",
+                                "Simpler link dialogs",
+                                "See which link or archive is opening, then retry, edit or replace a failed link from one compact dialog.",
                                 "UPDATED",
                                 Color32::from_rgb(138, 92, 255),
                                 2,
                             ),
                             (
-                                "Faster streaming & 5-min cache",
-                                "Ramps up to 15 parallel connections, keeps warm pages across Library visits, and resumes after restart.",
+                                "Adaptive downloads",
+                                "Downloads prioritize the current scene and adapt to your connection and cache limits.",
                                 "FASTER",
                                 Color32::from_rgb(56, 189, 248),
                                 3,

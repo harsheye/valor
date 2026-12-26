@@ -1153,7 +1153,7 @@ fn parse_external_ids(text: &str) -> (Option<String>, Option<u64>) {
 }
 
 /// Build `/usr/bin/dns-sd` registration arguments for `_valor._tcp` Bonjour discovery.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 fn bonjour_register_args(server_name: &str, instance_id: &str, port: u16) -> Vec<String> {
     let clean_name: String = server_name
         .chars()
@@ -3031,6 +3031,12 @@ fn serve_hls_transcoded(
         &prefs,
         &avail,
     );
+    // FFmpeg subtitle ordinals include image tracks, which WebVTT cannot encode.
+    if !plan.burn_subtitles && plan.selected_subtitle_idx.is_none() {
+        plan.selected_subtitle_idx = probe.subtitle_tracks.iter()
+            .find(|track| !track.is_image && track.external_path.is_none())
+            .map(|track| track.index);
+    }
     let cpu = plan.ffmpeg_encoder == "libx264";
     let budget = valor_cast::cpu::CpuBudget::local();
     if cpu && !avail.x264 {
