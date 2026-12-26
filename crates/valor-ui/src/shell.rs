@@ -970,7 +970,44 @@ impl<'a> ShellRenderer<'a> {
         let bounds = ui.ctx().content_rect();
         let max_w = (bounds.width() - 32.).clamp(150., 256.);
         let mut top = bounds.top() + if state.status_toast.is_some() { 132. } else { 14. };
+        let mut playback_top = bounds.top() + 100.;
         for (title, body, at) in &state.notices {
+            let playback = match *title {
+                "Playing from link" => Some(("play", Color32::from_rgb(255, 79, 91))),
+                "Marked watched" => Some(("check", Color32::from_rgb(99, 218, 168))),
+                "Marked unwatched" => Some(("history", Color32::from_rgb(193, 199, 218))),
+                _ => None,
+            };
+            if let Some((glyph, accent)) = playback {
+                let inset = (bounds.width() * 0.035).clamp(12., 32.);
+                let width = (bounds.width() - 2. * inset).clamp(140., 336.);
+                let height = if body.is_empty() { 56. } else { 68. };
+                egui::Area::new(egui::Id::unique(("playback-notice", at)))
+                    .order(egui::Order::Tooltip).movable(false).interactable(false)
+                    .fixed_pos(egui::pos2(bounds.left() + inset, playback_top))
+                    .show(ui.ctx(), |ui| {
+                        let (r, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+                        let p = ui.painter().clone();
+                        p.add(egui::Shadow { offset: [0, 5], blur: 18, spread: 0,
+                            color: Color32::from_black_alpha(92) }.as_shape(r, 15));
+                        p.rect(r, 15, Color32::from_rgba_unmultiplied(19, 20, 26, 242),
+                            Stroke::new(1., Color32::from_white_alpha(34)), StrokeKind::Inside);
+                        let center = r.left_center() + vec2(31., 0.);
+                        p.circle_filled(center, 18., accent.gamma_multiply(0.16));
+                        self.icons.paint_icon(ui, glyph, Rect::from_center_size(center, vec2(20., 20.)), accent);
+                        let line = |label: &str, y, size, color| {
+                            let font = FontId::proportional(size);
+                            let text = crate::ui_helpers::truncate_text_exact(&p, label, font.clone(), width - 76.);
+                            p.text(r.min + vec2(61., y), Align2::LEFT_CENTER, text, font, color);
+                        };
+                        line(title, if body.is_empty() { height * 0.5 } else { 23. }, 15., Color32::WHITE);
+                        if !body.is_empty() {
+                            line(body, 45., 13., Color32::from_gray(193));
+                        }
+                    });
+                playback_top += height + 8.;
+                continue;
+            }
             let age = at.elapsed().as_secs();
             let age_text = if age == 0 { "now".into() } else { format!("{age}s") };
             let ink = Color32::from_rgb(21, 24, 32);
@@ -1006,7 +1043,6 @@ impl<'a> ShellRenderer<'a> {
                     p.rect_filled(icon, 7, ink);
                     let glyph = match *title {
                         "Playing from link" => "play",
-                        "Marked watched" => "check",
                         "Settings saved" => "settings",
                         _ => "info",
                     };
@@ -9223,6 +9259,38 @@ mod redesign_tests {
         // Portrait clips and landscape videos now occupy equal This PC cells.
         let wide_gap = labels["Zoom"].x - labels["Wide"].x;
         assert!(gap > 0. && (gap - wide_gap).abs() < 2., "{labels:?}");
+    }
+
+    #[test]
+    fn playback_notices_stack_below_the_player_header() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        let mut state = ShellState::new();
+        state.notify("Playing from link", "A long title ".repeat(12));
+        state.notify("Marked watched", "Pilot");
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(360., 400.));
+        for frame in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| renderer.show_notices(ui, &mut state));
+            out.textures_delta.clear();
+            if frame == 2 {
+                let mut titles = Vec::new();
+                for shape in out.shapes {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        assert!(screen.contains_rect(Rect::from_min_size(t.pos, t.galley.size())));
+                        if matches!(t.galley.text(), "Playing from link" | "Marked watched") {
+                            titles.push(t.pos.y);
+                        }
+                    }
+                }
+                titles.sort_by(f32::total_cmp);
+                assert_eq!(titles.len(), 2);
+                assert!(titles[0] >= 100. && titles[1] - titles[0] >= 68.);
+            }
+        }
     }
 
     #[test]

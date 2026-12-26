@@ -823,14 +823,20 @@ pub fn poll_skip_transition(state: &mut PlayerUiState, seeking: bool) {
     }
 }
 
+pub(crate) const NOTICE_TOP: f32 = 74.;
+
 pub(crate) fn player_notice(ui: &mut Ui, text: &str, accent: Color32) {
     egui::Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(16, 18, 24, 230))
-        .stroke(Stroke::new(1.0, accent))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::symmetric(14, 8))
+        .fill(Color32::from_rgba_unmultiplied(19, 20, 26, 242))
+        .stroke(Stroke::new(1., Color32::from_white_alpha(34)))
+        .corner_radius(14)
+        .inner_margin(egui::Margin::symmetric(14, 9))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(13.0).strong().color(Color32::WHITE));
+            ui.horizontal(|ui| {
+                let (mark, _) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
+                ui.painter().circle_filled(mark.center(), 3.5, accent);
+                ui.label(RichText::new(text).size(13.5).strong().color(Color32::WHITE));
+            });
         });
 }
 
@@ -989,7 +995,7 @@ pub fn show_with_artwork<'a>(
         ui.ctx().request_repaint_after(*expires - now);
         egui::Area::new(ui.scope_id().with("playback_notice"))
             .order(egui::Order::Tooltip)
-            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, NOTICE_TOP))
             .interactable(false)
             .show(ui.ctx(), |ui| player_notice(ui, message, tokens.accent));
     }
@@ -1108,7 +1114,7 @@ pub fn show(
         if ts.elapsed().as_secs_f32() < 2.6 {
             egui::Area::new(ui.scope_id().with("skip_toast"))
                 .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
+                .anchor(Align2::CENTER_TOP, Vec2::new(0.0, NOTICE_TOP))
                 .interactable(false)
                 .show(ui.ctx(), |ui| player_notice(ui, msg, tokens.accent));
         } else {

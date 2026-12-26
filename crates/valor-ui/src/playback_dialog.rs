@@ -8,7 +8,15 @@ pub enum Choice {
 pub fn explain(raw: &str) -> (&'static str, &'static str, &'static str) {
     let s = raw.to_ascii_lowercase();
     let has = |keys: &[&str]| keys.iter().any(|key| s.contains(key));
-    if has(&["val-116", "hotlink"]) {
+    if has(&["val-117"]) {
+        ("VAL-117", "Couldn’t read the clipboard", "Copy the link as text and try again. Check clipboard access if this keeps happening.")
+    } else if has(&["val-118"]) {
+        ("VAL-118", "Invalid link or path", "Check the address or file path. Paste one complete link per line for a multipart ZIP.")
+    } else if has(&["val-119"]) {
+        ("VAL-119", "Unsupported link type", "Use an HTTP, HTTPS, RTSP or RTMP media link, a magnet or a ZIP link.")
+    } else if has(&["val-120"]) {
+        ("VAL-120", "Clipboard is empty", "Copy a media link or ZIP link, then paste it again.")
+    } else if has(&["val-116", "hotlink"]) {
         ("VAL-116", "External playback blocked",
          "The host restricts streaming in other apps. Open the file in your browser or use a link that allows direct playback.")
     } else if has(&["val-115", "http 429"]) {

@@ -4,13 +4,21 @@ use std::path::Path;
 pub(super) type Result = std::result::Result<String, &'static str>;
 
 pub(super) fn read() -> Result {
-    let value = arboard::Clipboard::new()
-        .and_then(|mut c| c.get_text())
-        .map_err(|_| "VAL-106")?;
-    if value.split_whitespace().count() > 1 {
-        return stream_target(&value);
+    read_source(arboard::Clipboard::new().and_then(|mut c| c.get_text()))
+}
+
+fn read_source(text: std::result::Result<String, arboard::Error>) -> Result {
+    let value = text.map_err(|_| "VAL-117")?;
+    source(&value)
+}
+
+pub(super) fn source(value: &str) -> Result {
+    let text = value.trim().trim_matches('"');
+    if text.is_empty() { return Err("VAL-120"); }
+    if !text.contains("://") && Path::new(text).is_file() {
+        return Ok(text.to_owned());
     }
-    validate(value.trim().trim_matches('"'))
+    pasted_link(text)
 }
 
 pub(super) fn browser_target(value: &str) -> bool {
@@ -23,17 +31,17 @@ pub(super) fn browser_target(value: &str) -> bool {
 /// and percent-encode literal spaces only inside the query string of an HTTP(S) URL.
 fn normalize_single_http(value: &str) -> Result {
     if value.is_empty() || value.len() > 16384 || value.chars().any(char::is_control) {
-        return Err("VAL-106");
+        return Err("VAL-118");
     }
-    let (scheme, rest) = value.split_once("://").ok_or("VAL-106")?;
+    let (scheme, rest) = value.split_once("://").ok_or("VAL-118")?;
     let scheme = scheme.to_ascii_lowercase();
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if !matches!(scheme.as_str(), "https" | "http")
-        || authority.is_empty()
+    if !matches!(scheme.as_str(), "https" | "http") { return Err("VAL-119"); }
+    if authority.is_empty() || value.contains(['\\', '"']) || url::Url::parse(value).is_err()
         || authority.contains('@')
         || authority.chars().any(char::is_whitespace)
     {
-        return Err("VAL-106");
+        return Err("VAL-118");
     }
     // Reject stray whitespace outside the query string so plain text pasted after a URL fails.
     if rest.chars().any(char::is_whitespace) {
@@ -41,7 +49,7 @@ fn normalize_single_http(value: &str) -> Result {
             .split_once('?')
             .is_some_and(|(before_q, _)| !before_q.chars().any(char::is_whitespace));
         if !has_query_space {
-            return Err("VAL-106");
+            return Err("VAL-118");
         }
         return Ok(format!("{scheme}://{}", rest.replace(' ', "%20")));
     }
@@ -50,7 +58,7 @@ fn normalize_single_http(value: &str) -> Result {
 
 fn validate(value: &str) -> Result {
     if value.is_empty() || value.len() > 16384 || value.chars().any(char::is_control) {
-        return Err("VAL-106");
+        return Err("VAL-118");
     }
     if value.to_ascii_lowercase().starts_with("magnet:?") && value.to_ascii_lowercase().contains("xt=urn:") {
         return Ok(value.into());
@@ -59,7 +67,7 @@ fn validate(value: &str) -> Result {
         return Path::new(value)
             .is_file()
             .then(|| value.to_owned())
-            .ok_or("VAL-106");
+            .ok_or("VAL-118");
     }
     // Let the playback connection identify the media, including extensionless URLs
     // and signed query strings containing spaces.
@@ -98,37 +106,23 @@ pub(super) fn pasted_link(input: &str) -> Result {
 
 fn stream_target(input: &str) -> Result {
     let value = input.trim();
+    if value.is_empty() { return Err("VAL-120"); }
     // Preserve single URLs whose query string contains unencoded spaces (e.g. R2 signed links).
     let links = split_links(value);
     if links.len() > 1 {
-        if links.len() > 16
-            || !links.iter().all(|link| {
-                // Accept both `.zip` paths and query-hinted archive URLs in multi-part pastes.
-                let is_zip = valor_player::remote_zip::url_hints_zip(link) || {
-                    let path = link
-                        .split(['?', '#'])
-                        .next()
-                        .unwrap_or("")
-                        .to_ascii_lowercase();
-                    path.ends_with(".zip") || path.ends_with("onlinezipviewer.com/")
-                };
-                is_zip
-                    && link.split_once("://").is_some_and(|(scheme, _)| {
-                        matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
-                    })
-            })
-        {
-            return Err("VAL-106");
+        // Validate the transport here. Only the proxy knows whether opaque
+        // download URLs actually contain archives.
+        if links.len() > 16 {
+            return Err("VAL-118");
         }
-        return links
-            .iter()
-            .map(|link| validate(link))
+        return links.iter()
+            .map(|link| normalize_single_http(link))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map(|v| v.join("\n"));
     }
     // Validate the single normalized link (with any query-string spaces encoded as `%20`).
-    let single = links.into_iter().next().ok_or("VAL-106")?;
-    let (scheme, rest) = single.split_once("://").ok_or("VAL-106")?;
+    let single = links.into_iter().next().ok_or("VAL-118")?;
+    let (scheme, rest) = single.split_once("://").ok_or("VAL-118")?;
     let scheme = scheme.to_ascii_lowercase();
     if single.len() > 16384
         || single.chars().any(char::is_control)
@@ -139,7 +133,7 @@ fn stream_target(input: &str) -> Result {
             .trim()
             .is_empty()
     {
-        return Err("VAL-106");
+        return Err("VAL-118");
     }
     match scheme.as_str() {
         "http" | "https" => validate(&single),
@@ -147,7 +141,7 @@ fn stream_target(input: &str) -> Result {
         "rtsp" | "rtmp" if !rest.chars().any(char::is_whitespace) => {
             Ok(format!("{scheme}://{rest}"))
         }
-        _ => Err("VAL-106"),
+        _ => Err("VAL-119"),
     }
 }
 
@@ -236,7 +230,7 @@ impl StreamBar {
                     egui::pos2(hdr.left(), hdr.top() + 62.),
                     egui::Align2::LEFT_CENTER,
                     if self.resume {
-                        "Paste a fresh link to continue from where you left off."
+                        "Paste the original ZIP to resume or a new link to open it."
                     } else {
                         "Paste a video, playlist, magnet, torrent, or ZIP link."
                     },
@@ -245,18 +239,33 @@ impl StreamBar {
                 );
                 ui.add_space(8.);
 
+                // macOS delivers Ctrl+V as a key event. Feed it through the
+                // same paste handling as Cmd+V without duplicating native pastes.
+                let ctrl_paste = ui.input_mut(|i| {
+                    i.consume_key(egui::Modifiers::CTRL, Key::V)
+                        && !i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                });
+                if ctrl_paste {
+                    match read() {
+                        Ok(text) => ui.input_mut(|i| i.events.push(egui::Event::Paste(text))),
+                        Err(code) => self.error = Some(code),
+                    }
+                }
                 // Primary link slot: clean single-line card (no ugly 5-line raw dump, no floating Done button)
                 // A single-line TextEdit strips line breaks before validation. Route
                 // multi-part pastes through the same fields as the ZIP editor.
-                if ui.memory(|m| m.has_focus(id.with("url"))) {
+                if !self.focused || ui.memory(|m| m.has_focus(id.with("url")) || m.focused().is_none()) {
                     let pasted = ui.input_mut(|i| {
                         let index = i.events.iter().position(|event|
-                            matches!(event, egui::Event::Paste(text) if text.lines().count() > 1))?;
+                            matches!(event, egui::Event::Paste(text) if text.lines().count() > 1 || self.resume || !self.raw_edit))?;
                         Some(i.events.remove(index))
                     });
                     if let Some(egui::Event::Paste(text)) = pasted {
                         match pasted_link(&text) {
-                            Ok(links) => *self = Self::with_parts(&links, self.resume, false),
+                            Ok(links) => {
+                                *self = Self::with_parts(&links, self.resume, false);
+                                self.raw_edit = false;
+                            }
                             Err(code) => self.error = Some(code),
                         }
                     }
@@ -289,7 +298,7 @@ impl StreamBar {
                     );
                     let pill_r = egui::Rect::from_min_size(egui::pos2(cr.left() + 10., cr.center().y - 11.), vec2(46., 22.));
                     p.rect_filled(pill_r, CornerRadius::same(6), Color32::from_white_alpha(18));
-                    p.text(pill_r.center(), egui::Align2::CENTER_CENTER, "Part 1", egui::FontId::proportional(11.), Color32::from_gray(215));
+                    p.text(pill_r.center(), egui::Align2::CENTER_CENTER, if self.extra.is_empty() { "Link" } else { "Part 1" }, egui::FontId::proportional(11.), Color32::from_gray(215));
 
                     let clear_r = egui::Rect::from_center_size(egui::pos2(cr.right() - 20., cr.center().y), vec2(26., 26.));
                     let paste_r = egui::Rect::from_center_size(egui::pos2(clear_r.left() - 22., cr.center().y), vec2(32., 26.));
@@ -448,11 +457,7 @@ impl StreamBar {
 
                 if let Some(code) = self.error {
                     let (_, title, help) = valor_ui::playback_dialog::explain(code);
-                    let msg = if code == "VAL-106" {
-                        "Enter a valid HTTP, HTTPS, RTSP, or RTMP stream link.".to_owned()
-                    } else {
-                        format!("{title} · {help}")
-                    };
+                    let msg = format!("{title} · {help}");
                     Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(244, 67, 54, 28))
                         .stroke(Stroke::new(1., Color32::from_rgba_unmultiplied(244, 67, 54, 90)))
@@ -488,7 +493,7 @@ impl StreamBar {
                         let play = ui
                             .add_enabled(enabled, cta)
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        submit = enabled && (play.clicked() || field_enter);
+                        submit = enabled && (play.clicked() || field_enter || (show_card && ui.input(|i| i.key_pressed(Key::Enter))));
                     });
                 });
             });
@@ -517,6 +522,31 @@ impl StreamBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clipboard_errors_distinguish_missing_text_empty_invalid_and_unsupported_input() {
+        assert_eq!(read_source(Err(arboard::Error::ContentNotAvailable)), Err("VAL-117"));
+        assert_eq!(source("  "), Err("VAL-120"));
+        assert_eq!(source("https:///"), Err("VAL-118"));
+        assert_eq!(source("not a link"), Err("VAL-118"));
+        assert_eq!(source("ftp://example.org/movie.mkv"), Err("VAL-119"));
+    }
+
+    #[test]
+    fn resume_paste_replaces_old_archive_parts_with_one_movie() {
+        let ctx = egui::Context::default();
+        let mut bar = StreamBar::with_parts("https://a/1.zip\nhttps://b/2.zip", true, false);
+        let movie = "https://a/Ghost.Soldier.2026.mkv";
+        for frame in 0..4 {
+            let mut out = ctx.run_ui(egui::RawInput {
+                events: if frame == 2 { vec![egui::Event::Paste(movie.into())] } else { vec![] },
+                ..Default::default()
+            }, |ui| { bar.show(ui.ctx()); });
+            out.textures_delta.clear();
+        }
+        assert_eq!(bar.input, movie);
+        assert!(bar.extra.is_empty());
+    }
+
     #[test]
     fn network_bar_keeps_long_zip_links_and_play_visible() {
         let ctx = egui::Context::default();
@@ -552,6 +582,8 @@ mod tests {
     }
     #[test]
     fn paired_zip_paste() {
+        let opaque = "https://a/download/123\nhttps://b/download/456";
+        assert_eq!(pasted_link(opaque).unwrap(), opaque);
         assert_eq!(
             pasted_link("https://a/one.zip?x=1\r\nhttps://b/two.ZIP").unwrap(),
             "https://a/one.zip?x=1\nhttps://b/two.ZIP"
@@ -587,7 +619,7 @@ mod tests {
         for value in [
             "hello",
             "file:///tmp/movie.mp4",
-            "https://a\nhttps://b",
+            "https://a\nfile:///tmp/movie.mp4",
             "javascript:foo",
         ] {
             assert!(pasted_link(value).is_err());

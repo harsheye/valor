@@ -1,10 +1,9 @@
-mod selector;
+pub(super) mod selector;
 use super::*;
 use valor_player::remote_zip::{self, DirectMedia, InspectedSource, Source, Stream};
 type BackgroundCheck = (String, Arc<String>, mpsc::Receiver<Result<Source, &'static str>>);
 type ProbeResult = (usize, Result<(u32, u32), &'static str>);
 enum NetOutcome {
-    Direct(String),
     DirectPreview(DirectMedia),
     List(remote_zip::Collection),
     Play(Stream),
@@ -12,7 +11,7 @@ enum NetOutcome {
 impl From<Source> for NetOutcome {
     fn from(value: Source) -> Self {
         match value {
-            Source::Direct(u) => Self::Direct(u),
+            Source::Direct(u) => Self::DirectPreview(DirectMedia::from_cache(u)),
             Source::List(c) => Self::List(c),
             Source::Play(s) => Self::Play(s),
         }
@@ -121,6 +120,8 @@ struct SourcePicker {
 pub(super) struct Network {
     next_markers: Option<NextMarkers>,
     pending: Option<mpsc::Receiver<Outcome>>,
+    archive_hint: Option<mpsc::Receiver<()>>,
+    loading_zip: bool,
     pending_since: Option<std::time::Instant>,
     result: Option<Outcome>,
     pub(super) stream: Option<Stream>,
@@ -270,27 +271,34 @@ impl Network {
     }
     pub(super) fn open(&mut self, input: String) {
         self.resume = None;
+        self.submit(input);
+    }
+    // The proxy classifies the source before we decide whether a saved
+    // archive entry can be resumed. Retries use exactly the same probe.
+    pub(super) fn submit(&mut self, input: String) {
         self.remember = true;
         self.input = input.clone();
+        self.loading_zip = remote_zip::url_hints_zip(&input) || remote_zip::split_links(&input).len() > 1;
+        let (tx, rx) = mpsc::channel();
+        self.archive_hint = Some(rx);
         self.entries.clear();
         self.selector_ui = selector::SelectorUiState::default();
         self.opening = false;
         self.run(move || {
-            remote_zip::inspect_source(input).map(|res| match res {
+            remote_zip::inspect_with_archive_hint(input, || { let _ = tx.send(()); }).map(|res| match res {
                 InspectedSource::Direct(d) => NetOutcome::DirectPreview(d),
                 InspectedSource::List(c) => NetOutcome::List(c),
             })
         });
     }
-    pub(super) fn submit(&mut self, input: String) {
-        // Persist ZIP links across restarts by default so Resume works immediately
-        // after closing Valor; users can still explicitly uncheck the box.
-        self.remember = true;
-        self.input = input.clone();
-        self.entries.clear();
-        self.selector_ui = selector::SelectorUiState::default();
-        self.opening = false;
-        self.run(move || remote_zip::detect(input).map(NetOutcome::from))
+    fn accept_probe(&mut self, outcome: Outcome) {
+        if matches!(outcome, Ok(NetOutcome::DirectPreview(_))) {
+            // A direct link owns its own history, even when pasted into
+            // another title's archive recovery dialog.
+            self.resume = None;
+            self.opening = false;
+        }
+        self.result = Some(outcome);
     }
     pub(super) fn resuming(&self) -> bool {
         self.resume.is_some()
@@ -390,6 +398,30 @@ fn direct_item(
     r.stream_url = media.url.clone();
     r.size_bytes = media.size_bytes.unwrap_or(0);
     r
+}
+
+fn matched_item(row: &Item, index: usize, matched: &selector::TmdbMatchItem,
+    previous: Option<&valor_core::models::MetadataOverride>)
+    -> (valor_core::models::MetadataOverride, valor_core::models::MediaItem) {
+    let tv = matched.media_type == "tv";
+    let season = previous.and_then(|o| o.season_number).or(row.season_number).unwrap_or(1);
+    let episode = previous.and_then(|o| o.episode_number).or(row.episode_number).unwrap_or(index as u32 + 1);
+    let ov = valor_core::models::MetadataOverride {
+        fingerprint: row.fingerprint.clone(),
+        title: Some(matched.title.clone()),
+        year: matched.year.parse().ok(),
+        series_title: tv.then(|| matched.title.clone()),
+        season_number: tv.then_some(season),
+        episode_number: tv.then_some(episode),
+        updated_at: chrono::Utc::now(),
+    };
+    let mut media = row.media_item();
+    media.peer_metadata = None;
+    media.series_id = ov.series_title.clone();
+    media.season_number = ov.season_number;
+    media.episode_number = ov.episode_number;
+    valor_ui::view_models::accept_override_locally(&mut media, &ov);
+    (ov, media)
 }
 
 fn parse_resolution_height(res: &str) -> Option<u32> {
@@ -542,6 +574,16 @@ impl ValorShellApp {
             let mut r = item(&e.name, e.size, url.clone());
             if let Some(pos) = self.positions.get(&r.fingerprint) {
                 r.duration_secs = pos.duration_secs;
+            }
+            if let Some(ov) = self.state.tmdb_overrides.get(&r.fingerprint) {
+                if let Some(title) = &ov.title { r.title = title.clone(); }
+                r.series_name = ov.series_title.clone();
+                r.season_number = ov.season_number;
+                r.episode_number = ov.episode_number;
+                r.year = ov.year.or(r.year);
+                let tv = r.series_name.is_some();
+                r.kind = if tv { "episode" } else { "movie" }.into();
+                r.media_kind = Some(if tv { "series" } else { "movie" }.into());
             }
             if let Some(id) = self.state.media_telemetry.get(&r.fingerprint).and_then(|t| t.tmdb_id) {
                 r.tmdb_id = Some(id);
@@ -1442,7 +1484,9 @@ impl ValorShellApp {
         }
     }
 
-    pub(super) fn poll_network(&mut self, ctx: &egui::Context) {
+    pub(super) fn poll_network(&mut self, parent: &egui::Ui) {
+        let ctx = parent.ctx();
+        let reduced = stream_ui::reduced_motion(&self.state);
         if let Some(since) = self.network.stream_idle_since {
             let mins = self.state.settings.network_cache.retention_minutes;
             if should_expire_zip_stream(mins, since.elapsed()) {
@@ -1512,19 +1556,11 @@ impl ValorShellApp {
                         let input = net.input.clone();
                         net.reject_saved_link(&input, error, &mut self.state);
                     }
-                    net.result = Some(outcome);
+                    net.accept_probe(outcome);
                 }
             }
         }
-        if net.resume.is_some()
-            && matches!(
-                net.result,
-                Some(Ok(NetOutcome::List(_)
-                    | NetOutcome::Direct(_)
-                    | NetOutcome::DirectPreview(_)))
-            )
-        {
-            let target = &net.resume.as_ref().unwrap().0;
+        if let (Some((target, _)), Some(Ok(NetOutcome::List(_)))) = (&net.resume, &net.result) {
             if let Some(Ok(NetOutcome::List(a))) = net.result.take() {
                 save_zip_collection(
                     &self.db,
@@ -1548,53 +1584,26 @@ impl ValorShellApp {
                     net.result = Some(Ok(NetOutcome::List(a)));
                     self.opening_media = None;
                 }
-            } else if net.stream.is_some()
-                && matches!(
-                    self.player.snapshot().read().state,
-                    valor_player::PlaybackState::Playing
-                        | valor_player::PlaybackState::Buffering
-                        | valor_player::PlaybackState::Paused
-                )
-            {
-                net.resume = None;
-                net.result = None;
-                self.opening_media = None;
-            } else {
-                net.result = Some(Err("Paste the original ZIP links to resume this episode."));
-                self.opening_media = None;
             }
         }
         if net.pending.is_none() && net.result.is_none() {
             return;
         }
-        if matches!(net.result, Some(Ok(NetOutcome::Direct(_) | NetOutcome::Play(_)))) {
-            let url = match net.result.take().unwrap().unwrap() {
-                NetOutcome::Direct(url) => {
-                    net.stream = None;
-                    net.stream_idle_since = None;
-                    url
-                }
-                NetOutcome::Play(stream) => {
-                    let cached = stream.cached_start();
-                    let url = stream.url.clone();
-                    net.stream = Some(stream);
-                    net.stream_idle_since = None;
-                    if let Some((a_url, e_off, d_start)) = cached {
-                        record_zip_start(&self.db, &net.input, &a_url, e_off, d_start);
-                    }
-                    url
-                }
-                _ => unreachable!(),
-            };
-            let is_zip_stream = self.network.stream.is_some();
+        if matches!(net.result, Some(Ok(NetOutcome::Play(_)))) {
+            let Some(Ok(NetOutcome::Play(stream))) = net.result.take() else { unreachable!() };
+            let url = stream.url.clone();
+            let paths = stream.urls.iter().map(PathBuf::from).collect();
+            let start_index = stream.index;
+            if let Some((a_url, e_off, d_start)) = stream.cached_start() {
+                record_zip_start(&self.db, &net.input, &a_url, e_off, d_start);
+            }
+            net.stream = Some(stream);
+            net.stream_idle_since = None;
             self.player_error = None;
             self.playback_started_at = chrono::Utc::now();
             self.begin_opening(valor_player::clean_remote_media_title(
                 &valor_player::display_name_from_url(&url),
             ));
-            if !is_zip_stream {
-                self.maybe_resolve_remote_name(&url);
-            }
             let _ = self.player.send(PlayerCommand::Open {
                 start_position_secs: self
                     .network
@@ -1602,76 +1611,20 @@ impl ValorShellApp {
                     .take()
                     .map(|(_, secs)| secs)
                     .unwrap_or_else(|| self.resume_secs_for(std::path::Path::new(&url))),
-                paths: self.network.stream.as_ref().map_or_else(
-                    || vec![PathBuf::from(url)],
-                    |s| s.urls.iter().map(PathBuf::from).collect(),
-                ),
-                start_index: self.network.stream.as_ref().map_or(0, |s| s.index),
+                paths,
+                start_index,
                 origin: valor_player::OpenOrigin::default(),
                 server_started: false,
             });
-            if is_zip_stream {
-                self.register_archives();
-                self.state.bump_data_revision();
-                self.state.ensure_library_models(&self.items, &self.positions);
-            } else {
-                self.network.refresh_availability(&mut self.state);
-            }
+            self.register_archives();
+            self.state.bump_data_revision();
+            self.state.ensure_library_models(&self.items, &self.positions);
             return;
         }
         if self.matcher.is_some() { return; }
-        // Enter the animated player buffering screen immediately while link verification
-        // runs silently in the background — only raise a dialog if validation fails.
+        // A selected archive entry still uses the player's opening screen.
+        // Initial link inspection stays in the selector through every outcome.
         if net.result.is_none() {
-            if net.pending.is_some() {
-                if !net.opening && net.resume.is_none() {
-                    let hint = valor_player::clean_remote_media_title(
-                        &valor_player::display_name_from_url(&net.input),
-                    );
-                    let direct_hint = !remote_zip::url_hints_zip(&net.input)
-                        && remote_zip::split_links(&net.input).len() == 1;
-                    let mut cancel_load = false;
-                    let modal = stream_ui::dialog(egui::Id::unique("network_contents"))
-                        .show(ctx, |ui| {
-                            ui.spacing_mut().item_spacing = egui::vec2(8., 10.);
-                            ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
-                            cancel_load = selector::show_loading(
-                                ui,
-                                &hint,
-                                direct_hint,
-                                self.state.settings_reduce_motion,
-                            );
-                        });
-                    if cancel_load || modal.should_close() {
-                        net.pending = None;
-                        net.resume = None;
-                    }
-                    return;
-                }
-                if self.opening_media.is_some() {
-                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                        net.pending = None;
-                        net.resume = None;
-                        self.opening_media = None;
-                    }
-                    return;
-                }
-                let fallback_title = valor_player::clean_remote_media_title(
-                    &valor_player::display_name_from_url(&net.input),
-                );
-                let title = if net.opening {
-                    net.entries
-                        .first()
-                        .map(|e| identify(&e.name).title)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(fallback_title)
-                } else {
-                    fallback_title
-                };
-                self.begin_opening(title);
-                ctx.request_repaint();
-                return;
-            }
             if self.opening_media.is_some() {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                     net.pending = None;
@@ -1680,12 +1633,21 @@ impl ValorShellApp {
                 }
                 return;
             }
-            return;
-        }
-        if matches!(net.result, Some(Ok(NetOutcome::List(_) | NetOutcome::DirectPreview(_)))) {
-            self.opening_media = None;
-        }
-        if matches!(net.result, Some(Err(_))) {
+            if net.opening {
+                let title = net.entries.first()
+                    .map(|entry| identify(&entry.name).title)
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| valor_player::clean_remote_media_title(
+                        &valor_player::display_name_from_url(&net.input),
+                    ));
+                self.begin_opening(title);
+                ctx.request_repaint();
+                return;
+            }
+            if net.archive_hint.as_ref().is_some_and(|rx| rx.try_recv().is_ok()) {
+                net.loading_zip = true;
+            }
+        } else {
             self.opening_media = None;
         }
         let mut cancel = false;
@@ -1696,202 +1658,148 @@ impl ValorShellApp {
         let mut search_tmdb = None;
         let mut apply_tmdb: Option<selector::TmdbMatchItem> = None;
         let has_tmdb_key = !self.tmdb_token.trim().is_empty();
-        let failed_host = net
-            .input
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(|l| valor_ui::media_stats::inspect_url(l).host)
-            .unwrap_or_default();
-        let modal = stream_ui::dialog(egui::Id::unique("network_contents"))
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8., 10.);
-                ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
-                match &net.result {
-                    Some(Err(e)) => {
-                        ui.set_width(stream_ui::width(ctx, 430.));
-                        let (retry, paste_new, change, dismiss) = stream_ui::error_dialog(ui, e, &failed_host);
-                        if let Some(page) = remote_zip::provider_page(&net.input) {
-                            ui.hyperlink_to("Open file page in browser", page);
-                        }
-                        retry_open = retry;
-                        paste_retry = paste_new;
-                        edit = change;
-                        cancel = dismiss;
-                    }
-                    Some(Ok(NetOutcome::List(a))) => {
-                        let parts = a.entries.iter().map(|e| e.part + 1).max().unwrap_or_default();
-                        let items: Vec<_> = a
-                            .entries
-                            .iter()
-                            .map(|e| {
-                                let info = identify(&e.name);
-                                let mut detail = format!("{:.2} GB", e.size as f64 / 1e9);
-                                if parts > 1 {
-                                    detail = format!("Part {} · {detail}", e.part + 1);
-                                }
-                                if let Some(res) = info.resolution.filter(|s| !s.is_empty()) {
-                                    detail.push_str(&format!(" · {res}"));
-                                }
-                                selector::SelectorItem {
-                                    raw_name: e.name.clone(),
-                                    display_name: info.title,
-                                    fingerprint: item(&e.name, e.size, String::new()).fingerprint,
-                                    detail,
-                                    supported: e.supported,
-                                }
-                            })
-                            .collect();
-                        let action = selector::show_with_tmdb(
-                            ui,
-                            &items,
-                            parts,
-                            true,
-                            "",
-                            &self.positions,
-                            &mut net.remember,
-                            &mut net.selector_ui,
-                            &mut self.textures,
-                            has_tmdb_key,
-                        );
-                        cancel = action.close;
-                        edit = action.add_part;
-                        pick = action.pick;
-                        search_tmdb = action.search_tmdb;
-                        apply_tmdb = action.apply_tmdb;
-                    }
-                    Some(Ok(NetOutcome::DirectPreview(media))) => {
-                        let raw_name = media
-                            .raw_name
-                            .clone()
-                            .or_else(|| media.file_name.clone())
-                            .unwrap_or_else(|| valor_player::display_name_from_url(&media.url));
-                        let info = identify(&raw_name);
-                        let host = valor_ui::media_stats::inspect_url(&media.url).host;
-                        let mut detail_parts = Vec::new();
-                        if !host.is_empty() {
-                            detail_parts.push(host);
-                        } else {
-                            detail_parts.push("Direct".into());
-                        }
-                        if let Some(sz) = media.size_bytes.filter(|&s| s > 0) {
-                            detail_parts.push(format!("{:.2} GB", sz as f64 / 1e9));
-                        }
-                        if let Some(res) = info.resolution.filter(|s| !s.is_empty()) {
-                            detail_parts.push(res);
-                        }
-                        let summary = if let Some(sz) = media.size_bytes.filter(|&s| s > 0) {
-                            format!("Direct stream · {:.2} GB", sz as f64 / 1e9)
-                        } else {
-                            "Direct stream".into()
-                        };
-                        let one = [selector::SelectorItem {
-                            raw_name,
-                            display_name: media.file_name.clone().unwrap_or_default(),
-                            fingerprint: valor_core::network_history::key(&media.url),
-                            detail: detail_parts.join(" · "),
-                            supported: true,
-                        }];
-                        let action = selector::show_with_tmdb(
-                            ui,
-                            &one,
-                            1,
-                            false,
-                            &summary,
-                            &self.positions,
-                            &mut net.remember,
-                            &mut net.selector_ui,
-                            &mut self.textures,
-                            has_tmdb_key,
-                        );
-                        cancel = action.close;
-                        pick = action.pick;
-                        search_tmdb = action.search_tmdb;
-                        apply_tmdb = action.apply_tmdb;
-                    }
-                    _ => {}
+        let modal = stream_ui::contents(parent, reduced, |ui| {
+            match &net.result {
+                None => {
+                    cancel = selector::show_loading(ui, !net.loading_zip, reduced);
                 }
-            });
-        if let Some(query) = search_tmdb {
-            let (tx, rx) = mpsc::channel();
-            net.selector_ui.pending = Some(rx);
-            net.selector_ui.status.clear();
-            let token = self.tmdb_token.clone();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
-                let hits = super::tmdb_poster_candidates(&token, &query).map(|list| {
-                    list.into_iter()
-                        .map(|(id, media_type, title, year, rating, poster_path)| {
-                            selector::TmdbMatchItem {
-                                id,
-                                media_type,
-                                title,
-                                year,
-                                rating,
-                                poster_path,
+                Some(Err(e)) => {
+                    let failed_host = net.input.lines().map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .map(|line| valor_ui::media_stats::inspect_url(line).host)
+                        .unwrap_or_default();
+                    let (retry, paste_new, change, dismiss) = stream_ui::error_dialog(ui, e, &failed_host);
+                    if let Some(page) = remote_zip::provider_page(&net.input) {
+                        ui.hyperlink_to("Open file page in browser", page);
+                    }
+                    retry_open = retry;
+                    paste_retry = paste_new;
+                    edit = change;
+                    cancel = dismiss;
+                }
+                Some(Ok(NetOutcome::List(a))) => {
+                    let parts = a.entries.iter().map(|e| e.part + 1).max().unwrap_or_default();
+                    let items: Vec<_> = a
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            let info = identify(&e.name);
+                            let mut detail = if e.size < 1_000_000 {
+                                format!("{:.1} KB", e.size as f64 / 1e3)
+                            } else if e.size < 1_000_000_000 {
+                                format!("{:.1} MB", e.size as f64 / 1e6)
+                            } else {
+                                format!("{:.2} GB", e.size as f64 / 1e9)
+                            };
+                            if parts > 1 {
+                                detail = format!("Part {} · {detail}", e.part + 1);
+                            }
+                            if let Some(res) = info.resolution.filter(|s| !s.is_empty()) {
+                                detail.push_str(&format!(" · {res}"));
+                            }
+                            selector::SelectorItem {
+                                raw_name: e.name.clone(),
+                                display_name: info.title,
+                                fingerprint: item(&e.name, e.size, String::new()).fingerprint,
+                                detail,
+                                supported: e.supported,
                             }
                         })
-                        .collect()
-                });
-                let _ = tx.send(hits);
-                ctx.request_repaint();
-            });
+                        .collect();
+                    net.selector_ui.prepare(&items, &self.state, &self.positions);
+                    let action = selector::show_with_tmdb(
+                        ui,
+                        &items,
+                        parts,
+                        true,
+                        reduced,
+                        &self.positions,
+                        &mut net.remember,
+                        &mut net.selector_ui,
+                        &mut self.textures,
+                        has_tmdb_key,
+                    );
+                    cancel = action.close;
+                    edit = action.add_part;
+                    pick = action.pick;
+                    search_tmdb = action.search_tmdb;
+                    apply_tmdb = action.apply_tmdb;
+                }
+                Some(Ok(NetOutcome::DirectPreview(media))) => {
+                    let raw_name = media
+                        .raw_name
+                        .clone()
+                        .or_else(|| media.file_name.clone())
+                        .unwrap_or_else(|| valor_player::display_name_from_url(&media.url));
+                    let info = identify(&raw_name);
+                    let mut detail_parts = Vec::new();
+                    if let Some(sz) = media.size_bytes.filter(|&s| s > 0) {
+                        detail_parts.push(format!("{:.2} GB", sz as f64 / 1e9));
+                    }
+                    if let Some(res) = info.resolution.filter(|s| !s.is_empty()) {
+                        detail_parts.push(res);
+                    }
+                    let one = [selector::SelectorItem {
+                        raw_name,
+                        display_name: media.file_name.clone().unwrap_or_default(),
+                        fingerprint: valor_core::network_history::key(&media.url),
+                        detail: detail_parts.join(" · "),
+                        supported: true,
+                    }];
+                    net.selector_ui.prepare(&one, &self.state, &self.positions);
+                    let action = selector::show_with_tmdb(
+                        ui,
+                        &one,
+                        1,
+                        false,
+                        reduced,
+                        &self.positions,
+                        &mut net.remember,
+                        &mut net.selector_ui,
+                        &mut self.textures,
+                        has_tmdb_key,
+                    );
+                    cancel = action.close;
+                    pick = action.pick;
+                    search_tmdb = action.search_tmdb;
+                    apply_tmdb = action.apply_tmdb;
+                }
+                _ => {}
+            }
+        });
+        if let Some(query) = search_tmdb {
+            net.selector_ui.search(ctx.clone(), self.tmdb_token.clone(), query);
         }
         if let Some(matched) = apply_tmdb {
-            let is_tv = matched.media_type == "tv";
-            let (overrides, refresh_list): (Vec<_>, Vec<_>) = match &net.result {
-                Some(Ok(NetOutcome::List(a))) => a
-                    .entries
-                    .iter()
-                    .enumerate()
-                    .map(|(i, e)| {
-                        let mut r = item(&e.name, e.size, String::new());
-                        r.tmdb_id = Some(matched.id);
-                        let s = r.season_number.unwrap_or(1);
-                        let ep = r.episode_number.unwrap_or(i as u32 + 1);
-                        let ov = valor_core::models::MetadataOverride {
-                            fingerprint: r.fingerprint.clone(),
-                            title: Some(matched.title.clone()),
-                            year: matched.year.parse().ok(),
-                            series_title: is_tv.then(|| matched.title.clone()),
-                            season_number: is_tv.then_some(s),
-                            episode_number: is_tv.then_some(ep),
-                            updated_at: chrono::Utc::now(),
-                        };
-                        (ov, r.media_item())
-                    })
-                    .unzip(),
-                Some(Ok(NetOutcome::DirectPreview(media))) => {
-                    let r = direct_item(media, None, Some(matched.id));
-                    let s = r.season_number.unwrap_or(1);
-                    let ep = r.episode_number.unwrap_or(1);
-                    let ov = valor_core::models::MetadataOverride {
-                        fingerprint: r.fingerprint.clone(),
-                        title: Some(matched.title.clone()),
-                        year: matched.year.parse().ok(),
-                        series_title: is_tv.then(|| matched.title.clone()),
-                        season_number: is_tv.then_some(s),
-                        episode_number: is_tv.then_some(ep),
-                        updated_at: chrono::Utc::now(),
-                    };
-                    let mut m_item = r.media_item();
-                    m_item.peer_metadata = None;
-                    valor_ui::view_models::accept_override_locally(&mut m_item, &ov);
-                    if !is_tv {
-                        m_item.series_id = None;
-                        m_item.season_number = None;
-                        m_item.episode_number = None;
-                    }
-                    (vec![ov], vec![m_item])
-                }
-                _ => (vec![], vec![]),
+            let rows: Vec<_> = match &net.result {
+                Some(Ok(NetOutcome::List(a))) => a.entries.iter()
+                    .map(|e| item(&e.name, e.size, String::new())).collect(),
+                Some(Ok(NetOutcome::DirectPreview(media))) => vec![direct_item(media, None, Some(matched.id))],
+                _ => vec![],
             };
+            let (overrides, refresh_list): (Vec<_>, Vec<_>) = rows.iter().enumerate()
+                .map(|(i, row)| matched_item(row, i, &matched, self.state.tmdb_overrides.get(&row.fingerprint)))
+                .unzip();
             if !overrides.is_empty() {
                 if let Err(error) = self.db.save_tmdb_mapping(&overrides, matched.id) {
+                    net.selector_ui.status = "Could not save this match. The previous match is unchanged.".into();
                     self.persistence_error("Could not save the metadata match", error);
                     return;
                 }
+                net.selector_ui.selected(matched.clone());
                 for ov in &overrides {
+                    for row in self.state.all_remote_items.iter_mut().filter(|r| r.fingerprint == ov.fingerprint) {
+                        row.tmdb_id = Some(matched.id);
+                        row.title = matched.title.clone();
+                        row.year = ov.year.or(row.year);
+                        row.series_name = ov.series_title.clone();
+                        row.season_number = ov.season_number;
+                        row.episode_number = ov.episode_number;
+                    }
+                    if self.state.tmdb_library_details.get(&ov.fingerprint)
+                        .is_some_and(|d| d.tmdb_id != matched.id || d.media_type != matched.media_type) {
+                        self.state.tmdb_library_details.remove(&ov.fingerprint);
+                    }
                     let entry = self.state.media_telemetry.entry(ov.fingerprint.clone()).or_default();
                     entry.fingerprint = ov.fingerprint.clone();
                     entry.tmdb_id = Some(matched.id);
@@ -1906,28 +1814,18 @@ impl ValorShellApp {
         }
         let net = &mut self.network;
         if retry_open {
-            let input = net.input.clone();
-            if net.resuming() {
-                let keep_resume = net.resume.clone();
-                net.submit(input);
-                net.resume = keep_resume;
-            } else {
-                net.open(input);
-            }
+            net.submit(net.input.clone());
             return;
         }
         if paste_retry {
-            if let Ok(link) = clipboard::read() {
-                if net.resuming() {
-                    let keep_resume = net.resume.clone();
-                    net.submit(link);
-                    net.resume = keep_resume;
-                } else {
-                    net.open(link);
+            match clipboard::read() {
+                Ok(link) => net.submit(link),
+                Err(code) => {
+                    let (_, _, help) = valor_ui::playback_dialog::explain(code);
+                    net.result = Some(Err(help));
                 }
-                return;
             }
-            edit = true;
+            return;
         }
         if edit {
             self.stream_bar = Some(clipboard::StreamBar::with_parts(
@@ -1953,6 +1851,11 @@ impl ValorShellApp {
                         &a,
                     );
                     net.entries = a.entries.clone();
+                    let e = &a.entries[i];
+                    let fp = item(&e.name, e.size, String::new()).fingerprint;
+                    let seconds = net.selector_ui.position(&self.positions, &fp)
+                        .filter(|p| !p.completed).map_or(0., |p| p.position_secs);
+                    net.resume = Some((fp, seconds));
                     net.opening = true;
                     let cache = self.state.settings.network_cache;
                     net.run(move || a.select_with_cache(i, cache).map(NetOutcome::from));
@@ -2008,6 +1911,31 @@ fn should_expire_zip_stream(retention_minutes: i32, elapsed: std::time::Duration
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn direct_paste_after_archive_retry_uses_its_own_preview_and_position() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/Ghost.Soldier.2026.mkv", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() { break; }
+            }
+            socket.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/x-matroska\r\nContent-Length: 4\r\nContent-Range: bytes 0-3/4\r\nConnection: close\r\n\r\n\x1a\x45\xdf\xa3").unwrap();
+        });
+        let mut net = Network::default();
+        net.resume = Some(("zip-anatomy-of-a-fall".into(), 1240.));
+        net.accept_probe(Err("Connection failed"));
+        assert!(net.resuming());
+        net.submit(url.clone());
+        let result = net.pending.take().unwrap().recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        net.accept_probe(result);
+        assert!(!net.resuming());
+        assert!(matches!(&net.result, Some(Ok(NetOutcome::DirectPreview(media)))
+            if media.url == url && media.size_bytes == Some(4)));
+        server.join().unwrap();
+    }
+
     #[test]
     fn zip_stream_retention_respects_configured_minutes() {
         assert!(should_expire_zip_stream(0, std::time::Duration::from_secs(0)));

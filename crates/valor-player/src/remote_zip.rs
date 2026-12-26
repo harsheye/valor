@@ -211,6 +211,17 @@ pub struct DirectMedia {
     pub size_bytes: Option<u64>,
 }
 
+impl DirectMedia {
+    pub fn from_cache(url: String) -> Self {
+        Self {
+            raw_name: crate::disk_cache::cached_raw_filename(&url),
+            file_name: crate::disk_cache::cached_remote_filename(&url),
+            size_bytes: crate::disk_cache::peek_direct_seed_meta(&url).map(|(_, sz)| sz),
+            url,
+        }
+    }
+}
+
 pub enum Source {
     Direct(String),
     List(Collection),
@@ -329,6 +340,7 @@ pub fn detect(input: String) -> Result<Source> {
 }
 
 const CONNECTION: &str = "Couldn’t connect to the file host. Retry or open the file in your browser.";
+pub const UNSUPPORTED: &str = "This link returned an unsupported file. Paste a video, audio, playlist or ZIP link.";
 pub const WEB_PAGE: &str = "This link opened a web page. Valor can’t use your browser session. Use a direct media link or download the file in your browser and open it locally.";
 pub const HOTLINK: &str = "The host blocked external playback. Open the file on the provider’s site or use a link that allows streaming in other apps.";
 pub const LIMIT: &str = "The host limited requests or transfers. Wait for the limit to reset before retrying.";
@@ -381,52 +393,54 @@ pub fn provider_page(input: &str) -> Option<String> {
 /// Inspect any pasted link (ZIP archive or normal direct remote media URL),
 /// seeding direct prefix bytes and extracting filename/size metadata when available.
 pub fn inspect_source(input: String) -> Result<InspectedSource> {
-    let normalized = pixeldrain_file(&input).unwrap_or(input);
-    let links = split_links(&normalized);
-    if links.len() <= 1 {
-        let single_url = links.into_iter().next().unwrap_or_else(|| normalized.clone());
-        let resolved_single = pixeldrain_file(&single_url).unwrap_or(single_url);
-        if is_direct_stream_fast_path(&resolved_single) {
-            return inspect_direct_media(resolved_single).map(InspectedSource::Direct);
+    inspect_with_archive_hint(input, || {})
+}
+
+/// Signal archive layout as soon as the prefix identifies a ZIP, before
+/// downloading its directory. Each paste owns its own callback.
+pub fn inspect_with_archive_hint(input: String, archive: impl Fn()) -> Result<InspectedSource> {
+    let links = split_links(&input);
+    if let [link] = links.as_slice() {
+        let url = pixeldrain_file(link).unwrap_or_else(|| link.clone());
+        if !url_hints_zip(&url) {
+            return inspect_direct_media(url, &archive);
         }
     }
-    match detect(normalized)? {
+    archive();
+    match detect(input)? {
         Source::List(col) => Ok(InspectedSource::List(col)),
-        Source::Direct(url) => {
-            let file_name = crate::disk_cache::cached_remote_filename(&url);
-            let size_bytes = crate::disk_cache::peek_direct_seed_meta(&url).map(|(_, sz)| sz);
-            Ok(InspectedSource::Direct(DirectMedia {
-                raw_name: crate::disk_cache::cached_raw_filename(&url),
-                url,
-                file_name,
-                size_bytes,
-            }))
-        }
+        Source::Direct(url) => inspect_direct_media(url, &archive),
         Source::Play(_) => Err(BAD),
     }
 }
 
-fn inspect_direct_media(url: String) -> Result<DirectMedia> {
+fn inspect_direct_media(url: String, archive: &dyn Fn()) -> Result<InspectedSource> {
     let Ok(u) = url::Url::parse(&url) else {
-        return Ok(DirectMedia {
+        return Ok(InspectedSource::Direct(DirectMedia {
             url,
             raw_name: None,
             file_name: None,
             size_bytes: None,
-        });
+        }));
     };
     let path = u.path().to_ascii_lowercase();
     if !matches!(u.scheme(), "http" | "https") || path.ends_with(".m3u8") || path.ends_with(".mpd") {
-        return Ok(DirectMedia {
+        return Ok(InspectedSource::Direct(DirectMedia {
             url,
             raw_name: None,
             file_name: None,
             size_bytes: None,
-        });
+        }));
     }
     let startup_range = format!("bytes=0-{}", crate::disk_cache::STARTUP_BYTES as u64 - 1);
     let mut probe = None;
-    for delay in [0u64, 250] {
+    // Allow a cold host one more chance after quick transient failures.
+    // Don't extend a pair of slow timeouts with another full request.
+    let started = std::time::Instant::now();
+    for (attempt, delay) in [0u64, 250, 1000].into_iter().enumerate() {
+        if attempt >= 2 && started.elapsed() >= Duration::from_secs(5) {
+            break;
+        }
         if delay > 0 {
             thread::sleep(Duration::from_millis(delay));
         }
@@ -438,7 +452,7 @@ fn inspect_direct_media(url: String) -> Result<DirectMedia> {
             0,
             None,
         ) {
-            if p.status >= 500 {
+            if p.status == 408 || p.status >= 500 {
                 continue;
             }
             let checked = check_probe(&p);
@@ -454,7 +468,7 @@ fn inspect_direct_media(url: String) -> Result<DirectMedia> {
                     {
                         return Err(WEB_PAGE);
                     }
-                    return direct_preview(candidate, direct);
+                    return direct_preview(candidate, direct, archive);
                 }
             }
             checked?;
@@ -462,19 +476,35 @@ fn inspect_direct_media(url: String) -> Result<DirectMedia> {
             break;
         }
     }
-    let Some(probe) = probe else {
-        let file_name = crate::disk_cache::cached_remote_filename(&url);
-        return Ok(DirectMedia {
-            raw_name: crate::disk_cache::cached_raw_filename(&url),
-            url,
-            file_name,
-            size_bytes: None,
-        });
-    };
-    direct_preview(url, probe)
+    let probe = probe.ok_or(CONNECTION)?;
+    direct_preview(url, probe, archive)
 }
 
-fn direct_preview(url: String, probe: origin::ProbeResponse) -> Result<DirectMedia> {
+fn probe_is_zip(probe: &origin::ProbeResponse) -> bool {
+    probe.body.starts_with(b"PK\x03\x04")
+        || probe.content_disposition.as_deref().is_some_and(header_hints_zip)
+        || probe.content_type.as_deref().is_some_and(|kind| {
+            matches!(kind.split(';').next().unwrap_or_default().trim().to_ascii_lowercase().as_str(),
+                "application/zip" | "application/x-zip-compressed")
+        })
+}
+
+fn direct_preview(url: String, probe: origin::ProbeResponse, archive: &dyn Fn()) -> Result<InspectedSource> {
+    // A video-looking URL can still serve an archive. Reuse the prefix probe.
+    if !matches!(probe.status, 200 | 206) { return Err(CONNECTION); }
+    if probe_is_zip(&probe) {
+        archive();
+        let (len, tag, tail) = archive_prefix(probe, false)?;
+        return list_archive(url, len, tag, tail).map(InspectedSource::List);
+    }
+
+    let mime = probe.content_type.as_deref().unwrap_or_default()
+        .split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if mime.starts_with("image/") || matches!(mime.as_str(), "application/pdf" | "application/x-rar-compressed"
+        | "application/x-7z-compressed" | "application/x-msdownload" | "application/wasm")
+        || (mime == "text/plain" && !probe.body.starts_with(b"#EXTM3U")) {
+        return Err(UNSUPPORTED);
+    }
     let raw_name = probe
         .content_disposition
         .as_deref()
@@ -522,12 +552,12 @@ fn direct_preview(url: String, probe: origin::ProbeResponse) -> Result<DirectMed
     } else {
         None
     };
-    Ok(DirectMedia {
+    Ok(InspectedSource::Direct(DirectMedia {
         url,
         raw_name,
         file_name,
         size_bytes,
-    })
+    }))
 }
 
 /// Check whether a URL points to a ZIP archive by path, wrapper host, or query filename hints
@@ -702,6 +732,14 @@ fn parse_prefix_range(value: &str) -> Option<(u64, u64)> {
     let (end, total) = value.strip_prefix("bytes 0-")?.split_once('/')?;
     Some((end.parse().ok()?, total.parse().ok()?))
 }
+fn served_as_media(probe: &origin::ProbeResponse) -> bool {
+    matches!(probe.status, 200 | 206) && !probe_is_zip(probe)
+        && probe.content_type.as_deref().is_some_and(|mime| {
+            let mime = mime.to_ascii_lowercase();
+            mime.starts_with("video/") || mime.starts_with("audio/")
+        })
+}
+
 fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> Result<Source> {
     let input = pixeldrain_file(&input).unwrap_or(input);
     let Ok(mut u) = url::Url::parse(&input) else {
@@ -750,6 +788,9 @@ fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> 
             stop,
         )?;
         check_probe(&probe)?;
+        if known && served_as_media(&probe) {
+            return Ok(Source::Direct(u.to_string()));
+        }
         match probe.status {
             503 => return Err(RANGE),
             206 => (|| {
@@ -792,6 +833,9 @@ fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> 
             Err(e) => return Err(e),
         };
         check_probe(&probe)?;
+        if known && served_as_media(&probe) {
+            return Ok(Source::Direct(u.to_string()));
+        }
         if !known && probe.status >= 500 && provider_page(&input).is_some() {
             return Err(CONNECTION);
         }
@@ -799,12 +843,7 @@ fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> 
             return Ok(Source::Direct(input));
         }
         if !known {
-            let header_is_zip = probe
-                .content_disposition
-                .as_deref()
-                .is_some_and(header_hints_zip);
-            let magic_is_zip = probe.body.get(..4) == Some(b"PK\x03\x04");
-            if !header_is_zip && !magic_is_zip {
+            if !probe_is_zip(&probe) {
                 if let Some(cd_name) = probe
                     .content_disposition
                     .as_deref()
@@ -845,43 +884,51 @@ fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> 
                 return Ok(Source::Direct(input));
             }
         }
-        if probe.status != 206 {
-            return Err(RANGE);
-        }
-        if !identity_encoding(probe.content_encoding.as_deref()) {
-            return Err(RANGE);
-        }
-        let (end, len) = probe
-            .content_range
-            .as_deref()
-            .and_then(parse_prefix_range)
-            .filter(|&(end, len)| {
-                let want_end = if known {
-                    len.min(4).saturating_sub(1)
-                } else {
-                    len.min(crate::disk_cache::STARTUP_BYTES as u64).saturating_sub(1)
-                };
-                len >= 22 && end >= len.min(4).saturating_sub(1) && end <= want_end && end < len
-            })
-            .ok_or(RANGE)?;
-        let tag = probe.etag.filter(|s| s.starts_with('"'));
-        let tail = (!known && end + 1 == len && probe.body.len() as u64 == len)
-            .then_some(probe.body);
-        (len, tag, tail)
+        archive_prefix(probe, known)?
     };
+    list_archive(u.into(), len, tag, tail).map(Source::List)
+}
+
+fn archive_prefix(probe: origin::ProbeResponse, known: bool) -> Result<(u64, Option<String>, Option<Vec<u8>>)> {
+    if probe.status != 206 {
+        return Err(RANGE);
+    }
+    if !identity_encoding(probe.content_encoding.as_deref()) {
+        return Err(RANGE);
+    }
+    let (end, len) = probe
+        .content_range
+        .as_deref()
+        .and_then(parse_prefix_range)
+        .filter(|&(end, len)| {
+            let want_end = if known {
+                len.min(4).saturating_sub(1)
+            } else {
+                len.min(crate::disk_cache::STARTUP_BYTES as u64).saturating_sub(1)
+            };
+            len >= 22 && end >= len.min(4).saturating_sub(1) && end <= want_end && end < len
+        })
+        .ok_or(RANGE)?;
+    let tag = probe.etag.filter(|s| s.starts_with('"'));
+    let tail = (!known && end + 1 == len && probe.body.len() as u64 == len)
+        .then_some(probe.body);
+    Ok((len, tag, tail))
+}
+
+fn list_archive(url: String, len: u64, tag: Option<String>, tail: Option<Vec<u8>>) -> Result<Collection> {
     let mut archive = Archive {
         agent: origin::client()?,
-        url: u.into(),
+        url,
         len,
         tag,
         entries: vec![],
         starts: Default::default(),
     };
     archive.list(tail)?;
-    Ok(Source::List(Collection {
+    Ok(Collection {
         entries: archive.entries.clone(),
         archives: vec![Arc::new(archive)],
-    }))
+    })
 }
 const PAGE: u64 = 512 * 1024;
 // Reserve a quarter of the RAM budget for compressed-container pages.
@@ -2318,12 +2365,36 @@ mod tests {
     }
 
     #[test]
+    fn first_paste_recovers_after_transient_host_failures() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/video.mkv", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            for status in ["503 Unavailable", "408 Timeout", "200 OK"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: video/mp4\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata").unwrap();
+            }
+        });
+        let result = inspect_source(url.clone()).unwrap();
+        assert!(matches!(result, InspectedSource::Direct(media) if media.url == url));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn remote_rejections_do_not_reach_the_selector() {
         for (path, status, mime, body, expected) in [
+            ("opaque", 200, "application/pdf", "%PDF", UNSUPPORTED),
+            ("opaque", 200, "image/png", "png", UNSUPPORTED),
             ("video.mkv", 200, "text/html; charset=utf-8", "<html>", WEB_PAGE),
             ("api/file/id", 403, "application/json", "hotlinking is not allowed", HOTLINK),
             ("api/file/id", 403, "text/html", "<p>Hotlinking requires premium</p>", HOTLINK),
             ("api/file/id", 200, "text/plain", "hot_link disabled", HOTLINK),
+            ("video.zip", 403, "application/xml", "<Code>AccessDenied</Code>", ACCESS_DENIED),
+            ("episode.mkv", 403, "application/xml", "<Code>AccessDenied</Code>", ACCESS_DENIED),
             ("video.zip", 403, "application/json", "rate_limit", LIMIT),
             ("video.mkv", 429, "text/plain", "", LIMIT),
             ("video.zip", 404, "text/html", "", LINK_GONE),
@@ -3888,6 +3959,14 @@ mod tests {
         assert_eq!(col.entries.len(), 1);
         assert_eq!(col.entries[0].name, "Show.S01E01.mkv");
         assert!(col.entries[0].supported);
+        for path in ["season.zip", "opaque", "misleading.mkv"] {
+            let archive = std::cell::Cell::new(false);
+            let InspectedSource::List(col) = inspect_with_archive_hint(format!("http://{addr}/{path}"), || archive.set(true)).unwrap() else {
+                panic!("expected ZIP for {path}");
+            };
+            assert!(archive.get());
+            assert_eq!(col.entries[0].name, "Show.S01E01.mkv");
+        }
         let seen = ranges.lock().clone();
         assert!(seen.iter().any(|r| r.starts_with('-')), "expected initial suffix probe: {seen:?}");
         assert!(seen.iter().any(|r| r == "0-3"), "expected 0-3 fallback probe: {seen:?}");
@@ -4150,7 +4229,7 @@ mod tests {
                         .unwrap_or_default();
                     req_srv.fetch_add(1, Ordering::Relaxed);
                     let (a, b) = range.split_once('-').unwrap();
-                    let a: usize = a.parse().unwrap();
+                    let a: usize = if a.is_empty() { 0 } else { a.parse().unwrap() };
                     let b: usize = b.parse::<usize>().unwrap().min(data.len() - 1);
                     let body = &data[a..=b];
                     let _ = write!(
@@ -4175,6 +4254,11 @@ mod tests {
         assert_eq!(info.raw_name.as_deref(), Some("Anatomy.of.a.Fall.2024.1080p.mkv"));
         assert_eq!(info.file_name.as_deref(), Some("Anatomy of a Fall (2024)"));
         assert_eq!(req_count.load(Ordering::Relaxed), 1);
+        let disguised = format!("http://{addr}/movie.zip");
+        let InspectedSource::Direct(info) = inspect_source(disguised).unwrap() else {
+            panic!("video response should override the URL suffix");
+        };
+        assert_eq!(info.file_name.as_deref(), Some("Anatomy of a Fall (2024)"));
         stop.store(true, Ordering::Relaxed);
         srv.join().unwrap();
     }

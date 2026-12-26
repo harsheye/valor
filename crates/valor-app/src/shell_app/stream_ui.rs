@@ -1,11 +1,11 @@
 use egui::{
     vec2, Align2, Button, Color32, Context, Frame, Id, Modal, Rect, RichText, Sense, Stroke, Ui,
 };
-use std::time::Duration;
+
 
 pub(super) const RED: Color32 = Color32::from_rgb(229, 9, 20);
 pub(super) const SECONDARY: Color32 = Color32::from_gray(189);
-pub(super) const DELAY: Duration = Duration::from_millis(350);
+
 
 pub(super) fn dialog(id: Id) -> Modal {
     Modal::new(id)
@@ -23,6 +23,41 @@ pub(super) fn dialog(id: Id) -> Modal {
                     color: Color32::from_black_alpha(180),
                 }),
         )
+}
+
+pub(super) fn reduced_motion(state: &valor_ui::shell_state::ShellState) -> bool {
+    state.settings_reduce_motion || state.settings.prefers_reduced_motion
+}
+
+// Loading, selection and recovery share one layer and one opening clock.
+// Move the actual modal so the close target travels with the artwork.
+pub(super) fn contents<T>(
+    parent: &Ui,
+    reduced: bool,
+    content: impl FnOnce(&mut Ui) -> T,
+) -> egui::containers::ModalResponse<T> {
+    let id = Id::unique("network_contents");
+    let progress = valor_ui::motion::popup(parent, id.with("enter"), reduced);
+    let offset = vec2(0., 14. * (1. - progress));
+    let mut modal = dialog(id);
+    modal.area = modal.area.fade_in(false)
+        .anchor(Align2::CENTER_CENTER, offset);
+    modal.backdrop_color = modal.backdrop_color.gamma_multiply(progress);
+    modal.frame = modal.frame.map(|frame| frame.multiply_with_opacity(progress));
+    modal.show(parent.ctx(), |ui| {
+        ui.multiply_opacity(progress);
+        ui.spacing_mut().item_spacing = vec2(8., 10.);
+        ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+        let result = content(ui);
+        // An anchored Area starts with its previous size. Measure the new
+        // contents before displaying a transition between different heights.
+        let ctx = ui.ctx();
+        let target = ctx.content_rect().center() + offset;
+        if ctx.current_pass_index() == 0 && ui.min_rect().center().distance(target) > 1. {
+            ctx.request_discard("Center resized stream dialog");
+        }
+        result
+    })
 }
 
 pub(super) fn width(ctx: &Context, max: f32) -> f32 {
@@ -101,87 +136,7 @@ pub(super) fn button(label: &str, primary: bool, width: f32) -> Button<'static> 
     .min_size(vec2(width, 40.))
 }
 
-pub(super) fn pending(ctx: &Context, label: &str, reduced: bool) -> bool {
-    let mut cancel = false;
-    let t = ctx.input(|i| i.time) as f32;
-    let screen = ctx.content_rect();
-    ctx.layer_painter(egui::LayerId::new(
-        egui::Order::Middle,
-        Id::unique("stream_check_dim"),
-    ))
-    .rect_filled(screen, 0., Color32::from_black_alpha(145));
-
-    egui::Area::new(Id::unique("stream_check_status"))
-        .anchor(Align2::CENTER_CENTER, [0., 0.])
-        .movable(false)
-        .order(egui::Order::Foreground)
-        .show(ctx, |ui| {
-            let w = width(ctx, 420.);
-            let frame_resp = Frame::new()
-                .fill(Color32::from_rgba_unmultiplied(15, 15, 19, 248))
-                .corner_radius(16)
-                .inner_margin(egui::Margin::symmetric(20, 18))
-                .stroke(Stroke::new(
-                    1.,
-                    Color32::from_rgba_unmultiplied(229, 9, 20, 95),
-                ))
-                .shadow(egui::Shadow {
-                    offset: [0, 16],
-                    blur: 36,
-                    spread: 2,
-                    color: Color32::from_black_alpha(165),
-                })
-                .show(ui, |ui| {
-                    ui.set_width((w - 40.).max(220.));
-                    let (row, _) = ui.allocate_exact_size(vec2((w - 40.).max(220.), 42.), Sense::hover());
-                    valor_ui::spinner::playback_spinner(
-                        ui,
-                        row.left_center() + vec2(18., 0.),
-                        15.,
-                        RED,
-                        reduced,
-                    );
-                    ui.painter().text(
-                        row.left_center() + vec2(46., -9.),
-                        Align2::LEFT_CENTER,
-                        label,
-                        egui::FontId::proportional(16.),
-                        Color32::WHITE,
-                    );
-                    ui.painter().text(
-                        row.left_center() + vec2(46., 11.),
-                        Align2::LEFT_CENTER,
-                        "Resolving mirror and reading archive index · Esc to cancel",
-                        egui::FontId::proportional(11.5),
-                        Color32::from_gray(165),
-                    );
-                    cancel = close_icon(ui, row);
-                    ui.add_space(12.);
-                    let (bar_track, _) = ui.allocate_exact_size(vec2((w - 40.).max(220.), 4.), Sense::hover());
-                    let p = ui.painter();
-                    p.rect_filled(bar_track, 2., Color32::from_white_alpha(22));
-                    if !reduced && bar_track.width() > 24. {
-                        let phase = (t * 0.78) % 1.0;
-                        let seg_w = bar_track.width() * 0.36;
-                        let x0 = bar_track.left() + (bar_track.width() + seg_w) * phase - seg_w;
-                        let seg = Rect::from_min_max(
-                            egui::pos2(x0.max(bar_track.left()), bar_track.top()),
-                            egui::pos2((x0 + seg_w).min(bar_track.right()), bar_track.bottom()),
-                        );
-                        if seg.width() > 1. {
-                            p.rect_filled(seg, 2., RED);
-                        }
-                    }
-                });
-            let _ = frame_resp;
-        });
-    if !reduced {
-        ctx.request_repaint_after(Duration::from_millis(32));
-    }
-    cancel || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-}
-
-pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, bool, bool, bool) {
+fn issue_body(ui: &mut Ui, message: &str, host: &str, reason: Option<&str>) -> bool {
     let w = ui.available_width();
     let (hdr, _) = ui.allocate_exact_size(vec2(w, 46.), Sense::hover());
     let badge_c = hdr.left_center() + vec2(20., 0.);
@@ -204,15 +159,28 @@ pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, boo
 
     let close = close_icon(ui, hdr);
     let tx = badge_r.right() + 14.;
+    let font = egui::FontId::proportional(if w < 280. { 16. } else { 20. });
+    let heading = valor_ui::ui_helpers::truncate_text_exact(
+        ui.painter(), "Stream unavailable", font.clone(), (w - 90.).max(50.),
+    );
     ui.painter().text(
         egui::pos2(tx, hdr.center().y - 10.),
         Align2::LEFT_CENTER,
-        "Stream unavailable",
-        egui::FontId::proportional(20.),
+        heading,
+        font,
         Color32::WHITE,
     );
     use valor_player::remote_zip;
-    let status_pill = if message == remote_zip::WEB_PAGE {
+    let status_pill = if let Some(reason) = reason {
+        reason
+    } else if let Some(title) = ["VAL-117","VAL-118","VAL-119","VAL-120"].into_iter()
+        .map(valor_ui::playback_dialog::explain).find(|(_,_,help)| *help == message).map(|(_,title,_)| title) {
+        title
+    } else if message == remote_zip::UNSUPPORTED {
+        "Unsupported file"
+    } else if message.contains("ZIP") || message.contains("archive") || message.contains("compression") {
+        "Archive issue"
+    } else if message == remote_zip::WEB_PAGE {
         "Browser page"
     } else if message == remote_zip::HOTLINK {
         "External playback blocked"
@@ -234,7 +202,10 @@ pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, boo
     };
     let pf = egui::FontId::proportional(10.5);
     let pcol = Color32::from_rgb(255, 148, 122);
-    let pg = ui.painter().layout_no_wrap(status_pill.into(), pf.clone(), pcol);
+    let status_pill = valor_ui::ui_helpers::truncate_text_exact(
+        ui.painter(), status_pill, pf.clone(), (w - 103.).max(48.),
+    );
+    let pg = ui.painter().layout_no_wrap(status_pill.clone(), pf.clone(), pcol);
     let pr = Rect::from_min_size(
         egui::pos2(tx, hdr.center().y + 4.),
         vec2(pg.size().x + 14., 18.),
@@ -283,6 +254,13 @@ pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, boo
     }
 
     ui.add_space(14.);
+    close
+}
+
+pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, bool, bool, bool) {
+    let w = width(ui.ctx(), 460.);
+    ui.set_width(w);
+    let close = issue_body(ui, message, host, None);
     let mut retry = false;
     let mut paste_new = false;
     let mut edit = false;
@@ -322,12 +300,142 @@ pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, boo
     (retry, paste_new, edit, close)
 }
 
+pub(super) enum Recovery<'a> {
+    Retry,
+    Browser(&'a mut dyn FnMut()),
+    Back,
+}
+
+/// Only show the public explanation, never a raw backend message or signed URL.
+pub(super) fn remote_issue(
+    parent: &Ui,
+    reduced: bool,
+    raw: &str,
+    mut recovery: Recovery<'_>,
+) -> Option<valor_ui::playback_dialog::Choice> {
+    use valor_ui::playback_dialog::{explain, Choice};
+    let (code, title, help) = explain(raw);
+    let modal = contents(parent, reduced, |ui| {
+        ui.set_width(width(ui.ctx(), 540.));
+        let close = issue_body(ui, help, "", Some(title));
+        let mut choice = close.then_some(Choice::Back);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = vec2(8., 8.);
+            match &mut recovery {
+                Recovery::Retry => {
+                    if ui.add(button("Retry", true, 84.)).clicked() {
+                        choice = Some(Choice::Retry);
+                    }
+                }
+                Recovery::Browser(open) => {
+                    if ui.add(button("Open in browser", true, 136.)).clicked() {
+                        open();
+                    }
+                }
+                Recovery::Back => {}
+            }
+            if ui.add(button("Go back", matches!(recovery, Recovery::Back), 88.)).clicked() {
+                choice = Some(Choice::Back);
+            }
+            ui.colored_label(SECONDARY, code);
+        });
+        choice
+    });
+    if modal.should_close() { Some(Choice::Back) } else { modal.inner }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn checking_link_close_icon_cancels() {
+    fn loading_and_error_share_one_entrance_and_reduced_motion_skips_it() {
+        for reduced in [false, true] {
+            let ctx = Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 720.));
+            let mut heights = Vec::new();
+            for (frame, time) in [0., 0.03, 0.12, 0.23, 0.32, 0.42].into_iter().enumerate() {
+                let mut painted = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    time: Some(time), screen_rect: Some(screen), ..Default::default()
+                }, |ui| {
+                    let modal = contents(ui, reduced, |ui| {
+                        match frame {
+                            2 | 3 => {
+                                error_dialog(ui, valor_player::remote_zip::WEB_PAGE, "example.org");
+                                ui.hyperlink_to("Open file page in browser", "https://example.org");
+                            }
+                            _ => {
+                                super::super::network::selector::show_loading(ui, frame != 5, reduced);
+                            }
+                        }
+                        painted = ui.min_rect();
+                    });
+                    assert_eq!(modal.response.layer_id.id, Id::unique("network_contents"));
+                });
+                out.textures_delta.clear();
+                let delta = painted.center() - screen.center();
+                assert!(delta.x.abs() < 1., "{frame}: {painted:?}");
+                if reduced || frame >= 3 {
+                    assert!(delta.y.abs() < 1., "{frame}: {painted:?}");
+                } else {
+                    assert!((0.0..=14.5).contains(&delta.y));
+                }
+                heights.push(painted.height());
+            }
+            assert!(heights[2] < heights[1] - 80.);
+            assert_eq!(heights[2], heights[3]);
+            assert_eq!(heights[4], heights[1]);
+        }
+    }
+
+    #[test]
+    fn remote_recovery_dispatches_only_the_selected_action() {
+        use valor_ui::playback_dialog::Choice;
+        for label in ["Open in browser", "Retry", "Go back"] {
+            let ctx = Context::default();
+            let mut opened = 0;
+            let mut pos = egui::Pos2::ZERO;
+            for frame in 0..5 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 400.))),
+                    ..Default::default()
+                };
+                if frame >= 3 {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: frame == 3,
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut choice = None;
+                let mut out = ctx.run_ui(input, |ui| {
+                    let mut launch = || opened += 1;
+                    let recovery = match label {
+                        "Retry" => Recovery::Retry,
+                        "Open in browser" => Recovery::Browser(&mut launch),
+                        _ => Recovery::Back,
+                    };
+                    choice = remote_issue(ui, true, "VAL-114 https://example.org/?token=secret", recovery);
+                });
+                out.textures_delta.clear();
+                for shape in out.shapes {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        assert!(!t.galley.text().contains("secret"));
+                        if t.galley.text() == label {
+                            pos = t.pos + t.galley.size() * 0.5;
+                        }
+                    }
+                }
+                assert_eq!(opened, i32::from(frame == 4 && label == "Open in browser"));
+                assert_eq!(matches!(choice, Some(Choice::Retry)), frame == 4 && label == "Retry");
+                assert_eq!(matches!(choice, Some(Choice::Back)), frame == 4 && label == "Go back");
+            }
+        }
+    }
+
+    #[test]
+    fn skeleton_close_icon_cancels() {
         let ctx = Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 400.));
         let mut pos = screen.center();
@@ -349,7 +457,9 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    cancelled |= pending(ui.ctx(), "Checking link", false);
+                    contents(ui, false, |ui| {
+                        cancelled |= super::super::network::selector::show_loading(ui, true, false);
+                    });
                 },
             );
             out.textures_delta.clear();
@@ -361,6 +471,49 @@ mod tests {
                 assert!(screen.contains(pos));
             }
             assert_eq!(cancelled, frame == 5);
+        }
+    }
+
+    #[test]
+    fn access_denied_centers_on_first_paste_and_retry_for_direct_and_zip() {
+        for direct in [true, false] {
+            let ctx = Context::default();
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1120., 760.));
+            let mut last_error = None;
+            for frame in 0..6 {
+                let loading = frame % 3 == 0;
+                let mut body = Rect::NOTHING;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(frame as f64 * 0.3),
+                    ..Default::default()
+                }, |ui| {
+                    contents(ui, false, |ui| {
+                        if loading {
+                            super::super::network::selector::show_loading(ui, direct, false);
+                        } else {
+                            error_dialog(ui, valor_player::remote_zip::ACCESS_DENIED,
+                                "0123456789abcdef0123456789abcdef.r2.cloudflarestorage.com");
+                        }
+                        body = ui.min_rect();
+                    });
+                });
+                out.textures_delta.clear();
+                if !loading {
+                    assert!(body.center().distance(screen.center()) < 1., "{body:?}");
+                    assert!(body.height() < 250. && body.width() <= 461., "{body:?}");
+                    if let Some(previous) = last_error {
+                        assert_eq!(body, previous);
+                    }
+                    last_error = Some(body);
+                    for label in ["Access denied", "Retry", "Edit links", "Paste new link"] {
+                        assert!(out.shapes.iter().any(|s| matches!(&s.shape,
+                            egui::Shape::Text(t) if t.galley.text() == label &&
+                            body.expand(1.).contains_rect(Rect::from_min_size(t.pos, t.galley.size()))
+                        )), "{label} missing on frame {frame}");
+                    }
+                }
+            }
         }
     }
 
@@ -379,14 +532,15 @@ mod tests {
                         },
                         |ui| {
                             if error {
-                                dialog(Id::unique("network_contents")).show(ui.ctx(), |ui| {
-                                    ui.set_width(super::width(ui.ctx(), 430.));
+                                contents(ui, false, |ui| {
                                     ui.spacing_mut().item_spacing.y = 10.;
                                     error_dialog(ui, valor_player::remote_zip::ACCESS_DENIED, "example.org");
                                     assert!(ui.min_rect().height() < 260.);
                                 });
                             } else {
-                                pending(ui.ctx(), "Checking link", true);
+                                contents(ui, false, |ui| {
+                                    super::super::network::selector::show_loading(ui, false, true);
+                                });
                             }
                         },
                     );
@@ -395,11 +549,8 @@ mod tests {
                         let expected: &[&str] = if error {
                             &["Retry", "Edit links", "Paste new link"]
                         } else {
-                            assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
-                                egui::Shape::Text(t) if t.galley.text() == "Cancel")));
-                            assert!(out.shapes.iter().any(|s| matches!(&s.shape,
-                                egui::Shape::Mesh(m) if m.calc_bounds().top() < screen.center().y)));
-                            &["Checking link"]
+                            assert!(!out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Text(_))));
+                            &[]
                         };
                         for &label in expected {
                             assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,

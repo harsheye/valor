@@ -3084,7 +3084,7 @@ fn handle_cnx_segment_skip(
         state.skip_toast.take_if(|(_, ts)| ts.elapsed().as_secs_f32() >= 2.6);
         if let Some((msg, _)) = state.osd_message.as_ref().or(state.skip_toast.as_ref()) {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
-            let offset = 56.0_f32.min(win_rect.height() - 40.0).max(0.0);
+            let offset = crate::player_ui::NOTICE_TOP.min(win_rect.height() - 40.0).max(0.0);
             egui::Area::new(Id::unique("cnx_player_notice"))
                 .order(Order::Foreground)
                 .anchor(Align2::CENTER_TOP, vec2(0.0, offset))

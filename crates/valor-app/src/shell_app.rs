@@ -202,7 +202,6 @@ pub struct ValorShellApp {
     /// current session only (never persisted to SQLite).
     remote_stream_urls: HashMap<String, String>,
     clipboard_check: Option<Receiver<clipboard::Result>>,
-    clipboard_since: std::time::Instant,
     clipboard_error: Option<&'static str>,
     /// Media name while a magnet is resolving (metadata + first pieces).
     resolving_magnet: Option<String>,
@@ -1016,7 +1015,6 @@ impl ValorShellApp {
             remote_name_cache: HashMap::new(),
             remote_stream_urls: HashMap::new(),
             clipboard_check: None,
-            clipboard_since: std::time::Instant::now(),
             clipboard_error: None,
             resolving_magnet: None,
             progress_poll: None,
@@ -1408,6 +1406,10 @@ impl ValorShellApp {
         if trimmed.is_empty() {
             return;
         }
+        if trimmed.starts_with("rtsp://") || trimmed.starts_with("rtmp://") || trimmed.contains('\n') {
+            self.network.open(trimmed.to_owned());
+            return;
+        }
         use valor_cast::PlaySourceKind;
         match valor_cast::classify_source(trimmed) {
             PlaySourceKind::Magnet | PlaySourceKind::TorrentFile => {
@@ -1538,7 +1540,7 @@ impl ValorShellApp {
                     let egui::Event::Paste(text) = event else {
                         return None;
                     };
-                    clipboard::pasted_link(text).ok().map(|link| (index, link))
+                    Some((index, clipboard::source(text)))
                 })?;
                 input.events.remove(index);
                 input.consume_key(egui::Modifiers::COMMAND, egui::Key::V);
@@ -1547,7 +1549,13 @@ impl ValorShellApp {
             });
             if let Some(link) = link {
                 self.player_error = None;
-                self.play_any_source(&link);
+                match link {
+                    Ok(link) => self.play_any_source(&link),
+                    Err(code) => self.clipboard_error = Some(code),
+                }
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::V)) {
+                // macOS emits a key press for Ctrl+V and a Paste event for Cmd+V.
+                self.open_from_clipboard();
             }
         }
 
@@ -1642,7 +1650,6 @@ impl ValorShellApp {
 
     fn open_from_clipboard(&mut self) {
         if self.clipboard_check.is_some() || self.network.busy() || self.stream_bar.is_some() { return; }
-        self.clipboard_since = std::time::Instant::now();
         self.clipboard_error = None;
         let (tx,rx) = mpsc::channel();
         self.clipboard_check = Some(rx);
@@ -1654,15 +1661,13 @@ impl ValorShellApp {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(80));
-                    if self.clipboard_since.elapsed() >= stream_ui::DELAY
-                        && stream_ui::pending(ctx, "Reading clipboard", self.state.settings.prefers_reduced_motion)
-                    {
+                    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                         self.clipboard_check = None;
                     }
                 }
                 result => {
                     self.clipboard_check = None;
-                    match result.unwrap_or(Err("VAL-110")) {
+                    match result.unwrap_or(Err("VAL-117")) {
                         Ok(source) => self.play_any_source(&source),
                         Err(code) => self.clipboard_error = Some(code),
                     }
@@ -3456,7 +3461,7 @@ impl eframe::App for ValorShellApp {
         }
 
         self.poll_clipboard(&ctx);
-        self.poll_network(&ctx);
+        self.poll_network(ui);
         self.poll_auto_update(&ctx);
         self.poll_torrent_ui(&ctx);
         let is_focused = ctx.input(|i| i.viewport().focused.unwrap_or(true)
@@ -4159,6 +4164,7 @@ impl eframe::App for ValorShellApp {
         let cinema_video = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
         let available = !self.is_pip && snapshot.state != PlaybackState::Idle;
         let reduced = self.state.settings.prefers_reduced_motion;
+        let stream_reduced = stream_ui::reduced_motion(&self.state);
         let mini_requested = available && self.player_ui.mini_player;
         let mini_t = player_transition(&ctx, "video_corner", mini_requested,
             reduced || !available || !cinema_video);
@@ -4260,11 +4266,13 @@ impl eframe::App for ValorShellApp {
                 let cinema = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
                 let choice = if let Some((code, url)) = web_issue {
                     let page = valor_player::remote_zip::provider_page(url);
-                    valor_ui::playback_dialog::browser_issue(&ctx, code, cinema, &mut || {
+                    stream_ui::remote_issue(ui, stream_reduced, code, stream_ui::Recovery::Browser(&mut || {
                         if let Err(err) = open_url_in_browser(page.as_deref().unwrap_or(url)) {
                             tracing::warn!("Could not launch the browser: {err}");
                         }
-                    })
+                    }))
+                } else if is_remote && render_error.is_none() {
+                    stream_ui::remote_issue(ui, stream_reduced, message, stream_ui::Recovery::Back)
                 } else {
                     valor_ui::playback_dialog::terminal(&ctx, message, cinema)
                 };
@@ -4938,6 +4946,9 @@ impl eframe::App for ValorShellApp {
                 self.textures.get_or_request(&ctx, key, path.as_ref()).map(|tex| tex.id())
             };
             valor_ui::cast_ui::begin_player_cast(&ctx, &mut self.state);
+            // Handle remote failures once, before the skin can open a second error layer.
+            let remote_error = player_error_display.as_deref()
+                .filter(|_| is_remote && snapshot.state == PlaybackState::Error);
             let mut action = valor_ui::player_ui::show_with_artwork(
                 &mut player_ui,
                 &snapshot,
@@ -4945,10 +4956,21 @@ impl eframe::App for ValorShellApp {
                 icons,
                 Some(video_shape),
                 &mut self.player_ui,
-                player_error_display.as_deref(),
+                player_error_display.as_deref().filter(|_| remote_error.is_none()),
                 &mut send,
                 Some(&mut artwork),
             );
+            if let Some(raw) = remote_error {
+                use valor_ui::playback_dialog::Choice;
+                match stream_ui::remote_issue(ui, stream_reduced, raw, stream_ui::Recovery::Retry) {
+                    Some(Choice::Retry) => {
+                        send(PlayerCommand::Retry { token: snapshot.token });
+                        action.retry_playback = true;
+                    }
+                    Some(Choice::Back) => action.leave = true,
+                    None => {}
+                }
+            }
             if cur_path_str.starts_with("http://127.0.0.1:") && cur_path_str.contains("/valor-zip/") {
                 let marker = self.player_ui.zip_auto_skip(&snapshot, &mut |cmd| {
                     action.skips_delta = action.skips_delta.saturating_add(1);
@@ -5289,7 +5311,9 @@ impl eframe::App for ValorShellApp {
 
         // The shell can still be resolving a remote URL before mpv starts.
         if self.opening_media.is_none() && self.player_error.as_deref().is_some_and(|e|e.starts_with("VAL-101:")) {
-            if valor_ui::playback_dialog::terminal(&ctx, "VAL-101", self.state.settings.skin_id.eq_ignore_ascii_case("netflix")).is_some() {self.player_error=None;}
+            if stream_ui::remote_issue(ui, stream_reduced, "VAL-101", stream_ui::Recovery::Back).is_some() {
+                self.player_error = None;
+            }
             return;
         }
         // While a magnet resolves, the status line shows torrent
@@ -6885,23 +6909,9 @@ impl eframe::App for ValorShellApp {
                 clipboard::StreamAction::Close => self.network.cancel_resume(),
                 clipboard::StreamAction::Play(url) => {
                     if self.network.resuming() {
-                        // Resume flows always feed the fresh link back into the waiting archive.
                         self.network.submit(url);
-                    } else if let Some(pd_url) = valor_player::remote_zip::pixeldrain_file(&url) {
-                        // Normalize Pixeldrain share pages to their direct file endpoint.
-                        self.network.open(pd_url);
                     } else {
-                        // Route magnets, torrents, ZIP archives, playlists, and direct
-                        // remote links through the unified handler.
-                        let trimmed = url.trim();
-                        let is_zip = url.contains('\n')
-                            || valor_player::remote_zip::url_hints_zip(trimmed);
-                        if is_zip {
-                            self.player_error = None;
-                            self.network.open(url);
-                        } else {
-                            self.play_any_source(&url);
-                        }
+                        self.play_any_source(&url);
                     }
                 }
             }

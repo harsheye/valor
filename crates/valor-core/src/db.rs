@@ -141,7 +141,12 @@ impl Database {
     pub fn prune_orphan_overrides(&self) {
         let conn = self.conn.lock();
         if let Err(error) = conn.execute(
-            "DELETE FROM metadata_overrides WHERE fingerprint NOT LIKE 'zip-%' AND fingerprint NOT IN (SELECT fingerprint FROM items UNION SELECT fingerprint FROM watch_sessions)",
+            "DELETE FROM metadata_overrides WHERE fingerprint NOT LIKE 'zip-%'
+             AND fingerprint NOT LIKE 'http://%' AND fingerprint NOT LIKE 'https://%'
+             AND fingerprint NOT LIKE 'rtsp://%' AND fingerprint NOT LIKE 'rtmp://%'
+             AND fingerprint NOT LIKE 'temporary-stream:%'
+             AND fingerprint NOT IN (SELECT fingerprint FROM items UNION SELECT fingerprint FROM watch_sessions
+                                     UNION SELECT fingerprint FROM playback_positions)",
             [],
         ) {
             tracing::warn!(%error, "Could not prune orphaned metadata overrides");
