@@ -217,7 +217,7 @@ fn render_svg_to_image(svg: &str, width: u32, height: u32) -> Result<ColorImage,
             let mut sum = [0u16; 4];
             let start = x * SS as usize * 4;
             for row in rows.chunks_exact(stride) {
-                for rgba in row[start..start + SS as usize * 4].chunks_exact(4) {
+                for rgba in row[start..start + SS as usize * 4].as_chunks::<4>().0 {
                     for (total, channel) in sum.iter_mut().zip(rgba) {
                         *total += u16::from(*channel);
                     }
@@ -228,24 +228,6 @@ fn render_svg_to_image(svg: &str, width: u32, height: u32) -> Result<ColorImage,
         }
     }
     Ok(ColorImage::new([width as usize, height as usize], pixels))
-}
-
-#[allow(dead_code)]
-fn get_segoe_icon_rgba(semantic_id: &str) -> Option<&'static [u8; 4096]> {
-    match semantic_id {
-        "transport.play" | "play" => Some(include_bytes!("segoe_icons/play.bin")),
-        "transport.pause" => Some(include_bytes!("segoe_icons/pause.bin")),
-        "transport.volume" => Some(include_bytes!("segoe_icons/volume.bin")),
-        "transport.fullscreen" => Some(include_bytes!("segoe_icons/fullscreen.bin")),
-        "transport.exit_fullscreen" => Some(include_bytes!("segoe_icons/exit_fullscreen.bin")),
-        "transport.rewind_10" => Some(include_bytes!("segoe_icons/rewind_10.bin")),
-        "transport.forward_10" => Some(include_bytes!("segoe_icons/forward_10.bin")),
-        "action.chevron_left" | "chevron-left" => Some(include_bytes!("segoe_icons/chevron_left.bin")),
-        "action.chevron_right" | "chevron-right" => Some(include_bytes!("segoe_icons/chevron_right.bin")),
-        "action.dots_vertical" | "more" => Some(include_bytes!("segoe_icons/more.bin")),
-        "transport.subtitles" => Some(include_bytes!("segoe_icons/subtitles.bin")),
-        _ => None,
-    }
 }
 
 fn get_builtin_svg(id: &str) -> Option<&'static str> {
@@ -722,7 +704,7 @@ pub(crate) fn paint_asset(painter: &egui::Painter, rect: Rect, name: &'static st
     let rect = caret_bounds(rect, name);
     let ctx = painter.ctx();
     let (rect, size) = icon_pixels(ctx, rect);
-    let key = egui::Id::new(("valor_svg", name, size));
+    let key = egui::Id::unique(("valor_svg", name, size));
     let texture = ctx.data(|d| d.get_temp::<TextureHandle>(key)).or_else(|| {
         let image = if let Some(bytes) = seek_png(name) {
             png_mask(bytes, size, size)?

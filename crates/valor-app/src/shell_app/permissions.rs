@@ -262,7 +262,7 @@ impl ValorShellApp {
         }
         rt.login = Some(prefs.start_at_sign_in);
         if change.is_some() || before != prefs.start_at_sign_in {
-            let _ = state.settings.save();
+            state.persist_settings();
         }
     }
 }

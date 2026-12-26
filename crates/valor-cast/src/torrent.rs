@@ -16,6 +16,7 @@
 //!   4. focuses swarm bandwidth on the active file(s) via `Session::update_only_files`
 //!      and retains a bounded 90 s `reader-linger` window across reconnects/retries.
 
+use valor_core::path_utils::extract_episode_code;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session, SessionOptions,
 };
@@ -523,7 +524,7 @@ impl TorrentStreamer {
         *self.active_hash.lock() = Some(info_hash.clone());
 
         let stats = handle.stats();
-        let file_progress = stats.file_progress.clone();
+        let file_progress = stats.file_progress;
         let (title, entries) = handle
             .with_metadata(|meta| {
                 let name = handle.name().unwrap_or_else(|| display_hint.clone());
@@ -1199,54 +1200,15 @@ fn percent_decode(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn extract_episode_code(name: &str) -> Option<(u32, u32)> {
-    let b = name.as_bytes();
-    for (i, c) in b.iter().enumerate() {
-        if !matches!(c, b's' | b'S') {
-            continue;
-        }
-        let tail = &name[i + 1..];
-        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 || !matches!(tail.as_bytes().get(digits), Some(b'e' | b'E')) {
-            continue;
-        }
-        let rest = &tail[digits + 1..];
-        let end = rest.bytes().take_while(u8::is_ascii_digit).count();
-        if end == 0 {
-            continue;
-        }
-        if let (Ok(s), Ok(e)) = (tail[..digits].parse(), rest[..end].parse()) {
-            return Some((s, e));
-        }
-    }
-    None
-}
 
 fn parse_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
-    if total == 0 {
-        return None;
-    }
     let spec = hdr.strip_prefix("bytes=")?.trim();
     let (a, b) = spec
         .split_once(',')
         .map(|(first, _)| first)
         .unwrap_or(spec)
         .split_once('-')?;
-    if a.is_empty() {
-        let suffix: u64 = b.trim().parse().ok()?;
-        Some((total.saturating_sub(suffix), total - 1))
-    } else {
-        let start: u64 = a.trim().parse().ok()?;
-        let end: u64 = if b.trim().is_empty() {
-            total - 1
-        } else {
-            b.trim().parse().ok()?
-        };
-        if start > end || start >= total {
-            return None;
-        }
-        Some((start, end.min(total - 1)))
-    }
+    crate::server::resolve_byte_range(a.trim(), b.trim(), total)
 }
 
 fn mime_for(path: &Path) -> &'static str {

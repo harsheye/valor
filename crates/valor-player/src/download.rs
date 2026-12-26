@@ -56,14 +56,47 @@ fn get(
     Ok(response)
 }
 
+/// Reserve bandwidth for the active remote decoder, including the first
+/// handshake and the gap between dispatching a seek and receiving new data.
+pub fn worker_budget(snapshot: &crate::PlayerSnapshot) -> usize {
+    use crate::PlaybackState::*;
+    if !snapshot.path.as_deref().is_some_and(crate::is_network_source) {
+        return 4;
+    }
+    match snapshot.state {
+        Loading | Seeking | Buffering => 0,
+        Playing if snapshot.seek_in_progress || snapshot.remote_starving => 0,
+        Playing => 1,
+        _ => 4,
+    }
+}
+
 struct Sink<'a, F> {
     file: Mutex<(&'a mut File, u64)>,
     stop: &'a AtomicBool,
+    playback: Option<&'a crate::SharedSnapshot>,
     abort: AtomicBool,
     progress: F,
 }
 
 impl<F: Fn(u64, Option<u64>, usize) + Sync> Sink<'_, F> {
+    // Never hold the file or snapshot lock while waiting for playback.
+    fn wait_for_budget(&self) -> Result<usize> {
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return Err(CANCELLED);
+            }
+            if self.abort.load(Ordering::Relaxed) {
+                return Err(RANGE);
+            }
+            let budget = self.playback.map_or(4, |s| worker_budget(&s.read()));
+            if budget > 0 {
+                return Ok(budget);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
     fn copy(
         &self,
         mut response: Response<Body>,
@@ -76,12 +109,7 @@ impl<F: Fn(u64, Option<u64>, usize) + Sync> Sink<'_, F> {
         let mut buf = vec![0; 256 * 1024];
         let mut written = 0;
         loop {
-            if self.stop.load(Ordering::Relaxed) {
-                return Err(CANCELLED);
-            }
-            if self.abort.load(Ordering::Relaxed) {
-                return Err(RANGE);
-            }
+            self.wait_for_budget()?;
             let n = reader.read(&mut buf).map_err(|_| INCOMPLETE)?;
             if n == 0 {
                 break;
@@ -118,9 +146,16 @@ pub fn save(
     stop: &AtomicBool,
     progress: impl Fn(u64, Option<u64>, usize) + Sync,
 ) -> Result<()> {
-    if stop.load(Ordering::Relaxed) {
-        return Err(CANCELLED);
-    }
+    save_with_playback(url, file, stop, None, progress)
+}
+
+pub fn save_with_playback(
+    url: &str,
+    file: &mut File,
+    stop: &AtomicBool,
+    playback: Option<&crate::SharedSnapshot>,
+    progress: impl Fn(u64, Option<u64>, usize) + Sync,
+) -> Result<()> {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains("/api/valor/") {
         return Err("Use Save offline for server originals");
     }
@@ -128,9 +163,11 @@ pub fn save(
     let sink = Sink {
         file: Mutex::new((file, 0)),
         stop,
+        playback,
         abort: AtomicBool::new(false),
         progress,
     };
+    sink.wait_for_budget()?;
     let direct = direct_candidate(url);
     let probe = match get(&agent, url, Some((0, 0)), "") {
         Err(NOT_MEDIA) if direct.is_some() => {
@@ -160,48 +197,78 @@ pub fn save(
         &modified
     };
     let source = probe.get_uri().to_string();
-    let workers = (total - 1).div_ceil(1024 * 1024).clamp(1, 4) as usize;
+    // Without a validator use one continuous response for interactive downloads.
+    if playback.is_some() && validator.is_empty() && total > 1 {
+        drop(probe);
+        sink.wait_for_budget()?;
+        return sink.single(get(&agent, &source, None, "")?);
+    }
+    let workers = (total - 1).div_ceil(1024 * 1024).clamp(1, sink.wait_for_budget()? as u64) as usize;
     sink.copy(probe, 0, Some(1), Some(total), workers)?;
     if total == 1 {
         return Ok(());
     }
-    let span = (total - 1).div_ceil(workers as u64);
-    let part = |start, end| {
-        let r = get(&agent, &source, Some((start, end)), validator)?;
-        if r.status() != 206
-            || header(&r, "content-range") != format!("bytes {start}-{end}/{total}")
-            || header(&r, "etag") != tag
-            || header(&r, "last-modified") != modified
-        {
-            return Err(RANGE);
+    // Re-evaluate after bounded ranges, so a download started while idle
+    // does not reserve four connections for the entire movie. No worker is
+    // required to wait for a sibling while holding a response or file lock.
+    let wave = |start: u64, end: u64, workers: usize| {
+        let span = (end - start).div_ceil(workers as u64);
+        let part = |start, end| {
+            sink.wait_for_budget()?;
+            let r = get(&agent, &source, Some((start, end)), validator)?;
+            if r.status() != 206
+                || header(&r, "content-range") != format!("bytes {start}-{end}/{total}")
+                || header(&r, "etag") != tag
+                || header(&r, "last-modified") != modified
+            {
+                return Err(RANGE);
+            }
+            sink.copy(r, start, Some(end - start + 1), Some(total), workers)
+        };
+        if workers == 1 {
+            return part(start, end - 1);
         }
-        sink.copy(r, start, Some(end - start + 1), Some(total), workers)
-    };
-    let result = std::thread::scope(|scope| {
-        let mut tasks = Vec::new();
-        for i in 0..workers {
-            let start = 1 + i as u64 * span;
-            let end = start.saturating_add(span - 1).min(total - 1);
-            let part = &part;
-            let abort = &sink.abort;
-            tasks.push(scope.spawn(move || {
-                let result = part(start, end);
-                if result.is_err() {
-                    abort.store(true, Ordering::Relaxed);
-                }
-                result
-            }));
-        }
-        let mut result = Ok(());
-        for task in tasks {
-            if let Err(e) = task.join().unwrap_or(Err(INCOMPLETE)) {
-                if result.is_ok() || e != RANGE {
-                    result = Err(e);
+        std::thread::scope(|scope| {
+            let mut tasks = Vec::new();
+            for i in 0..workers {
+                let a = start + i as u64 * span;
+                let b = a.saturating_add(span).min(end) - 1;
+                let part = &part;
+                let abort = &sink.abort;
+                tasks.push(scope.spawn(move || {
+                    let result = part(a, b);
+                    if result.is_err() {
+                        abort.store(true, Ordering::Relaxed);
+                    }
+                    result
+                }));
+            }
+            let mut result = Ok(());
+            for task in tasks {
+                if let Err(e) = task.join().unwrap_or(Err(INCOMPLETE)) {
+                    if result.is_ok() || e != RANGE {
+                        result = Err(e);
+                    }
                 }
             }
+            result
+        })
+    };
+    let mut start = 1;
+    let result = loop {
+        let workers = (total - start).div_ceil(1024 * 1024)
+            .min(sink.wait_for_budget()? as u64) as usize;
+        let end = if playback.is_some() && !validator.is_empty() {
+            total.min(start.saturating_add(workers as u64 * 2 * 1024 * 1024))
+        } else {
+            total
+        };
+        let result = wave(start, end, workers);
+        if result.is_err() || end == total {
+            break result;
         }
-        result
-    });
+        start = end;
+    };
     if stop.load(Ordering::Relaxed) {
         return Err(CANCELLED);
     }
@@ -212,7 +279,31 @@ pub fn save(
         out.1 = 0;
         drop(out);
         sink.abort.store(false, Ordering::Relaxed);
+        sink.wait_for_budget()?;
         return sink.single(get(&agent, &source, None, "")?);
     }
     result
+}
+
+#[test]
+fn download_budget_yields_to_remote_open_seek_and_starvation() {
+    use crate::{PlaybackState::*, PlayerSnapshot};
+    let mut s = PlayerSnapshot {
+        path: Some("https://example.invalid/movie".into()),
+        state: Loading,
+        ..Default::default()
+    };
+    assert_eq!(worker_budget(&s), 0);
+    s.state = Playing;
+    assert_eq!(worker_budget(&s), 1);
+    s.seek_in_progress = true;
+    assert_eq!(worker_budget(&s), 0);
+    s.seek_in_progress = false;
+    s.remote_starving = true;
+    assert_eq!(worker_budget(&s), 0);
+    s.state = Paused;
+    assert_eq!(worker_budget(&s), 4);
+    s.state = Playing;
+    s.path = Some("local.mkv".into());
+    assert_eq!(worker_budget(&s), 4);
 }

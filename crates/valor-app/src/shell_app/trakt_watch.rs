@@ -49,14 +49,17 @@ impl ValorShellApp {
         self.submit_trakt_watch(payload);
     }
 
-    pub(super) fn submit_trakt_watch(&mut self, payload: TraktMarkPayload) {
+    pub(super) fn submit_trakt_watch(&mut self, mut payload: TraktMarkPayload) {
         let token = self.state.settings.trakt_access_token.trim().to_owned();
+        // Carry the TMDB token so the worker can resolve missing show/movie IDs off the UI thread.
+        let tmdb_token = load_tmdb_token(&self.state.settings.tmdb_api_key);
         let tx = self.trakt_tx.clone();
         let fingerprint = payload.fingerprint.clone();
         let result = std::thread::Builder::new()
             .name("valor-trakt-mark".into())
             .spawn(move || {
-                let event = if !token.is_empty() && post_watch(&token, &payload) {
+                let ok = !token.is_empty() && post_watch(&token, &tmdb_token, &mut payload);
+                let event = if ok {
                     TraktSyncEvent::MarkSucceeded {
                         fingerprint: payload.fingerprint,
                     }
@@ -148,30 +151,52 @@ fn playback_payload(
     }
     // Third-party servers may supply episode IDs instead of the parent show's IDs.
     let identity = peer.filter(|r| !episode || r.server_kind == "valor");
+    // Look up the parent show in `tmdb_series_cache` as well — remote ZIP episodes
+    // frequently store their show's TMDB/IMDb IDs only on the series cache entry.
+    let series_lookup_title = matched
+        .as_ref()
+        .and_then(|m| m.series.as_deref())
+        .or_else(|| peer.and_then(|r| r.series_name.as_deref()))
+        .or_else(|| item.and_then(|m| m.series_id.as_deref()))
+        .or_else(|| parsed.as_ref().map(|p| p.title.as_str()))
+        .or_else(|| episode.then_some(fallback));
+    let series_cache = episode
+        .then_some(series_lookup_title)
+        .flatten()
+        .map(valor_ui::shell_state::ShellState::tmdb_cache_key)
+        .filter(|key| !key.is_empty())
+        .and_then(|key| state.tmdb_series_cache.get(&key));
     let tmdb_id = matched
         .as_ref()
         .and_then(|m| m.metadata.tmdb_id)
-        .or_else(|| state.media_telemetry.get(fp)?.tmdb_id)
-        .or_else(|| item?.peer_metadata?.tmdb_id)
-        .or_else(|| identity?.tmdb_id)
+        .or_else(|| state.media_telemetry.get(fp).and_then(|t| t.tmdb_id))
+        .or_else(|| item.and_then(|m| m.peer_metadata.as_ref()).and_then(|p| p.tmdb_id))
+        .or_else(|| identity.and_then(|r| r.tmdb_id))
         .or_else(|| details.map(|d| d.tmdb_id))
+        .or_else(|| series_cache.map(|s| s.tmdb_id))
         .and_then(|n| u32::try_from(n).ok())
         .filter(|n| *n > 0);
     let imdb_id = identity
         .and_then(|r| r.imdb_id.clone())
         .or_else(|| {
             details
-                .filter(|d| tmdb_id.is_none_or(|id| d.tmdb_id == id as u64))?
-                .imdb_id
-                .clone()
+                .filter(|d| tmdb_id.is_none_or(|id| d.tmdb_id == id as u64))
+                .and_then(|d| d.imdb_id.clone())
+        })
+        .or_else(|| {
+            series_cache
+                .filter(|s| tmdb_id.is_none_or(|id| s.tmdb_id == id as u64))
+                .and_then(|s| s.imdb_id.clone())
         })
         .filter(|id| !id.is_empty());
-    let title = matched
-        .as_ref()
-        .and_then(|m| m.series.as_deref())
-        .or_else(|| peer?.series_name.as_deref())
+    // Prefer the cached canonical show name when it matches our resolved TMDB ID.
+    let title = series_cache
+        .filter(|s| !s.name.trim().is_empty() && tmdb_id.is_some_and(|id| s.tmdb_id == id as u64))
+        .map(|s| s.name.as_str())
+        .or_else(|| matched.as_ref().and_then(|m| m.series.as_deref()))
+        .or_else(|| peer.and_then(|r| r.series_name.as_deref()))
         .or_else(|| details.map(|d| d.name.as_str()))
-        .or_else(|| item?.series_id.as_deref())
+        .or_else(|| item.and_then(|m| m.series_id.as_deref()))
         .or_else(|| matched.as_ref().map(|m| m.title.as_str()))
         .or_else(|| parsed.as_ref().map(|p| p.title.as_str()))
         .unwrap_or(fallback)
@@ -234,25 +259,68 @@ fn history_body(payload: &TraktMarkPayload) -> serde_json::Value {
     }
 }
 
-fn post_watch(token: &str, payload: &TraktMarkPayload) -> bool {
+fn post_watch(token: &str, tmdb_token: &str, payload: &mut TraktMarkPayload) -> bool {
     let cid = trakt_client_id();
     let auth = format!("Bearer {token}");
-    let body = history_body(payload);
     let episode = payload.season_number.is_some() && payload.episode_number.is_some();
-    http_post_json_resp(
+    // If neither TMDB nor IMDb ID was cached locally, resolve the TMDB ID before posting
+    // so Trakt can match the exact show/movie instead of failing on bare title text.
+    if payload.tmdb_id.is_none() && payload.imdb_id.is_none() && !tmdb_token.is_empty() {
+        let kind = if episode { "tv" } else { "movie" };
+        if let Some(id) = search_tmdb_id(tmdb_token, kind, &payload.title, None)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n > 0)
+        {
+            payload.tmdb_id = Some(id);
+        }
+    }
+    let body = history_body(payload);
+    let body_text = match serde_json::to_string(&body) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let headers = [
+        ("Authorization", auth.as_str()),
+        ("trakt-api-version", "2"),
+        ("trakt-api-key", cid.as_str()),
+        ("User-Agent", VALOR_USER_AGENT),
+    ];
+    let (status, response, reached) = curl_http_json(
+        "POST",
         "https://api.trakt.tv/sync/history",
-        &body,
-        &[
-            ("Authorization", &auth),
-            ("trakt-api-version", "2"),
-            ("trakt-api-key", &cid),
-            ("User-Agent", VALOR_USER_AGENT),
-        ],
-    )
-    .is_some_and(|response| {
-        let key = if episode { "episodes" } else { "movies" };
-        response["added"][key].as_u64().unwrap_or(0) > 0
-    })
+        Some(&body_text),
+        &headers,
+    );
+    let key = if episode { "episodes" } else { "movies" };
+    if reached && (200..300).contains(&status) {
+        if let Some(json) = response.as_ref() {
+            if json["added"][key].as_u64().unwrap_or(0) > 0 {
+                return true;
+            }
+            // Log Trakt's exact `added`/`not_found` payload so unmatched titles are diagnosable.
+            tracing::warn!(
+                "Trakt sync/history did not add '{}' (s={:?}, e={:?}, tmdb={:?}, imdb={:?}): {}",
+                payload.title,
+                payload.season_number,
+                payload.episode_number,
+                payload.tmdb_id,
+                payload.imdb_id,
+                json
+            );
+            return false;
+        }
+    }
+    // Log the exact HTTP status (e.g. 401 expired token, 429 rate limit, 0 network failure).
+    tracing::warn!(
+        "Trakt sync/history failed status={status} reached={reached} title='{}' (s={:?}, e={:?}, tmdb={:?}, imdb={:?}) body={:?}",
+        payload.title,
+        payload.season_number,
+        payload.episode_number,
+        payload.tmdb_id,
+        payload.imdb_id,
+        response
+    );
+    false
 }
 
 #[cfg(test)]
@@ -318,5 +386,44 @@ mod tests {
         assert_eq!(body["movies"][0]["ids"]["tmdb"], 22);
         assert!(body.get("shows").is_none());
         assert!(body["movies"][0]["watched_at"].is_string());
+    }
+
+    #[test]
+    fn zip_episode_resolves_ids_from_series_cache() {
+        // Remote ZIP episodes often only have TMDB/IMDb IDs stored on the parent
+        // show entry in `tmdb_series_cache`, not on `tmdb_library_details`.
+        let mut state = ShellState::new();
+        let peer = valor_ui::shell_state::ServerMediaItem {
+            fingerprint: "zip-tantara-s01e19".into(),
+            server_kind: "network-zip".into(),
+            kind: "episode".into(),
+            title: "Tantara".into(),
+            series_name: Some("Tantara".into()),
+            season_number: Some(1),
+            episode_number: Some(19),
+            ..Default::default()
+        };
+        state.all_remote_items.push(peer);
+        let cache_key = ShellState::tmdb_cache_key("Tantara");
+        state.tmdb_series_cache.insert(
+            cache_key,
+            valor_ui::shell_state::TmdbSeriesInfo {
+                tmdb_id: 245678,
+                name: "Tantara".into(),
+                media_type: "tv".into(),
+                imdb_id: Some("tt9999999".into()),
+                ..Default::default()
+            },
+        );
+        let payload = playback_payload(&state, None, "zip-tantara-s01e19", "Tantara", true)
+            .expect("ZIP episode should build Trakt payload");
+        assert_eq!(payload.tmdb_id, Some(245678));
+        assert_eq!(payload.imdb_id.as_deref(), Some("tt9999999"));
+        assert_eq!(payload.season_number, Some(1));
+        assert_eq!(payload.episode_number, Some(19));
+        let body = history_body(&payload);
+        assert_eq!(body["shows"][0]["ids"]["tmdb"], 245678);
+        assert_eq!(body["shows"][0]["ids"]["imdb"], "tt9999999");
+        assert_eq!(body["shows"][0]["seasons"][0]["episodes"][0]["number"], 19);
     }
 }

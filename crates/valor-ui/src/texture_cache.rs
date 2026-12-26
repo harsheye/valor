@@ -179,7 +179,7 @@ impl LruTextureCache {
                         img,
                         TextureOptions::LINEAR,
                     );
-                    ctx.data_mut(|d| d.insert_temp(egui::Id::new(("ambient", handle.id())), rgb));
+                    ctx.data_mut(|d| d.insert_temp(egui::Id::unique(("ambient", handle.id())), rgb));
                     self.insert_texture(ctx, decoded.fingerprint, handle);
                     pumped = true;
                 }
@@ -220,7 +220,7 @@ impl LruTextureCache {
         if let Some(old) = self.gpu_textures.remove(&fingerprint) {
             self.gpu_bytes -= old.byte_size();
             self.access_order.retain(|key| key != &fingerprint);
-            ctx.data_mut(|d| d.remove::<AmbientPalette>(egui::Id::new(("ambient", old.id()))));
+            ctx.data_mut(|d| d.remove::<AmbientPalette>(egui::Id::unique(("ambient", old.id()))));
         }
         let bytes = handle.byte_size();
         // Keep one oversized artwork drawable without repeatedly decoding it.
@@ -232,7 +232,7 @@ impl LruTextureCache {
             };
             if let Some(old) = self.gpu_textures.remove(&key) {
                 self.gpu_bytes -= old.byte_size();
-                ctx.data_mut(|d| d.remove::<AmbientPalette>(egui::Id::new(("ambient", old.id()))));
+                ctx.data_mut(|d| d.remove::<AmbientPalette>(egui::Id::unique(("ambient", old.id()))));
             }
         }
         self.gpu_bytes += bytes;

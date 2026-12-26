@@ -38,6 +38,28 @@ pub(super) struct Action {
     pub apply_tmdb: Option<TmdbMatchItem>,
 }
 
+fn close_button(ui: &mut Ui, close_rect: Rect, salt: &str, tooltip: &str) -> bool {
+    let close_resp = ui
+        .interact(close_rect, ui.scope_id().with(salt), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip);
+    ui.painter().circle_filled(
+        close_rect.center(),
+        14.,
+        Color32::from_gray(if close_resp.hovered() { 68 } else { 42 }),
+    );
+    let xs = Stroke::new(1.6, Color32::WHITE);
+    ui.painter().line_segment(
+        [close_rect.center() + vec2(-4.2, -4.2), close_rect.center() + vec2(4.2, 4.2)],
+        xs,
+    );
+    ui.painter().line_segment(
+        [close_rect.center() + vec2(4.2, -4.2), close_rect.center() + vec2(-4.2, 4.2)],
+        xs,
+    );
+    close_resp.clicked()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn show_with_tmdb(
     ui: &mut Ui,
@@ -161,7 +183,7 @@ pub(super) fn show_with_tmdb(
         }
     }
     let add_resp = ui
-        .interact(add_rect, ui.id().with("zip_hdr_add_part"), Sense::click())
+        .interact(add_rect, ui.scope_id().with("zip_hdr_add_part"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text("Add another ZIP part");
     ui.painter().rect_filled(
@@ -179,25 +201,7 @@ pub(super) fn show_with_tmdb(
     if add_resp.clicked() {
         action.add_part = true;
     }
-    let close_resp = ui
-        .interact(close_rect, ui.id().with("zip_hdr_close"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Close (Esc)");
-    ui.painter().circle_filled(
-        close_rect.center(),
-        14.,
-        Color32::from_gray(if close_resp.hovered() { 68 } else { 42 }),
-    );
-    let xs = Stroke::new(1.6, Color32::WHITE);
-    ui.painter().line_segment(
-        [close_rect.center() + vec2(-4.2, -4.2), close_rect.center() + vec2(4.2, 4.2)],
-        xs,
-    );
-    ui.painter().line_segment(
-        [close_rect.center() + vec2(4.2, -4.2), close_rect.center() + vec2(-4.2, 4.2)],
-        xs,
-    );
-    if close_resp.clicked() {
+    if close_button(ui, close_rect, "zip_hdr_close", "Close (Esc)") {
         action.close = true;
     }
 
@@ -328,7 +332,7 @@ pub(super) fn show_with_tmdb(
                         [input_w, 34.],
                         egui::TextEdit::singleline(&mut sel.query)
                             .font(font.clone())
-                            .vertical_align(egui::Align::Center)
+                            .align(egui::Align2::LEFT_CENTER)
                             .margin(egui::Margin::symmetric(8, 5))
                             .hint_text("Title or TMDB ID"),
                     );
@@ -691,25 +695,7 @@ pub(super) fn show_loading(ui: &mut Ui, title_hint: &str, reduced: bool) -> bool
         }
     }
 
-    let close_resp = ui
-        .interact(close_rect, ui.id().with("zip_skel_close"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Cancel (Esc)");
-    ui.painter().circle_filled(
-        close_rect.center(),
-        14.,
-        Color32::from_gray(if close_resp.hovered() { 68 } else { 42 }),
-    );
-    let xs = Stroke::new(1.6, Color32::WHITE);
-    ui.painter().line_segment(
-        [close_rect.center() + vec2(-4.2, -4.2), close_rect.center() + vec2(4.2, 4.2)],
-        xs,
-    );
-    ui.painter().line_segment(
-        [close_rect.center() + vec2(4.2, -4.2), close_rect.center() + vec2(-4.2, 4.2)],
-        xs,
-    );
-    if close_resp.clicked() {
+    if close_button(ui, close_rect, "zip_skel_close", "Cancel (Esc)") {
         close = true;
     }
 
@@ -1120,11 +1106,14 @@ fn zip_status_and_controls_fit_compact_and_desktop_windows() {
             );
             output.textures_delta.clear();
             if frame == 3 {
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape,
+                    egui::Shape::Circle(c) if c.radius == 9. && screen.intersect(s.clip_rect)
+                        .contains_rect(Rect::from_center_size(c.center, vec2(18., 18.))))),
+                    "watched badge clipped at {width}");
                 for expected in [
                     "Our Sticky Love",
                     "+ Add part",
-                    "Resume at 35:46",
-                    "Watched",
+                    if width < 390. { "35:46" } else { "Resume at 35:46" },
                     "Part 1   ·   7.61 GB   ·   2160P",
                 ] {
                     assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text()==expected && screen.intersect(s.clip_rect).contains_rect(Rect::from_min_size(t.pos,t.galley.size())))), "{expected} at {width}");

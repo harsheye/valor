@@ -145,7 +145,7 @@ pub fn draw_vlc_icon(
                 color,
                 Stroke::NONE,
             ));
-            let txt = if forward { "10" } else { "10" };
+            let txt = "10";
             painter.text(
                 center + Vec2::new(0.0, r * 0.10),
                 egui::Align2::CENTER_CENTER,
@@ -237,7 +237,6 @@ pub fn draw_vlc_icon(
             }
         }
         VlcIcon::Fullscreen | VlcIcon::FullscreenExit => {
-            let out = icon == VlcIcon::Fullscreen;
             let c = r * 0.38;
             let e = r * 0.78;
             let corners = [
@@ -247,13 +246,8 @@ pub fn draw_vlc_icon(
                 (Vec2::new(e, e), Vec2::new(c, e), Vec2::new(e, c)),
             ];
             for (corner, h, v) in corners {
-                if out {
-                    painter.line_segment([center + corner, center + h], stroke);
-                    painter.line_segment([center + corner, center + v], stroke);
-                } else {
-                    painter.line_segment([center + corner, center + h], stroke);
-                    painter.line_segment([center + corner, center + v], stroke);
-                }
+                painter.line_segment([center + corner, center + h], stroke);
+                painter.line_segment([center + corner, center + v], stroke);
             }
         }
         VlcIcon::Subtitles => {

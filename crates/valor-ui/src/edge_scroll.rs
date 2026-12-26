@@ -12,7 +12,7 @@ const PAGES: [(&str, &str); 5] = [
 
 pub(super) fn select(ctx: &Context, state: &mut ShellState, icon: &str) -> ShellAction {
     let devices = icon == "computer";
-    ctx.data_mut(|d| d.insert_temp(Id::new("valor_this_pc_main_view"), devices));
+    ctx.data_mut(|d| d.insert_temp(Id::unique("valor_this_pc_main_view"), devices));
     state.selected_folder = None;
     state.selected_series = None;
     state.selected_series_season = None;
@@ -118,7 +118,7 @@ struct Arrival {
 
 /// A scroll should feel continuous. Keep the incoming page visible as it settles.
 pub(super) fn transition(ui: &Ui, state: &ShellState, fallback: (f32, f32)) -> (f32, f32) {
-    let id = Id::new("edge_arrival");
+    let id = Id::unique("edge_arrival");
     let Some(entry) = ui.ctx().data(|d| d.get_temp::<Arrival>(id)) else {
         return fallback;
     };
@@ -138,7 +138,7 @@ pub(super) fn transition(ui: &Ui, state: &ShellState, fallback: (f32, f32)) -> (
 
 pub(super) fn update(ui: &Ui, rect: Rect, state: &mut ShellState, pc: bool) -> ShellAction {
     let ctx = ui.ctx();
-    let id = Id::new("netflix_edge_pull");
+    let id = Id::unique("netflix_edge_pull");
     let page = match state.selected_nav {
         NavItem::Home => 0,
         NavItem::Library if pc => 3,
@@ -157,7 +157,7 @@ pub(super) fn update(ui: &Ui, rect: Rect, state: &mut ShellState, pc: bool) -> S
     });
     let media_detail = state.selected_nav == NavItem::Library
         && (state.selected_series.is_some()
-            || ctx.data(|d| d.get_temp::<String>(Id::new("library_movie")).is_some()));
+            || ctx.data(|d| d.get_temp::<String>(Id::unique("library_movie")).is_some()));
     if media_detail
         || !inside
         || state.settings_modal_open
@@ -181,7 +181,7 @@ pub(super) fn update(ui: &Ui, rect: Rect, state: &mut ShellState, pc: bool) -> S
         if !state.settings_reduce_motion {
             ctx.data_mut(|d| {
                 d.insert_temp(
-                    Id::new("edge_arrival"),
+                    Id::unique("edge_arrival"),
                     Arrival {
                         start: now,
                         direction: if next > page { 1. } else { -1. },

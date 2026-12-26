@@ -36,16 +36,6 @@ pub enum TooltipPlacement {
     Below,
 }
 
-#[allow(dead_code)]
-fn lerp_color(c1: Color32, c2: Color32, t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let r = (c1.r() as f32 + (c2.r() as f32 - c1.r() as f32) * t).round() as u8;
-    let g = (c1.g() as f32 + (c2.g() as f32 - c1.g() as f32) * t).round() as u8;
-    let b = (c1.b() as f32 + (c2.b() as f32 - c1.b() as f32) * t).round() as u8;
-    let a = (c1.a() as f32 + (c2.a() as f32 - c1.a() as f32) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(r, g, b, a)
-}
-
 pub fn draw_tooltip(
     ui: &mut Ui,
     theme: &ValorTheme,
@@ -119,12 +109,6 @@ pub fn draw_tooltip(
         pill_rect.min.y + theme.tooltip_padding.y,
     );
     ui.painter().galley(text_pos, galley, theme.tooltip_text_color);
-}
-
-#[allow(dead_code)]
-fn draw_tooltip_pill(ui: &mut Ui, target_center_x: f32, target_top_y: f32, text: &str) {
-    let dummy_rect = Rect::from_center_size(Pos2::new(target_center_x, target_top_y), Vec2::ZERO);
-    draw_tooltip(ui, &ValorTheme::default(), dummy_rect, text, TooltipPlacement::Above);
 }
 
 pub struct OverlayButton<'a> {
@@ -267,6 +251,81 @@ impl<'a> OverlayButton<'a> {
     }
 }
 
+pub(crate) const PICTURE_FIT_MODES: [(&str, &str); 5] = [
+    ("fit", "Fit"),
+    ("fill", "Fill"),
+    ("100", "100%"),
+    ("150", "150%"),
+    ("stretch", "Stretch"),
+];
+
+impl PlayerUiState {
+    pub(crate) fn picture_controls_command(&self, snapshot: &PlayerSnapshot, enabled: bool) -> PlayerCommand {
+        PlayerCommand::SetPictureControls {
+            token: snapshot.token,
+            enabled,
+            lighting: self.picture_lighting,
+            shadows: self.picture_shadows,
+            contrast: self.picture_contrast,
+            sharpness: self.picture_sharpness,
+            vibrance: self.picture_vibrance,
+            hue: self.picture_hue,
+            deband: self.picture_deband,
+            hdr_boost: self.picture_hdr_boost,
+        }
+    }
+
+    pub(crate) fn viewing_options_command(&self, snapshot: &PlayerSnapshot) -> PlayerCommand {
+        PlayerCommand::SetViewingOptions {
+            token: snapshot.token,
+            aspect: self.view_aspect.clone(),
+            zoom: self.view_zoom,
+            panscan: self.view_panscan,
+            rotate: self.view_rotate,
+            hflip: self.view_hflip,
+            vflip: self.view_vflip,
+            ab_a: self.view_ab_a,
+            ab_b: self.view_ab_b,
+        }
+    }
+
+    pub(crate) fn tone_mapping_command(&self, snapshot: &PlayerSnapshot) -> PlayerCommand {
+        PlayerCommand::SetHdrToneMapping {
+            token: snapshot.token,
+            enabled: self.hdr_tm_enabled,
+            strength: self.hdr_tm_strength,
+        }
+    }
+
+    pub(crate) fn set_picture_fit(
+        &mut self,
+        mode: &str,
+        snapshot: &PlayerSnapshot,
+        send: &mut dyn FnMut(PlayerCommand),
+    ) {
+        self.picture_fit_mode = mode.to_owned();
+        self.view_panscan = if mode == "fill" { 1.0 } else { 0.0 };
+        self.view_zoom = if mode == "150" { 0.585 } else { 0.0 };
+        send(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: mode != "stretch" });
+    }
+}
+
+fn panel_close_button(ui: &mut Ui) -> bool {
+    let (close_rect, close_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    if close_resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter().rect_filled(close_rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(239, 68, 68, 40));
+    }
+    {
+        let x_col = if close_resp.hovered() { Color32::from_rgb(248, 113, 113) } else { Color32::from_rgb(239, 68, 68) };
+        let xc = close_rect.center();
+        let xr = 4.5;
+        ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y - xr), Pos2::new(xc.x + xr, xc.y + xr)], Stroke::new(1.8, x_col));
+        ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y + xr), Pos2::new(xc.x + xr, xc.y - xr)], Stroke::new(1.8, x_col));
+    }
+    close_resp.clicked()
+}
+
 pub struct EdgeButton;
 
 impl EdgeButton {
@@ -278,48 +337,7 @@ impl EdgeButton {
         pointer_pos: Option<Pos2>,
         overlay_alpha: f32,
     ) -> egui::Response {
-        let rect = Rect::from_min_size(
-            Pos2::new(window_rect.left(), window_rect.center().y - theme.edge_button_size.y * 0.5),
-            theme.edge_button_size,
-        );
-        let resp = ui.interact(rect, ui.scope_id().with("edge_prev_btn"), Sense::click());
-        let near = pointer_pos.is_some_and(|p| {
-            p.x <= window_rect.left() + 80.0
-                && p.y >= rect.top() - 40.0
-                && p.y <= rect.bottom() + 40.0
-        });
-        let direct_hover = resp.hovered();
-        if direct_hover {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        let base_alpha = 0.55 * overlay_alpha;
-        let target_alpha = if direct_hover {
-            1.0 * overlay_alpha
-        } else if near {
-            0.80 * overlay_alpha
-        } else {
-            base_alpha
-        };
-        let alpha = ui.ctx().animate_value_with_time(ui.scope_id().with("chevron_l_alpha"), target_alpha, 0.15);
-
-        if direct_hover {
-            ui.painter().rect_filled(
-                rect,
-                CornerRadius::same(4),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-            );
-        }
-        crate::ui_helpers::paint_proximity_border(ui, rect, theme.accent_amber, pointer_pos, 96.0);
-        if alpha > 0.01 {
-            let tint = Color32::from_white_alpha((255.0 * alpha) as u8);
-            icons.paint_icon(
-                ui,
-                "chevron-left",
-                Rect::from_center_size(rect.center(), Vec2::splat(theme.edge_icon_size)),
-                tint,
-            );
-        }
-        resp
+        Self::show_edge(ui, theme, icons, window_rect, pointer_pos, overlay_alpha, false)
     }
 
     pub fn show_next(
@@ -330,15 +348,31 @@ impl EdgeButton {
         pointer_pos: Option<Pos2>,
         overlay_alpha: f32,
     ) -> egui::Response {
+        Self::show_edge(ui, theme, icons, window_rect, pointer_pos, overlay_alpha, true)
+    }
+
+    fn show_edge(
+        ui: &mut Ui,
+        theme: &ValorTheme,
+        icons: &IconRegistry,
+        window_rect: Rect,
+        pointer_pos: Option<Pos2>,
+        overlay_alpha: f32,
+        next: bool,
+    ) -> egui::Response {
+        let (x, button, animation, icon) = if next {
+            (window_rect.right() - theme.edge_button_size.x, "edge_next_btn", "chevron_r_alpha", "chevron-right")
+        } else {
+            (window_rect.left(), "edge_prev_btn", "chevron_l_alpha", "chevron-left")
+        };
         let rect = Rect::from_min_size(
-            Pos2::new(window_rect.right() - theme.edge_button_size.x, window_rect.center().y - theme.edge_button_size.y * 0.5),
+            Pos2::new(x, window_rect.center().y - theme.edge_button_size.y * 0.5),
             theme.edge_button_size,
         );
-        let resp = ui.interact(rect, ui.scope_id().with("edge_next_btn"), Sense::click());
+        let resp = ui.interact(rect, ui.scope_id().with(button), Sense::click());
         let near = pointer_pos.is_some_and(|p| {
-            p.x >= window_rect.right() - 80.0
-                && p.y >= rect.top() - 40.0
-                && p.y <= rect.bottom() + 40.0
+            let near_edge = if next { p.x >= window_rect.right() - 80.0 } else { p.x <= window_rect.left() + 80.0 };
+            near_edge && p.y >= rect.top() - 40.0 && p.y <= rect.bottom() + 40.0
         });
         let direct_hover = resp.hovered();
         if direct_hover {
@@ -346,13 +380,13 @@ impl EdgeButton {
         }
         let base_alpha = 0.55 * overlay_alpha;
         let target_alpha = if direct_hover {
-            1.0 * overlay_alpha
+            overlay_alpha
         } else if near {
             0.80 * overlay_alpha
         } else {
             base_alpha
         };
-        let alpha = ui.ctx().animate_value_with_time(ui.scope_id().with("chevron_r_alpha"), target_alpha, 0.15);
+        let alpha = ui.ctx().animate_value_with_time(ui.scope_id().with(animation), target_alpha, 0.15);
 
         if direct_hover {
             ui.painter().rect_filled(
@@ -366,7 +400,7 @@ impl EdgeButton {
             let tint = Color32::from_white_alpha((255.0 * alpha) as u8);
             icons.paint_icon(
                 ui,
-                "chevron-right",
+                icon,
                 Rect::from_center_size(rect.center(), Vec2::splat(theme.edge_icon_size)),
                 tint,
             );
@@ -436,6 +470,7 @@ pub struct PlayerUiState {
     pub new_bookmark_category: String,
     pub skipped_segment_ids: std::collections::HashSet<String>,
     pub skip_toast: Option<(String, Instant)>,
+    pub playback_notice: Option<(String, Instant)>,
     pub active_tmdb_rating: Option<f32>,
     pub active_tidb_synced: bool,
     pub no_outro: bool,
@@ -511,8 +546,35 @@ pub struct PlayerUiState {
     pub mini_player: bool,
     pub controller_events: crate::player_controller::PlayerEventTracker,
     pub episode_thumbnails: std::collections::HashMap<String, egui::TextureId>,
+    pub episode_ratings: std::collections::HashMap<String, String>,
     pub(crate) active_path: Option<PathBuf>,
     pub(crate) last_activity: Instant,
+}
+
+/// Return true once the active source has downloaded buffer covering or ahead of the playhead.
+/// Local files and synthetic snapshots without a path always count as ready; network sources
+/// must have at least one buffered RAM, disk, or seekable range before skip prompts/auto-skip run.
+pub(crate) fn has_buffered_playback(snapshot: &PlayerSnapshot) -> bool {
+    // Only gate remote/network sources; local files read straight from disk.
+    let is_network = snapshot
+        .path
+        .as_deref()
+        .is_some_and(valor_player::is_network_source);
+    if !is_network {
+        return true;
+    }
+    let pos = snapshot.position_secs;
+    // Check whether any RAM packet range or cached disk range overlaps or lies ahead of `pos`.
+    let has_range = snapshot
+        .ram_ranges
+        .iter()
+        .chain(snapshot.disk_ranges.iter())
+        .any(|&(start, end)| end > start && start <= pos + 1.0 && end > pos + 0.1);
+    // Fall back to mpv's single contiguous buffered_seek span when range arrays are empty.
+    let has_fallback = snapshot
+        .buffered_seek
+        .is_some_and(|(start, end)| end > start && start <= pos + 1.0 && end > pos + 0.1);
+    has_range || has_fallback
 }
 
 impl PlayerUiState {
@@ -545,8 +607,11 @@ impl PlayerUiState {
         };
         let distance = (bm.start_secs + lead - pos).max(0.0);
         if distance <= 60. && end < duration - 0.5 { self.zip_landing = Some(end); }
+        // Require actual downloaded buffer on network streams before firing an auto-skip,
+        // so opening a new file at 0:00 never aborts the initial fetch to jump into unbuffered data.
         if distance == 0.0 && snapshot.state == PlaybackState::Playing
             && !self.is_seeking && !snapshot.seek_in_progress && self.skip_transition.is_none()
+            && has_buffered_playback(snapshot)
         {
             self.skipped_segment_ids.insert(bm.id.clone());
             self.active_skip_prompt_started = None;
@@ -607,6 +672,7 @@ impl Default for PlayerUiState {
             new_bookmark_category: "custom".to_string(),
             skipped_segment_ids: std::collections::HashSet::new(),
             skip_toast: None,
+            playback_notice: None,
             active_tmdb_rating: None,
             active_tidb_synced: false,
             no_outro: false,
@@ -682,6 +748,7 @@ impl Default for PlayerUiState {
             mini_player: false,
             controller_events: crate::player_controller::PlayerEventTracker::default(),
             episode_thumbnails: std::collections::HashMap::new(),
+            episode_ratings: std::collections::HashMap::new(),
             active_path: None,
             last_activity: Instant::now(),
         }
@@ -703,6 +770,7 @@ pub struct PlayerUiAction {
     pub add_to_queue: bool,
     pub toggle_auto_next: bool,
     pub skips_delta: u32,
+    pub episode_rating_update: Option<(String, Option<String>)>,
     pub sync_to_trakt: bool,
     pub audio_device_changed: Option<String>,
     pub open_cast_picker: bool,
@@ -885,17 +953,29 @@ pub fn fullscreen_layout(ctx: &egui::Context, requested: bool) -> bool {
     })
 }
 
+#[expect(clippy::too_many_arguments, reason = "Keep the artwork entry point compatible with callers of the player UI.")]
 pub fn show_with_artwork<'a>(
     ui: &mut Ui,
     snapshot: &'a PlayerSnapshot,
     tokens: &'a ShellTokens,
-    icons: &IconRegistry,
+    _icons: &IconRegistry,
     video_shape: Option<egui::Shape>,
     state: &'a mut PlayerUiState,
     error: Option<&'a str>,
     command_sender: &'a mut dyn FnMut(PlayerCommand),
     artwork: Option<&'a mut crate::player_controller::EpisodeArtwork<'a>>,
 ) -> PlayerUiAction {
+    // Keep playback feedback visible across rendition URL changes in every skin.
+    let now = Instant::now();
+    state.playback_notice.take_if(|(_, expires)| now >= *expires);
+    if let Some((message, expires)) = &state.playback_notice {
+        ui.ctx().request_repaint_after(*expires - now);
+        egui::Area::new(ui.scope_id().with("playback_notice"))
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 56.0))
+            .interactable(false)
+            .show(ui.ctx(), |ui| player_notice(ui, message, tokens.accent));
+    }
     let requested_skin = state.player_skin.clone();
     let mut controller = crate::player_controller::PlayerController::new(
         snapshot,
@@ -910,6 +990,7 @@ pub fn show_with_artwork<'a>(
     controller.finish()
 }
 
+#[expect(clippy::too_many_arguments, reason = "Preserve the public renderer signature for existing callers.")]
 pub fn show(
     ui: &mut Ui,
     snapshot: &PlayerSnapshot,
@@ -2725,29 +2806,18 @@ pub fn show(
                     });
             });
     }
-    if !ui.input(|i| i.pointer.primary_down()) {
-        if state.active_picture_drag.take().is_some() {
-            if state.picture_dirty {
-                state.picture_dirty = false;
-                state.last_picture_send = Instant::now();
-                command_sender(PlayerCommand::SetPictureControls {
-                    token: snapshot.token,
-                    enabled: state.picture_enabled,
-                    lighting: state.picture_lighting,
-                    shadows: state.picture_shadows,
-                    contrast: state.picture_contrast,
-                    sharpness: state.picture_sharpness,
-                    vibrance: state.picture_vibrance,
-                    hue: state.picture_hue,
-                    deband: state.picture_deband,
-                    hdr_boost: state.picture_hdr_boost,
-                });
-            }
-            if std::mem::take(&mut state.picture_was_playing_before_drag) {
-                command_sender(PlayerCommand::Play {
-                    token: snapshot.token,
-                });
-            }
+    if !ui.input(|i| i.pointer.primary_down())
+        && state.active_picture_drag.take().is_some()
+    {
+        if state.picture_dirty {
+            state.picture_dirty = false;
+            state.last_picture_send = Instant::now();
+            command_sender(state.picture_controls_command(snapshot, state.picture_enabled));
+        }
+        if std::mem::take(&mut state.picture_was_playing_before_drag) {
+            command_sender(PlayerCommand::Play {
+                token: snapshot.token,
+            });
         }
     }
     if let Some(panel) = state.panel {
@@ -3023,18 +3093,7 @@ pub fn show(
                                             state.picture_dirty = false;
                                         }
                                         state.last_picture_send = Instant::now();
-                                        command_sender(PlayerCommand::SetPictureControls {
-                                            token: snapshot.token,
-                                            enabled: state.picture_enabled,
-                                            lighting: state.picture_lighting,
-                                            shadows: state.picture_shadows,
-                                            contrast: state.picture_contrast,
-                                            sharpness: state.picture_sharpness,
-                                            vibrance: state.picture_vibrance,
-                                            hue: state.picture_hue,
-                                            deband: state.picture_deband,
-                                            hdr_boost: state.picture_hdr_boost,
-                                        });
+                                        command_sender(state.picture_controls_command(snapshot, state.picture_enabled));
                                     }
                                 }
                             }
@@ -3217,7 +3276,7 @@ pub fn show(
                                                 .show(ui, |ui| {
                                                     ui.horizontal(|ui| {
                                                         ui.spacing_mut().item_spacing = Vec2::new(4.0, 0.0);
-                                                        for (id, lbl) in [("fit", "Fit"), ("fill", "Fill"), ("100", "100%"), ("150", "150%"), ("stretch", "Stretch")] {
+                                                        for (id, lbl) in PICTURE_FIT_MODES {
                                                             let active = state.picture_fit_mode == id;
                                                             if ui.add(
                                                                 egui::Button::new(RichText::new(lbl).size(11.5).color(if active { cnx_dark_txt } else { Color32::from_gray(225) }))
@@ -3225,15 +3284,7 @@ pub fn show(
                                                                     .corner_radius(CornerRadius::same(6))
                                                                     .min_size(Vec2::new(58.0, 28.0)),
                                                             ).clicked() {
-                                                                state.picture_fit_mode = id.to_string();
-                                                                match id {
-                                                                    "fit" => { state.view_panscan = 0.0; state.view_zoom = 0.0; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true }); }
-                                                                    "fill" => { state.view_panscan = 1.0; state.view_zoom = 0.0; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true }); }
-                                                                    "100" => { state.view_panscan = 0.0; state.view_zoom = 0.0; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true }); }
-                                                                    "150" => { state.view_panscan = 0.0; state.view_zoom = 0.585; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true }); }
-                                                                    "stretch" => { state.view_panscan = 0.0; state.view_zoom = 0.0; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: false }); }
-                                                                    _ => {}
-                                                                }
+                                                                state.set_picture_fit(id, snapshot, command_sender);
                                                                 view_changed = true;
                                                             }
                                                         }
@@ -3444,38 +3495,13 @@ pub fn show(
                                 });
 
                                 if pic_changed {
-                                    command_sender(PlayerCommand::SetPictureControls {
-                                        token: snapshot.token,
-                                        enabled: true,
-                                        lighting: state.picture_lighting,
-                                        shadows: state.picture_shadows,
-                                        contrast: state.picture_contrast,
-                                        sharpness: state.picture_sharpness,
-                                        vibrance: state.picture_vibrance,
-                                        hue: state.picture_hue,
-                                        deband: state.picture_deband,
-                                        hdr_boost: state.picture_hdr_boost,
-                                    });
+                                    command_sender(state.picture_controls_command(snapshot, true));
                                 }
                                 if tm_changed {
-                                    command_sender(PlayerCommand::SetHdrToneMapping {
-                                        token: snapshot.token,
-                                        enabled: state.hdr_tm_enabled,
-                                        strength: state.hdr_tm_strength,
-                                    });
+                                    command_sender(state.tone_mapping_command(snapshot));
                                 }
                                 if view_changed {
-                                    command_sender(PlayerCommand::SetViewingOptions {
-                                        token: snapshot.token,
-                                        aspect: state.view_aspect.clone(),
-                                        zoom: state.view_zoom,
-                                        panscan: state.view_panscan,
-                                        rotate: state.view_rotate,
-                                        hflip: state.view_hflip,
-                                        vflip: state.view_vflip,
-                                        ab_a: state.view_ab_a,
-                                        ab_b: state.view_ab_b,
-                                    });
+                                    command_sender(state.viewing_options_command(snapshot));
                                 }
                             }
                             PlayerPanel::Speed => {
@@ -3553,19 +3579,7 @@ pub fn show(
                                     }).count();
                                     ui.label(RichText::new(format!("Queue ({queue_count})")).size(15.0).strong().color(Color32::WHITE));
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let (close_rect, close_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                                        if close_resp.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            ui.painter().rect_filled(close_rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(239, 68, 68, 40));
-                                        }
-                                        {
-                                            let x_col = if close_resp.hovered() { Color32::from_rgb(248, 113, 113) } else { Color32::from_rgb(239, 68, 68) };
-                                            let xc = close_rect.center();
-                                            let xr = 4.5;
-                                            ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y - xr), Pos2::new(xc.x + xr, xc.y + xr)], Stroke::new(1.8, x_col));
-                                            ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y + xr), Pos2::new(xc.x + xr, xc.y - xr)], Stroke::new(1.8, x_col));
-                                        }
-                                        if close_resp.clicked() {
+                                        if panel_close_button(ui) {
                                             state.panel = None;
                                         }
                                         ui.add_space(8.0);
@@ -3761,19 +3775,7 @@ pub fn show(
                                         }
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        let (close_rect, close_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
-                                        if close_resp.hovered() {
-                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                            ui.painter().rect_filled(close_rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(239, 68, 68, 40));
-                                        }
-                                        {
-                                            let x_col = if close_resp.hovered() { Color32::from_rgb(248, 113, 113) } else { Color32::from_rgb(239, 68, 68) };
-                                            let xc = close_rect.center();
-                                            let xr = 4.5;
-                                            ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y - xr), Pos2::new(xc.x + xr, xc.y + xr)], Stroke::new(1.8, x_col));
-                                            ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y + xr), Pos2::new(xc.x + xr, xc.y - xr)], Stroke::new(1.8, x_col));
-                                        }
-                                        if close_resp.clicked() {
+                                        if panel_close_button(ui) {
                                             state.panel = None;
                                         }
                                         ui.add_space(6.0);

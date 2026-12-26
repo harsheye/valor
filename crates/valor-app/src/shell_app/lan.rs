@@ -288,7 +288,9 @@ impl Scheduler {
                 let snapshot = pending.lock().unwrap().take();
                 let Some(snapshot) = snapshot else { continue };
                 if let Ok(json) = serde_json::to_string(&snapshot) {
-                    let _ = db.set_kv("cached_remote_items", &json);
+                    if let Err(error) = db.set_kv("cached_remote_items", &json) {
+                        tracing::warn!(%error, "Could not persist lan data");
+                    }
                 }
             }
         });
@@ -570,7 +572,7 @@ impl ValorShellApp {
                 self.state.server_status = Some(format!("{}: {err}",server.name));
                 self.state.set_server_connected(&id, false);
                 self.state.bump_data_revision();
-                let _ = self.state.settings.save();
+                self.state.persist_settings();
                 return None;
             }
             if server.kind == "valor" && peer.failures == 1 {
@@ -587,7 +589,7 @@ impl ValorShellApp {
         server.last_seen_at = chrono::Utc::now().timestamp();
         if self.lan.last_persist.elapsed() >= Duration::from_secs(300) {
             self.lan.last_persist = now;
-            let _ = self.state.settings.save();
+            self.state.persist_settings();
         }
         if !self.state.network_syncing_all && self.lan.peers.values().all(|p| p.failures == 0) {
             self.state.server_status = Some("Connected!".into());

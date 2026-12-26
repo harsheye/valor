@@ -37,7 +37,7 @@ pub fn controls(ui: &mut Ui, eq: &mut MusicEq, t: &ShellTokens) -> bool {
             vec2(step, 26.),
         );
         if ui
-            .interact(slot, ui.id().with(("eq_preset", i)), Sense::click())
+            .interact(slot, ui.scope_id().with(("eq_preset", i)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .clicked()
         {
@@ -91,7 +91,7 @@ pub fn controls(ui: &mut Ui, eq: &mut MusicEq, t: &ShellTokens) -> bool {
         let response = ui
             .interact(
                 slot,
-                ui.id().with(("music_band", i)),
+                ui.scope_id().with(("music_band", i)),
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -178,7 +178,7 @@ pub fn controls(ui: &mut Ui, eq: &mut MusicEq, t: &ShellTokens) -> bool {
     let resp = ui
         .interact(
             rail.expand2(vec2(6., 0.)),
-            ui.id().with("music_boost"),
+            ui.scope_id().with("music_boost"),
             Sense::click_and_drag(),
         )
         .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
@@ -219,7 +219,7 @@ pub fn controls(ui: &mut Ui, eq: &mut MusicEq, t: &ShellTokens) -> bool {
         t.text_primary,
     );
     if ui
-        .interact(reset, ui.id().with("eq_reset"), Sense::click())
+        .interact(reset, ui.scope_id().with("eq_reset"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
     {

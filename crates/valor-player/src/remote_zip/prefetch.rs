@@ -47,6 +47,8 @@ pub(super) struct Prefetch {
     pub retired: std::sync::atomic::AtomicBool,
     pub landing: Mutex<Option<u64>>,
     pub window: Mutex<Option<Window>>,
+    pub streaming: std::sync::atomic::AtomicBool,
+    pub anchor: Mutex<Option<(f64, u64)>>,
     pub offsets: Mutex<Vec<u64>>,
     pub pending: Mutex<BTreeMap<u64, (Page, Arc<Request>)>>,
     state: Mutex<State>,
@@ -74,21 +76,88 @@ pub(super) struct Next {
 
 #[derive(Default)]
 pub(super) struct State {
+    // Page offsets currently being fetched by background workers.
     running: Vec<u64>,
+    // Current concurrency target; starts at 1 and only grows when throughput improves.
     workers: usize,
+    // Timestamp of the last throughput measurement sample.
     sample: Option<Instant>,
+    // Cumulative byte counter at the last sample (used to compute interval throughput).
+    last_bytes: u64,
+    // Throughput (bytes/sec) achieved before the most recent connection step.
+    prev_bps: u64,
+    // Consecutive intervals that did not beat the previous baseline by at least 15%.
+    stagnant: u8,
+    // Cooldown window after hitting flat or declining speed so slow origins aren't flooded.
+    probe_cooldown_until: Option<Instant>,
+    // Per-page retry backoff timestamps after transient range errors.
     retry: BTreeMap<u64, Instant>,
+    // Last quantized playhead focus offset used to detect seeks.
     last_focus: Option<u64>,
+    // Last time disk cache offsets were published for the timeline UI.
     published: Option<Instant>,
 }
 
 impl State {
-    fn adjust(&mut self, now: Instant) {
+    // Wait at least 2 seconds between adjustments so TCP slow-start and TLS handshakes settle.
+    const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+    // Pause probing for 10 seconds once extra connections stop improving speed.
+    const PROBE_COOLDOWN: Duration = Duration::from_secs(10);
+
+    fn adjust(&mut self, now: Instant, total_bytes: u64) {
+        // Always start with a single connection so initial loadup never fights itself on slow links.
         self.workers = self.workers.max(1);
-        if now.duration_since(*self.sample.get_or_insert(now)) >= Duration::from_secs(1) {
+        let Some(prev_at) = self.sample else {
             self.sample = Some(now);
-            // Ramp with outstanding work, independent of measured throughput.
-            self.workers = (self.workers * 2).min(CONNECTIONS - 1);
+            self.last_bytes = total_bytes;
+            return;
+        };
+        let elapsed = now.duration_since(prev_at);
+        if elapsed < Self::SAMPLE_INTERVAL {
+            return;
+        }
+        // Compute measured upstream bytes/sec across the completed sampling window.
+        let delta_bytes = total_bytes.saturating_sub(self.last_bytes);
+        let bps = (delta_bytes as f64 / elapsed.as_secs_f64().max(0.1)) as u64;
+        self.sample = Some(now);
+        self.last_bytes = total_bytes;
+
+        // If no data arrived during this window, do not pile more connections onto a stalled link.
+        if bps == 0 {
+            self.workers = self.workers.saturating_sub(1).max(1);
+            self.probe_cooldown_until = Some(now + Self::PROBE_COOLDOWN);
+            return;
+        }
+        // Respect any active cooldown before probing another connection.
+        if self.probe_cooldown_until.is_some_and(|until| now < until) {
+            return;
+        }
+        // Record the 1-connection baseline first, then carefully step up by +1 (not x2).
+        if self.prev_bps == 0 {
+            self.prev_bps = bps;
+            if self.workers == 1 {
+                self.workers = 2;
+            }
+            return;
+        }
+        // Grow by +1 only when measured throughput actually improved by >= 15%.
+        if bps >= self.prev_bps.saturating_mul(115) / 100 {
+            self.prev_bps = bps;
+            self.stagnant = 0;
+            self.workers = (self.workers + 1).min(4).min(CONNECTIONS - 1);
+        // Step back down by -1 when adding a connection hurt speed by > 10% (contention/throttling).
+        } else if bps.saturating_mul(110) / 100 < self.prev_bps {
+            self.prev_bps = bps;
+            self.stagnant = self.stagnant.saturating_add(1);
+            self.workers = self.workers.saturating_sub(1).max(1);
+            self.probe_cooldown_until = Some(now + Self::PROBE_COOLDOWN);
+        // Keep current concurrency when speed is flat, and pause probing after two flat windows.
+        } else {
+            self.stagnant = self.stagnant.saturating_add(1);
+            if self.stagnant >= 2 {
+                self.stagnant = 0;
+                self.probe_cooldown_until = Some(now + Self::PROBE_COOLDOWN);
+            }
         }
     }
 
@@ -103,6 +172,12 @@ impl State {
         cancel_all: bool,
     ) {
         epoch.fetch_add(1, Ordering::AcqRel);
+        // The old throughput sample describes a different read window.
+        self.workers = 1;
+        self.sample = None;
+        self.prev_bps = 0;
+        self.stagnant = 0;
+        self.probe_cooldown_until = None;
         self.running.clear();
         self.retry.clear();
         self.last_focus = None;
@@ -120,15 +195,44 @@ impl State {
 // The first two connections always hold highest priority on the earliest
 // missing pages near the playhead. Additional readers stripe every 60 seconds
 // beyond the active window so completed stripes release workers to later gaps.
+#[cfg(test)]
 fn targets(
     start: u64,
     end: u64,
     stride: u64,
     count: usize,
     running: &[u64],
+    cached: impl FnMut(u64) -> bool,
+) -> Vec<u64> {
+    targets_with_mode(start, end, stride, count, running, false, cached)
+}
+
+/// Select the next pages to fetch. When `sequential_only` is true (startup,
+/// right after a random skip, or whenever the playhead cushion is thin), every
+/// slot fills the earliest missing pages contiguously instead of jumping ahead
+/// into 60-second stripes that starve the playhead and leave fragmented dots.
+fn targets_with_mode(
+    start: u64,
+    end: u64,
+    stride: u64,
+    count: usize,
+    running: &[u64],
+    sequential_only: bool,
     mut cached: impl FnMut(u64) -> bool,
 ) -> Vec<u64> {
     let mut result = Vec::new();
+    // Strictly sequential mode: fill consecutive missing pages straight from `start`
+    // so playback right after a skip/seek recovers without a buffering spinner.
+    if sequential_only {
+        let mut page = start;
+        while result.len() < count && page < end {
+            if !running.contains(&page) && !result.contains(&page) && !cached(page) {
+                result.push(page);
+            }
+            page = page.saturating_add(PAGE);
+        }
+        return result;
+    }
     // Priority 1 & 2: fill the earliest two missing pages closest to playback.
     let mut priority_running = 0usize;
     let mut page = start;
@@ -148,6 +252,18 @@ fn targets(
             break;
         }
         page = page.saturating_add(PAGE);
+    }
+    // When only 1-2 connections are active (initial loadup or slow link), fetch strictly
+    // sequentially from `start` so the buffer grows contiguously instead of leaving sparse dots.
+    if count <= 2 && running.len() < 2 {
+        let mut page = start;
+        while result.len() < count && page < end {
+            if !running.contains(&page) && !result.contains(&page) && !cached(page) {
+                result.push(page);
+            }
+            page = page.saturating_add(PAGE);
+        }
+        return result;
     }
     let mut stripe = start;
     while stripe < end && result.len() < count {
@@ -179,6 +295,8 @@ fn targets(
 
 impl Media {
     pub(super) fn cancel_reads(&self) {
+        self.prefetch.streaming.store(false, Ordering::Relaxed);
+        *self.prefetch.anchor.lock() = None;
         self.prefetch
             .state
             .lock()
@@ -187,6 +305,7 @@ impl Media {
 
     pub(super) fn retire(&self) {
         self.prefetch.retired.store(true, Ordering::Release);
+        self.prefetch.streaming.store(false, Ordering::Relaxed);
         self.prefetch
             .state
             .lock()
@@ -198,10 +317,15 @@ impl Media {
     }
 
     pub(super) fn disk_focus(&self) -> u64 {
-        self.prefetch.window.lock().map_or_else(
-            || self.active_pos.load(std::sync::atomic::Ordering::Relaxed),
-            |w| w.focus,
-        )
+        let active = self.active_pos.load(Ordering::Relaxed);
+        let streaming = self.prefetch.streaming.load(Ordering::Relaxed);
+        self.prefetch.window.lock().map_or(active, |w| {
+            if streaming {
+                w.focus.min(active)
+            } else {
+                w.focus
+            }
+        })
     }
 
     // Only yield the downloader when the active forward window is full.
@@ -213,11 +337,17 @@ impl Media {
         if window.updated.elapsed() > Duration::from_secs(2) {
             return false;
         }
+        if self.meter.cooldown(now).is_some() { return false; }
         let mut state = self.prefetch.state.lock();
-        window.focus = window.focus / PAGE * PAGE;
+        let focus = if self.prefetch.streaming.load(Ordering::Relaxed) {
+            window.focus.min(self.active_pos.load(Ordering::Relaxed))
+        } else {
+            window.focus
+        };
+        window.focus = focus / PAGE * PAGE;
         if state
             .last_focus
-            .is_some_and(|last| last.abs_diff(window.focus) > 2 * PAGE)
+            .is_some_and(|last| last.abs_diff(window.focus) > 4 * PAGE)
         {
             state.reset(&self.prefetch.epoch, &self.prefetch.pending, false);
         }
@@ -237,7 +367,10 @@ impl Media {
             *self.prefetch.offsets.lock() = disk.offsets();
             state.published = Some(now);
         }
-        let end = window.end(disk.forward_bytes(), self.e.size);
+        // Keep forward prefetch within ~180s (min 32 MiB) inside the disk budget
+        // so aggressive lookahead does not churn the cache and evict pages at playback.
+        let horizon = ((180.0 * window.rate) as u64).max(32 << 20);
+        let end = window.end(disk.forward_bytes().min(horizon), self.e.size);
         // A disk eviction can leave a valid RAM page. Skip it until it
         // leaves RAM too, otherwise each tick would submit the same hit.
         let ram = self
@@ -251,33 +384,39 @@ impl Media {
             first += PAGE;
         }
         if first >= end {
+            // Forward window is full: reset concurrency and throughput baseline for the next demand.
             state.workers = 1;
             state.sample = None;
+            state.last_bytes = 0;
+            state.prev_bps = 0;
+            state.stagnant = 0;
+            state.probe_cooldown_until = None;
             return state.running.is_empty();
         }
-        let contiguous_ahead = first.saturating_sub(window.focus);
-        let min_cushion = (2 * PAGE).min(end.saturating_sub(window.focus));
-        // Keep a minimal playhead cushion, then ramp workers quickly so the
-        // disk cache continues filling well ahead of playback.
-        if contiguous_ahead < min_cushion && window.until_skip.is_none() {
-            state.workers = state.workers.max(4).min(CONNECTIONS - 1);
-            state.sample = None;
-        } else {
-            state.adjust(now);
-        }
+        // Start with 1 connection and adapt strictly from measured upstream throughput,
+        // rather than immediately jumping to 4+ competing requests at initial loadup.
+        state.adjust(now, self.meter.stats().bytes);
         let count = state.workers.saturating_sub(state.running.len());
         if count == 0 {
             return false;
         }
         let pending = self.prefetch.pending.lock();
-        // Keep a reader close to playback even when another request in
-        // this two-minute region is slow.
-        let jobs = targets(first, end, window.stride(), count, &state.running, |p| {
-            disk.contains(p)
-                || ram.contains(&p)
-                || pending.contains_key(&p)
-                || state.retry.contains_key(&p)
-        });
+        // Always fill contiguously from `first` so parallel workers extend the
+        // playable buffer instead of scattering 60s ticks that force cache churn.
+        let jobs = targets_with_mode(
+            first,
+            end,
+            window.stride(),
+            count,
+            &state.running,
+            true,
+            |p| {
+                disk.contains(p)
+                    || ram.contains(&p)
+                    || pending.contains_key(&p)
+                    || state.retry.contains_key(&p)
+            },
+        );
         drop(pending);
         drop(guard);
         let epoch = self.epoch();
@@ -290,7 +429,7 @@ impl Media {
                     return;
                 }
                 state.running.retain(|&p| p != base);
-                if matches!(result, Err(super::RANGE)) {
+                if result.is_err() {
                     state.failed(base, Instant::now());
                 }
             }) {
@@ -380,7 +519,8 @@ impl Next {
             return;
         }
         let now = Instant::now();
-        self.state.adjust(now);
+        // Gate next-episode prewarm concurrency on measured throughput as well.
+        self.state.adjust(now, media.meter.stats().bytes);
         let count = available.min(self.state.workers.saturating_sub(self.running.len()));
         if count == 0 {
             return;
@@ -435,7 +575,7 @@ impl Next {
                 let Some(next) = slot.as_mut().filter(|n| n.matches(&media)) else {
                     return;
                 };
-                if matches!(result, Err(super::RANGE)) {
+                if result.is_err() {
                     next.state.failed(base, Instant::now());
                 }
                 next.running.retain(|&p| p != base);
@@ -465,18 +605,27 @@ mod tests {
     }
 
     #[test]
-    fn readers_ramp_and_back_off_only_the_failed_page() {
+    fn readers_ramp_conservatively_on_throughput_and_back_off_when_stalled() {
         let mut state = State::default();
         let start = Instant::now();
-        for (i, expected) in [1, 2, 4, 8, 15, 15].into_iter().enumerate() {
-            state.adjust(start + Duration::from_secs(i as u64));
-            assert_eq!(state.workers, expected);
-        }
-        let now = start + Duration::from_secs(6);
-        state.adjust(now);
-        assert_eq!(state.workers, 15);
+        // Initial loadup must stay at a single connection until a baseline is measured.
+        state.adjust(start, 0);
+        assert_eq!(state.workers, 1);
+        // After 2s with 1 MB/s (~8 Mbps), record baseline and cautiously probe a 2nd connection.
+        state.adjust(start + Duration::from_secs(2), 2_000_000);
+        assert_eq!(state.workers, 2);
+        // If the 2nd connection yields >= 15% more throughput, step up by +1 (to 3, not x2).
+        state.adjust(start + Duration::from_secs(4), 4_800_000);
+        assert_eq!(state.workers, 3);
+        // If throughput drops > 10% (contention on a throttled origin), step back down by -1.
+        state.adjust(start + Duration::from_secs(6), 6_400_000);
+        assert_eq!(state.workers, 2);
+        // During cooldown, do not spawn extra connections even if bytes keep arriving.
+        state.adjust(start + Duration::from_secs(8), 10_000_000);
+        assert_eq!(state.workers, 2);
+        // Failed page backoff must still target only the failing page.
+        let now = start + Duration::from_secs(8);
         state.failed(PAGE, now);
-        assert_eq!(state.workers, 15);
         assert!(state.retry[&PAGE] > now);
         assert!(!state.retry.contains_key(&0));
     }
@@ -493,6 +642,22 @@ mod tests {
             (4 * PAGE..9 * PAGE).contains(&p)
         });
         assert_eq!(jobs, vec![PAGE, 9 * PAGE, 12 * PAGE]);
+    }
+
+    #[test]
+    fn sequential_cushion_blocks_distant_striping_after_skip() {
+        // Right after a random skip (thin buffer ahead), even with 5 workers available,
+        // every slot must fill consecutive pages from `start` instead of jumping 60s ahead.
+        let jobs = targets_with_mode(4 * PAGE, 32 * PAGE, 4 * PAGE, 5, &[], true, |_| false);
+        assert_eq!(jobs, vec![4 * PAGE, 5 * PAGE, 6 * PAGE, 7 * PAGE, 8 * PAGE]);
+    }
+
+    #[test]
+    fn sequential_low_concurrency_avoids_sparse_striping() {
+        // With 2 active slots on initial loadup/slow link, pick consecutive pages [0, PAGE]
+        // instead of jumping ahead to a 60s stripe and leaving gaps on the seekbar.
+        let jobs = targets(0, 12 * PAGE, 4 * PAGE, 2, &[], |_| false);
+        assert_eq!(jobs, vec![0, PAGE]);
     }
 
     #[test]

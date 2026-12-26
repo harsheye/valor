@@ -278,11 +278,14 @@ fn serve_file_range(stream: &mut TcpStream, path: &Path, head_only: bool, range_
 }
 
 pub(crate) fn parse_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
+    let (start, end) = hdr.strip_prefix("bytes=")?.trim().split_once('-')?;
+    resolve_byte_range(start, end, total)
+}
+
+pub(crate) fn resolve_byte_range(s_str: &str, e_str: &str, total: u64) -> Option<(u64, u64)> {
     if total == 0 {
         return None;
     }
-    let spec = hdr.strip_prefix("bytes=")?.trim();
-    let (s_str, e_str) = spec.split_once('-')?;
     if s_str.is_empty() {
         let suffix: u64 = e_str.parse().ok()?;
         let start = total.saturating_sub(suffix);
@@ -301,12 +304,21 @@ pub(crate) fn parse_range(hdr: &str, total: u64) -> Option<(u64, u64)> {
     }
 }
 
+fn subtitle_body(raw: String, target_fmt: &str) -> String {
+    if target_fmt == "srt" || raw.trim_start().starts_with("WEBVTT") {
+        raw
+    } else {
+        srt_to_webvtt(&raw)
+    }
+}
+
 fn load_subtitle_payload(spec: &SubtitleServeSpec, target_fmt: &str) -> Option<String> {
     // Cache embedded extraction: previously EVERY /subtitle hit spawned
     // ffmpeg and re-extracted the whole track. Key = path + track + fmt.
     match spec {
         SubtitleServeSpec::Embedded { media_path, track_idx } => {
-            static SUB_CACHE: OnceLock<parking_lot::Mutex<HashMap<(PathBuf, usize, bool), Arc<String>>>> =
+            type SubtitleCache = HashMap<(PathBuf, usize, bool), Arc<String>>;
+            static SUB_CACHE: OnceLock<parking_lot::Mutex<SubtitleCache>> =
                 OnceLock::new();
             let want_srt = target_fmt == "srt";
             let key = (media_path.clone(), *track_idx, want_srt);
@@ -315,13 +327,7 @@ fn load_subtitle_payload(spec: &SubtitleServeSpec, target_fmt: &str) -> Option<S
                 return Some((**hit).clone());
             }
             let raw = extract_embedded_srt(media_path, *track_idx)?;
-            let body = if target_fmt == "srt" {
-                raw.clone()
-            } else if raw.trim_start().starts_with("WEBVTT") {
-                raw.clone()
-            } else {
-                srt_to_webvtt(&raw)
-            };
+            let body = subtitle_body(raw, target_fmt);
             let mut guard = cache.lock();
             if guard.len() > 16 {
                 guard.clear();
@@ -331,13 +337,7 @@ fn load_subtitle_payload(spec: &SubtitleServeSpec, target_fmt: &str) -> Option<S
         }
         SubtitleServeSpec::External(p) => {
             let raw = fs::read_to_string(p).ok()?;
-            if target_fmt == "srt" {
-                Some(raw)
-            } else if raw.trim_start().starts_with("WEBVTT") {
-                Some(raw)
-            } else {
-                Some(srt_to_webvtt(&raw))
-            }
+            Some(subtitle_body(raw, target_fmt))
         }
     }
 }
@@ -429,9 +429,16 @@ mod tests {
     #[test]
     fn parses_http_ranges_and_converts_srt() {
         assert_eq!(parse_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(parse_range("bytes=0-99,110-129", 1000), None);
+        assert_eq!(parse_range("bytes=0-99", 0), None);
+        assert_eq!(parse_range("bytes=200-100", 1000), None);
+        assert_eq!(parse_range("bytes=10-99", 50), Some((10, 49)));
         assert_eq!(parse_range("bytes=500-", 1000), Some((500, 999)));
         assert_eq!(parse_range("bytes=-100", 1000), Some((900, 999)));
-        let vtt = srt_to_webvtt("1\n00:00:01,500 --> 00:00:03,000\nHello\n");
+        let srt = "1\n00:00:01,500 --> 00:00:03,000\nHello\n";
+        assert_eq!(subtitle_body(srt.into(), "srt"), srt);
+        let vtt = subtitle_body(srt.into(), "vtt");
+        assert_eq!(subtitle_body(vtt.clone(), "vtt"), vtt);
         assert!(vtt.starts_with("WEBVTT"));
         assert!(vtt.contains("00:00:01.500 --> 00:00:03.000"));
     }

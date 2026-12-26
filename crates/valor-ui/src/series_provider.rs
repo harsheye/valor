@@ -313,53 +313,13 @@ pub fn build_series_data(
             });
         }
 
-        append_unavailable_tmdb_episodes(&mut by_season, tmdb);
-
-        let seasons: Vec<SeasonInfo> = by_season
-            .into_iter()
-            .map(|(season_number, mut episodes)| {
-                episodes.sort_by(|a, b| {
-                    a.number
-                        .cmp(&b.number)
-                        .then_with(|| b.is_current.cmp(&a.is_current))
-                        .then_with(|| a.title.cmp(&b.title))
-                });
-                episodes.dedup_by(|a, b| a.number == b.number);
-                SeasonInfo {
-                    season_number,
-                    title: format!("Season {season_number}"),
-                    episodes,
-                }
-            })
-            .collect();
-
-        if seasons.is_empty() {
-            return None;
-        }
-        let (cur_ep_title, cur_ep_desc) = seasons
-            .iter()
-            .flat_map(|s| s.episodes.iter())
-            .find(|e| e.is_current)
-            .map(|e| (e.title.clone(), e.description.clone()))
-            .unwrap_or_else(|| (cur_remote.title.clone(), String::new()));
-
-        let next_episode = compute_next_episode(&seasons, cur_season, cur_ep_num, &cur_remote.stream_url);
-        let series_title = tmdb
-            .map(|t| t.name.clone())
-            .filter(|n| !n.trim().is_empty())
-            .unwrap_or_else(|| series_name.to_string());
-
-        return Some(SeriesData {
-            series_title,
+        return finish_series(by_season, tmdb, series_name, &cur_remote.title, &cur_remote.stream_url, SeriesData {
             current_season: cur_season,
             current_episode_number: cur_ep_num,
-            current_episode_title: cur_ep_title,
-            current_episode_description: cur_ep_desc,
-            seasons,
-            next_episode,
             intro_marker,
             credits_start,
             source,
+            ..Default::default()
         });
     }
 
@@ -374,10 +334,6 @@ pub fn build_series_data(
         .filter(|s| !s.is_empty())?;
 
     let tmdb = lookup_tmdb(tmdb_cache, series_id);
-    let series_title = tmdb
-        .map(|t| t.name.clone())
-        .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| series_id.to_string());
     let cur_season = cur_local.season_number.unwrap_or(1);
     let cur_ep_num = cur_local.episode_number.unwrap_or(1);
 
@@ -428,6 +384,24 @@ pub fn build_series_data(
         });
     }
 
+    finish_series(by_season, tmdb, series_id, &cur_local.title, &cur_local.file_path, SeriesData {
+        current_season: cur_season,
+        current_episode_number: cur_ep_num,
+        intro_marker,
+        credits_start,
+        source: SeriesSource::Local,
+        ..Default::default()
+    })
+}
+
+fn finish_series(
+    mut by_season: BTreeMap<u32, Vec<EpisodeInfo>>,
+    tmdb: Option<&TmdbSeriesInfo>,
+    series_name: &str,
+    fallback_title: &str,
+    current_id: &str,
+    mut data: SeriesData,
+) -> Option<SeriesData> {
     append_unavailable_tmdb_episodes(&mut by_season, tmdb);
 
     let seasons: Vec<SeasonInfo> = by_season
@@ -452,25 +426,31 @@ pub fn build_series_data(
         return None;
     }
 
-    let (cur_ep_title, cur_ep_desc) = seasons
-        .iter()
-        .flat_map(|s| s.episodes.iter())
-        .find(|e| e.is_current)
-        .map(|e| (e.title.clone(), e.description.clone()))
-        .unwrap_or_else(|| (cur_local.title.clone(), String::new()));
+    data.series_title = tmdb.map(|t| t.name.as_str())
+        .filter(|name| !name.trim().is_empty()).unwrap_or(series_name).to_owned();
+    if let Some(current) = seasons.iter().flat_map(|s| &s.episodes).find(|ep| ep.is_current) {
+        data.current_episode_title.clone_from(&current.title);
+        data.current_episode_description.clone_from(&current.description);
+    } else {
+        data.current_episode_title = fallback_title.to_owned();
+    }
+    data.next_episode = compute_next_episode(&seasons, data.current_season, data.current_episode_number, current_id);
+    data.seasons = seasons;
+    Some(data)
+}
 
-    let next_episode = compute_next_episode(&seasons, cur_season, cur_ep_num, &cur_local.file_path);
-
-    Some(SeriesData {
-        series_title,
-        current_season: cur_season,
-        current_episode_number: cur_ep_num,
-        current_episode_title: cur_ep_title,
-        current_episode_description: cur_ep_desc,
-        seasons,
-        next_episode,
-        intro_marker,
-        credits_start,
-        source: SeriesSource::Local,
-    })
+#[test]
+fn current_copy_wins_and_metadata_only_episodes_are_skipped() {
+    let mut tmdb = TmdbSeriesInfo::default();
+    tmdb.episode_details.insert((1, 2), Default::default());
+    let episode = |number, title: &str, is_current| EpisodeInfo {
+        number, title: title.into(), is_current, is_available: true, ..Default::default()
+    };
+    let episodes = vec![episode(3, "Next", false), episode(1, "Alternate", false), episode(1, "Playing", true)];
+    let result = finish_series(BTreeMap::from([(1, episodes)]), Some(&tmdb), "Series", "Fallback", "",
+        SeriesData { current_season: 1, current_episode_number: 1, ..Default::default() }).unwrap();
+    assert_eq!(result.current_episode_title, "Playing");
+    assert_eq!(result.seasons[0].episodes.len(), 3);
+    assert!(!result.seasons[0].episodes[1].is_available);
+    assert_eq!(result.next_episode.unwrap().number, 3);
 }

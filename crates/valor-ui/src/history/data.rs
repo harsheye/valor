@@ -230,52 +230,7 @@ pub fn elide_left(
     color: Color32,
     max_w: f32,
 ) -> Arc<Galley> {
-    let measure = |s: &str| -> Arc<Galley> {
-        let mut job = egui::text::LayoutJob::single_section(
-            s.to_owned(),
-            egui::text::TextFormat {
-                font_id: font.clone(),
-                color,
-                ..Default::default()
-            },
-        );
-        job.wrap.max_width = f32::INFINITY;
-        job.wrap.max_rows = 1;
-        ctx.fonts_mut(|f| f.layout_job(job))
-    };
-
-    let full = measure(text);
-    if full.size().x <= max_w || max_w <= 8.0 {
-        return full;
-    }
-
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    if chars.is_empty() {
-        return full;
-    }
-
-    let mut lo = 1usize;
-    let mut hi = chars.len();
-    let mut best: Option<Arc<Galley>> = None;
-    while lo < hi {
-        let mid = (lo + hi) / 2;
-        let byte_idx = chars[mid].0;
-        let candidate = format!("…{}", &text[byte_idx..]);
-        let g = measure(&candidate);
-        if g.size().x <= max_w {
-            best = Some(g);
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    if let Some(g) = best {
-        g
-    } else if let Some((last_idx, _)) = chars.last() {
-        measure(&format!("…{}", &text[*last_idx..]))
-    } else {
-        measure("…")
-    }
+    elide(ctx, text, font, color, max_w, ElideSide::Left)
 }
 
 pub fn elide_right(
@@ -284,6 +239,19 @@ pub fn elide_right(
     font: FontId,
     color: Color32,
     max_w: f32,
+) -> Arc<Galley> {
+    elide(ctx, text, font, color, max_w, ElideSide::Right)
+}
+
+enum ElideSide { Left, Right }
+
+fn elide(
+    ctx: &Context,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_w: f32,
+    side: ElideSide,
 ) -> Arc<Galley> {
     let measure = |s: &str| -> Arc<Galley> {
         let mut job = egui::text::LayoutJob::single_section(
@@ -307,6 +275,31 @@ pub fn elide_right(
     let chars: Vec<(usize, char)> = text.char_indices().collect();
     if chars.is_empty() {
         return full;
+    }
+
+    if matches!(side, ElideSide::Left) {
+        let mut lo = 1usize;
+        let mut hi = chars.len();
+        let mut best: Option<Arc<Galley>> = None;
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let byte_idx = chars[mid].0;
+            let candidate = format!("…{}", &text[byte_idx..]);
+            let g = measure(&candidate);
+            if g.size().x <= max_w {
+                best = Some(g);
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        return if let Some(g) = best {
+            g
+        } else if let Some((last_idx, _)) = chars.last() {
+            measure(&format!("…{}", &text[*last_idx..]))
+        } else {
+            measure("…")
+        };
     }
 
     let mut lo = 1usize;
@@ -563,13 +556,13 @@ pub fn build_history_snapshot(
     if day_stats.contains_key(&cursor) {
         while day_stats.contains_key(&cursor) {
             streak_days = streak_days.saturating_add(1);
-            cursor = cursor - Duration::days(1);
+            cursor -= Duration::days(1);
         }
     } else {
         cursor = today - Duration::days(1);
         while day_stats.contains_key(&cursor) {
             streak_days = streak_days.saturating_add(1);
-            cursor = cursor - Duration::days(1);
+            cursor -= Duration::days(1);
         }
     }
     let streak_recent: Vec<bool> = (0..7u32)
@@ -669,9 +662,9 @@ pub fn build_history_snapshot(
             .filter(|r| *r > 0.0)
             .or_else(|| info.and_then(|i| i.imdb_rating).filter(|r| *r > 0.0));
         let series_key = media
-            .map(|m| series_title_from_item(m))
+            .map(series_title_from_item)
             .filter(|k| !k.trim().is_empty());
-        let info_for_series = details.get(&s.fingerprint).or_else(|| series_key.as_deref().and_then(|k| find_tmdb(k))).or(info);
+        let info_for_series = details.get(&s.fingerprint).or_else(|| series_key.as_deref().and_then(find_tmdb)).or(info);
         let backdrop_path = info_for_series.and_then(|i| i.backdrop_path.clone());
         let poster_path = info_for_series.and_then(|i| i.poster_path.clone());
         let imdb_id = info_for_series.and_then(|i| i.imdb_id.clone());
@@ -729,7 +722,7 @@ pub fn build_history_snapshot(
             duration_secs: duration,
             paused_at_secs: paused,
             progress,
-            file_path: file_path.clone(),
+            file_path,
             parent_folder_str,
             rating,
             marked_done: false,
@@ -741,8 +734,8 @@ pub fn build_history_snapshot(
             episode_number,
             kind: MediaKind::Movie,
             overview,
-            backdrop_path: backdrop_path.clone(),
-            poster_path: poster_path.clone(),
+            backdrop_path,
+            poster_path,
             thumbnail_path: None,
             width,
             height,
@@ -752,7 +745,7 @@ pub fn build_history_snapshot(
             series_key: series_key.clone(),
             last_watched: started_local,
             sessions: Vec::new(),
-            episode_title: episode_title.clone(),
+            episode_title,
         };
         let kind = match media.and_then(|m| m.peer_metadata).map(|m| m.category) {
             Some(valor_core::models::MediaCategory::Series) => MediaKind::Show,
@@ -815,13 +808,13 @@ pub fn build_history_snapshot(
         })
         .collect();
 
-    day_groups.sort_by(|a, b| b.date.cmp(&a.date));
+    day_groups.sort_by_key(|item| std::cmp::Reverse(item.date));
     for group in &mut day_groups {
-        group.items.sort_by(|a, b| b.last_watched.cmp(&a.last_watched));
+        group.items.sort_by_key(|item| std::cmp::Reverse(item.last_watched));
     }
 
     let mut most_watched: Vec<MostWatchedItem> = most_map.into_values().collect();
-    most_watched.sort_by(|a, b| b.watched_secs.cmp(&a.watched_secs));
+    most_watched.sort_by_key(|item| std::cmp::Reverse(item.watched_secs));
     most_watched.truncate(5);
 
     let _ = tokens::ACCENT;
@@ -846,7 +839,7 @@ fn parse_episode_nums(episode: Option<&str>) -> (Option<u32>, Option<u32>) {
     let rest = &upper[pos + 1..];
     let mut season_digits = String::new();
     let mut chars = rest.chars().peekable();
-    while let Some(c) = chars.next() {
+    for c in chars.by_ref() {
         if c.is_ascii_digit() {
             season_digits.push(c);
         } else {
@@ -932,6 +925,7 @@ mod tests {
         let g = elide_left(&ctx, long_path, font, Color32::WHITE, 180.0);
         assert!(g.size().x <= 215.0);
         let rendered: String = g.rows.iter().map(|r| r.text()).collect();
+        assert!(rendered.starts_with('…') && rendered.ends_with("stranger s1 2017"));
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
     }
@@ -945,7 +939,7 @@ mod tests {
         let g = elide_right(&ctx, long_path, font, Color32::WHITE, 210.0);
         assert!(g.size().x <= 215.0);
         let rendered: String = g.rows.iter().map(|r| r.text()).collect();
-        assert!(rendered.ends_with("..."));
+        assert!(rendered.starts_with(r"F:\Presumed") && rendered.ends_with("..."));
         let mut out = ctx.end_pass();
         out.textures_delta.clear();
     }

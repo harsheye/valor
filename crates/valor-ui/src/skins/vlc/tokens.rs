@@ -71,7 +71,6 @@ impl VlcTokens {
         let scale = Self::compute_scale(viewport);
         // Honor the theme accent (VLC Classic theme token = #FF8800), but
         // keep the VLC chrome palette fixed: the skin is VLC, not a tint.
-        let accent = accent;
         Self {
             scale,
             accent,

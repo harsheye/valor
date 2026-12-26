@@ -85,10 +85,12 @@ fn sidecar(path: &Path, ext: &str) -> Option<Lyrics> {
 }
 
 pub(super) fn read(path: &Path, ctx: &egui::Context) -> Info {
-    let mut info = Info::default();
-    info.lyrics = sidecar(path, "lrc")
-        .or_else(|| sidecar(path, "LRC"))
-        .unwrap_or_default();
+    let mut info = Info {
+        lyrics: sidecar(path, "lrc")
+            .or_else(|| sidecar(path, "LRC"))
+            .unwrap_or_default(),
+        ..Default::default()
+    };
     if let Ok(file) = lofty::read_from_path(path) {
         info.duration = file.properties().duration().as_secs_f64();
         if let Some(tag) = file.primary_tag().or_else(|| file.first_tag()) {
@@ -126,8 +128,10 @@ pub(super) fn read(path: &Path, ctx: &egui::Context) -> Info {
 pub(super) struct Cache {
     entries: VecDeque<(String, Info)>,
     waiting: HashSet<String>,
-    worker: Option<(mpsc::SyncSender<Song>, mpsc::Receiver<(String, Info)>)>,
+    worker: Option<MetadataWorker>,
 }
+type MetadataWorker = (mpsc::SyncSender<Song>, mpsc::Receiver<(String, Info)>);
+
 impl Cache {
     pub(super) fn poll(&mut self) {
         if let Some((_, rx)) = &self.worker {

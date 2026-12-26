@@ -6,16 +6,20 @@ enum CardSlot {
     ErrorFooter,
 }
 
+struct CardContent<'a> {
+    glyph: &'static str,
+    name: &'a str,
+    detail: &'a str,
+    status: &'a str,
+    tone: StatusTone,
+    note: Option<&'a str>,
+}
+
 fn card_row(
     ui: &mut Ui,
     t: &ShellTokens,
     key: &str,
-    glyph: &'static str,
-    name: &str,
-    detail: &str,
-    status: &str,
-    tone: StatusTone,
-    note: Option<&str>,
+    CardContent { glyph, name, detail, status, tone, note }: CardContent<'_>,
     mut render_slot: impl FnMut(&mut Ui, CardSlot),
 ) {
     let has_note = note.is_some();
@@ -251,15 +255,10 @@ pub(super) fn servers(
                 ui,
                 t,
                 &srv.id,
-                "desktop",
-                &srv.name,
-                &detail,
-                status,
-                tone,
-                note,
+                CardContent { glyph: "desktop", name: &srv.name, detail: &detail, status, tone, note },
                 |ui, slot| match slot {
                     CardSlot::HeaderActions => {
-                        let id = egui::Id::new("net_server_row_menu");
+                        let id = egui::Id::unique("net_server_row_menu");
                         let (r, clicked) = dots_menu_button(ui, t);
                         if clicked {
                             net_row_menu_toggle(ui, id, &srv.id, r);
@@ -290,7 +289,7 @@ pub(super) fn servers(
                         }
                         if netflix::button_with_state(
                             ui,
-                            ui.id().with(("srv_sync", &srv.id)),
+                            ui.scope_id().with(("srv_sync", &srv.id)),
                             "arrows-clockwise",
                             "Sync",
                             "Syncing",
@@ -436,17 +435,12 @@ pub(super) fn rules(
                 ui,
                 t,
                 &rule.id,
-                glyph,
-                &rule.label,
-                &detail,
-                status,
-                tone,
-                None,
+                CardContent { glyph, name: &rule.label, detail: &detail, status, tone, note: None },
                 |ui, slot| {
                     if slot != CardSlot::HeaderActions {
                         return;
                     }
-                    let id = egui::Id::new("net_share_row_menu");
+                    let id = egui::Id::unique("net_share_row_menu");
                     let (r, clicked) = dots_menu_button(ui, t);
                     if clicked {
                         net_row_menu_toggle(ui, id, &rule.id, r);

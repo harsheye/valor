@@ -10,11 +10,11 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 use parking_lot::RwLock;
-use valor_core::models::{HistoryEntry, MediaItem, PlaybackPosition, WatchSession};
+use valor_core::models::{MediaItem, PlaybackPosition, WatchSession};
 
 use crate::shell::ShellAction;
 use crate::shell_state::ShellState;
-use crate::shell_tokens::{spacing, typography, ShellTokens};
+use crate::shell_tokens::{spacing, ShellTokens};
 use crate::texture_cache::LruTextureCache;
 use crate::view_models::{
     FilterPill, LibraryTab, MovieCardViewModel, SeriesCardViewModel,
@@ -42,7 +42,7 @@ pub(crate) fn still(ui: &Ui, image: Option<&str>) -> Option<PathBuf> {
 pub fn request_still_fetch(ui: &Ui, image: &str) {
     let Some(path) = still_path_for(image) else { return };
     if path.is_file() { return; }
-    let id = egui::Id::new(("still_fetch_req", image));
+    let id = egui::Id::unique(("still_fetch_req", image));
     let age = ui.ctx().data(|d| d.get_temp::<Instant>(id)).map(|t| t.elapsed());
     if age.is_none_or(|t| t.as_secs() > 90) {
         if let Some(tx) = STILL_FETCH.get() {
@@ -138,24 +138,6 @@ pub fn thumbnail_path(fingerprint: &str) -> Option<PathBuf> {
     None
 }
 
-#[allow(dead_code)]
-fn card_frame(tokens: &ShellTokens) -> Frame {
-    Frame::new()
-        .fill(tokens.card_fill)
-        .stroke(Stroke::new(1.0, tokens.divider))
-        .corner_radius(CornerRadius::ZERO)
-        .inner_margin(12.0)
-}
-
-#[allow(dead_code)]
-fn history_card_frame(tokens: &ShellTokens) -> Frame {
-    Frame::new()
-        .fill(tokens.card_fill)
-        .stroke(Stroke::new(1.0, tokens.divider))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(18.0)
-}
-
 fn sample_history_sessions() -> Vec<WatchSession> {
     let now = chrono::Utc::now();
     [
@@ -208,36 +190,6 @@ fn title_color(title: &str, tokens: &ShellTokens) -> Color32 {
     tokens.avatar_palette[hash % tokens.avatar_palette.len()]
 }
 
-#[allow(dead_code)]
-fn avatar(ui: &mut Ui, title: &str, size: f32, tokens: &ShellTokens) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(8), title_color(title, tokens));
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        title_letter(title),
-        egui::FontId::proportional(size * 0.46),
-        tokens.text_primary,
-    );
-}
-
-#[allow(dead_code)]
-fn progress(ui: &mut Ui, value: f32, tokens: &ShellTokens) {
-    let (rect, _) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 3.0), egui::Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(2), tokens.divider);
-    if value > 0.0 {
-        let fill = egui::Rect::from_min_size(
-            rect.min,
-            Vec2::new(rect.width() * value.clamp(0.0, 1.0), rect.height()),
-        );
-        ui.painter()
-            .rect_filled(fill, CornerRadius::same(2), tokens.accent);
-    }
-}
-
 fn format_time(seconds: f64) -> Option<String> {
     if !seconds.is_finite() || seconds < 0.0 {
         return None;
@@ -252,18 +204,6 @@ fn format_time(seconds: f64) -> Option<String> {
     } else {
         format!("{}s", total % 60)
     })
-}
-
-#[allow(dead_code)]
-fn format_hms(seconds: f64) -> String {
-    if !seconds.is_finite() || seconds <= 0.0 {
-        return "--:--".to_string();
-    }
-    let total = seconds.round() as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    format!("{:02}:{:02}:{:02}", h, m, s)
 }
 
 pub(crate) fn truncate_text(ui: &Ui, text: &str, font: FontId, max_width: f32) -> String {
@@ -330,7 +270,7 @@ fn movie_matches(
     let matches_res = match choice.resolution {
         crate::view_models::ResolutionFilter::All => true,
         crate::view_models::ResolutionFilter::Res4K => h >= 2100,
-        crate::view_models::ResolutionFilter::Res1080p => h >= 1000 && h < 2100,
+        crate::view_models::ResolutionFilter::Res1080p => (1000..2100).contains(&h),
         crate::view_models::ResolutionFilter::Res720p => h > 0 && h < 1000,
     };
     let matches_hdr = !choice.hdr_only || movie.is_hdr;
@@ -365,7 +305,7 @@ fn series_matches(
         crate::view_models::ResolutionFilter::Res1080p => {
             series.episodes.iter().any(|e| {
                 let h = e.height.unwrap_or(0);
-                h >= 1000 && h < 2100
+                (1000..2100).contains(&h)
             })
         }
         crate::view_models::ResolutionFilter::Res720p => {
@@ -561,7 +501,7 @@ fn media_menu(
             );
         };
         let max_height = (ui.ctx().content_rect().height() - 40.).max(120.);
-        let mut rows = |ui: &mut Ui| {
+        let rows = |ui: &mut Ui| {
             if let Some(h) = heading {
                 Frame::new()
                     .inner_margin(egui::Margin::symmetric(10, 6))
@@ -610,13 +550,13 @@ fn media_menu(
             if entry(ui, "plus", "Add to Playlist…") {
                 selected = Some(ShellAction::OpenAddToPlaylistModal(file_path.into()));
             }
-            if local {
-                if entry(ui, "cloud", "Share to Network…") {
-                    selected = Some(ShellAction::QuickSharePath {
-                        scope_kind: "item".into(),
-                        target_path: file_path.into(),
-                    });
-                }
+            if local
+                && entry(ui, "cloud", "Share to Network…")
+            {
+                selected = Some(ShellAction::QuickSharePath {
+                    scope_kind: "item".into(),
+                    target_path: file_path.into(),
+                });
             }
             if !fingerprint.is_empty() && entry(ui, "pencil-simple", "Change TMDB ID…") {
                 selected = Some(ShellAction::ChangeTmdb(fingerprint.into()));
@@ -679,7 +619,7 @@ fn dots_menu_fits_and_requests_trash_confirmation() {
     let ctx = egui::Context::default();
     let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 600.));
     let path = std::env::temp_dir().join("Example.mp4");
-    let mut frame = |click: Option<(Pos2, bool)>| {
+    let frame = |click: Option<(Pos2, bool)>| {
         let mut action = ShellAction::None;
         let events = click
             .map(|(pos, pressed)| {
@@ -794,9 +734,23 @@ pub(crate) fn render_unified_media_card(
     if netflix && scope_salt=="lib_movie" && !state.select_mode {
         if let Some(m) = state.library_cache.path_index.get(card.file_path).and_then(|&idx| state.library_cache.active_items.get(idx)) {
             attach_media_context_menu(&response,card.file_path,card.fingerprint,&mut state.selected_media_info,action);
-            if crate::showcase::resume(ui,state,textures,m,m.series_id.as_deref(),card.title,thumb_rect,&response,card.resume_pos_secs.unwrap_or_default(),card.duration_secs,action){
+            if crate::showcase::resume(
+                ui,
+                state,
+                textures,
+                crate::showcase::Entry(
+                    m,
+                    m.series_id.as_deref(),
+                    card.title,
+                    card.resume_pos_secs.unwrap_or_default(),
+                    card.duration_secs,
+                ),
+                thumb_rect,
+                &response,
+                action,
+            ){
                 if state.library_tab == LibraryTab::Movies {
-                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("library_movie"), m.fingerprint.clone()));
+                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("library_movie"), m.fingerprint.clone()));
                 } else { *action=ShellAction::PlayMedia(m.file_path.clone().into()); }
             }
             return;
@@ -807,7 +761,18 @@ pub(crate) fn render_unified_media_card(
             if ui.is_enabled() && !m.is_missing && crate::showcase::candidate(ui, &response) {
                 let mut preview_item = m.clone();
                 preview_item.duration = card.duration_secs;
-                crate::showcase::tile(ui, state, &preview_item, None, card.title, thumb_rect, &response, card.resume_pos_secs.unwrap_or(0.0));
+                crate::showcase::tile(
+                    ui,
+                    state,
+                    crate::showcase::Entry::new(
+                        &preview_item,
+                        None,
+                        card.title,
+                        card.resume_pos_secs.unwrap_or(0.0),
+                    ),
+                    thumb_rect,
+                    &response,
+                );
             }
         }
     }
@@ -844,7 +809,7 @@ pub(crate) fn render_unified_media_card(
         .as_ref()
         .and_then(|p| textures.get_or_request(ui.ctx(), &texture_key, Some(p)));
     if response.clicked() && !state.select_mode {
-        crate::motion::origin(ui.ctx(), thumb_rect, texture.as_deref());
+        crate::motion::origin(ui.ctx(), thumb_rect, texture);
     }
     if let Some(tex) = texture {
         ui.painter().rect_filled(thumb_rect, tile_radius, tokens.content_surface);
@@ -999,7 +964,7 @@ pub(crate) fn render_unified_media_card(
                 state.selected_media.insert(card.id.to_string());
             }
         } else if scope_salt == "lib_movie" && state.library_tab == LibraryTab::Movies {
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("library_movie"),card.fingerprint.to_owned()));
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("library_movie"),card.fingerprint.to_owned()));
         } else {
             *action = ShellAction::PlayMedia(std::path::PathBuf::from(card.file_path));
         }
@@ -1227,8 +1192,7 @@ fn render_favourites_view(
     positions: &HashMap<String, PlaybackPosition>,
     right_pad: f32,
     state: &mut ShellState,
-    tokens: &ShellTokens,
-    textures: &mut LruTextureCache,
+    (tokens, textures): (&ShellTokens, &mut LruTextureCache),
     action: &mut ShellAction,
 ) -> usize {
     let fav_raw: Vec<MediaItem> = active_items
@@ -1274,8 +1238,7 @@ pub(crate) fn render_explorer_table_header(
     id_prefix: &str,
     titles: &[&str],
     widths: &mut [f32],
-    sort_col: &mut usize,
-    sort_asc: &mut bool,
+    (sort_col, sort_asc): (&mut usize, &mut bool),
     total_table_w: f32,
     tokens: &ShellTokens,
 ) {
@@ -1361,6 +1324,58 @@ pub(crate) fn render_explorer_table_header(
         }
         col_x = right_x;
     }
+}
+
+fn library_table_row(ui: &mut Ui, total_table_w: f32, idx: usize, tokens: &ShellTokens) -> (Rect, egui::Response) {
+    let (row_rect, row_resp) = ui.allocate_exact_size(
+        Vec2::new(total_table_w, 30.0),
+        Sense::click(),
+    );
+    let hover = row_resp.hovered();
+    if hover {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        ui.painter()
+            .rect_filled(row_rect, CornerRadius::same(3), tokens.hover_fill);
+    } else if idx % 2 == 1 {
+        ui.painter().rect_filled(
+            row_rect,
+            CornerRadius::same(3),
+            Color32::from_white_alpha(4),
+        );
+    }
+    (row_rect, row_resp)
+}
+
+fn paint_library_cells(
+    ui: &Ui, row_rect: Rect, mut rx: f32, widths: &[f32], cells: &[(&str, Color32)], tokens: &ShellTokens,
+) {
+    for (ci, (val, col)) in cells.iter().enumerate() {
+        let cw = widths[ci];
+        ui.painter().vline(
+            rx,
+            row_rect.y_range(),
+            Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
+        );
+        let txt = truncate_text(
+            ui,
+            val,
+            FontId::proportional(12.0),
+            (cw - 14.0).max(10.0),
+        );
+        ui.painter().text(
+            egui::pos2(rx + 9.0, row_rect.center().y),
+            Align2::LEFT_CENTER,
+            txt,
+            FontId::proportional(12.0),
+            *col,
+        );
+        rx += cw;
+    }
+    ui.painter().hline(
+        row_rect.x_range(),
+        row_rect.bottom(),
+        Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
+    );
 }
 
 fn render_movie_grid(
@@ -1470,8 +1485,7 @@ fn render_movie_grid(
                     "lib_movie_col",
                     &header_titles,
                     &mut state.movie_list_col_widths,
-                    &mut state.list_sort_col,
-                    &mut state.list_sort_asc,
+                    (&mut state.list_sort_col, &mut state.list_sort_asc),
                     total_table_w,
                     tokens,
                 );
@@ -1489,23 +1503,8 @@ fn render_movie_grid(
                             .skip(visible.start)
                             .take(visible.len())
                         {
-                            let (row_rect, row_resp) = ui.allocate_exact_size(
-                                Vec2::new(total_table_w, 30.0),
-                                Sense::click(),
-                            );
+                            let (row_rect, row_resp) = library_table_row(ui, total_table_w, idx, tokens);
                             let hover = row_resp.hovered();
-                            if hover {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                ui.painter()
-                                    .rect_filled(row_rect, CornerRadius::same(3), tokens.hover_fill);
-                            } else if idx % 2 == 1 {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    CornerRadius::same(3),
-                                    Color32::from_white_alpha(4),
-                                );
-                            }
-
                             let mut rx = row_rect.left();
                             let ext = std::path::Path::new(&movie.primary_file_path)
                                 .extension()
@@ -1608,37 +1607,10 @@ fn render_movie_grid(
                                     },
                                 ),
                             ];
-                            for (ci, (val, col)) in cells.iter().enumerate() {
-                                let cw = w[ci + 1];
-                                ui.painter().vline(
-                                    rx,
-                                    row_rect.y_range(),
-                                    Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
-                                );
-                                let txt = truncate_text(
-                                    ui,
-                                    val,
-                                    FontId::proportional(12.0),
-                                    (cw - 14.0).max(10.0),
-                                );
-                                ui.painter().text(
-                                    egui::pos2(rx + 9.0, row_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    txt,
-                                    FontId::proportional(12.0),
-                                    *col,
-                                );
-                                rx += cw;
-                            }
-                            ui.painter().hline(
-                                row_rect.x_range(),
-                                row_rect.bottom(),
-                                Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
-                            );
-
+                            paint_library_cells(ui, row_rect, rx, &w[1..], &cells, tokens);
                             if row_resp.clicked() {
                                 if state.library_tab == LibraryTab::Movies {
-                                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("library_movie"), movie.primary_fingerprint.clone()));
+                                    ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("library_movie"), movie.primary_fingerprint.clone()));
                                 } else {
                                     *action = ShellAction::PlayMedia(movie.primary_file_path.clone().into());
                                 }
@@ -1783,9 +1755,8 @@ fn render_series_grid(
     series: &[SeriesCardViewModel],
     positions: &HashMap<String, PlaybackPosition>,
     right_pad: f32,
-    tokens: &ShellTokens,
     state: &mut ShellState,
-    textures: &mut LruTextureCache,
+    (tokens, textures): (&ShellTokens, &mut LruTextureCache),
     _action: &mut ShellAction,
 ) {
     if series.is_empty() {
@@ -1823,8 +1794,7 @@ fn render_series_grid(
                     "lib_series_col",
                     &header_titles,
                     &mut state.series_list_col_widths,
-                    &mut state.list_sort_col,
-                    &mut state.list_sort_asc,
+                    (&mut state.list_sort_col, &mut state.list_sort_asc),
                     total_table_w,
                     tokens,
                 );
@@ -1842,23 +1812,8 @@ fn render_series_grid(
                             .skip(visible.start)
                             .take(visible.len())
                         {
-                            let (row_rect, row_resp) = ui.allocate_exact_size(
-                                Vec2::new(total_table_w, 30.0),
-                                Sense::click(),
-                            );
+                            let (row_rect, row_resp) = library_table_row(ui, total_table_w, idx, tokens);
                             let hover = row_resp.hovered();
-                            if hover {
-                                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                ui.painter()
-                                    .rect_filled(row_rect, CornerRadius::same(3), tokens.hover_fill);
-                            } else if idx % 2 == 1 {
-                                ui.painter().rect_filled(
-                                    row_rect,
-                                    CornerRadius::same(3),
-                                    Color32::from_white_alpha(4),
-                                );
-                            }
-
                             let mut rx = row_rect.left();
                             let icon_rect = Rect::from_center_size(
                                 egui::pos2(rx + 15.0, row_rect.center().y),
@@ -1917,34 +1872,7 @@ fn render_series_grid(
                                 (&status_str, if unwatched > 0 { tokens.accent } else { tokens.success }),
                                 (&year_str, tokens.text_tertiary),
                             ];
-                            for (ci, (val, col)) in cells.iter().enumerate() {
-                                let cw = w[ci + 1];
-                                ui.painter().vline(
-                                    rx,
-                                    row_rect.y_range(),
-                                    Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
-                                );
-                                let txt = truncate_text(
-                                    ui,
-                                    val,
-                                    FontId::proportional(12.0),
-                                    (cw - 14.0).max(10.0),
-                                );
-                                ui.painter().text(
-                                    egui::pos2(rx + 9.0, row_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    txt,
-                                    FontId::proportional(12.0),
-                                    *col,
-                                );
-                                rx += cw;
-                            }
-                            ui.painter().hline(
-                                row_rect.x_range(),
-                                row_rect.bottom(),
-                                Stroke::new(1.0, tokens.divider.gamma_multiply(0.35)),
-                            );
-
+                            paint_library_cells(ui, row_rect, rx, &w[1..], &cells, tokens);
                             if row_resp.clicked() {
                                 state.selected_series = Some(item.series_key.clone());
                             }
@@ -2022,7 +1950,21 @@ fn render_series_grid(
                             if let Some(ep) = item.next_episode_item.as_ref().or_else(|| item.episodes.first()) {
                                 if state.settings.skin_id.eq_ignore_ascii_case("netflix"){
                                     if !ep.is_missing { attach_media_context_menu(&response,&ep.file_path,&ep.fingerprint,&mut state.selected_media_info,_action); }
-                                    if crate::showcase::resume(ui,state,textures,ep,Some(&item.series_key),&item.title,rect,&response,positions.get(&ep.fingerprint).filter(|p| !p.completed).map_or(0., |p| p.position_secs),ep.duration,_action){
+                                    if crate::showcase::resume(
+                                        ui,
+                                        state,
+                                        textures,
+                                        crate::showcase::Entry(
+                                            ep,
+                                            Some(&item.series_key),
+                                            &item.title,
+                                            positions.get(&ep.fingerprint).filter(|p| !p.completed).map_or(0., |p| p.position_secs),
+                                            ep.duration,
+                                        ),
+                                        rect,
+                                        &response,
+                                        _action,
+                                    ){
                                         state.selected_series=Some(item.series_key.clone());
                                         state.selected_series_season=None;
                                     }
@@ -2167,7 +2109,7 @@ fn render_series_grid(
         });
 }
 
-fn sort_movie_cards(filtered: &mut Vec<MovieCardViewModel>, sort: crate::view_models::SortOption) {
+fn sort_movie_cards(filtered: &mut [MovieCardViewModel], sort: crate::view_models::SortOption) {
     match sort {
         crate::view_models::SortOption::TitleAsc => filtered.sort_by(|a, b| {
             a.display_title
@@ -2278,7 +2220,7 @@ pub fn render_library(
         }
     }
     {
-        let id = egui::Id::new("library_movie");
+        let id = egui::Id::unique("library_movie");
         if let Some(movie) = ui.ctx().data(|d|d.get_temp::<String>(id)).and_then(|fp|active_items.iter().find(|m|m.fingerprint==fp)) {
             if let Some(sc) = series.iter().find(|s| s.episodes.iter().any(|e| e.fingerprint == movie.fingerprint)
                 || movie.series_id.as_deref().is_some_and(|sid| s.series_key == sid.to_lowercase().trim()))
@@ -2401,7 +2343,7 @@ pub fn render_library(
 
                 if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
                     ui,
-                    egui::Id::new("valor_fallback_lib_tabs_glide"),
+                    egui::Id::unique("valor_fallback_lib_tabs_glide"),
                     active_tab_key,
                     active_tab_rect,
                     state.settings_reduce_motion,
@@ -2423,7 +2365,7 @@ pub fn render_library(
                         state.library_tab = tab;
                         state.library_tab_user_picked = true;
                         state.selected_series = None;
-                        ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new("library_movie")));
+                        ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::unique("library_movie")));
                     }
                 }
             });
@@ -2432,7 +2374,7 @@ pub fn render_library(
     let is_netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
     let titlebar_has_tabs: bool = ui
         .ctx()
-        .data(|d| d.get_temp(egui::Id::new("valor_titlebar_has_lib_tabs")))
+        .data(|d| d.get_temp(egui::Id::unique("valor_titlebar_has_lib_tabs")))
         .unwrap_or(false);
     let favourites = state.library_subview == crate::shell_state::LibrarySubView::Favourites;
     if is_netflix {
@@ -2440,7 +2382,7 @@ pub fn render_library(
             crate::netflix_library::paint_ambient_wash(ui, available);
             let header_count = ui
                 .ctx()
-                .data(|d| d.get_temp::<usize>(egui::Id::new("valor_library_active_count")))
+                .data(|d| d.get_temp::<usize>(egui::Id::unique("valor_library_active_count")))
                 .unwrap_or(match (favourites, state.library_tab) {
                     (true, _) => state.favourites.len(),
                     (false, LibraryTab::Movies) => movies.len(),
@@ -2484,7 +2426,7 @@ pub fn render_library(
         };
         let (op, dy) = crate::ui_helpers::arke_cue_transition(
             ui,
-            egui::Id::new("valor_lib_content_cue"),
+            egui::Id::unique("valor_lib_content_cue"),
             cue_key,
             state.settings_reduce_motion,
         );
@@ -2572,7 +2514,7 @@ pub fn render_library(
                 sort: state.library_sort,
                 fav_count: state.favourites.len(),
             };
-            let cache_id = egui::Id::new(("valor_lib_tab_filter_cache", display_tab as u8, fav_only));
+            let cache_id = egui::Id::unique(("valor_lib_tab_filter_cache", display_tab as u8, fav_only));
             let cached_opt: Option<TabFilterCache> = ui
                 .ctx()
                 .data(|d| d.get_temp::<TabFilterCache>(cache_id))
@@ -2719,8 +2661,7 @@ pub fn render_library(
                     positions,
                     right_pad,
                     state,
-                    tokens,
-                    textures,
+                    (tokens, textures),
                     action,
                 )
             } else {
@@ -2743,9 +2684,8 @@ pub fn render_library(
                             &cached.series,
                             positions,
                             right_pad,
-                            tokens,
                             state,
-                            textures,
+                            (tokens, textures),
                             action,
                         );
                         cached.series.len()
@@ -2835,7 +2775,7 @@ pub fn render_library(
             )
         };
         ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new("valor_library_active_count"), active_tab_count));
+            .data_mut(|d| d.insert_temp(egui::Id::unique("valor_library_active_count"), active_tab_count));
 
     }
     action
@@ -2859,999 +2799,6 @@ pub fn compute_history_summary(sessions: &[WatchSession]) -> (String, usize) {
         format!("{}m", total_mins.max(1))
     };
     (watch_time_str, display_sessions.len())
-}
-
-pub fn render_history(
-    outer_ui: &mut Ui,
-    state: &mut ShellState,
-    entries: &[HistoryEntry],
-    sessions: &[WatchSession],
-    items: &[MediaItem],
-    tokens: &ShellTokens,
-    _textures: &mut LruTextureCache,
-) -> ShellAction {
-    let available = outer_ui.max_rect();
-    let page_rect = Rect::from_min_max(
-        egui::pos2(available.left(), available.top() + 8.0),
-        egui::pos2(available.right(), available.bottom()),
-    );
-    let mut page = outer_ui.new_child(egui::UiBuilder::new().max_rect(page_rect));
-    page.set_clip_rect(page_rect);
-    let ui = &mut page;
-    let mut action = ShellAction::None;
-
-    let cf_bg = tokens.content_surface;
-    let cf_surface = tokens.window_bg;
-    let cf_surface_alt = tokens.field_fill;
-    let cf_border = tokens.divider;
-    let cf_border_subtle = tokens.divider;
-    let cf_tick = tokens.text_tertiary;
-    let cf_orange = tokens.accent;
-    let cf_orange_soft = tokens.accent;
-    let cf_text_primary = tokens.text_primary;
-    let cf_text_muted = tokens.text_secondary;
-    let cf_text_dim = tokens.text_tertiary;
-    let cf_green = tokens.success;
-
-    ui.painter().rect_filled(page_rect, CornerRadius::ZERO, cf_bg);
-
-    let mouse_on_window = ui.ctx().input(|i| i.pointer.latest_pos().is_some());
-    ui.style_mut().spacing.scroll = egui::style::ScrollStyle::floating();
-
-    let container_w = (available.width() - 48.0).clamp(320.0, 980.0);
-    let side_pad = ((page_rect.width() - container_w) * 0.5).max(16.0);
-
-    egui::ScrollArea::vertical()
-        .id_salt("history_page_scroll")
-        .auto_shrink([false; 2])
-        .scroll_bar_visibility(if mouse_on_window {
-            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded
-        } else {
-            egui::scroll_area::ScrollBarVisibility::AlwaysHidden
-        })
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(side_pad);
-                ui.allocate_ui_with_layout(Vec2::new(container_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(container_w);
-                    ui.add_space(spacing::PAD_16);
-
-            let picker_open_id = ui.scope_id().with("gh_date_picker_open");
-            let picker_month_id = ui.scope_id().with("gh_date_picker_ym");
-            let mut picker_open: bool = ui.data(|d| d.get_temp(picker_open_id)).unwrap_or(false);
-            let today_local = chrono::Local::now().date_naive();
-            let (mut cal_year, mut cal_month): (i32, u32) = ui
-                .data(|d| d.get_temp(picker_month_id))
-                .unwrap_or((chrono::Datelike::year(&today_local), chrono::Datelike::month(&today_local)));
-
-            let date_btn_rect_id = ui.scope_id().with("gh_date_btn_rect");
-            let mut date_btn_rect: Rect = ui.data(|d| d.get_temp(date_btn_rect_id)).unwrap_or(Rect::NOTHING);
-
-            if picker_open {
-                let cal_w = 274.0;
-                let cal_pos = Pos2::new(
-                    (date_btn_rect.right() - cal_w).max(available.left() + 12.0),
-                    date_btn_rect.bottom() + 6.0,
-                );
-                let mut active_dates: std::collections::HashSet<chrono::NaiveDate> = std::collections::HashSet::new();
-                for s in sessions {
-                    active_dates.insert(s.start_time.with_timezone(&chrono::Local).date_naive());
-                }
-                let cal_area = egui::Area::new(ui.scope_id().with("gh_date_picker_area"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(cal_pos)
-                    .show(ui.ctx(), |ui| {
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(22, 27, 34))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(48, 54, 61)))
-                            .corner_radius(CornerRadius::same(8))
-                            .inner_margin(12.0)
-                            .show(ui, |ui| {
-                                ui.set_width(cal_w - 24.0);
-                                let first_of_month = chrono::NaiveDate::from_ymd_opt(cal_year, cal_month, 1).unwrap_or(today_local);
-                                ui.horizontal(|ui| {
-                                    if ui.add(egui::Button::new("‹").min_size(Vec2::new(26.0, 24.0))).clicked() {
-                                        if cal_month == 1 {
-                                            cal_month = 12;
-                                            cal_year -= 1;
-                                        } else {
-                                            cal_month -= 1;
-                                        }
-                                    }
-                                    ui.with_layout(Layout::centered_and_justified(egui::Direction::LeftToRight), |ui| {
-                                        ui.label(RichText::new(first_of_month.format("%B %Y").to_string()).size(13.0).strong().color(Color32::from_rgb(240, 246, 252)));
-                                    });
-                                    if ui.add(egui::Button::new("›").min_size(Vec2::new(26.0, 24.0))).clicked() {
-                                        if cal_month == 12 {
-                                            cal_month = 1;
-                                            cal_year += 1;
-                                        } else {
-                                            cal_month += 1;
-                                        }
-                                    }
-                                });
-                                ui.add_space(6.0);
-                                let cell_sz = 32.0;
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 2.0;
-                                    for wd in ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"] {
-                                        let (r, _) = ui.allocate_exact_size(Vec2::new(cell_sz, 20.0), Sense::hover());
-                                        ui.painter().text(r.center(), Align2::CENTER_CENTER, wd, FontId::proportional(11.0), Color32::from_rgb(139, 148, 158));
-                                    }
-                                });
-                                let start_offset = chrono::Datelike::weekday(&first_of_month).num_days_from_sunday() as i64;
-                                let next_month = if cal_month == 12 {
-                                    chrono::NaiveDate::from_ymd_opt(cal_year + 1, 1, 1)
-                                } else {
-                                    chrono::NaiveDate::from_ymd_opt(cal_year, cal_month + 1, 1)
-                                }.unwrap_or(today_local);
-                                let days_in_month = next_month.signed_duration_since(first_of_month).num_days();
-                                let total_cells = start_offset + days_in_month;
-                                let rows = (total_cells + 6) / 7;
-                                for row in 0..rows {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        for col in 0..7 {
-                                            let idx = row * 7 + col;
-                                            let day_num = idx - start_offset + 1;
-                                            if day_num >= 1 && day_num <= days_in_month {
-                                                let d = chrono::NaiveDate::from_ymd_opt(cal_year, cal_month, day_num as u32).unwrap_or(today_local);
-                                                let (r, resp) = ui.allocate_exact_size(Vec2::splat(cell_sz), Sense::click());
-                                                let is_sel = state.history_selected_day == Some(d);
-                                                let is_today = d == today_local;
-                                                let has_data = active_dates.contains(&d);
-                                                if resp.hovered() {
-                                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                                }
-                                                let bg = if is_sel {
-                                                    Color32::from_rgb(31, 111, 235)
-                                                } else if resp.hovered() {
-                                                    Color32::from_rgb(48, 54, 61)
-                                                } else if has_data {
-                                                    Color32::from_rgb(14, 68, 41)
-                                                } else {
-                                                    Color32::TRANSPARENT
-                                                };
-                                                ui.painter().rect_filled(r, CornerRadius::same(6), bg);
-                                                if is_today && !is_sel {
-                                                    ui.painter().rect_stroke(r, CornerRadius::same(6), Stroke::new(1.0, Color32::from_rgb(88, 166, 255)), StrokeKind::Inside);
-                                                }
-                                                ui.painter().text(
-                                                    r.center(),
-                                                    Align2::CENTER_CENTER,
-                                                    day_num.to_string(),
-                                                    FontId::proportional(12.0),
-                                                    if is_sel || has_data { Color32::WHITE } else { Color32::from_rgb(201, 209, 217) },
-                                                );
-                                                if resp.clicked() {
-                                                    state.history_selected_day = Some(d);
-                                                    picker_open = false;
-                                                }
-                                            } else {
-                                                ui.allocate_exact_size(Vec2::splat(cell_sz), Sense::hover());
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(2.0);
-                                }
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if ui.button("Today").clicked() {
-                                        state.history_selected_day = Some(today_local);
-                                        picker_open = false;
-                                    }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ui.button("Clear").clicked() {
-                                            state.history_selected_day = None;
-                                            picker_open = false;
-                                        }
-                                    });
-                                });
-                            });
-                    });
-                if ui.input(|i| i.pointer.any_click()) {
-                    if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
-                        if !cal_area.response.rect.contains(pos) && !date_btn_rect.contains(pos) {
-                            picker_open = false;
-                        }
-                    }
-                }
-            }
-            ui.data_mut(|d| {
-                d.insert_temp(picker_open_id, picker_open);
-                d.insert_temp(picker_month_id, (cal_year, cal_month));
-            });
-
-            if state.confirm_clear_history {
-                egui::Window::new("Clear all watch history?")
-                    .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ui.ctx(), |ui| {
-                        ui.label(
-                            "Watch sessions will be cleared. Resume positions can be reset separately.",
-                        );
-                        ui.checkbox(
-                            &mut state.clear_history_reset_positions,
-                            "Also reset resume positions",
-                        );
-                        ui.horizontal(|ui| {
-                            if ui.button("Cancel").clicked() {
-                                state.confirm_clear_history = false;
-                            }
-                            if ui.button("Clear").clicked() {
-                                state.confirm_clear_history = false;
-                                action = ShellAction::ClearHistory {
-                                    reset_positions: state.clear_history_reset_positions,
-                                };
-                            }
-                        });
-                    });
-            }
-
-            let filtered: Vec<_> = entries
-                .iter()
-                .filter(|e| {
-                    state.history_search.trim().is_empty()
-                        || e.current_item_title
-                            .to_lowercase()
-                            .contains(&state.history_search.to_lowercase())
-                })
-                .collect();
-            let display_sessions = sessions.to_vec();
-
-            let _ = &filtered;
-            let _ = cf_orange_soft;
-            let _ = (cf_surface, cf_border, cf_tick, cf_border_subtle, cf_text_dim);
-
-            ui.add_space(spacing::PAD_4);
-
-            let current_year = chrono::Datelike::year(&chrono::Local::now().date_naive());
-            let year_state_id = ui.scope_id().with("gh_selected_year");
-            let mut selected_year: Option<i32> = ui.data(|d| d.get_temp(year_state_id)).unwrap_or(Some(current_year));
-
-            let mut years: Vec<i32> = display_sessions
-                .iter()
-                .map(|s| chrono::Datelike::year(&s.start_time.with_timezone(&chrono::Local).date_naive()))
-                .collect();
-            for offset in 0..4 {
-                years.push(current_year - offset);
-            }
-            years.sort_unstable_by(|a, b| b.cmp(a));
-            years.dedup();
-
-            let mut day_counts: HashMap<chrono::NaiveDate, (usize, f64)> = HashMap::new();
-            for s in &display_sessions {
-                let d = s.start_time.with_timezone(&chrono::Local).date_naive();
-                let dur = (s.end_pos_secs - s.start_pos_secs).abs().max(1.0);
-                let entry = day_counts.entry(d).or_insert((0, 0.0));
-                entry.0 += 1;
-                entry.1 += dur;
-            }
-            let aggregates: Vec<(chrono::NaiveDate, usize, f64)> = day_counts
-                .into_iter()
-                .map(|(d, (c, dur))| (d, c, dur))
-                .collect();
-
-            let today = chrono::Local::now().date_naive();
-            let heatmap_layout = crate::view_models::calculate_heatmap_layout(&aggregates, today);
-
-            let count_label = if heatmap_layout.total_sessions_365 == 1 {
-                "1 session in the last year".to_string()
-            } else {
-                format!("{} sessions in the last year", heatmap_layout.total_sessions_365)
-            };
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(count_label)
-                        .size(15.0)
-                        .strong()
-                        .color(cf_text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    for &yr in years.iter().rev() {
-                        let is_active = selected_year == Some(yr);
-                        let (yr_rect, yr_resp) = ui.allocate_exact_size(Vec2::new(52.0, 24.0), Sense::click());
-                        if yr_resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        let bg = if is_active {
-                            cf_orange
-                        } else if yr_resp.hovered() {
-                            cf_surface_alt
-                        } else {
-                            Color32::TRANSPARENT
-                        };
-                        ui.painter().rect_filled(yr_rect, CornerRadius::same(8), bg);
-                        ui.painter().text(
-                            yr_rect.center(),
-                            Align2::CENTER_CENTER,
-                            yr.to_string(),
-                            FontId::proportional(12.0),
-                            if is_active { Color32::from_rgb(18, 18, 20) } else { cf_text_muted },
-                        );
-                        if yr_resp.clicked() {
-                            selected_year = if is_active { None } else { Some(yr) };
-                            state.history_selected_day = None;
-                        }
-                    }
-                });
-            });
-            ui.add_space(8.0);
-
-            let gh_card_bg = tokens.window_bg;
-            let gh_card_border = tokens.divider;
-            let gh_text_muted = tokens.text_secondary;
-            let gh_text_label = tokens.text_primary;
-            let gh_level_0 = tokens.field_fill;
-            let gh_level_0_border = tokens.divider;
-            let gh_level_1 = tokens.accent.gamma_multiply(0.32);
-            let gh_level_2 = tokens.accent.gamma_multiply(0.55);
-            let gh_level_3 = tokens.accent.gamma_multiply(0.78);
-            let gh_level_4 = tokens.accent;
-
-            let total_weeks = heatmap_layout.total_weeks.max(53);
-            let label_w = 26.0;
-            let card_target_w = ui.available_width().min(620.0);
-            let avail_for_grid = (card_target_w - 28.0 - label_w).max(150.0);
-            let step_x = avail_for_grid / total_weeks as f32;
-            let col_spacing = (step_x * 0.18).clamp(1.0, 2.5);
-            let sq_size = (step_x - col_spacing).clamp(2.2, 9.5);
-            let actual_step_x = sq_size + col_spacing;
-            let grid_total_w = label_w + total_weeks as f32 * actual_step_x;
-
-            let mut hovered_cell: Option<(Rect, String)> = None;
-
-            Frame::new()
-                .fill(gh_card_bg)
-                .stroke(Stroke::new(1.0, gh_card_border))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.set_width(grid_total_w);
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        ui.allocate_exact_size(Vec2::new(label_w, 18.0), Sense::hover());
-                        let start_x = ui.cursor().min.x;
-                        for ml in &heatmap_layout.month_labels {
-                            let x_offset = ml.col_index as f32 * actual_step_x;
-                            ui.painter().text(
-                                Pos2::new(start_x + x_offset, ui.cursor().min.y + 7.0),
-                                Align2::LEFT_CENTER,
-                                ml.name,
-                                FontId::proportional(11.5),
-                                gh_text_label,
-                            );
-                        }
-                        ui.allocate_exact_size(Vec2::new(total_weeks as f32 * actual_step_x, 18.0), Sense::hover());
-                    });
-                    ui.add_space(3.0);
-
-                    let mut day_cell_map = HashMap::new();
-                    for day in &heatmap_layout.days {
-                        day_cell_map.insert((day.col_index, day.row_index), day);
-                    }
-
-                    let days = ["", "Mon", "", "Wed", "", "Fri", ""];
-                    for (day_idx, day_name) in days.iter().enumerate() {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = col_spacing;
-                            let (lbl_rect, _) = ui.allocate_exact_size(Vec2::new(label_w - col_spacing, sq_size), Sense::hover());
-                            if !day_name.is_empty() {
-                                ui.painter().text(
-                                    Pos2::new(lbl_rect.left(), lbl_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    *day_name,
-                                    FontId::proportional(11.5),
-                                    gh_text_label,
-                                );
-                            }
-
-                            for col in 0..total_weeks {
-                                if let Some(day) = day_cell_map.get(&(col, day_idx)) {
-                                    let cell_tint = match day.intensity {
-                                        0 => gh_level_0,
-                                        1 => gh_level_1,
-                                        2 => gh_level_2,
-                                        3 => gh_level_3,
-                                        _ => gh_level_4,
-                                    };
-
-                                    let (cell_rect, resp) = ui.allocate_exact_size(Vec2::splat(sq_size), egui::Sense::click());
-                                    ui.painter().rect_filled(cell_rect, CornerRadius::same(2), cell_tint);
-                                    if day.intensity == 0 {
-                                        ui.painter().rect_stroke(
-                                            cell_rect,
-                                            CornerRadius::same(2),
-                                            Stroke::new(1.0, gh_level_0_border),
-                                            StrokeKind::Inside,
-                                        );
-                                    }
-
-                                    let is_selected = state.history_selected_day == Some(day.date);
-                                    if is_selected {
-                                        ui.painter().rect_stroke(
-                                            cell_rect,
-                                            CornerRadius::same(2),
-                                            Stroke::new(1.5, cf_text_primary),
-                                            StrokeKind::Inside,
-                                        );
-                                    } else if resp.hovered() {
-                                        ui.painter().rect_stroke(
-                                            cell_rect,
-                                            CornerRadius::same(2),
-                                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(240, 246, 252, 180)),
-                                            StrokeKind::Inside,
-                                        );
-                                    }
-
-                                    if resp.clicked() {
-                                        if is_selected {
-                                            state.history_selected_day = None;
-                                        } else {
-                                            state.history_selected_day = Some(day.date);
-                                        }
-                                    }
-
-                                    if resp.hovered() {
-                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        let day_num = chrono::Datelike::day(&day.date);
-                                        let suffix = match day_num {
-                                            1 | 21 | 31 => "st",
-                                            2 | 22 => "nd",
-                                            3 | 23 => "rd",
-                                            _ => "th",
-                                        };
-                                        let month_name = day.date.format("%B");
-                                        let date_str = format!("{month_name} {day_num}{suffix}");
-                                        let hover_text = if day.session_count == 0 {
-                                            format!("No sessions on {date_str}.")
-                                        } else if day.session_count == 1 {
-                                            format!("1 session on {date_str} ({}).", crate::view_models::format_duration_compact(day.total_duration_secs))
-                                        } else {
-                                            format!("{} sessions on {date_str} ({}).", day.session_count, crate::view_models::format_duration_compact(day.total_duration_secs))
-                                        };
-                                        hovered_cell = Some((cell_rect, hover_text));
-                                    }
-                                } else {
-                                    ui.allocate_exact_size(Vec2::splat(sq_size), egui::Sense::hover());
-                                }
-                            }
-                        });
-                        ui.add_space(3.0);
-                    }
-
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(label_w);
-                        ui.label(
-                            RichText::new("Each square is a day. Click one to filter what you watched.")
-                                .size(11.5)
-                                .color(gh_text_muted),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            ui.label(RichText::new("More").size(11.5).color(gh_text_muted));
-                            for (idx, color) in [gh_level_4, gh_level_3, gh_level_2, gh_level_1, gh_level_0].into_iter().enumerate() {
-                                let (rect, _) = ui.allocate_exact_size(Vec2::splat(11.0), egui::Sense::hover());
-                                ui.painter().rect_filled(rect, CornerRadius::same(2), color);
-                                if idx == 4 {
-                                    ui.painter().rect_stroke(
-                                        rect,
-                                        CornerRadius::same(2),
-                                        Stroke::new(1.0, gh_level_0_border),
-                                        StrokeKind::Inside,
-                                    );
-                                }
-                            }
-                            ui.label(RichText::new("Less").size(11.5).color(gh_text_muted));
-                        });
-                    });
-                });
-
-            if let Some((cell_rect, tip_text)) = hovered_cell {
-                let tip_font = FontId::proportional(12.0);
-                let tip_galley = ui.painter().layout_no_wrap(
-                    tip_text,
-                    tip_font,
-                    Color32::from_rgb(240, 246, 252),
-                );
-                let pad_x = 10.0;
-                let pad_y = 6.0;
-                let tip_w = tip_galley.size().x + pad_x * 2.0;
-                let tip_h = tip_galley.size().y + pad_y * 2.0;
-                let tip_pos = Pos2::new(
-                    (cell_rect.center().x - tip_w * 0.5).max(page_rect.left() + 4.0),
-                    cell_rect.top() - tip_h - 6.0,
-                );
-                egui::Area::new(ui.scope_id().with("gh_heatmap_tooltip"))
-                    .order(egui::Order::Tooltip)
-                    .fixed_pos(tip_pos)
-                    .interactable(false)
-                    .show(ui.ctx(), |ui| {
-                        let (tip_rect, _) = ui.allocate_exact_size(Vec2::new(tip_w, tip_h), Sense::hover());
-                        ui.painter().rect(
-                            tip_rect,
-                            CornerRadius::same(6),
-                            Color32::from_rgb(45, 51, 59),
-                            Stroke::new(1.0, Color32::from_rgb(68, 76, 86)),
-                            StrokeKind::Inside,
-                        );
-                        ui.painter().galley(
-                            Pos2::new(tip_rect.left() + pad_x, tip_rect.top() + pad_y),
-                            tip_galley,
-                            Color32::from_rgb(240, 246, 252),
-                        );
-                    });
-            }
-
-            let filtered_sessions: Vec<_> = display_sessions
-                .iter()
-                .filter(|s| {
-                    let s_low = s.item_title.to_lowercase();
-                    !s_low.contains("$recycle.bin") && !s_low.starts_with("$r")
-                })
-                .filter(|s| {
-                    state.history_search.trim().is_empty()
-                        || s.item_title.to_lowercase().contains(&state.history_search.to_lowercase())
-                })
-                .filter(|s| {
-                    if let Some(target_day) = state.history_selected_day {
-                        let local_day = s.start_time.with_timezone(&chrono::Local).date_naive();
-                        local_day == target_day
-                    } else {
-                        true
-                    }
-                })
-                .filter(|s| {
-                    match state.history_filter {
-                        crate::view_models::HistoryFilterPill::All => true,
-                        crate::view_models::HistoryFilterPill::Local => true,
-                        crate::view_models::HistoryFilterPill::Remote => false,
-                        crate::view_models::HistoryFilterPill::Online => false,
-                        crate::view_models::HistoryFilterPill::StoppedEarly => s.stopped_early,
-                        crate::view_models::HistoryFilterPill::Finished => s.completed,
-                        crate::view_models::HistoryFilterPill::NeedsTraktSync => false,
-                    }
-                })
-                .cloned()
-                .collect();
-
-            ui.add_space(spacing::PAD_16);
-
-            let year_filtered_sessions: Vec<_> = filtered_sessions
-                .iter()
-                .filter(|s| {
-                    if state.history_selected_day.is_some() {
-                        true
-                    } else if let Some(yr) = selected_year {
-                        chrono::Datelike::year(&s.start_time.with_timezone(&chrono::Local).date_naive()) == yr
-                    } else {
-                        true
-                    }
-                })
-                .cloned()
-                .collect();
-
-            let gh_blue = cf_orange;
-            let gh_link = cf_orange_soft;
-            let gh_green_bar = cf_green;
-            let gh_track = cf_surface_alt;
-            let gh_node_bg = cf_surface_alt;
-
-            let left_col_w = ui.available_width().max(320.0);
-
-            ui.horizontal_top(|ui| {
-                ui.allocate_ui_with_layout(Vec2::new(left_col_w, 0.0), Layout::top_down(Align::Min), |ui| {
-                    ui.set_width(left_col_w);
-
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        ui.label(
-                            RichText::new("Watch activity")
-                                .size(15.0)
-                                .strong()
-                                .color(cf_text_primary),
-                        );
-                        if let Some(selected_day) = state.history_selected_day {
-                            let pill_text = format!("Day: {} ✕", selected_day.format("%d %b %Y"));
-                            let pill_btn = egui::Button::new(
-                                RichText::new(pill_text).size(11.5).color(gh_link),
-                            )
-                            .fill(gh_track)
-                            .stroke(Stroke::new(1.0, gh_card_border))
-                            .corner_radius(CornerRadius::same(12));
-                            if ui.add(pill_btn).clicked() {
-                                state.history_selected_day = None;
-                            }
-                        }
-
-                        let date_label = if let Some(d) = state.history_selected_day {
-                            format!("{} ✕", d.format("%d %b %Y"))
-                        } else {
-                            "Pick date".to_string()
-                        };
-                        let date_btn = egui::Button::new(
-                            RichText::new(date_label)
-                                .size(11.5)
-                                .strong()
-                                .color(Color32::from_rgb(18, 18, 20)),
-                        )
-                        .fill(cf_orange)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(82.0, 26.0));
-                        let date_resp = ui.add(date_btn);
-                        date_btn_rect = date_resp.rect;
-                        ui.data_mut(|d| d.insert_temp(date_btn_rect_id, date_btn_rect));
-                        if date_resp.hovered() {
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if date_resp.clicked() {
-                            if state.history_selected_day.is_some() && !picker_open {
-                                state.history_selected_day = None;
-                            } else {
-                                picker_open = !picker_open;
-                                ui.data_mut(|d| d.insert_temp(picker_open_id, picker_open));
-                            }
-                        }
-
-                        let clear_btn = egui::Button::new(
-                            RichText::new("Clear history")
-                                .size(11.5)
-                                .color(cf_text_primary),
-                        )
-                        .fill(cf_surface_alt)
-                        .stroke(Stroke::new(1.0, cf_border))
-                        .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(88.0, 26.0));
-                        if ui.add(clear_btn).clicked() {
-                            state.confirm_clear_history = true;
-                        }
-
-                        ui.add_sized(
-                            [160.0, 26.0],
-                            egui::TextEdit::singleline(&mut state.history_search).hint_text("Search title..."),
-                        );
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            for (filter, label) in [
-                                (crate::view_models::HistoryFilterPill::Finished, "Finished"),
-                                (crate::view_models::HistoryFilterPill::StoppedEarly, "Stopped early"),
-                                (crate::view_models::HistoryFilterPill::All, "All"),
-                            ] {
-                                let is_active = state.history_filter == filter;
-                                let btn = egui::Button::new(
-                                    RichText::new(label)
-                                        .size(12.0)
-                                        .color(if is_active { cf_text_primary } else { gh_text_muted }),
-                                )
-                                .fill(if is_active { cf_surface_alt } else { Color32::TRANSPARENT })
-                                .stroke(Stroke::new(1.0, if is_active { cf_border } else { Color32::TRANSPARENT }))
-                                .corner_radius(CornerRadius::same(4))
-                                .min_size(Vec2::new(52.0, 26.0));
-                                let resp = ui.add(btn);
-                                if is_active {
-                                    ui.painter().line_segment(
-                                        [
-                                            Pos2::new(resp.rect.left() + 4.0, resp.rect.bottom() - 1.0),
-                                            Pos2::new(resp.rect.right() - 4.0, resp.rect.bottom() - 1.0),
-                                        ],
-                                        Stroke::new(2.0, cf_orange),
-                                    );
-                                }
-                                if resp.clicked() {
-                                    state.history_filter = filter;
-                                }
-                            }
-                        });
-                    });
-
-                    ui.add_space(14.0);
-
-                    let date_groups = crate::view_models::group_watch_sessions(&year_filtered_sessions);
-                    if date_groups.is_empty() {
-                        Frame::new()
-                            .fill(gh_card_bg)
-                            .stroke(Stroke::new(1.0, gh_card_border))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(egui::Margin::symmetric(20, 24))
-                            .show(ui, |ui| {
-                                ui.set_width(left_col_w - 40.0);
-                                ui.label(
-                                    RichText::new("No watch activity recorded for this selection.")
-                                        .size(13.0)
-                                        .color(gh_text_muted),
-                                );
-                            });
-                    } else {
-                        for group in date_groups.into_iter() {
-                            let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(left_col_w, 22.0), Sense::hover());
-                            let date_galley = ui.painter().layout_no_wrap(
-                                group.date_label.clone(),
-                                FontId::proportional(12.5),
-                                Color32::from_rgb(240, 246, 252),
-                            );
-                            let date_w = date_galley.size().x;
-                            ui.painter().galley(
-                                Pos2::new(hdr_rect.left(), hdr_rect.center().y - date_galley.size().y * 0.5),
-                                date_galley,
-                                Color32::from_rgb(240, 246, 252),
-                            );
-
-                            let agg_galley = ui.painter().layout_no_wrap(
-                                group.aggregate_label.clone(),
-                                FontId::proportional(11.5),
-                                gh_text_muted,
-                            );
-                            let agg_w = agg_galley.size().x;
-                            ui.painter().galley(
-                                Pos2::new(hdr_rect.right() - agg_w, hdr_rect.center().y - agg_galley.size().y * 0.5),
-                                agg_galley,
-                                gh_text_muted,
-                            );
-
-                            let line_start_x = hdr_rect.left() + date_w + 12.0;
-                            let line_end_x = hdr_rect.right() - agg_w - 12.0;
-                            if line_end_x > line_start_x {
-                                ui.painter().line_segment(
-                                    [Pos2::new(line_start_x, hdr_rect.center().y), Pos2::new(line_end_x, hdr_rect.center().y)],
-                                    Stroke::new(1.0, gh_card_border),
-                                );
-                            }
-
-                            let mut merged_sessions: Vec<(valor_core::models::WatchSession, usize, f64)> = Vec::new();
-                            for s in &group.sessions {
-                                let s_dur = (s.end_pos_secs - s.start_pos_secs).abs().max(1.0);
-                                if let Some(existing) = merged_sessions.iter_mut().find(|(es, _, _)| es.fingerprint == s.fingerprint) {
-                                    existing.1 += 1;
-                                    existing.2 += s_dur;
-                                } else {
-                                    merged_sessions.push((s.clone(), 1, s_dur));
-                                }
-                            }
-
-                            let item_count = merged_sessions.len();
-                            let row_h = 42.0;
-                            let summary_h = 30.0;
-                            let body_h = summary_h + item_count as f32 * row_h + 12.0;
-                            let (body_rect, _) = ui.allocate_exact_size(Vec2::new(left_col_w, body_h), Sense::hover());
-
-                            let timeline_x = body_rect.left() + 16.0;
-                            ui.painter().line_segment(
-                                [Pos2::new(timeline_x, body_rect.top()), Pos2::new(timeline_x, body_rect.bottom())],
-                                Stroke::new(2.0, gh_card_border),
-                            );
-
-                            let node_center = Pos2::new(timeline_x, body_rect.top() + 16.0);
-                            ui.painter().circle_filled(node_center, 14.0, gh_node_bg);
-                            ui.painter().circle_stroke(node_center, 14.0, Stroke::new(1.0, gh_card_border));
-                            ui.painter().text(
-                                Pos2::new(node_center.x + 1.0, node_center.y),
-                                Align2::CENTER_CENTER,
-                                "▶",
-                                FontId::proportional(10.0),
-                                gh_text_muted,
-                            );
-
-                            let content_left = body_rect.left() + 42.0;
-                            let summary_text = if item_count == 1 {
-                                "Watched 1 video".to_string()
-                            } else {
-                                format!("Watched {} videos", item_count)
-                            };
-                            ui.painter().text(
-                                Pos2::new(content_left, node_center.y),
-                                Align2::LEFT_CENTER,
-                                summary_text,
-                                FontId::proportional(14.0),
-                                Color32::from_rgb(240, 246, 252),
-                            );
-
-                            let mut max_dur = 1.0_f64;
-                            for (_, _, d) in &merged_sessions {
-                                if *d > max_dur {
-                                    max_dur = *d;
-                                }
-                            }
-
-                            for (idx, (session, access_count, total_session_dur)) in merged_sessions.iter().enumerate() {
-                                let row_y = body_rect.top() + summary_h + idx as f32 * row_h;
-                                let row_rect = Rect::from_min_size(
-                                    Pos2::new(content_left, row_y),
-                                    Vec2::new((body_rect.right() - content_left).max(120.0), row_h),
-                                );
-                                let top_center_y = row_rect.top() + 12.0;
-
-                                let del_rect = Rect::from_center_size(
-                                    Pos2::new(row_rect.right() - 12.0, top_center_y),
-                                    Vec2::splat(20.0),
-                                );
-                                let del_resp = ui.interact(del_rect, ui.scope_id().with(("gh_del", session.id.as_str())), Sense::click());
-                                if del_resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    ui.painter().rect_filled(del_rect, CornerRadius::same(4), Color32::from_rgba_unmultiplied(239, 68, 68, 40));
-                                }
-                                {
-                                    let x_col = if del_resp.hovered() { Color32::from_rgb(248, 113, 113) } else { Color32::from_rgb(239, 68, 68) };
-                                    let xc = del_rect.center();
-                                    let xr = 4.0;
-                                    ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y - xr), Pos2::new(xc.x + xr, xc.y + xr)], Stroke::new(1.6, x_col));
-                                    ui.painter().line_segment([Pos2::new(xc.x - xr, xc.y + xr), Pos2::new(xc.x + xr, xc.y - xr)], Stroke::new(1.6, x_col));
-                                }
-                                if del_resp.clicked() {
-                                    action = ShellAction::DeleteHistorySession(session.id.clone());
-                                }
-
-                                let play_rect = Rect::from_center_size(
-                                    Pos2::new(del_rect.left() - 34.0, top_center_y),
-                                    Vec2::new(56.0, 20.0),
-                                );
-                                let play_resp = ui.interact(play_rect, ui.scope_id().with(("gh_play", session.id.as_str())), Sense::click());
-                                if play_resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                let is_resume = !session.completed;
-                                ui.painter().rect(
-                                    play_rect,
-                                    CornerRadius::same(4),
-                                    if play_resp.hovered() {
-                                        if is_resume { gh_blue } else { Color32::from_rgb(48, 54, 61) }
-                                    } else {
-                                        gh_track
-                                    },
-                                    Stroke::new(1.0, gh_card_border),
-                                    StrokeKind::Inside,
-                                );
-                                ui.painter().text(
-                                    play_rect.center(),
-                                    Align2::CENTER_CENTER,
-                                    if is_resume { "Resume" } else { "Replay" },
-                                    FontId::proportional(10.5),
-                                    Color32::from_rgb(240, 246, 252),
-                                );
-
-                                let bar_w = (row_rect.width() * 0.22).clamp(60.0, 140.0);
-                                let bar_right = play_rect.left() - 14.0;
-                                let bar_left = bar_right - bar_w;
-                                let session_dur = *total_session_dur;
-                                let media_item = items.iter().find(|i| i.fingerprint == session.fingerprint);
-                                let fill_frac = if session.completed {
-                                    1.0
-                                } else if let Some(mi) = media_item {
-                                    if mi.duration > 0.0 { (session.end_pos_secs / mi.duration).clamp(0.15, 0.95) as f32 } else { (session_dur / max_dur).clamp(0.15, 0.95) as f32 }
-                                } else {
-                                    (session_dur / max_dur).clamp(0.15, 0.95) as f32
-                                };
-
-                                let track_rect = Rect::from_min_size(
-                                    Pos2::new(bar_left, top_center_y - 4.0),
-                                    Vec2::new(bar_w, 8.0),
-                                );
-                                ui.painter().rect_filled(track_rect, CornerRadius::same(4), gh_track);
-                                let fill_rect = Rect::from_min_size(
-                                    track_rect.min,
-                                    Vec2::new(bar_w * fill_frac, 8.0),
-                                );
-                                ui.painter().rect_filled(
-                                    fill_rect,
-                                    CornerRadius::same(4),
-                                    if session.completed { gh_green_bar } else { gh_blue },
-                                );
-
-                                let title_area_max_w = (bar_left - row_rect.left() - 14.0).max(60.0);
-                                let dur_str = format_time(session_dur).unwrap_or_else(|| "1s".into());
-                                let total_media_secs = media_item.map(|m| m.duration).filter(|&d| d > 0.0).unwrap_or(session.end_pos_secs.max(session_dur));
-                                let total_str = format_time(total_media_secs).unwrap_or_else(|| "1s".into());
-                                let count_prefix = if *access_count > 1 {
-                                    format!("×{access_count} · ")
-                                } else {
-                                    String::new()
-                                };
-                                let ep_prefix = if let Some(mi) = media_item {
-                                    match (mi.season_number, mi.episode_number) {
-                                        (Some(s), Some(e)) => format!("S{s:02}E{e:02} · "),
-                                        _ => String::new(),
-                                    }
-                                } else {
-                                    String::new()
-                                };
-                                let status_suffix = if session.completed {
-                                    format!("{ep_prefix}{count_prefix}Watched {dur_str} of {total_str} · ★ Rated")
-                                } else {
-                                    let paused_at = format_time(session.end_pos_secs).unwrap_or_else(|| "0:00".into());
-                                    format!("{ep_prefix}{count_prefix}Watched {dur_str} of {total_str} · paused at {paused_at}")
-                                };
-                                let suffix_galley = ui.painter().layout_no_wrap(
-                                    status_suffix,
-                                    FontId::proportional(11.5),
-                                    gh_text_muted,
-                                );
-                                let suffix_w = suffix_galley.size().x;
-                                let title_max_w = (title_area_max_w - suffix_w - 10.0).max(40.0);
-                                let disp_title = truncate_text(ui, &session.item_title, FontId::proportional(13.0), title_max_w);
-                                let title_galley = ui.painter().layout_no_wrap(
-                                    disp_title,
-                                    FontId::proportional(13.0),
-                                    gh_link,
-                                );
-                                let title_w = title_galley.size().x;
-                                let link_rect = Rect::from_min_size(
-                                    Pos2::new(row_rect.left(), top_center_y - 9.0),
-                                    Vec2::new(title_w, 18.0),
-                                );
-                                let parent_loc = media_item
-                                    .and_then(|m| std::path::Path::new(&m.file_path).parent())
-                                    .or_else(|| {
-                                        session
-                                            .fingerprint
-                                            .strip_prefix("file:")
-                                            .and_then(|p| std::path::Path::new(p).parent())
-                                    })
-                                    .map(|p| {
-                                        let s = p.to_string_lossy();
-                                        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
-                                    })
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| "Local library".to_string());
-                                let link_resp = ui
-                                    .interact(link_rect, ui.scope_id().with(("gh_link", session.id.as_str())), Sense::click())
-                                    .on_hover_text(&parent_loc);
-                                if link_resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    ui.painter().line_segment(
-                                        [Pos2::new(link_rect.left(), link_rect.bottom() - 1.0), Pos2::new(link_rect.right(), link_rect.bottom() - 1.0)],
-                                        Stroke::new(1.0, gh_link),
-                                    );
-                                }
-                                ui.painter().galley(link_rect.min, title_galley, gh_link);
-                                ui.painter().galley(
-                                    Pos2::new(link_rect.right() + 8.0, top_center_y - suffix_galley.size().y * 0.5),
-                                    suffix_galley,
-                                    gh_text_muted,
-                                );
-
-                                let disp_file = truncate_text(
-                                    ui,
-                                    &parent_loc,
-                                    FontId::proportional(10.5),
-                                    (row_rect.width() - 36.0).max(120.0),
-                                );
-                                ui.painter().text(
-                                    Pos2::new(row_rect.left() + 24.0, row_rect.top() + 28.0),
-                                    Align2::LEFT_CENTER,
-                                    disp_file,
-                                    FontId::proportional(10.5),
-                                    cf_text_dim,
-                                );
-
-                                if link_resp.clicked() || play_resp.clicked() {
-                                    if let Some(item) = items.iter().find(|item| item.fingerprint == session.fingerprint) {
-                                        action = ShellAction::PlayMedia(std::path::PathBuf::from(&item.file_path));
-                                    } else if let Some(first_item) = items.first() {
-                                        action = ShellAction::PlayMedia(std::path::PathBuf::from(&first_item.file_path));
-                                    }
-                                }
-                            }
-
-                            ui.add_space(12.0);
-                        }
-                    }
-                });
-
-            });
-
-            ui.data_mut(|d| {
-                d.insert_temp(year_state_id, selected_year);
-            });
-            ui.add_space(spacing::PAD_16);
-                });
-            });
-        });
-
-    action
 }
 
 fn parse_sxxexx_from_filename(file_path: &str) -> Option<(u32, u32)> {
@@ -3969,7 +2916,7 @@ fn render_series_detail_page(
     };
     use crate::design_tokens::{
         clean_episode_title_fallback, colors, format_air_countdown, metrics, paint_cover_image,
-        paint_focus_ring, radii, section_label,
+        radii, section_label,
     };
 
     let mut action = ShellAction::None;
@@ -4009,7 +2956,7 @@ fn render_series_detail_page(
 
             let stack_hero = avail_w < 660.;
             let netflix = state.settings.skin_id.eq_ignore_ascii_case("netflix");
-            let key = egui::Id::new(("episode_layout", netflix));
+            let key = egui::Id::unique(("episode_layout", netflix));
             let mut tiles = ui.ctx().data(|d| d.get_temp::<bool>(key)).unwrap_or(netflix);
             let series_back = |ui: &mut Ui, state: &mut ShellState| {
                 if detail_back(ui, "← All series") {
@@ -4060,7 +3007,7 @@ fn render_series_detail_page(
                         .or_else(|| poster.clone());
                     let win_h = ui
                         .ctx()
-                        .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::new("movie_hero_bg")))
+                        .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::unique("movie_hero_bg")))
                         .map(|(_, r)| r.height())
                         .unwrap_or_else(|| ui.ctx().content_rect().height());
                     let series_hero_bottom = (ui.cursor().top() + (win_h * 0.60).clamp(360.0, 740.0))
@@ -4109,7 +3056,7 @@ fn render_series_detail_page(
                         if netflix {
                             let win_h = ui
                                 .ctx()
-                                .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::new("movie_hero_bg")))
+                                .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::unique("movie_hero_bg")))
                                 .map(|(_, r)| r.height())
                                 .unwrap_or_else(|| ui.ctx().content_rect().height());
                             let top_space = (win_h - 520.0).clamp(36.0, 220.0);
@@ -4478,7 +3425,7 @@ fn render_series_detail_page(
                 let width = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
                 let thumb_h = (width * 0.5625).round();
                 let range = if netflix {
-                    crate::showcase::lane_range(ui,ui.id().with(("episodes",&item.series_key,active_season)),max_ep as usize,cols,thumb_h)
+                    crate::showcase::lane_range(ui,ui.scope_id().with(("episodes",&item.series_key,active_season)),max_ep as usize,cols,thumb_h)
                 } else { 0..max_ep as usize };
                 for start in (range.start..range.end).step_by(cols) {
                 ui.horizontal_top(|ui| {
@@ -4541,7 +3488,18 @@ fn render_series_detail_page(
                                     }
                                 }
                             if let Some(e)=ep.filter(|_|netflix) {
-                                    crate::showcase::tile(ui,state,e,Some(&item.series_key),&item.title,r,&resp,progress.filter(|p|!p.completed).map_or(0.,|p|p.position_secs));
+                                    crate::showcase::tile(
+                                        ui,
+                                        state,
+                                        crate::showcase::Entry::new(
+                                            e,
+                                            Some(&item.series_key),
+                                            &item.title,
+                                            progress.filter(|p|!p.completed).map_or(0.,|p|p.position_secs),
+                                        ),
+                                        r,
+                                        &resp,
+                                    );
                                 }
                             if !disabled && (resp.hovered() || (netflix && in_progress)) {
                                 let ring_col = if resp.hovered() {
@@ -4877,7 +3835,7 @@ mod series_detail_tests {
         }];
 
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show_inside(ui, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 super::render_library(ui, &mut state, &items, &positions, &tokens, &mut textures);
             });
         });
@@ -4922,8 +3880,15 @@ mod series_detail_tests {
         for count in 0..=1 {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let mut action = super::ShellAction::None;
-                assert_eq!(super::render_favourites_view(ui, &items, &positions, 20.,
-                    &mut state, &tokens, &mut textures, &mut action), count);
+                assert_eq!(super::render_favourites_view(
+                    ui,
+                    &items,
+                    &positions,
+                    20.,
+                    &mut state,
+                    (&tokens, &mut textures),
+                    &mut action,
+                ), count);
             });
             assert!(!out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
                 if t.galley.text() == "Show all library" || t.galley.text() == "Browse Library")));

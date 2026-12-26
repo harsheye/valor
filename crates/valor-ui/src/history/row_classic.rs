@@ -20,6 +20,7 @@ pub fn measure_row_height(scale: f32) -> f32 {
     (14.0 + 22.0 + 8.0 + 24.0 + 10.0 + 20.0 + 14.0) * scale
 }
 
+#[expect(clippy::too_many_arguments, reason = "Preserve the public history renderer signature used by both layouts.")]
 pub fn render_history_row(
     ui: &mut Ui,
     row_rect: Rect,

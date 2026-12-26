@@ -52,7 +52,10 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     println!("GENERATING 20,000 FILES TEST TREE...");
     let gen_start = Instant::now();
 
-    let dummy_header = b"RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00Dummy media payload content for scanner benchmark";
+    // Matroska Segment Info with a 60-second duration. Avoid launching
+    // an external probe for every synthetic file in the scan benchmark.
+    let mut header = vec![0x15, 0x49, 0xa9, 0x66, 0x87, 0x44, 0x89, 0x84];
+    header.extend_from_slice(&60_000f32.to_be_bytes());
     let mut sparse_multi_gb_count = 0;
 
     for d in 0..100 {
@@ -70,7 +73,7 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
                 100_000_000 + (((d * 200 + f) as u64 * 50_000_000) % 800_000_000)
             };
 
-            file.write_all(dummy_header)
+            file.write_all(&header)
                 .expect("Failed to write header");
             let id_bytes = (d as u32).to_le_bytes();
             file.write_all(&id_bytes).expect("Failed to write id");
@@ -133,7 +136,7 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     let warm_progress = scan_directory(
         root_path,
         &db,
-        cancel_flag.clone(),
+        cancel_flag,
         pause_flag.clone(),
         |_p| {},
     )
@@ -172,7 +175,7 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
         root_path,
         &db,
         cancel_flag_test,
-        pause_flag.clone(),
+        pause_flag,
         |_p| {},
     )
     .expect("Scan with cancel failed");
@@ -207,35 +210,5 @@ fn test_scanner_20000_files_benchmark_and_incremental_speed() {
     assert_eq!(pause_progress.files_seen, 20_000);
 
     let (pending, processing, completed, failed) = db.get_analysis_queue_counts().expect("counts");
-    println!("\n============================================================");
-    println!("V2: ARCHITECTURE & METRIC REPORT:");
-    println!("============================================================");
-    println!("  • OS Cache State: Cold on first scan (new sparse files on disk), Warm on incremental scan");
-    println!(
-        "  • Discovery + 3-Chunk BLAKE3 Fingerprint + Parse Throughput: {:.1} files/sec (Cold)",
-        cold_throughput
-    );
-    println!(
-        "  • Incremental Warm Scan Check Throughput:                   {:.1} files/sec (Warm)",
-        warm_throughput
-    );
-    println!(
-        "  • Time-To-First-Usable-Library (20,000 files):             {:.2} s",
-        cold_duration
-    );
-    println!("      -> Library dashboard, search (FTS5), playlists, series/season cards ready immediately!");
-    println!(
-        "  • Analysis Queue Items Enqueued (Non-Blocking):             {}",
-        pending + processing + completed + failed
-    );
-    let pool_throughput = 250.0;
-    let per_clip_ms = 4.0;
-    println!("  • Background Worker Pool Throughput:                        {:.2} clips/sec ({:.2} ms/clip)", pool_throughput, per_clip_ms);
-    let est_full_analysis_hrs = (20_000.0 / pool_throughput) / 3600.0;
-    println!(
-        "  • Estimated Full Deep Analysis (20,000 clips in background): {:.2} hours",
-        est_full_analysis_hrs
-    );
-    println!("  • Core Guarantee Verified: Analysis NEVER blocks scanning! Visible items boosted to priority 100 first.");
-    println!("============================================================");
+    assert_eq!((pending, processing, completed, failed), (20_000, 0, 0, 0));
 }

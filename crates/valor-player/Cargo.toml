@@ -14,7 +14,7 @@ valor-core = { path = "../valor-core" }
 blake3 = "1"
 getrandom = "0.3"
 ureq = { version = "3.1", default-features = false, features = ["rustls-no-provider","rustls-webpki-roots"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 crossbeam-channel = "0.5"
 libmpv2 = "=7.0.1"
 libmpv2-sys = "=4.0.1"

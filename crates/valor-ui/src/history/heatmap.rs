@@ -112,7 +112,7 @@ fn ellipsize(ui: &Ui, text: &str, f: &egui::FontId, max_w: f32) -> String {
     let mut hi = chars.len();
     let mut best = "…".to_string();
     while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
+        let mid = lo + (hi - lo).div_ceil(2);
         let cand = format!("{}…", chars.iter().take(mid).collect::<String>());
         if text_w(ui, &cand, f) <= max_w {
             best = cand;
@@ -199,7 +199,7 @@ fn range_dropdown(ui: &mut Ui, rect: Rect, current: RangeKind) -> Option<RangeKi
         pos2(rect.max.x - 16.0, rect.center().y),
         Align2::RIGHT_CENTER,
         current.label(),
-        f.clone(),
+        f,
         label_color,
     );
     let c = pos2(rect.max.x - 8.0, rect.center().y);
@@ -442,7 +442,7 @@ pub fn render_analytics_panel(
         let y = grid_y + row as f32 * 17.;
         let tile = Rect::from_min_size(pos2(x, y), vec2(plan.pitch - 3., if strip { 64. } else { 14. }));
         let single = dates.len() == 1;
-        let resp = ui.interact(tile, ui.id().with(("history_activity", day)), if single { Sense::click() } else { Sense::hover() });
+        let resp = ui.interact(tile, ui.scope_id().with(("history_activity", day)), if single { Sense::click() } else { Sense::hover() });
         let fill = heat_color(secs, peak);
         if strip {
             let shade = super::row::lerp_color(AN_CARD, fill, 0.48);
@@ -577,7 +577,7 @@ pub fn render_analytics_panel(
 
     p.line_segment([pos2(inner_x, chart_bot + 0.5), pos2(inner_r, chart_bot + 0.5)], Stroke::new(1.0, AN_SEP));
     let values: Vec<f32> = points.iter().map(|(_, v)| *v as f32).collect();
-    let sampled = monotone_samples(&values, &x_of);
+    let sampled = monotone_samples(&values, x_of);
     let line_pts: Vec<egui::Pos2> = sampled.iter().map(|s| pos2(s.x, y_of(s.y))).collect();
 
     // Gradient area fill following the curve (3-row strips: strong under the
@@ -605,7 +605,7 @@ pub fn render_analytics_panel(
         let clip = p.clip_rect();
         let chart_clip = Rect::from_min_max(pos2(inner_x, chart_top - 4.0), pos2(inner_r, chart_bot + 1.0));
         p.with_clip_rect(wt_rect.intersect(clip).intersect(chart_clip)).add(egui::Shape::mesh(mesh));
-        p.add(egui::Shape::line(line_pts.clone(), Stroke::new(2.2, ACCENT)));
+        p.add(egui::Shape::line(line_pts, Stroke::new(2.2, ACCENT)));
     }
 
     if n == 1 && points[0].1 > 0 {

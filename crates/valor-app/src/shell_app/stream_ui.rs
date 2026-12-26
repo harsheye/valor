@@ -9,13 +9,19 @@ pub(super) const DELAY: Duration = Duration::from_millis(350);
 
 pub(super) fn dialog(id: Id) -> Modal {
     Modal::new(id)
-        .backdrop_color(Color32::from_black_alpha(182))
+        .backdrop_color(Color32::from_black_alpha(196))
         .frame(
             Frame::new()
-                .fill(Color32::from_gray(24))
+                .fill(Color32::from_rgb(16, 16, 20))
                 .inner_margin(24)
-                .stroke(Stroke::new(1., Color32::from_gray(55)))
-                .corner_radius(14),
+                .stroke(Stroke::new(1., Color32::from_white_alpha(28)))
+                .corner_radius(18)
+                .shadow(egui::Shadow {
+                    offset: [0, 22],
+                    blur: 52,
+                    spread: 2,
+                    color: Color32::from_black_alpha(180),
+                }),
         )
 }
 
@@ -57,24 +63,24 @@ pub(super) fn header(ui: &mut Ui, title: &str, warning: bool) -> bool {
 
 fn close_icon(ui: &Ui, row: Rect) -> bool {
     let painter = ui.painter();
-    let close = row.right_center() - vec2(16., 0.);
+    let close = row.right_center() - vec2(15., 0.);
     let response = ui.interact(
-        Rect::from_center_size(close, vec2(34., 34.)),
+        Rect::from_center_size(close, vec2(30., 30.)),
         ui.scope_id().with("dismiss"),
         Sense::click(),
     );
     painter.circle_filled(
         close,
-        16.,
-        Color32::from_gray(if response.hovered() || response.has_focus() {
-            66
+        14.,
+        Color32::from_white_alpha(if response.hovered() || response.has_focus() {
+            38
         } else {
-            39
+            18
         }),
     );
-    let xs = Stroke::new(1.7, Color32::WHITE);
-    painter.line_segment([close + vec2(-4.5, -4.5), close + vec2(4.5, 4.5)], xs);
-    painter.line_segment([close + vec2(4.5, -4.5), close + vec2(-4.5, 4.5)], xs);
+    let xs = Stroke::new(1.6, Color32::from_white_alpha(230));
+    painter.line_segment([close + vec2(-4.2, -4.2), close + vec2(4.2, 4.2)], xs);
+    painter.line_segment([close + vec2(4.2, -4.2), close + vec2(-4.2, 4.2)], xs);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Close"));
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -175,15 +181,129 @@ pub(super) fn pending(ctx: &Context, label: &str, reduced: bool) -> bool {
     cancel || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 
-pub(super) fn error_actions(ui: &mut Ui, message: &str) -> (bool, bool) {
-    ui.label(RichText::new(message).size(15.).color(SECONDARY));
-    ui.add_space(8.);
-    ui.horizontal_wrapped(|ui| {
-        let edit = ui.add(button("Edit links", true, 118.)).clicked();
-        let cancel = ui.add(button("Dismiss", false, 100.)).clicked();
-        (edit, cancel)
-    })
-    .inner
+pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, bool, bool) {
+    let w = ui.available_width();
+    let (hdr, _) = ui.allocate_exact_size(vec2(w, 46.), Sense::hover());
+    let hp = ui.painter_at(hdr.expand(24.));
+    let badge_c = hdr.left_center() + vec2(20., 0.);
+    for (r, a) in [(90., 9), (58., 14)] {
+        hp.circle_filled(badge_c, r, Color32::from_rgba_unmultiplied(235, 64, 52, a));
+    }
+    let badge_r = Rect::from_center_size(badge_c, vec2(40., 40.));
+    ui.painter().rect_filled(
+        badge_r,
+        egui::CornerRadius::same(12),
+        Color32::from_rgba_unmultiplied(229, 45, 55, 44),
+    );
+    ui.painter().rect_stroke(
+        badge_r,
+        egui::CornerRadius::same(12),
+        Stroke::new(1., Color32::from_rgba_unmultiplied(255, 110, 90, 95)),
+        egui::StrokeKind::Inside,
+    );
+    let warn_ink = Stroke::new(1.7, Color32::from_rgb(255, 128, 108));
+    ui.painter().circle_stroke(badge_c, 9.5, warn_ink);
+    ui.painter().line_segment([badge_c - vec2(0., 4.5), badge_c + vec2(0., 1.2)], warn_ink);
+    ui.painter().circle_filled(badge_c + vec2(0., 4.6), 1.1, warn_ink.color);
+
+    let close = close_icon(ui, hdr);
+    let tx = badge_r.right() + 14.;
+    ui.painter().text(
+        egui::pos2(tx, hdr.center().y - 10.),
+        Align2::LEFT_CENTER,
+        "Stream unavailable",
+        egui::FontId::proportional(20.),
+        Color32::WHITE,
+    );
+    let status_pill = if message.to_ascii_lowercase().contains("permission")
+        || message.to_ascii_lowercase().contains("sign in")
+    {
+        "403 · Access denied"
+    } else if message.to_ascii_lowercase().contains("expired")
+        || message.to_ascii_lowercase().contains("gone")
+        || message.to_ascii_lowercase().contains("removed")
+    {
+        "404 · Link expired"
+    } else {
+        "Connection error"
+    };
+    let pf = egui::FontId::proportional(10.5);
+    let pcol = Color32::from_rgb(255, 148, 122);
+    let pg = ui.painter().layout_no_wrap(status_pill.into(), pf.clone(), pcol);
+    let pr = Rect::from_min_size(
+        egui::pos2(tx, hdr.center().y + 4.),
+        vec2(pg.size().x + 14., 18.),
+    );
+    ui.painter().rect_filled(pr, egui::CornerRadius::same(9), Color32::from_rgba_unmultiplied(245, 110, 68, 34));
+    ui.painter().rect_stroke(
+        pr,
+        egui::CornerRadius::same(9),
+        Stroke::new(1., Color32::from_rgba_unmultiplied(245, 130, 88, 90)),
+        egui::StrokeKind::Inside,
+    );
+    ui.painter().text(pr.center(), Align2::CENTER_CENTER, status_pill, pf, pcol);
+
+    ui.add_space(10.);
+    ui.label(
+        RichText::new(message)
+            .size(13.5)
+            .color(Color32::from_gray(182)),
+    );
+
+    if !host.trim().is_empty() {
+        ui.add_space(8.);
+        let (chip, _) = ui.allocate_exact_size(vec2(w, 38.), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(chip, egui::CornerRadius::same(10), Color32::from_rgb(24, 24, 30));
+        p.rect_stroke(
+            chip,
+            egui::CornerRadius::same(10),
+            Stroke::new(1., Color32::from_white_alpha(20)),
+            egui::StrokeKind::Inside,
+        );
+        let gc = chip.left_center() + vec2(20., 0.);
+        let gs = Stroke::new(1.2, Color32::from_gray(155));
+        p.circle_stroke(gc, 6.5, gs);
+        p.line_segment([gc - vec2(6.5, 0.), gc + vec2(6.5, 0.)], gs);
+        p.add(egui::Shape::ellipse_stroke(gc, vec2(3.1, 6.5), gs));
+        let hf = egui::FontId::proportional(12.5);
+        let ht = valor_ui::ui_helpers::truncate_text_exact(p, host, hf.clone(), (w - 48.).max(80.));
+        p.text(
+            chip.left_center() + vec2(36., 0.),
+            Align2::LEFT_CENTER,
+            ht,
+            hf,
+            Color32::from_gray(205),
+        );
+    }
+
+    ui.add_space(14.);
+    let mut paste_new = false;
+    let mut edit = false;
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 8.;
+        let edit_btn = Button::new(
+            RichText::new("Edit links").size(13.5).strong().color(Color32::WHITE),
+        )
+        .fill(RED)
+        .stroke(Stroke::NONE)
+        .corner_radius(9)
+        .min_size(vec2(106., 36.));
+        if ui.add(edit_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            edit = true;
+        }
+        let paste_btn = Button::new(
+            RichText::new("Paste new link").size(13.5).color(Color32::WHITE),
+        )
+        .fill(Color32::from_rgb(38, 38, 46))
+        .stroke(Stroke::new(1., Color32::from_white_alpha(26)))
+        .corner_radius(9)
+        .min_size(vec2(126., 36.));
+        if ui.add(paste_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            paste_new = true;
+        }
+    });
+    (paste_new, edit, close)
 }
 
 #[cfg(test)]
@@ -194,8 +314,7 @@ mod tests {
     fn checking_link_close_icon_cancels() {
         let ctx = Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(640., 400.));
-        // Top-right anchored pill: close icon sits near right edge - 46, top + 45.
-        let pos = egui::pos2(screen.right() - 46., screen.top() + 45.);
+        let mut pos = screen.center();
         let mut cancelled = false;
         for frame in 0..6 {
             let mut events = vec![egui::Event::PointerMoved(pos)];
@@ -218,6 +337,13 @@ mod tests {
                 },
             );
             out.textures_delta.clear();
+            if frame == 2 {
+                pos = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Circle(c) if c.radius == 14. => Some(c.center),
+                    _ => None,
+                }).expect("visible close icon");
+                assert!(screen.contains(pos));
+            }
             assert_eq!(cancelled, frame == 5);
         }
     }
@@ -239,8 +365,7 @@ mod tests {
                             if error {
                                 dialog(Id::unique("network_contents")).show(ui.ctx(), |ui| {
                                     ui.set_width(super::width(ui.ctx(), 420.));
-                                    header(ui, "Stream unavailable", true);
-                                    error_actions(ui, valor_player::remote_zip::ACCESS_DENIED);
+                                    error_dialog(ui, valor_player::remote_zip::ACCESS_DENIED, "example.org");
                                 });
                             } else {
                                 pending(ui.ctx(), "Checking link", true);
@@ -250,7 +375,7 @@ mod tests {
                     out.textures_delta.clear();
                     if frame == 3 {
                         let expected: &[&str] = if error {
-                            &["Edit links", "Dismiss"]
+                            &["Edit links", "Paste new link"]
                         } else {
                             assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
                                 egui::Shape::Text(t) if t.galley.text() == "Cancel")));

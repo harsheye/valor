@@ -101,7 +101,7 @@ For a desktop media player that composites high-framerate, 4K video with semi-tr
 | **Pause Screen & Scrim** | `PauseDetailsOverlay.tsx:50-150` | **PORT** | Asymmetric dark scrim with title, season/episode, badges, and overview description. |
 | **Keybind System** | `KeyBinder.tsx:10-40`, `SettingsPage.tsx:1717-1738` | **PORT** | `HOTKEY_ACTIONS` ported to native keyboard handler with conflict detection and persistent user remapping. |
 | **HUD Order & HudPreview** | `HudPreview.tsx:12-50`, `SettingsPage.tsx:1742-1757` | **PORT** | Reorderable HUD dock controls persisted in `settings_kv` / `config.toml`. |
-| **9 Themes** | `_semantic.css:40-895`, `SettingsPage.tsx:50-60` | **PORT** | 9 Built-in skins in `valor-skins` (`midnight-slate` default, `ember-night`, `forest-mist`, `valor-crimson`, `black-ops`, `soft-paper`, `dark`, `light`, `auto`). |
+| **Themes** | `_semantic.css`, `SettingsPage.tsx` | **PORT** | Shell themes and player skins live in `valor-ui`. See section 8. |
 | **Home, History, Library** | `HomePage.tsx`, `HistoryPage.tsx`, `LibraryView.tsx` | **PORT** | Native dashboard views: Continue Watching shelves, History heatmap + date grouping, Library grid/list with SQLite FTS5 search. |
 | **SeriesDetailPage** | `SeriesDetailPage.tsx:1-650` | **PORT** | Season tabs, episode list, progress bars, play next episode button. |
 | **Subtitle Styling** | `SubtitleOverlay.tsx:10-65`, `SettingsPage.tsx:1600` | **REPLACED BY libmpv** | Rendered via libass with mpv properties: `sub-font`, `sub-font-size`, `sub-color`, `sub-border-color`, `sub-border-size`, `sub-pos`. Embedded ASS rendered bit-exact. |
@@ -394,22 +394,15 @@ CREATE TABLE IF NOT EXISTS skins_installed (
 
 ---
 
-## 8. Skin Token Model & Design Token Additions
+## 8. Shell themes and player skins
 
-The production themes from `_semantic.css` and `streaming-tokens.css` become the 9 built-in skins in `valor-skins`. The default skin is `midnight-slate`.
+The desktop app uses egui and eframe. Its default shell theme is `amber-dark`, set in [settings.rs](../crates/valor-core/src/settings.rs).
 
-| Production Token (`_semantic.css`) | Added in `SkinTokens` | Usage |
-| :--- | :--- | :--- |
-| `--surface-2` | `pub surface_2: String` | Cards, secondary elevated surfaces |
-| `--surface-3` | `pub surface_3: String` | Dropdowns, popovers, high elevation |
-| `--border` | `pub border: String` | Divider line colors, e.g. `#262D39` |
-| `--control-border` | `pub control_border: String` | Interactive input/slider borders |
-| `--text-3` | `pub text_3: String` | Subtle captions, disabled indicators |
-| `--on-accent` | `pub on_accent: String` | Contrast text on accent fill, e.g. `#0C1424` |
-| `--accent-soft` | `pub accent_soft: String` | Translucent active toggle background |
-| `--warning` | `pub warning: String` | Intro markers, warning badges, e.g. `#E3BD7A` |
-| `--scrim` | `pub scrim: String` | Pause screen scrim background gradient/color |
-| `--focus-ring` | `pub focus_ring: String` | Keyboard accessibility focus outline |
+- [skin.rs](../crates/valor-ui/src/skin.rs) embeds the VLC, Netflix and YouTube JSON files from [assets/skins](../assets/skins). It also reads custom JSON, ZIP and `.valorskin` bundles.
+- [shell_tokens.rs](../crates/valor-ui/src/shell_tokens.rs) resolves the selected theme into the colors and layout values used by the shell.
+- [skins/mod.rs](../crates/valor-ui/src/skins/mod.rs) registers and switches player renderers. See [Adding a player skin](adding-player-skin.md).
+
+The standalone `valor-skins` crate defines manifest and token types and provides CSS and SVG sanitizers. The desktop application has no dependency on it.
 
 ---
 

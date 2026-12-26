@@ -81,6 +81,42 @@ pub struct ServerMediaItem {
 }
 
 impl ServerMediaItem {
+    fn media_fingerprint(&self) -> &str {
+        if self.fingerprint.is_empty() { &self.stream_url } else { &self.fingerprint }
+    }
+
+    fn media_item(&self) -> valor_core::models::MediaItem {
+        valor_core::models::MediaItem {
+            peer_metadata: self.peer_metadata(),
+            id: format!("remote:{}:{}", self.server_id, self.id),
+            fingerprint: self.media_fingerprint().to_owned(),
+            file_path: self.stream_url.clone(),
+            title: self.title.clone(),
+            duration: self.duration_secs,
+            size_bytes: self.size_bytes,
+            width: self.width,
+            height: self.height,
+            is_hdr: self.is_hdr.unwrap_or(false),
+            video_codec: self.video_codec.clone(),
+            audio_codec: self.audio_codec.clone(),
+            series_id: self.series_name.clone(),
+            season_number: self.season_number,
+            episode_number: self.episode_number,
+            is_missing: !self.playable(),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    pub(crate) fn folder_item(&self) -> valor_core::models::MediaItem {
+        // Folder cards use neutral flags even when the library has richer metadata.
+        valor_core::models::MediaItem {
+            is_hdr: false,
+            is_missing: false,
+            ..self.media_item()
+        }
+    }
+
     pub fn playable(&self) -> bool {
         !self.source_unavailable && !self.stream_url.trim().is_empty()
     }
@@ -899,7 +935,12 @@ impl ShellState {
             })
             .expect("Failed to spawn folder worker thread");
 
-        let loaded_settings = valor_core::settings::Settings::load().unwrap_or_default();
+        let mut notices = Vec::new();
+        let loaded_settings = valor_core::settings::Settings::load().unwrap_or_else(|error| {
+            tracing::error!(kind = ?std::mem::discriminant(&error), "Could not load settings");
+            notices.push(("Settings unavailable", "Using defaults. Check config.toml and its permissions.".into(), std::time::Instant::now()));
+            Default::default()
+        });
         let initial_lib_view = if loaded_settings.library_view_mode.eq_ignore_ascii_case("list") {
             crate::view_models::ViewMode::List
         } else {
@@ -987,7 +1028,7 @@ impl ShellState {
             exclude_modal_root: None,
             exclude_modal_current: None,
             scan_modal_open: false,
-            notices: Vec::new(),
+            notices,
             status_toast: None,
             library_filter: crate::view_models::FilterPill::All,
             library_sort: crate::view_models::SortOption::DateAddedDesc,
@@ -1443,10 +1484,23 @@ impl ShellState {
         self.notices.truncate(3);
     }
 
-    pub fn save_preferences(&mut self) {
+    pub fn persist_settings(&mut self) -> bool {
         match self.settings.save() {
-            Ok(_) => self.notify("Settings saved", "Your changes are saved on this device."),
-            Err(_) => self.notify("Save failed", "Could not save your settings."),
+            Ok(()) => true,
+            Err(error) => {
+                // A TOML parse error can contain the original line, including credentials.
+                if let valor_core::settings::SettingsError::Io(source) = error {
+                    tracing::error!(%source, "Could not write settings");
+                }
+                self.notify("Save failed", "Changes are temporary. Check config.toml and its permissions.");
+                false
+            }
+        }
+    }
+
+    pub fn save_preferences(&mut self) {
+        if self.persist_settings() {
+            self.notify("Settings saved", "Your changes are saved on this device.");
         }
     }
 
@@ -1537,38 +1591,15 @@ impl ShellState {
                 active.iter().map(|i| i.fingerprint.clone()).collect();
             for r in self.connected_items() {
                 if r.kind == "music" { continue; }
-                let fp = if r.fingerprint.is_empty() {
-                    r.stream_url.clone()
-                } else {
-                    r.fingerprint.clone()
-                };
-                if local_fps.contains(fp.as_str()) {
+                let fp = r.media_fingerprint();
+                if local_fps.contains(fp) {
                     continue;
                 }
-                active.push(valor_core::models::MediaItem {
-                    peer_metadata: if r.server_kind == "network-zip" && self.tmdb_overrides.contains_key(&fp) {
-                        None
-                    } else {
-                        r.peer_metadata()
-                    },
-                    id: format!("remote:{}:{}", r.server_id, r.id),
-                    fingerprint: fp,
-                    file_path: r.stream_url.clone(),
-                    title: r.title.clone(),
-                    duration: r.duration_secs,
-                    size_bytes: r.size_bytes,
-                    width: r.width,
-                    height: r.height,
-                    is_hdr: r.is_hdr.unwrap_or(false),
-                    video_codec: r.video_codec.clone(),
-                    audio_codec: r.audio_codec.clone(),
-                    series_id: r.series_name.clone(),
-                    season_number: r.season_number,
-                    episode_number: r.episode_number,
-                    is_missing: !r.playable(),
-                    created_at: chrono::Utc::now(),
-                    updated_at: chrono::Utc::now(),
-                });
+                let mut item = r.media_item();
+                if r.server_kind == "network-zip" && self.tmdb_overrides.contains_key(fp) {
+                    item.peer_metadata = None;
+                }
+                active.push(item);
             }
         }
         let mut known:HashSet<_>=active.iter().map(|m|m.fingerprint.clone()).collect();
@@ -1803,7 +1834,7 @@ impl ShellState {
             self.exclude_modal_current = None;
         } else if self.settings_modal_open {
             // Settings owns its nested confirmation and shortcuts dialogs.
-            ctx.data_mut(|d| d.insert_temp(egui::Id::new("settings_dismiss_top"), true));
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("settings_dismiss_top"), true));
         } else if self.theme_modal_open {
             self.theme_modal_open = false;
         } else if self.scan_modal_open {
@@ -1819,11 +1850,7 @@ impl ShellState {
         } else if self.active_popup.take().is_some() {
             self.search_focused = false;
             self.search_dropdown_dismissed = true;
-        } else if self.history_ui.repeat_watch.take().is_some() || self.selected_media_info.take().is_some() {
-            return true;
-        } else {
-            return false;
-        }
+        } else { return self.history_ui.repeat_watch.take().is_some() || self.selected_media_info.take().is_some() }
         true
     }
 
@@ -2110,7 +2137,7 @@ mod overlay_escape_tests {
 
         // Movies empty, Shows non-empty -> opens Shows (Series).
         let show = make_item("s1", "/tv/Show.S01E01.mkv", Some(1), Some(1));
-        state.ensure_library_models(&[show.clone()], &pos);
+        state.ensure_library_models(&[show], &pos);
         state.apply_default_library_tab();
         assert_eq!(state.library_tab, crate::view_models::LibraryTab::Series);
 

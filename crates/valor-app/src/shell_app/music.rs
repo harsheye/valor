@@ -75,6 +75,8 @@ struct Info {
 #[derive(Default)]
 pub(super) struct Music {
     lists: std::collections::BTreeMap<String, Vec<String>>,
+    lists_unavailable: bool,
+    stats_unavailable: bool,
     selected: String,
     picker: bool,
     draft: String,
@@ -117,18 +119,28 @@ impl Drop for Music {
 impl Music {
     pub(super) fn new(db: Database) -> Self {
         let mut player = Self::default();
-        player.stats = db
-            .get_kv(AUDIO_STATS)
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_str(&v).ok())
-            .unwrap_or_default();
-        player.lists = db
-            .get_kv(PLAYLISTS)
-            .ok()
-            .flatten()
-            .and_then(|v| serde_json::from_str(&v).ok())
-            .unwrap_or_default();
+        fn read<T: serde::de::DeserializeOwned + Default>(db: &Database, key: &str) -> Result<T, String> {
+            match db.get_kv(key).map_err(|e| e.to_string())? {
+                Some(raw) => serde_json::from_str(&raw).map_err(|e| e.to_string()),
+                None => Ok(T::default()),
+            }
+        }
+        match read(&db, AUDIO_STATS) {
+            Ok(stats) => player.stats = stats,
+            Err(error) => {
+                tracing::warn!(%error, "Could not read listening statistics");
+                player.stats_unavailable = true;
+                player.notice = "Listening statistics unavailable".into();
+            }
+        }
+        match read(&db, PLAYLISTS) {
+            Ok(lists) => player.lists = lists,
+            Err(error) => {
+                tracing::warn!(%error, "Could not read music playlists");
+                player.lists_unavailable = true;
+                player.notice = "Music playlists unavailable".into();
+            }
+        }
         player.selected = player.lists.keys().next().cloned().unwrap_or_default();
         player.db = Some(db);
         player
@@ -151,32 +163,47 @@ impl Music {
         }
     }
 
-    fn save_lists(&mut self) {
+    fn edit_lists(&mut self, edit: impl FnOnce(&mut std::collections::BTreeMap<String, Vec<String>>)) -> bool {
+        if self.lists_unavailable {
+            self.notice = "Cannot edit playlists until saved lists can be read".into();
+            return false;
+        }
+        let mut lists = self.lists.clone();
+        edit(&mut lists);
         if let Some(db) = &self.db {
-            if db
-                .set_kv(PLAYLISTS, &serde_json::to_string(&self.lists).unwrap())
-                .is_err()
-            {
+            let saved = serde_json::to_string(&lists).map_err(|e| e.to_string())
+                .and_then(|raw| db.set_kv(PLAYLISTS, &raw).map_err(|e| e.to_string()));
+            if let Err(error) = saved {
+                tracing::warn!(%error, "Could not save music playlists");
                 self.notice = "Could not save music playlists".into();
+                return false;
             }
         }
+        self.lists = lists;
+        true
     }
 
     fn add_to_list(&mut self, name: String) {
-        let keys = self.lists.entry(name.clone()).or_default();
-        self.notice = if let Some(song) = self.target.take() {
-            self.confirmation = Some((song.key.clone(), "folder-plus", Instant::now()));
-            if keys.contains(&song.key) {
-                format!("Already in {name}")
-            } else {
-                keys.push(song.key);
-                format!("Added to {name}")
+        let key = self.target.as_ref().map(|song| song.key.clone());
+        let mut added = false;
+        if !self.edit_lists(|lists| {
+            let keys = lists.entry(name.clone()).or_default();
+            if let Some(key) = key {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                    added = true;
+                }
             }
+        }) {
+            return;
+        }
+        self.notice = if let Some(song) = self.target.take() {
+            self.confirmation = Some((song.key, "folder-plus", Instant::now()));
+            if added { format!("Added to {name}") } else { format!("Already in {name}") }
         } else {
             format!("Created {name}")
         };
         self.selected = name;
-        self.save_lists();
         self.picker = false;
         self.draft.clear();
     }
@@ -230,7 +257,7 @@ impl Music {
                 .inner_margin(if equalizer { 18 } else { 22 })
                 .corner_radius(20);
             let mut close = false;
-            let modal = egui::Modal::new(egui::Id::new(("audio_dialog", equalizer)))
+            let modal = egui::Modal::new(egui::Id::unique(("audio_dialog", equalizer)))
                 .frame(frame)
                 .backdrop_color(Color32::from_black_alpha(165))
                 .show(ctx, |ui| {
@@ -455,7 +482,7 @@ impl Music {
         }
         if let Some((start, msg)) = &self.toast {
             if start.elapsed() < Duration::from_secs(2) {
-                egui::Area::new(egui::Id::new("music_notice"))
+                egui::Area::new(egui::Id::unique("music_notice"))
                     .order(egui::Order::Tooltip)
                     .anchor(egui::Align2::CENTER_BOTTOM, [0., -94.])
                     .show(ctx, |ui| {
@@ -470,13 +497,18 @@ impl Music {
         }
     }
     fn flush(&mut self) {
-        if !self.dirty {
+        if !self.dirty || self.stats_unavailable {
             return;
         }
-        if let (Some(db), Ok(json)) = (&self.db, serde_json::to_string(&self.stats)) {
-            if db.set_kv(AUDIO_STATS, &json).is_ok() {
-                self.dirty = false;
-                self.saved = Some(Instant::now());
+        let Some(db) = &self.db else { return };
+        self.saved = Some(Instant::now());
+        let result = serde_json::to_string(&self.stats).map_err(|e| e.to_string())
+            .and_then(|raw| db.set_kv(AUDIO_STATS, &raw).map_err(|e| e.to_string()));
+        match result {
+            Ok(()) => self.dirty = false,
+            Err(error) => {
+                tracing::warn!(%error, "Could not save listening statistics");
+                self.notice = "Could not save listening statistics".into();
             }
         }
     }
@@ -793,7 +825,7 @@ impl Music {
                 let repeat = at(-4.);
                 let hit = egui::Rect::from_center_size(repeat, egui::vec2(36., 36.));
                 let response = ui
-                    .interact(hit, ui.id().with("music_repeat"), egui::Sense::click())
+                    .interact(hit, ui.scope_id().with("music_repeat"), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(match self.repeats_left {
                         0 => "Repeat once",
@@ -888,7 +920,7 @@ impl Music {
                     t.text_secondary,
                 );
                 open = ui
-                    .interact(hit, ui.id().with("song"), egui::Sense::click())
+                    .interact(hit, ui.scope_id().with("song"), egui::Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked();
                 if icon(ui, icons, "skip-back", at(-1.), t.text_primary) {
@@ -921,7 +953,7 @@ impl Music {
                 let response = ui
                     .interact(
                         edge.expand2(egui::vec2(0., 8.)),
-                        ui.id().with("song_edge"),
+                        ui.scope_id().with("song_edge"),
                         egui::Sense::click_and_drag(),
                     )
                     .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1267,7 +1299,7 @@ impl Music {
                     ))
                 }
                 if ui
-                    .interact(r, ui.id().with(("music_tab", i)), Sense::click())
+                    .interact(r, ui.scope_id().with(("music_tab", i)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
@@ -1350,7 +1382,7 @@ impl Music {
         let ui = &mut body_ui;
         let mut bounds = clip_bounds.translate(vec2(slide_dx, 0.0));
         if playlists {
-            self.playlist_browser(ui, icons, bounds, t, panel, accent, state);
+            self.playlist_browser(ui, icons, bounds, t, (panel, accent), state);
             return;
         }
         if state.music_tab == 3 && state.music_inside_list {
@@ -1695,7 +1727,7 @@ impl Music {
                             );
                         }
                         if ui
-                            .interact(hit, ui.id().with(("audio_song", i)), Sense::click())
+                            .interact(hit, ui.scope_id().with(("audio_song", i)), Sense::click())
                             .on_hover_text(format!("{title} · {duration}\n{artist}\n{details}"))
                             .on_hover_cursor(egui::CursorIcon::PointingHand)
                             .clicked()
@@ -1728,10 +1760,12 @@ impl Music {
                         if state.music_tab == 3
                             && icon(ui, icons, "minus", end - vec2(114., 0.), t.text_secondary)
                         {
-                            if let Some(keys) = self.lists.get_mut(&self.selected) {
-                                keys.retain(|key| key != &s.key)
-                            }
-                            self.save_lists();
+                            let selected = self.selected.clone();
+                            self.edit_lists(|lists| {
+                                if let Some(keys) = lists.get_mut(&selected) {
+                                    keys.retain(|key| key != &s.key);
+                                }
+                            });
                         }
                     }
                 }
@@ -1744,8 +1778,7 @@ impl Music {
         icons: &IconRegistry,
         area: egui::Rect,
         t: &ShellTokens,
-        panel: Color32,
-        accent: Color32,
+        (panel, accent): (Color32, Color32),
         state: &mut valor_ui::shell_state::ShellState,
     ) {
         use egui::{pos2, vec2, Align2, FontId, Rect, Sense};
@@ -1882,7 +1915,7 @@ fn icon(
     let response = ui
         .interact(
             r,
-            ui.id().with(("audio_icon", c.x as i32, c.y as i32)),
+            ui.scope_id().with(("audio_icon", c.x as i32, c.y as i32)),
             egui::Sense::click(),
         )
         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1928,7 +1961,7 @@ fn bar(
         .circle_filled(filled.right_center(), 4., accent);
     let resp = ui.interact(
         r.expand2(egui::vec2(0., 8.)),
-        ui.id().with(id),
+        ui.scope_id().with(id),
         egui::Sense::click_and_drag(),
     );
     if resp.clicked() || resp.dragged() {
@@ -2047,9 +2080,25 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_music_data_is_never_replaced_with_empty_defaults() {
+        let db = Database::in_memory().unwrap();
+        for key in [PLAYLISTS, AUDIO_STATS] {
+            db.set_kv(key, "{invalid").unwrap();
+        }
+        let mut music = Music::new(db.clone());
+        music.add_to_list("Mix".into());
+        assert!(music.lists.is_empty());
+        music.dirty = true;
+        drop(music);
+        for key in [PLAYLISTS, AUDIO_STATS] {
+            assert_eq!(db.get_kv(key).unwrap().as_deref(), Some("{invalid"));
+        }
+    }
+
+    #[test]
     fn music_lists_persist_in_order_without_duplicates() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Database::open(&dir.path().join("library.db")).unwrap();
+        let db = Database::open(dir.path().join("library.db")).unwrap();
         let mut music = Music::new(db.clone());
         for path in ["b.wav", "a.wav", "b.wav"] {
             music.target = Some(Song::local(path.as_ref()));
@@ -2098,7 +2147,7 @@ mod tests {
         wav.resize(32044, 0);
         std::fs::write(&path, &wav).unwrap();
         std::fs::write(dir.path().join("tiny.mp4"), &wav).unwrap();
-        let db = valor_core::db::Database::open(&dir.path().join("library.db")).unwrap();
+        let db = valor_core::db::Database::open(dir.path().join("library.db")).unwrap();
         db.add_folder_path(dir.path()).unwrap();
         valor_library::scanner::scan_directory(
             dir.path(),

@@ -96,7 +96,9 @@ impl SeriesTrackMemory {
 
     pub(super) fn save(&self, db: &valor_core::db::Database) {
         if let Ok(json) = serde_json::to_string(&self.prefs) {
-            let _ = db.set_kv(SERIES_TRACK_PREFS_KV, &json);
+            if let Err(error) = db.set_kv(SERIES_TRACK_PREFS_KV, &json) {
+                tracing::warn!(%error, "Could not persist sound data");
+            }
         }
     }
 
@@ -316,22 +318,20 @@ impl SoundPreferences {
         self.save_due = Some(Instant::now() + Duration::from_millis(400));
     }
 
-    pub(super) fn update(&mut self, ctx: &egui::Context, player: &PlayerService, s: &Settings) {
-        self.apply_output(player, s);
+    pub(super) fn update(&mut self, ctx: &egui::Context, player: &PlayerService, state: &mut valor_ui::shell_state::ShellState) {
+        self.apply_output(player, &state.settings);
         if let Some(due) = self.save_due {
             if let Some(delay) = due.checked_duration_since(Instant::now()) {
                 ctx.request_repaint_after(delay);
             } else {
-                self.flush(s);
+                self.flush(state);
             }
         }
     }
 
-    pub(super) fn flush(&mut self, s: &Settings) {
+    pub(super) fn flush(&mut self, state: &mut valor_ui::shell_state::ShellState) {
         if self.save_due.take().is_some() {
-            if let Err(error) = s.save() {
-                tracing::warn!("Could not save sound settings: {error}");
-            }
+            state.persist_settings();
         }
     }
 }

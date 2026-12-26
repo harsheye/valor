@@ -52,7 +52,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
         ui.spacing_mut().item_spacing = vec2(8., 8.);
         if button_with_state(
             ui,
-            ui.id().with("nf_hdr_share"),
+            ui.scope_id().with("nf_hdr_share"),
             "folder-plus",
             "Share media",
             "Share media",
@@ -66,7 +66,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
         }
         if button_with_state(
             ui,
-            ui.id().with("nf_hdr_sync_all"),
+            ui.scope_id().with("nf_hdr_sync_all"),
             "arrows-clockwise",
             "Sync all",
             "Syncing",
@@ -81,7 +81,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
         }
         if button_with_state(
             ui,
-            ui.id().with("nf_hdr_scan"),
+            ui.scope_id().with("nf_hdr_scan"),
             "screencast",
             "Scan nearby",
             "Scanning LAN",
@@ -96,7 +96,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
         }
         if button_with_state(
             ui,
-            ui.id().with("nf_hdr_stream"),
+            ui.scope_id().with("nf_hdr_stream"),
             "cloud",
             "Open stream",
             "Open stream",
@@ -149,7 +149,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
             ui.spacing_mut().item_spacing = vec2(8., 8.);
             if button_with_state(
                 ui,
-                ui.id().with("nf_hdr_stream_wrap"),
+                ui.scope_id().with("nf_hdr_stream_wrap"),
                 "cloud",
                 "Open stream",
                 "Open stream",
@@ -163,7 +163,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
             }
             if button_with_state(
                 ui,
-                ui.id().with("nf_hdr_scan_wrap"),
+                ui.scope_id().with("nf_hdr_scan_wrap"),
                 "screencast",
                 "Scan nearby",
                 "Scanning LAN",
@@ -178,7 +178,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
             }
             if button_with_state(
                 ui,
-                ui.id().with("nf_hdr_sync_all_wrap"),
+                ui.scope_id().with("nf_hdr_sync_all_wrap"),
                 "arrows-clockwise",
                 "Sync all",
                 "Syncing",
@@ -193,7 +193,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
             }
             if button_with_state(
                 ui,
-                ui.id().with("nf_hdr_share_wrap"),
+                ui.scope_id().with("nf_hdr_share_wrap"),
                 "folder-plus",
                 "Share media",
                 "Share media",
@@ -259,7 +259,7 @@ fn navigation(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens) {
     for (idx, (id, name, count)) in sections.into_iter().enumerate() {
         let r = Rect::from_min_size(pos2(first + idx as f32 * slot, bar_rect.top()), vec2(slot, bar_h));
         let resp = ui
-            .interact(r, ui.id().with(("nf_net_tab", id)), Sense::click())
+            .interact(r, ui.scope_id().with(("nf_net_tab", id)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         if resp.clicked() {
             state.network_active_section = id;
@@ -393,7 +393,7 @@ pub(super) fn discovery(
         ui.add_space(14.);
         if button_with_state(
             ui,
-            ui.id().with("nf_discovery_scan"),
+            ui.scope_id().with("nf_discovery_scan"),
             "screencast",
             "Scan nearby",
             "Scanning LAN",

@@ -14,7 +14,7 @@ jobs:
       fail-fast: false
       matrix:
         # macos-latest runners are Apple Silicon (arm64) — this is the
-        # Apple Silicon build path; release.yml packages the .app bundle.
+        # Apple Silicon build path; macos-dmg.yml packages the .app bundle.
         os: [windows-latest, ubuntu-latest, macos-latest]
 
     steps:

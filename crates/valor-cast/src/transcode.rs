@@ -349,12 +349,18 @@ pub fn plan_cast_route(
 
     let (ffmpeg_encoder, enc_name) = select_video_encoder(prefs, avail);
 
-    if !needs_video_transcode && !audio_needs_transcode && container_native {
+    let native = !needs_video_transcode && !audio_needs_transcode && container_native;
+    if native || !has_ffmpeg {
+        let (label, reason) = if native {
+            ("Direct Play", format!("{container} native direct play"))
+        } else {
+            ("Direct Play (FFmpeg not found)", "FFmpeg binary unavailable; falling back to direct stream".into())
+        };
         return CastPlan {
             mode: CastRouteMode::DirectPlay,
             ffmpeg_encoder,
-            encoder_label: "Direct Play".into(),
-            reason: format!("{container} native direct play"),
+            encoder_label: label.into(),
+            reason,
             selected_audio_idx: selected_audio,
             source_hdr: is_hdr,
             selected_subtitle_idx: selected_subtitle,
@@ -379,35 +385,6 @@ pub fn plan_cast_route(
         };
     }
 
-    if !has_ffmpeg {
-        return CastPlan {
-            mode: CastRouteMode::DirectPlay,
-            ffmpeg_encoder,
-            encoder_label: "Direct Play (FFmpeg not found)".into(),
-            reason: "FFmpeg binary unavailable; falling back to direct stream".into(),
-            selected_audio_idx: selected_audio,
-            source_hdr: is_hdr,
-            selected_subtitle_idx: selected_subtitle,
-            burn_subtitles: false,
-            burn_subtitle_background: false,
-            external_sub_path,
-            scale_height: None,
-            max_bitrate_mbps: prefs.max_bitrate_mbps,
-            force_sdr: false,
-            force_stereo: false,
-            normalize_loudness: false,
-            audio_copy: true,
-            scale_plan: crate::color::ScalePlan::Native,
-            peak_nits,
-            tonemap_no_zimg: !avail.zimg,
-            source_fps,
-            nvdec: avail.nvdec,
-            hevc_hw: avail.hevc_nvenc,
-            capped: prefs.max_bitrate_mbps > 0,
-            audio_track_count,
-            subtitle_track_count,
-        };
-    }
 
     if !needs_video_transcode && video_codec_native {
         let mut reasons = Vec::new();
@@ -1610,11 +1587,8 @@ mod tests {
         args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str())
     }
 
-    #[test]
-    fn gop_aligns_to_segment_and_no_forced_fps30() {
-        // 24fps film, 2s segments -> -g 48 (one keyframe per segment),
-        // never the old -g 24 @ forced-30fps (=0.8s GOPs, +30% bytes).
-        let mut plan = CastPlan {
+    fn nvenc_1080p_plan() -> CastPlan {
+        CastPlan {
             mode: CastRouteMode::HlsTranscode,
             ffmpeg_encoder: "h264_nvenc",
             encoder_label: "NVIDIA (NVENC)".into(),
@@ -1640,7 +1614,14 @@ mod tests {
             capped: false,
             audio_track_count: 1,
             subtitle_track_count: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn gop_aligns_to_segment_and_no_forced_fps30() {
+        // 24fps film, 2s segments -> -g 48 (one keyframe per segment),
+        // never the old -g 24 @ forced-30fps (=0.8s GOPs, +30% bytes).
+        let mut plan = nvenc_1080p_plan();
         let args = build_ffmpeg_hls_args(Path::new("in.mkv"), Path::new("out"), 0.0, &plan);
         assert_eq!(arg_after(&args, "-g"), Some("48"));
         assert_eq!(arg_after(&args, "-keyint_min"), Some("48"));
@@ -1724,33 +1705,7 @@ mod tests {
 
     #[test]
     fn abr_args_use_shared_gop_and_fmp4() {
-        let plan = CastPlan {
-            mode: CastRouteMode::HlsTranscode,
-            ffmpeg_encoder: "h264_nvenc",
-            encoder_label: "NVIDIA (NVENC)".into(),
-            reason: String::new(),
-            selected_audio_idx: 0,
-            source_hdr: false,
-            selected_subtitle_idx: None,
-            burn_subtitles: false,
-            burn_subtitle_background: false,
-            external_sub_path: None,
-            scale_height: Some(1080),
-            max_bitrate_mbps: 0,
-            force_sdr: false,
-            force_stereo: false,
-            normalize_loudness: false,
-            audio_copy: true,
-            scale_plan: crate::color::ScalePlan::Native,
-            peak_nits: 0,
-            tonemap_no_zimg: true,
-            source_fps: 24.0,
-            nvdec: true,
-            hevc_hw: true,
-            capped: false,
-            audio_track_count: 1,
-            subtitle_track_count: 0,
-        };
+        let plan = nvenc_1080p_plan();
         let cache = HlsCacheOptions { abr_ladder: true, fmp4: true, keep_segments: true, ..Default::default() };
         let args = build_ffmpeg_hls_args_with_cache(Path::new("in.mkv"), Path::new("out"), 0.0, &plan, &cache);
         assert_eq!(arg_after(&args, "-g:0"), Some("48"));

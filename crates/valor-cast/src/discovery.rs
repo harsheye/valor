@@ -106,7 +106,7 @@ pub fn discover_lan_devices(timeout: Duration) -> Vec<CastDevice> {
     }
 
     let mut devices: Vec<CastDevice> = found.into_values().collect();
-    devices.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    devices.sort_by_key(|a| a.name.to_lowercase());
     devices
 }
 
@@ -134,15 +134,12 @@ fn discover_ssdp(bind_ip: Ipv4Addr, timeout: Duration) -> Vec<CastDevice> {
     let mut seen_locations: HashMap<String, (String, String, String)> = HashMap::new();
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline {
-        match sock.recv_from(&mut buf) {
-            Ok((n, _peer)) => {
-                let txt = String::from_utf8_lossy(&buf[..n]);
-                if let Some((loc, st, server, usn)) = parse_ssdp_headers(&txt) {
-                    let key = if usn.is_empty() { loc.clone() } else { usn };
-                    seen_locations.entry(loc).or_insert((st, server, key));
-                }
+        if let Ok((n, _peer)) = sock.recv_from(&mut buf) {
+            let txt = String::from_utf8_lossy(&buf[..n]);
+            if let Some((loc, st, server, usn)) = parse_ssdp_headers(&txt) {
+                let key = if usn.is_empty() { loc.clone() } else { usn };
+                seen_locations.entry(loc).or_insert((st, server, key));
             }
-            Err(_) => {}
         }
     }
 
@@ -372,11 +369,8 @@ fn discover_mdns(bind_ip: Ipv4Addr, timeout: Duration) -> Vec<CastDevice> {
     let mut host_ips: HashMap<String, Ipv4Addr> = HashMap::new();
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline {
-        match sock.recv_from(&mut buf) {
-            Ok((n, peer)) => {
-                parse_mdns_packet(&buf[..n], peer.ip(), &mut services, &mut host_ips);
-            }
-            Err(_) => {}
+        if let Ok((n, peer)) = sock.recv_from(&mut buf) {
+            parse_mdns_packet(&buf[..n], peer.ip(), &mut services, &mut host_ips);
         }
     }
 
@@ -397,10 +391,10 @@ fn discover_mdns(bind_ip: Ipv4Addr, timeout: Duration) -> Vec<CastDevice> {
             (CastProtocol::Roku, "roku-", 8060)
         } else if lower.contains("_airplay._tcp") {
             let model_low = rec.txt.get("model").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            if !model_low.contains("appletv") && !model_low.contains("webos") {
-                if !rec.txt.get("features").is_some_and(|f| !f.is_empty()) {
-                    continue;
-                }
+            if !model_low.contains("appletv") && !model_low.contains("webos")
+                && !rec.txt.get("features").is_some_and(|f| !f.is_empty())
+            {
+                continue;
             }
             (CastProtocol::AirPlay, "airplay-", 7000)
         } else {

@@ -1,5 +1,3 @@
-#![allow(unused_must_use)]
-
 use egui::{
     pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId,
     Frame, Id, Key, Layout, Mesh, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
@@ -356,7 +354,7 @@ pub fn render_modal(
 
     let dismiss = ui
         .ctx()
-        .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("settings_dismiss_top")))
+        .data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("settings_dismiss_top")))
         .unwrap_or(false);
     if dismiss || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         if confirm_dialog.is_some() {
@@ -472,11 +470,9 @@ pub fn render_modal(
 
             let active_idx = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
             let cat = &SETTINGS_CATEGORIES[active_idx];
-            let body_w = inner_ui.available_width();
-            let stack_controls = body_w < 620.0;
             let (cue_opacity, cue_dy) = crate::ui_helpers::arke_cue_transition(
                 &inner_ui,
-                egui::Id::new("valor_settings_body_cue"),
+                egui::Id::unique("valor_settings_body_cue"),
                 active_idx,
                 state.settings_reduce_motion,
             );
@@ -504,7 +500,6 @@ pub fn render_modal(
                                     ui,
                                     state,
                                     mt,
-                                    stack_controls,
                                     icons,
                                     &mut shortcuts_open,
                                     &mut slider_is_dragging,
@@ -740,7 +735,7 @@ fn render_tab_strip(
         );
         if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
             ui,
-            egui::Id::new("valor_settings_tab_glide"),
+            egui::Id::unique("valor_settings_tab_glide"),
             Some(active_idx),
             active_tab_rect,
             state.settings_reduce_motion,
@@ -922,110 +917,121 @@ fn flat_icon_toggle_row(
     changed
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum SliderStyle { Slim, Cache }
+
+fn slider_track(
+    ui: &mut Ui,
+    value: &mut i32,
+    range: RangeInclusive<i32>,
+    track_w: f32,
+    style: SliderStyle,
+    tokens: &ShellTokens,
+) -> Response {
+    let min_v = *range.start();
+    let max_v = *range.end();
+    *value = (*value).clamp(min_v, max_v);
+    let height = if style == SliderStyle::Cache { 26.0 } else { 36.0 };
+    let (hit_rect, mut resp) =
+        ui.allocate_exact_size(vec2(track_w, height), Sense::click_and_drag());
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let thumb_r = if style == SliderStyle::Slim {
+        8.0
+    } else if resp.hovered() || resp.dragged() {
+        8.5_f32
+    } else {
+        7.5_f32
+    };
+    let usable_left = hit_rect.left() + thumb_r;
+    let usable_right = hit_rect.right() - thumb_r;
+    let usable_w = (usable_right - usable_left).max(1.0);
+    if resp.clicked() || resp.dragged() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let t = ((pos.x - usable_left) / usable_w).clamp(0.0, 1.0);
+            let new_val = (min_v as f32 + t * (max_v - min_v) as f32).round() as i32;
+            if new_val != *value {
+                *value = new_val;
+                resp.mark_changed();
+            }
+        }
+        if style == SliderStyle::Cache { resp.request_focus(); }
+    }
+    if resp.has_focus() && !ui.ctx().egui_wants_keyboard_input() {
+        let step = ui.input(|i| if i.modifiers.shift { 5 } else { 1 });
+        let mut next = *value;
+        ui.input(|i| {
+            if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowUp) {
+                next = (*value + step).min(max_v);
+            } else if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown) {
+                next = (*value - step).max(min_v);
+            }
+        });
+        if next != *value {
+            *value = next;
+            resp.mark_changed();
+        }
+    }
+    if ui.is_rect_visible(hit_rect) {
+        let frac = if max_v > min_v {
+            (*value - min_v) as f32 / (max_v - min_v) as f32
+        } else {
+            0.0
+        }
+        .clamp(0.0, 1.0);
+        let thumb_x = usable_left + frac * usable_w;
+        let cy = hit_rect.center().y;
+        let track_rect = Rect::from_min_max(
+            pos2(hit_rect.left(), cy - 2.2),
+            pos2(hit_rect.right(), cy + 2.2),
+        );
+        ui.painter()
+            .rect_filled(track_rect, CornerRadius::same(2), tokens.control_track);
+        if frac > 0.0 {
+            let fill_rect = Rect::from_min_max(
+                pos2(hit_rect.left(), cy - 2.2),
+                pos2(thumb_x.max(hit_rect.left() + 4.0), cy + 2.2),
+            );
+            ui.painter()
+                .rect_filled(fill_rect, CornerRadius::same(2), tokens.accent);
+        }
+        let thumb_center = pos2(thumb_x, cy);
+        if resp.has_focus() || (style == SliderStyle::Cache && resp.dragged()) {
+            let accent = if style == SliderStyle::Cache { tokens.accent.gamma_multiply(0.85) } else { tokens.accent };
+            ui.painter().circle_stroke(
+                thumb_center,
+                thumb_r + 3.0,
+                Stroke::new(2.0, accent),
+            );
+        }
+        ui.painter()
+            .circle_filled(thumb_center, thumb_r, Color32::WHITE);
+        ui.painter().circle_stroke(
+            thumb_center,
+            thumb_r,
+            Stroke::new(1.0, Color32::from_black_alpha(60)),
+        );
+    }
+    resp
+}
+
 fn slim_slider(
     ui: &mut Ui,
-    id: Id,
     value: &mut i32,
     range: RangeInclusive<i32>,
     value_text: &str,
     tokens: &ShellTokens,
 ) -> (Response, bool) {
-    let min_v = *range.start();
-    let max_v = *range.end();
-    *value = (*value).clamp(min_v, max_v);
-
     let avail = ui.available_width().max(130.0);
     let label_w = 50.0;
     let track_w = (avail - label_w - 10.0).max(80.0);
 
-    let mut resp_out = None;
-    ui.allocate_ui_with_layout(
+    let resp = ui.allocate_ui_with_layout(
         vec2(avail, 36.0),
         Layout::left_to_right(Align::Center),
         |ui| {
-            let (hit_rect, mut resp) =
-                ui.allocate_exact_size(vec2(track_w, 36.0), Sense::click_and_drag());
-            if resp.hovered() || resp.dragged() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-
-            let thumb_r = 8.0_f32;
-            let usable_left = hit_rect.left() + thumb_r;
-            let usable_right = hit_rect.right() - thumb_r;
-            let usable_w = (usable_right - usable_left).max(1.0);
-
-            if resp.clicked() || resp.dragged() {
-                if let Some(pos) = resp.interact_pointer_pos() {
-                    let t = ((pos.x - usable_left) / usable_w).clamp(0.0, 1.0);
-                    let new_val = (min_v as f32 + t * (max_v - min_v) as f32).round() as i32;
-                    if new_val != *value {
-                        *value = new_val;
-                        resp.mark_changed();
-                    }
-                }
-            }
-
-            if resp.has_focus() && !ui.ctx().egui_wants_keyboard_input() {
-                let step = ui.input(|i| if i.modifiers.shift { 5 } else { 1 });
-                let mut next = *value;
-                ui.input(|i| {
-                    if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowUp) {
-                        next = (*value + step).min(max_v);
-                    } else if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown) {
-                        next = (*value - step).max(min_v);
-                    }
-                });
-                if next != *value {
-                    *value = next;
-                    resp.mark_changed();
-                }
-            }
-
-            if ui.is_rect_visible(hit_rect) {
-                let frac = if max_v > min_v {
-                    (*value - min_v) as f32 / (max_v - min_v) as f32
-                } else {
-                    0.0
-                }
-                .clamp(0.0, 1.0);
-                let thumb_x = usable_left + frac * usable_w;
-                let cy = hit_rect.center().y;
-
-                let track_rect = Rect::from_min_max(
-                    pos2(hit_rect.left(), cy - 2.2),
-                    pos2(hit_rect.right(), cy + 2.2),
-                );
-                ui.painter().rect_filled(
-                    track_rect,
-                    CornerRadius::same(2),
-                    tokens.control_track,
-                );
-                if frac > 0.0 {
-                    let fill_rect = Rect::from_min_max(
-                        pos2(hit_rect.left(), cy - 2.2),
-                        pos2(thumb_x.max(hit_rect.left() + 4.0), cy + 2.2),
-                    );
-                    ui.painter()
-                        .rect_filled(fill_rect, CornerRadius::same(2), tokens.accent);
-                }
-
-                let thumb_center = pos2(thumb_x, cy);
-                if resp.has_focus() {
-                    ui.painter().circle_stroke(
-                        thumb_center,
-                        thumb_r + 3.0,
-                        Stroke::new(2.0, tokens.accent),
-                    );
-                }
-                ui.painter()
-                    .circle_filled(thumb_center, thumb_r, Color32::WHITE);
-                ui.painter().circle_stroke(
-                    thumb_center,
-                    thumb_r,
-                    Stroke::new(1.0, Color32::from_black_alpha(60)),
-                );
-            }
-
+            let resp = slider_track(ui, value, range, track_w, SliderStyle::Slim, tokens);
             ui.add_space(10.0);
             let (lbl_rect, _) = ui.allocate_exact_size(vec2(label_w, 36.0), Sense::hover());
             ui.painter().text(
@@ -1035,12 +1041,9 @@ fn slim_slider(
                 FontId::new(13.5, FontFamily::Proportional),
                 tokens.text_primary,
             );
-            let _ = id;
-            resp_out = Some(resp);
+            resp
         },
-    );
-
-    let resp = resp_out.unwrap();
+    ).inner;
     let dragging = resp.dragged();
     (resp, dragging)
 }
@@ -1123,7 +1126,7 @@ fn outline_icon_button(
         if let Some(reg) = icons {
             reg.paint_icon(ui, icon_name, ir, tokens.text_primary);
         } else {
-            let cache_id = Id::new("valor_settings_fallback_icons");
+            let cache_id = Id::unique("valor_settings_fallback_icons");
             let reg = ui
                 .ctx()
                 .data(|d| d.get_temp::<std::sync::Arc<IconRegistry>>(cache_id))
@@ -1190,7 +1193,7 @@ fn playback_select(
     current: &str,
     options: &[&str],
 ) -> Option<usize> {
-    flat_select_row(ui, tokens, Id::new(("playback", label)), label, current, options)
+    flat_select_row(ui, tokens, Id::unique(("playback", label)), label, current, options)
 }
 
 fn cache_split_slider(
@@ -1356,91 +1359,9 @@ fn cache_capacity(
                 .dragged();
         });
     });
-    // Match the clean Subtitles `slim_slider` visual design: thin track,
-    // accent fill, and solid white circular thumb (no default black capsule).
-    let min_v = *range.start();
-    let max_v = *range.end();
-    *value = (*value).clamp(min_v, max_v);
-    let track_w = ui.available_width().max(80.0);
-    let (hit_rect, mut resp) =
-        ui.allocate_exact_size(vec2(track_w, 26.0), Sense::click_and_drag());
-    if resp.hovered() || resp.dragged() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let thumb_r = if resp.hovered() || resp.dragged() {
-        8.5_f32
-    } else {
-        7.5_f32
-    };
-    let usable_left = hit_rect.left() + thumb_r;
-    let usable_right = hit_rect.right() - thumb_r;
-    let usable_w = (usable_right - usable_left).max(1.0);
-    if resp.clicked() || resp.dragged() {
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let t = ((pos.x - usable_left) / usable_w).clamp(0.0, 1.0);
-            let new_val = (min_v as f32 + t * (max_v - min_v) as f32).round() as i32;
-            if new_val != *value {
-                *value = new_val;
-                resp.mark_changed();
-            }
-        }
-        resp.request_focus();
-    }
-    if resp.has_focus() && !ui.ctx().egui_wants_keyboard_input() {
-        let step = ui.input(|i| if i.modifiers.shift { 5 } else { 1 });
-        let mut next = *value;
-        ui.input(|i| {
-            if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowUp) {
-                next = (*value + step).min(max_v);
-            } else if i.key_pressed(Key::ArrowLeft) || i.key_pressed(Key::ArrowDown) {
-                next = (*value - step).max(min_v);
-            }
-        });
-        if next != *value {
-            *value = next;
-            resp.mark_changed();
-        }
-    }
-    if ui.is_rect_visible(hit_rect) {
-        let frac = if max_v > min_v {
-            (*value - min_v) as f32 / (max_v - min_v) as f32
-        } else {
-            0.0
-        }
-        .clamp(0.0, 1.0);
-        let thumb_x = usable_left + frac * usable_w;
-        let cy = hit_rect.center().y;
-        let track_rect = Rect::from_min_max(
-            pos2(hit_rect.left(), cy - 2.2),
-            pos2(hit_rect.right(), cy + 2.2),
-        );
-        ui.painter()
-            .rect_filled(track_rect, CornerRadius::same(2), tokens.control_track);
-        if frac > 0.0 {
-            let fill_rect = Rect::from_min_max(
-                pos2(hit_rect.left(), cy - 2.2),
-                pos2(thumb_x.max(hit_rect.left() + 4.0), cy + 2.2),
-            );
-            ui.painter()
-                .rect_filled(fill_rect, CornerRadius::same(2), tokens.accent);
-        }
-        let thumb_center = pos2(thumb_x, cy);
-        if resp.has_focus() || resp.dragged() {
-            ui.painter().circle_stroke(
-                thumb_center,
-                thumb_r + 3.0,
-                Stroke::new(2.0, tokens.accent.gamma_multiply(0.85)),
-            );
-        }
-        ui.painter()
-            .circle_filled(thumb_center, thumb_r, Color32::WHITE);
-        ui.painter().circle_stroke(
-            thumb_center,
-            thumb_r,
-            Stroke::new(1.0, Color32::from_black_alpha(60)),
-        );
-    }
-    dragging | resp.dragged()
+    let width = ui.available_width().max(80.0);
+    let resp = slider_track(ui, value, range, width, SliderStyle::Cache, tokens);
+    dragging || resp.dragged()
 }
 
 fn format_cache_bytes(bytes: u64) -> String {
@@ -1511,7 +1432,7 @@ fn network_cache_controls(
                     if disk {
                         toggle(
                             ui,
-                            Id::new("network_disk_cache"),
+                            Id::unique("network_disk_cache"),
                             &mut cache.disk_enabled,
                             "Use disk cache for remote files",
                             tokens,
@@ -1677,7 +1598,6 @@ fn render_playback_tab(
     ui: &mut Ui,
     state: &mut ShellState,
     tokens: &ShellTokens,
-    _stack_controls: bool,
     icons: &IconRegistry,
     shortcuts_open: &mut bool,
     slider_is_dragging: &mut bool,
@@ -1742,7 +1662,7 @@ fn render_playback_tab(
                 tokens,
                 icons,
                 "dock.autonext",
-                Id::new(("automation", "Play next episode")),
+                Id::unique(("automation", "Play next episode")),
                 "Play next episode",
                 &mut next_ep,
             ) {
@@ -1756,7 +1676,7 @@ fn render_playback_tab(
                 tokens,
                 icons,
                 "dock.fast_forward",
-                Id::new(("automation", "Skip intros & outros")),
+                Id::unique(("automation", "Skip intros & outros")),
                 "Skip intros & outros",
                 &mut skip_intros,
             ) {
@@ -1770,7 +1690,7 @@ fn render_playback_tab(
                 tokens,
                 icons,
                 "repeat",
-                Id::new(("automation", "Resume playback")),
+                Id::unique(("automation", "Resume playback")),
                 "Resume playback",
                 &mut settings.pause_info_card,
             );
@@ -1825,7 +1745,7 @@ fn render_playback_tab(
                         .unwrap_or(0);
                     if segmented_control(
                         ui,
-                        Id::new("set_when_ends"),
+                        Id::unique("set_when_ends"),
                         &["Exit player", "Repeat", "Stay"],
                         &mut idx,
                         tokens,
@@ -1839,7 +1759,7 @@ fn render_playback_tab(
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("set_media_keys"),
+                Id::unique("set_media_keys"),
                 "Media keys",
                 &mut settings.system_media_controls,
             );
@@ -1847,7 +1767,7 @@ fn render_playback_tab(
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("set_confirm_quit"),
+                Id::unique("set_confirm_quit"),
                 "Confirm quit while playing",
                 &mut settings.confirm_quit_while_playing,
             );
@@ -1885,8 +1805,8 @@ fn render_playback_tab(
 // ---------------------------------------------------------------------------
 
 fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, TextureHandle) {
-    let sdr_key = Id::new("valor_picture_preview_sdr_v1");
-    let hdr_key = Id::new("valor_picture_preview_hdr_v1");
+    let sdr_key = Id::unique("valor_picture_preview_sdr_v1");
+    let hdr_key = Id::unique("valor_picture_preview_hdr_v1");
     if let (Some(sdr), Some(hdr)) = (
         ctx.data(|d| d.get_temp::<TextureHandle>(sdr_key)),
         ctx.data(|d| d.get_temp::<TextureHandle>(hdr_key)),
@@ -1934,8 +1854,8 @@ fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, Textu
             let in_cabin_roof = v >= roof_peak_y
                 && v <= cabin_y0
                 && (u - roof_peak_x).abs() <= ((v - roof_peak_y) / (cabin_y0 - roof_peak_y)) * 0.082;
-            let in_win1 = u >= 0.665 && u <= 0.695 && v >= 0.51 && v <= 0.548;
-            let in_win2 = u >= 0.728 && u <= 0.758 && v >= 0.512 && v <= 0.55;
+            let in_win1 = (0.665..=0.695).contains(&u) && (0.51..=0.548).contains(&v);
+            let in_win2 = (0.728..=0.758).contains(&u) && (0.512..=0.55).contains(&v);
 
             let pine_h = |cx: f32, top: f32, base: f32, half_w: f32| -> bool {
                 v >= top && v <= base && (u - cx).abs() <= ((v - top) / (base - top)) * half_w
@@ -2045,7 +1965,7 @@ fn render_picture_tab(
     icons: &IconRegistry,
     slider_is_dragging: &mut bool,
 ) {
-    let split_id = Id::new("picture_hdr_split_ratio");
+    let split_id = Id::unique("picture_hdr_split_ratio");
     let mut split: f32 = ui.data(|d| d.get_temp(split_id)).unwrap_or(0.5);
 
     two_columns(ui, tokens, 0.52, |col_idx, ui| match col_idx {
@@ -2156,7 +2076,7 @@ fn render_picture_tab(
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("set_hdr_tone_map"),
+                Id::unique("set_hdr_tone_map"),
                 "HDR mapping",
                 hdr_labels[hdr_idx],
                 &hdr_labels,
@@ -2178,7 +2098,7 @@ fn render_picture_tab(
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("set_hw_decode"),
+                Id::unique("set_hw_decode"),
                 "Hardware decode",
                 dec_labels[dec_idx],
                 &dec_labels,
@@ -2194,7 +2114,7 @@ fn render_picture_tab(
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("set_timeline_peek"),
+                Id::unique("set_timeline_peek"),
                 "Timeline previews",
                 &mut state.settings.timeline_peek,
             );
@@ -2202,7 +2122,7 @@ fn render_picture_tab(
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("set_ambiance_glow"),
+                Id::unique("set_ambiance_glow"),
                 "Ambient glow",
                 &mut state.settings.ambiance_glow,
             );
@@ -2238,7 +2158,7 @@ fn render_picture_tab(
                 .unwrap_or(0);
             if let Some(i) = cnx_select(
                 ui,
-                Id::new("set_display_output"),
+                Id::unique("set_display_output"),
                 ui.available_width().clamp(180.0, 320.0),
                 34.0,
                 disp_labels[disp_idx],
@@ -2304,7 +2224,7 @@ fn render_audio_tab(
                         let preset_labels = ["Custom", "Flat", "Bass", "Vocals", "Bright"];
                         if let Some(i) = cnx_select(
                             ui,
-                            Id::new("audio_eq_preset"),
+                            Id::unique("audio_eq_preset"),
                             132.0,
                             32.0,
                             cur_preset,
@@ -2343,7 +2263,6 @@ fn render_audio_tab(
                     ui.add_space(18.0);
                     let (_resp, dragging) = slim_slider(
                         ui,
-                        Id::new("audio_eq_boost"),
                         &mut state.settings.music_eq.boost,
                         0..=12,
                         &boost_text,
@@ -2386,7 +2305,7 @@ fn render_audio_tab(
             if let Some(idx) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("set_audio_device"),
+                Id::unique("set_audio_device"),
                 "Device",
                 cur_label,
                 &labels,
@@ -2409,7 +2328,6 @@ fn render_audio_tab(
                 let pct_text = format!("{pct}%");
                 let (resp, dragging) = slim_slider(
                     ui,
-                    Id::new("set_default_volume"),
                     &mut pct,
                     0..=valor_player::MAX_VOLUME as i32,
                     &pct_text,
@@ -2425,7 +2343,7 @@ fn render_audio_tab(
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("set_start_muted"),
+                Id::unique("set_start_muted"),
                 "Start muted",
                 &mut state.settings.is_muted,
             );
@@ -2441,7 +2359,7 @@ fn render_audio_tab(
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some(code) = render_lang_select(
                         ui,
-                        Id::new("set_audio_lang"),
+                        Id::unique("set_audio_lang"),
                         AUDIO_LANG_OPTIONS,
                         &state.settings.default_audio_lang,
                         "English",
@@ -2506,7 +2424,7 @@ fn render_audio_eq_graph(
         let resp = ui
             .interact(
                 slot,
-                ui.id().with(("settings_eq_band", i)),
+                ui.scope_id().with(("settings_eq_band", i)),
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::ResizeVertical);
@@ -2590,7 +2508,7 @@ fn render_audio_eq_graph(
 // ---------------------------------------------------------------------------
 
 fn ensure_subtitle_preview_texture(ctx: &egui::Context) -> TextureHandle {
-    let key = Id::new("valor_subtitle_preview_bg_v1");
+    let key = Id::unique("valor_subtitle_preview_bg_v1");
     if let Some(tex) = ctx.data(|d| d.get_temp::<TextureHandle>(key)) {
         return tex;
     }
@@ -2743,7 +2661,7 @@ fn render_subtitles_tab(
             };
             if let Some(code) = render_lang_select(
                 ui,
-                Id::new("set_sub_lang"),
+                Id::unique("set_sub_lang"),
                 SUB_LANG_OPTIONS,
                 cur_lang,
                 "English",
@@ -2758,7 +2676,7 @@ fn render_subtitles_tab(
             if flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("set_show_subtitles"),
+                Id::unique("set_show_subtitles"),
                 "Show subtitles",
                 &mut state.settings.subtitles_overlay,
             ) && state.settings.subtitles_overlay
@@ -2777,7 +2695,7 @@ fn render_subtitles_tab(
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("set_sub_font"),
+                Id::unique("set_sub_font"),
                 "Font",
                 fonts[f_idx],
                 &fonts,
@@ -2801,7 +2719,6 @@ fn render_subtitles_tab(
                 let pct_text = format!("{pct}%");
                 let (resp, dragging) = slim_slider(
                     ui,
-                    Id::new("set_sub_size"),
                     &mut pct,
                     75..=150,
                     &pct_text,
@@ -2870,7 +2787,7 @@ fn render_subtitles_tab(
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("set_sub_backdrop"),
+                Id::unique("set_sub_backdrop"),
                 "Backdrop",
                 b_labels[b_idx],
                 &b_labels,
@@ -2946,7 +2863,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("stream_cast_res"),
+                Id::unique("stream_cast_res"),
                 "Resolution",
                 res_labels[r_idx],
                 &res_labels,
@@ -2970,7 +2887,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("stream_cast_br"),
+                Id::unique("stream_cast_br"),
                 "Bitrate",
                 br_labels[b_idx],
                 &br_labels,
@@ -3001,7 +2918,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("stream_cast_enc"),
+                Id::unique("stream_cast_enc"),
                 "Encoder",
                 cur_enc,
                 &enc_labels,
@@ -3014,7 +2931,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("stream_cast_hdr"),
+                Id::unique("stream_cast_hdr"),
                 "HDR conversion",
                 &mut state.settings.cast.force_sdr,
             );
@@ -3022,7 +2939,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("stream_cast_stereo"),
+                Id::unique("stream_cast_stereo"),
                 "Stereo",
                 &mut state.settings.cast.force_stereo,
             );
@@ -3030,7 +2947,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("stream_cast_norm"),
+                Id::unique("stream_cast_norm"),
                 "Normalize volume",
                 &mut state.settings.cast.normalize_loudness,
             );
@@ -3047,7 +2964,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("stream_srv_res"),
+                Id::unique("stream_srv_res"),
                 "Resolution",
                 res_labels[r_idx],
                 &res_labels,
@@ -3071,7 +2988,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("stream_srv_br"),
+                Id::unique("stream_srv_br"),
                 "Bitrate",
                 br_labels[b_idx],
                 &br_labels,
@@ -3098,7 +3015,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             if let Some(i) = flat_select_row(
                 ui,
                 tokens,
-                Id::new("stream_srv_enc"),
+                Id::unique("stream_srv_enc"),
                 "Encoder",
                 cur_enc,
                 &enc_labels,
@@ -3110,7 +3027,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("stream_srv_hdr"),
+                Id::unique("stream_srv_hdr"),
                 "HDR conversion",
                 &mut state.settings.valor_share.stream_force_sdr,
             );
@@ -3118,7 +3035,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("stream_srv_stereo"),
+                Id::unique("stream_srv_stereo"),
                 "Stereo",
                 &mut state.settings.valor_share.stream_force_stereo,
             );
@@ -3126,7 +3043,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
             flat_toggle_row(
                 ui,
                 tokens,
-                Id::new("stream_srv_norm"),
+                Id::unique("stream_srv_norm"),
                 "Normalize volume",
                 &mut state.settings.valor_share.stream_normalize_loudness,
             );
@@ -3150,7 +3067,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
                 ui.spacing_mut().item_spacing.x = 12.0;
                 toggle(
                     ui,
-                    Id::new("stream_sub_burn"),
+                    Id::unique("stream_sub_burn"),
                     &mut state.settings.cast.always_burn_subtitles,
                     "Burn subtitles",
                     tokens,
@@ -3163,7 +3080,7 @@ fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellToken
                 ui.add_space(16.0);
                 toggle(
                     ui,
-                    Id::new("stream_sub_stream"),
+                    Id::unique("stream_sub_stream"),
                     &mut state.settings.cast.start_subtitle,
                     "Stream subtitles",
                     tokens,
@@ -3365,7 +3282,7 @@ fn render_library_tab(
                 scan_g,
                 tokens.text_primary,
             );
-            ui.interact(scan_rect, Id::new(("lib_scan_tip", idx)), Sense::hover())
+            ui.interact(scan_rect, Id::unique(("lib_scan_tip", idx)), Sense::hover())
                 .on_hover_text(scan_raw);
 
             // Menu column (•••).
@@ -3373,7 +3290,7 @@ fn render_library_tab(
                 pos2(row_r.right() - 16.0, row_r.center().y),
                 vec2(32.0, 32.0),
             );
-            let mresp = ui.interact(mr, Id::new(("lib_folder_menu", idx)), Sense::click());
+            let mresp = ui.interact(mr, Id::unique(("lib_folder_menu", idx)), Sense::click());
             if mresp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter().rect_filled(mr, 8, tokens.hover_fill);
@@ -3540,10 +3457,8 @@ fn integration_row(
     tokens: &ShellTokens,
     icons: &IconRegistry,
     id: Id,
-    icon: &str,
-    name: &str,
-    dot_color: Color32,
-    status_text: &str,
+    (icon, name): (&str, &str),
+    (dot_color, status_text): (Color32, &str),
     control: IntegrationControl<'_>,
 ) -> (bool, bool) {
     let w = ui.available_width();
@@ -3632,11 +3547,9 @@ fn render_integrations_tab(
                 ui,
                 tokens,
                 icons,
-                Id::new("int_tmdb"),
-                "settings.tmdb",
-                "TMDB",
-                dot,
-                st,
+                Id::unique("int_tmdb"),
+                ("settings.tmdb", "TMDB"),
+                (dot, st),
                 IntegrationControl::Toggle(&mut state.settings.tmdb_enabled),
             );
             if row_click || (toggled && state.settings.tmdb_enabled && state.settings.tmdb_api_key.trim().is_empty()) {
@@ -3652,11 +3565,9 @@ fn render_integrations_tab(
                 ui,
                 tokens,
                 icons,
-                Id::new("int_omdb"),
-                "settings.omdb",
-                "OMDb",
-                dot,
-                st,
+                Id::unique("int_omdb"),
+                ("settings.omdb", "OMDb"),
+                (dot, st),
                 IntegrationControl::Toggle(&mut omdb_on),
             );
             if row_click || toggled {
@@ -3673,11 +3584,9 @@ fn render_integrations_tab(
                     ui,
                     tokens,
                     icons,
-                    Id::new("int_trakt"),
-                    "settings.trakt",
-                    "Trakt",
-                    dot,
-                    st,
+                    Id::unique("int_trakt"),
+                    ("settings.trakt", "Trakt"),
+                    (dot, st),
                     IntegrationControl::Toggle(&mut trakt_on),
                 );
                 if toggled {
@@ -3691,11 +3600,9 @@ fn render_integrations_tab(
                     ui,
                     tokens,
                     icons,
-                    Id::new("int_trakt"),
-                    "settings.trakt",
-                    "Trakt",
-                    dot,
-                    st,
+                    Id::unique("int_trakt"),
+                    ("settings.trakt", "Trakt"),
+                    (dot, st),
                     IntegrationControl::ConnectButton,
                 );
                 if row_click || clicked {
@@ -3716,11 +3623,9 @@ fn render_integrations_tab(
                     ui,
                     tokens,
                     icons,
-                    Id::new("int_discord"),
-                    "settings.discord",
-                    "Discord",
-                    dot,
-                    st,
+                    Id::unique("int_discord"),
+                    ("settings.discord", "Discord"),
+                    (dot, st),
                     IntegrationControl::Toggle(&mut state.settings.discord_rpc_enabled),
                 );
             } else {
@@ -3728,11 +3633,9 @@ fn render_integrations_tab(
                     ui,
                     tokens,
                     icons,
-                    Id::new("int_discord"),
-                    "settings.discord",
-                    "Discord",
-                    dot,
-                    st,
+                    Id::unique("int_discord"),
+                    ("settings.discord", "Discord"),
+                    (dot, st),
                     IntegrationControl::ConnectButton,
                 );
                 if row_click || clicked {
@@ -3757,11 +3660,9 @@ fn render_integrations_tab(
                 ui,
                 tokens,
                 icons,
-                Id::new("int_osub"),
-                "settings.opensubtitles",
-                "OpenSubtitles",
-                dot,
-                st,
+                Id::unique("int_osub"),
+                ("settings.opensubtitles", "OpenSubtitles"),
+                (dot, st),
                 IntegrationControl::Toggle(&mut osub_on),
             );
             if toggled && osub_has_key {
@@ -3779,11 +3680,9 @@ fn render_integrations_tab(
                 ui,
                 tokens,
                 icons,
-                Id::new("int_introdb"),
-                "settings.introdb",
-                "IntroDB",
-                dot,
-                st,
+                Id::unique("int_introdb"),
+                ("settings.introdb", "IntroDB"),
+                (dot, st),
                 IntegrationControl::Toggle(&mut state.settings.introdb_enabled),
             );
             hairline(ui, tokens);
@@ -3800,11 +3699,9 @@ fn render_integrations_tab(
                     ui,
                     tokens,
                     icons,
-                    Id::new("int_theintrodb"),
-                    "settings.theintrodb",
-                    "TheIntroDB",
-                    dot,
-                    st,
+                    Id::unique("int_theintrodb"),
+                    ("settings.theintrodb", "TheIntroDB"),
+                    (dot, st),
                     IntegrationControl::Toggle(&mut state.settings.theintrodb_enabled),
                 );
             } else {
@@ -3812,11 +3709,9 @@ fn render_integrations_tab(
                     ui,
                     tokens,
                     icons,
-                    Id::new("int_theintrodb"),
-                    "settings.theintrodb",
-                    "TheIntroDB",
-                    dot,
-                    st,
+                    Id::unique("int_theintrodb"),
+                    ("settings.theintrodb", "TheIntroDB"),
+                    (dot, st),
                     IntegrationControl::ConnectButton,
                 );
                 if row_click || clicked {
@@ -3827,8 +3722,12 @@ fn render_integrations_tab(
 
             let enabled = state.settings.audio_lyrics;
             let (clicked, _) = integration_row(
-                ui, tokens, icons, Id::new("player_lyrics"), "transport.audio", "Player lyrics",
-                if enabled { tokens.accent } else { tokens.text_secondary }, "Local files",
+                ui,
+                tokens,
+                icons,
+                Id::unique("player_lyrics"),
+                ("transport.audio", "Player lyrics"),
+                (if enabled { tokens.accent } else { tokens.text_secondary }, "Local files"),
                 IntegrationControl::Toggle(&mut state.settings.audio_lyrics),
             );
             if clicked { state.settings.audio_lyrics = !enabled; }
@@ -4071,7 +3970,7 @@ fn render_general_tab(
                 .unwrap_or(2);
             if let Some(i) = cnx_select(
                 ui,
-                Id::new("set_interface_text_size"),
+                Id::unique("set_interface_text_size"),
                 ui.available_width().clamp(210.0, 290.0),
                 34.0,
                 labels[idx],
@@ -4096,7 +3995,7 @@ fn render_general_tab(
                 tokens,
                 icons,
                 "history",
-                Id::new("gen_clear_history"),
+                Id::unique("gen_clear_history"),
                 "Clear history",
                 &mut clear_hist,
             ) {
@@ -4109,7 +4008,7 @@ fn render_general_tab(
                 tokens,
                 icons,
                 "history",
-                Id::new("gen_reset_progress"),
+                Id::unique("gen_reset_progress"),
                 "Reset progress",
                 &mut reset_prog,
             ) {
@@ -4790,7 +4689,7 @@ fn render_permissions_tab(
                 tokens,
                 icons,
                 "settings.power",
-                Id::new("set_start_at_sign_in"),
+                Id::unique("set_start_at_sign_in"),
                 "Launch at login",
                 &mut state.settings.valor_share.start_at_sign_in,
             ) {
@@ -4802,7 +4701,7 @@ fn render_permissions_tab(
                 tokens,
                 icons,
                 "settings.layers",
-                Id::new("set_run_in_background"),
+                Id::unique("set_run_in_background"),
                 "Run in background",
                 &mut state.settings.valor_share.run_in_background,
             ) {
@@ -5011,7 +4910,7 @@ fn render_permissions_tab(
         ui.add_space(10.0);
         if let Some(idx) = cnx_select(
             ui,
-            Id::new("perm_scoped_folders"),
+            Id::unique("perm_scoped_folders"),
             select_w,
             34.0,
             &folder_summary,
@@ -5058,7 +4957,7 @@ fn render_permissions_tab(
         ui.add_space(10.0);
         if let Some(i) = cnx_select(
             ui,
-            Id::new("perm_removable_drives"),
+            Id::unique("perm_removable_drives"),
             select_w,
             34.0,
             drive_labels[d_idx],
@@ -5091,7 +4990,7 @@ fn render_integration_dialog(
     let screen = ui.ctx().content_rect();
     let modal_w = 460.0_f32.min(screen.width() - 32.0);
 
-    egui::Area::new(Id::new("settings_int_backdrop"))
+    egui::Area::new(Id::unique("settings_int_backdrop"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ui.ctx(), |ui| {
@@ -5103,7 +5002,7 @@ fn render_integration_dialog(
             }
         });
 
-    egui::Area::new(Id::new("settings_int_modal"))
+    egui::Area::new(Id::unique("settings_int_modal"))
         .order(egui::Order::Tooltip)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ui.ctx(), |ui| {
@@ -5139,7 +5038,7 @@ fn render_integration_dialog(
                             ui.add_space(8.0);
                             styled_text_input(
                                 ui,
-                                Id::new("dlg_tmdb_key"),
+                                Id::unique("dlg_tmdb_key"),
                                 &mut state.settings.tmdb_api_key,
                                 "Enter TMDB key or read token...",
                                 true,
@@ -5150,7 +5049,7 @@ fn render_integration_dialog(
                             flat_toggle_row(
                                 ui,
                                 tokens,
-                                Id::new("dlg_tmdb_on"),
+                                Id::unique("dlg_tmdb_on"),
                                 "Enable TMDB metadata",
                                 &mut state.settings.tmdb_enabled,
                             );
@@ -5164,7 +5063,7 @@ fn render_integration_dialog(
                             ui.add_space(8.0);
                             styled_text_input(
                                 ui,
-                                Id::new("dlg_omdb_key"),
+                                Id::unique("dlg_omdb_key"),
                                 &mut state.settings.omdb_api_key,
                                 "Enter OMDb API key...",
                                 true,
@@ -5176,7 +5075,7 @@ fn render_integration_dialog(
                             let connected = !state.settings.trakt_access_token.trim().is_empty();
                             styled_text_input(
                                 ui,
-                                Id::new("dlg_trakt_user"),
+                                Id::unique("dlg_trakt_user"),
                                 &mut state.settings.trakt_username,
                                 "Username (optional)",
                                 false,
@@ -5187,14 +5086,14 @@ fn render_integration_dialog(
                             flat_toggle_row(
                                 ui,
                                 tokens,
-                                Id::new("dlg_trakt_scrobble"),
+                                Id::unique("dlg_trakt_scrobble"),
                                 "Scrobble watched items",
                                 &mut state.settings.trakt_scrobble,
                             );
                             flat_toggle_row(
                                 ui,
                                 tokens,
-                                Id::new("dlg_trakt_ratings"),
+                                Id::unique("dlg_trakt_ratings"),
                                 "Sync ratings",
                                 &mut state.settings.trakt_sync_ratings,
                             );
@@ -5307,7 +5206,7 @@ fn render_integration_dialog(
                             ui.add_space(8.0);
                             styled_text_input(
                                 ui,
-                                Id::new("dlg_osub_key"),
+                                Id::unique("dlg_osub_key"),
                                 &mut state.settings.opensubtitles_api_key,
                                 "Enter OpenSubtitles API key...",
                                 true,
@@ -5324,7 +5223,7 @@ fn render_integration_dialog(
                             if let Some(i) = flat_select_row(
                                 ui,
                                 tokens,
-                                Id::new("dlg_osub_lang"),
+                                Id::unique("dlg_osub_lang"),
                                 "Download language",
                                 labels[l_idx],
                                 &labels,
@@ -5334,14 +5233,14 @@ fn render_integration_dialog(
                             flat_toggle_row(
                                 ui,
                                 tokens,
-                                Id::new("dlg_osub_auto"),
+                                Id::unique("dlg_osub_auto"),
                                 "Auto-download subtitles",
                                 &mut state.settings.opensubtitles_auto_download,
                             );
                             flat_toggle_row(
                                 ui,
                                 tokens,
-                                Id::new("dlg_osub_hash"),
+                                Id::unique("dlg_osub_hash"),
                                 "Hash matching",
                                 &mut state.settings.opensubtitles_hash_match,
                             );
@@ -5398,7 +5297,7 @@ fn styled_text_input(
                     .password(masked && !revealed)
                     .frame(frame)
                     .text_color(tokens.text_primary)
-                    .vertical_align(Align::Center)
+                    .align(egui::Align2::LEFT_CENTER)
                     .hint_text(RichText::new(hint).color(tokens.text_secondary)),
             );
             if masked {
@@ -5480,7 +5379,7 @@ fn render_confirmation_dialog(
         ),
     };
 
-    egui::Area::new(Id::new("settings_confirm_backdrop"))
+    egui::Area::new(Id::unique("settings_confirm_backdrop"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ui.ctx(), |ui| {
@@ -5493,7 +5392,7 @@ fn render_confirmation_dialog(
         });
 
     let modal_w = 440.0_f32.min(screen.width() - 32.0);
-    egui::Area::new(Id::new("settings_confirm_modal"))
+    egui::Area::new(Id::unique("settings_confirm_modal"))
         .order(egui::Order::Tooltip)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ui.ctx(), |ui| {
@@ -5554,7 +5453,7 @@ fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, shortcuts_open: &m
     let screen = ui.ctx().content_rect();
     let modal_w = 680.0_f32.min(screen.width() - 32.0);
 
-    egui::Area::new(Id::new("cnx_shortcuts_backdrop"))
+    egui::Area::new(Id::unique("cnx_shortcuts_backdrop"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen.min)
         .show(ui.ctx(), |ui| {
@@ -5566,7 +5465,7 @@ fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, shortcuts_open: &m
             }
         });
 
-    egui::Area::new(Id::new("cnx_shortcuts_modal"))
+    egui::Area::new(Id::unique("cnx_shortcuts_modal"))
         .order(egui::Order::Tooltip)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ui.ctx(), |ui| {
@@ -5685,6 +5584,37 @@ mod tests {
     use crate::shell_state::NavItem;
 
     #[test]
+    fn both_slider_styles_clamp_and_report_click_changes() {
+        let tokens = ShellTokens::from_skin_id("netflix");
+        for style in [SliderStyle::Cache, SliderStyle::Slim] {
+            let ctx = egui::Context::default();
+            let mut value = -1;
+            let mut frame = |events| {
+                let mut result = None;
+                let input = egui::RawInput { events, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let r = slider_track(ui, &mut value, 0..=100, 200.0, style, &tokens);
+                    result = Some((r.rect.center(), value, r.changed(), r.has_focus()));
+                });
+                output.textures_delta.clear();
+                result.unwrap()
+            };
+            let (pos, initial, _, _) = frame(vec![]);
+            assert_eq!(initial, 0);
+            let click = |pressed| egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+            };
+            frame(vec![egui::Event::PointerMoved(pos), click(true)]);
+            let (_, value, changed, focused) = frame(vec![click(false)]);
+            assert_eq!(value, 50);
+            assert!(changed);
+            if style == SliderStyle::Cache {
+                assert!(focused);
+            }
+        }
+    }
+
+    #[test]
     fn credential_text_is_centered_in_its_field() {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::from_skin_id("netflix");
@@ -5693,7 +5623,7 @@ mod tests {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 styled_text_input(
                     ui,
-                    Id::new(("field_test", sample)),
+                    Id::unique(("field_test", sample)),
                     &mut value,
                     "API key",
                     masked,

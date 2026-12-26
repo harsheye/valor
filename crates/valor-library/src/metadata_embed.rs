@@ -318,10 +318,8 @@ fn extract_tmdb_from_simple_tag(simple_payload: &[u8]) -> Option<u64> {
         match id {
             TAG_NAME_ID => name = String::from_utf8(payload.to_vec()).ok(),
             TAG_STRING_ID => val = String::from_utf8(payload.to_vec()).ok(),
-            SIMPLE_TAG_ID => {
-                if nested.is_none() {
-                    nested = extract_tmdb_from_simple_tag(payload);
-                }
+            SIMPLE_TAG_ID if nested.is_none() => {
+                nested = extract_tmdb_from_simple_tag(payload);
             }
             _ => {}
         }
@@ -692,7 +690,7 @@ fn rebuild_moov_with_tmdb(moov_payload: &[u8], tmdb_id: u64, is_tv: bool) -> Vec
                 meta_payload.extend_from_slice(&make_mp4_box(b"ilst", &ilst_atoms));
                 new_udta_children.extend_from_slice(&make_mp4_box(b"meta", &meta_payload));
             }
-            new_moov_children.extend_from_slice(&make_mp4_box(b"udta", &new_moov_children_slice(&new_udta_children)));
+            new_moov_children.extend_from_slice(&make_mp4_box(b"udta", new_moov_children_slice(&new_udta_children)));
         } else {
             new_moov_children.extend_from_slice(&moov_payload[us - 8..ue]);
         }

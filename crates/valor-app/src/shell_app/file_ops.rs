@@ -586,7 +586,7 @@ mod tests {
         let paths = [PathBuf::from(
             "/Users/Example/Downloads/Screen Recording.mp4",
         )];
-        let mut frame = |click: Option<(Pos2, bool)>| {
+        let frame = |click: Option<(Pos2, bool)>| {
             let mut choice = (false, false);
             let events = click
                 .map(|(pos, pressed)| {

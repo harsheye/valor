@@ -190,20 +190,6 @@ pub fn normalize_series_key(title: &str, file_path: &str) -> String {
     }
 }
 
-pub fn format_meta_line(year: Option<u32>, duration_secs: f64) -> String {
-    let dur_str = if duration_secs > 0.0 {
-        format_duration_short(duration_secs)
-    } else {
-        String::new()
-    };
-    match (year, !dur_str.is_empty()) {
-        (Some(y), true) if y > 0 => format!("{} · {}", y, dur_str),
-        (Some(y), false) if y > 0 => y.to_string(),
-        (None, true) => dur_str,
-        _ => String::new(),
-    }
-}
-
 pub use valor_core::models::MediaCategory;
 
 pub fn contains_tv_pattern(text: &str) -> bool {
@@ -567,12 +553,12 @@ pub fn build_series_card_view_models(
         let key = if let Some(ov) = overrides.get(&it.fingerprint) {
             if let Some(ref s_title) = ov.series_title {
                 s_title.to_lowercase().trim().to_string()
-            } else if let Some(ref sid) = it.series_id.as_ref().filter(|s| !s.trim().is_empty()) {
+            } else if let Some(sid) = it.series_id.as_ref().filter(|s| !s.trim().is_empty()) {
                 sid.to_lowercase().trim().to_string()
             } else {
                 normalize_series_key(&it.title, &it.file_path)
             }
-        } else if let Some(ref sid) = it.series_id.as_ref().filter(|s| !s.trim().is_empty()) {
+        } else if let Some(sid) = it.series_id.as_ref().filter(|s| !s.trim().is_empty()) {
             sid.to_lowercase().trim().to_string()
         } else {
             normalize_series_key(&it.title, &it.file_path)
@@ -751,188 +737,6 @@ pub fn build_series_episodes_with_gaps(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn filter_and_sort_movie_cards(
-    mut cards: Vec<MovieCardViewModel>,
-    filter_pill: FilterPill,
-    sort: SortOption,
-    res: ResolutionFilter,
-    hdr: HdrFilter,
-    codec: CodecFilter,
-    year_range: (Option<u32>, Option<u32>),
-    search_query: &str,
-) -> Vec<MovieCardViewModel> {
-    let q = search_query.trim().to_lowercase();
-
-    cards.retain(|c| {
-        if !q.is_empty() && !c.display_title.to_lowercase().contains(&q) {
-            return false;
-        }
-
-        if let Some(min_y) = year_range.0 {
-            if c.year.unwrap_or(0) < min_y {
-                return false;
-            }
-        }
-        if let Some(max_y) = year_range.1 {
-            if c.year.unwrap_or(u32::MAX) > max_y {
-                return false;
-            }
-        }
-
-        if res != ResolutionFilter::All {
-            let h = c.height.unwrap_or(0);
-            match res {
-                ResolutionFilter::Res4K if h < 2160 => return false,
-                ResolutionFilter::Res1080p if !(1080..2160).contains(&h) => return false,
-                ResolutionFilter::Res720p if !(720..1080).contains(&h) => return false,
-                _ => {}
-            }
-        }
-
-        if hdr == HdrFilter::HdrOnly && !c.is_hdr {
-            return false;
-        }
-        if hdr == HdrFilter::SdrOnly && c.is_hdr {
-            return false;
-        }
-
-        if codec != CodecFilter::All {
-            let codec_str = c.video_codec.as_deref().unwrap_or("").to_lowercase();
-            match codec {
-                CodecFilter::H264 if !codec_str.contains("264") && !codec_str.contains("avc") => {
-                    return false
-                }
-                CodecFilter::Hevc if !codec_str.contains("265") && !codec_str.contains("hevc") => {
-                    return false
-                }
-                CodecFilter::Av1 if !codec_str.contains("av1") => return false,
-                CodecFilter::Vp9 if !codec_str.contains("vp9") => return false,
-                _ => {}
-            }
-        }
-
-        match filter_pill {
-            FilterPill::All => true,
-            FilterPill::InProgress => c.progress.is_some() && !c.is_watched,
-            FilterPill::Unwatched => !c.is_watched && c.progress.is_none(),
-            FilterPill::Watched => c.is_watched,
-        }
-    });
-
-    cards.sort_by(|a, b| match sort {
-        SortOption::RecentlyAdded | SortOption::DateAddedDesc => b.created_at.cmp(&a.created_at),
-        SortOption::TitleAsc => a
-            .display_title
-            .to_lowercase()
-            .cmp(&b.display_title.to_lowercase()),
-        SortOption::TitleDesc => b
-            .display_title
-            .to_lowercase()
-            .cmp(&a.display_title.to_lowercase()),
-        SortOption::YearDesc => b.year.cmp(&a.year),
-        SortOption::YearAsc => a.year.cmp(&b.year),
-        SortOption::DurationDesc => b
-            .duration_secs
-            .partial_cmp(&a.duration_secs)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        SortOption::LastWatched => b.last_watched_at.cmp(&a.last_watched_at),
-        SortOption::Progress => {
-            let pa = a.progress.unwrap_or(0.0);
-            let pb = b.progress.unwrap_or(0.0);
-            pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
-        }
-        SortOption::FileSizeDesc => b
-            .versions
-            .first()
-            .map(|v| v.size_bytes)
-            .unwrap_or(0)
-            .cmp(&a.versions.first().map(|v| v.size_bytes).unwrap_or(0)),
-    });
-
-    cards
-}
-
-pub fn filter_and_sort_series_cards(
-    mut cards: Vec<SeriesCardViewModel>,
-    filter_pill: FilterPill,
-    sort: SortOption,
-    res: ResolutionFilter,
-    hdr: HdrFilter,
-    year_range: (Option<u32>, Option<u32>),
-    search_query: &str,
-) -> Vec<SeriesCardViewModel> {
-    let q = search_query.trim().to_lowercase();
-
-    cards.retain(|c| {
-        if !q.is_empty() && !c.title.to_lowercase().contains(&q) {
-            return false;
-        }
-
-        if let Some(min_y) = year_range.0 {
-            if c.year.unwrap_or(0) < min_y {
-                return false;
-            }
-        }
-        if let Some(max_y) = year_range.1 {
-            if c.year.unwrap_or(u32::MAX) > max_y {
-                return false;
-            }
-        }
-
-        if res != ResolutionFilter::All {
-            let max_h = c
-                .episodes
-                .iter()
-                .filter_map(|e| e.height)
-                .max()
-                .unwrap_or(0);
-            match res {
-                ResolutionFilter::Res4K if max_h < 2160 => return false,
-                ResolutionFilter::Res1080p if !(1080..2160).contains(&max_h) => return false,
-                ResolutionFilter::Res720p if !(720..1080).contains(&max_h) => return false,
-                _ => {}
-            }
-        }
-
-        if hdr == HdrFilter::HdrOnly && !c.episodes.iter().any(|e| e.is_hdr) {
-            return false;
-        }
-        if hdr == HdrFilter::SdrOnly && c.episodes.iter().any(|e| e.is_hdr) {
-            return false;
-        }
-
-        match filter_pill {
-            FilterPill::All => true,
-            FilterPill::InProgress => c.progress > 0.0 && !c.is_completed,
-            FilterPill::Unwatched => c.progress <= 0.0,
-            FilterPill::Watched => c.is_completed,
-        }
-    });
-
-    cards.sort_by(|a, b| match sort {
-        SortOption::RecentlyAdded | SortOption::DateAddedDesc => b.created_at.cmp(&a.created_at),
-        SortOption::TitleAsc => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-        SortOption::TitleDesc => b.title.to_lowercase().cmp(&a.title.to_lowercase()),
-        SortOption::YearDesc => b.year.cmp(&a.year),
-        SortOption::YearAsc => a.year.cmp(&b.year),
-        SortOption::DurationDesc => b.episode_count.cmp(&a.episode_count),
-        SortOption::LastWatched => b.last_watched_at.cmp(&a.last_watched_at),
-        SortOption::Progress => b
-            .progress
-            .partial_cmp(&a.progress)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        SortOption::FileSizeDesc => b
-            .episodes
-            .iter()
-            .map(|e| e.size_bytes)
-            .sum::<u64>()
-            .cmp(&a.episodes.iter().map(|e| e.size_bytes).sum::<u64>()),
-    });
-
-    cards
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct VirtualRange {
     pub start_index: usize,
@@ -981,23 +785,6 @@ pub fn calculate_virtual_grid(
         top_spacer_height,
         bottom_spacer_height,
     }
-}
-
-pub fn calculate_virtual_list(
-    total_items: usize,
-    item_height: f32,
-    row_spacing: f32,
-    scroll_y: f32,
-    viewport_height: f32,
-) -> VirtualRange {
-    calculate_virtual_grid(
-        total_items,
-        1,
-        item_height,
-        row_spacing,
-        scroll_y,
-        viewport_height,
-    )
 }
 
 pub fn filter_and_sort_movies(
@@ -1105,125 +892,6 @@ pub fn filter_and_sort_movies(
     });
 
     filtered
-}
-
-pub fn filter_and_sort_movie_indices(
-    items: &[MediaItem],
-    positions: &HashMap<String, PlaybackPosition>,
-    filter_pill: FilterPill,
-    sort: SortOption,
-    res: ResolutionFilter,
-    hdr: HdrFilter,
-    search_query: &str,
-) -> Vec<usize> {
-    let q = search_query.trim().to_lowercase();
-    let mut indices: Vec<usize> = Vec::with_capacity(items.len());
-
-    for (idx, item) in items.iter().enumerate() {
-        if item.series_id.is_some() {
-            continue;
-        }
-        if !q.is_empty() && !item.title.to_lowercase().contains(&q) {
-            continue;
-        }
-
-        if res != ResolutionFilter::All {
-            let h = item.height.unwrap_or(0);
-            match res {
-                ResolutionFilter::Res4K if h < 2160 => continue,
-                ResolutionFilter::Res1080p if !(1080..2160).contains(&h) => continue,
-                ResolutionFilter::Res720p if !(720..1080).contains(&h) => continue,
-                _ => {}
-            }
-        }
-
-        if hdr == HdrFilter::HdrOnly && !item.is_hdr {
-            continue;
-        }
-        if hdr == HdrFilter::SdrOnly && item.is_hdr {
-            continue;
-        }
-
-        let pos = positions.get(&item.fingerprint);
-        match filter_pill {
-            FilterPill::All => {}
-            FilterPill::InProgress => {
-                let matches = if let Some(p) = pos {
-                    !p.completed
-                        && p.position_secs > 5.0
-                        && (p.position_secs / item.duration.max(1.0)) < 0.90
-                } else {
-                    false
-                };
-                if !matches {
-                    continue;
-                }
-            }
-            FilterPill::Unwatched => {
-                let matches = if let Some(p) = pos {
-                    !p.completed && p.position_secs <= 5.0
-                } else {
-                    true
-                };
-                if !matches {
-                    continue;
-                }
-            }
-            FilterPill::Watched => {
-                let matches = if let Some(p) = pos {
-                    p.completed || (p.position_secs / item.duration.max(1.0)) >= 0.90
-                } else {
-                    false
-                };
-                if !matches {
-                    continue;
-                }
-            }
-        }
-
-        indices.push(idx);
-    }
-
-    indices.sort_by(|&a, &b| match sort {
-        SortOption::RecentlyAdded | SortOption::DateAddedDesc => {
-            items[b].created_at.cmp(&items[a].created_at)
-        }
-        SortOption::TitleAsc => items[a].title.cmp(&items[b].title),
-        SortOption::TitleDesc => items[b].title.cmp(&items[a].title),
-        SortOption::DurationDesc => items[b]
-            .duration
-            .partial_cmp(&items[a].duration)
-            .unwrap_or(std::cmp::Ordering::Equal),
-        SortOption::YearDesc => {
-            let ya = parse_year_from_title(&items[a].title);
-            let yb = parse_year_from_title(&items[b].title);
-            yb.cmp(&ya)
-        }
-        SortOption::YearAsc => {
-            let ya = parse_year_from_title(&items[a].title);
-            let yb = parse_year_from_title(&items[b].title);
-            ya.cmp(&yb)
-        }
-        SortOption::LastWatched => {
-            let pa = positions.get(&items[a].fingerprint).map(|p| p.updated_at);
-            let pb = positions.get(&items[b].fingerprint).map(|p| p.updated_at);
-            pb.cmp(&pa)
-        }
-        SortOption::Progress => {
-            let ra = positions
-                .get(&items[a].fingerprint)
-                .map(|p| p.position_secs / items[a].duration.max(1.0))
-                .unwrap_or(0.0);
-            let rb = positions
-                .get(&items[b].fingerprint)
-                .map(|p| p.position_secs / items[b].duration.max(1.0))
-                .unwrap_or(0.0);
-            rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
-        }
-        SortOption::FileSizeDesc => items[b].size_bytes.cmp(&items[a].size_bytes),
-    });
-
-    indices
 }
 
 pub fn group_and_filter_series(
@@ -1464,10 +1132,6 @@ pub fn group_watch_sessions_with_clock(
 }
 
 pub fn format_duration_short(secs: f64) -> String {
-    format_duration_compact(secs)
-}
-
-pub fn format_duration_clean(secs: f64) -> String {
     format_duration_compact(secs)
 }
 
@@ -1814,7 +1478,7 @@ mod tests {
             updated_at: now,
         };
 
-        let items = vec![m1.clone(), m2.clone()];
+        let items = vec![m1, m2];
         let mut positions = HashMap::new();
         positions.insert(
             "fp1".into(),
@@ -2282,7 +1946,7 @@ mod tests {
             stopped_early: false,
         };
 
-        let list = vec![s_stopped.clone(), s_finished.clone()];
+        let list = vec![s_stopped, s_finished];
 
         let filtered_stopped =
             filter_watch_sessions(&list, HistoryFilterPill::StoppedEarly, "", None, false);

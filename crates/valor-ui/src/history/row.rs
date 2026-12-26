@@ -103,7 +103,7 @@ fn r(v: f32) -> CornerRadius {
 fn hover_text(ui: &Ui, rect: Rect, text: impl Into<String>) {
     let resp = ui.interact(
         rect,
-        ui.id().with(("hist_tip", rect.min.x.to_bits(), rect.min.y.to_bits())),
+        ui.scope_id().with(("hist_tip", rect.min.x.to_bits(), rect.min.y.to_bits())),
         Sense::hover(),
     );
     let _ = resp.on_hover_text(text.into());
@@ -156,7 +156,7 @@ fn ellipsize(ui: &Ui, text: &str, font: FontId, max_w: f32) -> String {
     let mut hi = chars.len();
     let mut best = "\u{2026}".to_string();
     while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
+        let mid = lo + (hi - lo).div_ceil(2);
         let take: String = chars.iter().take(mid).collect();
         let cand = format!("{take}\u{2026}");
         if text_w(ui, &cand, font.clone()) <= max_w {
@@ -751,7 +751,7 @@ pub fn render_history_row(
     let width = text_right - text_x;
     let hit_rect = Rect::from_min_max(pos2(left, cy - 44.0 * s), pos2(text_right, cy + 44.0 * s));
     let title_hit = ui
-        .interact(hit_rect, ui.id().with("history_expand_title"), Sense::click())
+        .interact(hit_rect, ui.scope_id().with("history_expand_title"), Sense::click())
         .on_hover_text(if expanded {
             "Collapse details"
         } else {
@@ -780,11 +780,11 @@ pub fn render_history_row(
         pos2(text_x, title_y),
         Align2::LEFT_CENTER,
         title_disp.clone(),
-        title_font.clone(),
+        title_font,
         TEXT,
     );
     if title_disp != title_disp_full {
-        hover_text(ui, title_resp, title_disp_full.clone());
+        hover_text(ui, title_resp, title_disp_full);
     }
 
     // Line 2 — episode/movie metadata + inline rating (spec §6/§8)
@@ -1044,7 +1044,7 @@ pub fn render_expanded_panel(
         TEXT,
     );
     if head_disp != head {
-        hover_text(ui, head_resp, head.clone());
+        hover_text(ui, head_resp, head);
     }
 
     // description: overview first, then episode overview, up to three
@@ -1124,7 +1124,7 @@ pub fn render_expanded_panel(
                 MUTED_DETAIL,
             );
             if disp != path_str {
-                hover_text(ui, presp, path_str.clone());
+                hover_text(ui, presp, path_str);
             }
         }
     }

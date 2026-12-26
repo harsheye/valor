@@ -31,6 +31,7 @@ pub struct PlayerEventTracker {
 }
 
 impl PlayerEventTracker {
+    #[expect(clippy::too_many_arguments, reason = "Preserve the public playback polling API for track and item updates.")]
     pub fn poll(
         &mut self,
         current_time: f64,
@@ -429,7 +430,7 @@ impl<'a> PlayerController<'a> {
             let draw = if kind == PanelKind::Viewing {
                 cnx_player::show_viewing_panel
             } else { cnx_player::show_subs_audio_panel };
-            draw(ui, rect, layout.is_sheet, self.snapshot, self.ui_state, &mut self.action, self.command_sender, opened);
+            draw(ui, (rect, layout.is_sheet), self.snapshot, self.ui_state, &mut self.action, self.command_sender, opened);
         }
     }
 

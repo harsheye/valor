@@ -113,7 +113,7 @@ impl ValorShellApp {
             let series_title = if parsed.title.trim().is_empty() || parsed.title == "Network media" {
                 raw_parsed.as_ref().map(|r| r.title.clone()).unwrap_or_else(|| parsed.title.clone())
             } else {
-                parsed.title.clone()
+                parsed.title
             };
             built.push((
                 fp.clone(),

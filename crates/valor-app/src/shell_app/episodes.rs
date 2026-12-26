@@ -65,7 +65,7 @@ impl ValorShellApp {
             origin: Default::default(),
             server_started,
         }) {
-            self.player_error = Some(e.to_string());
+            self.player_error = Some(e);
         }
     }
 }

@@ -597,30 +597,8 @@ impl FolderCard {
     ) -> FolderCardOutcome {
         let mut out = FolderCardOutcome::None;
         let card_id = ui.scope_id().with(("folder_card_new", data.path));
-        let card_resp = ui.interact(rect, card_id, Sense::click());
-        let hovered = card_resp.hovered();
+        let card_resp = card_frame(ui, rect, card_id);
         let focused = card_resp.has_focus();
-        if hovered {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-
-        ui.painter().rect(
-            rect,
-            radii::CARD,
-            if hovered { colors::CARD_HOVER } else { colors::CARD },
-            Stroke::new(
-                1.0,
-                if hovered || focused {
-                    colors::ACCENT
-                } else {
-                    colors::BORDER
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        if focused {
-            paint_focus_ring(ui.painter(), rect, radii::CARD);
-        }
 
         let pad = metrics::CARD_PADDING;
         let inner_w = (rect.width() - pad * 2.0).max(120.0);
@@ -701,7 +679,7 @@ impl FolderCard {
             .min_width(more_w)
             .show(&mut more_ui);
 
-        let menu_key = Id::new("valor_folder_more_menu");
+        let menu_key = Id::unique("valor_folder_more_menu");
         let open_path: Option<PathBuf> = ui.ctx().data(|d| d.get_temp(menu_key)).flatten();
         if more_resp.clicked() {
             let next = if open_path.as_ref() == Some(data.path) {
@@ -868,6 +846,34 @@ pub struct VideoCardData<'a> {
 
 pub struct VideoCard;
 
+fn card_frame(ui: &Ui, rect: Rect, card_id: egui::Id) -> egui::Response {
+    let card_resp = ui.interact(rect, card_id, Sense::click());
+    let hovered = card_resp.hovered();
+    let focused = card_resp.has_focus();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    ui.painter().rect(
+        rect,
+        radii::CARD,
+        if hovered { colors::CARD_HOVER } else { colors::CARD },
+        Stroke::new(
+            1.0,
+            if hovered || focused {
+                colors::ACCENT
+            } else {
+                colors::BORDER
+            },
+        ),
+        StrokeKind::Inside,
+    );
+    if focused {
+        paint_focus_ring(ui.painter(), rect, radii::CARD);
+    }
+    card_resp
+}
+
 impl VideoCard {
     pub fn show(
         ui: &mut Ui,
@@ -878,30 +884,8 @@ impl VideoCard {
         action: &mut ShellAction,
     ) {
         let card_id = ui.scope_id().with(("video_card_new", data.id));
-        let card_resp = ui.interact(rect, card_id, Sense::click());
-        let hovered = card_resp.hovered();
+        let card_resp = card_frame(ui, rect, card_id);
         let focused = card_resp.has_focus();
-        if hovered {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-
-        ui.painter().rect(
-            rect,
-            radii::CARD,
-            if hovered { colors::CARD_HOVER } else { colors::CARD },
-            Stroke::new(
-                1.0,
-                if hovered || focused {
-                    colors::ACCENT
-                } else {
-                    colors::BORDER
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        if focused {
-            paint_focus_ring(ui.painter(), rect, radii::CARD);
-        }
 
         let pad = metrics::CARD_PADDING;
         let inner_w = (rect.width() - pad * 2.0).max(120.0);
@@ -1101,30 +1085,8 @@ impl PlaylistCard {
     ) -> PlaylistCardOutcome {
         let mut out = PlaylistCardOutcome::None;
         let card_id = ui.scope_id().with(("playlist_card_new", data.id));
-        let card_resp = ui.interact(rect, card_id, Sense::click());
-        let hovered = card_resp.hovered();
+        let card_resp = card_frame(ui, rect, card_id);
         let focused = card_resp.has_focus();
-        if hovered {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-
-        ui.painter().rect(
-            rect,
-            radii::CARD,
-            if hovered { colors::CARD_HOVER } else { colors::CARD },
-            Stroke::new(
-                1.0,
-                if hovered || focused {
-                    colors::ACCENT
-                } else {
-                    colors::BORDER
-                },
-            ),
-            StrokeKind::Inside,
-        );
-        if focused {
-            paint_focus_ring(ui.painter(), rect, radii::CARD);
-        }
 
         let pad = metrics::CARD_PADDING;
         let inner_w = (rect.width() - pad * 2.0).max(120.0);

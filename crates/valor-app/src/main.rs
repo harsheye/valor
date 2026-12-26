@@ -128,7 +128,7 @@ fn main() -> eframe::Result<()> {
             // Keep the single-instance mutex alive for the process
             // lifetime. It is deliberately leaked here (never dropped)
             // so the guard cannot be released while the primary runs.
-            let _ = _single_instance_guard;
+            #[cfg(windows)]
             std::mem::forget(_single_instance_guard);
             Ok(Box::new(app))
         }),

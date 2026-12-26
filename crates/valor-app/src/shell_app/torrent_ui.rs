@@ -24,7 +24,7 @@ pub(super) struct TorrentUi {
     pub(super) saved_sources: HashMap<String, String>,
     live_progress: Option<(TorrentProgress, Vec<u64>)>,
     last_stats_poll: Option<std::time::Instant>,
-    stats_rx: Option<mpsc::Receiver<Option<(TorrentProgress, Vec<u64>)>>>,
+    stats_rx: Option<mpsc::Receiver<Option<TorrentStats>>>,
     /// Pending resume `(fingerprint, position_secs)` when reopening a saved torrent item.
     pub(super) pending_resume: Option<(String, f64)>,
     /// Sidecar subtitle URLs queued to attach via `sub-add` once `active_media_url` starts playing.
@@ -32,6 +32,7 @@ pub(super) struct TorrentUi {
     notice: Option<(String, std::time::Instant)>,
 }
 
+type TorrentStats = (TorrentProgress, Vec<u64>);
 type Item = valor_ui::shell_state::ServerMediaItem;
 
 fn torrent_item(col: &TorrentCollection, e: &TorrentEntry, url: String) -> Item {
@@ -150,7 +151,9 @@ impl ValorShellApp {
             })
             .collect();
         if let Ok(json) = serde_json::to_string(&(rows, &self.state.saved_torrent_links)) {
-            let _ = self.db.set_kv(TORRENT_CATALOG_KV, &json);
+            if let Err(error) = self.db.set_kv(TORRENT_CATALOG_KV, &json) {
+                self.persistence_error("Could not save torrent links", error);
+            }
         }
         self.state.bump_data_revision();
     }

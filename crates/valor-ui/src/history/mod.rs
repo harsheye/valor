@@ -58,42 +58,24 @@ pub struct HistoryLayout {
 
 pub fn compute_layout(win_w: f32, scale: f32) -> HistoryLayout {
     let logical_w = win_w / scale.max(0.5);
-    if logical_w >= 1100.0 {
-        HistoryLayout {
-            rail_w: 60.0 * scale,
-            toolbar_h: 52.0 * scale,
-            content_pad_x: 32.0 * scale,
-            inner_max_w: 980.0 * scale,
-            show_progress_col: true,
-            show_trakt_label: true,
-            show_toolbar_pills: true,
-            show_file_btn: true,
-            filter_below_search: false,
-        }
-    } else if logical_w >= 760.0 {
-        HistoryLayout {
-            rail_w: 60.0 * scale,
-            toolbar_h: 52.0 * scale,
-            content_pad_x: 24.0 * scale,
-            inner_max_w: ((logical_w - 60.0 - 48.0).clamp(320.0, 980.0)) * scale,
-            show_progress_col: true,
-            show_trakt_label: true,
-            show_toolbar_pills: true,
-            show_file_btn: true,
-            filter_below_search: false,
-        }
+    let compact = logical_w < 760.0;
+    let (rail, padding, inner) = if logical_w >= 1100.0 {
+        (60.0, 32.0, 980.0)
+    } else if !compact {
+        (60.0, 24.0, (logical_w - 108.0).clamp(320.0, 980.0))
     } else {
-        HistoryLayout {
-            rail_w: 52.0 * scale,
-            toolbar_h: 52.0 * scale,
-            content_pad_x: 16.0 * scale,
-            inner_max_w: ((logical_w - 52.0 - 32.0).max(200.0)) * scale,
-            show_progress_col: false,
-            show_trakt_label: logical_w >= 480.0,
-            show_toolbar_pills: false,
-            show_file_btn: false,
-            filter_below_search: true,
-        }
+        (52.0, 16.0, (logical_w - 84.0).max(200.0))
+    };
+    HistoryLayout {
+        rail_w: rail * scale,
+        toolbar_h: 52.0 * scale,
+        content_pad_x: padding * scale,
+        inner_max_w: inner * scale,
+        show_progress_col: !compact,
+        show_trakt_label: logical_w >= 480.0,
+        show_toolbar_pills: !compact,
+        show_file_btn: !compact,
+        filter_below_search: compact,
     }
 }
 
@@ -179,7 +161,7 @@ enum FlatRow<'a> {
 
 pub fn render_history_page(
     outer_ui: &mut Ui,
-    textures: &mut LruTextureCache,
+    _textures: &mut LruTextureCache,
     state: &mut ShellState,
     sessions: &[WatchSession],
     items: &[MediaItem],
@@ -230,8 +212,8 @@ pub fn render_history_page(
             + state.history_ui.trakt.watched_keys.len(),
         state.tmdb_series_cache.len(),
     );
-    if state.history_ui.cached_snapshot.is_none() || state.history_ui.cached_key != cache_key || state.history_ui.cached_revision != state.data_revision as u64 {
-        state.history_ui.cached_revision = state.data_revision as u64;
+    if state.history_ui.cached_snapshot.is_none() || state.history_ui.cached_key != cache_key || state.history_ui.cached_revision != state.data_revision {
+        state.history_ui.cached_revision = state.data_revision;
         let snap = build_history_snapshot(
             sessions,
             items,
@@ -994,12 +976,13 @@ fn open_folder_in_os(file_path: &std::path::Path, folder_str: &str) -> bool {
     #[cfg(target_os = "windows")]
     {
         if file_path.exists() && file_path.is_file() {
-            let arg = format!("/select,\"{}\"", file_path.display());
-            let _ = std::process::Command::new("explorer").raw_arg_compat(&arg).spawn();
+            use std::os::windows::process::CommandExt;
+            let arg = explorer_selection(file_path);
+            let _ = std::process::Command::new("explorer").raw_arg(&arg).spawn();
         } else {
             let _ = std::process::Command::new("explorer").arg(folder_str).spawn();
         }
-        return true;
+        true
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1009,15 +992,28 @@ fn open_folder_in_os(file_path: &std::path::Path, folder_str: &str) -> bool {
     }
 }
 
-#[cfg(target_os = "windows")]
-trait CommandRawArgCompat {
-    fn raw_arg_compat(&mut self, arg: &str) -> &mut Self;
+#[cfg(any(windows, test))]
+fn explorer_selection(path: &std::path::Path) -> String {
+    format!("/select,\"{}\"", path.display())
 }
 
-#[cfg(target_os = "windows")]
-impl CommandRawArgCompat for std::process::Command {
-    fn raw_arg_compat(&mut self, arg: &str) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        self.raw_arg(arg)
+#[test]
+fn explorer_keeps_the_selected_file_in_one_quoted_argument() {
+    let file = std::path::Path::new(r"C:\My Videos\Show S01E01.mkv");
+    assert_eq!(explorer_selection(file), r#"/select,"C:\My Videos\Show S01E01.mkv""#);
+}
+
+#[test]
+fn history_layout_scales_at_each_breakpoint() {
+    for scale in [0.5, 1., 1.5, 2.] {
+        for width in [479., 480., 481., 759., 760., 761., 1099., 1100., 1101.] {
+            let layout = netflix::compute_layout(width * scale, scale);
+            assert_eq!(layout.show_trakt_label, width >= 480.);
+            assert_eq!(layout.show_file_btn, width >= 760.);
+            assert_eq!(layout.filter_below_search, width < 760.);
+            let pad = if width < 760. { 16. } else if width < 1100. { 24. } else { 32. };
+            assert_eq!(layout.content_pad_x, pad * scale);
+            assert!(layout.inner_max_w <= 980. * scale);
+        }
     }
 }

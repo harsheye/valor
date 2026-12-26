@@ -1126,13 +1126,14 @@ pub(super) fn handle(
             serve_file_range(
                 socket,
                 &path,
-                method == "HEAD",
-                h.get("range").map(String::as_str),
-                h.get("if-range").map(String::as_str),
+                RangeRequest {
+                    head_only: method == "HEAD",
+                    range_hdr: h.get("range").map(String::as_str),
+                    if_range: h.get("if-range").map(String::as_str),
+                },
                 false,
                 false,
-                &active,
-                &bytes,
+                StreamCounters { active_streams: &active, bytes_sent: &bytes },
             );
         }
     }
@@ -1202,8 +1203,10 @@ mod tests {
     }
     #[test]
     fn automatic_protocols_require_an_active_password_share() {
-        let mut snap = ValorShareSnapshot::default();
-        snap.settings = serde_json::from_str(r#"{"enabled":true}"#).unwrap();
+        let mut snap = ValorShareSnapshot {
+            settings: serde_json::from_str(r#"{"enabled":true}"#).unwrap(),
+            ..Default::default()
+        };
         assert!(snap.settings.client_compatibility);
         let mut rule = ValorShareRule::default();
         snap.settings.rules.push(rule.clone());

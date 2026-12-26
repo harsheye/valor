@@ -202,6 +202,67 @@ pub(super) fn valid(dir: &Path, duration: f64) -> bool {
     !pending && segments > 0 && (seconds - duration).abs() < 0.5
 }
 
+pub(super) fn independent_at(dir: &Path, offset: f64) -> Option<f64> {
+    let Ok(text) = std::fs::read_to_string(dir.join("master.m3u8")) else {
+        return None;
+    };
+    if !text.lines().any(|s| s == "#EXT-X-INDEPENDENT-SEGMENTS") {
+        return None;
+    }
+    let mut end = 0.;
+    for (idx, line) in text
+        .lines()
+        .filter_map(|l| l.strip_prefix("#EXTINF:"))
+        .enumerate()
+    {
+        let len = line
+            .split(',')
+            .next()
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.)?;
+        end += len;
+        if offset < end {
+            let name = format!("seg_{idx:05}.ts");
+            return (text.lines().any(|s| s == name)
+                && dir
+                    .join(name)
+                    .metadata()
+                    .is_ok_and(|m| m.len() >= 188 && m.len() % 188 == 0))
+            .then_some(end);
+        }
+    }
+    None
+}
+
+pub(super) fn clear_interrupted(root: &Path, live: impl Fn(&Path) -> bool) {
+    let Ok(files) = std::fs::read_dir(root) else {
+        return;
+    };
+    for file in files.flatten() {
+        if !file.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let path = file.path();
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        let transient = name.starts_with("transient-");
+        let archive = name.split_once('_').is_some_and(|(key, id)| {
+            key.len() == 64
+                && id.len() == 32
+                && key.bytes().chain(id.bytes()).all(|b| b.is_ascii_hexdigit())
+        });
+        if (!transient && !archive) || live(&path) {
+            continue;
+        }
+        if transient
+            || !std::fs::read_to_string(path.join("master.m3u8"))
+                .is_ok_and(|t| t.trim_end().ends_with("#EXT-X-ENDLIST"))
+        {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,69 +317,5 @@ mod tests {
         assert!(!pace.slow);
         pace.sample(start + Duration::from_secs(20), 17.0, true);
         assert!(!pace.slow);
-    }
-}
-
-pub(super) fn independent_at(dir: &Path, offset: f64) -> Option<f64> {
-    let Ok(text) = std::fs::read_to_string(dir.join("master.m3u8")) else {
-        return None;
-    };
-    if !text.lines().any(|s| s == "#EXT-X-INDEPENDENT-SEGMENTS") {
-        return None;
-    }
-    let mut end = 0.;
-    for (idx, line) in text
-        .lines()
-        .filter_map(|l| l.strip_prefix("#EXTINF:"))
-        .enumerate()
-    {
-        let Some(len) = line
-            .split(',')
-            .next()
-            .and_then(|v| v.parse::<f64>().ok())
-            .filter(|v| v.is_finite() && *v > 0.)
-        else {
-            return None;
-        };
-        end += len;
-        if offset < end {
-            let name = format!("seg_{idx:05}.ts");
-            return (text.lines().any(|s| s == name)
-                && dir
-                    .join(name)
-                    .metadata()
-                    .is_ok_and(|m| m.len() >= 188 && m.len() % 188 == 0))
-            .then_some(end);
-        }
-    }
-    None
-}
-
-pub(super) fn clear_interrupted(root: &Path, live: impl Fn(&Path) -> bool) {
-    let Ok(files) = std::fs::read_dir(root) else {
-        return;
-    };
-    for file in files.flatten() {
-        if !file.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let path = file.path();
-        let name = file.file_name();
-        let name = name.to_string_lossy();
-        let transient = name.starts_with("transient-");
-        let archive = name.split_once('_').is_some_and(|(key, id)| {
-            key.len() == 64
-                && id.len() == 32
-                && key.bytes().chain(id.bytes()).all(|b| b.is_ascii_hexdigit())
-        });
-        if (!transient && !archive) || live(&path) {
-            continue;
-        }
-        if transient
-            || !std::fs::read_to_string(path.join("master.m3u8"))
-                .is_ok_and(|t| t.trim_end().ends_with("#EXT-X-ENDLIST"))
-        {
-            let _ = std::fs::remove_dir_all(path);
-        }
     }
 }

@@ -12,7 +12,7 @@ Install Valor in Applications before testing sign-in on macOS 13 or newer. Confi
 
 For a cross-build, install Rust's `x86_64-pc-windows-gnu` target, MinGW-w64, NSIS and 7-Zip. Extract the Windows mpv development archive used by `download-mpv.ps1` into `libmpv`. Set `VALOR_WINDOWS_TOOLS` to the directory containing the two Windows FFmpeg programs and FFmpeg-LICENSE.txt from `download-ffmpeg.ps1`.
 
-Run `packaging/build-windows.sh`. To sign, install osslsigncode and set `VALOR_WINDOWS_PFX` and `VALOR_WINDOWS_PASSWORD_FILE` to paths outside the repository. The script signs the application before packaging, then signs the installer. Without a PFX the outputs are unsigned.
+Run `packaging/build-windows.sh`. It builds the NSIS installer from `packaging/Valor.nsi`, extracts it to a temporary directory and compares the packaged files and license notices with their sources. To sign, install osslsigncode and set `VALOR_WINDOWS_PFX` and `VALOR_WINDOWS_PASSWORD_FILE` to paths outside the repository. The script signs the application before packaging, then signs the installer. Without a PFX the outputs are unsigned.
 
 Install before enabling startup or firewall rules. Both use the program path. Check Startup Apps after enabling sign-in. With background mode enabled, confirm the tray icon opens and quits Valor. On a trusted private network, allow the rules in Settings → Permissions, confirm the Windows prompt and test discovery, hosting and casting. Remove the rules from the same page to undo the change.
 
@@ -25,6 +25,7 @@ Test folder recovery by adding a removable folder, disconnecting it and rescanni
 After building both platforms, regenerate and check the hashes from `dist`.
 
 ```sh
-shasum -a 256 macos/Valor.dmg windows/*exe windows/*.dll windows/tools/*exe > SHA256SUMS
+shasum -a 256 macos/Valor.dmg windows/Valor-Setup.exe windows/valor-app.exe \
+  windows/libmpv-2.dll windows/tools/ffmpeg.exe windows/tools/ffprobe.exe > SHA256SUMS
 shasum -a 256 -c SHA256SUMS
 ```

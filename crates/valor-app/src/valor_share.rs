@@ -234,6 +234,8 @@ impl LibraryMatch {
     }
 }
 
+pub type ActiveStreamDetail = (String, String, u32, String, std::time::Instant);
+
 pub struct ValorShareSnapshot {
     bridge: companion::Bridge,
     library_roots: Vec<PathBuf>,
@@ -259,7 +261,7 @@ pub struct ValorShareSnapshot {
     pub bytes_sent: Arc<AtomicU64>,
     pub recent_clients: Arc<Mutex<HashMap<String, i64>>>,
     pub rate_window: Arc<Mutex<std::collections::VecDeque<(std::time::Instant, u64)>>>,
-    pub active_stream_detail: Arc<Mutex<Option<(String, String, u32, String, std::time::Instant)>>>,
+    pub active_stream_detail: Arc<Mutex<Option<ActiveStreamDetail>>>,
     /// Live Valor Share HLS transcode sessions by session id. Guest
     /// players get `.../stream/<fp>?t&quality` → redirect to
     /// `/api/valor/hls/<id>/master.m3u8`; segments are disk-cached.
@@ -486,7 +488,8 @@ impl ValorShareManager {
             return;
         }
 
-        let desired_port = settings.port.max(1024);
+        // Loopback tests can ask the OS for a free port without a probe/rebind race.
+        let desired_port = if cfg!(test) && settings.port == 0 { 0 } else { settings.port.max(1024) };
         if self.running_port != Some(desired_port) {
             self.stop();
             match start_share_server(
@@ -494,7 +497,7 @@ impl ValorShareManager {
                 Arc::clone(&self.snapshot),
                 Arc::clone(&self.handshakes),
             ) {
-                Ok(stop_flag) => {
+                Ok((stop_flag, desired_port)) => {
                     self.shutdown = Some(stop_flag);
                     self.running_port = Some(desired_port);
                     // Populate the same process-wide cache used by stream opens.
@@ -626,6 +629,12 @@ impl ValorShareManager {
             outgoing_mbps: mbps,
             active_stream_detail: detail,
         }
+    }
+}
+
+impl Default for ValorShareManager {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -786,10 +795,14 @@ fn start_share_server(
     port: u16,
     snapshot: Arc<RwLock<ValorShareSnapshot>>,
     handshakes: HandshakeStore,
-) -> Result<Arc<AtomicBool>, String> {
+) -> Result<(Arc<AtomicBool>, u16), String> {
     let host = if cfg!(test) { "127.0.0.1" } else { "0.0.0.0" };
     let listener = TcpListener::bind((host, port))
         .map_err(|e| format!("Could not bind Valor Share Server on port {port}: {e}"))?;
+    let bound_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    if port == 0 {
+        snapshot.write().settings.port = bound_port;
+    }
     let shutdown = Arc::new(AtomicBool::new(false));
 
     let flag_http = Arc::clone(&shutdown);
@@ -970,7 +983,7 @@ fn start_share_server(
         }
     }
 
-    Ok(shutdown)
+    Ok((shutdown, bound_port))
 }
 
 fn norm_cmp_path(p: &str) -> String {
@@ -1801,7 +1814,7 @@ fn handle_http_client(
         if has_pwd_rules && !pwd_matched && (!creds.0.is_empty() || !creds.1.is_empty()) {
             {
                 let mut fails = AUTH_FAILURES.lock();
-                let entry = fails.entry(peer_ip.clone()).or_insert((0, now_unix + 60));
+                let entry = fails.entry(peer_ip).or_insert((0, now_unix + 60));
                 if now_unix >= entry.1 {
                     *entry = (1, now_unix + 60);
                 } else {
@@ -1839,7 +1852,7 @@ fn handle_http_client(
             k
         });
         expire_peer_catalogs(&mut snap, now_unix);
-        snap.recent_clients.lock().insert(peer_ip.clone(),now_unix);
+        snap.recent_clients.lock().insert(peer_ip,now_unix);
         snap.sessions.insert(
             token.clone(),
             ValorSession {
@@ -2066,7 +2079,14 @@ fn handle_http_client(
             Some((secret, settings, item, rule, tele, pos, folder, info)) => {
                 // ffprobe can wait for a sleeping disk. Release the catalog
                 // lock before any filesystem access or response writes.
-                let payload = build_detail_json(&info, &folder, &secret, &settings, &item, &rule, now_unix, tele.as_ref(), pos.as_ref());
+                let payload = build_detail_json(
+                    ItemDetails { info: &info, it: &item, tele: tele.as_ref(), pos: pos.as_ref() },
+                    &folder,
+                    &secret,
+                    &settings,
+                    &rule,
+                    now_unix,
+                );
                 write_json_gz(&mut stream, "200 OK", &payload, client_accepts_gzip);
             }
             None => write_simple(&mut stream, "404 Not Found", "application/json", b"{\"error\":\"Not found or not authorized\"}"),
@@ -2223,8 +2243,7 @@ fn handle_http_client(
                     target_h,
                     start_secs,
                     &share_cfg,
-                    &active_streams,
-                    &bytes_sent,
+                    StreamCounters { active_streams: &active_streams, bytes_sent: &bytes_sent },
                 ) {
                     return;
                 }
@@ -2286,11 +2305,14 @@ fn handle_http_client(
         let complete=serve_file_range(
             &mut stream,
             &file_path,
-            method == "HEAD",
-            range_hdr,
-            headers.get("if-range").map(String::as_str), offline,slot.is_some(),
-            &active_streams,
-            &bytes_sent,
+            RangeRequest {
+                head_only: method == "HEAD",
+                range_hdr,
+                if_range: headers.get("if-range").map(String::as_str),
+            },
+            offline,
+            slot.is_some(),
+            StreamCounters { active_streams: &active_streams, bytes_sent: &bytes_sent },
         );
         drop(_open);
         if complete && slot.is_some() {
@@ -2311,7 +2333,15 @@ fn handle_http_client(
             let range_hdr = headers.get("range").map(|s| s.as_str());
             let offset = query.get("offset").and_then(|s| s.parse::<f64>().ok())
                 .filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0);
-            if serve_share_hls_file(&mut stream, &snapshot, sid, file_part, method == "HEAD", range_hdr, client_accepts_gzip, offset) {
+            if serve_share_hls_file(
+                &mut stream,
+                &snapshot,
+                (sid, file_part),
+                method == "HEAD",
+                range_hdr,
+                client_accepts_gzip,
+                offset,
+            ) {
                 return;
             }
         }
@@ -2574,16 +2604,20 @@ fn share_stream_path(fp: &str, suffix: &str, height: Option<u32>, limit: u32) ->
     format!("/api/valor/stream/{fp}{suffix}{sep}src_h={}&limit_h={limit}", height.unwrap_or(0))
 }
 
+struct ItemDetails<'a> {
+    info: &'a LibraryMatch,
+    it: &'a MediaItem,
+    tele: Option<&'a valor_core::models::MediaTelemetry>,
+    pos: Option<&'a PlaybackPosition>,
+}
+
 fn build_detail_json(
-    info: &LibraryMatch,
+    ItemDetails { info, it, tele, pos }: ItemDetails<'_>,
     folder: &str,
     secret: &[u8; 32],
     settings: &ValorShareSettings,
-    it: &MediaItem,
     rule: &ValorShareRule,
     now_unix: i64,
-    tele: Option<&valor_core::models::MediaTelemetry>,
-    pos: Option<&PlaybackPosition>,
 ) -> serde_json::Value {
     let audio = valor_core::path_utils::audio_mime(Path::new(&it.file_path)).is_some();
     let allow_transcoding = transcode_limit(settings) > 0;
@@ -2603,8 +2637,7 @@ fn build_detail_json(
     let ladder = if audio { audio_qualities(allow_transcoding) } else { share_quality_ladder(height, limit) };
     let stream_url = if !audio && allow_transcoding { join_q(&stream_base, "auto") } else { stream_base.clone() };
     let qualities: Vec<serde_json::Value> = ladder.iter().map(|label| {
-        let q = label.to_ascii_lowercase();
-        let token = if q == "original" { "original".to_string() } else { q.clone() };
+        let token = label.to_ascii_lowercase();
         serde_json::json!({
             "label": label,
             "token": token,
@@ -3218,8 +3251,7 @@ fn seek_playlist(bytes: &[u8], offset: f64) -> String {
 fn serve_share_hls_file(
     stream: &mut TcpStream,
     snapshot: &Arc<RwLock<ValorShareSnapshot>>,
-    session_id: &str,
-    file_part: &str,
+    (session_id, file_part): (&str, &str),
     head_only: bool,
     range_hdr: Option<&str>,
     accept_gzip: bool,
@@ -3260,7 +3292,7 @@ fn serve_share_hls_file(
         }
     };
     // Resolve nested variant paths without allowing escape from dir.
-    let mut target = dir.clone();
+    let mut target = dir;
     for comp in file_part.split('/') {
         if comp.is_empty() || comp == "." {
             continue;
@@ -3324,13 +3356,25 @@ fn serve_share_hls_file(
         let snap = snapshot.read();
         (snap.active_streams.clone(), snap.bytes_sent.clone())
     };
-    serve_file_range(stream, &target, head_only, range_hdr, None, false,false, &active, &bytes);
+    serve_file_range(
+        stream,
+        &target,
+        RangeRequest { head_only, range_hdr, if_range: None },
+        false,
+        false,
+        StreamCounters { active_streams: &active, bytes_sent: &bytes },
+    );
     true
 }
 
 fn cpu_jobs(map: &HashMap<String, ShareHlsSession>, pipes: &AtomicUsize) -> usize {
     pipes.load(Ordering::Relaxed) + map.values()
         .filter(|s| s.cpu && s.handle.is_alive() && !s.handle.progress.lock().finished).count()
+}
+
+struct StreamCounters<'a> {
+    active_streams: &'a AtomicUsize,
+    bytes_sent: &'a AtomicU64,
 }
 
 fn serve_transcoded_stream(
@@ -3340,8 +3384,7 @@ fn serve_transcoded_stream(
     target_height: u32,
     start_secs: f64,
     cfg: &ValorShareSettings,
-    active_streams: &AtomicUsize,
-    bytes_sent: &AtomicU64,
+    StreamCounters { active_streams, bytes_sent }: StreamCounters<'_>,
 ) -> bool {
     if !path.is_file() {
         return false;
@@ -3533,16 +3576,19 @@ fn pipe_transcode(stream: &mut TcpStream, mut cmd: std::process::Command, mime: 
     true
 }
 
+struct RangeRequest<'a> {
+    head_only: bool,
+    range_hdr: Option<&'a str>,
+    if_range: Option<&'a str>,
+}
+
 fn serve_file_range(
     stream: &mut TcpStream,
     path: &Path,
-    head_only: bool,
-    range_hdr: Option<&str>,
-    if_range: Option<&str>,
+    RangeRequest { head_only, range_hdr, if_range }: RangeRequest<'_>,
     offline: bool,
     persistent: bool,
-    active_streams: &AtomicUsize,
-    bytes_sent: &AtomicU64,
+    StreamCounters { active_streams, bytes_sent }: StreamCounters<'_>,
 ) -> bool {
     let start_time = std::time::Instant::now();
     let Ok(mut file) = File::open(path) else {
@@ -3703,10 +3749,12 @@ pub(crate) mod tests {
 
     #[test]
     fn nested_access_counts_match_catalog_and_credentials() {
-        let mut snap=ValorShareSnapshot::default();
-        snap.settings=test_settings();
-        snap.items=vec![mk_item("public","/library/free/a.mp4"),mk_item("locked","/library/private/b.mp4"),
-            mk_item("nested","/library/private/free/c.mp4"),mk_item("second","/library/other/d.mp4")];
+        let mut snap = ValorShareSnapshot {
+            settings: test_settings(),
+            items: vec![mk_item("public","/library/free/a.mp4"),mk_item("locked","/library/private/b.mp4"),
+                mk_item("nested","/library/private/free/c.mp4"),mk_item("second","/library/other/d.mp4")],
+            ..Default::default()
+        };
         for (folder,pass) in [("private","first"),("private/free",""),("other","second")] {
             snap.settings.rules.push(ValorShareRule{
                 id:folder.into(),scope_kind:"folder".into(),target_path:format!("/library/{folder}"),
@@ -3805,7 +3853,7 @@ pub(crate) mod tests {
                 request.finish(|cmd| {
                     match cmd {
                         PlayerCommand::Open { paths, start_position_secs, .. } => {
-                            assert_eq!(paths, [file.clone()]);
+                            assert_eq!(paths.as_slice(), std::slice::from_ref(&file));
                             snap.path = Some(file.clone());
                             snap.position_secs = start_position_secs;
                             snap.state = PlaybackState::Playing;
@@ -4375,12 +4423,14 @@ pub(crate) mod tests {
 
     #[test]
     fn share_rules_filter_scope_password_and_expiry() {
-        let mut snap = ValorShareSnapshot::default();
-        snap.items = vec![
-            mk_item("fp_a", "F:/Movies/Action/DieHard.mkv"),
-            mk_item("fp_b", "F:/Movies/Drama/Heat.mkv"),
-            mk_item("fp_c", "F:/TV/Show/S01E01.mkv"),
-        ];
+        let mut snap = ValorShareSnapshot {
+            items: vec![
+                mk_item("fp_a", "F:/Movies/Action/DieHard.mkv"),
+                mk_item("fp_b", "F:/Movies/Drama/Heat.mkv"),
+                mk_item("fp_c", "F:/TV/Show/S01E01.mkv"),
+            ],
+            ..Default::default()
+        };
         snap.settings.rules = vec![
             ValorShareRule {
                 id: "r1".into(),
@@ -4435,10 +4485,13 @@ pub(crate) mod tests {
         assert!(std::process::Command::new(bin).args(["-v","error","-f","lavfi","-i",
             "sine=frequency=440:duration=1"]).arg(&file).status().unwrap().success());
         let mut manager = ValorShareManager::new();
-        let cfg = test_settings();
+        let cfg = ValorShareSettings { port: 0, ..test_settings() };
         manager.update_data(&cfg, &[mk_item("song", file.to_str().unwrap())], &HashMap::new());
+        let port = manager.running_port.unwrap_or_else(|| {
+            panic!("share server failed to start: {:?}", manager.last_error)
+        });
         let get = |quality: &str| {
-            let mut stream = TcpStream::connect(("127.0.0.1",cfg.port)).unwrap();
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
             write!(stream,"GET /api/valor/stream/song?quality={quality} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").unwrap();
             let mut data = Vec::new();

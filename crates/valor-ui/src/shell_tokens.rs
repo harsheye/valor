@@ -248,16 +248,18 @@ impl ShellTokens {
         };
         let accent = AccentTheme::from_id(accent_id).color(light);
         let soft = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 41);
-        let mut t = Self::default();
-        t.is_light_mode = light;
-        t.accent = accent;
-        t.accent_hover = Color32::from_rgb(
-            accent.r().saturating_add(16),
-            accent.g().saturating_add(16),
-            accent.b().saturating_add(16),
-        );
-        t.soft_accent = soft;
-        t.selected_fill = soft;
+        let mut t = Self {
+            is_light_mode: light,
+            accent,
+            accent_hover: Color32::from_rgb(
+                accent.r().saturating_add(16),
+                accent.g().saturating_add(16),
+                accent.b().saturating_add(16),
+            ),
+            soft_accent: soft,
+            selected_fill: soft,
+            ..Default::default()
+        };
 
         if light {
             t.window_bg = Color32::from_rgb(0xF6, 0xF6, 0xF8);

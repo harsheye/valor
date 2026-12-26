@@ -259,6 +259,7 @@ impl PlayerCore {
             }
             let _ = old.set_property("pause", true);
         }
+        // Restore normal streaming buffer limits and clear one-shot seek props before unpausing.
         let _ = mpv.set_property("start", "none");
         let _ = mpv.set_property("hr-seek", "no");
         configure_stream_buffer(mpv, *self.network_cache.read(), &mut self.remote, path);
@@ -268,19 +269,22 @@ impl PlayerCore {
         self.seek_guard.lock().take();
         let title = clean_remote_media_title(&display_name_from_url(&path.to_string_lossy()));
         let _ = mpv.set_property("pause", false);
+        // Swap the active decoder and render context BEFORE publishing Playing so the
+        // UI never renders a stale context or freezes on the previous episode/logo frame.
+        std::mem::swap(&mut self.mpv, &mut standby.mpv);
+        std::mem::swap(&mut self.render_context, &mut standby.context);
         publish_item(
-            mpv,
+            self.mpv.as_ref().unwrap(),
             &self.snapshot,
             &self.event_tx,
-            token,
-            path.clone(),
-            title,
-            standby.plan.start,
+            PlaybackItem { token, path: path.clone(), title, resume_secs: standby.plan.start },
             &self.preferred_audio_device,
             PlaybackState::Playing,
         );
-        std::mem::swap(&mut self.mpv, &mut standby.mpv);
-        std::mem::swap(&mut self.render_context, &mut standby.context);
+        // Wake the UI thread immediately so the first frame of the promoted episode paints.
+        if let Some(repaint) = &self.repaint {
+            let _ = repaint.try_send(());
+        }
         self.retired.push(standby);
         true
     }

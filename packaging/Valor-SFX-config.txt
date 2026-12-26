@@ -1,4 +1,0 @@
-;!@Install@!UTF-8!
-Title="Valor Media Player"
-RunProgram="Valor-Install.cmd"
-;!@InstallEnd@!

@@ -27,10 +27,20 @@ impl Drop for Request<'_> {
 #[derive(Default)]
 struct Window {
     total: u64,
+    deferred: Option<Instant>,
     recent: VecDeque<(Instant, u64)>,
 }
 
 impl Meter {
+    pub fn defer_until(&self, deadline: Instant) {
+        let mut w = self.0.lock();
+        w.deferred = w.deferred.max(Some(deadline));
+    }
+
+    pub fn cooldown(&self, now: Instant) -> Option<Duration> {
+        self.0.lock().deferred.filter(|t| *t > now).map(|t| t - now)
+    }
+
     pub fn begin(&self) -> Request<'_> {
         self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Request(self)
@@ -106,4 +116,14 @@ fn active_requests_follow_lifetimes() {
     assert_eq!(meter.active(), 1);
     drop(one);
     assert_eq!(meter.active(), 0);
+}
+
+#[test]
+fn overlapping_throttle_responses_keep_the_later_deadline() {
+    let meter = Meter::default();
+    let now = Instant::now();
+    meter.defer_until(now + Duration::from_secs(4));
+    meter.defer_until(now + Duration::from_secs(1));
+    assert_eq!(meter.cooldown(now), Some(Duration::from_secs(4)));
+    assert_eq!(meter.cooldown(now + Duration::from_secs(4)), None);
 }

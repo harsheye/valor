@@ -494,6 +494,7 @@ pub fn draw_scrim_bottom(painter: &Painter, rect: Rect, alpha: f32) {
     painter.add(Shape::mesh(mesh));
 }
 
+#[expect(clippy::too_many_arguments, reason = "Keep the public icon button signature used by player skins.")]
 pub fn cnx_icon_button(
     ui: &mut Ui,
     id: Id,
@@ -812,7 +813,7 @@ pub fn cnx_toggle(ui: &mut Ui, id: Id, on: &mut bool) -> bool {
 }
 
 pub(crate) fn dismiss_select(ctx: &egui::Context) -> bool {
-    let Some(id) = ctx.data(|d| d.get_temp::<Id>(Id::new("visible_cnx_select"))) else {
+    let Some(id) = ctx.data(|d| d.get_temp::<Id>(Id::unique("visible_cnx_select"))) else {
         return false;
     };
     if !egui::Popup::is_id_open(ctx, id) {
@@ -911,7 +912,7 @@ pub fn cnx_select(
         .width(width)
         .gap(4.)
         .show(|ui| {
-            ui.data_mut(|d| d.insert_temp(Id::new("visible_cnx_select"), popup_id));
+            ui.data_mut(|d| d.insert_temp(Id::unique("visible_cnx_select"), popup_id));
             ui.set_width((width - 2.).max(1.));
             ui.spacing_mut().item_spacing.y = 0.;
             let mut active = ui

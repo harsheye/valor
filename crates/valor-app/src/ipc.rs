@@ -578,6 +578,7 @@ fn run_unix_socket_server(sock_path: &str, tx: Sender<IpcMessage>) {
     }
 }
 
+#[cfg(windows)]
 const SUPPORTED_MEDIA_EXTENSIONS: &[&str] = &[
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv", ".m4v", ".ts", ".mts", ".m2ts",
     ".mpg", ".mpeg", ".3gp", ".mp3", ".flac", ".wav", ".ogg", ".m4a", ".aac", ".opus",

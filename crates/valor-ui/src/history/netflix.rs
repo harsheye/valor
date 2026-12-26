@@ -34,59 +34,8 @@ impl SortKind {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct HistoryLayout {
-    pub rail_w: f32,
-    pub toolbar_h: f32,
-    pub content_pad_x: f32,
-    pub inner_max_w: f32,
-    pub show_progress_col: bool,
-    pub show_trakt_label: bool,
-    pub show_toolbar_pills: bool,
-    pub show_file_btn: bool,
-    pub filter_below_search: bool,
-}
-
-pub fn compute_layout(win_w: f32, scale: f32) -> HistoryLayout {
-    let logical_w = win_w / scale.max(0.5);
-    if logical_w >= 1100.0 {
-        HistoryLayout {
-            rail_w: 60.0 * scale,
-            toolbar_h: 52.0 * scale,
-            content_pad_x: 32.0 * scale,
-            inner_max_w: 980.0 * scale,
-            show_progress_col: true,
-            show_trakt_label: true,
-            show_toolbar_pills: true,
-            show_file_btn: true,
-            filter_below_search: false,
-        }
-    } else if logical_w >= 760.0 {
-        HistoryLayout {
-            rail_w: 60.0 * scale,
-            toolbar_h: 52.0 * scale,
-            content_pad_x: 24.0 * scale,
-            inner_max_w: ((logical_w - 60.0 - 48.0).clamp(320.0, 980.0)) * scale,
-            show_progress_col: true,
-            show_trakt_label: true,
-            show_toolbar_pills: true,
-            show_file_btn: true,
-            filter_below_search: false,
-        }
-    } else {
-        HistoryLayout {
-            rail_w: 52.0 * scale,
-            toolbar_h: 52.0 * scale,
-            content_pad_x: 16.0 * scale,
-            inner_max_w: ((logical_w - 52.0 - 32.0).max(200.0)) * scale,
-            show_progress_col: false,
-            show_trakt_label: logical_w >= 480.0,
-            show_toolbar_pills: false,
-            show_file_btn: false,
-            filter_below_search: true,
-        }
-    }
-}
+pub use super::{compute_layout, HistoryLayout};
+use super::open_folder_in_os;
 
 fn r(v: f32) -> CornerRadius {
     CornerRadius::same(v.round() as u8)
@@ -293,7 +242,7 @@ pub fn render_history_page(
         let sync_rect = Rect::from_min_size(pos2(x + avail - sw - menu_w - menu_gap, top_y + 2.0), vec2(sw, sh));
         let sresp = ui.interact(
             sync_rect,
-            ui.id()
+            ui.scope_id()
                 .with(("history_control", sync_rect.min.x.to_bits(), sync_rect.min.y.to_bits())),
             Sense::click(),
         );
@@ -302,7 +251,7 @@ pub fn render_history_page(
         sp.rect_stroke(sync_rect, r(8.0), Stroke::new(1.0, BORDER), StrokeKind::Inside);
         // refresh icon (16px, 8px icon-to-text gap)
         let ic = pos2(sync_rect.min.x + 16.0, sync_rect.center().y);
-        crate::icons::paint_asset(&sp, Rect::from_center_size(ic, vec2(19., 19.)), "arrows-clockwise", TEXT);
+        crate::icons::paint_asset(sp, Rect::from_center_size(ic, vec2(19., 19.)), "arrows-clockwise", TEXT);
         if !compact {
             sp.text(
                 pos2(sync_rect.min.x + 30.0, sync_rect.center().y),
@@ -333,7 +282,7 @@ pub fn render_history_page(
         let menu_rect = Rect::from_min_size(pos2(x + avail - menu_w, top_y + 2.0), vec2(menu_w, sh));
         let mresp = ui.interact(
             menu_rect,
-            ui.id()
+            ui.scope_id()
                 .with(("history_control", menu_rect.min.x.to_bits(), menu_rect.min.y.to_bits())),
             Sense::click(),
         );
@@ -441,7 +390,7 @@ pub fn render_history_page(
             let pr = Rect::from_min_size(pos2(px, toolbar_y + (ctrl_h - pill_h) * 0.5), vec2(w, pill_h));
             let resp = ui.interact(
                 pr,
-                ui.id()
+                ui.scope_id()
                     .with(("history_control", pr.min.x.to_bits(), pr.min.y.to_bits())),
                 Sense::click(),
             );
@@ -500,7 +449,7 @@ pub fn render_history_page(
         let filt_rect = Rect::from_min_size(pos2(rx, toolbar_y), vec2(filt_w, ctrl_h));
         let fres = ui.interact(
             filt_rect,
-            ui.id()
+            ui.scope_id()
                 .with(("history_control", filt_rect.min.x.to_bits(), filt_rect.min.y.to_bits())),
             Sense::click(),
         );
@@ -512,7 +461,7 @@ pub fn render_history_page(
         let filter_color = if filt_active || fres.hovered() { ACCENT_PRIMARY } else { TEXT };
         // funnel icon (18px)
         let fc = pos2(filt_rect.min.x + 17.0, filt_rect.center().y);
-        crate::icons::paint_asset(&fp, Rect::from_center_size(fc, vec2(19., 19.)), "sliders", filter_color);
+        crate::icons::paint_asset(fp, Rect::from_center_size(fc, vec2(19., 19.)), "sliders", filter_color);
         fp.text(
             pos2(filt_rect.min.x + 32.0, filt_rect.center().y),
             Align2::LEFT_CENTER,
@@ -532,7 +481,7 @@ pub fn render_history_page(
         let sort_rect = Rect::from_min_size(pos2(rx, toolbar_y), vec2(sort_w, ctrl_h));
         let sores = ui.interact(
             sort_rect,
-            ui.id()
+            ui.scope_id()
                 .with(("history_control", sort_rect.min.x.to_bits(), sort_rect.min.y.to_bits())),
             Sense::click(),
         );
@@ -541,17 +490,17 @@ pub fn render_history_page(
         sop.rect_stroke(sort_rect, r(8.0), Stroke::new(1.0, BORDER), StrokeKind::Inside);
         // sort icon: up/down arrows (reference "⇕")
         let sic = pos2(sort_rect.min.x + 16.0, sort_rect.center().y);
-        crate::icons::paint_asset(&sop, Rect::from_center_size(sic, vec2(19., 19.)), "caret-up-down", TEXT);
+        crate::icons::paint_asset(sop, Rect::from_center_size(sic, vec2(19., 19.)), "caret-up-down", TEXT);
         sop.text(
             pos2(sort_rect.min.x + 28.0, sort_rect.center().y),
             Align2::LEFT_CENTER,
-            crate::ui_helpers::truncate_text_exact(&sop, &sort_text, sort_f.clone(), (sort_w - 53.).max(1.)),
-            sort_f.clone(),
+            crate::ui_helpers::truncate_text_exact(sop, &sort_text, sort_f.clone(), (sort_w - 53.).max(1.)),
+            sort_f,
             TEXT,
         );
         // trailing chevron
         let chc = pos2(sort_rect.max.x - 14.0, sort_rect.center().y);
-        crate::icons::paint_asset(&sop, Rect::from_center_size(chc, vec2(18.,18.)), "caret-down", MUTED);
+        crate::icons::paint_asset(sop, Rect::from_center_size(chc, vec2(18.,18.)), "caret-down", MUTED);
         if sores.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
@@ -725,10 +674,10 @@ pub fn render_history_page(
                         })
                         .collect();
                     match state.history_ui.sort {
-                        SortKind::Newest => matched.sort_by(|a, b| b.last_watched.cmp(&a.last_watched)),
-                        SortKind::Oldest => matched.sort_by(|a, b| a.last_watched.cmp(&b.last_watched)),
-                        SortKind::Title => matched.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
-                        SortKind::Duration => matched.sort_by(|a, b| b.watched_secs.cmp(&a.watched_secs)),
+                        SortKind::Newest => matched.sort_by_key(|item| std::cmp::Reverse(item.last_watched)),
+                        SortKind::Oldest => matched.sort_by_key(|a| a.last_watched),
+                        SortKind::Title => matched.sort_by_key(|a| a.title.to_lowercase()),
+                        SortKind::Duration => matched.sort_by_key(|item| std::cmp::Reverse(item.watched_secs)),
                         SortKind::Progress => matched
                             .sort_by(|a, b| b.progress.partial_cmp(&a.progress).unwrap_or(std::cmp::Ordering::Equal)),
                     }
@@ -775,7 +724,7 @@ pub fn render_history_page(
                             Rect::from_min_size(pos2(er.center().x - bw * 0.5, er.center().y + 30.0), vec2(bw, 32.0));
                         let bres = ui.interact(
                             br,
-                            ui.id()
+                            ui.scope_id()
                                 .with(("history_control", br.min.x.to_bits(), br.min.y.to_bits())),
                             Sense::click(),
                         );
@@ -1372,42 +1321,6 @@ fn render_clear_confirm_popover_anchor(
     out
 }
 
-fn open_folder_in_os(file_path: &std::path::Path, folder_str: &str) -> bool {
-    let folder = std::path::Path::new(folder_str);
-    if !folder.exists() && !file_path.exists() {
-        return false;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        if file_path.exists() && file_path.is_file() {
-            let arg = format!("/select,\"{}\"", file_path.display());
-            let _ = std::process::Command::new("explorer").raw_arg_compat(&arg).spawn();
-        } else {
-            let _ = std::process::Command::new("explorer").arg(folder_str).spawn();
-        }
-        return true;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = file_path;
-        let _ = std::process::Command::new("xdg-open").arg(folder_str).spawn();
-        true
-    }
-}
-
-#[cfg(target_os = "windows")]
-trait CommandRawArgCompat {
-    fn raw_arg_compat(&mut self, arg: &str) -> &mut Self;
-}
-
-#[cfg(target_os = "windows")]
-impl CommandRawArgCompat for std::process::Command {
-    fn raw_arg_compat(&mut self, arg: &str) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        self.raw_arg(arg)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct BookmarkRequest {
     pub fingerprint: String,
@@ -1419,6 +1332,43 @@ impl BookmarkRequest {
     pub const EXPORT_JSON: u8 = 0;
     pub const EXPORT_CSV: u8 = 1;
     pub const EXPORT_TXT: u8 = 2;
+}
+
+pub(crate) fn paint_background(outer_ui: &Ui, available: Rect) {
+    outer_ui.painter().rect_filled(available, CornerRadius::ZERO, BG);
+    {
+        // Cinematic ambient: deep burgundy near the top fading into BG.
+        // Cheap vertical strip mesh (no blur), clipped to the page rect.
+        let painter = outer_ui.painter();
+        let mut mesh = egui::epaint::Mesh::default();
+        let top = Color32::from_rgba_unmultiplied(0x2A, 0x0E, 0x14, 110);
+        let zero = Color32::from_rgba_unmultiplied(0xA5, 0x1C, 0x30, 0);
+        let h = (available.height() * 0.38).max(120.0);
+        let y1 = available.min.y + h * 0.45;
+        let y2 = available.min.y + h;
+        for (y, c) in [
+            (available.min.y, top),
+            (y1, Color32::from_rgba_unmultiplied(0x2A, 0x0E, 0x14, 40)),
+            (y2, zero),
+        ] {
+            let base = mesh.vertices.len() as u32;
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos2(available.min.x, y),
+                uv: egui::epaint::WHITE_UV,
+                color: c,
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos: pos2(available.max.x, y),
+                uv: egui::epaint::WHITE_UV,
+                color: c,
+            });
+            if base >= 2 {
+                mesh.indices
+                    .extend_from_slice(&[base - 2, base - 1, base + 1, base - 2, base + 1, base]);
+            }
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
 }
 
 #[cfg(test)]
@@ -1575,42 +1525,5 @@ mod layout_tests {
             }
         }
         assert!(found_header && found_activity);
-    }
-}
-
-pub(crate) fn paint_background(outer_ui: &Ui, available: Rect) {
-    outer_ui.painter().rect_filled(available, CornerRadius::ZERO, BG);
-    {
-        // Cinematic ambient: deep burgundy near the top fading into BG.
-        // Cheap vertical strip mesh (no blur), clipped to the page rect.
-        let painter = outer_ui.painter();
-        let mut mesh = egui::epaint::Mesh::default();
-        let top = Color32::from_rgba_unmultiplied(0x2A, 0x0E, 0x14, 110);
-        let zero = Color32::from_rgba_unmultiplied(0xA5, 0x1C, 0x30, 0);
-        let h = (available.height() * 0.38).max(120.0);
-        let y1 = available.min.y + h * 0.45;
-        let y2 = available.min.y + h;
-        for (y, c) in [
-            (available.min.y, top),
-            (y1, Color32::from_rgba_unmultiplied(0x2A, 0x0E, 0x14, 40)),
-            (y2, zero),
-        ] {
-            let base = mesh.vertices.len() as u32;
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(available.min.x, y),
-                uv: egui::epaint::WHITE_UV,
-                color: c,
-            });
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(available.max.x, y),
-                uv: egui::epaint::WHITE_UV,
-                color: c,
-            });
-            if base >= 2 {
-                mesh.indices
-                    .extend_from_slice(&[base - 2, base - 1, base + 1, base - 2, base + 1, base]);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
     }
 }

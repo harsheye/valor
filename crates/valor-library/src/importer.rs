@@ -1,6 +1,6 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use valor_core::db::Database;
 use valor_core::models::{Bookmark, Collection, PlaybackPosition};
 
@@ -138,9 +138,8 @@ impl WebMigrationImporter {
                                         completed: duration > 0.0 && pos >= (duration - 15.0),
                                         updated_at: now,
                                     };
-                                    if db.save_playback_position(&pos_record).is_ok() {
-                                        report.positions_updated += 1;
-                                    }
+                                    db.save_playback_position(&pos_record).map_err(|e| e.to_string())?;
+                                    report.positions_updated += 1;
                                 }
                             }
 
@@ -164,9 +163,8 @@ impl WebMigrationImporter {
                                             .unwrap_or_else(|| "custom".to_string()),
                                         created_at: now,
                                     };
-                                    if db.save_bookmark(&bm_record).is_ok() {
-                                        report.bookmarks_imported += 1;
-                                    }
+                                    db.save_bookmark(&bm_record).map_err(|e| e.to_string())?;
+                                    report.bookmarks_imported += 1;
                                 }
                             }
                         } else {
@@ -215,14 +213,16 @@ impl WebMigrationImporter {
         if let Some(playlists) = export.playlists {
             for pl in playlists {
                 let mut matched_items = Vec::new();
+                let mut seen = HashSet::new();
                 for web_id in &pl.item_ids {
                     if let Some(native_id) = web_id_to_native_id.get(web_id) {
-                        matched_items.push(native_id.clone());
+                        if seen.insert(native_id) {
+                            matched_items.push(native_id.clone());
+                        }
                     }
                 }
 
                 if !matched_items.is_empty() {
-                    report.playlists_imported += 1;
                     if !dry_run {
                         let coll = Collection {
                             id: format!("coll_{}", pl.id),
@@ -233,8 +233,10 @@ impl WebMigrationImporter {
                             last_played_at: Some(Utc::now()),
                             is_pinned: false,
                         };
-                        let _ = db.save_collection(&coll);
+                        db.save_collection(&coll)
+                            .map_err(|e| format!("Could not import playlist {}: {e}", coll.id))?;
                     }
+                    report.playlists_imported += 1;
                 }
             }
         }
@@ -282,7 +284,7 @@ mod tests {
             mtime_secs: 1700000000,
             fingerprint: "blake3_fp_real".into(),
             legacy_fingerprint: Some("legacy_fp_web_123".into()),
-            item: item.clone(),
+            item,
         };
         db.batch_upsert_scanned_files(&[record]).unwrap();
 
@@ -312,7 +314,7 @@ mod tests {
                 {
                     "id": "pl_1",
                     "name": "Series Alpha Marathon",
-                    "item_ids": ["legacy_fp_web_123"]
+                    "item_ids": ["legacy_fp_web_123", "legacy_fp_web_123"]
                 }
             ]
         }"#;
@@ -333,6 +335,8 @@ mod tests {
         let real_report = WebMigrationImporter::import_json(json_export, &db, false).unwrap();
         assert!(!real_report.dry_run);
         assert_eq!(real_report.positions_updated, 1);
+        assert_eq!(real_report.playlists_imported, 1);
+        assert_eq!(db.get_all_collections().unwrap()[0].item_ids.len(), 1);
 
         let pos_after = db.get_playback_position("blake3_fp_real").unwrap().unwrap();
         assert_eq!(pos_after.position_secs, 250.0);
@@ -376,7 +380,7 @@ mod tests {
             mtime_secs: 1600000000,
             fingerprint: "fp_folder_a".into(),
             legacy_fingerprint: None,
-            item: item_a.clone(),
+            item: item_a,
         }])
         .unwrap();
 
@@ -408,7 +412,7 @@ mod tests {
             mtime_secs: 1700000000,
             fingerprint: "fp_folder_b".into(),
             legacy_fingerprint: None,
-            item: item_b.clone(),
+            item: item_b,
         }])
         .unwrap();
 

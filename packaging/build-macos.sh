@@ -7,7 +7,7 @@ if command -v brew >/dev/null; then
 fi
 profile=debug
 case "${1:-}" in
-    --dmg) profile=release; cargo build --release -p valor-app ;;
+    --dmg) profile=release; cargo build --locked --release -p valor-app ;;
     "") cargo build -p valor-app ;;
     *) echo "Usage: $0 [--dmg]" >&2; exit 2 ;;
 esac

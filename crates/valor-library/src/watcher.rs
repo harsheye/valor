@@ -137,7 +137,10 @@ impl ActiveWatcher {
                         EventKind::Remove(_) => {
                             self.pending_writes.remove(&path);
                             let path_str = path.to_string_lossy().to_string();
-                            let _ = db.mark_file_missing(&path_str);
+                            if let Err(error) = db.mark_file_missing(&path_str) {
+                                error!(%error, "Could not mark missing file");
+                                continue;
+                            }
                             on_event(WatcherProgressEvent::FileRemoved(path));
                         }
                         _ => {}
@@ -151,23 +154,19 @@ impl ActiveWatcher {
         let required_stability = Duration::from_millis(self.config.debounce_stability_millis);
 
         for (path, (last_size, first_seen)) in self.pending_writes.drain() {
-            match fs::metadata(&path) {
-                Ok(meta) => {
-                    let current_size = meta.len();
-                    if current_size != last_size {
-                        on_event(WatcherProgressEvent::FileStabilizing {
-                            path: path.clone(),
-                            current_size,
-                            elapsed_millis: first_seen.elapsed().as_millis() as u64,
-                        });
-                        still_pending.insert(path, (current_size, Instant::now()));
-                    } else if first_seen.elapsed() >= required_stability {
-                        ready_to_ingest.push((path, current_size));
-                    } else {
-                        still_pending.insert(path, (last_size, first_seen));
-                    }
-                }
-                Err(_) => {
+            if let Ok(meta) = fs::metadata(&path) {
+                let current_size = meta.len();
+                if current_size != last_size {
+                    on_event(WatcherProgressEvent::FileStabilizing {
+                        path: path.clone(),
+                        current_size,
+                        elapsed_millis: first_seen.elapsed().as_millis() as u64,
+                    });
+                    still_pending.insert(path, (current_size, Instant::now()));
+                } else if first_seen.elapsed() >= required_stability {
+                    ready_to_ingest.push((path, current_size));
+                } else {
+                    still_pending.insert(path, (last_size, first_seen));
                 }
             }
         }
@@ -179,8 +178,13 @@ impl ActiveWatcher {
             if !passes_size_floor(std::path::Path::new(&path), size_bytes) {
                 continue;
             }
-            if db.is_path_excluded(&path).unwrap_or(false) {
-                continue;
+            match db.is_path_excluded(&path) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    error!(%error, "Could not check media exclusions");
+                    continue;
+                }
             }
             let path_str = path.to_string_lossy().to_string();
             let fingerprint = match compute_fingerprint(&path) {
@@ -198,7 +202,10 @@ impl ActiveWatcher {
                         existing_item.file_path, path_str
                     );
                     let old_path = PathBuf::from(&existing_item.file_path);
-                    let _ = db.relink_file_path(&existing_item.file_path, &path_str, &fingerprint);
+                    if let Err(error) = db.relink_file_path(&existing_item.file_path, &path_str, &fingerprint) {
+                        error!(%error, "Could not relink media file");
+                        continue;
+                    }
 
                     on_event(WatcherProgressEvent::FileRelinked {
                         old_path,
@@ -245,7 +252,10 @@ impl ActiveWatcher {
                 item,
             };
 
-            let _ = db.batch_upsert_scanned_files(&[record]);
+            if let Err(error) = db.batch_upsert_scanned_files(&[record]) {
+                error!(%error, "Could not save discovered media file");
+                continue;
+            }
             on_event(WatcherProgressEvent::FileIngested(path));
         }
     }

@@ -3,7 +3,7 @@
 Valor's player UI is decoupled from the playback engine (`valor-player`) through two abstractions in `valor-ui`:
 
 1. **`PlayerController`** (`crates/valor-ui/src/player_controller.rs`) — Wraps `PlayerSnapshot`, `PlayerUiState`, and `PlayerCommand` into a uniform interface of playback state, commands (`play`, `pause`, `toggle`, `seek`, `skip`, `set_volume`, `set_muted`, `set_speed`, `set_audio`, `set_subtitle`, `play_item`, `next`, `toggle_fullscreen`, `exit`), and events (`TimeUpdate`, `Ended`, `ItemChanged`, `TracksChanged`).
-2. **`PlayerSkin` & `SkinHost`** (`crates/valor-ui/src/skins/mod.rs`) — A trait and global registry (`register_skin`, `get_skin`, `list_skins`) that mounts the active skin over the video surface and unmounts it on switch without interrupting playback. If a custom skin panics, `SkinHost` automatically falls back to `"default"`.
+2. **`PlayerSkin` & `SkinHost`** (`crates/valor-ui/src/skins/mod.rs`) — A trait and global registry (`register_skin`, `get_skin`, `list_skins`) that mounts the active skin over the video surface and unmounts it on switch without interrupting playback. Unknown skin IDs select the default skin. In builds with panic unwinding, `SkinHost` also attempts to render the default skin if custom rendering panics. Mount and unmount run outside that handler. Release builds use `panic = "abort"`, so a panic terminates the process.
 
 ## Steps to Add a New Skin
 

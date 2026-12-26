@@ -208,7 +208,6 @@ fn request_lan_scan(state: &mut ShellState) {
 
 const NET_BTN_H: f32 = 36.0;
 const NET_BTN_RADIUS: u8 = 10;
-const NET_CARD_RADIUS: u8 = 16;
 const NET_INPUT_RADIUS: u8 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -328,7 +327,7 @@ fn net_button(
     }
     anim.was_busy = busy;
 
-    let outcome_age = anim.outcome_at.map(|t| (now - t) as f32).filter(|&a| a >= 0.0 && a < 1.8);
+    let outcome_age = anim.outcome_at.map(|t| (now - t) as f32).filter(|&a| (0.0..1.8).contains(&a));
     let show_done = !busy && outcome_age.is_some() && !anim.outcome_error;
     let show_retry = !busy && outcome_age.is_some() && anim.outcome_error;
 
@@ -345,7 +344,7 @@ fn net_button(
     let font = FontId::new(13.0, FontFamily::Proportional);
     let galley = ui
         .painter()
-        .layout_no_wrap(active_label.to_owned(), font.clone(), tokens.text_primary);
+        .layout_no_wrap(active_label.to_owned(), font, tokens.text_primary);
     let has_icon = glyph.is_some() || busy || show_done || show_retry;
     let icon_pad = if has_icon { 22.0 } else { 0.0 };
     let w = (galley.size().x + 30.0 + icon_pad).max(78.0);
@@ -482,7 +481,7 @@ fn net_action_button(
 ) -> egui::Response {
     net_button(
         ui,
-        ui.id().with(id_key),
+        ui.scope_id().with(id_key),
         glyph,
         label,
         label,
@@ -556,7 +555,7 @@ fn busy_action_button(
     };
     net_button(
         ui,
-        ui.id().with(("net_busy_btn", label)),
+        ui.scope_id().with(("net_busy_btn", label)),
         None,
         label,
         busy_lbl,
@@ -633,7 +632,7 @@ fn styled_input(
                 .hint_text(RichText::new(hint).color(tokens.text_secondary))
                 .password(password)
                 .text_color(tokens.text_primary)
-                .vertical_align(Align::Center)
+                .align(egui::Align2::LEFT_CENTER)
                 .min_size(vec2(iw, 20.0))
                 .desired_width(iw);
             let r = ui.add(te);
@@ -895,15 +894,15 @@ pub fn render_servers_page(
                     let reduce = crate::motion::reduced(ui.ctx());
                     let actions = |ui: &mut Ui| {
                         ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                        if net_button(ui, ui.id().with("std_hdr_share"), Some("folder-plus"), "Share media", "Share media", "Shared", ButtonVariant::Primary, false, false, tokens, reduce).clicked() {
+                        if net_button(ui, ui.scope_id().with("std_hdr_share"), Some("folder-plus"), "Share media", "Share media", "Shared", ButtonVariant::Primary, false, false, tokens, reduce).clicked() {
                             state.open_share_modal("folder", "");
                         }
-                        if net_button(ui, ui.id().with("std_hdr_sync"), Some("arrows-clockwise"), "Sync all", "Syncing", "Synced", ButtonVariant::Default, state.network_syncing_all, has_sync_err, tokens, reduce).clicked()
+                        if net_button(ui, ui.scope_id().with("std_hdr_sync"), Some("arrows-clockwise"), "Sync all", "Syncing", "Synced", ButtonVariant::Default, state.network_syncing_all, has_sync_err, tokens, reduce).clicked()
                             && !state.network_syncing_all {
                             state.network_syncing_all = true;
                             *action = ShellAction::SyncAllServers;
                         }
-                        if net_button(ui, ui.id().with("std_hdr_scan"), Some("screencast"), "Scan nearby", "Scanning LAN", "Scan done", ButtonVariant::Default, state.network_scanning_lan, false, tokens, reduce).clicked()
+                        if net_button(ui, ui.scope_id().with("std_hdr_scan"), Some("screencast"), "Scan nearby", "Scanning LAN", "Scan done", ButtonVariant::Default, state.network_scanning_lan, false, tokens, reduce).clicked()
                             && !state.network_scanning_lan {
                             request_lan_scan(state);
                             *action = ShellAction::DiscoverValorPeers;
@@ -931,17 +930,17 @@ pub fn render_servers_page(
                             if net_action_button(ui, "std_hdr_stream_w", Some("cloud"), "Open stream", ButtonVariant::Default, tokens).clicked() {
                                 *action = ShellAction::OpenNetworkStreamDialog;
                             }
-                            if net_button(ui, ui.id().with("std_hdr_scan_w"), Some("screencast"), "Scan nearby", "Scanning LAN", "Scan done", ButtonVariant::Default, state.network_scanning_lan, false, tokens, reduce).clicked()
+                            if net_button(ui, ui.scope_id().with("std_hdr_scan_w"), Some("screencast"), "Scan nearby", "Scanning LAN", "Scan done", ButtonVariant::Default, state.network_scanning_lan, false, tokens, reduce).clicked()
                                 && !state.network_scanning_lan {
                                 request_lan_scan(state);
                                 *action = ShellAction::DiscoverValorPeers;
                             }
-                            if net_button(ui, ui.id().with("std_hdr_sync_w"), Some("arrows-clockwise"), "Sync all", "Syncing", "Synced", ButtonVariant::Default, state.network_syncing_all, has_sync_err, tokens, reduce).clicked()
+                            if net_button(ui, ui.scope_id().with("std_hdr_sync_w"), Some("arrows-clockwise"), "Sync all", "Syncing", "Synced", ButtonVariant::Default, state.network_syncing_all, has_sync_err, tokens, reduce).clicked()
                                 && !state.network_syncing_all {
                                 state.network_syncing_all = true;
                                 *action = ShellAction::SyncAllServers;
                             }
-                            if net_button(ui, ui.id().with("std_hdr_share_w"), Some("folder-plus"), "Share media", "Share media", "Shared", ButtonVariant::Primary, false, false, tokens, reduce).clicked() {
+                            if net_button(ui, ui.scope_id().with("std_hdr_share_w"), Some("folder-plus"), "Share media", "Share media", "Shared", ButtonVariant::Primary, false, false, tokens, reduce).clicked() {
                                 state.open_share_modal("folder", "");
                             }
                         });
@@ -986,7 +985,7 @@ pub fn render_servers_page(
                     ui.add_space(18.0);
 
                     let (opacity, dy) = crate::ui_helpers::arke_cue_transition(ui,
-                        egui::Id::new("network_section_transition"), active, state.settings_reduce_motion);
+                        egui::Id::unique("network_section_transition"), active, state.settings_reduce_motion);
                     ui.scope(|ui| {
                         ui.set_opacity(opacity);
                         ui.add_space(dy);
@@ -1155,7 +1154,7 @@ fn render_this_pc_server_section(
                                         );
                                         if paint_copy_icon_btn(
                                             ui,
-                                            egui::Id::new(("net_iface_copy", idx)),
+                                            egui::Id::unique(("net_iface_copy", idx)),
                                             "Copy LAN URL",
                                             tokens,
                                         ) {
@@ -1264,7 +1263,7 @@ fn render_this_pc_server_section(
                     ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.), Layout::left_to_right(Align::Center), |ui| {
                         ui.label(RichText::new(label).size(13.).color(tokens.text_primary));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if toggle(ui, egui::Id::new(id), value, label, tokens).changed() {
+                            if toggle(ui, egui::Id::unique(id), value, label, tokens).changed() {
                                 *action = ShellAction::SaveValorShareSettings;
                             }
                         });
@@ -1336,7 +1335,7 @@ fn render_transcoding_section(
                             .unwrap_or(3);
                         if segmented_control(
                             ui,
-                            egui::Id::new("net_tx_max_res"),
+                            egui::Id::unique("net_tx_max_res"),
                             &["Original", "4K", "1080p", "720p", "480p"],
                             &mut idx,
                             tokens,
@@ -1361,7 +1360,7 @@ fn render_transcoding_section(
                             .unwrap_or(0);
                         if segmented_control(
                             ui,
-                            egui::Id::new("net_tx_max_br"),
+                            egui::Id::unique("net_tx_max_br"),
                             &["Auto", "20M", "12M", "8M", "4M"],
                             &mut idx,
                             tokens,
@@ -1420,7 +1419,7 @@ fn render_transcoding_section(
                         let w = ui.available_width().clamp(160.0, 220.0);
                         if let Some(i) = cnx_select(
                             ui,
-                            egui::Id::new("net_tx_encoder"),
+                            egui::Id::unique("net_tx_encoder"),
                             w,
                             34.0,
                             cur,
@@ -1457,7 +1456,7 @@ fn render_transcoding_section(
                 let w = ui.available_width().clamp(160.0, 220.0);
                 if let Some(i) = cnx_select(
                     ui,
-                    egui::Id::new("net_tx_stream_method"),
+                    egui::Id::unique("net_tx_stream_method"),
                     w,
                     34.0,
                     cur,
@@ -1483,7 +1482,7 @@ fn render_transcoding_section(
                 let mut force_sdr = state.settings.cast.force_sdr;
                 if toggle(
                     ui,
-                    egui::Id::new("net_tx_force_sdr"),
+                    egui::Id::unique("net_tx_force_sdr"),
                     &mut force_sdr,
                     "Force SDR tone-mapping",
                     tokens,
@@ -1857,7 +1856,7 @@ fn render_sync_play_section(
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         toggle(
                             ui,
-                            egui::Id::new("sync_companion_toggle"),
+                            egui::Id::unique("sync_companion_toggle"),
                             &mut state.companion_enabled,
                             "Allow iPhone remote control",
                             tokens,
@@ -2247,7 +2246,7 @@ fn render_connected_servers_section(
                                         )
                                     } else if let Some(f) = &item.file_name {
                                         let short: String = f.chars().take(28).collect();
-                                        format!("{short}")
+                                        short
                                     } else {
                                         item.kind.clone()
                                     };
@@ -2426,7 +2425,7 @@ fn render_connect_server_section(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let kinds = ["valor", "jellyfin", "plex"];
-                    let mut kind_idx = kinds
+                    let kind_idx = kinds
                         .iter()
                         .position(|k| *k == state.server_form_kind)
                         .unwrap_or(0);
@@ -2467,7 +2466,7 @@ fn render_connect_server_section(
                             FontId::proportional(13.0),
                             if active_seg { tokens.text_primary } else { tokens.text_secondary },
                         );
-                        if ui.interact(r, ui.id().with(("server_type", i)), Sense::click())
+                        if ui.interact(r, ui.scope_id().with(("server_type", i)), Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
                         {
@@ -2618,7 +2617,7 @@ fn render_connect_server_section(
                         let reduce = crate::motion::reduced(ui.ctx());
                         if net_button(
                             ui,
-                            ui.id().with("connect_submit_btn"),
+                            ui.scope_id().with("connect_submit_btn"),
                             Some("plugs"),
                             "Connect & sync server",
                             "Connecting",
@@ -2679,7 +2678,7 @@ fn render_connect_server_section(
                 }
                 if net_button(
                     ui,
-                    ui.id().with("conn_err_retry"),
+                    ui.scope_id().with("conn_err_retry"),
                     Some("arrows-clockwise"),
                     "Retry",
                     "Connecting",
@@ -2832,7 +2831,7 @@ fn render_connect_server_section(
                                                     );
                                                     if paint_copy_icon_btn(
                                                         ui,
-                                                        egui::Id::new(("net_peer_copy", p_idx)),
+                                                        egui::Id::unique(("net_peer_copy", p_idx)),
                                                         "Copy peer URL",
                                                         tokens,
                                                     ) {
@@ -2861,7 +2860,7 @@ fn render_connect_server_section(
                                                     let reduce = crate::motion::reduced(ui.ctx());
                                                     if net_button(
                                                         ui,
-                                                        ui.id().with(("peer_connect", &peer.base_url)),
+                                                        ui.scope_id().with(("peer_connect", &peer.base_url)),
                                                         Some("plugs"),
                                                         if this_is_form_url { "Connected" } else { "Connect" },
                                                         "Connecting",
@@ -2999,7 +2998,7 @@ fn render_connect_server_section(
                                         let reduce = crate::motion::reduced(ui.ctx());
                                         if net_button(
                                             ui,
-                                            ui.id().with(("conn_srv_sync", &srv.id)),
+                                            ui.scope_id().with(("conn_srv_sync", &srv.id)),
                                             Some("arrows-clockwise"),
                                             "Sync",
                                             "Syncing",
@@ -3281,7 +3280,7 @@ mod tests {
     fn animated_network_button_runs_four_phases_and_error_recovery() {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::from_skin_id("netflix");
-        let id = egui::Id::new("test_sync_anim_btn");
+        let id = egui::Id::unique("test_sync_anim_btn");
         let mut busy_out = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 120.0))),
@@ -3348,7 +3347,7 @@ mod tests {
             .collect();
         assert!(done_text.contains("Synced"), "{done_text}");
 
-        let err_id = egui::Id::new("test_sync_err_btn");
+        let err_id = egui::Id::unique("test_sync_err_btn");
         for (time, busy) in [(2.0, true), (2.2, false)] {
             let mut out = ctx.run_ui(
                 egui::RawInput {

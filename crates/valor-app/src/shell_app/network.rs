@@ -1,6 +1,7 @@
 mod selector;
 use super::*;
 use valor_player::remote_zip::{self, Source, Stream};
+type ProbeResult = (usize, Result<(u32, u32), &'static str>);
 type Outcome = Result<Source, &'static str>;
 const LINK_STATS_KV: &str = "link_stats_v1";
 const ZIP_ARCHIVE_CACHE_KV: &str = "network_zip_archive_cache_v1";
@@ -14,17 +15,43 @@ fn save_zip_collection(
     if retention_minutes <= 0 {
         return;
     }
-    let mut map: HashMap<String, remote_zip::CachedCollection> = db
-        .get_kv(ZIP_ARCHIVE_CACHE_KV)
-        .ok()
-        .flatten()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut map: HashMap<String, remote_zip::CachedCollection> = match db.get_kv(ZIP_ARCHIVE_CACHE_KV) {
+        Ok(Some(json)) => serde_json::from_str(&json).unwrap_or_default(),
+        Ok(None) => HashMap::new(),
+        Err(error) => {
+            tracing::warn!(%error, "Could not read ZIP cache");
+            return;
+        }
+    };
     let now = chrono::Utc::now().timestamp();
     map.retain(|_, v| remote_zip::is_cached_fresh(v, retention_minutes, now));
     map.insert(input.to_owned(), col.to_cached(now));
     if let Ok(json) = serde_json::to_string(&map) {
-        let _ = db.set_kv(ZIP_ARCHIVE_CACHE_KV, &json);
+        if let Err(error) = db.set_kv(ZIP_ARCHIVE_CACHE_KV, &json) {
+            tracing::warn!(%error, "Could not persist network data");
+        }
+    }
+}
+
+fn record_zip_start(
+    db: &valor_core::db::Database,
+    input: &str,
+    archive_url: &str,
+    entry_offset: u64,
+    data_start: u64,
+) {
+    let Ok(Some(json)) = db.get_kv(ZIP_ARCHIVE_CACHE_KV) else { return };
+    let Ok(mut map) = serde_json::from_str::<HashMap<String, remote_zip::CachedCollection>>(&json) else { return };
+    if let Some(col) = map.get_mut(input) {
+        if let Some(arch) = col.archives.iter_mut().find(|a| a.url == archive_url) {
+            if arch.starts.insert(entry_offset, data_start) != Some(data_start) {
+                if let Ok(next) = serde_json::to_string(&map) {
+                    if let Err(error) = db.set_kv(ZIP_ARCHIVE_CACHE_KV, &next) {
+                        tracing::warn!(%error, "Could not persist network data");
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -70,7 +97,7 @@ struct SourcePicker {
     resume_secs: f64,
     audio_only: bool,
     options: Vec<valor_ui::media_stats::MediaSourceOption>,
-    probe_rx: Option<mpsc::Receiver<(usize, Result<(u32, u32), &'static str>)>>,
+    probe_rx: Option<mpsc::Receiver<ProbeResult>>,
 }
 
 #[derive(Default)]
@@ -144,8 +171,14 @@ impl ValorShellApp {
                 let (tx, rx) = mpsc::channel();
                 self.network.next_markers.as_mut().unwrap().pending = Some(rx);
                 std::thread::spawn(move || {
-                    let result = fetch_web_db_and_tidb_bookmarks(&fp, lookup, false, rematched,
-                        &title, season, episode, duration, &token);
+                    let result = fetch_web_db_and_tidb_bookmarks(
+                        &fp,
+                        lookup,
+                        false,
+                        rematched,
+                        BookmarkMedia { title: &title, season, episode, duration_secs: duration },
+                        &token,
+                    );
                     let _ = tx.send(result);
                 });
             }
@@ -353,14 +386,22 @@ impl ValorShellApp {
                 r
             })
             .collect();
-        let mut remembered = self
-            .db
-            .get_kv(CATALOG)
-            .ok()
-            .flatten()
-            .and_then(|s| serde_json::from_str::<(Vec<Item>, HashMap<String, String>)>(&s).ok())
-            .map(|x| x.1)
-            .unwrap_or_default();
+        let mut remembered = match self.db.get_kv(CATALOG) {
+            Ok(Some(json)) => match serde_json::from_str::<(Vec<Item>, HashMap<String, String>)>(&json) {
+                Ok((_, links)) => links,
+                Err(error) => {
+                    self.persistence_error("Could not read saved ZIP links", error);
+                    self.state.bump_data_revision();
+                    return;
+                }
+            },
+            Ok(None) => HashMap::new(),
+            Err(error) => {
+                self.persistence_error("Could not read saved ZIP links", error);
+                self.state.bump_data_revision();
+                return;
+            }
+        };
         for id in persistent {
             if net.remember && !net.input.trim().is_empty() {
                 remembered.insert(id, net.input.clone());
@@ -368,7 +409,9 @@ impl ValorShellApp {
         }
         net.remembered = remembered.values().cloned().collect();
         if let Ok(json) = serde_json::to_string(&(rows, remembered)) {
-            let _ = self.db.set_kv(CATALOG, &json);
+            if let Err(error) = self.db.set_kv(CATALOG, &json) {
+                self.persistence_error("Could not save ZIP links", error);
+            }
         }
         self.state.bump_data_revision();
     }
@@ -452,34 +495,26 @@ impl ValorShellApp {
                 if let Some((idx, _)) = matches.next().filter(|_| matches.next().is_none()) {
                     let cache = self.state.settings.network_cache;
                     self.network.entries = col.entries.clone();
-                    if let Ok(remote_zip::Source::Play(stream)) = col.select_with_cache(idx, cache) {
-                        let paths: Vec<PathBuf> = stream.urls.iter().map(PathBuf::from).collect();
-                        let start_index = stream.index;
-                        self.network.input = input.as_ref().clone();
-                        self.network.remember = self.network.remembered.contains(input.as_str());
-                        self.network.stream = Some(stream);
-                        self.network.stream_idle_since = None;
-                        self.register_archives();
-                        self.state.bump_data_revision();
-                        self.state.ensure_library_models(&self.items, &self.positions);
-                        self.player_error = None;
-                        self.playback_started_at = chrono::Utc::now();
-                        self.begin_opening(display_title);
-                        let _ = self.player.send(PlayerCommand::Open {
-                            paths,
-                            start_index,
-                            start_position_secs: seconds,
-                            origin: valor_player::OpenOrigin::default(),
-                            server_started: false,
-                        });
-                        let (tx, rx) = mpsc::channel();
-                        let link = input.as_ref().clone();
-                        self.network.bg_check = Some((target, input, rx));
-                        std::thread::spawn(move || {
-                            let _ = tx.send(remote_zip::detect(link));
-                        });
-                        return true;
-                    }
+                    self.network.input = input.as_ref().clone();
+                    self.network.remember = self.network.remembered.contains(input.as_str());
+                    self.network.resume = Some((target.clone(), seconds));
+                    self.network.opening = true;
+                    self.begin_opening(display_title);
+                    // Even a cached index may require remote local-header reads.
+                    // Keep those off the UI thread and reuse normal open handling.
+                    let link = input.as_ref().clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.network.bg_check = Some((target, input, rx));
+                    self.network.run(move || match col.select_with_cache(idx, cache) {
+                        Ok(stream) => {
+                            std::thread::spawn(move || {
+                                let _ = tx.send(remote_zip::detect(link));
+                            });
+                            Ok(stream)
+                        }
+                        Err(_) => remote_zip::detect(link),
+                    });
+                    return true;
                 }
             }
             // Reopen the saved link in the background while showing the normal
@@ -510,7 +545,9 @@ impl ValorShellApp {
 
     fn persist_link_stats(&self) {
         if let Ok(json) = serde_json::to_string(&self.network.link_stats) {
-            let _ = self.db.set_kv(LINK_STATS_KV, &json);
+            if let Err(error) = self.db.set_kv(LINK_STATS_KV, &json) {
+                tracing::warn!(%error, "Could not persist network data");
+            }
         }
     }
 
@@ -544,7 +581,7 @@ impl ValorShellApp {
         let stable_url = if url.contains("/valor-zip/") {
             let Some(input) = self.network.saved.get(fingerprint)
                 .filter(|input| self.network.remembered.contains(input.as_str())) else { return };
-            let Some(link) = input.split_whitespace().next() else { return };
+            let Some(link) = input.lines().map(str::trim).find(|l| !l.is_empty()) else { return };
             if valor_cast::torrent::parse_stream_url(link).is_some() { return; }
             link.to_owned()
         } else if url.contains("/valor-torrent/") {
@@ -560,6 +597,7 @@ impl ValorShellApp {
             .get(url)
             .or_else(|| self.state.library_cache.source_key_by_fp.get(fingerprint))
             .cloned()
+            .or_else(|| self.canonical_media_key_for(std::path::Path::new(url), fingerprint))
             .unwrap_or_else(|| {
                 if let Some(m) = self
                     .state
@@ -845,18 +883,53 @@ impl ValorShellApp {
             .filter_map(|(i, o)| o.speed_kbps.map(|s| (i, s)))
             .max_by_key(|&(_, s)| s)
             .map(|(i, _)| i);
+        let lookup_stat = |opt: &valor_ui::media_stats::MediaSourceOption| -> Option<&SavedLinkStat> {
+            self.network
+                .link_stats
+                .get(&opt.url_or_path)
+                .or_else(|| {
+                    if opt.url_or_path.contains("/valor-zip/") {
+                        let raw = self.network.saved.get(&opt.fingerprint)?;
+                        let first = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+                        self.network.link_stats.get(first)
+                    } else if opt.url_or_path.contains("/valor-torrent/") {
+                        let raw = self.state.saved_torrent_links.get(&opt.fingerprint)?;
+                        self.network.link_stats.get(raw)
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    (!opt.fingerprint.is_empty()).then(|| {
+                        self.network
+                            .link_stats
+                            .values()
+                            .filter(|s| s.fingerprint == opt.fingerprint)
+                            .max_by_key(|s| s.last_played_unix)
+                    }).flatten()
+                })
+        };
+        let lookup_last_played = |opt: &valor_ui::media_stats::MediaSourceOption| -> Option<i64> {
+            let from_stat = lookup_stat(opt)
+                .map(|s| s.last_played_unix)
+                .filter(|&t| t > 0);
+            let from_tel = (!opt.fingerprint.is_empty())
+                .then(|| {
+                    self.state
+                        .media_telemetry
+                        .get(&opt.fingerprint)
+                        .and_then(|t| t.last_played_at)
+                        .map(|dt| dt.timestamp())
+                        .filter(|&t| t > 0)
+                })
+                .flatten();
+            from_stat.max(from_tel)
+        };
         let last_used_idx = picker
             .options
             .iter()
             .enumerate()
-            .filter_map(|(i, o)| {
-                self.network
-                    .link_stats
-                    .get(&o.url_or_path)
-                    .map(|s| s.last_played_unix)
-                    .filter(|&t| t > 0)
-                    .map(|t| (i, t))
-            })
+            .filter_map(|(i, o)| lookup_last_played(o).map(|t| (i, t)))
             .max_by_key(|&(_, t)| t)
             .map(|(i, _)| i);
         let modal = egui::Modal::new(egui::Id::unique("source_picker_modal"))
@@ -928,20 +1001,18 @@ impl ValorShellApp {
                         for (i, opt) in picker.options.iter().enumerate() {
                             let is_best = best_speed_idx == Some(i) && !opt.is_local;
                             let is_last_used = last_used_idx == Some(i);
-                            let saved_stat = self.network.link_stats.get(&opt.url_or_path);
-                            let last_played_unix = saved_stat
-                                .map(|s| s.last_played_unix)
-                                .filter(|&t| t > 0);
+                            let saved_stat = lookup_stat(opt);
+                            let last_played_unix = lookup_last_played(opt);
                             let added_unix = saved_stat.map(|s| s.added_unix).filter(|&t| t > 0);
-                            // Show real origin URL instead of loopback /valor-zip/ proxy URL.
                             let display_url = if opt.url_or_path.contains("/valor-zip/") {
                                 self.network
                                     .saved
                                     .get(&opt.fingerprint)
                                     .map(|s| {
                                         s.as_ref()
-                                            .split_whitespace()
-                                            .next()
+                                            .lines()
+                                            .map(str::trim)
+                                            .find(|l| !l.is_empty())
                                             .unwrap_or_default()
                                             .to_owned()
                                     })
@@ -1184,42 +1255,48 @@ impl ValorShellApp {
                 self.network.stream_idle_since = None;
             }
         }
-        // Do not stack competing source/network modals on top of the active TMDB picker.
-        if self.matcher.is_some() {
-            return;
+        // A metadata picker can hide dialogs but must not stall a ready stream.
+        if self.matcher.is_none() {
+            self.poll_source_picker(ctx);
         }
-        self.poll_source_picker(ctx);
         if let Some((target, input, rx)) = self.network.bg_check.take() {
-            match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {
+            if self.network.pending.is_some() || self.network.input != *input {
+                // Never replace a newer selection with a stale verification.
+                if self.network.input == *input {
                     self.network.bg_check = Some((target, input, rx));
-                    ctx.request_repaint_after(std::time::Duration::from_millis(120));
                 }
-                Ok(Ok(Source::List(a))) => {
-                    save_zip_collection(
-                        &self.db,
-                        self.state.settings.network_cache.retention_minutes,
-                        input.as_str(),
-                        &a,
-                    );
-                    self.network.input = input.as_ref().clone();
-                    self.network.remember = self.network.remembered.contains(input.as_str());
-                    self.network.entries = a.entries;
-                    self.register_archives();
-                    self.state.bump_data_revision();
-                    self.state.ensure_library_models(&self.items, &self.positions);
-                }
-                Ok(Ok(_)) | Err(mpsc::TryRecvError::Disconnected) => {
-                    // Saved link is still valid (or worker ended); keep playing uninterrupted.
-                }
-                Ok(Err(err)) => {
-                    // Never wipe saved links or mark a live/warm series Unavailable
-                    // from a transient background probe error.
-                    if self.network.saved.get(&target) == Some(&input) {
-                        if self.network.stream.is_none() {
-                            self.network.reject_saved_link(&input, err, &mut self.state);
+            } else {
+                match rx.try_recv() {
+                    Err(mpsc::TryRecvError::Empty) => {
+                        self.network.bg_check = Some((target, input, rx));
+                        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                    }
+                    Ok(Ok(Source::List(a))) => {
+                        save_zip_collection(
+                            &self.db,
+                            self.state.settings.network_cache.retention_minutes,
+                            input.as_str(),
+                            &a,
+                        );
+                        self.network.input = input.as_ref().clone();
+                        self.network.remember = self.network.remembered.contains(input.as_str());
+                        self.network.entries = a.entries;
+                        self.register_archives();
+                        self.state.bump_data_revision();
+                        self.state.ensure_library_models(&self.items, &self.positions);
+                    }
+                    Ok(Ok(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                        // Saved link is still valid (or worker ended); keep playing uninterrupted.
+                    }
+                    Ok(Err(err)) => {
+                        // Never wipe saved links or mark a live/warm series Unavailable
+                        // from a transient background probe error.
+                        if self.network.saved.get(&target) == Some(&input) {
+                            if self.network.stream.is_none() {
+                                self.network.reject_saved_link(&input, err, &mut self.state);
+                            }
+                            tracing::warn!("Background link validation failed for {target}: {err}");
                         }
-                        tracing::warn!("Background link validation failed for {target}: {err}");
                     }
                 }
             }
@@ -1295,6 +1372,9 @@ impl ValorShellApp {
                     url
                 }
                 Source::Play(stream) => {
+                    if let Some((a_url, e_off, d_start)) = stream.cached_start() {
+                        record_zip_start(&self.db, &net.input, &a_url, e_off, d_start);
+                    }
                     let url = stream.url.clone();
                     net.stream = Some(stream);
                     net.stream_idle_since = None;
@@ -1302,9 +1382,13 @@ impl ValorShellApp {
                 }
                 _ => unreachable!(),
             };
-            self.register_archives();
-            self.state.bump_data_revision();
-            self.state.ensure_library_models(&self.items, &self.positions);
+            if self.network.stream.is_some() {
+                self.register_archives();
+                self.state.bump_data_revision();
+                self.state.ensure_library_models(&self.items, &self.positions);
+            } else {
+                self.network.refresh_availability(&mut self.state);
+            }
             self.player_error = None;
             self.playback_started_at = chrono::Utc::now();
             self.begin_opening(valor_player::clean_remote_media_title(
@@ -1330,6 +1414,7 @@ impl ValorShellApp {
             });
             return;
         }
+        if self.matcher.is_some() { return; }
         // Enter the animated player buffering screen immediately while link verification
         // runs silently in the background — only raise a dialog if validation fails.
         if net.result.is_none() {
@@ -1398,20 +1483,28 @@ impl ValorShellApp {
         let mut cancel = false;
         let mut pick = None;
         let mut edit = false;
+        let mut paste_retry = false;
         let mut search_tmdb = None;
         let mut apply_tmdb: Option<selector::TmdbMatchItem> = None;
         let has_tmdb_key = !self.tmdb_token.trim().is_empty();
+        let failed_host = net
+            .input
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(|l| valor_ui::media_stats::inspect_url(l).host)
+            .unwrap_or_default();
         let modal = stream_ui::dialog(egui::Id::unique("network_contents"))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8., 10.);
                 ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
                 match &net.result {
                     Some(Err(e)) => {
-                        ui.set_width(stream_ui::width(ctx, 420.));
-                        cancel = stream_ui::header(ui, "Stream unavailable", true);
-                        let (change, dismiss) = stream_ui::error_actions(ui, e);
+                        ui.set_width(stream_ui::width(ctx, 430.));
+                        let (paste_new, change, dismiss) = stream_ui::error_dialog(ui, e, &failed_host);
+                        paste_retry = paste_new;
                         edit = change;
-                        cancel |= dismiss;
+                        cancel = dismiss;
                     }
                     Some(Ok(Source::List(a))) => {
                         let action = selector::show_with_tmdb(
@@ -1479,7 +1572,10 @@ impl ValorShellApp {
                         }
                     })
                     .collect();
-                let _ = self.db.save_tmdb_mapping(&overrides, matched.id);
+                if let Err(error) = self.db.save_tmdb_mapping(&overrides, matched.id) {
+                    self.persistence_error("Could not save the metadata match", error);
+                    return;
+                }
                 for ov in &overrides {
                     let entry = self.state.media_telemetry.entry(ov.fingerprint.clone()).or_default();
                     entry.fingerprint = ov.fingerprint.clone();
@@ -1489,6 +1585,15 @@ impl ValorShellApp {
                 }
                 self.state.bump_data_revision();
             }
+        }
+        if paste_retry {
+            if let Ok(link) = clipboard::read() {
+                let keep_resume = net.resume.clone();
+                net.submit(link);
+                net.resume = keep_resume;
+                return;
+            }
+            edit = true;
         }
         if edit {
             self.stream_bar = Some(clipboard::StreamBar::with_parts(&net.input, net.resume.is_some(), matches!(net.result, Some(Ok(Source::List(_))))));

@@ -641,7 +641,7 @@ impl Settings {
 
     pub fn load_from_path<P: AsRef<Path>>(path: P) -> Result<Self, SettingsError> {
         let path = path.as_ref();
-        if !path.exists() {
+        if !path.try_exists()? {
             let defaults = Self::default();
             defaults.save_to_path(path)?;
             return Ok(defaults);
@@ -658,8 +658,18 @@ impl Settings {
     }
 
     pub fn save_to_path<P: AsRef<Path>>(&self, path: P) -> Result<(), SettingsError> {
+        use std::io::Write;
+        let path = path.as_ref();
+        // Never overwrite a damaged config with the defaults used for this launch.
+        if path.try_exists()? {
+            let _: Settings = toml::from_str(&fs::read_to_string(path)?)?;
+        }
         let content = toml::to_string_pretty(self)?;
-        fs::write(path, content)?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+        tmp.write_all(content.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(path).map_err(|e| e.error)?;
         Ok(())
     }
 }
@@ -667,6 +677,19 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::Settings;
+
+    #[test]
+    fn settings_replace_valid_files_and_preserve_unreadable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut settings = Settings::load_from_path(&path).unwrap();
+        settings.window_width = 1576;
+        settings.save_to_path(&path).unwrap();
+        assert_eq!(Settings::load_from_path(&path).unwrap().window_width, 1576);
+        std::fs::write(&path, "broken = [").unwrap();
+        assert!(settings.save_to_path(&path).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "broken = [");
+    }
 
     #[test]
     fn always_on_top_preserves_pip_default_and_saves_opt_out() {

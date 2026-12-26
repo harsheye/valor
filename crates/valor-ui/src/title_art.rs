@@ -10,7 +10,7 @@ use std::{
 };
 
 fn movie_key(id: u64) -> Id {
-    Id::new(("movie-title-art", id))
+    Id::unique(("movie-title-art", id))
 }
 
 pub fn movie_logo_ready(ctx: &Context, id: u64, path: Option<PathBuf>) {
@@ -136,7 +136,7 @@ impl Analysis {
 
 fn analysis(p: &Painter, tex: &TextureHandle) -> Option<Analysis> {
     p.ctx()
-        .data(|d| d.get_temp::<AmbientPalette>(Id::new(("ambient", tex.id()))))
+        .data(|d| d.get_temp::<AmbientPalette>(Id::unique(("ambient", tex.id()))))
         .map(|v| v.title)
 }
 

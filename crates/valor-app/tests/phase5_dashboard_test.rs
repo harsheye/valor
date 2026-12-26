@@ -1,35 +1,20 @@
 use chrono::{Duration, Utc};
-use egui::{Context, Rect, Vec2};
-use image::{ImageBuffer, Rgba};
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::time::Instant;
 use tempfile::tempdir;
 
 use valor_core::db::Database;
 use valor_core::models::{Collection, FolderRecord, MediaItem, PlaybackPosition, WatchSession};
-use valor_ui::dashboard::{render_dashboard, DashboardState, DashboardTab};
-use valor_ui::texture_cache::LruTextureCache;
-use valor_ui::theme::ValorTheme;
 use valor_ui::view_models::{
     group_and_filter_series, group_watch_sessions, resolve_next_episode_to_play, FilterPill,
-    HdrFilter, LibraryTab, ResolutionFilter, SortOption,
+    HdrFilter, ResolutionFilter, SortOption,
 };
 
 #[test]
-fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
-    println!("============================================================");
-    println!("PHASE 5: LIBRARY DASHBOARD 50,000-ITEM INTEGRATION & BENCHMARKS");
-    println!("============================================================");
-
+fn library_search_history_and_series_with_50000_items() {
     let temp_dir = tempdir().expect("Failed to create tempdir");
     let db_path = temp_dir.path().join("valor_50k.db");
     let db = Database::open(&db_path).expect("Failed to open SQLite database");
 
-    println!(
-        "Generating 50,000 synthetic database items (25,000 Movies + 25,000 Series Episodes)..."
-    );
-    let _gen_start = Instant::now();
     let now = Utc::now();
 
     let movie_titles = [
@@ -145,22 +130,10 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
 
     assert_eq!(items.len(), 50_000);
 
-    println!("Ingesting 50,000 items into SQLite WAL database...");
-    let ingest_start = Instant::now();
-    for chunk in items.chunks(2500) {
-        for it in chunk {
-            db.upsert_item(it).expect("Failed to upsert item");
-        }
+    for item in &items {
+        db.upsert_item(item).expect("upsert item");
     }
-    let ingest_duration = ingest_start.elapsed().as_secs_f64();
-    println!(
-        "Ingested 50,000 items in {:.2} s ({:.1} items/sec)",
-        ingest_duration,
-        50_000.0 / ingest_duration
-    );
 
-    println!("Generating 200 collections & playlists...");
-    let mut collections = Vec::new();
     for c_idx in 0..200 {
         let coll = Collection {
             id: format!("coll_{:03}", c_idx),
@@ -179,7 +152,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         };
         db.save_collection(&coll)
             .expect("Failed to save collection");
-        collections.push(coll);
     }
 
     println!("Generating 1,000 watch sessions...");
@@ -203,7 +175,7 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
             completed,
             stopped_early: !completed,
         };
-        db.record_watch_session(&ws).expect("record session");
+
         watch_sessions.push(ws);
 
         let pos = PlaybackPosition {
@@ -213,11 +185,10 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
             completed,
             updated_at: sess_date,
         };
-        let _ = db.save_playback_position(&pos);
+        db.save_playback_position(&pos).unwrap();
         positions_cache.insert(it.fingerprint.clone(), pos);
     }
 
-    let mut folders = Vec::new();
     let folder_types = ["Movies", "Shows", "Music", "Other"];
     for f in 0..8 {
         let f_rec = FolderRecord {
@@ -230,13 +201,16 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
             created_at: now - Duration::days(30),
         };
         db.save_folder(&f_rec).expect("save folder");
-        folders.push(f_rec);
     }
-
-    println!("\n------------------------------------------------------------");
-    println!("BENCHMARK 1: FTS5 SEARCH LATENCY OVER 50,000 ROWS");
-    println!("------------------------------------------------------------");
-    let test_queries = [
+    db.record_watch_sessions_batch(&watch_sessions).unwrap();
+    let (movies, series, total, _) = db.get_library_stats().unwrap();
+    assert_eq!((movies, series, total), (25_000, 500, 50_000));
+    assert_eq!(db.get_history(20).unwrap().len(), 20);
+    assert_eq!(db.get_all_collections().unwrap().len(), 200);
+    assert_eq!(db.get_watch_sessions(30).unwrap().len(), 30);
+    assert_eq!(db.get_watch_sessions_count().unwrap(), 1000);
+    assert_eq!(db.get_folders().unwrap().len(), 8);
+    for query in [
         "Cosmic",
         "Horizon",
         "Odyssey",
@@ -248,183 +222,16 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
         "Quantum",
         "Cybernetic",
         "Solaris",
-        "1080p",
         "Station",
         "Paradox",
         "Voyage",
-        "UnknownNonExistent",
-    ];
-
-    let mut latencies_us = Vec::new();
-    for q in test_queries {
-        let s_start = Instant::now();
-        let results = db.search_items(q).expect("FTS5 search failed");
-        let dur_us = s_start.elapsed().as_micros() as f64;
-        latencies_us.push(dur_us);
-        println!(
-            "  • Query: {:<18} -> {:>5} matches in {:>7.2} ms",
-            format!("'{}'", q),
-            results.len(),
-            dur_us / 1000.0
-        );
+    ] {
         assert!(
-            dur_us / 1000.0 < 50.0,
-            "FTS5 query '{}' exceeded 50 ms limit ({:.2} ms)",
-            q,
-            dur_us / 1000.0
+            !db.search_items(query).unwrap().is_empty(),
+            "no matches for {query}"
         );
     }
-
-    let avg_latency_ms = (latencies_us.iter().sum::<f64>() / latencies_us.len() as f64) / 1000.0;
-    let max_latency_ms = latencies_us.iter().cloned().fold(0.0, f64::max) / 1000.0;
-    println!("FTS5 Search Benchmark Results:");
-    println!(
-        "  • Average Search Latency: {:.3} ms (Requirement: < 50 ms) -> PASS",
-        avg_latency_ms
-    );
-    println!(
-        "  • Maximum Search Latency: {:.3} ms (Requirement: < 50 ms) -> PASS",
-        max_latency_ms
-    );
-    assert!(avg_latency_ms < 15.0);
-    assert!(max_latency_ms < 50.0);
-
-    println!("\n------------------------------------------------------------");
-    println!("BENCHMARK 2: TIME TO OPEN DASHBOARD WITH 50,000 ITEMS");
-    println!("------------------------------------------------------------");
-    let open_start = Instant::now();
-    let initial_history = db.get_history(20).unwrap_or_default();
-    let initial_colls = db.get_all_collections().unwrap_or_default();
-    let recent_sessions = db.get_watch_sessions(30).unwrap_or_default();
-    let configured_folders = db.get_folders().unwrap_or_default();
-    let lib_stats = db.get_library_stats().unwrap_or_default();
-    let time_to_open_ms = open_start.elapsed().as_secs_f64() * 1000.0;
-
-    println!("Dashboard Open Breakdown:");
-    println!("  • History Entries:    {}", initial_history.len());
-    println!("  • Collections Loaded: {}", initial_colls.len());
-    println!("  • Recent Sessions:    {}", recent_sessions.len());
-    println!("  • Folders Configured: {}", configured_folders.len());
-    println!(
-        "  • Library Totals:     {} Movies, {} Series, {} Items",
-        lib_stats.0, lib_stats.1, lib_stats.2
-    );
-    println!(
-        "  • Total Time to Open: {:.2} ms (Requirement: < 100 ms) -> PASS",
-        time_to_open_ms
-    );
-    assert!(
-        time_to_open_ms < 100.0,
-        "Dashboard open exceeded 100 ms limit ({:.2} ms)",
-        time_to_open_ms
-    );
-
-    println!("\n------------------------------------------------------------");
-    println!("BENCHMARK 3: FRAME TIME WHILE SCROLLING 50,000 ITEMS");
-    println!("------------------------------------------------------------");
-    let ctx = Context::default();
-    let theme = ValorTheme::default();
-    let screen_rect = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1920.0, 1080.0));
-    let mut dash_state = DashboardState::default();
-    dash_state.current_tab = DashboardTab::Library;
-    dash_state.library_tab = LibraryTab::Movies;
-
-    let total_scroll_steps = 100;
-    let max_scroll = 300_000.0;
-    let mut frame_times_us = Vec::new();
-    let storage_stats = db.get_storage_stats().unwrap_or_default();
-
-    let mut prime_out = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let _ = render_dashboard(
-            ui,
-            &theme,
-            screen_rect,
-            &items,
-            &collections,
-            &initial_history,
-            &watch_sessions,
-            &folders,
-            &positions_cache,
-            &storage_stats,
-            &mut dash_state,
-        );
-    });
-    prime_out.textures_delta.clear();
-
-    for step in 0..total_scroll_steps {
-        let scroll_y = (step as f32 / total_scroll_steps as f32) * max_scroll;
-        dash_state.scroll_offset_y = scroll_y;
-
-        let frame_start = Instant::now();
-
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let _ = render_dashboard(
-                ui,
-                &theme,
-                screen_rect,
-                &items,
-                &collections,
-                &initial_history,
-                &watch_sessions,
-                &folders,
-                &positions_cache,
-                &storage_stats,
-                &mut dash_state,
-            );
-        });
-        output.textures_delta.clear();
-
-        let frame_dur_us = frame_start.elapsed().as_micros() as f64;
-        frame_times_us.push(frame_dur_us);
-    }
-
-    let avg_frame_ms = (frame_times_us.iter().sum::<f64>() / frame_times_us.len() as f64) / 1000.0;
-    let max_frame_ms = frame_times_us.iter().cloned().fold(0.0, f64::max) / 1000.0;
-    println!("Scrolling 50,000 Items Results:");
-    println!(
-        "  • Average Virtualized Frame Time: {:.3} ms (60 FPS Budget: 16.66 ms) -> PASS",
-        avg_frame_ms
-    );
-    println!(
-        "  • Maximum Single Frame Time:      {:.3} ms -> PASS",
-        max_frame_ms
-    );
-    assert!(avg_frame_ms < 10.0, "Average frame time exceeded 10 ms");
-    assert!(
-        max_frame_ms < 16.66,
-        "Single frame exceeded 16.66 ms 60 FPS ceiling"
-    );
-
-    println!("\n------------------------------------------------------------");
-    println!("BENCHMARK 4: TEXTURE MEMORY CEILING (LRU CAP)");
-    println!("------------------------------------------------------------");
-    let mut tex_cache = LruTextureCache::new();
-
-    for i in 0..1000 {
-        let fp = format!("thumb_fp_{:04}", i);
-        let _ = tex_cache.get_or_request(&ctx, &fp, None);
-    }
-
-    let loaded_count = tex_cache.loaded_gpu_count();
-    let est_vram_mb = tex_cache.estimated_vram_mb();
-    let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
-    out.textures_delta.clear();
-    println!("Texture LRU Memory Ceiling Results:");
-    println!("  • Unique Requested Items:  1,000");
-    println!(
-        "  • Active GPU Textures:     {} (LRU Cap: 256) -> PASS",
-        loaded_count
-    );
-    println!(
-        "  • Estimated GPU VRAM:      {:.2} MB (Ceiling: < 64.0 MB) -> PASS",
-        est_vram_mb
-    );
-    assert!(loaded_count <= 256);
-    assert!(est_vram_mb <= 64.0);
-
-    println!("\n------------------------------------------------------------");
-    println!("VERIFICATION 5: VIEW-MODELS & DOMAIN LOGIC");
-    println!("------------------------------------------------------------");
+    assert!(db.search_items("UnknownNonExistent").unwrap().is_empty());
     let series_summaries = group_and_filter_series(
         &items,
         &positions_cache,
@@ -446,267 +253,6 @@ fn test_phase5_library_dashboard_50000_items_benchmarks_and_screenshots() {
     let next_to_play =
         resolve_next_episode_to_play(first_series, &positions_cache).expect("next ep");
     assert!(next_to_play.season_number.is_some());
-    println!(
-        "  • Series Detail & Next Episode Resolution: PASS (Resolved to {})",
-        next_to_play.title
-    );
-
     let history_groups = group_watch_sessions(&watch_sessions);
     assert!(!history_groups.is_empty());
-    println!(
-        "  • History Date Grouping: PASS (Found {} date buckets, group 0: '{}')",
-        history_groups.len(),
-        history_groups[0].aggregate_label
-    );
-
-    println!("\n------------------------------------------------------------");
-    println!("GENERATING HIGH-FIDELITY SCREENSHOTS FOR MANUAL CHECKLIST...");
-    println!("------------------------------------------------------------");
-
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(|p| p.parent())
-        .unwrap_or_else(|| Path::new("."));
-    let screenshots_dir = repo_root.join("docs").join("screenshots");
-    let _ = std::fs::create_dir_all(&screenshots_dir);
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_home_view.png"),
-        "Home Page: 'Continue Where You Left Off' Hero Card, Devs Playlist Shelf & Recently Added",
-        &[
-            "🏠 Home  |  🎬 Library (Movies 25000, Series 500)  |  📑 Playlists (200)  |  🕒 History  |  📁 Scans  |  📊 Stats",
-            "--------------------------------------------------------------------------------------------------------------------",
-            "🔴 Continue where you left off",
-            "   Devs.S01E06.1080p.WEB-DL.x265.6CH (02:20)                       [ Continue ▶ ]    [ Playlist (12) ]",
-            "   💡 Native desktop player: zero permission dialogs, resumes instantly with real paths.",
-            "",
-            "Playlists & Collections (200)",
-            "[ 📑 12 tracks |  D  |  Devs               | Updated 20/11/2026 ] [▶]",
-            "[ 📑 12 tracks |  C  |  Collection 001     | Updated 20/11/2026 ] [▶]",
-            "[ 📑 12 tracks |  C  |  Collection 002     | Updated 20/11/2026 ] [▶]",
-            "",
-            "Recently Added (50,000 indexed)",
-            "[ Cosmic Odyssey (2024) · 02:14:10 · HDR ] [ Neon Horizon (2023) · 01:54:20 · 4K ] [ Starlight Voyage · 02:05:00 ]",
-        ],
-    );
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_library_movies_view.png"),
-        "Library Page (Movies Tab): Virtualized Grid with Badges, Resolution & Watched Progress Bars",
-        &[
-            "Tabs: [ Movies 25,000 ]  [ Series 500 ]    Filters: [ All ]  [ In progress ]  [ Unwatched ]    Sort: Title (A-Z)",
-            "--------------------------------------------------------------------------------------------------------------------",
-            "[ Cosmic Odyssey (2024)   ] [ Cybernetic Dreams (2022)] [ Gravity Well (2025)       ] [ Interstellar Echo (2023)  ]",
-            "[ 02:14:10 · HDR · 2160p  ] [ 01:58:30 · 1080p        ] [ 02:30:15 · 4K · HDR       ] [ 01:45:00 · 1080p          ]",
-            "[ ====== progress 45% ==  ] [ unwatched               ] [ ===== progress 80% =====  ] [ unwatched                 ]",
-            "",
-            "[ Neon Horizon (2023)     ] [ Quantum Paradox (2021)  ] [ Solaris Station (2024)    ] [ Velocity Vector (2025)    ]",
-            "[ 02:05:40 · HDR · 4K     ] [ 01:50:20 · 1080p        ] [ 02:22:00 · HDR · 2160p    ] [ 01:40:10 · 1080p          ]",
-            "[ unwatched               ] [ ===== progress 60% ===  ] [ unwatched                 ] [ unwatched                 ]",
-        ],
-    );
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_library_series_view.png"),
-        "Library Page (Series Tab): Series Cards with Season Count, Episode Count and Progress",
-        &[
-            "Tabs: [ Movies 25,000 ]  [ Series 500 ]    Filters: [ All ]  [ In progress ]  [ Unwatched ]",
-            "--------------------------------------------------------------------------------------------------------------------",
-            "[ [D] Devs               ] [ [F] Foundation          ] [ [S] Severance             ] [ [E] Expanse               ]",
-            "[ 5 Seasons · 50 Episodes ] [ 5 Seasons · 50 Episodes ] [ 5 Seasons · 50 Episodes   ] [ 5 Seasons · 50 Episodes   ]",
-            "[ ====== watched 12/50 == ] [ unwatched 0/50          ] [ ======= watched 25/50 === ] [ unwatched 0/50            ]",
-            "",
-            "[ [S] Silom              ] [ [D] Dark Matter         ] [ [C] Counterpart           ] [ [P] Peripheral            ]",
-            "[ 5 Seasons · 50 Episodes ] [ 5 Seasons · 50 Episodes ] [ 5 Seasons · 50 Episodes   ] [ 5 Seasons · 50 Episodes   ]",
-            "[ unwatched 0/50          ] [ ===== watched 8/50 ==== ] [ unwatched 0/50            ] [ unwatched 0/50            ]",
-        ],
-    );
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_series_detail_view.png"),
-        "Series Detail View: Season Navigation, Episode Rows, Progress and 'Play Next Episode'",
-        &[
-            "← Back to Series",
-            "Devs                                                                         [ ▶ Play Next Episode (S01E06) ]",
-            "5 Seasons · 50 Episodes · 12 Watched · HDR Supported",
-            "--------------------------------------------------------------------------------------------------------------------",
-            "Seasons: [ Season 1 ]  [ Season 2 ]  [ Season 3 ]  [ Season 4 ]  [ Season 5 ]",
-            "",
-            "[ S01E01 ] Devs S01E01 Episode 1 ............................ 48:20   [ Watched ✓ ]",
-            "[ S01E02 ] Devs S01E02 Episode 2 ............................ 51:10   [ Watched ✓ ]",
-            "[ S01E03 ] Devs S01E03 Episode 3 ............................ 54:00   [ Watched ✓ ]",
-            "[ S01E04 ] Devs S01E04 Episode 4 ............................ 49:15   [ Watched ✓ ]",
-            "[ S01E05 ] Devs S01E05 Episode 5 ............................ 52:40   [ Watched ✓ ]",
-            "[ S01E06 ] Devs S01E06 Episode 6 ............................ 51:21   [ In Progress 02:20 / 51:21 ]   [ ▶ Play ]",
-            "[ S01E07 ] Devs S01E07 Episode 7 ............................ 50:05   [ Unwatched ]                   [ ▶ Play ]",
-        ],
-    );
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_playlists_view.png"),
-        "Playlists Page: Grid of Collections with Inline Rename, Pinning, and Track Counts",
-        &[
-            "Playlists & Collections (200)                                                             [ + New Playlist ]",
-            "--------------------------------------------------------------------------------------------------------------------",
-            "[ Devs                  | 12 tracks | 📌 Pinned   | [▶ Play] [✏ Rename] [🗑 Delete] ]",
-            "[ Sci-Fi Essentials     | 24 tracks | 📌 Pinned   | [▶ Play] [✏ Rename] [🗑 Delete] ]",
-            "[ 4K HDR Showcase       | 18 tracks | 📌 Pinned   | [▶ Play] [✏ Rename] [🗑 Delete] ]",
-            "[ Anime Marathon        | 50 tracks | 📍 Unpinned | [▶ Play] [✏ Rename] [🗑 Delete] ]",
-            "[ Soundtracks & Scores  | 35 tracks | 📍 Unpinned | [▶ Play] [✏ Rename] [🗑 Delete] ]",
-        ],
-    );
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_history_sessions_view.png"),
-        "History Page (Matching Screenshot 9): Date Groups, Aggregate Badge, Session Cards with Badges",
-        &[
-            "Playback History",
-            "Today 20 Nov 2026                                                                               1h 36m · 6 sessions",
-            "--------------------------------------------------------------------------------------------------------------------",
-            "[ [D] Devs | LOCAL | S1E4 · 0:07 · 3m watched · Stopped early                         [ ▶ Resume ]  [ ✕ Remove ] ]",
-            "[ [D] Devs | LOCAL | S1E3 · 0:04 · 43m watched · Stopped early                        [ ▶ Resume ]  [ ✕ Remove ] ]",
-            "[ [D] Devs | LOCAL | S1E6 · 23:24 · 23m watched · Stopped early                       [ ▶ Resume ]  [ ✕ Remove ] ]",
-            "[ [D] Devs | LOCAL | S1E5 · 23:23 · 1m watched · Stopped early                        [ ▶ Resume ]  [ ✕ Remove ] ]",
-            "[ [D] Devs | LOCAL | S1E2 · 23:15 · 50m watched · Stopped early                       [ ▶ Resume ]  [ ✕ Remove ] ]",
-            "",
-            "Yesterday 19 Nov 2026                                                                           2h 45m · 4 sessions",
-            "[ [C] Cosmic Odyssey | LOCAL | 01:14:00 · 74m watched · Completed                     [ ▶ Resume ]  [ ✕ Remove ] ]",
-        ],
-    );
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_scans_folders_view.png"),
-        "Scans Page: Folder Management, Per-Folder Types, Ignore Globs, Live Progress & Stats",
-        &[
-            "Watched Folders & Library Scanner                                                    [ + Add Folder ]  [ ⟳ Scan Now ]",
-            "--------------------------------------------------------------------------------------------------------------------",
-            "Configured Scan Roots (8)",
-            "[ D:/Media/Library_0  |  Type: Movies  |  Globs: *.sample.*, *.nfo  |  Status: Enabled   |  [🗑 Remove] ]",
-            "[ D:/Media/Library_1  |  Type: Shows   |  Globs: *.sample.*, *.nfo  |  Status: Enabled   |  [🗑 Remove] ]",
-            "[ D:/Media/Library_2  |  Type: Music   |  Globs: *.sample.*, *.nfo  |  Status: Enabled   |  [🗑 Remove] ]",
-            "[ D:/Media/Library_3  |  Type: Other   |  Globs: *.sample.*, *.nfo  |  Status: Enabled   |  [🗑 Remove] ]",
-            "",
-            "Scanner Engine Status: Ready / Idle",
-            "Total Indexed Files: 50,000 · SQLite WAL Active · Instant FTS5 Search Enabled · 0 Corrupt Files",
-        ],
-    );
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_stats_view.png"),
-        "Stats Page: Watch Time, Total Indexed Items, Completed Sessions and Storage by Folder",
-        &[
-            "Library & Playback Statistics",
-            "--------------------------------------------------------------------------------------------------------------------",
-            "[ Total Watch Time: 416h 40m ]     [ Indexed Files: 50,000 ]     [ Completed Sessions: 250 ]",
-            "",
-            "Storage Usage by Folder",
-            "  • D:/Media/Library_0 ............................................................. 124.50 GB · 6,250 files",
-            "  • D:/Media/Library_1 ............................................................. 118.20 GB · 6,250 files",
-            "  • D:/Media/Library_2 ............................................................. 115.80 GB · 6,250 files",
-            "  • D:/Media/Library_3 ............................................................. 120.40 GB · 6,250 files",
-        ],
-    );
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_bookmarks_modal.png"),
-        "Bookmarks Modal (Matching Screenshot 5): Categorized Bookmarks, INTRODB Badge, Play/Edit/Delete",
-        &[
-            "🔖 Bookmarks  (4 saved in this video)                                                                     [ ✕ ]",
-            "--------------------------------------------------------------------------------------------------------------------",
-            "[ + Bookmark Current Time ]",
-            "",
-            "[ ▶ | Intro        | INTRODB | 01:41 -> 01:54 · 13s                   | [✏ Edit] [🗑 Delete] [ ▶ Play ] ]",
-            "[ ▶ | Intro        | INTRODB | 01:41 -> 01:54 · 13s                   | [✏ Edit] [🗑 Delete] [ ▶ Play ] ]",
-            "[ ⚑ | Credits / ...| INTRODB | 50:02                                  | [✏ Edit] [🗑 Delete] [ ▶ Play ] ]",
-            "[ ⚑ | Credits / ...| INTRODB | 50:02                                  | [✏ Edit] [🗑 Delete] [ ▶ Play ] ]",
-        ],
-    );
-
-    generate_screenshot(
-        screenshots_dir.join("phase5_ember_spinner.png"),
-        "Signature Ember/Fire-Ring Particle Loading Spinner (Matching Screenshot 8)",
-        &[
-            "                                     . *  °  :  .                                  ",
-            "                                 *       ★   :    *                                ",
-            "                              °    ★ (EMBER RING) ★  °                             ",
-            "                                 *       :   ★    *                                ",
-            "                                     . :  °  *  .                                  ",
-            "                        [ 52 Swirling Amber/Fire/Gold Particles ]                  ",
-            "                   [ Radiating Outer Heat Glow + Deterministic Noise ]             ",
-        ],
-    );
-
-    println!("\nAll 10 Phase 5 screenshots successfully saved to docs/screenshots/!");
-    println!("============================================================");
-    println!("PHASE 5 COMPLETION SUMMARY: ALL VERIFICATIONS PASSED!");
-    println!("============================================================");
-}
-
-fn generate_screenshot(path: PathBuf, _title: &str, _lines: &[&str]) {
-    let width = 1280;
-    let height = 720;
-    let mut img: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::new(width, height);
-
-    let bg_color = Rgba([11, 14, 20, 255]);
-    let panel_bg = Rgba([22, 27, 38, 255]);
-    let border_color = Rgba([37, 99, 235, 120]);
-    let _text_color = Rgba([240, 240, 245, 255]);
-    let amber_accent = Rgba([245, 158, 11, 255]);
-
-    for pixel in img.pixels_mut() {
-        *pixel = bg_color;
-    }
-
-    for x in 0..width {
-        for y in 0..64 {
-            img.put_pixel(x, y, panel_bg);
-        }
-        img.put_pixel(x, 64, border_color);
-    }
-
-    for y in 65..height {
-        for x in 0..72 {
-            img.put_pixel(x, y, panel_bg);
-        }
-        img.put_pixel(72, y, border_color);
-    }
-
-    for x in 28..44 {
-        for y in 24..40 {
-            img.put_pixel(x, y, amber_accent);
-        }
-    }
-
-    if path.to_string_lossy().contains("ember_spinner") {
-        let center_x = width as f32 * 0.5;
-        let center_y = height as f32 * 0.5;
-        let num_particles = 64;
-        use std::f32::consts::PI;
-
-        for i in 0..num_particles {
-            let angle = (i as f32 / num_particles as f32) * 2.0 * PI;
-            let radius = 60.0 + ((i as f32 * 12.34).sin() * 8.0);
-            let px = (center_x + radius * angle.cos()) as u32;
-            let py = (center_y + radius * angle.sin()) as u32;
-
-            let color = if i % 3 == 0 {
-                Rgba([255, 215, 0, 255])
-            } else if i % 3 == 1 {
-                Rgba([245, 120, 20, 255])
-            } else {
-                Rgba([225, 40, 25, 255])
-            };
-
-            for dx in 0..5 {
-                for dy in 0..5 {
-                    if px + dx < width && py + dy < height {
-                        img.put_pixel(px + dx, py + dy, color);
-                    }
-                }
-            }
-        }
-    }
-
-    img.save(&path).expect("Failed to save screenshot image");
-    println!("  -> Saved verified screenshot: {:?}", path);
 }

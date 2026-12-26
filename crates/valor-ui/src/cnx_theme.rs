@@ -85,7 +85,7 @@ pub fn font_mono(size: f32) -> FontId {
 }
 
 pub fn install_cnx_fonts(ctx: &egui::Context) {
-    let flag_id = egui::Id::new("cnx_fonts_installed_v1");
+    let flag_id = egui::Id::unique("cnx_fonts_installed_v1");
     if ctx.data(|d| d.get_temp::<bool>(flag_id)).unwrap_or(false) {
         return;
     }

@@ -235,6 +235,7 @@ pub(crate) fn panel_wheel_scroll<R>(
     out
 }
 
+#[expect(clippy::too_many_arguments, reason = "Keep the public episode panel signature compatible with existing skins.")]
 pub fn render_next_episode_panel(
     ctx: &egui::Context,
     win_rect: Rect,
@@ -257,6 +258,42 @@ pub fn render_next_episode_panel(
         ),
     );
     if countdown_progress > 0.0 {
+        let now_t = ctx.input(|i| i.time);
+        let last_seen_id = Id::unique("cinema_next_ep_pip_last_seen");
+        let start_id = Id::unique("cinema_next_ep_pip_start_time");
+        let last_seen = ctx.data(|d| d.get_temp::<f64>(last_seen_id));
+        let fresh_entry = last_seen.is_none_or(|prev| now_t - prev > 0.45 || now_t < prev);
+        let pip_start = if fresh_entry {
+            ctx.data_mut(|d| {
+                d.insert_temp(start_id, now_t);
+            });
+            now_t
+        } else {
+            ctx.data(|d| d.get_temp::<f64>(start_id).unwrap_or(now_t))
+        };
+        ctx.data_mut(|d| d.insert_temp(last_seen_id, now_t));
+
+        // Fluid cubic ease-out shrink so motion starts immediately with no stall.
+        let raw_pip = ((now_t - pip_start) / 0.72).clamp(0.0, 1.0) as f32;
+        let pip_eased = if anim <= 0.001 {
+            0.0
+        } else {
+            1.0 - (1.0 - raw_pip).powi(3)
+        };
+        // Reveal the poster from the exact moment the shrink animation begins.
+        let raw_poster = ((now_t - pip_start) / 0.85).clamp(0.0, 1.0) as f32;
+        let poster_eased = if anim <= 0.001 {
+            0.0
+        } else {
+            1.0 - (1.0 - raw_poster).powi(3)
+        };
+        if raw_pip < 1.0 || raw_poster < 1.0 {
+            ctx.request_repaint();
+        }
+        ctx.data_mut(|d| {
+            d.insert_temp(Id::unique("cinema_next_ep_poster_alpha"), poster_eased);
+        });
+
         let pip_w = (win_rect.width() * 0.24).clamp(180., 340.);
         let pip_h = pip_w * 9. / 16.;
         let pip_rect = Rect::from_min_size(
@@ -264,153 +301,175 @@ pub fn render_next_episode_panel(
             Vec2::new(pip_w, pip_h),
         );
         ctx.data_mut(|d| {
-            d.insert_temp(Id::new("cinema_next_ep_pip_state"), (pip_rect, anim));
+            d.insert_temp(Id::unique("cinema_next_ep_pip_state"), (pip_rect, pip_eased));
         });
+        // Anchor border & rating pill to the exact rect rendered for video_shape this frame
+        // so video, border, and pill move as a single locked body with zero 1-frame tearing.
+        let (rendered_rect, rendered_dim) = ctx
+            .data(|d| d.get_temp::<(Rect, f32)>(Id::unique("cinema_next_ep_rendered_rect")))
+            .unwrap_or((win_rect, 0.0));
         let bg_layer = ctx.layer_painter(egui::LayerId::new(
             Order::Middle,
-            Id::new("cinema_next_ep_backdrop"),
+            Id::unique("cinema_next_ep_backdrop"),
         ));
-        bg_layer.rect_stroke(
-            pip_rect,
-            8.0,
-            Stroke::new(1.5, fade_color(Color32::from_white_alpha(72), anim)),
-            egui::StrokeKind::Outside,
-        );
-        let full_rect = Rect::from_min_max(
-            Pos2::new(pip_rect.left(), (pip_rect.bottom() + tk.px(22.)).min(win_rect.bottom() - tk.px(240.))),
-            Pos2::new((win_rect.right() - tk.px(40.)).max(pip_rect.left() + 320.), win_rect.bottom() - tk.px(96.)),
-        );
-        let rating_key = Id::new("cinema_episode_rating").with(
-            controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default(),
-        );
-        let mut rating = ctx.data(|d| d.get_temp::<u8>(rating_key)).unwrap_or(0);
-        egui::Area::new(Id::new("cinema_next_ep_pip_area"))
+        if rendered_dim > 0.001 {
+            bg_layer.rect_stroke(
+                rendered_rect,
+                8.0 * rendered_dim,
+                Stroke::new(1.5, fade_color(Color32::from_white_alpha(72), rendered_dim)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        let rating_str_key = controller
+            .ui_state()
+            .bookmark_fingerprint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                controller
+                    .current_item
+                    .as_ref()
+                    .map(|i| i.id.clone())
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                controller
+                    .snapshot()
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let rating_key = Id::unique("cinema_episode_reaction").with(&rating_str_key);
+        let current_rating = controller
+            .ui_state()
+            .episode_ratings
+            .get(&rating_str_key)
+            .and_then(|s| super::next_ep::EpisodeReaction::from_str(s));
+        let mut watch_clicked = false;
+        let mut next_clicked = false;
+
+        // Clickable PiP area to return to full-screen credits.
+        egui::Area::new(Id::unique("cinema_next_ep_pip_area"))
             .fade_in(false)
             .order(Order::Foreground)
-            .fixed_pos(pip_rect.min)
+            .fixed_pos(rendered_rect.min)
             .show(ctx, |ui| {
-                let resp = ui.allocate_rect(pip_rect, Sense::click())
+                let resp = ui
+                    .allocate_rect(rendered_rect, Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text("Click to return to credits");
-                let pill = Rect::from_min_size(pip_rect.right_bottom() - Vec2::new(112., 32.), Vec2::new(102., 24.));
-                ui.painter().rect_filled(pill, 12.0, Color32::from_black_alpha(175));
-                ui.painter().text(pill.center(), Align2::CENTER_CENTER, "Watch Credits", FontId::proportional(11.5), Color32::WHITE);
                 if resp.clicked() {
-                    state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default());
-                    state.suppress_next_hover = true;
-                    begin_panel_close(state);
-                    state.next_ep_countdown_started = None;
+                    watch_clicked = true;
                 }
             });
-        egui::Area::new(Id::new("cinema_panel_next_ep"))
+
+        // Animated 5-level rating pill (`Like+`, `Like`, `Handshake`, `Dislike`, `Dislike+`)
+        // anchored to the exact rendered video rect so it moves in lockstep with the PiP.
+        let scale = tk.scale.clamp(0.7, 1.35).min(win_rect.width() / 460.);
+        let rating_alpha = ((rendered_dim - 0.30) / 0.70).clamp(0.0, 1.0);
+        let (_rating_interacted, rating_changed) = if rating_alpha > 0.001 {
+            super::next_ep::render_pip_rating_control(
+                ctx,
+                rendered_rect,
+                rating_key,
+                current_rating,
+                scale,
+                rating_alpha,
+            )
+        } else {
+            (false, None)
+        };
+        if let Some(new_rating) = rating_changed {
+            if !rating_str_key.is_empty() {
+                let encoded = new_rating.map(|r| r.as_str().to_owned());
+                if let Some(ref val) = encoded {
+                    controller
+                        .ui_state_mut()
+                        .episode_ratings
+                        .insert(rating_str_key.clone(), val.clone());
+                } else {
+                    controller
+                        .ui_state_mut()
+                        .episode_ratings
+                        .remove(&rating_str_key);
+                }
+                controller.action_mut().episode_rating_update = Some((rating_str_key, encoded));
+            }
+        }
+
+        // Bottom-right Skip Intro-style buttons: Watch Credits (normal) + Next Episode (solid white with red countdown bar).
+        let btn_w = tk.px(200.0).max(132.0);
+        let btn_h = tk.px(56.0).max(40.0);
+        let btn_gap = tk.px(16.0).max(10.0);
+        let btn_bottom = win_rect.bottom() - tk.panel_bottom_anchor - tk.px(24.0);
+        let primary_rect = Rect::from_min_size(
+            Pos2::new(win_rect.right() - tk.px(50.0) - btn_w, btn_bottom - btn_h),
+            Vec2::new(btn_w, btn_h),
+        );
+        let secondary_rect = primary_rect.translate(Vec2::new(-(btn_w + btn_gap), 0.0));
+        let remaining = (1.0 - countdown_progress).clamp(0.0, 1.0);
+        let actions_rect = Rect::from_min_max(secondary_rect.min, primary_rect.max);
+
+        let btn_alpha = ((rendered_dim - 0.12) / 0.88).clamp(0.0, 1.0);
+        egui::Area::new(Id::unique("cinema_panel_next_ep"))
             .fade_in(false)
             .order(Order::Foreground)
-            .fixed_pos(full_rect.min)
+            .fixed_pos(actions_rect.min)
             .show(ctx, |ui| {
-                ui.set_width((full_rect.width() * 0.56).clamp(320., 560.));
-                let fg = fade_color(tk.text_primary, anim);
-                let fg2 = fade_color(tk.text_secondary, anim);
-                let accent = fade_color(tk.accent, anim);
-                ui.label(egui::RichText::new("NEXT EPISODE").size(11.5).strong().color(accent));
-                ui.add_space(4.);
-                ui.label(egui::RichText::new(format!("Episode {} · {}", next_ep.number, next_ep.title)).size(28.).strong().color(fg));
-                ui.add_space(4.);
-                let description = if !next_ep.description.trim().is_empty() {
-                    next_ep.description.clone()
-                } else {
-                    "Playing next automatically when the countdown ends.".to_owned()
-                };
-                ui.label(egui::RichText::new(description).size(13.5).color(fg2));
-                ui.add_space(12.);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 12.;
-                    let btn_size = Vec2::new(204., 48.);
-                    let (btn_rect, btn_resp) = ui.allocate_exact_size(btn_size, Sense::click());
-                    let btn_resp = btn_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let p = ui.painter();
-                    p.rect_filled(btn_rect, 8.0, if btn_resp.hovered() { Color32::from_rgb(235, 235, 235) } else { Color32::WHITE });
-                    let rc = btn_rect.left_center() + Vec2::new(26., 0.);
-                    let rr = 13.;
-                    p.circle_stroke(rc, rr, Stroke::new(2.5, Color32::from_gray(205)));
-                    let fill_frac = (1.0 - countdown_progress).clamp(0.0, 1.0);
-                    let steps = 32usize;
-                    let active = ((steps as f32) * fill_frac).round() as usize;
-                    if active > 1 {
-                        let pts: Vec<Pos2> = (0..=active)
-                            .map(|i| {
-                                let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / steps as f32) * std::f32::consts::TAU;
-                                rc + Vec2::new(a.cos(), a.sin()) * rr
-                            })
-                            .collect();
-                        p.add(Shape::line(pts, Stroke::new(3.0, accent)));
-                    }
-                    let secs_left = (fill_frac * 5.0).ceil().max(0.) as u32;
-                    p.text(rc, Align2::CENTER_CENTER, format!("{secs_left}"), FontId::proportional(11.5), Color32::BLACK);
-                    p.text(btn_rect.center() + Vec2::new(14., 0.), Align2::CENTER_CENTER, "Next Episode", FontId::proportional(16.), Color32::BLACK);
-                    if btn_resp.clicked() && state.panel_anim_closing_at.is_none() {
-                        let ep_id = next_ep.id.clone();
-                        state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default());
-                        state.suppress_next_hover = true;
-                        begin_panel_close(state);
-                        ctx.request_repaint();
-                        state.next_ep_countdown_started = None;
-                        if queue_fallback {
-                            controller.next();
-                        } else {
-                            controller.play_item(&ep_id);
-                        }
-                    }
-                    let wc = ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("Watch Credits").size(14.5).color(Color32::WHITE))
-                                .fill(Color32::from_white_alpha(28))
-                                .stroke(Stroke::new(1.0, Color32::from_white_alpha(70)))
-                                .corner_radius(CornerRadius::same(8))
-                                .min_size(Vec2::new(148., 48.)),
-                        )
-                        .on_hover_cursor(egui::CursorIcon::PointingHand);
-                    if wc.clicked() {
-                        state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default());
-                        state.suppress_next_hover = true;
-                        begin_panel_close(state);
-                        state.next_ep_countdown_started = None;
-                    }
-                });
-                ui.add_space(10.);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    ui.label(egui::RichText::new("Rate this episode").size(12.5).color(fg2));
-                    for star in 1..=5u8 {
-                        let filled = star <= rating;
-                        let r = ui
-                            .add(
-                                egui::Button::new(
-                                    egui::RichText::new(if filled { "★" } else { "☆" })
-                                        .size(19.)
-                                        .color(if filled { Color32::from_rgb(255, 204, 51) } else { Color32::from_gray(140) }),
-                                )
-                                .fill(Color32::TRANSPARENT)
-                                .stroke(Stroke::NONE)
-                                .min_size(Vec2::new(24., 24.)),
-                            )
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text(format!("Rate {star}/5"));
-                        if r.clicked() {
-                            rating = if rating == star { 0 } else { star };
-                            ctx.data_mut(|d| d.insert_temp(rating_key, rating));
-                        }
-                    }
-                    if rating > 0 {
-                        ui.label(egui::RichText::new(format!("{rating}/5")).size(11.5).color(fg2));
-                    }
-                });
+                let (wc, ne) = super::next_ep::render_next_ep_action_buttons(
+                    ui,
+                    primary_rect,
+                    secondary_rect,
+                    "Next Episode",
+                    remaining,
+                    tk.px(22.0).max(14.0),
+                    tk,
+                    btn_alpha,
+                );
+                if wc {
+                    watch_clicked = true;
+                }
+                if ne && state.panel_anim_closing_at.is_none() {
+                    next_clicked = true;
+                }
             });
-        return full_rect;
+
+        if watch_clicked {
+            ctx.data_mut(|d| {
+                d.remove::<f64>(last_seen_id);
+                d.remove::<f64>(start_id);
+                d.remove::<f32>(Id::unique("cinema_next_ep_poster_alpha"));
+            });
+            state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default());
+            state.suppress_next_hover = true;
+            begin_panel_close(state);
+            state.next_ep_countdown_started = None;
+        } else if next_clicked {
+            ctx.data_mut(|d| {
+                d.remove::<f64>(last_seen_id);
+                d.remove::<f64>(start_id);
+                d.remove::<f32>(Id::unique("cinema_next_ep_poster_alpha"));
+            });
+            let ep_id = next_ep.id.clone();
+            state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref().map(|i| i.id.clone()).unwrap_or_default());
+            state.suppress_next_hover = true;
+            begin_panel_close(state);
+            ctx.request_repaint();
+            state.next_ep_countdown_started = None;
+            if queue_fallback {
+                controller.next();
+            } else {
+                controller.play_item(&ep_id);
+            }
+        }
+        return actions_rect;
     }
 
     let panel_rect = panel_rect_with_anim(base_rect, anim, tk);
 
-    egui::Area::new(Id::new("cinema_panel_next_ep"))
+    egui::Area::new(Id::unique("cinema_panel_next_ep"))
         .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
@@ -440,7 +499,7 @@ pub fn render_next_episode_panel(
                 Vec2::splat(tk.px(44.0)),
             );
             // Register the button before re-borrowing the painter for the icon.
-            let close_resp = accessible_button(ui, close_rect, Id::new("cinema_next_ep_close"), "Dismiss next episode", tk);
+            let close_resp = accessible_button(ui, close_rect, Id::unique("cinema_next_ep_close"), "Dismiss next episode", tk);
             draw_icon(ui.painter(), close_rect.center(), tk.px(26.0), tk.px(3.0), fg, CinemaIcon::Close);
             if close_resp.clicked() {
                 state.dismissed_next_ep_for_item = Some(controller.current_item.as_ref()
@@ -526,7 +585,7 @@ pub fn render_next_episode_panel(
             let resp = accessible_button(
                 ui,
                 Rect::from_center_size(play_center, Vec2::splat(play_r * 2.0)),
-                Id::new("cinema_next_ep_play_btn"),
+                Id::unique("cinema_next_ep_play_btn"),
                 &format!("Play next episode: {}", next_ep.title),
                 tk,
             );
@@ -551,6 +610,7 @@ pub fn render_next_episode_panel(
 /// Netflix-style 3-lane equalizer driven by the live output peak.
 /// `peaks` are smoothed (fast attack, slow release) so the lanes bounce
 /// with the actual sound instead of a fixed sine loop.
+#[expect(clippy::too_many_arguments, reason = "Keep the public visualizer inputs compatible with skin renderers.")]
 pub fn draw_now_playing_bars(
     painter: &egui::Painter,
     peaks: &mut [f32; 3],
@@ -615,7 +675,7 @@ pub fn render_episodes_panel(
     let audio_active = controller.audio_active;
     let mut eq_peaks = state.eq_peaks;
 
-    egui::Area::new(Id::new("cinema_panel_episodes"))
+    egui::Area::new(Id::unique("cinema_panel_episodes"))
         .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
@@ -644,14 +704,14 @@ pub fn render_episodes_panel(
                 let back_resp = accessible_button(
                     ui,
                     back_hit,
-                    Id::new("cinema_episodes_back_btn"),
+                    Id::unique("cinema_episodes_back_btn"),
                     "Close episodes",
                     tk,
                 );
                 let header_resp = accessible_button(
                     ui,
                     title_hit,
-                    Id::new("cinema_episodes_header_btn"),
+                    Id::unique("cinema_episodes_header_btn"),
                     if state.season_picker_open {
                         &series.series_title
                     } else {
@@ -733,7 +793,7 @@ pub fn render_episodes_panel(
             let season_open = state.season_picker_open;
             panel_wheel_scroll(
                 &mut child_ui,
-                Id::new(("cinema_episodes_wheel", active_season_num, season_open)),
+                Id::unique(("cinema_episodes_wheel", active_season_num, season_open)),
                 content_rect,
                 ep_content_h,
                 content_rect.height(),
@@ -816,7 +876,7 @@ pub fn render_episodes_panel(
                                 egui::WidgetInfo::labeled(
                                     egui::Role::Button,
                                     !unavailable,
-                                    &format!("Episode {}: {}", ep.number, ep.title),
+                                    format!("Episode {}: {}", ep.number, ep.title),
                                 )
                             });
 
@@ -985,25 +1045,29 @@ pub fn render_episodes_panel(
                     }
                 });
             state.eq_peaks = eq_peaks;
-            let fade_h = tk.px(36.0);
-            let fade_rect = Rect::from_min_max(
-                Pos2::new(panel_rect.left(), panel_rect.bottom() - fade_h),
-                panel_rect.max,
-            );
-            let mut mesh = egui::Mesh::default();
-            let top_col = Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 0);
-            let bot_col = fade_color(tk.panel_bg, anim);
-            let i0 = mesh.vertices.len() as u32;
-            mesh.colored_vertex(fade_rect.left_top(), top_col);
-            mesh.colored_vertex(fade_rect.right_top(), top_col);
-            mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
-            mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
-            mesh.add_triangle(i0, i0 + 1, i0 + 2);
-            mesh.add_triangle(i0, i0 + 2, i0 + 3);
-            ui.painter().add(Shape::mesh(mesh));
+            paint_panel_fade(ui, panel_rect, tk, anim);
         });
 
     panel_rect
+}
+
+fn paint_panel_fade(ui: &Ui, panel_rect: Rect, tk: &CinemaTokens, anim: f32) {
+    let fade_h = tk.px(36.0);
+    let fade_rect = Rect::from_min_max(
+        Pos2::new(panel_rect.left(), panel_rect.bottom() - fade_h),
+        panel_rect.max,
+    );
+    let mut mesh = egui::Mesh::default();
+    let top_col = Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 0);
+    let bot_col = fade_color(tk.panel_bg, anim);
+    let i0 = mesh.vertices.len() as u32;
+    mesh.colored_vertex(fade_rect.left_top(), top_col);
+    mesh.colored_vertex(fade_rect.right_top(), top_col);
+    mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
+    mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
+    mesh.add_triangle(i0, i0 + 1, i0 + 2);
+    mesh.add_triangle(i0, i0 + 2, i0 + 3);
+    ui.painter().add(Shape::mesh(mesh));
 }
 
 fn lang_full_name(code: &str) -> String {
@@ -1100,7 +1164,7 @@ pub fn render_audio_subtitles_panel(
     let active_audio = controller.active_audio;
     let active_sub = controller.active_subtitle;
 
-    egui::Area::new(Id::new("cinema_panel_audio_subs"))
+    egui::Area::new(Id::unique("cinema_panel_audio_subs"))
         .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
@@ -1136,7 +1200,7 @@ pub fn render_audio_subtitles_panel(
                 Pos2::new(panel_rect.right() - tk.px(56.0), panel_rect.top() + tk.px(16.0)),
                 Vec2::splat(tk.px(40.0)),
             );
-            let close_resp = accessible_button(ui, close_rect, Id::new("cinema_as_close"), "Close audio and subtitles", tk);
+            let close_resp = accessible_button(ui, close_rect, Id::unique("cinema_as_close"), "Close audio and subtitles", tk);
             draw_icon(ui.painter(), close_rect.center(), tk.px(24.0), tk.px(3.0), fg2, CinemaIcon::Close);
             if close_resp.clicked() {
                 begin_panel_close(state);
@@ -1168,7 +1232,7 @@ pub fn render_audio_subtitles_panel(
             apply_dark_scrollbar_style(&mut audio_ui, tk);
             panel_wheel_scroll(
                 &mut audio_ui,
-                Id::new("cinema_audio_wheel"),
+                Id::unique("cinema_audio_wheel"),
                 audio_rect,
                 tk.tracks_row_h * audio_tracks.len() as f32,
                 audio_rect.height(),
@@ -1243,7 +1307,7 @@ pub fn render_audio_subtitles_panel(
             apply_dark_scrollbar_style(&mut sub_ui, tk);
             panel_wheel_scroll(
                 &mut sub_ui,
-                Id::new("cinema_sub_wheel"),
+                Id::unique("cinema_sub_wheel"),
                 sub_rect,
                 tk.tracks_row_h * (sub_tracks.len() + 1) as f32,
                 sub_rect.height(),
@@ -1345,22 +1409,7 @@ pub fn render_audio_subtitles_panel(
                     }
                 });
 
-            let fade_h = tk.px(36.0);
-            let fade_rect = Rect::from_min_max(
-                Pos2::new(panel_rect.left(), panel_rect.bottom() - fade_h),
-                panel_rect.max,
-            );
-            let mut mesh = egui::Mesh::default();
-            let top_col = Color32::from_rgba_unmultiplied(0x26, 0x26, 0x26, 0);
-            let bot_col = fade_color(tk.panel_bg, anim);
-            let i0 = mesh.vertices.len() as u32;
-            mesh.colored_vertex(fade_rect.left_top(), top_col);
-            mesh.colored_vertex(fade_rect.right_top(), top_col);
-            mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
-            mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
-            mesh.add_triangle(i0, i0 + 1, i0 + 2);
-            mesh.add_triangle(i0, i0 + 2, i0 + 3);
-            ui.painter().add(Shape::mesh(mesh));
+            paint_panel_fade(ui, panel_rect, tk, anim);
         });
 
     panel_rect
@@ -1423,7 +1472,7 @@ pub fn render_stats_panel(
             && !path.ends_with(".m3u8") && !path.ends_with(".mpd") && !path.ends_with(".m3u")
             && !path.contains("/api/valor/hls/")
     });
-    egui::Area::new(Id::new("cinema_panel_stats"))
+    egui::Area::new(Id::unique("cinema_panel_stats"))
         .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
@@ -1451,7 +1500,7 @@ pub fn render_stats_panel(
                 Pos2::new(panel_rect.right() - tk.px(54.0), panel_rect.top() + tk.px(16.0)),
                 Vec2::splat(tk.px(40.0)),
             );
-            let close_resp = accessible_button(ui, close_rect, Id::new("cinema_stats_close"), "Close stream stats", tk);
+            let close_resp = accessible_button(ui, close_rect, Id::unique("cinema_stats_close"), "Close stream stats", tk);
             draw_icon(
                 ui.painter(),
                 close_rect.center(),
@@ -1501,7 +1550,7 @@ pub fn render_stats_panel(
             let content_est_h = tk.px(760.0);
             panel_wheel_scroll(
                 &mut body_ui,
-                Id::new("cinema_stats_wheel"),
+                Id::unique("cinema_stats_wheel"),
                 body_rect,
                 content_est_h,
                 body_rect.height(),
@@ -1777,7 +1826,7 @@ pub fn render_speed_panel(
         (1.5, "1.5x"),
     ];
 
-    egui::Area::new(Id::new("cinema_panel_speed"))
+    egui::Area::new(Id::unique("cinema_panel_speed"))
         .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(panel_rect.min)
@@ -1798,7 +1847,7 @@ pub fn render_speed_panel(
                 Pos2::new(panel_rect.right() - tk.px(56.0), panel_rect.top() + tk.px(16.0)),
                 Vec2::splat(tk.px(40.0)),
             );
-            let close_resp = accessible_button(ui, close_rect, Id::new("cinema_speed_close"), "Close playback speed", tk);
+            let close_resp = accessible_button(ui, close_rect, Id::unique("cinema_speed_close"), "Close playback speed", tk);
             draw_icon(ui.painter(), close_rect.center(), tk.px(24.0), tk.px(3.0), fg2, CinemaIcon::Close);
             if close_resp.clicked() {
                 begin_panel_close(state);
@@ -1833,7 +1882,7 @@ pub fn render_speed_panel(
                 let resp = accessible_button(
                     ui,
                     hit,
-                    Id::new(("cinema_speed_stop", i)),
+                    Id::unique(("cinema_speed_stop", i)),
                     &format!("Playback speed {label}"),
                     tk,
                 );

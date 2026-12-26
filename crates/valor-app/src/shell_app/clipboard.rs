@@ -1,3 +1,4 @@
+use valor_player::remote_zip::split_links;
 use super::stream_ui;
 use std::path::Path;
 pub(super) type Result = std::result::Result<String, &'static str>;
@@ -18,6 +19,35 @@ pub(super) fn browser_target(value: &str) -> bool {
         && validate(value).is_ok()
 }
 
+/// Normalize a single pasted link: reject control chars and whitespace in the authority,
+/// and percent-encode literal spaces only inside the query string of an HTTP(S) URL.
+fn normalize_single_http(value: &str) -> Result {
+    if value.is_empty() || value.len() > 16384 || value.chars().any(char::is_control) {
+        return Err("VAL-106");
+    }
+    let (scheme, rest) = value.split_once("://").ok_or("VAL-106")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if !matches!(scheme.as_str(), "https" | "http")
+        || authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err("VAL-106");
+    }
+    // Reject stray whitespace outside the query string so plain text pasted after a URL fails.
+    if rest.chars().any(char::is_whitespace) {
+        let has_query_space = rest
+            .split_once('?')
+            .is_some_and(|(before_q, _)| !before_q.chars().any(char::is_whitespace));
+        if !has_query_space {
+            return Err("VAL-106");
+        }
+        return Ok(format!("{scheme}://{}", rest.replace(' ', "%20")));
+    }
+    Ok(format!("{scheme}://{rest}"))
+}
+
 fn validate(value: &str) -> Result {
     if value.is_empty() || value.len() > 16384 || value.chars().any(char::is_control) {
         return Err("VAL-106");
@@ -31,18 +61,9 @@ fn validate(value: &str) -> Result {
             .then(|| value.to_owned())
             .ok_or("VAL-106");
     }
-    let (scheme, rest) = value.split_once("://").unwrap();
-    let scheme = scheme.to_ascii_lowercase();
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if !matches!(scheme.as_str(), "https" | "http")
-        || authority.is_empty()
-        || authority.contains('@')
-        || authority.chars().any(char::is_whitespace)
-    {
-        return Err("VAL-106");
-    }
-    // Let the playback connection identify the media, including extensionless URLs.
-    Ok(format!("{scheme}://{rest}"))
+    // Let the playback connection identify the media, including extensionless URLs
+    // and signed query strings containing spaces.
+    normalize_single_http(value)
 }
 
 #[derive(Default)]
@@ -77,16 +98,21 @@ pub(super) fn pasted_link(input: &str) -> Result {
 
 fn stream_target(input: &str) -> Result {
     let value = input.trim();
-    let links: Vec<_> = value.split_whitespace().collect();
+    // Preserve single URLs whose query string contains unencoded spaces (e.g. R2 signed links).
+    let links = split_links(value);
     if links.len() > 1 {
         if links.len() > 16
             || !links.iter().all(|link| {
-                let path = link
-                    .split(['?', '#'])
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                (path.ends_with(".zip") || path.ends_with("onlinezipviewer.com/"))
+                // Accept both `.zip` paths and query-hinted archive URLs in multi-part pastes.
+                let is_zip = valor_player::remote_zip::url_hints_zip(link) || {
+                    let path = link
+                        .split(['?', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    path.ends_with(".zip") || path.ends_with("onlinezipviewer.com/")
+                };
+                is_zip
                     && link.split_once("://").is_some_and(|(scheme, _)| {
                         matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
                     })
@@ -95,15 +121,17 @@ fn stream_target(input: &str) -> Result {
             return Err("VAL-106");
         }
         return links
-            .into_iter()
-            .map(validate)
+            .iter()
+            .map(|link| validate(link))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map(|v| v.join("\n"));
     }
-    let (scheme, rest) = value.split_once("://").ok_or("VAL-106")?;
+    // Validate the single normalized link (with any query-string spaces encoded as `%20`).
+    let single = links.into_iter().next().ok_or("VAL-106")?;
+    let (scheme, rest) = single.split_once("://").ok_or("VAL-106")?;
     let scheme = scheme.to_ascii_lowercase();
-    if value.len() > 16384
-        || value.chars().any(char::is_control)
+    if single.len() > 16384
+        || single.chars().any(char::is_control)
         || rest
             .split(['/', '?', '#'])
             .next()
@@ -114,7 +142,7 @@ fn stream_target(input: &str) -> Result {
         return Err("VAL-106");
     }
     match scheme.as_str() {
-        "http" | "https" => validate(value),
+        "http" | "https" => validate(&single),
         // Live endpoints may only allow a single connection. Let the player open it.
         "rtsp" | "rtmp" if !rest.chars().any(char::is_whitespace) => {
             Ok(format!("{scheme}://{rest}"))
@@ -131,11 +159,13 @@ impl StreamBar {
         }
     }
     pub(super) fn with_parts(input: &str, resume: bool, add_part: bool) -> Self {
-        let mut parts = input.split_whitespace();
-        let mut extra: Vec<_> = parts.clone().skip(1).map(String::from).collect();
+        // Use query-aware splitting so editing a signed URL with spaces keeps it intact.
+        let mut parts = split_links(input).into_iter();
+        let first = parts.next().unwrap_or_default();
+        let mut extra: Vec<_> = parts.collect();
         if add_part { extra.push(String::new()); }
         Self {
-            input: parts.next().unwrap_or_default().into(),
+            input: first,
             extra,
             resume,
             raw_edit: !add_part,
@@ -150,150 +180,184 @@ impl StreamBar {
         let id = Id::unique("network_stream_bar");
         let mut close = false;
         let mut submit = false;
-        let surface = Color32::from_gray(12);
-        let border = Color32::from_gray(74);
+        let surface = Color32::from_rgb(24, 24, 30);
+        let border = Color32::from_white_alpha(26);
         let modal = stream_ui::dialog(id).show(ctx, |ui| {
-                let width = stream_ui::width(ctx, 500.);
+                let width = stream_ui::width(ctx, 460.);
                 ui.set_width(width);
-                ui.spacing_mut().item_spacing = vec2(8., 10.);
+                ui.spacing_mut().item_spacing = vec2(8., 8.);
                 ui.visuals_mut().override_text_color = Some(Color32::WHITE);
-                let muted = stream_ui::SECONDARY;
-                close = stream_ui::header(ui, if self.resume { "Resume playback" } else { "Open a stream" }, false);
-                ui.label(RichText::new(if self.resume {
-                    "Add a fresh archive link to continue from your saved position."
-                } else {
-                    "Paste a video, playlist, magnet, torrent or ZIP link."
-                }).size(14.).color(muted));
-                ui.add_space(4.);
+                let muted = Color32::from_gray(165);
 
-                // Primary link box: compact single-line summary card with strict
-                // non-overlapping left/right columns when a long valid URL is loaded.
+                // Hero header with soft ambient glow and NO eyebrow dot
+                let (hdr, _) = ui.allocate_exact_size(vec2(width, 72.), egui::Sense::hover());
+                let hp = ui.painter_at(hdr.expand(24.));
+                let glow_c = egui::pos2(hdr.left() + 54., hdr.top() + 18.);
+                for (r, a) in [(115., 9), (74., 15)] {
+                    hp.circle_filled(glow_c, r, Color32::from_rgba_unmultiplied(229, 9, 20, a));
+                }
+                let badge_label = if self.resume { "RESUME" } else { "OPEN STREAM" };
+                let bf = egui::FontId::proportional(10.);
+                let bcol = Color32::from_rgb(255, 138, 144);
+                let bg_w = ui.painter().layout_no_wrap(badge_label.into(), bf.clone(), bcol).size().x + 16.;
+                let br = egui::Rect::from_min_size(hdr.min, vec2(bg_w, 20.));
+                ui.painter().rect_filled(br, CornerRadius::same(10), Color32::from_rgba_unmultiplied(229, 9, 20, 36));
+                ui.painter().rect_stroke(br, CornerRadius::same(10), Stroke::new(1., Color32::from_rgba_unmultiplied(229, 9, 20, 100)), egui::StrokeKind::Inside);
+                ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, badge_label, bf, bcol);
+
+                let close_r = egui::Rect::from_center_size(
+                    egui::pos2(hdr.right() - 15., hdr.top() + 14.),
+                    vec2(30., 30.),
+                );
+                let close_resp = ui
+                    .interact(close_r, id.with("hdr_close"), egui::Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Close (Esc)");
+                ui.painter().circle_filled(
+                    close_r.center(),
+                    14.,
+                    Color32::from_white_alpha(if close_resp.hovered() { 38 } else { 18 }),
+                );
+                let xs = Stroke::new(1.6, Color32::from_white_alpha(230));
+                ui.painter().line_segment([close_r.center() + vec2(-4.2, -4.2), close_r.center() + vec2(4.2, 4.2)], xs);
+                ui.painter().line_segment([close_r.center() + vec2(4.2, -4.2), close_r.center() + vec2(-4.2, 4.2)], xs);
+                if close_resp.clicked() {
+                    close = true;
+                }
+
+                ui.painter().text(
+                    egui::pos2(hdr.left(), hdr.top() + 39.),
+                    egui::Align2::LEFT_CENTER,
+                    if self.resume { "Resume playback" } else { "Open a stream" },
+                    egui::FontId::proportional(21.5),
+                    Color32::WHITE,
+                );
+                ui.painter().text(
+                    egui::pos2(hdr.left(), hdr.top() + 62.),
+                    egui::Align2::LEFT_CENTER,
+                    if self.resume {
+                        "Paste a fresh link to continue from where you left off."
+                    } else {
+                        "Paste a video, playlist, magnet, torrent, or ZIP link."
+                    },
+                    egui::FontId::proportional(12.5),
+                    muted,
+                );
+                ui.add_space(8.);
+
+                // Primary link slot: clean single-line card (no ugly 5-line raw dump, no floating Done button)
+                // A single-line TextEdit strips line breaks before validation. Route
+                // multi-part pastes through the same fields as the ZIP editor.
+                if ui.memory(|m| m.has_focus(id.with("url"))) {
+                    let pasted = ui.input_mut(|i| {
+                        let index = i.events.iter().position(|event|
+                            matches!(event, egui::Event::Paste(text) if text.lines().count() > 1))?;
+                        Some(i.events.remove(index))
+                    });
+                    if let Some(egui::Event::Paste(text)) = pasted {
+                        match pasted_link(&text) {
+                            Ok(links) => *self = Self::with_parts(&links, self.resume, false),
+                            Err(code) => self.error = Some(code),
+                        }
+                    }
+                }
                 let first_line = self.input.lines().map(str::trim).find(|l| !l.is_empty());
                 let mut raw_edit = self.raw_edit;
-                let show_card = width >= 300. && !raw_edit
-                    && first_line.is_some_and(|l| l.len() > 80 && valor_ui::media_stats::inspect_url(l).is_remote);
+                let show_card = width >= 280. && !raw_edit
+                    && first_line.is_some_and(|l| valor_ui::media_stats::inspect_url(l).is_remote);
 
                 let mut field_enter = false;
                 if show_card {
                     let meta = valor_ui::media_stats::inspect_url(first_line.unwrap());
-                    let count = self.input.lines().filter(|l| !l.trim().is_empty()).count();
-                    let display_name = if !meta.filename.is_empty() {
-                        meta.filename.clone()
+                    let display = if !meta.filename.is_empty() && !meta.host.is_empty() {
+                        format!("{}/…{}", meta.host, valor_ui::ui_helpers::truncate_text_exact(
+                            ui.painter(), &meta.filename, egui::FontId::proportional(12.5), 140.,
+                        ))
+                    } else if !meta.host.is_empty() {
+                        meta.host
                     } else {
-                        meta.host.clone()
+                        first_line.unwrap().to_owned()
                     };
-                    Frame::new()
-                        .fill(surface)
-                        .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(1., border))
-                        .inner_margin(Margin::symmetric(14, 12))
-                        .show(ui, |ui| {
-                            let inner_w = (width - 28.).max(160.);
-                            let right_w = 122.;
-                            let left_w = (inner_w - right_w - 14.).max(80.);
-                            let row_h = 46.;
-                            let (card_rect, _) = ui.allocate_exact_size(vec2(inner_w, row_h), egui::Sense::hover());
-                            let left_rect = egui::Rect::from_min_size(card_rect.min, vec2(left_w, row_h));
-                            let right_rect = egui::Rect::from_min_size(
-                                egui::pos2(card_rect.right() - right_w, card_rect.top()),
-                                vec2(right_w, row_h),
-                            );
-                            // Left column (clipped strictly so long filenames can never overlap buttons)
-                            let mut left_ui = ui.new_child(egui::UiBuilder::new().max_rect(left_rect));
-                            left_ui.set_clip_rect(left_rect);
-                            left_ui.spacing_mut().item_spacing.y = 6.;
-                            let title_font = egui::FontId::proportional(14.0);
-                            let short_name = valor_ui::ui_helpers::truncate_text_exact(
-                                left_ui.painter(),
-                                &display_name,
-                                title_font.clone(),
-                                left_w,
-                            );
-                            left_ui.label(RichText::new(short_name).font(title_font).strong().color(Color32::WHITE));
-                            let mut parts = vec![meta.link_kind.clone(), meta.host.clone()];
-                            if meta.is_tokenized {
-                                parts.push("Tokenized".into());
-                            }
-                            if let Some((lbl, _)) = meta.expiry_label(chrono::Utc::now().timestamp()) {
-                                parts.push(lbl);
-                            }
-                            if count > 1 {
-                                parts.push(format!("{count} links"));
-                            }
-                            let meta_font = egui::FontId::proportional(12.0);
-                            let short_meta = valor_ui::ui_helpers::truncate_text_exact(
-                                left_ui.painter(),
-                                &parts.join("  ·  "),
-                                meta_font.clone(),
-                                left_w,
-                            );
-                            left_ui.label(
-                                RichText::new(short_meta)
-                                    .font(meta_font)
-                                    .color(if meta.is_tokenized { Color32::from_rgb(235, 190, 110) } else { muted }),
-                            );
-                            // Right column: aligned Edit / Clear buttons
-                            let mut right_ui = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .max_rect(right_rect)
-                                    .layout(Layout::right_to_left(Align::Center)),
-                            );
-                            right_ui.spacing_mut().item_spacing.x = 6.;
-                            if right_ui
-                                .add(
-                                    Button::new(RichText::new("Clear").size(12.5).color(Color32::from_rgb(220, 220, 220)))
-                                        .fill(Color32::from_rgb(40, 40, 40))
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(58., 32.)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                self.input.clear();
-                                self.focused = false;
-                                self.error = None;
-                                raw_edit = false;
-                            }
-                            if right_ui
-                                .add(
-                                    Button::new(RichText::new("Edit").size(12.5).color(Color32::WHITE))
-                                        .fill(Color32::from_rgb(56, 56, 56))
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(CornerRadius::same(8))
-                                        .min_size(vec2(54., 32.)),
-                                )
-                                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                raw_edit = true;
-                                self.focused = false;
-                            }
-                        });
+                    let (cr, cresp) = ui.allocate_exact_size(vec2(width, 46.), egui::Sense::click());
+                    let p = ui.painter();
+                    p.rect_filled(cr, CornerRadius::same(10), surface);
+                    p.rect_stroke(
+                        cr,
+                        CornerRadius::same(10),
+                        Stroke::new(1., if cresp.hovered() { Color32::from_white_alpha(52) } else { border }),
+                        egui::StrokeKind::Inside,
+                    );
+                    let pill_r = egui::Rect::from_min_size(egui::pos2(cr.left() + 10., cr.center().y - 11.), vec2(46., 22.));
+                    p.rect_filled(pill_r, CornerRadius::same(6), Color32::from_white_alpha(18));
+                    p.text(pill_r.center(), egui::Align2::CENTER_CENTER, "Part 1", egui::FontId::proportional(11.), Color32::from_gray(215));
+
+                    let clear_r = egui::Rect::from_center_size(egui::pos2(cr.right() - 20., cr.center().y), vec2(26., 26.));
+                    let paste_r = egui::Rect::from_center_size(egui::pos2(clear_r.left() - 22., cr.center().y), vec2(32., 26.));
+                    let text_max = (paste_r.left() - pill_r.right() - 18.).max(60.);
+                    let short_txt = valor_ui::ui_helpers::truncate_text_exact(
+                        p, &display, egui::FontId::proportional(12.5), text_max,
+                    );
+                    p.text(
+                        egui::pos2(pill_r.right() + 10., cr.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        short_txt,
+                        egui::FontId::proportional(12.5),
+                        Color32::from_gray(232),
+                    );
+                    let paste_resp = ui
+                        .interact(paste_r, id.with("card_paste"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Replace from clipboard");
+                    p.rect_filled(
+                        paste_r,
+                        CornerRadius::same(6),
+                        Color32::from_white_alpha(if paste_resp.hovered() { 32 } else { 14 }),
+                    );
+                    p.text(paste_r.center(), egui::Align2::CENTER_CENTER, "Paste", egui::FontId::proportional(10.5), Color32::WHITE);
+                    if paste_resp.clicked() {
+                        if let Ok(clip) = read() {
+                            *self = Self::with_parts(&clip, self.resume, false);
+                            self.error = None;
+                        }
+                    }
+                    let clear_resp = ui
+                        .interact(clear_r, id.with("card_clear"), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Clear link");
+                    p.circle_filled(
+                        clear_r.center(),
+                        11.,
+                        Color32::from_white_alpha(if clear_resp.hovered() { 34 } else { 14 }),
+                    );
+                    let cxs = Stroke::new(1.3, Color32::from_gray(215));
+                    p.line_segment([clear_r.center() + vec2(-3.2, -3.2), clear_r.center() + vec2(3.2, 3.2)], cxs);
+                    p.line_segment([clear_r.center() + vec2(3.2, -3.2), clear_r.center() + vec2(-3.2, 3.2)], cxs);
+                    if clear_resp.clicked() {
+                        self.input.clear();
+                        self.focused = false;
+                        self.error = None;
+                        raw_edit = false;
+                    } else if cresp.on_hover_cursor(egui::CursorIcon::Text).on_hover_text("Click to edit URL").clicked() {
+                        raw_edit = true;
+                        self.focused = false;
+                    }
                 } else {
                     let active = !self.focused || ui.memory(|m| m.has_focus(id.with("url")));
                     let field_frame = Frame::new()
                         .fill(surface)
-                        .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(1., if active { Color32::from_gray(176) } else { border }))
-                        .inner_margin(Margin::symmetric(14, 14));
+                        .corner_radius(CornerRadius::same(10))
+                        .stroke(Stroke::new(1., if active { Color32::from_rgba_unmultiplied(229, 9, 20, 150) } else { border }))
+                        .inner_margin(Margin::symmetric(12, 10));
                     let field = field_frame
                         .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("primary_stream_url_scroll")
-                                .max_height(84.)
-                                .show(ui, |ui| {
-                                    ui.add(
-                                        TextEdit::multiline(&mut self.input)
-                                            .id(id.with("url"))
-                                            .desired_rows(2)
-                                            .desired_width(f32::INFINITY)
-                                            .frame(Frame::NONE)
-                                            .font(egui::FontId::proportional(14.0))
-                                            .hint_text("https://…   ·   One link per line"),
-                                    )
-                                })
-                                .inner
+                            ui.add(
+                                TextEdit::singleline(&mut self.input)
+                                    .id(id.with("url"))
+                                    .desired_width(f32::INFINITY)
+                                    .frame(Frame::NONE)
+                                    .font(egui::FontId::proportional(13.0))
+                                    .hint_text("https://…  (paste a stream or ZIP link)"),
+                            )
                         })
                         .inner;
                     if !self.focused {
@@ -303,9 +367,8 @@ impl StreamBar {
                     if field.changed() {
                         self.error = None;
                     }
-                    field_enter = field.has_focus()
-                        && ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter));
-                    if raw_edit && ui.add(Button::new("Done").fill(Color32::from_rgb(48, 48, 48)).corner_radius(4)).clicked() {
+                    field_enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if raw_edit && !self.input.trim().is_empty() && field.lost_focus() && !field_enter {
                         raw_edit = false;
                     }
                 }
@@ -319,41 +382,41 @@ impl StreamBar {
                         .id_salt("more_zip_links")
                         .max_height(132.)
                         .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.;
+                            ui.spacing_mut().item_spacing.y = 6.;
                             for (i, part) in self.extra.iter_mut().enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.add_sized(
-                                        vec2(48., 32.),
+                                        vec2(48., 34.),
                                         egui::Label::new(
                                             RichText::new(format!("Part {}", i + 2))
-                                                .size(12.)
+                                                .size(11.5)
                                                 .color(Color32::from_gray(175)),
                                         ),
                                     );
-                                    let part_w = (ui.available_width() - 40.).max(100.);
+                                    let part_w = (ui.available_width() - 36.).max(100.);
                                     Frame::new()
                                         .fill(surface)
                                         .corner_radius(CornerRadius::same(9))
                                         .stroke(Stroke::new(1., border))
-                                        .inner_margin(Margin::symmetric(10, 6))
+                                        .inner_margin(Margin::symmetric(10, 7))
                                         .show(ui, |ui| {
                                             ui.set_width((part_w - 20.).max(60.));
                                             ui.add(
                                                 TextEdit::singleline(part)
                                                     .desired_width(f32::INFINITY)
                                                     .frame(Frame::NONE)
-                                                    .font(egui::FontId::monospace(11.5))
+                                                    .font(egui::FontId::proportional(12.0))
                                                     .hint_text("Paste additional ZIP part URL"),
                                             );
                                         });
                                     let rm = ui
                                         .add(
                                             Button::new(
-                                                RichText::new("×").size(16.).color(Color32::from_gray(185)),
+                                                RichText::new("×").size(15.).color(Color32::from_gray(195)),
                                             )
                                             .fill(Color32::from_white_alpha(14))
                                             .corner_radius(CornerRadius::same(8))
-                                            .min_size(vec2(30., 30.)),
+                                            .min_size(vec2(28., 28.)),
                                         )
                                         .on_hover_text("Remove part")
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -366,6 +429,21 @@ impl StreamBar {
                 }
                 if let Some(i) = remove {
                     self.extra.remove(i);
+                }
+
+                // Inline "+ Add part" link (no heavy button box, no floating Done button)
+                if self.extra.len() < 15 {
+                    let add_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new("+ Add part")
+                                .size(12.5)
+                                .color(Color32::from_gray(180)),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if add_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        self.extra.push(String::new());
+                    }
                 }
 
                 if let Some(code) = self.error {
@@ -387,16 +465,30 @@ impl StreamBar {
 
                 ui.add_space(6.);
                 let enabled = !self.input.trim().is_empty();
+                let valid = enabled && pasted_link(self.input.trim()).is_ok();
                 ui.horizontal(|ui| {
-                    if ui.add_enabled(self.extra.len() < 15, stream_ui::button("+ Add part", false, 100.)).clicked() {
-                        self.extra.push(String::new());
-                    }
+                    let hint = if valid {
+                        RichText::new("Link detected").size(12.).color(Color32::from_rgb(92, 214, 134))
+                    } else {
+                        RichText::new("Press ⌘V to paste quickly").size(12.).color(Color32::from_gray(132))
+                    };
+                    ui.label(hint);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let play = ui.add_enabled(enabled, stream_ui::button("Play", true, if width < 250. { 80. } else { 112. }));
+                        let cta_label = if self.resume { "Resume" } else { "Play" };
+                        let cta = Button::new(
+                            RichText::new(cta_label)
+                                .size(13.5)
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .fill(if enabled { stream_ui::RED } else { Color32::from_gray(55) })
+                        .stroke(Stroke::NONE)
+                        .corner_radius(9)
+                        .min_size(vec2(if width < 260. { 80. } else { 108. }, 36.));
+                        let play = ui
+                            .add_enabled(enabled, cta)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         submit = enabled && (play.clicked() || field_enter);
-                        if width >= 335. && ui.add(stream_ui::button("Cancel", false, 84.)).clicked() {
-                            close = true;
-                        }
                     });
                 });
             });
@@ -454,7 +546,8 @@ mod tests {
             out.textures_delta.clear();
             visible=out.shapes.iter().any(|shape|matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text()=="Play" && t.pos.y<550. && t.pos.x<920.));
         }
-        assert_eq!(bar.input, links);
+        assert_eq!(bar.extra.len(), 1);
+        assert_eq!(format!("{}\n{}", bar.input, bar.extra[0]), links);
         assert!(visible);
     }
     #[test]
@@ -533,5 +626,18 @@ mod tests {
         let url = "https://example.invalid/api/file/id?download";
         assert_eq!(stream_target(url).unwrap(), url);
         assert!(stream_target("https://user@host/movie").is_err());
+    }
+
+    #[test]
+    fn accepts_signed_r2_zip_url_with_unencoded_space_in_query() {
+        // Reproduce the exact Cloudflare R2 URL shape with a literal space in
+        // `response-content-disposition=attachment%3B filename%3D%22...zip%22`.
+        let r2 = "https://example.r2.cloudflarestorage.com/hub/3d65a1bc?X-Amz-Algorithm=AWS4-HMAC-SHA256&response-content-disposition=attachment%3B filename%3D%22Show.S01P03.zip%22&X-Amz-Signature=abc123";
+        let normalized = pasted_link(r2).expect("signed R2 ZIP URL should be accepted");
+        assert!(normalized.contains("attachment%3B%20filename%3D"));
+        assert!(!normalized.contains(' '));
+        assert!(valor_player::remote_zip::url_hints_zip(&normalized));
+        // Random trailing text without a query string must still be rejected.
+        assert!(pasted_link("https://example.com hello world").is_err());
     }
 }

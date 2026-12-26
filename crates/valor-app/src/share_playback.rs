@@ -652,7 +652,7 @@ pub(super) fn bench(dir: &Path) {
         let mut samples = Vec::new();
         for _ in 0..5 {
             let start = Instant::now();
-            let session = HlsSession::open_with_options(&path, options.clone()).unwrap();
+            let session = HlsSession::open_with_options(&path, options).unwrap();
             let mut output = session.generate_init_segment().unwrap();
             for seg in session.segments() {
                 output.extend(session.generate_media_segment(seg.index).unwrap())

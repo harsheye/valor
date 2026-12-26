@@ -65,7 +65,7 @@ pub struct ChromecastClient {
 
 impl ChromecastClient {
     pub fn connect(ip: &str, port: u16) -> Result<Self, String> {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
         let _root = RootCertStore::empty();
         let cfg = ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()

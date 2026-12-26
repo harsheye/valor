@@ -1,0 +1,22 @@
+{
+  "name": "valor-launch-video",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Product launch video for Valor — a native Rust desktop media player",
+  "scripts": {
+    "dev": "remotion studio",
+    "render": "remotion render ValorLaunch out/valor-launch.mp4",
+    "render:preview": "remotion render ValorLaunch out/valor-launch-preview.mp4 --scale=0.5"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.296",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "remotion": "4.0.296"
+  },
+  "devDependencies": {
+    "@types/react": "18.3.18",
+    "@types/react-dom": "18.3.5",
+    "typescript": "5.7.3"
+  }
+}

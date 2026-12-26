@@ -44,22 +44,24 @@ mpv-dev.7z
 *.dll
 *.blob
 *.7z
-libmpv/
-target/
-.valor_data/
-tests/fixtures/media/*.mkv
-tests/fixtures/media/*.mp4
-tests/fixtures/media/*.wav
 valor/
+/launch-video/out/
 
-# Only the packaged desktop releases are tracked under dist.
+# Keep only the published desktop release files under dist.
 !/dist/
 /dist/*
+!/dist/SHA256SUMS
 !/dist/macos/
+/dist/macos/*
+!/dist/macos/Valor.dmg
 !/dist/windows/
+/dist/windows/*
 !/dist/windows/valor-app.exe
 !/dist/windows/Valor-Setup.exe
 !/dist/windows/libmpv-2.dll
+!/dist/windows/Valor-README.txt
+!/dist/windows/tools/
+/dist/windows/tools/*
 !/dist/windows/tools/ffmpeg.exe
 !/dist/windows/tools/ffprobe.exe
-!/dist/SHA256SUMS
+!/dist/windows/tools/FFmpeg-LICENSE.txt

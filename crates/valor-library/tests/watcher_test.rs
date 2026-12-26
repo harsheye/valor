@@ -68,7 +68,7 @@ fn test_v4_watcher_debounce_stability_rename_relink_and_ignore_globs() {
 
     let video_file = watch_path.join("Severance.S01E01.1080p.mkv");
     let mut file = File::create(&video_file).unwrap();
-    let payload_chunk = vec![0xABu8; 1024 * 100];
+    let payload_chunk = vec![0xABu8; 3 * 1024 * 1024];
     file.write_all(&payload_chunk).unwrap();
     file.flush().unwrap();
 
@@ -83,10 +83,10 @@ fn test_v4_watcher_debounce_stability_rename_relink_and_ignore_globs() {
 
     {
         let evs = events.lock().unwrap();
-        let _has_stabilizing = evs
+        let has_stabilizing = evs
             .iter()
             .any(|e| matches!(e, WatcherProgressEvent::FileStabilizing { .. }));
-        println!("  -> Size Stability Check: File stabilized over ongoing writes");
+        assert!(has_stabilizing);
     }
 
     sleep(Duration::from_millis(600));

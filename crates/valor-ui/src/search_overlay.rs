@@ -662,7 +662,7 @@ pub fn render_search_header_input(
         vec2(ui.available_width(), 36.0),
     );
     let (slot, _) = ui.allocate_exact_size(slot.size(), Sense::hover());
-    let focused = ui.memory(|m| m.has_focus(egui::Id::new("centered_library_search")));
+    let focused = ui.memory(|m| m.has_focus(egui::Id::unique("centered_library_search")));
     ui.painter().rect(
         slot,
         CornerRadius::same(7),
@@ -686,7 +686,7 @@ pub fn render_search_header_input(
     let resp = ui.put(
         text_r,
         egui::TextEdit::singleline(&mut state.search_query)
-            .id(egui::Id::new("centered_library_search"))
+            .id(egui::Id::unique("centered_library_search"))
             .hint_text(hint)
             .font(regular(F_INPUT))
             .text_color(Color32::WHITE)
@@ -730,7 +730,7 @@ pub fn render_search_header_input(
     }
     // Publish the field rect so the dropdown anchors flush beneath it.
     ui.ctx()
-        .data_mut(|d| d.insert_temp(egui::Id::new("valor_search_bar_rect"), slot));
+        .data_mut(|d| d.insert_temp(egui::Id::unique("valor_search_bar_rect"), slot));
     if resp.has_focus() {
         state.search_focused = true;
     }
@@ -769,7 +769,7 @@ pub fn render_search_overlay(
     }
     let q_raw = state.search_query.trim().to_string();
     if q_raw.is_empty() {
-        ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::new("valor_search_last_query")));
+        ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::unique("valor_search_last_query")));
         return;
     }
     if state.search_dropdown_dismissed
@@ -781,7 +781,7 @@ pub fn render_search_overlay(
 
     let search_r: Rect = ui
         .ctx()
-        .data(|d| d.get_temp(egui::Id::new("valor_search_bar_rect")))
+        .data(|d| d.get_temp(egui::Id::unique("valor_search_bar_rect")))
         .unwrap_or_else(|| {
             Rect::from_min_size(
                 Pos2::new(window_rect.center().x - 160.0, window_rect.top() + 8.0),
@@ -789,7 +789,7 @@ pub fn render_search_overlay(
             )
         });
 
-    let modal_bounds: Option<Rect> = ui.ctx().data(|d| d.get_temp(egui::Id::new("valor_search_modal_bounds")));
+    let modal_bounds: Option<Rect> = ui.ctx().data(|d| d.get_temp(egui::Id::unique("valor_search_modal_bounds")));
     let drop_w = modal_bounds.map(|r| r.width()).unwrap_or_else(|| 640.0_f32.min((window_rect.width() - 32.0).max(300.0)));
     let drop_x = modal_bounds.map(|r| r.left()).unwrap_or_else(|| {
         (search_r.center().x - drop_w * 0.5)
@@ -807,10 +807,10 @@ pub fn render_search_overlay(
         return;
     }
 
-    let filter_id = egui::Id::new("valor_search_filter_tab");
-    let sel_idx_id = egui::Id::new("valor_search_selected_idx");
-    let expanded_id = egui::Id::new("valor_search_expanded_series");
-    let last_q_id = egui::Id::new("valor_search_last_query");
+    let filter_id = egui::Id::unique("valor_search_filter_tab");
+    let sel_idx_id = egui::Id::unique("valor_search_selected_idx");
+    let expanded_id = egui::Id::unique("valor_search_expanded_series");
+    let last_q_id = egui::Id::unique("valor_search_last_query");
 
     let mut filter_tab: SearchFilterTab = ui
         .ctx()
@@ -940,7 +940,7 @@ pub fn render_search_overlay(
 
     let card_bg = PANEL_BG;
 
-    let area_resp = egui::Area::new(egui::Id::new("valor_global_search_dropdown"))
+    let area_resp = egui::Area::new(egui::Id::unique("valor_global_search_dropdown"))
         .order(egui::Order::Foreground)
         .constrain(modal_bounds.is_none())
         .fixed_pos(Pos2::new(drop_x, drop_y))
@@ -980,7 +980,7 @@ pub fn render_search_overlay(
                                     let font = if active { semi_bold(F_CHIP) } else { medium(F_CHIP) };
                                     let galley = ui.painter().layout_no_wrap(
                                         lbl.clone(),
-                                        font.clone(),
+                                        font,
                                         Color32::WHITE,
                                     );
                                     let w = galley.size().x + 14.0;
@@ -996,7 +996,7 @@ pub fn render_search_overlay(
                                 }
                                 if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
                                     ui,
-                                    egui::Id::new("valor_search_chip_glide"),
+                                    egui::Id::unique("valor_search_chip_glide"),
                                     Some(filter_tab),
                                     chip_active_rect,
                                     state.settings_reduce_motion,
@@ -1141,8 +1141,8 @@ pub fn render_search_overlay(
                                             };
                                             let meta_font = regular(F_META);
                                             let meta_galley = ui.painter().layout_no_wrap(
-                                                meta_txt.clone(),
-                                                meta_font.clone(),
+                                                meta_txt,
+                                                meta_font,
                                                 Color32::WHITE,
                                             );
                                             let meta_w = meta_galley.size().x;
@@ -1524,7 +1524,7 @@ pub fn render_search_overlay(
         state.search_focused = false;
     }
     ui.ctx().data_mut(|d| {
-        d.insert_temp(egui::Id::new("search_result_bottom"), area_resp.response.rect.bottom());
+        d.insert_temp(egui::Id::unique("search_result_bottom"), area_resp.response.rect.bottom());
         d.insert_temp(filter_id, filter_tab);
         d.insert_temp(sel_idx_id, sel_idx);
         d.insert_temp(expanded_id, expanded);

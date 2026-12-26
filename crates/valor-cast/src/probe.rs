@@ -211,7 +211,6 @@ fn probe_uncached(path: &Path, size_bytes: u64, fallback_duration: f64, fallback
     }
     .unwrap_or_else(|| fallback_probe(path, size_bytes, fallback_duration, fallback_tracks));
 
-    let mut ext_idx = probe.subtitle_tracks.len();
     for ext_sub in find_sidecar_subtitles(path) {
         let lang = ext_sub
             .file_stem()
@@ -230,7 +229,7 @@ fn probe_uncached(path: &Path, size_bytes: u64, fallback_duration: f64, fallback
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "External".into());
         probe.subtitle_tracks.push(CastTrackInfo {
-            index: ext_idx,
+            index: probe.subtitle_tracks.len(),
             kind: "sub".into(),
             language: lang,
             title,
@@ -238,7 +237,6 @@ fn probe_uncached(path: &Path, size_bytes: u64, fallback_duration: f64, fallback
             is_image: false,
             external_path: Some(ext_sub),
         });
-        ext_idx += 1;
     }
 
     probe
@@ -582,6 +580,6 @@ mod tests {
         assert_eq!(v.codec, "hevc");
         assert!(v.is_hdr);
         assert_eq!(p.audio_tracks.len(), 1);
-        assert_eq!(p.subtitle_tracks[0].is_image, true);
+        assert!(p.subtitle_tracks[0].is_image);
     }
 }

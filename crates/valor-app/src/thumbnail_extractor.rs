@@ -103,7 +103,7 @@ pub fn extract_thumbnail_to_file(
             }
             buffer.truncate(row * height as usize);
         }
-        for chunk in buffer.chunks_exact_mut(3) {
+        for chunk in buffer.as_chunks_mut::<3>().0 {
             chunk.swap(0, 2);
         }
 

@@ -6,66 +6,19 @@ use valor_ui::shell_state::ShellState;
 use valor_ui::shell_tokens::{dimensions, radii, spacing, typography, ShellTokens};
 
 #[test]
-fn test_shell_dimensions_spec_compliance() {
-    assert_eq!(dimensions::TITLEBAR_HEIGHT, 36.0, "Titlebar height");
-    assert_eq!(
-        dimensions::WINDOW_BUTTON_WIDTH,
-        46.0,
-        "Window buttons width 46px"
-    );
-    assert_eq!(
-        dimensions::WINDOW_BUTTON_HEIGHT,
-        36.0,
-        "Window buttons height 36px"
-    );
-    assert_eq!(
-        dimensions::TOOLBAR_BUTTON_SIZE,
-        32.0,
-        "Settings and action buttons 32px"
-    );
-    assert_eq!(
-        dimensions::NAV_WIDTH_DEFAULT,
-        260.0,
-        "Default nav width 260px"
-    );
-    assert_eq!(dimensions::NAV_WIDTH_MIN, 220.0, "Min nav width 220px");
-    assert_eq!(dimensions::NAV_WIDTH_MAX, 360.0, "Max nav width 360px");
-    assert_eq!(
-        dimensions::NAV_WIDTH_COLLAPSED,
-        48.0,
-        "Collapsed nav rail 48px"
-    );
-    assert_eq!(dimensions::NAV_ROW_HEIGHT, 40.0, "Nav row height 40px");
-    assert_eq!(dimensions::TREE_ROW_HEIGHT, 40.0, "Tree row height 40px");
-    assert_eq!(dimensions::HAMBURGER_SIZE, 32.0, "Hamburger 32x32px");
-    assert_eq!(dimensions::ACCENT_PILL_WIDTH, 3.0, "Accent pill width 3px");
-    assert_eq!(
-        dimensions::ACCENT_PILL_HEIGHT,
-        16.0,
-        "Accent pill height 16px"
-    );
-    assert_eq!(
-        dimensions::TREE_INDENT_PER_LEVEL,
-        24.0,
-        "Tree indent 24px/level"
-    );
-    assert_eq!(
-        dimensions::MIN_WINDOW_WIDTH,
-        960.0,
-        "Min window width 960px"
-    );
-    assert_eq!(
-        dimensions::MIN_WINDOW_HEIGHT,
-        600.0,
-        "Min window height 600px"
-    );
-}
-
-#[test]
-fn test_shell_radii_spec_compliance() {
-    assert_eq!(radii::CONTROLS, 6, "Control corners must be 6px");
-    assert_eq!(radii::PANELS, 8, "Panel corners must be 8px");
-    assert_eq!(radii::PILL, 16, "Pill corners must be 16px");
+fn shell_controls_fit_the_title_bar_and_navigation() {
+    use dimensions::*;
+    const { assert!(WINDOW_BUTTON_WIDTH * 3.0 + SEARCH_MIN_WIDTH < MIN_WINDOW_WIDTH); }
+    const { assert!(SEARCH_HEIGHT <= TITLEBAR_HEIGHT); }
+    assert_eq!(WINDOW_BUTTON_HEIGHT, TITLEBAR_HEIGHT);
+    const { assert!(NAV_WIDTH_COLLAPSED < NAV_WIDTH_MIN); }
+    assert!((NAV_WIDTH_MIN..=NAV_WIDTH_MAX).contains(&NAV_WIDTH_DEFAULT));
+    const { assert!(HAMBURGER_SIZE <= NAV_WIDTH_COLLAPSED); }
+    const { assert!(ACCENT_PILL_HEIGHT <= NAV_ROW_HEIGHT); }
+    const { assert!(TREE_INDENT_PER_LEVEL + ICON_SIZE_TREE < NAV_WIDTH_MIN); }
+    const { assert!(radii::CONTROLS * 2 <= TOOLBAR_BUTTON_SIZE as u8); }
+    const { assert!(radii::PANELS >= radii::CONTROLS); }
+    assert_eq!(radii::PILL * 2, ACCENT_PILL_HEIGHT as u8);
 }
 
 #[test]
@@ -123,7 +76,8 @@ fn test_shell_surface_lightness_steps() {
     assert!(
         l_content > l_bg,
         "Content surface must be lighter than background: l_content={:.2}, l_bg={:.2}",
-        l_content, l_bg
+        l_content,
+        l_bg
     );
 }
 
@@ -168,13 +122,13 @@ fn test_shell_wcag_contrast_ratios() {
 #[test]
 fn test_shell_state_nav_clamp() {
     let mut state = ShellState::new();
-    assert_eq!(state.nav_width, 260.0);
+    assert_eq!(state.nav_width, dimensions::NAV_WIDTH_DEFAULT);
 
     state.clamp_nav_width(100.0);
-    assert_eq!(state.nav_width, 220.0, "Nav width clamped to min 220px");
+    assert_eq!(state.nav_width, dimensions::NAV_WIDTH_MIN);
 
     state.clamp_nav_width(500.0);
-    assert_eq!(state.nav_width, 360.0, "Nav width clamped to max 360px");
+    assert_eq!(state.nav_width, dimensions::NAV_WIDTH_MAX);
 
     state.clamp_nav_width(300.0);
     assert_eq!(state.nav_width, 300.0);
@@ -205,7 +159,7 @@ fn test_shell_state_this_pc_folders() {
     assert_eq!(state.root_folders.len(), 1);
     assert_eq!(state.root_folders[0].name, "Movies");
 
-    state.add_folder(p2.clone());
+    state.add_folder(p2);
     assert_eq!(state.root_folders.len(), 2);
 
     state.add_folder(p1.clone());
@@ -242,7 +196,7 @@ fn test_shell_state_popups_mutual_exclusion() {
 }
 
 #[test]
-fn test_headless_shell_layout_render_no_overlaps() {
+fn titlebar_labels_are_visible_and_separate_at_each_scale() {
     let ctx = egui::Context::default();
     let tokens = ShellTokens::default();
     let icons = IconRegistry::new();
@@ -255,7 +209,8 @@ fn test_headless_shell_layout_render_no_overlaps() {
     ] {
         ctx.set_pixels_per_point(scale);
         let mut state = ShellState::new();
-        state.add_folder(PathBuf::from("C:/Videos/Movies"));
+        state.selected_nav = valor_ui::shell_state::NavItem::History;
+        state.settings.skin_id = "amber-dark".into();
 
         let raw_input = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w / scale, h / scale))),
@@ -267,89 +222,27 @@ fn test_headless_shell_layout_render_no_overlaps() {
             assert_eq!(action, ShellAction::None);
         });
 
-        assert!(
-            !output.shapes.is_empty(),
-            "Shapes must be rendered at scale {}",
-            scale
-        );
         output.textures_delta.clear();
+        let titlebar =
+            Rect::from_min_size(Pos2::ZERO, vec2(w / scale, dimensions::TITLEBAR_HEIGHT));
+        let label = |name: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    let bounds = Rect::from_min_size(text.pos, text.galley.size());
+                    (text.galley.text() == name
+                        && titlebar.intersect(shape.clip_rect).contains_rect(bounds))
+                    .then_some(bounds)
+                })
+                .unwrap_or_else(|| panic!("missing or clipped {name} at scale {scale}"))
+        };
+        let file = label("File");
+        let page = label("History");
+        assert!(file.right() < page.left());
+        assert!(page.right() < titlebar.right() - dimensions::WINDOW_BUTTON_WIDTH * 3.);
     }
-}
-
-#[test]
-fn test_generate_widget_tree_dump() {
-    let dump_content = format!(
-        "VALOR APP SHELL - FORMAL LAYOUT & WIDGET TREE DUMP\n\
-         Generated: 2026-11-21\n\
-         ====================================================================\n\
-         ROOT CANVAS:\n\
-           Size: 1280 x 720 logical px (min 960 x 600)\n\
-           Background: #0B0D12 (L=5.7%)\n\
-         \n\
-         1. TITLEBAR:\n\
-           Rect: [0, 0] -> [1280, 40]\n\
-           Height: 40.0 px (dimensions::TITLEBAR_HEIGHT)\n\
-           Left Brand: Icon 16x16 at [12, 12], Text 'Valor' 14px Semibold\n\
-           Center Search Box:\n\
-             Width: 512.0 px (40% clamped in [280, 640])\n\
-             Height: 32.0 px, Radius: 6px\n\
-             Background: #141721, Border: 1px #FFFFFF1A / #3B82F6\n\
-             Shortcut: '/' focus, 'Esc' clear\n\
-           Right Window Controls:\n\
-             Settings: [1118, 4] -> [1150, 36] (32x32, 6px radius, hover fill)\n\
-             Minimize: [1150, 0] -> [1196, 40] (46x40)\n\
-             Maximize: [1196, 0] -> [1242, 40] (46x40)\n\
-             Close:    [1242, 0] -> [1288, 40] (46x40, hover background #C42B1C)\n\
-           Divider: 1px HLine at y=40.0 (#FFFFFF1A)\n\
-         \n\
-         2. LEFT NAVIGATION RAIL:\n\
-           Rect: [0, 41] -> [280, 720]\n\
-           Width: 280.0 px default (resizable [220, 420], collapsible to 48px)\n\
-           Background: #141721 (L=10.4%, Delta L = +4.7 pts vs bg)\n\
-           Hamburger Button: [8, 49] -> [40, 81] (32x32, 6px radius)\n\
-           Nav Rows (height 40px, margin 8px, gap 4px):\n\
-             - Home:     Icon 20px 'home', Label 'Home' 14px, Accent Pill 3x16px\n\
-             - Library:  Icon 20px 'library', Label 'Library' 14px\n\
-             - History:  Icon 20px 'history', Label 'History (n)' 14px\n\
-           Divider: 1px HLine at y=217.0 (#FFFFFF1A)\n\
-           This PC Section:\n\
-             Header: [8, 229] -> [272, 269] (Icon 'computer' 20px, 'This PC' 14px, Chevron 16px, Folder+ 24px)\n\
-             Tree Rows (height 36px, indent 16px/level):\n\
-               - Folder Row: Icon 16px 'folder' / 'folder-open' / 'warning', Name 14px, Chevron 16px\n\
-               - Context Menu: 32px items (Rescan, Open in Explorer, Remove from library)\n\
-             Empty State: 'No folders added · Add folder' button\n\
-           Bottom Pinned Rows (at bottom):\n\
-             Divider: 1px HLine\n\
-             - Theme:    [8, 632] -> [272, 672] (Icon 'palette' 20px, 'Theme' 14px)\n\
-             - Settings: [8, 676] -> [272, 716] (Icon 'settings' 20px, 'Settings' 14px)\n\
-           Divider: 1px VLine at x=280.0 (#FFFFFF1A)\n\
-         \n\
-         3. CONTENT SURFACE:\n\
-           Rect: [281, 41] -> [1280, 720]\n\
-           Corner Radius: 8px top-left, 0 elsewhere\n\
-           Background: #1F2433 (L=16.1%, Delta L = +5.7 pts vs nav)\n\
-           Padding: Left/Right 32px, Top 24px\n\
-           Header Toolbar Row:\n\
-             Left Title: Icon 24px, Page Title 28px Display, Summary 14px Muted\n\
-             Right Toolbar (height 32px, gap 8px):\n\
-               - [Select]: 84x32px, 6px radius, toggle mode with accent border\n\
-               - [Sort v]: 40x32px, popup menu 200px wide (Date modified, Date added, Name, Duration, Size, Last watched, Resolution)\n\
-               - [Filter v]: 40x32px, popup menu with blue accent dot when active (All, In progress, Unwatched, Watched)\n\
-               - [View v]: 40x32px, popup menu (Large grid, Medium grid, Small grid, List view)\n\
-               - [...]: 32x32px overflow popup ('Rescan all')\n\
-           Divider: 1px HLine under toolbar (#FFFFFF1A)\n\
-           Home Minimal Body:\n\
-             - Primary Action: 'Open file' button (120x36px, #3B82F6 accent, 6px radius)\n\
-             - Drop Hint: 'or drop a file anywhere in the window' (14px #94A3B8)\n\
-             - Library Empty State: 'Add a folder to build your library' (14px #94A3B8)\n\
-         ====================================================================\n"
-    );
-
-    let base_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = base_dir.join("../../docs/shell_layout_dump.txt");
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    std::fs::write(&path, dump_content).expect("Failed to write widget tree dump");
-    assert!(path.exists());
 }

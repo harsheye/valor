@@ -103,19 +103,18 @@ pub fn begin_player_cast(ctx: &egui::Context, state: &mut ShellState) {
     let duration = if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
         if state.settings.prefers_reduced_motion { 0. } else { 0.14 }
     } else { 0.26 };
-    let t = ctx.animate_bool_with_time(Id::new("player_cast_motion"), state.cast_modal_open, duration);
-    ctx.data_mut(|d| d.insert_temp(Id::new("player_cast_progress"), t * t * (3. - 2. * t)));
+    let t = ctx.animate_bool_with_time(Id::unique("player_cast_motion"), state.cast_modal_open, duration);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("player_cast_progress"), t * t * (3. - 2. * t)));
 }
 
 pub(crate) fn player_cast_progress(ctx: &egui::Context) -> f32 {
-    ctx.data(|d| d.get_temp(Id::new("player_cast_progress"))).unwrap_or_default()
+    ctx.data(|d| d.get_temp(Id::unique("player_cast_progress"))).unwrap_or_default()
 }
 
 pub(crate) fn cast_toggle(ui: &Ui, rect: Rect, size: f32, t: f32) -> Rect {
-    ui.ctx().data_mut(|d| d.insert_temp(Id::new("player_cast_origin"), rect.center()));
+    ui.ctx().data_mut(|d| d.insert_temp(Id::unique("player_cast_origin"), rect.center()));
     let squash = 4. * t * (1. - t);
-    let glyph = Rect::from_center_size(rect.center(), size * vec2(1. + 0.12 * squash, 1. - 0.42 * squash));
-    glyph
+    Rect::from_center_size(rect.center(), size * vec2(1. + 0.12 * squash, 1. - 0.42 * squash))
 }
 
 // Arm hover dismissal on the trigger frame, before the panel starts animating.
@@ -186,7 +185,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
     let is_casting = matches!(state.cast_snapshot.stage, CastPrepStage::Playing | CastPrepStage::Paused)
         && state.cast_snapshot.device.is_some();
     let preparing = pending;
-    let anchor = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(Id::new("player_cast_origin")))
+    let anchor = ui.ctx().data(|d| d.get_temp::<egui::Pos2>(Id::unique("player_cast_origin")))
         .unwrap_or(window_rect.right_top() + vec2(-36., 36.));
     let inset = vec2(-26., 26.);
     let modal_w = if let Some(tk) = panel {
@@ -227,7 +226,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
     let modal_h = desired_h.min((window_rect.height() - 32.).max(120.));
     let modal_rect = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
 
-    let open_t = motion.unwrap_or_else(|| ui.ctx().animate_bool_with_time(Id::new("valor_cast_picker_open"), true, 0.18));
+    let open_t = motion.unwrap_or_else(|| ui.ctx().animate_bool_with_time(Id::unique("valor_cast_picker_open"), true, 0.18));
     let modal_rect = if let Some(tk) = panel {
         let top = window_rect.top() + tk.top_back_top + tk.top_back_glyph + tk.px(16.);
         let right = window_rect.right() - 16.;
@@ -245,7 +244,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
         modal_rect.translate(vec2(0., (1. - open_t) * 10.))
     };
     let modal_h = modal_rect.height();
-    let area_id = Id::new(("valor_cast_picker_modal", motion.is_some()));
+    let area_id = Id::unique(("valor_cast_picker_modal", motion.is_some()));
     egui::Area::new(area_id)
         .order(Order::Foreground)
         .fixed_pos(window_rect.min)
@@ -289,7 +288,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                 netflix_cast::header(&mut body, state, tokens, is_casting, motion.is_some());
             }
             let scroll_key = ("cast_body",state.cast_filter_proto,state.cast_options_expanded);
-            let content = |mut cui: &mut Ui| {
+            let content = |cui: &mut Ui| {
             // Keep custom-painted controls inside the scrolling viewport.
                 let clipped = cui.new_child(egui::UiBuilder::new().max_rect(cui.max_rect()));
                 let ui = &clipped;
@@ -410,7 +409,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                     .stroke(Stroke::new(1.0, tokens.danger_border))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(12, 9))
-                    .show(&mut cui, |ui| {
+                    .show(cui, |ui| {
                         ui.label(
                             RichText::new(err)
                                 .font(font_outfit_regular(12.0))
@@ -442,7 +441,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                     cui.painter().text(r.center(), Align2::CENTER_CENTER, message,
                         egui::FontId::proportional(18.), tk.text_secondary);
                 } else if cinema {netflix_cast::empty(cui,state,tokens,max_list_h);}
-                else {netflix_cast::discovery(&mut cui, state, tokens, max_list_h);}
+                else {netflix_cast::discovery(cui, state, tokens, max_list_h);}
 
             } else {
                 cui.scope(|ui| {
@@ -735,11 +734,11 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                         .inner_margin(egui::Margin::symmetric(16, 14))
                 };
                 frame
-                    .show(&mut cui, |ui| {
+                    .show(cui, |ui| {
                         netflix_cast::options(ui, &mut state.settings.cast, tokens);
                     });
                 if state.settings.cast != prev {
-                    let _ = state.settings.save();
+                    state.persist_settings();
                     state.cast_actions.push(CastUiAction::SavePrefs);
                 }
             }
@@ -750,7 +749,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                 } else { egui::scroll_area::ScrollBarVisibility::AlwaysHidden })
                 .auto_shrink([false,false]).show(&mut body,content);
             #[cfg(test)]
-            ui.ctx().data_mut(|d| d.insert_temp(Id::new("cast_overflow"), _body.content_size.y - _body.inner_rect.height()));
+            ui.ctx().data_mut(|d| d.insert_temp(Id::unique("cast_overflow"), _body.content_size.y - _body.inner_rect.height()));
 
             if let Some(t) = motion.filter(|_| panel.is_none()) {
                 let pivot = modal_rect.right_top() + inset;
@@ -761,7 +760,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
 
                 // Paint after scaling the card so the toggle stays full size.
                 let hit = Rect::from_center_size(center, vec2(36., 36.));
-                let close = ui.interact(hit, Id::new("player_cast_close"), Sense::click())
+                let close = ui.interact(hit, Id::unique("player_cast_close"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Close Cast");
                 let color = tokens.text_primary;
                 ui.painter().circle_filled(center, 18., color.gamma_multiply(if close.hovered() { 0.18 } else { 0.08 }));
@@ -810,7 +809,7 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
 
 #[path = "netflix_cast.rs"]
 mod netflix_cast;
-pub(crate) use netflix_cast::options as cast_options;
+
 
 pub fn render_active_cast_bar(
     ui: &mut Ui,
@@ -833,7 +832,7 @@ pub fn render_active_cast_bar(
         pos2(container_rect.center().x, container_rect.bottom() - 44.),
         vec2(width, 64.),
     );
-    egui::Area::new(Id::new("valor_active_cast_bar"))
+    egui::Area::new(Id::unique("valor_active_cast_bar"))
         .order(Order::Foreground)
         .movable(false)
         .fixed_pos(r.min)
@@ -853,7 +852,7 @@ pub fn render_active_cast_bar(
             let hit = Rect::from_center_size(left, vec2(42., 42.));
             {
                 let resp = ui
-                    .interact(hit, ui.id().with("cast_transport"), Sense::click())
+                    .interact(hit, ui.scope_id().with("cast_transport"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 p.circle_filled(
                     left,
@@ -931,7 +930,7 @@ pub fn render_active_cast_bar(
                 let resp = ui
                     .interact(
                         track.expand2(vec2(0., 8.)),
-                        ui.id().with("cast_seek"),
+                        ui.scope_id().with("cast_seek"),
                         Sense::click_and_drag(),
                     )
                     .on_hover_cursor(CursorIcon::PointingHand);
@@ -1251,7 +1250,7 @@ mod tests {
                 render_cast_picker_modal(ui, r, &mut state, &tokens);
             });
             out2.textures_delta.clear();
-            let overflow = ctx.data(|d| d.get_temp::<f32>(Id::new("cast_overflow"))).unwrap();
+            let overflow = ctx.data(|d| d.get_temp::<f32>(Id::unique("cast_overflow"))).unwrap();
             assert!(overflow <= 1., "expanded cast panel overflows by {overflow} at {height}");
         }
     }

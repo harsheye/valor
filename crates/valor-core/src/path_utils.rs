@@ -6,6 +6,30 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "tta","mpc","au","snd","dsf","dff","tak","m4r","weba","spx","aax","ra","w64",
 ];
 
+/// Find the first complete S<number>E<number> pair in a media filename.
+pub fn extract_episode_code(name: &str) -> Option<(u32, u32)> {
+    let b = name.as_bytes();
+    for (i, c) in b.iter().enumerate() {
+        if !matches!(c, b's' | b'S') {
+            continue;
+        }
+        let tail = &name[i + 1..];
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || !matches!(tail.as_bytes().get(digits), Some(b'e' | b'E')) {
+            continue;
+        }
+        let rest = &tail[digits + 1..];
+        let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if end == 0 {
+            continue;
+        }
+        if let (Ok(s), Ok(e)) = (tail[..digits].parse(), rest[..end].parse()) {
+            return Some((s, e));
+        }
+    }
+    None
+}
+
 pub fn audio_mime(path: &Path) -> Option<&'static str> {
     Some(match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "mp3" | "mp2" => "audio/mpeg",

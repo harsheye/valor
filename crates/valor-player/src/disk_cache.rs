@@ -17,7 +17,8 @@ use std::{
 };
 use valor_core::settings::{NetworkCache, Settings};
 
-const BLOCK: u64 = 4 * 1024 * 1024;
+const BLOCK: u64 = 512 * 1024;
+const STARTUP_BYTES: usize = 32 * 1024;
 const SEGMENT: u64 = 8 * 1024 * 1024;
 const MAX_POOL_CONNS: usize = 5;
 const STALL_TIMEOUT: Duration = Duration::from_secs(4);
@@ -300,6 +301,8 @@ struct Store {
     key: String,
     meta_path: Option<PathBuf>,
     sizes: BTreeMap<u64, u64>,
+    // Separate from the socket cursor, which can be many seconds ahead.
+    playback_block: Option<u64>,
     older: Vec<PathBuf>,
     limits: Limits,
     heartbeat: Instant,
@@ -320,6 +323,7 @@ impl Store {
             key,
             meta_path: None,
             sizes: BTreeMap::new(),
+            playback_block: None,
             older: vec![],
             limits,
             heartbeat: Instant::now(),
@@ -421,7 +425,14 @@ impl Store {
                         .sizes
                         .keys()
                         .filter(|&&k| k != i && !is_owned(k) && (!pin_header || k != 0))
-                        .max_by_key(|k| k.abs_diff(target))
+                        // Keep both the decoder's read cursor and the estimated
+                        // presentation block. Fall back to a protected block only
+                        // if all other candidates are owned by active requests.
+                        .max_by_key(|&&k| (
+                            k != target,
+                            Some(k) != self.playback_block,
+                            k.abs_diff(target),
+                        ))
                         .ok_or(io::ErrorKind::StorageFull)?;
                     fs::remove_file(self.path(victim))?;
                     self.sizes.remove(&victim);
@@ -575,7 +586,7 @@ impl PageCache {
             etag: etag.chars().filter(|c| !c.is_control()).collect(),
             last_modified: String::new(),
         };
-        let _ = manifest.save(&cache.meta_path);
+        manifest.save(&cache.meta_path)?;
         cache.touch();
         Ok(cache)
     }
@@ -624,7 +635,7 @@ impl PageCache {
         if key == self.key { return false; }
         if self.staged.as_ref().is_none_or(|s| s.key != key) {
             self.cancel_stage();
-            let meta = meta_path(&self.dir, &blake3::hash(identity.as_bytes()).to_hex().to_string());
+            let meta = meta_path(&self.dir, blake3::hash(identity.as_bytes()).to_hex().as_ref());
             let manifest = Manifest {
                 key: key.clone(), size, ranges: true,
                 etag: etag.chars().filter(|c| !c.is_control()).collect(),
@@ -650,7 +661,11 @@ impl PageCache {
                 }
                 false
             });
-            let _ = manifest.save(&staged.meta_path);
+            if let Err(error) = manifest.save(&staged.meta_path) {
+                eprintln!("Could not save staged ZIP cache manifest: {error}");
+                staged.release_pages(&mut self.older);
+                return false;
+            }
             self.staged = Some(staged);
         }
         true
@@ -672,7 +687,7 @@ impl PageCache {
 
     pub fn promote(mut self, identity: &str) -> Option<Self> {
         let mut staged = self.staged.take()?;
-        if staged.meta_path != meta_path(&self.dir, &blake3::hash(identity.as_bytes()).to_hex().to_string()) {
+        if staged.meta_path != meta_path(&self.dir, blake3::hash(identity.as_bytes()).to_hex().as_ref()) {
             return None;
         }
         self.release_pages(&mut staged.older);
@@ -698,7 +713,7 @@ impl PageCache {
             if let Some((file, n)) = self.older.pop() {
                 let _ = fs::remove_file(file);
                 used -= n;
-            } else if let Some((&index, _)) = self.pages.first_key_value().filter(|(i, _)| **i * self.page_size < focus) {
+            } else if let Some((&index, _)) = self.pages.first_key_value().filter(|(i, _)| **i < focus / self.page_size) {
                 let _ = fs::remove_file(self.path(index));
                 used -= self.pages.remove(&index).unwrap();
             } else {
@@ -716,9 +731,28 @@ impl PageCache {
         self.trim(focus, 0);
     }
 
-    fn trim(&mut self, focus: u64, incoming: u64) {
+    fn trim(&mut self, focus: u64, incoming: u64) -> bool {
         let budget = self.limits.slots as u64 * BLOCK;
-        let mut used = incoming + self.staged.as_ref().map_or(0, |s| s.pages.values().sum::<u64>()) + self.pages.values().sum::<u64>()
+        let back_budget = budget.saturating_sub(self.limits.ahead);
+        let focus_index = focus / self.page_size;
+        let mut back_used: u64 = self
+            .pages
+            .range(..focus_index)
+            .map(|(_, &bytes)| bytes)
+            .sum();
+        while back_used > back_budget {
+            let Some(&victim) = self.pages.range(..focus_index).next().map(|(i, _)| i) else {
+                break;
+            };
+            let _ = fs::remove_file(self.path(victim));
+            back_used = back_used.saturating_sub(self.pages.remove(&victim).unwrap_or(0));
+        }
+        let mut used = incoming
+            + self
+                .staged
+                .as_ref()
+                .map_or(0, |s| s.pages.values().sum::<u64>())
+            + self.pages.values().sum::<u64>()
             + self.older.iter().map(|(_, n)| n).sum::<u64>();
         while used > budget {
             if let Some((path, bytes)) = self.older.pop() {
@@ -728,9 +762,14 @@ impl PageCache {
                 let (index, bytes) = stage.pages.pop_last().unwrap();
                 let _ = fs::remove_file(stage.path(index));
                 used -= bytes;
-            } else if let Some(&victim) = self.pages.keys().max_by_key(|&&index| {
+            } else if let Some(&victim) = self.pages.keys().filter(|&&i| i != focus_index).max_by_key(|&&index| {
                 let pos = index * self.page_size;
-                let allowance = if pos >= focus { self.limits.ahead } else { budget.saturating_sub(self.limits.ahead) };
+                let focus = focus_index * self.page_size;
+                let allowance = if pos >= focus {
+                    self.limits.ahead
+                } else {
+                    back_budget
+                };
                 pos.abs_diff(focus) as u128 * budget as u128 / allowance.max(1) as u128
             }) {
                 let _ = fs::remove_file(self.path(victim));
@@ -739,6 +778,7 @@ impl PageCache {
                 break;
             }
         }
+        used <= budget
     }
 
     pub fn discard_on_drop(&mut self) {
@@ -747,7 +787,7 @@ impl PageCache {
     }
 
     pub fn read(&mut self, base: u64) -> Option<Vec<u8>> {
-        if base % self.page_size != 0 || base >= self.total_size {
+        if !base.is_multiple_of(self.page_size) || base >= self.total_size {
             return None;
         }
         let index = base / self.page_size;
@@ -764,7 +804,7 @@ impl PageCache {
     }
 
     pub fn write(&mut self, base: u64, data: &[u8], focus: u64) {
-        if base % self.page_size != 0 || base >= self.total_size {
+        if !base.is_multiple_of(self.page_size) || base >= self.total_size {
             return;
         }
         let expected = self.page_size.min(self.total_size - base);
@@ -772,8 +812,8 @@ impl PageCache {
             return;
         }
         let index = base / self.page_size;
-        if !self.pages.contains_key(&index) {
-            self.trim(focus, expected);
+        if !self.pages.contains_key(&index) && !self.trim(focus, expected) {
+            return;
         }
         let dest = self.path(index);
         let tmp = self.dir.join(format!("{}{index}.part.tmp", self.key));
@@ -904,7 +944,9 @@ impl Session {
             }
             // Instant cache-first open: expose cached bytes to mpv immediately
             // while the remote handshake validates in the background.
-            if let Some(manifest) = config.disk_enabled.then(|| Manifest::load(&meta)).flatten() {
+            if let Some(manifest) = config.disk_enabled.then(|| Manifest::load(&meta)).flatten()
+                .filter(|m| m.key == cache_key(url, m.size, &m.etag, &m.last_modified))
+            {
                 if let Ok(mut store) = Store::open(dir.clone(), manifest.key.clone(), limits) {
                     if !store.sizes.is_empty() {
                         store.meta_path = Some(meta.clone());
@@ -993,6 +1035,14 @@ impl Session {
         let mut s = self.shared.state.lock();
         if s.resuming {
             s.resume_deadline = Some(Instant::now() + Duration::from_secs(2));
+        }
+    }
+
+    pub fn protect_playhead(&self, offset: Option<u64>) {
+        let Some(mut state) = self.shared.state.try_lock() else { return };
+        let block = offset.filter(|&byte| byte < state.size).map(|byte| byte / BLOCK);
+        if let Some(store) = state.store.as_mut() {
+            store.playback_block = block;
         }
     }
 
@@ -1133,18 +1183,24 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
     if method == "HEAD" {
         return Ok(());
     }
-    let generation = shared.reader.fetch_add(1, Ordering::AcqRel) + 1;
-    {
+    // Publish the reader and its offset together. An old socket may still
+    // be waking up from a cache miss when mpv has already sought elsewhere.
+    let generation = {
         let mut s = shared.state.lock();
+        let generation = shared.reader.fetch_add(1, Ordering::AcqRel) + 1;
         s.offset = pos;
         shared.wake.notify_all();
-    }
+        generation
+    };
     let mut block = vec![0; 128 * 1024];
     while pos < end
         && !shared.stopped.load(Ordering::Acquire)
         && shared.reader.load(Ordering::Acquire) == generation
     {
         let mut s = shared.state.lock();
+        if shared.reader.load(Ordering::Acquire) != generation {
+            break;
+        }
         let prev_block = s.offset / BLOCK;
         s.offset = pos;
         if pos / BLOCK != prev_block {
@@ -1219,7 +1275,7 @@ fn parse_content_range_size(value: &str, expected_start: u64) -> Option<u64> {
 fn cache_key(url: &str, size: u64, etag: &str, last_modified: &str) -> String {
     format!(
         "{}-",
-        blake3::hash(format!("{url}\n{size}\n{etag}\n{last_modified}").as_bytes()).to_hex()
+        blake3::hash(format!("{BLOCK}\n{url}\n{size}\n{etag}\n{last_modified}").as_bytes()).to_hex()
     )
 }
 
@@ -1312,7 +1368,7 @@ pub(crate) fn media_agent() -> ureq::Agent {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .unversioned_rustls_crypto_provider(Arc::new(
-                    rustls::crypto::ring::default_provider(),
+                    rustls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .build(),
         )
@@ -1338,7 +1394,7 @@ fn direct_runtime() -> Option<&'static tokio::runtime::Runtime> {
 fn direct_http_client() -> Option<reqwest::Client> {
     let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .ok()?
@@ -1352,7 +1408,7 @@ fn direct_http_client() -> Option<reqwest::Client> {
         .ok()
 }
 
-/// Write a contiguous slice starting at `pos` across 4 MiB `Store` block boundaries.
+/// Write a contiguous slice starting at `pos` across 512 KiB `Store` block boundaries.
 /// Returns an error on a write gap or evicted block instead of skipping.
 fn write_span_to_store(
     store: &mut Store,
@@ -1431,15 +1487,19 @@ struct WindowPlan {
     target_conns: usize,
 }
 
+struct BufferSample {
+    contiguous_bytes: u64,
+    speed_bps: f64,
+    warmup_elapsed: bool,
+}
+
 fn compute_window_plan(
     playhead: u64,
     size: u64,
     duration_secs: f64,
     outro_secs: Option<f64>,
     limits_ahead: u64,
-    contiguous_bytes: u64,
-    speed_bps: f64,
-    warmup_elapsed: bool,
+    BufferSample { contiguous_bytes, speed_bps, warmup_elapsed }: BufferSample,
 ) -> WindowPlan {
     let playhead = playhead.min(size);
     let bitrate = if duration_secs > 0.0 && duration_secs.is_finite() {
@@ -1456,13 +1516,13 @@ fn compute_window_plan(
     let max_window_end = playhead.saturating_add(limits_ahead).min(end_limit);
     let (window_end, target_conns) = if buffer_secs < 30.0 {
         let win = (30.0 * bitrate).ceil() as u64;
-        let conns = if warmup_elapsed && speed_bps < 1.5 * bitrate {
+        let conns = if warmup_elapsed && speed_bps > 0.0 && speed_bps < 1.5 * bitrate {
             4
         } else {
             2
         };
         (playhead.saturating_add(win).min(max_window_end), conns)
-    } else if buffer_secs <= 60.0 {
+    } else if buffer_secs < 60.0 {
         let win = (60.0 * bitrate).ceil() as u64;
         (playhead.saturating_add(win).min(max_window_end), 3)
     } else {
@@ -1484,7 +1544,7 @@ fn compute_window_plan(
     }
 }
 
-/// Pick the missing, unowned segment (up to 8 MiB / 2 blocks) nearest `playhead`
+/// Pick the missing, unowned segment (up to 8 MiB) nearest `playhead`
 /// within `[playhead, window_end)`. Never assigns a block that already has an owner.
 #[allow(clippy::too_many_arguments)]
 fn find_nearest_segment(
@@ -1515,28 +1575,27 @@ fn find_nearest_segment(
         if retry_after.get(&b).is_some_and(|(until, _)| *until > now) {
             continue;
         }
+        // A partial final block may already cover the entire playback window.
+        if b * BLOCK + existing >= window_end {
+            break;
+        }
         chosen = Some((b, existing));
         break;
     }
     let (b, existing) = chosen?;
     let req_start = b * BLOCK + existing;
-    let include_next = b + 1 < hard_end_block
-        && store.sizes.get(&(b + 1)).copied().unwrap_or(0) == 0
-        && !owners.contains_key(&(b + 1))
-        && retry_after
-            .get(&(b + 1))
-            .is_none_or(|(until, _)| *until <= now);
-    let span_end_block = if include_next { b + 2 } else { b + 1 };
-    let req_end = (span_end_block * BLOCK).min(effective_end);
-    let req_len = req_end.saturating_sub(req_start);
-    if req_len == 0 {
-        return None;
+    let mut blocks = vec![b];
+    for next in b + 1..hard_end_block.min(b + SEGMENT / BLOCK) {
+        if store.sizes.get(&next).copied().unwrap_or(0) != 0
+            || owners.contains_key(&next)
+            || retry_after.get(&next).is_some_and(|(until, _)| *until > now)
+        {
+            break;
+        }
+        blocks.push(next);
     }
-    let blocks = if include_next {
-        vec![b, b + 1]
-    } else {
-        vec![b]
-    };
+    let req_end = ((b + blocks.len() as u64) * BLOCK).min(effective_end);
+    let req_len = req_end - req_start;
     Some((req_start, req_len, blocks))
 }
 
@@ -1571,7 +1630,8 @@ impl ActiveRequest {
 
 enum OutcomeKind {
     Completed,
-    Throttled { active_at_send: usize },
+    Unavailable(&'static str),
+    Throttled { active_at_send: usize, retry_after: Option<Duration> },
     Cancelled,
     Failed { requeue_immediate: bool },
 }
@@ -1590,6 +1650,7 @@ struct RequestLogGuard {
 
 impl Drop for RequestLogGuard {
     fn drop(&mut self) {
+        if std::env::var_os("VALOR_REMOTE_TRACE").is_none() { return; }
         let status = self.req.status.load(Ordering::Acquire);
         let fb = self.req.first_byte_ms.load(Ordering::Acquire);
         let bytes = self.req.bytes.load(Ordering::Acquire);
@@ -1685,7 +1746,7 @@ impl RangePool {
             self.throttle_backoff_level = (self.throttle_backoff_level + 1).min(5);
         }
         let delay_ms = (500u64 << (self.throttle_backoff_level.saturating_sub(1))).min(8000);
-        self.throttle_until = Some(now + Duration::from_millis(delay_ms));
+        self.throttle_until = self.throttle_until.max(Some(now + Duration::from_millis(delay_ms)));
         self.last_throttle_at = Some(now);
         self.success_since_throttle = false;
     }
@@ -1699,6 +1760,7 @@ impl RangePool {
         {
             self.conn_limit = (self.conn_limit + 1).min(MAX_POOL_CONNS);
             self.throttle_backoff_level = 0;
+            self.success_since_throttle = false;
             self.last_throttle_at = (self.conn_limit < MAX_POOL_CONNS).then_some(now);
         }
     }
@@ -1727,20 +1789,34 @@ impl RangePool {
                 continue;
             }
             match outcome.kind {
+                OutcomeKind::Unavailable(issue) => {
+                    let mut s = shared.state.lock();
+                    s.issue = Some(issue);
+                    s.failed = true;
+                    self.cancel_all("unavailable", &mut s.owners);
+                    shared.wake.notify_all();
+                    return;
+                }
                 OutcomeKind::Completed => {
                     for b in &outcome.blocks {
                         self.retry_after.remove(b);
                     }
                     if outcome.bytes > 0 {
-                        self.success_since_throttle = true;
-                        self.throttle_backoff_level = 0;
+                        // A sibling completing during a throttle wave is not recovery.
+                        if self.throttle_until.is_none_or(|until| now >= until) {
+                            self.success_since_throttle = true;
+                            self.throttle_backoff_level = 0;
+                        }
                     }
                 }
-                OutcomeKind::Throttled { active_at_send } => {
+                OutcomeKind::Throttled { active_at_send, retry_after } => {
                     for b in &outcome.blocks {
                         self.retry_after.remove(b);
                     }
                     self.record_throttle(active_at_send, now);
+                    if let Some(delay) = retry_after {
+                        self.throttle_until = self.throttle_until.max(Some(now + delay));
+                    }
                 }
                 OutcomeKind::Cancelled => {
                     for b in &outcome.blocks {
@@ -1748,9 +1824,6 @@ impl RangePool {
                     }
                 }
                 OutcomeKind::Failed { requeue_immediate } => {
-                    if outcome.bytes > 0 {
-                        self.success_since_throttle = true;
-                    }
                     if requeue_immediate {
                         for b in &outcome.blocks {
                             self.retry_after.remove(b);
@@ -1792,7 +1865,9 @@ impl RangePool {
         let now = Instant::now();
         self.drain_outcomes(shared, now);
         self.maybe_recover_limit(now);
-        self.retry_after.retain(|_, (until, _)| *until > now);
+        // Expiry makes a block eligible again. Keep its failure count until
+        // progress or a seek, otherwise every failed attempt waits only 200 ms.
+        self.retry_after.retain(|_, (until, _)| now.saturating_duration_since(*until) < THROTTLE_RECOVERY);
 
         let Some(rt) = direct_runtime() else {
             return Duration::from_millis(250);
@@ -1805,6 +1880,7 @@ impl RangePool {
 
         {
             let mut s = shared.state.lock();
+            if s.failed { return Duration::from_secs(1); }
             if s.resuming && s.resume_deadline.is_some_and(|t| now >= t) {
                 s.resuming = false;
                 s.resume_deadline = None;
@@ -1821,7 +1897,7 @@ impl RangePool {
                 store.touch();
             }
             let ahead = if resuming && !store.sizes.is_empty() {
-                limits.ahead.min(2 * BLOCK)
+                limits.ahead.min(SEGMENT)
             } else {
                 limits.ahead
             };
@@ -1832,12 +1908,13 @@ impl RangePool {
                 duration_secs,
                 outro_secs,
                 ahead,
-                contiguous,
-                speed_bps,
-                warmup_elapsed,
+                BufferSample { contiguous_bytes: contiguous, speed_bps, warmup_elapsed },
             );
 
-            // 8. After a seek, cancel requests outside the new window.
+            self.retry_after.retain(|&block, _| {
+                block >= playhead / BLOCK && block < plan.window_end.div_ceil(BLOCK)
+            });
+            // After a seek, cancel requests outside the new window.
             let outside_ids: Vec<u64> = self
                 .active
                 .values()
@@ -1848,22 +1925,18 @@ impl RangePool {
                 self.cancel_request(id, "seek", owners);
             }
 
-            // 5. If the first missing segment gets no bytes for 4s, cancel it and
-            // re-request from its last written byte. If buffer < 30s, cancel the
-            // furthest request first.
-            let first_missing = store.next_gap(plan.playhead).min(plan.end_limit);
+            // Only interrupt a stalled reader. The next admission pass reserves
+            // a slot for this gap without discarding another healthy transfer.
+            let first_missing = playhead.saturating_add(contiguous).min(plan.end_limit);
             if first_missing < plan.end_limit {
                 if let Some(&stalled_id) = owners.get(&(first_missing / BLOCK)) {
                     if let Some(stalled_req) = self.active.get(&stalled_id).cloned() {
                         let elapsed = now.duration_since(stalled_req.last_activity());
-                        if elapsed >= STALL_TIMEOUT {
-                            if plan.buffer_secs < 30.0 {
-                                if let Some(furthest_id) =
-                                    self.furthest_active(plan.playhead, Some(stalled_id))
-                                {
-                                    self.cancel_request(furthest_id, "preempt", owners);
-                                }
-                            }
+                        // A seek into a later block of a long transfer should not
+                        // wait for intervening megabytes to download.
+                        let distant = first_missing == playhead
+                            && (stalled_req.start + stalled_req.bytes.load(Ordering::Acquire)) / BLOCK < playhead / BLOCK;
+                        if distant || elapsed >= STALL_TIMEOUT {
                             for &b in &stalled_req.blocks {
                                 self.retry_after.remove(&b);
                             }
@@ -1875,20 +1948,34 @@ impl RangePool {
                 }
             }
 
-            // Enforce current throttle connection limit, cancelling furthest first.
-            while self.active.len() > self.conn_limit {
-                let Some(furthest_id) = self.furthest_active(plan.playhead, None) else {
+            // A full pool of lookahead reads must not block a newly uncovered
+            // gap after a backward seek or a retry. Pin the actual owner, even
+            // when its request began several blocks behind the current offset.
+            let first_block = first_missing / BLOCK;
+            let pinned = owners.get(&first_block).copied();
+            let desired = plan.target_conns.min(self.conn_limit);
+            let urgent = plan.buffer_secs < 5.0 && first_missing < plan.window_end;
+            let reserve = urgent && pinned.is_none();
+            let cap = if urgent { desired } else { self.conn_limit };
+            while self.active.len() + usize::from(reserve) > cap {
+                let Some(furthest_id) = self.furthest_active(plan.playhead, pinned) else {
                     break;
                 };
                 self.cancel_request(furthest_id, "preempt", owners);
             }
 
-            let desired = plan.target_conns.min(self.conn_limit);
             let throttle_ready = self.throttle_until.is_none_or(|u| now >= u);
             if throttle_ready {
                 self.throttle_until = None;
-                let max_ahead_end = plan.playhead.saturating_add(ahead);
-                while self.active.len() < desired {
+                // Grow a full disk ring by whole blocks. Extending it for
+                // every small socket read creates a stream of tiny requests.
+                let max_ahead_end = (plan.playhead / BLOCK * BLOCK)
+                    .saturating_add(ahead)
+                    .max(plan.playhead.saturating_add(1));
+                // During a head retry delay, leave its slot vacant.
+                let cooling = reserve && self.retry_after.get(&first_block)
+                    .is_some_and(|(until, _)| *until > now);
+                while self.active.len() + usize::from(cooling) < desired {
                     let Some((req_start, req_len, blocks)) = find_nearest_segment(
                         store,
                         owners,
@@ -2065,13 +2152,19 @@ async fn fetch_segment(
     };
     let status = response.status().as_u16();
     req_state.status.store(status, Ordering::Release);
-    if status == 403 || status == 429 {
-        let reason = if status == 403 {
-            "http_403"
-        } else {
-            "http_429"
+    if matches!(status, 401 | 403 | 404 | 410) {
+        let issue = if matches!(status, 401 | 403) { "VAL-102" } else { "VAL-104" };
+        return Err(("unavailable", OutcomeKind::Unavailable(issue)));
+    }
+    if matches!(status, 429 | 503) {
+        let reason = match status {
+            429 => "http_429",
+            _ => "http_503",
         };
-        return Err((reason, OutcomeKind::Throttled { active_at_send }));
+        let retry_after = response.headers().get("retry-after")
+            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+            .map(|secs| Duration::from_secs(secs.min(60)));
+        return Err((reason, OutcomeKind::Throttled { active_at_send, retry_after }));
     }
     if status != 206 {
         return Err((
@@ -2182,7 +2275,7 @@ async fn fetch_segment(
                 return Err((
                     "write_gap",
                     OutcomeKind::Failed {
-                        requeue_immediate: true,
+                        requeue_immediate: false,
                     },
                 ));
             }
@@ -2205,6 +2298,7 @@ fn run_range_pool(shared: &Arc<Shared>, url: &str, validator: &str, size: u64, l
         if shared.stopped.load(Ordering::Acquire) {
             break;
         }
+        if s.failed { break; }
         if !pool.done_rx.is_empty() {
             continue;
         }
@@ -2219,14 +2313,20 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
     use ureq::ResponseExt;
     let agent = media_agent();
     let mut source = url.to_owned();
+    let cold = disk && shared.state.lock().warm_manifest.is_none() && !is_gofile(url);
     let mut open = |at: u64, startup: bool| {
         let request = |target: &str, end: Option<u64>| {
             let range = match end {
                 Some(e) => format!("bytes={at}-{e}"),
                 None => format!("bytes={at}-"),
             };
-            agent.get(target)
-                .config().save_redirect_history(true).build()
+            let config = agent.get(target).config().save_redirect_history(true);
+            let config = if cold && startup {
+                config.timeout_per_read(Some(STALL_TIMEOUT))
+            } else {
+                config
+            };
+            config.build()
                 .header("Accept-Encoding", "identity")
                 .header("Range", range)
                 .call()
@@ -2239,13 +2339,12 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             io::Error::from(io::ErrorKind::Unsupported)
         };
         // Keep the same local socket open while a cold origin becomes ready.
-        // Startup probes use a 1-byte bounded range so range servers return
-        // 206 without streaming unconsumed body bytes, while non-range servers
-        // ignore Range and stream 200 OK from byte 0.
+        // A cold handshake also delivers the container header. Keep warm
+        // validation probes tiny and leave sequential responses intact.
         let started = Instant::now();
         let mut delays = [400, 800, 1600, 3000, 4000].into_iter();
         let mut response = loop {
-            let req_end = startup.then_some(at);
+            let req_end = startup.then_some(if cold && at == 0 { STARTUP_BYTES as u64 - 1 } else { at });
             match request(&source, req_end) {
                 Ok(r) => break r,
                 Err(ureq::Error::StatusCode(401 | 403)) => return Err(reject("VAL-102")),
@@ -2295,7 +2394,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
     // If the entire file is already cached on disk, skip fetching a body and
     // run only a lightweight header check (keeping cached playback alive if HEAD fails).
     let (mut response, mut at, mut size, mut ranges, mut validator) =
-        if let Some(ref m) = warm.as_ref().filter(|m| m.ranges && initial_at >= m.size) {
+        if let Some(m) = warm.as_ref().filter(|m| m.ranges && initial_at >= m.size) {
             if let Ok(head) = agent.head(url).header("Accept-Encoding", "identity").call() {
                 let h = |name: &str| {
                     head.headers()
@@ -2386,8 +2485,23 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
                 drop(old);
             }
             let mut store = Store::open(dir.to_path_buf(), key, limits)?;
+            // Publish only an exact, validated prefix. A short or stalled
+            // response leaves byte zero for the usual range retry path.
+            let prefix = size.min(STARTUP_BYTES as u64);
+            if cold && ranges && at == 0 && store.next_gap(0) == 0
+                && header("content-range") == format!("bytes 0-{}/{size}", prefix - 1)
+                && header("content-length").parse::<u64>().ok() == Some(prefix)
+            {
+                let mut bytes = vec![0; prefix as usize];
+                if response.body_mut().as_reader().read_exact(&mut bytes).is_ok() {
+                    write_span_to_store(&mut store, 0, &bytes, Some(0))?;
+                    shared.meter.record(bytes.len());
+                }
+            }
             store.meta_path = Some(meta.to_path_buf());
-            let _ = manifest.save(meta);
+            if let Err(error) = manifest.save(meta) {
+                eprintln!("Could not save streaming cache manifest: {error}");
+            }
             start_cleanup();
             let mut s = shared.state.lock();
             if shared.stopped.load(Ordering::Acquire) {
@@ -2532,8 +2646,9 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
         shared.meter.record(n);
         failures = 0;
         let mut s = shared.state.lock();
+        let reader = s.offset / BLOCK;
         let Some(store) = s.store.as_mut() else { break };
-        if write_span_to_store(store, at, &buf[..n], None).is_err() {
+        if write_span_to_store(store, at, &buf[..n], Some(reader)).is_err() {
             drop(s);
             connected = false;
             retry_at = Some(Instant::now() + Duration::from_millis(250));
@@ -2653,24 +2768,92 @@ mod tests {
         let mut owners = BTreeMap::new();
         let retry = BTreeMap::new();
         let now = Instant::now();
-        let size = 12 * BLOCK; // 48 MiB
-        // First assignment at playhead 0: blocks [0, 1] (8 MiB).
-        let (s1, l1, b1) = find_nearest_segment(&store, &owners, &retry, 0, 8 * BLOCK, size, size, now).unwrap();
-        assert_eq!((s1, l1, b1.as_slice()), (0, SEGMENT, &[0, 1][..]));
-        for b in b1 {
-            owners.insert(b, 1);
+        let size = 6 * SEGMENT;
+        let count = SEGMENT / BLOCK;
+        for i in 0..3 {
+            let offset = if i == 2 { 1024 } else { 0 };
+            store.sizes.insert(i * count, offset);
+            let (start, len, blocks) = find_nearest_segment(
+                &store, &owners, &retry, 0, size, size, size, now,
+            ).unwrap();
+            assert_eq!((start, len), (i * SEGMENT + offset, SEGMENT - offset));
+            assert_eq!(blocks, (i * count..(i + 1) * count).collect::<Vec<_>>());
+            for block in blocks {
+                assert!(owners.insert(block, i).is_none());
+            }
         }
-        // Second assignment must take nearest unowned [2, 3], not 60s-striped far blocks.
-        let (s2, l2, b2) = find_nearest_segment(&store, &owners, &retry, 0, 8 * BLOCK, size, size, now).unwrap();
-        assert_eq!((s2, l2, b2.as_slice()), (2 * BLOCK, SEGMENT, &[2, 3][..]));
-        // Partial progress in block 4 + empty block 5 -> starts at last written byte in block 4.
-        store.sizes.insert(4, 1024);
-        owners.insert(2, 2);
-        owners.insert(3, 2);
-        let (s3, l3, b3) = find_nearest_segment(&store, &owners, &retry, 0, 8 * BLOCK, size, size, now).unwrap();
-        assert_eq!((s3, l3, b3.as_slice()), (4 * BLOCK + 1024, SEGMENT - 1024, &[4, 5][..]));
+        owners.clear();
+        store.sizes.insert(0, 4096);
+        assert!(find_nearest_segment(&store, &owners, &retry, 0, 4096, size, size, now).is_none());
         drop(store);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stalled_links_do_not_fan_out_and_sixty_seconds_keeps_filling() {
+        let size = 120 * BLOCK;
+        let stalled = compute_window_plan(
+            0,
+            size,
+            120.,
+            None,
+            size,
+            BufferSample { contiguous_bytes: 0, speed_bps: 0., warmup_elapsed: true },
+        );
+        assert_eq!(stalled.target_conns, 2);
+        let boundary = compute_window_plan(
+            0,
+            size,
+            120.,
+            None,
+            size,
+            BufferSample { contiguous_bytes: 60 * BLOCK, speed_bps: 0., warmup_elapsed: true },
+        );
+        assert!(boundary.window_end > 60 * BLOCK);
+    }
+
+    #[test]
+    fn speculative_page_never_replaces_the_only_playhead_page() {
+        let dir = test_dir();
+        let limits = Limits { slots: 1, ahead: BLOCK, ..limits(1) };
+        let mut cache = PageCache::open_in(dir.clone(), meta_path(&dir, "head"),
+            "abc-".into(), 3 * BLOCK, "v1", BLOCK, limits).unwrap();
+        let data = vec![1; BLOCK as usize];
+        cache.write(0, &data, BLOCK - 1);
+        cache.write(2 * BLOCK, &data, BLOCK - 1);
+        assert_eq!(cache.offsets(), vec![0]);
+        cache.write(BLOCK, &data, BLOCK);
+        assert_eq!(cache.offsets(), vec![BLOCK]);
+        drop(cache);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn retry_history_survives_expiry_and_clears_on_progress() {
+        let shared = Arc::new(Shared::default());
+        let mut pool = RangePool::new().unwrap();
+        let now = Instant::now();
+        for id in 1..=3 {
+            let at = now - Duration::from_secs(4 - id);
+            pool.active.insert(id, Arc::new(ActiveRequest {
+                id, start: 0, len: BLOCK, blocks: vec![0], started_at: at,
+                first_byte_ms: AtomicU64::new(u64::MAX),
+                last_byte_ms: AtomicU64::new(u64::MAX),
+                bytes: AtomicU64::new(0), status: Default::default(),
+                token: Default::default(), cancel_reason: Mutex::new(None),
+            }));
+            pool.done_tx.send(RequestOutcome {
+                id, blocks: vec![0], bytes: if id == 3 { BLOCK } else { 0 },
+                kind: if id == 3 { OutcomeKind::Completed }
+                    else { OutcomeKind::Failed { requeue_immediate: false } },
+            }).unwrap();
+            pool.drain_outcomes(&shared, at);
+            if id < 3 {
+                assert_eq!(pool.retry_after[&0], (at + Duration::from_millis(200 * id), id as u32));
+                pool.tick(&shared, "", "", BLOCK, limits(2));
+            }
+        }
+        assert!(pool.retry_after.is_empty());
     }
 
     #[test]
@@ -2678,25 +2861,83 @@ mod tests {
         let size = 100 * 1024 * 1024;
         let duration = 100.0; // 1 MiB/s
         // <30s: 2 conns (4 if slow), 30s window.
-        let p_fast = compute_window_plan(0, size, duration, None, size, 10 * 1024 * 1024, 2.0 * 1024.0 * 1024.0, true);
+        let p_fast = compute_window_plan(
+            0,
+            size,
+            duration,
+            None,
+            size,
+            BufferSample {
+                contiguous_bytes: 10 * 1024 * 1024,
+                speed_bps: 2.0 * 1024.0 * 1024.0,
+                warmup_elapsed: true,
+            },
+        );
         assert_eq!(p_fast.target_conns, 2);
         assert_eq!(p_fast.window_end, 30 * 1024 * 1024);
-        let p_slow = compute_window_plan(0, size, duration, None, size, 10 * 1024 * 1024, 1.0 * 1024.0 * 1024.0, true);
+        let p_slow = compute_window_plan(
+            0,
+            size,
+            duration,
+            None,
+            size,
+            BufferSample {
+                contiguous_bytes: 10 * 1024 * 1024,
+                speed_bps: 1.0 * 1024.0 * 1024.0,
+                warmup_elapsed: true,
+            },
+        );
         assert_eq!(p_slow.target_conns, 4);
         // 30-60s: 3 conns, 60s window.
-        let p_mid = compute_window_plan(0, size, duration, None, size, 35 * 1024 * 1024, 2.0 * 1024.0 * 1024.0, true);
+        let p_mid = compute_window_plan(
+            0,
+            size,
+            duration,
+            None,
+            size,
+            BufferSample {
+                contiguous_bytes: 35 * 1024 * 1024,
+                speed_bps: 2.0 * 1024.0 * 1024.0,
+                warmup_elapsed: true,
+            },
+        );
         assert_eq!(p_mid.target_conns, 3);
         assert_eq!(p_mid.window_end, 60 * 1024 * 1024);
         // >60s: up to 5 conns, 90s+ window.
-        let p_high = compute_window_plan(0, size, duration, None, size, 65 * 1024 * 1024, 2.0 * 1024.0 * 1024.0, true);
+        let p_high = compute_window_plan(
+            0,
+            size,
+            duration,
+            None,
+            size,
+            BufferSample {
+                contiguous_bytes: 65 * 1024 * 1024,
+                speed_bps: 2.0 * 1024.0 * 1024.0,
+                warmup_elapsed: true,
+            },
+        );
         assert_eq!(p_high.target_conns, 5);
         assert!(p_high.window_end >= 90 * 1024 * 1024);
         // Clamp to outro.
-        let p_outro = compute_window_plan(10 * 1024 * 1024, size, duration, Some(25.0), size, 0, 0.0, true);
+        let p_outro = compute_window_plan(
+            10 * 1024 * 1024,
+            size,
+            duration,
+            Some(25.0),
+            size,
+            BufferSample { contiguous_bytes: 0, speed_bps: 0.0, warmup_elapsed: true },
+        );
         assert_eq!(p_outro.end_limit, 25 * 1024 * 1024);
         assert_eq!(p_outro.window_end, 25 * 1024 * 1024);
         // Clamp to EOF.
-        let p_eof = compute_window_plan(90 * 1024 * 1024, size, duration, None, size, 0, 0.0, true);
+        let p_eof = compute_window_plan(
+            90 * 1024 * 1024,
+            size,
+            duration,
+            None,
+            size,
+            BufferSample { contiguous_bytes: 0, speed_bps: 0.0, warmup_elapsed: true },
+        );
         assert_eq!(p_eof.window_end, size);
     }
 
@@ -2759,7 +3000,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/referral", listener.local_addr().unwrap());
         let server = thread::spawn(move || {
-            for _ in 0..4 {
+            for _ in 0..2 {
                 let Ok((mut conn, _)) = listener.accept() else { break };
                 let mut buf = [0; 2048];
                 let n = conn.read(&mut buf).unwrap_or(0);
@@ -2864,12 +3105,51 @@ mod tests {
     }
 
     #[test]
+    fn failed_manifest_write_does_not_publish_a_page_cache() {
+        let dir = test_dir();
+        let meta = meta_path(&dir, "invalid");
+        let result = PageCache::open_in(
+            dir.clone(), meta.clone(), "invalid-".into(), BLOCK, "v1", BLOCK, limits(1),
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+        assert!(!meta.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn page_cache_trim_enforces_backward_budget_below_total_capacity() {
+        let dir = test_dir();
+        let limits = Limits { slots: 4, ahead: 3 * BLOCK, ttl: Duration::from_secs(60) };
+        let mut cache = PageCache::open_in(
+            dir.clone(),
+            meta_path(&dir, "back"),
+            "bac0-".into(),
+            10 * BLOCK,
+            "v1",
+            BLOCK,
+            limits,
+        )
+        .unwrap();
+        let data = vec![1u8; BLOCK as usize];
+        for i in 0..3 {
+            cache.write(i * BLOCK, &data, 0);
+        }
+        cache.trim(3 * BLOCK, 0);
+        assert_eq!(cache.pages.len(), 1);
+        assert!(cache.contains(2 * BLOCK));
+        assert!(!cache.contains(0));
+        assert!(!cache.contains(BLOCK));
+        drop(cache);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn zip_staged_pages_yield_to_playback_and_share_one_lease() {
         let dir = test_dir();
         let page = BLOCK / 2;
         let limits = Limits { slots: 1, ahead: page, ..limits(1) };
         let mut cache = PageCache::open_in(dir.clone(), meta_path(&dir, "now"),
-            "now-".into(), 4 * page, "v1", page, limits).unwrap();
+            "a0-".into(), 4 * page, "v1", page, limits).unwrap();
         let data = vec![1; page as usize];
         cache.write(0, &data, page);
         assert!(cache.stage("later", 4 * page, "v2"));
@@ -2894,7 +3174,7 @@ mod tests {
         let page = BLOCK / 2;
         let meta = meta_path(&dir, "split");
         let limits = Limits { slots: 1, ahead: BLOCK * 3 / 4, ..limits(1) };
-        let mut cache = PageCache::open_in(dir.clone(), meta.clone(), "split-".into(),
+        let mut cache = PageCache::open_in(dir.clone(), meta, "5b17-".into(),
             3 * page, "v1", page, limits).unwrap();
         let data = vec![0; page as usize];
         cache.write(0, &data, page);
@@ -2914,24 +3194,26 @@ mod tests {
         let key = "abcd-".to_string();
         let page_size = 8;
         let total_size = 20;
-        let mut cache = PageCache::open_in(dir.clone(), meta.clone(), key.clone(), total_size, "\"e1\"", page_size, limits(4)).unwrap();
+        // Reserve backward space too. The default forward budget exceeds this tiny fixture.
+        let limits = Limits { ahead: 2 * BLOCK, ..limits(4) };
+        let mut cache = PageCache::open_in(dir.clone(), meta.clone(), key.clone(), total_size, "\"e1\"", page_size, limits).unwrap();
         cache.write(0, b"01234567", 0);
         cache.write(16, b"6789", 16);
-        assert!(expire(&dir, limits(4)).is_err());
+        assert!(expire(&dir, limits).is_err());
         drop(cache);
-        assert!(!expire(&dir, limits(4)).unwrap());
+        assert!(!expire(&dir, limits).unwrap());
 
-        let mut reopened = PageCache::open_in(dir.clone(), meta.clone(), key.clone(), total_size, "\"e1\"", page_size, limits(4)).unwrap();
+        let mut reopened = PageCache::open_in(dir.clone(), meta.clone(), key, total_size, "\"e1\"", page_size, limits).unwrap();
         assert_eq!(reopened.read(0).as_deref(), Some(&b"01234567"[..]));
         assert_eq!(reopened.read(16).as_deref(), Some(&b"6789"[..]));
         assert!(reopened.read(8).is_none());
         drop(reopened);
 
         for (_, path) in blocks(&dir).unwrap() {
-            File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - limits(4).ttl).unwrap();
+            File::options().write(true).open(path).unwrap().set_modified(SystemTime::now() - limits.ttl).unwrap();
         }
-        File::options().write(true).open(&meta).unwrap().set_modified(SystemTime::now() - limits(4).ttl).unwrap();
-        assert!(expire(&dir, limits(4)).unwrap());
+        File::options().write(true).open(&meta).unwrap().set_modified(SystemTime::now() - limits.ttl).unwrap();
+        assert!(expire(&dir, limits).unwrap());
         assert!(!meta.exists());
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3039,6 +3321,23 @@ mod tests {
     }
 
     #[test]
+    fn pruning_preserves_presentation_block_and_decoder_cursor() {
+        let dir = test_dir();
+        let mut store = Store::open(dir.clone(), "abc-".into(), limits(4)).unwrap();
+        for i in [1, 5, 6, 7] {
+            store.append(i * BLOCK, b"old").unwrap();
+        }
+        store.playback_block = Some(1);
+        store.append_near(8 * BLOCK, b"new", Some(6), |_| false).unwrap();
+        assert!(store.sizes.contains_key(&1));
+        assert!(store.sizes.contains_key(&6));
+        assert!(store.sizes.contains_key(&8));
+        assert_eq!(store.sizes.len(), 4);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn header_block_zero_is_pinned_when_window_is_full() {
         let dir = test_dir();
         let mut store = Store::open(dir.clone(), "p-".into(), limits(10)).unwrap();
@@ -3139,7 +3438,7 @@ mod tests {
         let origin = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let origin_addr = origin.local_addr().unwrap();
         let url = format!("http://{origin_addr}/resilient.bin");
-        let payload: Vec<u8> = (0..1024).map(|i| (i % 251) as u8).collect();
+        let payload: Vec<u8> = (0..STARTUP_BYTES + 1024).map(|i| (i % 251) as u8).collect();
         let expected = payload.clone();
         let total = payload.len() as u64;
         let dir = root();
@@ -3185,7 +3484,7 @@ mod tests {
                     );
                     let _ = s.write_all(slice);
                 } else {
-                    assert_eq!(start, 300);
+                    assert_eq!(start, STARTUP_BYTES + 300);
                     let end = payload.len() - 1;
                     let slice = &payload[start..];
                     let _ = write!(
@@ -3297,13 +3596,13 @@ mod tests {
                             let text = String::from_utf8_lossy(&buf[..n]);
                             let Some((start, end)) = parse_http_range(&text, data.len()) else { return; };
                             let len = end - start + 1;
-                            if start == 0 && end == 0 {
+                            if start == 0 && len == STARTUP_BYTES {
                                 let _ = write!(
                                     s,
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
                                     data.len()
                                 );
-                                let _ = s.write_all(&data[0..1]);
+                                let _ = s.write_all(&data[..len]);
                                 return;
                             }
                             if start < SEGMENT as usize {
@@ -3361,8 +3660,8 @@ mod tests {
         assert_eq!(got, *payload);
         let starts = first_seg_starts.lock().clone();
         assert!(starts.len() >= 2, "expected stalled first segment to be cancelled and re-requested, starts={starts:?}");
-        assert_eq!(starts[0], 0);
-        assert_eq!(starts[1], 65536, "re-request must resume from last written byte");
+        assert_eq!(starts[0], STARTUP_BYTES);
+        assert_eq!(starts[1], STARTUP_BYTES + 65536, "re-request must resume from last written byte");
 
         stop_server.store(true, Ordering::Release);
         drop(session);
@@ -3411,13 +3710,13 @@ mod tests {
                             let text = String::from_utf8_lossy(&buf[..n]);
                             let Some((start, end)) = parse_http_range(&text, data.len()) else { return; };
                             let len = end - start + 1;
-                            if start == 0 && end == 0 {
+                            if start == 0 && len == STARTUP_BYTES {
                                 let _ = write!(
                                     s,
-                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{}\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-{end}/{}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n",
                                     data.len()
                                 );
-                                let _ = s.write_all(&data[0..1]);
+                                let _ = s.write_all(&data[..len]);
                                 return;
                             }
                             let active = conc.fetch_add(1, Ordering::AcqRel) + 1;
@@ -3448,10 +3747,10 @@ mod tests {
                                 data.len()
                             );
 
-                            // Mid-body disconnect on first request for byte 0: send 512 KiB and drop.
-                            if start == 0 && !disc_done.swap(true, Ordering::AcqRel) {
-                                let cut = 512 * 1024.min(len);
-                                let _ = s.write_all(&data[0..cut]);
+                            // Mid-body disconnect on first transfer after the prefix.
+                            if start == STARTUP_BYTES && !disc_done.swap(true, Ordering::AcqRel) {
+                                let cut = start + (512 * 1024).min(len);
+                                let _ = s.write_all(&data[start..cut]);
                                 return;
                             }
 
@@ -3507,8 +3806,8 @@ mod tests {
         assert_eq!(tail, payload[seek_pos..]);
 
         let starts = seg0_starts.lock().clone();
-        assert!(starts.contains(&0));
-        assert!(starts.contains(&(512 * 1024)), "expected resume from 512 KiB after mid-body drop, got {starts:?}");
+        assert!(starts.contains(&STARTUP_BYTES));
+        assert!(starts.contains(&(STARTUP_BYTES + 512 * 1024)), "expected resume from 512 KiB after mid-body drop, got {starts:?}");
 
         stop_server.store(true, Ordering::Release);
         drop(session);

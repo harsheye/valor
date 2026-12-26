@@ -327,7 +327,9 @@ where
                 ));
             }
             for (fp, tid) in tmdb_seeds.drain(..) {
-                let _ = db.seed_media_tmdb_if_unset(&fp, tid);
+                if let Err(error) = db.seed_media_tmdb_if_unset(&fp, tid) {
+                    tracing::warn!(%error, "Could not save embedded TMDB metadata");
+                }
             }
             batch.clear();
             progress_callback(progress.clone());
@@ -342,7 +344,9 @@ where
             ));
         }
         for (fp, tid) in tmdb_seeds.drain(..) {
-            let _ = db.seed_media_tmdb_if_unset(&fp, tid);
+            if let Err(error) = db.seed_media_tmdb_if_unset(&fp, tid) {
+                    tracing::warn!(%error, "Could not save embedded TMDB metadata");
+                }
         }
         batch.clear();
     }
@@ -579,7 +583,9 @@ pub fn repair_misparsed_items(db: &Database) {
     }
     info!("Repairing {} misparsed library item(s) with the current filename parser", fixed.len());
     for item in &fixed {
-        let _ = db.upsert_item(item);
+        if let Err(error) = db.upsert_item(item) {
+            error!(%error, "Could not save repaired media metadata");
+        }
     }
 }
 

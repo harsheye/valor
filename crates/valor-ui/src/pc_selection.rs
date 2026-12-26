@@ -273,11 +273,13 @@ mod tests {
         let child = root.join("child");
         let src = std::env::temp_dir().join("from-finder.mp4");
         let frame = |pos, drop| {
-            let mut raw = egui::RawInput::default();
-            raw.screen_rect = Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(900., 600.),
-            ));
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900., 600.),
+                )),
+                ..Default::default()
+            };
             raw.events.push(egui::Event::PointerMoved(pos));
             if drop {
                 raw.dropped_files

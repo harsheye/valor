@@ -22,6 +22,7 @@ impl Tour {
         self.0.is_some()
     }
 
+    #[expect(clippy::too_many_arguments, reason = "Preserve the public renderer signature for existing callers.")]
     pub fn show(
         &mut self,
         ctx: &Context,

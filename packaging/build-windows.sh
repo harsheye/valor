@@ -31,4 +31,7 @@ trap 'rm -rf "$dir"' EXIT
 for part in valor-app.exe libmpv-2.dll Valor-README.txt tools/ffmpeg.exe tools/ffprobe.exe tools/FFmpeg-LICENSE.txt; do
     cmp "$out/$part" "$dir/$part"
 done
+for notice in packaging/licenses/*.txt; do
+    cmp "$notice" "$dir/Licenses/${notice##*/}"
+done
 echo "Installer payload verified"

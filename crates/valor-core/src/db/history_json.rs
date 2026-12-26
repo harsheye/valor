@@ -106,11 +106,11 @@ fn history_survives_removal_and_restores_until_explicitly_cleared() {
         .unwrap();
         db.record_watch_session(&session).unwrap();
         db.delete_item_by_fingerprint("fp").unwrap();
-        assert_eq!(db.get_watch_sessions(1).unwrap(), [session.clone()]);
+        assert_eq!(db.get_watch_sessions(1).unwrap().as_slice(), std::slice::from_ref(&session));
     }
     std::fs::remove_file(&path).unwrap();
     let db = Database::open(&path).unwrap();
-    assert_eq!(db.get_watch_sessions(1).unwrap(), [session.clone()]);
+    assert_eq!(db.get_watch_sessions(1).unwrap().as_slice(), std::slice::from_ref(&session));
     db.delete_watch_session("s1").unwrap();
     assert_eq!(std::fs::read_to_string(&backup).unwrap(), "[]");
     db.record_watch_session(&session).unwrap();

@@ -13,6 +13,8 @@ use std::collections::HashMap;
 
 #[derive(Error, Debug)]
 pub enum DbError {
+    #[error("Filesystem error: {0}")]
+    Io(#[from] std::io::Error),
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("Item not found: {0}")]
@@ -33,6 +35,8 @@ pub struct Database {
     history_writer: Arc<Mutex<()>>,
     path: Option<std::path::PathBuf>,
 }
+
+type TrackPreferences = (Option<i64>, Option<i64>);
 
 impl Database {
     pub fn preview_demo_data(&self) -> Result<Vec<DemoDataRow>, DbError> {
@@ -94,11 +98,17 @@ impl Database {
         let path_buf = path.as_ref().to_path_buf();
         let new_library = !path_buf.exists();
         let conn = Connection::open(&path_buf)?;
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
-        let _ = conn.pragma_update(None, "journal_mode", "WAL");
-        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-        let _ = conn.pragma_update(None, "foreign_keys", "ON");
-        let _ = conn.pragma_update(None, "cache_size", -64000);
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        if let Err(error) = conn.pragma_update(None, "journal_mode", "WAL") {
+            tracing::warn!(%error, "Could not set SQLite journal_mode");
+        }
+        if let Err(error) = conn.pragma_update(None, "synchronous", "NORMAL") {
+            tracing::warn!(%error, "Could not set SQLite synchronous");
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        if let Err(error) = conn.pragma_update(None, "cache_size", -64000) {
+            tracing::warn!(%error, "Could not set SQLite cache_size");
+        }
 
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -106,7 +116,9 @@ impl Database {
             path: Some(path_buf),
         };
         db.run_migrations()?;
-        let _ = db.purge_excluded_items();
+        if let Err(error) = db.purge_excluded_items() {
+            tracing::warn!(%error, "Could not purge excluded library items");
+        }
         db.prune_orphan_overrides();
         db.initialize_history_json(new_library);
         Ok(db)
@@ -114,8 +126,8 @@ impl Database {
 
     pub fn in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
-        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
-        let _ = conn.pragma_update(None, "foreign_keys", "ON");
+        conn.busy_timeout(std::time::Duration::from_millis(5000))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             history_writer: Arc::default(),
@@ -128,10 +140,12 @@ impl Database {
     /// A removed file may still have a manual match needed by History.
     pub fn prune_orphan_overrides(&self) {
         let conn = self.conn.lock();
-        let _ = conn.execute(
+        if let Err(error) = conn.execute(
             "DELETE FROM metadata_overrides WHERE fingerprint NOT LIKE 'zip-%' AND fingerprint NOT IN (SELECT fingerprint FROM items UNION SELECT fingerprint FROM watch_sessions)",
             [],
-        );
+        ) {
+            tracing::warn!(%error, "Could not prune orphaned metadata overrides");
+        }
     }
 
     pub fn open_reader(&self) -> Result<Connection, DbError> {
@@ -142,7 +156,7 @@ impl Database {
                     | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )?;
             conn.busy_timeout(std::time::Duration::from_millis(5000))?;
-            let _ = conn.pragma_update(None, "query_only", "ON");
+            conn.pragma_update(None, "query_only", "ON")?;
             Ok(conn)
         } else {
             let conn = Connection::open_in_memory()?;
@@ -166,8 +180,7 @@ impl Database {
                 "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
                 [],
                 |row| row.get(0),
-            )
-            .unwrap_or(0);
+            )?;
 
         if current_version < 1 {
             info!("Applying schema migration v1");
@@ -354,9 +367,14 @@ impl Database {
 
         if current_version < 3 {
             info!("Applying schema migration v3");
-            let _ =
-                conn.execute_batch("ALTER TABLE media_files ADD COLUMN legacy_fingerprint TEXT;");
-            let _ = conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_media_files_legacy_fp ON media_files(legacy_fingerprint);");
+            let has_legacy: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('media_files') WHERE name = 'legacy_fingerprint')",
+                [], |row| row.get(0),
+            )?;
+            if !has_legacy {
+                conn.execute_batch("ALTER TABLE media_files ADD COLUMN legacy_fingerprint TEXT;")?;
+            }
+            conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_media_files_legacy_fp ON media_files(legacy_fingerprint);")?;
 
             conn.execute_batch(
                 "
@@ -577,9 +595,50 @@ impl Database {
                 series_key TEXT PRIMARY KEY,
                 json_data TEXT NOT NULL,
                 fetched_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS episode_ratings (
+                rating_key TEXT PRIMARY KEY,
+                rating TEXT NOT NULL,
+                updated_at TEXT NOT NULL
             );",
         )?;
 
+        Ok(())
+    }
+
+    pub fn get_all_episode_ratings(&self) -> Result<HashMap<String, String>, DbError> {
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare("SELECT rating_key, rating FROM episode_ratings")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut map = HashMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            map.insert(k, v);
+        }
+        Ok(map)
+    }
+
+    pub fn set_episode_rating(&self, rating_key: &str, rating: Option<&str>) -> Result<(), DbError> {
+        let key = rating_key.trim();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let conn = self.conn.lock();
+        if let Some(val) = rating.map(str::trim).filter(|s| !s.is_empty()) {
+            let now = Utc::now().to_rfc3339();
+            conn.execute(
+                "INSERT INTO episode_ratings (rating_key, rating, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(rating_key) DO UPDATE SET
+                    rating = excluded.rating,
+                    updated_at = excluded.updated_at;",
+                params![key, val, now],
+            )?;
+        } else {
+            conn.execute("DELETE FROM episode_ratings WHERE rating_key = ?1", params![key])?;
+        }
         Ok(())
     }
 
@@ -655,7 +714,10 @@ impl Database {
         audio_lang: &str,
         sub_lang: &str,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock();
+        Self::update_media_langs_in(&self.conn.lock(), fingerprint, audio_lang, sub_lang)
+    }
+
+    fn update_media_langs_in(conn: &Connection, fingerprint: &str, audio_lang: &str, sub_lang: &str) -> Result<(), DbError> {
         conn.execute(
             "INSERT INTO media_telemetry (fingerprint, audio_lang, sub_lang)
              VALUES (?1, ?2, ?3)
@@ -699,6 +761,18 @@ impl Database {
         }
         for ov in overrides {
             Self::write_metadata_override(&tx, ov)?;
+            if let Some(series) = &ov.series_title {
+                tx.execute(
+                    "INSERT OR IGNORE INTO series (id, title, created_at) VALUES (?1, ?1, ?2)",
+                    params![series, ov.updated_at.to_rfc3339()],
+                )?;
+            }
+            tx.execute(
+                "UPDATE items SET title = COALESCE(NULLIF(?2, ''), NULLIF(?3, ''), title),
+                    series_id = ?2, season_number = ?4, episode_number = ?5
+                 WHERE fingerprint = ?1",
+                params![ov.fingerprint, ov.series_title, ov.title, ov.season_number, ov.episode_number],
+            )?;
             tx.execute("DELETE FROM settings_kv WHERE key = ?1", params![format!("tmdb-details/{}", ov.fingerprint)])?;
         }
         tx.commit()?;
@@ -712,7 +786,10 @@ impl Database {
         genres: &[String],
         vote_average: f32,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock();
+        Self::update_media_tmdb_in(&self.conn.lock(), fingerprint, tmdb_id, genres, vote_average)
+    }
+
+    fn update_media_tmdb_in(conn: &Connection, fingerprint: &str, tmdb_id: u64, genres: &[String], vote_average: f32) -> Result<(), DbError> {
         let genres_json = serde_json::to_string(genres).unwrap_or_else(|_| "[]".to_string());
         conn.execute(
             "INSERT INTO media_telemetry (fingerprint, tmdb_id, genres_json, vote_average)
@@ -748,7 +825,13 @@ impl Database {
     pub fn save_playback_positions(&self, positions: &[PlaybackPosition]) -> Result<(), DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let mut stmt = tx.prepare(
+        Self::write_positions(&tx, positions)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_positions(conn: &Connection, positions: &[PlaybackPosition]) -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare(
             "INSERT INTO playback_positions (fingerprint, position_secs, duration_secs, completed, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(fingerprint) DO UPDATE SET
@@ -766,8 +849,6 @@ impl Database {
                 pos.updated_at.to_rfc3339()
             ])?;
         }
-        drop(stmt);
-        tx.commit()?;
         Ok(())
     }
 
@@ -775,24 +856,7 @@ impl Database {
         &self,
         session: &crate::models::WatchSession,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "INSERT INTO watch_sessions (id, fingerprint, collection_id, item_title, start_time, end_time, start_pos_secs, end_pos_secs, completed, stopped_early)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);",
-            params![
-                session.id,
-                session.fingerprint,
-                session.collection_id,
-                session.item_title,
-                session.start_time.to_rfc3339(),
-                session.end_time.to_rfc3339(),
-                session.start_pos_secs,
-                session.end_pos_secs,
-                session.completed as i32,
-                session.stopped_early as i32,
-            ],
-        )?;
-        drop(conn);
+        Self::write_sessions(&self.conn.lock(), std::slice::from_ref(session))?;
         self.sync_history_json();
         Ok(())
     }
@@ -804,18 +868,8 @@ impl Database {
     ) -> Result<(), DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO playback_positions (fingerprint, position_secs, duration_secs, completed, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(fingerprint) DO UPDATE SET position_secs=excluded.position_secs,
-             duration_secs=excluded.duration_secs, completed=excluded.completed, updated_at=excluded.updated_at",
-            params![position.fingerprint, position.position_secs, position.duration_secs, position.completed as i32, position.updated_at.to_rfc3339()],
-        )?;
-        tx.execute(
-            "INSERT INTO watch_sessions (id, fingerprint, collection_id, item_title, start_time, end_time, start_pos_secs, end_pos_secs, completed, stopped_early)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![session.id, session.fingerprint, session.collection_id, session.item_title, session.start_time.to_rfc3339(), session.end_time.to_rfc3339(), session.start_pos_secs, session.end_pos_secs, session.completed as i32, session.stopped_early as i32],
-        )?;
+        Self::write_positions(&tx, std::slice::from_ref(position))?;
+        Self::write_sessions(&tx, std::slice::from_ref(session))?;
         tx.commit()?;
         drop(conn);
         self.sync_history_json();
@@ -828,30 +882,54 @@ impl Database {
     ) -> Result<(), DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO watch_sessions (id, fingerprint, collection_id, item_title, start_time, end_time, start_pos_secs, end_pos_secs, completed, stopped_early)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);"
-            )?;
-            for session in sessions {
-                stmt.execute(params![
-                    session.id,
-                    session.fingerprint,
-                    session.collection_id,
-                    session.item_title,
-                    session.start_time.to_rfc3339(),
-                    session.end_time.to_rfc3339(),
-                    session.start_pos_secs,
-                    session.end_pos_secs,
-                    session.completed as i32,
-                    session.stopped_early as i32,
-                ])?;
-            }
-        }
+        Self::write_sessions(&tx, sessions)?;
         tx.commit()?;
         drop(conn);
         self.sync_history_json();
         Ok(())
+    }
+
+    fn write_sessions(conn: &Connection, sessions: &[WatchSession]) -> rusqlite::Result<()> {
+        let mut stmt = conn.prepare(
+            "INSERT INTO watch_sessions (id, fingerprint, collection_id, item_title, start_time, end_time, start_pos_secs, end_pos_secs, completed, stopped_early)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);"
+        )?;
+        for session in sessions {
+            stmt.execute(params![
+                session.id,
+                session.fingerprint,
+                session.collection_id,
+                session.item_title,
+                session.start_time.to_rfc3339(),
+                session.end_time.to_rfc3339(),
+                session.start_pos_secs,
+                session.end_pos_secs,
+                session.completed as i32,
+                session.stopped_early as i32,
+            ])?;
+        }
+        Ok(())
+    }
+
+    fn row_to_session(row: &rusqlite::Row) -> rusqlite::Result<WatchSession> {
+        let start_str: String = row.get(4)?;
+        let end_str: String = row.get(5)?;
+        Ok(WatchSession {
+            id: row.get(0)?,
+            fingerprint: row.get(1)?,
+            collection_id: row.get(2)?,
+            item_title: row.get(3)?,
+            start_time: chrono::DateTime::parse_from_rfc3339(&start_str)
+                .map(|d| d.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now()),
+            end_time: chrono::DateTime::parse_from_rfc3339(&end_str)
+                .map(|d| d.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now()),
+            start_pos_secs: row.get(6)?,
+            end_pos_secs: row.get(7)?,
+            completed: row.get::<_, i32>(8)? != 0,
+            stopped_early: row.get::<_, i32>(9)? != 0,
+        })
     }
 
     pub fn get_watch_sessions(
@@ -863,31 +941,8 @@ impl Database {
             "SELECT id, fingerprint, collection_id, item_title, start_time, end_time, start_pos_secs, end_pos_secs, completed, stopped_early
              FROM watch_sessions ORDER BY start_time DESC, end_time DESC LIMIT ?1;"
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            let start_str: String = row.get(4)?;
-            let end_str: String = row.get(5)?;
-            Ok(crate::models::WatchSession {
-                id: row.get(0)?,
-                fingerprint: row.get(1)?,
-                collection_id: row.get(2)?,
-                item_title: row.get(3)?,
-                start_time: chrono::DateTime::parse_from_rfc3339(&start_str)
-                    .map(|d| d.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
-                end_time: chrono::DateTime::parse_from_rfc3339(&end_str)
-                    .map(|d| d.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
-                start_pos_secs: row.get(6)?,
-                end_pos_secs: row.get(7)?,
-                completed: row.get::<_, i32>(8)? != 0,
-                stopped_early: row.get::<_, i32>(9)? != 0,
-            })
-        })?;
-        let mut res = Vec::new();
-        for r in rows {
-            res.push(r?);
-        }
-        Ok(res)
+        let rows = stmt.query_map(params![limit as i64], Self::row_to_session)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn delete_watch_session(&self, id: &str) -> Result<(), DbError> {
@@ -907,31 +962,7 @@ impl Database {
             "SELECT id, fingerprint, collection_id, item_title, start_time, end_time, start_pos_secs, end_pos_secs, completed, stopped_early
              FROM watch_sessions WHERE id = ?1;",
         )?;
-        let mut rows = stmt.query_map(params![id], |row| {
-            let start_str: String = row.get(4)?;
-            let end_str: String = row.get(5)?;
-            Ok(crate::models::WatchSession {
-                id: row.get(0)?,
-                fingerprint: row.get(1)?,
-                collection_id: row.get(2)?,
-                item_title: row.get(3)?,
-                start_time: chrono::DateTime::parse_from_rfc3339(&start_str)
-                    .map(|d| d.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
-                end_time: chrono::DateTime::parse_from_rfc3339(&end_str)
-                    .map(|d| d.with_timezone(&chrono::Utc))
-                    .unwrap_or_else(|_| chrono::Utc::now()),
-                start_pos_secs: row.get(6)?,
-                end_pos_secs: row.get(7)?,
-                completed: row.get::<_, i32>(8)? != 0,
-                stopped_early: row.get::<_, i32>(9)? != 0,
-            })
-        })?;
-        if let Some(r) = rows.next() {
-            Ok(Some(r?))
-        } else {
-            Ok(None)
-        }
+        Ok(stmt.query_row(params![id], Self::row_to_session).optional()?)
     }
 
     pub fn get_watch_sessions_heatmap(&self) -> Result<Vec<(String, usize, f64)>, DbError> {
@@ -959,11 +990,13 @@ impl Database {
     }
 
     pub fn clear_watch_sessions(&self, reset_positions: bool) -> Result<(), DbError> {
-        let conn = self.conn.lock();
-        conn.execute("DELETE FROM watch_sessions;", [])?;
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM watch_sessions;", [])?;
         if reset_positions {
-            conn.execute("DELETE FROM playback_positions;", [])?;
+            tx.execute("DELETE FROM playback_positions;", [])?;
         }
+        tx.commit()?;
         drop(conn);
         self.sync_history_json();
         Ok(())
@@ -1040,32 +1073,9 @@ impl Database {
         query_params_vec.push(rusqlite::types::Value::Integer(offset as i64));
 
         let rows =
-            query_stmt.query_map(rusqlite::params_from_iter(query_params_vec.iter()), |row| {
-                let start_str: String = row.get(4)?;
-                let end_str: String = row.get(5)?;
-                Ok(crate::models::WatchSession {
-                    id: row.get(0)?,
-                    fingerprint: row.get(1)?,
-                    collection_id: row.get(2)?,
-                    item_title: row.get(3)?,
-                    start_time: chrono::DateTime::parse_from_rfc3339(&start_str)
-                        .map(|d| d.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
-                    end_time: chrono::DateTime::parse_from_rfc3339(&end_str)
-                        .map(|d| d.with_timezone(&chrono::Utc))
-                        .unwrap_or_else(|_| chrono::Utc::now()),
-                    start_pos_secs: row.get(6)?,
-                    end_pos_secs: row.get(7)?,
-                    completed: row.get::<_, i32>(8)? != 0,
-                    stopped_early: row.get::<_, i32>(9)? != 0,
-                })
-            })?;
+            query_stmt.query_map(rusqlite::params_from_iter(query_params_vec.iter()), Self::row_to_session)?;
 
-        let mut sessions = Vec::new();
-        for r in rows {
-            sessions.push(r?);
-        }
-        Ok((sessions, total_count as usize))
+        Ok((rows.collect::<rusqlite::Result<_>>()?, total_count as usize))
     }
 
     pub fn get_folders(&self) -> Result<Vec<FolderRecord>, DbError> {
@@ -1162,53 +1172,14 @@ impl Database {
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<Vec<String>, _>>()?
         };
-        self.purge_items_matching(&excluded_paths, min_size_bytes)
-            .map(|n| {
-                n + self
-                    .purge_items_outside_folders(&folder_roots)
-                    .unwrap_or(0)
-            })
+        let removed = self.purge_items_matching(&excluded_paths, min_size_bytes)?;
+        Ok(removed + self.purge_items_outside_folders(&folder_roots)?)
     }
 
     fn purge_items_outside_folders(&self, folder_roots: &[String]) -> Result<usize, DbError> {
-        let conn = self.conn.lock();
-        let files: Vec<(String, String, String)> = {
-            let mut stmt = conn.prepare("SELECT id, path, fingerprint FROM media_files")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?;
-            rows.collect::<Result<_, _>>()?
-        };
-        let mut ids_to_delete = Vec::new();
-        let mut fps_to_delete = Vec::new();
-        for (id, path, fp) in files {
-            let p = Path::new(&path);
-            let inside_any = folder_roots
-                .iter()
-                .any(|root| path_is_within(p, Path::new(root)));
-            if !inside_any {
-                ids_to_delete.push(id);
-                fps_to_delete.push(fp);
-            }
-        }
-        let deleted_count = ids_to_delete.len();
-        if deleted_count > 0 {
-            for chunk in ids_to_delete.chunks(400) {
-                for id in chunk {
-                    let _ = conn.execute("DELETE FROM items WHERE file_id = ?1", params![id]);
-                    let _ = conn.execute("DELETE FROM media_files WHERE id = ?1", params![id]);
-                }
-            }
-            for chunk in fps_to_delete.chunks(400) {
-                for fp in chunk {
-                    let _ = conn.execute("DELETE FROM items WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
-                    let _ = conn.execute("DELETE FROM analysis_queue WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
-                }
-            }
-        }
-        drop(conn);
-        let _ = self.rebuild_folder_media_counts();
-        Ok(deleted_count)
+        self.purge_files_where(|path, _| {
+            !folder_roots.iter().any(|root| path_is_within(path, Path::new(root)))
+        })
     }
 
     fn purge_items_matching(
@@ -1216,57 +1187,69 @@ impl Database {
         excluded_paths: &[String],
         min_size_bytes: u64,
     ) -> Result<usize, DbError> {
-        let conn = self.conn.lock();
-
-        let files: Vec<(String, String, String, i64)> = {
-            let mut stmt =
-                conn.prepare("SELECT id, path, fingerprint, size_bytes FROM media_files")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
-            rows.collect::<Result<_, _>>()?
-        };
-
-        let mut ids_to_delete = Vec::new();
-        let mut fps_to_delete = Vec::new();
-
-        for (id, path, fp, size_bytes) in files {
-            let is_excluded = excluded_paths
-                .iter()
-                .any(|ex| path_is_within(Path::new(&path), Path::new(ex)));
+        self.purge_files_where(|path, size_bytes| {
+            let is_excluded = excluded_paths.iter().any(|ex| path_is_within(path, Path::new(ex)));
             let is_too_small = (size_bytes.max(0) as u64) < min_size_bytes
-                && (size_bytes <= 0 || crate::path_utils::audio_mime(Path::new(&path)).is_none());
-            if is_excluded || is_too_small {
-                ids_to_delete.push(id);
-                fps_to_delete.push(fp);
-            }
-        }
+                && (size_bytes <= 0 || crate::path_utils::audio_mime(path).is_none());
+            is_excluded || is_too_small
+        })
+    }
 
-        let deleted_count = ids_to_delete.len();
-        if deleted_count > 0 {
-            for chunk in ids_to_delete.chunks(400) {
-                for id in chunk {
-                    let _ = conn.execute("DELETE FROM items WHERE file_id = ?1", params![id]);
-                    let _ = conn.execute("DELETE FROM media_files WHERE id = ?1", params![id]);
-                }
-            }
-            for chunk in fps_to_delete.chunks(400) {
-                for fp in chunk {
-                    let _ = conn.execute("DELETE FROM items WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
-                    let _ = conn.execute("DELETE FROM analysis_queue WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
+    fn purge_files_where(&self, remove: impl Fn(&Path, i64) -> bool) -> Result<usize, DbError> {
+        let mut conn = self.conn.lock();
+        let mut ids = Vec::new();
+        let mut fingerprints = Vec::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, path, fingerprint, size_bytes FROM media_files")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let path: String = row.get(1)?;
+                if remove(Path::new(&path), row.get(3)?) {
+                    ids.push(row.get(0)?);
+                    fingerprints.push(row.get(2)?);
                 }
             }
         }
-
-        let _ = conn.execute(
-            "DELETE FROM items WHERE file_id NOT IN (SELECT id FROM media_files)
+        let tx = conn.transaction()?;
+        Self::delete_media_files(&tx, &ids, &fingerprints)?;
+        // NULL NOT IN an empty table is true in SQLite. Direct opens have
+        // no file_id even when their playlist membership is still valid.
+        tx.execute(
+            "DELETE FROM items WHERE file_id IS NOT NULL
+             AND file_id NOT IN (SELECT id FROM media_files)
              AND fingerprint NOT IN (SELECT fingerprint FROM media_files)",
             [],
-        );
+        )?;
+        write_folder_counts(&tx)?;
+        tx.commit()?;
+        Ok(ids.len())
+    }
 
-        drop(conn);
-        let _ = self.rebuild_folder_media_counts();
-        Ok(deleted_count)
+    fn delete_media_files(tx: &Connection, ids: &[String], fingerprints: &[String]) -> Result<(), DbError> {
+        for id in ids {
+            tx.execute("DELETE FROM items WHERE file_id = ?1", params![id])?;
+            tx.execute("DELETE FROM media_files WHERE id = ?1", params![id])?;
+        }
+        for fp in fingerprints {
+            tx.execute("DELETE FROM items WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp])?;
+            tx.execute("DELETE FROM analysis_queue WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp])?;
+        }
+        Ok(())
+    }
+
+    fn delete_media_under(tx: &Connection, roots: &[std::path::PathBuf]) -> Result<(), DbError> {
+        let mut stmt = tx.prepare("SELECT id, path, fingerprint FROM media_files")?;
+        let mut rows = stmt.query([])?;
+        let mut ids = Vec::new();
+        let mut fps = Vec::new();
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(1)?;
+            if roots.iter().any(|root| path_is_within(Path::new(&path), root)) {
+                ids.push(row.get(0)?);
+                fps.push(row.get(2)?);
+            }
+        }
+        Self::delete_media_files(tx, &ids, &fps)
     }
 
     pub fn exclude_subfolder(&self, root_id: &str, path: &Path) -> Result<(), DbError> {
@@ -1277,23 +1260,10 @@ impl Database {
             "INSERT OR IGNORE INTO excluded_paths(root_id, path) VALUES (?1, ?2)",
             params![root_id, normalized],
         )?;
-        let files: Vec<(String, String, String)> = {
-            let mut statement = tx.prepare("SELECT id, path, fingerprint FROM media_files")?;
-            let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                .collect::<Result<_, _>>()?;
-            rows
-        };
-        for (id, file_path, fp) in files {
-            if path_is_within(Path::new(&file_path), path) {
-                let _ = tx.execute("DELETE FROM items WHERE file_id = ?1", params![id]);
-                let _ = tx.execute("DELETE FROM media_files WHERE id = ?1", params![id]);
-                let _ = tx.execute("DELETE FROM items WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)", params![fp]);
-            }
-        }
+        Self::delete_media_under(&tx, &[path.to_path_buf()])?;
+        write_folder_counts(&tx)?;
         tx.commit()?;
-        drop(conn);
-        self.rebuild_folder_media_counts()
+        Ok(())
     }
 
     pub fn include_excluded_subfolder(&self, root_id: &str, path: &Path) -> Result<(), DbError> {
@@ -1331,14 +1301,21 @@ impl Database {
                 )?;
             }
         }
+        write_folder_counts(&tx)?;
         tx.commit()?;
-        drop(conn);
-        self.rebuild_folder_media_counts()
+        Ok(())
     }
 
     pub fn restore_removed_media_under(&self, root: &Path) -> Result<(), DbError> {
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
+        Self::restore_removed_in(&tx, root)?;
+        write_folder_counts(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn restore_removed_in(tx: &Connection, root: &Path) -> Result<(), DbError> {
         let files: Vec<(String, String)> = {
             let mut statement =
                 tx.prepare("SELECT id, path FROM media_files WHERE status = 'removed'")?;
@@ -1355,9 +1332,7 @@ impl Database {
                 )?;
             }
         }
-        tx.commit()?;
-        drop(conn);
-        self.rebuild_folder_media_counts()
+        Ok(())
     }
 
     pub fn remove_folder_from_library(&self, root: &Path) -> Result<(), DbError> {
@@ -1366,50 +1341,7 @@ impl Database {
         };
         let mut conn = self.conn.lock();
         let tx = conn.transaction()?;
-        let files: Vec<(String, String, String)> = {
-            let mut statement = tx.prepare("SELECT id, path, fingerprint FROM media_files")?;
-            let rows = statement
-                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
-                .collect::<Result<_, _>>()?;
-            rows
-        };
-        // Hard-delete (not a soft 'removed' flag): soft-removed rows
-        // resurrect the moment any scan/watcher upsert touches the
-        // path again (ON CONFLICT sets status='active'), and stale
-        // `items` rows keep showing in joins that don't filter on
-        // status. Deleting the rows makes removal instant and final.
-        // Watch history/bookmarks live in other tables keyed by
-        // fingerprint and are untouched.
-        let mut ids_to_delete = Vec::new();
-        let mut fps_to_delete = Vec::new();
-        for (id, path, fp) in files {
-            if path_is_within(Path::new(&path), root) {
-                ids_to_delete.push(id);
-                fps_to_delete.push(fp);
-            }
-        }
-        for chunk in ids_to_delete.chunks(400) {
-            for id in chunk {
-                let _ = tx.execute("DELETE FROM items WHERE file_id = ?1", params![id]);
-                let _ = tx.execute(
-                    "DELETE FROM library_fts WHERE item_id IN (SELECT id FROM items WHERE file_id = ?1)",
-                    params![id],
-                );
-                let _ = tx.execute("DELETE FROM media_files WHERE id = ?1", params![id]);
-            }
-        }
-        for chunk in fps_to_delete.chunks(400) {
-            for fp in chunk {
-                let _ = tx.execute(
-                    "DELETE FROM items WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)",
-                    params![fp],
-                );
-                let _ = tx.execute(
-                    "DELETE FROM analysis_queue WHERE fingerprint = ?1 AND NOT EXISTS (SELECT 1 FROM media_files WHERE fingerprint = ?1)",
-                    params![fp],
-                );
-            }
-        }
+        Self::delete_media_under(&tx, &[root.to_path_buf()])?;
         tx.execute(
             "DELETE FROM folder_media_counts WHERE path = ?1",
             params![folder.path],
@@ -1419,9 +1351,9 @@ impl Database {
             params![folder.id],
         )?;
         tx.execute("DELETE FROM folders WHERE id = ?1", params![folder.id])?;
+        write_folder_counts(&tx)?;
         tx.commit()?;
-        drop(conn);
-        self.rebuild_folder_media_counts()
+        Ok(())
     }
 
     pub fn folder_media_counts(&self) -> Result<HashMap<String, usize>, DbError> {
@@ -1446,7 +1378,10 @@ impl Database {
     }
 
     pub fn save_folder(&self, folder: &FolderRecord) -> Result<(), DbError> {
-        let conn = self.conn.lock();
+        Self::save_folder_in(&self.conn.lock(), folder)
+    }
+
+    fn save_folder_in(conn: &Connection, folder: &FolderRecord) -> Result<(), DbError> {
         let normalized_path = normalize_path_string(&folder.path);
         conn.execute(
             "INSERT INTO folders (id, path, folder_type, enabled, ignore_globs, last_scanned_at, created_at)
@@ -1500,26 +1435,31 @@ impl Database {
             last_scanned_at: None,
             created_at: Utc::now(),
         };
-        self.save_folder(&folder)?;
-        self.restore_removed_media_under(path)?;
-
-        // Scan rule 2: every immediate subfolder of a newly added
-        // folder starts out excluded. Only files directly inside the
-        // added folder are scanned; the user includes a subfolder
-        // explicitly ("Include subfolder") when they want it.
-        // Note: `exclude_subfolder` also purges any already-indexed
-        // media under it, so a re-added folder can't resurrect items
-        // from its subfolders via `restore_removed_media_under`.
+        // A non-recursive registration must never publish a partially excluded tree.
+        let mut exclusions = Vec::new();
         if !recursive && path.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(path) {
-                for entry in entries.flatten() {
-                    // Symlinked dirs count too: is_dir follows links.
-                    if entry.path().is_dir() {
-                        let _ = self.exclude_subfolder(&folder.id, &entry.path());
-                    }
+            for entry in std::fs::read_dir(path)? {
+                let child = entry?.path();
+                if child.is_dir() {
+                    exclusions.push(child);
                 }
             }
         }
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        Self::save_folder_in(&tx, &folder)?;
+        Self::restore_removed_in(&tx, path)?;
+        for child in &exclusions {
+            tx.execute(
+                "INSERT OR IGNORE INTO excluded_paths(root_id, path) VALUES (?1, ?2)",
+                params![folder.id, normalize_path_string(&child.to_string_lossy())],
+            )?;
+        }
+        if !exclusions.is_empty() {
+            Self::delete_media_under(&tx, &exclusions)?;
+        }
+        write_folder_counts(&tx)?;
+        tx.commit()?;
         Ok(folder)
     }
 
@@ -1582,26 +1522,22 @@ impl Database {
                 "SELECT COUNT(*) FROM items WHERE series_id IS NULL;",
                 [],
                 |r| r.get(0),
-            )
-            .unwrap_or(0);
+            )?;
 
         let series_count: i64 = conn
             .query_row(
                 "SELECT COUNT(DISTINCT series_id) FROM items WHERE series_id IS NOT NULL;",
                 [],
                 |r| r.get(0),
-            )
-            .unwrap_or(0);
+            )?;
 
         let total_items: i64 = conn
-            .query_row("SELECT COUNT(*) FROM items;", [], |r| r.get(0))
-            .unwrap_or(0);
+            .query_row("SELECT COUNT(*) FROM items;", [], |r| r.get(0))?;
 
         let total_duration: f64 = conn
             .query_row("SELECT COALESCE(SUM(duration), 0.0) FROM items;", [], |r| {
                 r.get(0)
-            })
-            .unwrap_or(0.0);
+            })?;
 
         Ok((
             movies_count as usize,
@@ -1632,6 +1568,21 @@ impl Database {
         Ok(stats)
     }
 
+    fn row_to_position(row: &rusqlite::Row) -> rusqlite::Result<PlaybackPosition> {
+        let updated_str: String = row.get(4)?;
+        let updated_at = chrono::DateTime::parse_from_rfc3339(&updated_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        Ok(PlaybackPosition {
+            fingerprint: row.get(0)?,
+            position_secs: row.get(1)?,
+            duration_secs: row.get(2)?,
+            completed: row.get::<_, i32>(3)? != 0,
+            updated_at,
+        })
+    }
+
     pub fn get_playback_position(
         &self,
         fingerprint: &str,
@@ -1642,20 +1593,7 @@ impl Database {
              FROM playback_positions WHERE fingerprint = ?1",
         )?;
         let pos = stmt
-            .query_row(params![fingerprint], |row| {
-                let updated_str: String = row.get(4)?;
-                let updated_at = chrono::DateTime::parse_from_rfc3339(&updated_str)
-                    .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now());
-
-                Ok(PlaybackPosition {
-                    fingerprint: row.get(0)?,
-                    position_secs: row.get(1)?,
-                    duration_secs: row.get(2)?,
-                    completed: row.get::<_, i32>(3)? != 0,
-                    updated_at,
-                })
-            })
+            .query_row(params![fingerprint], Self::row_to_position)
             .optional()?;
 
         Ok(pos)
@@ -1680,20 +1618,7 @@ impl Database {
             "SELECT fingerprint, position_secs, duration_secs, completed, updated_at
              FROM playback_positions",
         )?;
-        let rows = stmt.query_map([], |row| {
-            let updated_str: String = row.get(4)?;
-            let updated_at = chrono::DateTime::parse_from_rfc3339(&updated_str)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-
-            Ok(PlaybackPosition {
-                fingerprint: row.get(0)?,
-                position_secs: row.get(1)?,
-                duration_secs: row.get(2)?,
-                completed: row.get::<_, i32>(3)? != 0,
-                updated_at,
-            })
-        })?;
+        let rows = stmt.query_map([], Self::row_to_position)?;
 
         let mut map = std::collections::HashMap::new();
         for res in rows {
@@ -1703,13 +1628,52 @@ impl Database {
         Ok(map)
     }
 
+    pub fn save_track_selection(
+        &self, fp: &str, audio: Option<i64>, subtitles: Option<i64>,
+        audio_lang: &str, sub_lang: &str,
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        Self::save_track_prefs_in(&tx, fp, audio, subtitles)?;
+        Self::update_media_langs_in(&tx, fp, audio_lang, sub_lang)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn apply_bookmark_edits(&self, added: &[Bookmark], deleted: &[String]) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        for bookmark in added {
+            Self::save_bookmark_in(&tx, bookmark)?;
+        }
+        for id in deleted {
+            tx.execute("DELETE FROM bookmarks WHERE id = ?1", params![id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_tmdb_details(
+        &self, fp: &str, id: u64, genres: &[String], vote: f32, details: &str,
+    ) -> Result<(), DbError> {
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        Self::update_media_tmdb_in(&tx, fp, id, genres, vote)?;
+        Self::set_kv_in(&tx, &format!("tmdb-details/{fp}"), details)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn save_track_prefs(
         &self,
         fingerprint: &str,
         audio_track_id: Option<i64>,
         sub_track_id: Option<i64>,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock();
+        Self::save_track_prefs_in(&self.conn.lock(), fingerprint, audio_track_id, sub_track_id)
+    }
+
+    fn save_track_prefs_in(conn: &Connection, fingerprint: &str, audio_track_id: Option<i64>, sub_track_id: Option<i64>) -> Result<(), DbError> {
         conn.execute(
             "INSERT INTO media_track_prefs (fingerprint, audio_track_id, sub_track_id, updated_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -1725,7 +1689,7 @@ impl Database {
     pub fn get_track_prefs(
         &self,
         fingerprint: &str,
-    ) -> Result<Option<(Option<i64>, Option<i64>)>, DbError> {
+    ) -> Result<Option<TrackPreferences>, DbError> {
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT audio_track_id, sub_track_id FROM media_track_prefs WHERE fingerprint = ?1;",
@@ -1920,7 +1884,10 @@ impl Database {
     }
 
     pub fn save_bookmark(&self, b: &Bookmark) -> Result<(), DbError> {
-        let conn = self.conn.lock();
+        Self::save_bookmark_in(&self.conn.lock(), b)
+    }
+
+    fn save_bookmark_in(conn: &Connection, b: &Bookmark) -> Result<(), DbError> {
         conn.execute(
             "INSERT INTO bookmarks (id, fingerprint, title, start_secs, end_secs, category, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -2080,10 +2047,7 @@ impl Database {
                  ON CONFLICT(id) DO NOTHING",
             )?;
 
-            let mut stmt_fts_del = tx.prepare("DELETE FROM library_fts WHERE item_id = ?1")?;
-            let mut stmt_fts_ins = tx.prepare(
-                "INSERT INTO library_fts (item_id, title, series_title) VALUES (?1, ?2, ?3)",
-            )?;
+            // The items triggers maintain library_fts for both inserts and updates.
             let mut stmt_queue = tx.prepare(
                 "INSERT INTO analysis_queue (file_id, fingerprint, path, priority, status, retries, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 0, 'pending', 0, ?4, ?4)
@@ -2138,13 +2102,7 @@ impl Database {
                     norm_rec_path,
                 ])?;
 
-                let _ = stmt_fts_del.execute(params![r.item.id]);
-                let _ = stmt_fts_ins.execute(params![
-                    r.item.id,
-                    r.item.title,
-                    r.item.series_id.as_deref().unwrap_or("")
-                ]);
-                let _ = stmt_queue.execute(params![r.id, r.fingerprint, r.path, now]);
+                stmt_queue.execute(params![r.id, r.fingerprint, r.path, now])?;
             }
         }
 
@@ -2349,16 +2307,18 @@ impl Database {
     }
 
     pub fn mark_file_missing(&self, path: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock();
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
         let normalized = normalize_path_string(path);
-        conn.execute(
+        tx.execute(
             "UPDATE media_files SET is_missing = 1 WHERE path = ?1;",
             params![normalized],
         )?;
-        conn.execute(
+        tx.execute(
             "UPDATE items SET is_missing = 1 WHERE fingerprint IN (SELECT fingerprint FROM media_files WHERE path = ?1);",
             params![normalized],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2385,19 +2345,22 @@ impl Database {
 
     pub fn relink_file_path(
         &self,
-        _old_path: &str,
+        old_path: &str,
         new_path: &str,
         fingerprint: &str,
     ) -> Result<(), DbError> {
-        let conn = self.conn.lock();
-        conn.execute(
-            "UPDATE media_files SET path = ?1, is_missing = 0, last_seen_at = datetime('now') WHERE fingerprint = ?2;",
-            params![new_path, fingerprint],
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE media_files SET path = ?1, is_missing = 0, last_seen_at = datetime('now') WHERE fingerprint = ?2 AND path = ?3;",
+            params![normalize_path_string(new_path), fingerprint, normalize_path_string(old_path)],
         )?;
-        conn.execute(
+        if changed == 0 { return Err(DbError::NotFound("original media file".into())); }
+        tx.execute(
             "UPDATE items SET is_missing = 0, updated_at = datetime('now') WHERE fingerprint = ?1;",
             params![fingerprint],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -2505,8 +2468,37 @@ impl Database {
         Ok((p as usize, pr as usize, c as usize, f as usize))
     }
 
+    // Direct opens have an item row but no scanned media_files row. Only
+    // restore paths still referenced by a playlist, never unrelated history.
+    pub fn direct_playlist_items(&self) -> Result<Vec<MediaItem>, DbError> {
+        let excluded = self.get_all_excluded_paths()?;
+        let conn = self.conn.lock();
+        let mut stmt = conn.prepare(
+            "SELECT i.id, i.fingerprint, kv.val, i.title, i.duration, 0,
+                    i.width, i.height, i.is_hdr, i.video_codec, i.audio_codec, i.series_id,
+                    i.season_number, i.episode_number, i.is_missing, i.created_at, i.updated_at
+             FROM (SELECT DISTINCT item_id FROM collection_items) c
+             JOIN items i ON i.id = c.item_id
+             JOIN settings_kv kv ON kv.key = 'playlist-path/' || i.id
+             WHERE i.file_id IS NULL AND i.fingerprint LIKE 'file:%' AND i.is_missing = 0",
+        )?;
+        let rows = stmt.query([])?;
+        self.visible_items(rows, &excluded)
+    }
+
+    fn visible_items(&self, mut rows: rusqlite::Rows<'_>, excluded: &[String]) -> Result<Vec<MediaItem>, DbError> {
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let item = self.row_to_item(row)?;
+            if !excluded.iter().any(|ex| path_is_within(Path::new(&item.file_path), Path::new(ex))) {
+                items.push(item);
+            }
+        }
+        Ok(items)
+    }
+
     pub fn get_all_items(&self) -> Result<Vec<MediaItem>, DbError> {
-        let excludes = self.get_all_excluded_paths().unwrap_or_default();
+        let excludes = self.get_all_excluded_paths()?;
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT i.id, i.fingerprint, COALESCE(mf.path, ''), i.title, i.duration, COALESCE(mf.size_bytes, 0),
@@ -2518,47 +2510,8 @@ impl Database {
              ORDER BY i.title ASC",
         )?;
 
-        let rows = stmt.query_map([], |row| {
-            let created_str: String = row.get(15)?;
-            let updated_str: String = row.get(16)?;
-            let created_at = chrono::DateTime::parse_from_rfc3339(&created_str)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            let updated_at = chrono::DateTime::parse_from_rfc3339(&updated_str)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-
-            Ok(MediaItem {
-                peer_metadata: None,
-                id: row.get(0)?,
-                fingerprint: row.get(1)?,
-                file_path: row.get(2)?,
-                title: row.get(3)?,
-                duration: row.get(4)?,
-                size_bytes: row.get::<_, i64>(5)? as u64,
-                width: row.get(6)?,
-                height: row.get(7)?,
-                is_hdr: row.get::<_, i32>(8)? != 0,
-                video_codec: row.get(9)?,
-                audio_codec: row.get(10)?,
-                series_id: row.get(11)?,
-                season_number: row.get(12)?,
-                episode_number: row.get(13)?,
-                is_missing: row.get::<_, i32>(14)? != 0,
-                created_at,
-                updated_at,
-            })
-        })?;
-
-        let mut items = Vec::new();
-        for r in rows {
-            let item = r?;
-            let path_p = Path::new(&item.file_path);
-            if !excludes.iter().any(|ex| path_is_within(path_p, Path::new(ex))) {
-                items.push(item);
-            }
-        }
-        Ok(items)
+        let rows = stmt.query([])?;
+        self.visible_items(rows, &excludes)
     }
 
     pub fn search_items(&self, query: &str) -> Result<Vec<MediaItem>, DbError> {
@@ -2568,7 +2521,7 @@ impl Database {
         }
         let fts_query = format!("\"{}\"*", clean_query);
 
-        let excludes = self.get_all_excluded_paths().unwrap_or_default();
+        let excludes = self.get_all_excluded_paths()?;
         let conn = self.conn.lock();
         let mut stmt = conn.prepare(
             "SELECT i.id, i.fingerprint, COALESCE(mf.path, ''), i.title, i.duration, COALESCE(mf.size_bytes, 0),
@@ -2582,52 +2535,14 @@ impl Database {
              LIMIT 100",
         )?;
 
-        let rows = stmt.query_map(params![fts_query], |row| {
-            let created_str: String = row.get(15)?;
-            let updated_str: String = row.get(16)?;
-            let created_at = chrono::DateTime::parse_from_rfc3339(&created_str)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            let updated_at = chrono::DateTime::parse_from_rfc3339(&updated_str)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-
-            Ok(MediaItem {
-                peer_metadata: None,
-                id: row.get(0)?,
-                fingerprint: row.get(1)?,
-                file_path: row.get(2)?,
-                title: row.get(3)?,
-                duration: row.get(4)?,
-                size_bytes: row.get::<_, i64>(5)? as u64,
-                width: row.get(6)?,
-                height: row.get(7)?,
-                is_hdr: row.get::<_, i32>(8)? != 0,
-                video_codec: row.get(9)?,
-                audio_codec: row.get(10)?,
-                series_id: row.get(11)?,
-                season_number: row.get(12)?,
-                episode_number: row.get(13)?,
-                is_missing: row.get::<_, i32>(14)? != 0,
-                created_at,
-                updated_at,
-            })
-        })?;
-
-        let mut items = Vec::new();
-        for r in rows {
-            let item = r?;
-            let path_p = Path::new(&item.file_path);
-            if !excludes.iter().any(|ex| path_is_within(path_p, Path::new(ex))) {
-                items.push(item);
-            }
-        }
-        Ok(items)
+        let rows = stmt.query(params![fts_query])?;
+        self.visible_items(rows, &excludes)
     }
 
     pub fn save_collection(&self, coll: &Collection) -> Result<(), DbError> {
-        let conn = self.conn.lock();
-        conn.execute(
+        let mut conn = self.conn.lock();
+        let tx = conn.transaction()?;
+        tx.execute(
             "INSERT INTO collections (id, name, collection_type, current_index, is_pinned, last_played_at, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'), datetime('now'))
              ON CONFLICT(id) DO UPDATE SET
@@ -2647,18 +2562,40 @@ impl Database {
             ],
         )?;
 
-        conn.execute(
+        tx.execute(
             "DELETE FROM collection_items WHERE collection_id = ?1",
             params![coll.id],
         )?;
-        let mut insert_item_stmt = conn.prepare(
+        let mut insert_item_stmt = tx.prepare(
             "INSERT INTO collection_items (collection_id, item_id, position_order) VALUES (?1, ?2, ?3)",
         )?;
         for (idx, item_id) in coll.item_ids.iter().enumerate() {
-            let _ = insert_item_stmt.execute(params![coll.id, item_id, idx as i64]);
+            insert_item_stmt.execute(params![coll.id, item_id, idx as i64])?;
         }
 
+        drop(insert_item_stmt);
+        tx.commit()?;
         Ok(())
+    }
+
+    fn row_to_collection(conn: &Connection, row: &rusqlite::Row) -> rusqlite::Result<Collection> {
+        let id: String = row.get(0)?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT item_id FROM collection_items WHERE collection_id = ?1 ORDER BY position_order ASC",
+        )?;
+        let item_ids = stmt.query_map(params![id], |item| item.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(Collection {
+            id,
+            name: row.get(1)?,
+            collection_type: row.get(2)?,
+            current_index: row.get::<_, i64>(3)? as usize,
+            is_pinned: row.get::<_, i32>(4)? != 0,
+            last_played_at: row.get::<_, Option<String>>(5)?
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+            item_ids,
+        })
     }
 
     pub fn find_collections_for_item(
@@ -2676,55 +2613,11 @@ impl Database {
              ORDER BY c.last_played_at DESC, c.name ASC;",
         )?;
 
-        let coll_rows = stmt.query_map(params![item_id, fingerprint], |row| {
-            let id: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let coll_type: String = row.get(2)?;
-            let current_index: i64 = row.get(3)?;
-            let is_pinned: i32 = row.get(4)?;
-            let last_played_str: Option<String> = row.get(5)?;
-            let last_played_at = last_played_str
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-                .map(|dt| dt.with_timezone(&Utc));
-            let position_order: i64 = row.get(6)?;
-
-            Ok((
-                id,
-                name,
-                coll_type,
-                current_index,
-                is_pinned != 0,
-                last_played_at,
-                position_order as usize,
-            ))
+        let rows = stmt.query_map(params![item_id, fingerprint], |row| {
+            let position: i64 = row.get(6)?;
+            Ok((Self::row_to_collection(&conn, row)?, position as usize))
         })?;
-
-        let mut results = Vec::new();
-        for r in coll_rows {
-            let (id, name, coll_type, current_index, is_pinned, last_played_at, pos) = r?;
-            let mut item_stmt = conn.prepare(
-                "SELECT item_id FROM collection_items WHERE collection_id = ?1 ORDER BY position_order ASC;",
-            )?;
-            let item_ids = item_stmt
-                .query_map(params![id], |row| row.get(0))?
-                .filter_map(|res| res.ok())
-                .collect();
-
-            results.push((
-                Collection {
-                    id,
-                    name,
-                    collection_type: coll_type,
-                    item_ids,
-                    current_index: current_index as usize,
-                    last_played_at,
-                    is_pinned,
-                },
-                pos,
-            ));
-        }
-
-        Ok(results)
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn get_item_by_id(&self, item_id: &str) -> Result<Option<MediaItem>, DbError> {
@@ -2752,38 +2645,7 @@ impl Database {
             "SELECT id, name, collection_type, current_index, is_pinned, last_played_at
              FROM collections WHERE id = ?1 LIMIT 1;",
         )?;
-        let mut rows = stmt.query(params![coll_id])?;
-        if let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let coll_type: String = row.get(2)?;
-            let current_index: i64 = row.get(3)?;
-            let is_pinned: i32 = row.get(4)?;
-            let last_played_str: Option<String> = row.get(5)?;
-            let last_played_at = last_played_str
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-                .map(|dt| dt.with_timezone(&Utc));
-
-            let mut item_stmt = conn.prepare(
-                "SELECT item_id FROM collection_items WHERE collection_id = ?1 ORDER BY position_order ASC;",
-            )?;
-            let item_ids = item_stmt
-                .query_map(params![id], |r| r.get(0))?
-                .filter_map(|res| res.ok())
-                .collect();
-
-            Ok(Some(Collection {
-                id,
-                name,
-                collection_type: coll_type,
-                item_ids,
-                current_index: current_index as usize,
-                last_played_at,
-                is_pinned: is_pinned != 0,
-            }))
-        } else {
-            Ok(None)
-        }
+        Ok(stmt.query_row(params![coll_id], |row| Self::row_to_collection(&conn, row)).optional()?)
     }
 
     pub fn get_all_collections(&self) -> Result<Vec<Collection>, DbError> {
@@ -2793,50 +2655,8 @@ impl Database {
              FROM collections ORDER BY is_pinned DESC, last_played_at DESC, name ASC",
         )?;
 
-        let coll_rows = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let coll_type: String = row.get(2)?;
-            let current_index: i64 = row.get(3)?;
-            let is_pinned: i32 = row.get(4)?;
-            let last_played_str: Option<String> = row.get(5)?;
-            let last_played_at = last_played_str
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
-                .map(|dt| dt.with_timezone(&Utc));
-
-            Ok((
-                id,
-                name,
-                coll_type,
-                current_index,
-                is_pinned != 0,
-                last_played_at,
-            ))
-        })?;
-
-        let mut colls = Vec::new();
-        for r in coll_rows {
-            let (id, name, coll_type, current_index, is_pinned, last_played_at) = r?;
-            let mut item_stmt = conn.prepare(
-                "SELECT item_id FROM collection_items WHERE collection_id = ?1 ORDER BY position_order ASC",
-            )?;
-            let item_ids = item_stmt
-                .query_map(params![id], |row| row.get(0))?
-                .filter_map(|res| res.ok())
-                .collect();
-
-            colls.push(Collection {
-                id,
-                name,
-                collection_type: coll_type,
-                item_ids,
-                current_index: current_index as usize,
-                last_played_at,
-                is_pinned,
-            });
-        }
-
-        Ok(colls)
+        let rows = stmt.query_map([], |row| Self::row_to_collection(&conn, row))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn delete_collection(&self, id: &str) -> Result<(), DbError> {
@@ -2894,7 +2714,10 @@ impl Database {
     }
 
     pub fn set_kv(&self, key: &str, val: &str) -> Result<(), DbError> {
-        let conn = self.conn.lock();
+        Self::set_kv_in(&self.conn.lock(), key, val)
+    }
+
+    fn set_kv_in(conn: &Connection, key: &str, val: &str) -> Result<(), DbError> {
         conn.execute(
             "INSERT INTO settings_kv (key, val, updated_at)
              VALUES (?1, ?2, datetime('now'))
@@ -2974,6 +2797,12 @@ impl Database {
 }
 
 fn rebuild_folder_counts_in_conn(conn: &mut Connection) -> Result<(), rusqlite::Error> {
+    let tx = conn.transaction()?;
+    write_folder_counts(&tx)?;
+    tx.commit()
+}
+
+fn write_folder_counts(conn: &Connection) -> Result<(), rusqlite::Error> {
     let excluded: Vec<String> = {
         let mut stmt = conn.prepare("SELECT DISTINCT path FROM excluded_paths")?;
         let rows = stmt
@@ -3015,20 +2844,19 @@ fn rebuild_folder_counts_in_conn(conn: &mut Connection) -> Result<(), rusqlite::
         }
     }
 
-    let tx = conn.transaction()?;
-    tx.execute("DELETE FROM folder_media_counts", [])?;
+    conn.execute("DELETE FROM folder_media_counts", [])?;
     let updated_at = Utc::now().to_rfc3339();
     for (path, count) in total {
         let parent = Path::new(&path)
             .parent()
             .map(|value| normalize_path_string(&value.to_string_lossy()));
-        tx.execute(
+        conn.execute(
             "INSERT INTO folder_media_counts(path, parent, media_count_direct, media_count_total, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![path, parent, direct.get(&path).copied().unwrap_or(0), count, updated_at],
         )?;
     }
-    tx.commit()
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3082,6 +2910,147 @@ mod tests {
     }
 
     #[test]
+    fn folder_changes_roll_back_on_exclusion_and_count_failures() {
+        let db = Database::in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("child")).unwrap();
+        db.conn.lock().execute_batch(
+            "CREATE TEMP TRIGGER reject_child BEFORE INSERT ON excluded_paths
+             BEGIN SELECT RAISE(ABORT, 'excluded'); END;"
+        ).unwrap();
+        assert!(db.add_folder_path(dir.path()).is_err());
+        assert!(db.get_folders().unwrap().is_empty());
+        db.conn.lock().execute_batch("DROP TRIGGER reject_child").unwrap();
+        let folder = db.add_folder_path(dir.path()).unwrap();
+        db.conn.lock().execute_batch(
+            "INSERT INTO folder_media_counts(path, media_count_direct, media_count_total, updated_at)
+             VALUES ('test', 1, 1, 'now');
+             CREATE TEMP TRIGGER reject_counts BEFORE DELETE ON folder_media_counts
+             BEGIN SELECT RAISE(ABORT, 'counts'); END;"
+        ).unwrap();
+        assert!(db.remove_folder_from_library(dir.path()).is_err());
+        assert_eq!(db.get_folders().unwrap().len(), 1);
+        assert_eq!(db.get_excluded_paths(&folder.id).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn failed_language_or_details_write_preserves_previous_selection() {
+        let db = Database::in_memory().unwrap();
+        db.save_track_selection("fp", Some(1), Some(2), "en", "fr").unwrap();
+        db.save_tmdb_details("fp", 17, &[], 4., "old").unwrap();
+        db.conn.lock().execute_batch(
+            "CREATE TEMP TRIGGER reject_lang BEFORE UPDATE OF audio_lang ON media_telemetry
+             BEGIN SELECT RAISE(ABORT, 'language'); END;
+             CREATE TEMP TRIGGER reject_details BEFORE UPDATE ON settings_kv
+             BEGIN SELECT RAISE(ABORT, 'details'); END;"
+        ).unwrap();
+        assert!(db.save_track_selection("fp", Some(3), Some(-1), "de", "off").is_err());
+        assert_eq!(db.get_track_prefs("fp").unwrap(), Some((Some(1), Some(2))));
+        assert!(db.save_tmdb_details("fp", 17, &[], 9., "new").is_err());
+        let telemetry = db.get_all_media_telemetry().unwrap();
+        assert_eq!(telemetry["fp"].audio_lang, "en");
+        assert_eq!(telemetry["fp"].vote_average, 4.);
+        assert_eq!(db.get_kv("tmdb-details/fp").unwrap().as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn failed_bookmark_delete_rolls_back_same_frame_addition() {
+        let db = Database::in_memory().unwrap();
+        let mut bookmark = Bookmark {
+            id: "old".into(), fingerprint: "fp".into(), title: "mark".into(),
+            start_secs: 42., end_secs: None, category: "custom".into(), created_at: Utc::now(),
+        };
+        db.save_bookmark(&bookmark).unwrap();
+        bookmark.id = "new".into();
+        db.conn.lock().execute_batch(
+            "CREATE TEMP TRIGGER reject_delete BEFORE DELETE ON bookmarks
+             BEGIN SELECT RAISE(ABORT, 'delete'); END;"
+        ).unwrap();
+        assert!(db.apply_bookmark_edits(&[bookmark], &["old".into()]).is_err());
+        let bookmarks = db.get_bookmarks("fp").unwrap();
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].id, "old");
+    }
+
+    #[test]
+    fn failed_edits_leave_history_and_playlist_intact_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Database::open(&path).unwrap();
+        let mut playlist = Collection {
+            id: "p".into(), name: "original".into(), collection_type: "playlist".into(),
+            item_ids: vec![], current_index: 0, last_played_at: None, is_pinned: false,
+        };
+        db.save_collection(&playlist).unwrap();
+        playlist.name = "unsaved".into();
+        playlist.item_ids.push("unknown".into());
+        assert!(db.save_collection(&playlist).is_err());
+
+        let now = Utc::now();
+        db.save_playback_session(&PlaybackPosition {
+            fingerprint: "fp".into(), position_secs: 5., duration_secs: 60.,
+            completed: false, updated_at: now,
+        }, &WatchSession {
+            id: "s".into(), fingerprint: "fp".into(), collection_id: None,
+            item_title: "title".into(), start_time: now, end_time: now,
+            start_pos_secs: 0., end_pos_secs: 5., completed: false, stopped_early: true,
+        }).unwrap();
+        db.conn.lock().execute_batch(
+            "CREATE TEMP TRIGGER reject_reset BEFORE DELETE ON playback_positions
+             BEGIN SELECT RAISE(ABORT, 'reset failed'); END;"
+        ).unwrap();
+        assert!(db.clear_watch_sessions(true).is_err());
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        assert_eq!(db.get_all_collections().unwrap()[0].name, "original");
+        let session = db.get_watch_session_by_id("s").unwrap().unwrap();
+        assert_eq!(db.get_watch_sessions(1).unwrap().as_slice(), std::slice::from_ref(&session));
+        let (filtered, count) = db.get_watch_sessions_filtered(None, "All", None, 0, 1).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(filtered.as_slice(), std::slice::from_ref(&session));
+        let mut changed = db.get_playback_position("fp").unwrap().unwrap();
+        changed.position_secs = 55.;
+        assert!(db.save_playback_session(&changed, &session).is_err());
+        assert_eq!(db.get_all_playback_positions().unwrap()["fp"].position_secs, 5.);
+        db.delete_watch_session("s").unwrap();
+        db.record_watch_session(&session).unwrap();
+        assert_eq!(db.get_watch_sessions_count().unwrap(), 1);
+        db.clear_watch_sessions(false).unwrap();
+        assert!(db.get_playback_position("fp").unwrap().is_some());
+        db.clear_watch_sessions(true).unwrap();
+        assert!(db.get_playback_position("fp").unwrap().is_none());
+    }
+
+    #[test]
+    fn direct_playlist_path_survives_restart_only_while_referenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.db");
+        let db = Database::open(&path).unwrap();
+        let now = Utc::now();
+        let item = MediaItem {
+            peer_metadata: None, id: "item-direct".into(), fingerprint: "file:/mixed.mp4".into(),
+            file_path: "/Mixed.mp4".into(), title: "Mixed".into(), duration: 0., size_bytes: 1,
+            width: None, height: None, is_hdr: false, video_codec: None, audio_codec: None,
+            series_id: None, season_number: None, episode_number: None, is_missing: false,
+            created_at: now, updated_at: now,
+        };
+        db.upsert_item(&item).unwrap();
+        db.set_kv("playlist-path/item-direct", &item.file_path).unwrap();
+        db.save_collection(&Collection {
+            id: "p".into(), name: "Playlist".into(), collection_type: "playlist".into(),
+            item_ids: vec![item.id], current_index: 0, last_played_at: None, is_pinned: false,
+        }).unwrap();
+        drop(db);
+        let db = Database::open(&path).unwrap();
+        db.purge_stale_items(1024).unwrap();
+        let restored = db.direct_playlist_items().unwrap();
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].file_path, item.file_path);
+        db.delete_collection("p").unwrap();
+        assert!(db.direct_playlist_items().unwrap().is_empty());
+    }
+
+    #[test]
     fn test_collections_and_history_one_entry_per_playlist() {
         let db = Database::in_memory().expect("in-memory db failed");
         let now = Utc::now();
@@ -3120,6 +3089,12 @@ mod tests {
             is_pinned: true,
         };
         db.save_collection(&coll).expect("save collection failed");
+
+        let mut invalid = coll.clone();
+        invalid.name = "Failed rename".into();
+        invalid.item_ids.push("missing_item".into());
+        assert!(db.save_collection(&invalid).is_err());
+        assert_eq!(db.get_collection_by_id(&coll.id).unwrap(), Some(coll.clone()));
 
         let pos = PlaybackPosition {
             fingerprint: "fp_2".into(),
@@ -3167,7 +3142,7 @@ mod tests {
         let history = Bookmark {
             id: "history-test".into(),
             category: "History".into(),
-            ..bm1.clone()
+            ..bm1
         };
         db.save_bookmark(&history).unwrap();
         assert!(db.history_bookmarks().unwrap().contains("fp_2"));
@@ -3393,5 +3368,28 @@ mod tests {
         let entry = cached.values().next().unwrap();
         assert_eq!(entry.fingerprint, "fp_new");
         assert_eq!(entry.size_bytes, 1256);
+    }
+}
+
+#[cfg(test)]
+mod episode_rating_tests {
+    use super::*;
+
+    #[test]
+    fn episode_ratings_persist_update_and_clear() {
+        let db = Database::in_memory().unwrap();
+        assert!(db.get_all_episode_ratings().unwrap().is_empty());
+
+        db.set_episode_rating("ep-fp-1", Some("like_plus")).unwrap();
+        db.set_episode_rating("ep-fp-2", Some("handshake")).unwrap();
+        let all = db.get_all_episode_ratings().unwrap();
+        assert_eq!(all.get("ep-fp-1").map(String::as_str), Some("like_plus"));
+        assert_eq!(all.get("ep-fp-2").map(String::as_str), Some("handshake"));
+
+        db.set_episode_rating("ep-fp-1", Some("dislike_plus")).unwrap();
+        db.set_episode_rating("ep-fp-2", None).unwrap();
+        let all = db.get_all_episode_ratings().unwrap();
+        assert_eq!(all.get("ep-fp-1").map(String::as_str), Some("dislike_plus"));
+        assert!(!all.contains_key("ep-fp-2"));
     }
 }

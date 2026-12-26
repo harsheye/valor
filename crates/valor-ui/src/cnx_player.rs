@@ -44,7 +44,7 @@ pub struct CnxLayout {
 
 pub(crate) fn controls_alpha(ctx: &egui::Context, visible: bool, reduced: bool) -> f32 {
     if reduced { return if visible { 1. } else { 0. }; }
-    let t = ctx.animate_bool_with_time(Id::new("player_controls_fade"), visible, 0.30);
+    let t = ctx.animate_bool_with_time(Id::unique("player_controls_fade"), visible, 0.30);
     t * t * (3. - 2. * t)
 }
 
@@ -70,7 +70,7 @@ pub(crate) fn subtitle_margin_change(
             (offset + base as f32 * scale).max(edge + 8.).ceil() as i64,
         _ => base,
     };
-    let id = Id::new("player_last_sub_margin");
+    let id = Id::unique("player_last_sub_margin");
     ui.data_mut(|d| {
         if d.get_temp::<(u64, i64)>(id) == Some((token, margin_y)) {
             return None;
@@ -319,7 +319,7 @@ pub(crate) fn show_window_actions(ui: &Ui, win_rect: Rect, state: &mut PlayerUiS
                 let bar_pos = anchor.align_size_within_rect(vec2(138., 34.), win_rect).min;
                 let radius = if left { CornerRadius { nw: R_WINDOW, se: 8, ..Default::default() } }
                     else { CornerRadius { ne: R_WINDOW, sw: 8, ..Default::default() } };
-                egui::Area::new(Id::new("cnx_corner_win_btns"))
+                egui::Area::new(Id::unique("cnx_corner_win_btns"))
                     .order(Order::Tooltip)
                     .fixed_pos(bar_pos)
                     .show(ui.ctx(), |ui| {
@@ -365,7 +365,7 @@ fn enter_lock_mode(ui: &Ui, state: &mut PlayerUiState) {
     state.pending_canvas_click = None;
     state.picture_was_playing_before_drag = false;
     state.last_activity = Instant::now();
-    ui.data_mut(|d| d.insert_temp(Id::new("cnx_dragging_pic"), false));
+    ui.data_mut(|d| d.insert_temp(Id::unique("cnx_dragging_pic"), false));
 }
 
 fn exit_lock_mode(state: &mut PlayerUiState) {
@@ -673,7 +673,7 @@ pub fn show_cnx_player(
         );
         let mut lr_hovered = false;
         let mut unlock_clicked = false;
-        egui::Area::new(Id::new("cnx_locked_unlock_pill"))
+        egui::Area::new(Id::unique("cnx_locked_unlock_pill"))
             .order(Order::Foreground)
             .fixed_pos(lock_r.min)
             .constrain(false)
@@ -757,11 +757,11 @@ pub fn show_cnx_player(
             else { command_sender(PlayerCommand::Play { token: snapshot.token }); }
         }
         let prev_r = Rect::from_center_size(pos2(cx - 44.0, cy), vec2(28.0, 28.0));
-        if cnx_icon_button(ui, Id::new("pip_prev"), prev_r, CnxIcon::Prev, 16.0, false, false, 1.0, "Previous").clicked() {
+        if cnx_icon_button(ui, Id::unique("pip_prev"), prev_r, CnxIcon::Prev, 16.0, false, false, 1.0, "Previous").clicked() {
             command_sender(PlayerCommand::Prev { token: snapshot.token });
         }
         let next_r = Rect::from_center_size(pos2(cx + 44.0, cy), vec2(28.0, 28.0));
-        if cnx_icon_button(ui, Id::new("pip_next"), next_r, CnxIcon::Next, 16.0, false, false, 1.0, "Next").clicked() {
+        if cnx_icon_button(ui, Id::unique("pip_next"), next_r, CnxIcon::Next, 16.0, false, false, 1.0, "Next").clicked() {
             command_sender(PlayerCommand::Next { token: snapshot.token });
         }
         return action;
@@ -809,7 +809,7 @@ pub fn show_cnx_player(
         command_sender(cmd);
     }
 
-    let debug_id = Id::new("cnx_f12_debug");
+    let debug_id = Id::unique("cnx_f12_debug");
     if !ui.ctx().egui_wants_keyboard_input() {
         let mut just_locked = false;
         ui.input(|i| {
@@ -949,7 +949,7 @@ pub fn show_cnx_player(
         );
 
         let top_back_r = Rect::from_center_size(pos2(layout.video.left() + 34.0, layout.title_block.center().y), vec2(36.0, 36.0));
-        if cnx_icon_button(ui, Id::new("top_back_btn"), top_back_r, CnxIcon::Back, 18.0, false, true, 1.0, "Back to Library (Esc)").clicked() {
+        if cnx_icon_button(ui, Id::unique("top_back_btn"), top_back_r, CnxIcon::Back, 18.0, false, true, 1.0, "Back to Library (Esc)").clicked() {
             action.leave = true;
         }
 
@@ -978,7 +978,7 @@ pub fn show_cnx_player(
         );
         ui.painter().galley(pos2(layout.title_block.left(), layout.title_block.top() + 24.0), sub_galley, TEXT_SECONDARY);
 
-        let cast_active = ui.ctx().data(|d| d.get_temp::<bool>(Id::new("valor_cast_active"))).unwrap_or(false);
+        let cast_active = ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("valor_cast_active"))).unwrap_or(false);
         ui.painter().rect_filled(layout.top_pill, CornerRadius::same(12), PILL_BG_SOLID);
         let top_icons: Vec<(CnxIcon, &str, bool)> = if layout.is_narrow {
             vec![
@@ -1000,7 +1000,7 @@ pub fn show_cnx_player(
                 crate::cnx_kit::draw_cnx_icon(ui.painter(), glyph, *ico, Color32::WHITE.gamma_multiply(1. - cast_t), 1.8);
                 ui.allocate_rect(br, Sense::click()).on_hover_text("Close Cast")
             } else {
-                cnx_icon_button(ui, Id::new(("top_ico", idx)), br, *ico, 18.0, *act, *act, 1.0, tip)
+                cnx_icon_button(ui, Id::unique(("top_ico", idx)), br, *ico, 18.0, *act, *act, 1.0, tip)
             };
             if resp.clicked() {
                 match ico {
@@ -1087,7 +1087,7 @@ pub fn show_cnx_player(
                 let color = segment_marker_color(&cat_l, theme_accent);
                 let start_x = track_r.left()
                     + track_r.width() * (bm.start_secs / max_pos).clamp(0.0, 1.0) as f32;
-                let end_time = bm.end_secs.or_else(|| {
+                let end_time = bm.end_secs.or({
                     if matches!(cat_l.as_str(), "credits" | "outro" | "preview") {
                         Some(max_pos)
                     } else {
@@ -1159,7 +1159,7 @@ pub fn show_cnx_player(
         ui.painter().rect_filled(layout.left_pill, CornerRadius::same(14), PILL_BG);
         let vol_btn_r = Rect::from_center_size(pos2(layout.left_pill.left() + 23.0, ctrl_y), vec2(34.0, 34.0));
         let vol_ico = if snapshot.muted || snapshot.volume <= 0.1 { CnxIcon::Mute } else { CnxIcon::Volume };
-        if cnx_icon_button(ui, Id::new("ctrl_vol"), vol_btn_r, vol_ico, 18.0, false, false, 1.0, "Mute (M)").clicked() {
+        if cnx_icon_button(ui, Id::unique("ctrl_vol"), vol_btn_r, vol_ico, 18.0, false, false, 1.0, "Mute (M)").clicked() {
             command_sender(PlayerCommand::SetMute { token: snapshot.token, muted: !snapshot.muted });
         }
         if !layout.is_narrow {
@@ -1185,7 +1185,7 @@ pub fn show_cnx_player(
 
             let spd_r = Rect::from_center_size(pos2(layout.left_pill.right() - 21.0, ctrl_y), vec2(30.0, 30.0));
             ui.painter().rect_filled(spd_r, CornerRadius::same(8), SURFACE_RAISED);
-            if cnx_icon_button(ui, Id::new("ctrl_spd"), spd_r, CnxIcon::SpeedGauge, 16.0, state.panel == Some(PlayerPanel::Speed), false, 1.0, "Playback speed").clicked() {
+            if cnx_icon_button(ui, Id::unique("ctrl_spd"), spd_r, CnxIcon::SpeedGauge, 16.0, state.panel == Some(PlayerPanel::Speed), false, 1.0, "Playback speed").clicked() {
                 state.panel = if state.panel == Some(PlayerPanel::Speed) { None } else { Some(PlayerPanel::Speed) };
                 state.subtitles_popup_open = false;
                 panel_just_opened = true;
@@ -1217,7 +1217,7 @@ pub fn show_cnx_player(
         if !layout.is_narrow { center_btns.push((135.0, CnxIcon::StopSquare, "Stop", 4u8)); }
         for (dx, ico, tip, kind) in center_btns {
             let br = Rect::from_center_size(pos2(cx + dx, ctrl_y), vec2(40.0, 40.0));
-            if cnx_icon_button(ui, Id::new(("ctr", kind)), br, ico, 22.0, false, true, 1.0, tip).clicked() {
+            if cnx_icon_button(ui, Id::unique(("ctr", kind)), br, ico, 22.0, false, true, 1.0, tip).clicked() {
                 match kind {
                     0 => command_sender(PlayerCommand::Prev { token: snapshot.token }),
                     1 => {
@@ -1243,7 +1243,7 @@ pub fn show_cnx_player(
         }
 
         ui.painter().rect_filled(layout.right_pill, CornerRadius::same(14), PILL_BG);
-        let qual_pop_id = Id::new("cnx_quality_pop_open");
+        let qual_pop_id = Id::unique("cnx_quality_pop_open");
         let mut qual_pop_open: bool = ui.data(|d| d.get_temp(qual_pop_id)).unwrap_or(false);
         let mut right_btns: Vec<(CnxIcon, &str, bool, u8)> = Vec::new();
         if show_quality_btn {
@@ -1263,7 +1263,7 @@ pub fn show_cnx_player(
             if *kind == 4 {
                 qual_anchor_rect = br;
             }
-            if cnx_icon_button(ui, Id::new(("rp", *kind)), br, *ico, 20.0, *act, *act, 1.0, tip).clicked() {
+            if cnx_icon_button(ui, Id::unique(("rp", *kind)), br, *ico, 20.0, *act, *act, 1.0, tip).clicked() {
                 match kind {
                     0 => {
                         state.panel = if state.panel == Some(PlayerPanel::Bookmarks) { None } else { Some(PlayerPanel::Bookmarks) };
@@ -1331,7 +1331,7 @@ pub fn show_cnx_player(
                     }
                 }
             }
-            egui::Area::new(Id::new("cnx_quality_pop"))
+            egui::Area::new(Id::unique("cnx_quality_pop"))
                 .order(Order::Foreground)
                 .fixed_pos(qp_pos)
                 .show(ui.ctx(), |ui| {
@@ -1404,8 +1404,8 @@ pub fn show_cnx_player(
     };
     if let (Some(pk), Some(p_rect)) = (selected_panel, panel_rect) {
         match pk {
-            PanelKind::Viewing => show_viewing_panel(ui, p_rect, layout.is_sheet, snapshot, state, &mut action, command_sender, panel_just_opened),
-            PanelKind::SubsAudio => show_subs_audio_panel(ui, p_rect, layout.is_sheet, snapshot, state, &mut action, command_sender, panel_just_opened),
+            PanelKind::Viewing => show_viewing_panel(ui, (p_rect, layout.is_sheet), snapshot, state, &mut action, command_sender, panel_just_opened),
+            PanelKind::SubsAudio => show_subs_audio_panel(ui, (p_rect, layout.is_sheet), snapshot, state, &mut action, command_sender, panel_just_opened),
             PanelKind::Queue => show_queue_panel(ui, p_rect, layout.is_sheet, snapshot, state, command_sender, panel_just_opened),
             PanelKind::Bookmarks => show_bookmarks_popover(ui, p_rect, snapshot, state, &mut action, command_sender, panel_just_opened),
         }
@@ -1426,7 +1426,7 @@ pub fn show_cnx_player(
                 }
             }
         }
-        egui::Area::new(Id::new("cnx_speed_pop"))
+        egui::Area::new(Id::unique("cnx_speed_pop"))
             .order(Order::Foreground)
             .fixed_pos(sp_pos)
             .show(ui.ctx(), |ui| {
@@ -1452,7 +1452,7 @@ pub fn show_cnx_player(
             });
     }
 
-    handle_cnx_segment_skip(ui, win_rect, &layout, snapshot, state, &mut action, command_sender, theme_accent);
+    handle_cnx_segment_skip(ui, (win_rect, &layout), snapshot, state, &mut action, command_sender, theme_accent);
 
     show_window_actions(ui, win_rect, state, &mut action);
 
@@ -1470,7 +1470,7 @@ pub fn show_cnx_player(
     if ui.data(|d| d.get_temp::<bool>(debug_id)).unwrap_or(false) {
         let ms = frame_start.elapsed().as_secs_f32() * 1000.0;
         let fps = if ms > 0.01 { (1000.0 / ms).min(999.0) } else { 999.0 };
-        let hist_id = Id::new("cnx_ft_hist");
+        let hist_id = Id::unique("cnx_ft_hist");
         let mut hist = ui.data(|d| d.get_temp::<Vec<f32>>(hist_id)).unwrap_or_default();
         hist.push(ms);
         if hist.len() > 60 { hist.remove(0); }
@@ -1511,10 +1511,33 @@ pub fn show_cnx_player(
     action
 }
 
+fn panel_contents(ui: &mut Ui, p_rect: Rect, is_sheet: bool, close: impl FnOnce()) -> (Ui, Rect) {
+    ui.set_clip_rect(p_rect);
+    let (outer_r, _) = ui.allocate_exact_size(p_rect.size(), Sense::hover());
+    ui.painter().add(panel_shadow().as_shape(outer_r, CornerRadius::same(R_PANEL)));
+    ui.painter().rect_filled(outer_r, CornerRadius::same(R_PANEL), SURFACE_PANEL);
+    ui.painter().rect_stroke(outer_r, CornerRadius::same(R_PANEL), Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
+
+    let inner = outer_r.shrink(S18);
+    let mut cui = ui.new_child(UiBuilder::new().max_rect(inner));
+    cui.set_max_size(inner.size());
+
+    if is_sheet {
+        cui.horizontal(|ui| {
+            let (bk, b_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+            draw_cnx_icon(ui.painter(), Rect::from_center_size(bk.center(), vec2(16.0, 16.0)), CnxIcon::Back, TEXT_PRIMARY, 1.75);
+            if b_resp.clicked() { close(); }
+            let hr = Rect::from_center_size(pos2(inner.center().x, bk.center().y), vec2(36.0, 4.0));
+            ui.painter().rect_filled(hr, CornerRadius::same(2), Color32::from_white_alpha(77));
+        });
+        cui.add_space(6.0);
+    }
+    (cui, inner)
+}
+
 pub(crate) fn show_viewing_panel(
     ui: &mut Ui,
-    p_rect: Rect,
-    is_sheet: bool,
+    (p_rect, is_sheet): (Rect, bool),
     snapshot: &PlayerSnapshot,
     state: &mut PlayerUiState,
     action: &mut PlayerUiAction,
@@ -1530,36 +1553,17 @@ pub(crate) fn show_viewing_panel(
         }
     }
 
-    let dragging_pic_id = Id::new("cnx_dragging_pic");
+    let dragging_pic_id = Id::unique("cnx_dragging_pic");
     let was_dragging = ui.data(|d| d.get_temp::<bool>(dragging_pic_id)).unwrap_or(false);
     let mut is_dragging_now = false;
 
-    egui::Area::new(Id::new("cnx_viewing_panel"))
+    egui::Area::new(Id::unique("cnx_viewing_panel"))
         .fade_in(false)
         .order(Order::Foreground)
         .fixed_pos(p_rect.min)
         .constrain(false)
         .show(ui.ctx(), |ui| {
-            ui.set_clip_rect(p_rect);
-            let (outer_r, _) = ui.allocate_exact_size(p_rect.size(), Sense::hover());
-            ui.painter().add(panel_shadow().as_shape(outer_r, CornerRadius::same(R_PANEL)));
-            ui.painter().rect_filled(outer_r, CornerRadius::same(R_PANEL), SURFACE_PANEL);
-            ui.painter().rect_stroke(outer_r, CornerRadius::same(R_PANEL), Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
-
-            let inner = outer_r.shrink(S18);
-            let mut cui = ui.new_child(UiBuilder::new().max_rect(inner));
-            cui.set_max_size(inner.size());
-
-            if is_sheet {
-                cui.horizontal(|ui| {
-                    let (bk, b_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                    draw_cnx_icon(ui.painter(), Rect::from_center_size(bk.center(), vec2(16.0, 16.0)), CnxIcon::Back, TEXT_PRIMARY, 1.75);
-                    if b_resp.clicked() { state.panel = None; }
-                    let hr = Rect::from_center_size(pos2(inner.center().x, bk.center().y), vec2(36.0, 4.0));
-                    ui.painter().rect_filled(hr, CornerRadius::same(2), Color32::from_white_alpha(77));
-                });
-                cui.add_space(6.0);
-            }
+            let (mut cui, inner) = panel_contents(ui, p_rect, is_sheet, || { state.panel = None; });
 
             let mut view_changed = false;
             let mut pic_changed = false;
@@ -1621,7 +1625,7 @@ pub(crate) fn show_viewing_panel(
 
             if let Some(next_t) = cnx_segmented(
                 &mut cui,
-                Id::new("view_tabs"),
+                Id::unique("view_tabs"),
                 &[
                     (Some(CnxIcon::VideoTab), "Video"),
                     (Some(CnxIcon::PlaybackTab), "Playback"),
@@ -1690,37 +1694,37 @@ pub(crate) fn show_viewing_panel(
 
                         let dragging_any = ui.input(|i| i.pointer.primary_down());
                         ui.columns(2, |cols| {
-                            if cnx_bipolar_slider(&mut cols[0], Id::new("sl_br"), "Brightness", &mut state.picture_lighting, -100, 100, false) {
+                            if cnx_bipolar_slider(&mut cols[0], Id::unique("sl_br"), "Brightness", &mut state.picture_lighting, -100, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
                             cols[0].add_space(10.0);
-                            if cnx_bipolar_slider(&mut cols[0], Id::new("sl_sat"), "Saturation", &mut state.picture_vibrance, -100, 100, false) {
+                            if cnx_bipolar_slider(&mut cols[0], Id::unique("sl_sat"), "Saturation", &mut state.picture_vibrance, -100, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
                             cols[0].add_space(10.0);
-                            if cnx_bipolar_slider(&mut cols[0], Id::new("sl_hue"), "Hue", &mut state.picture_hue, -100, 100, false) {
+                            if cnx_bipolar_slider(&mut cols[0], Id::unique("sl_hue"), "Hue", &mut state.picture_hue, -100, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
                             cols[0].add_space(10.0);
-                            if cnx_bipolar_slider(&mut cols[0], Id::new("sl_sharp"), "Sharpness", &mut state.picture_sharpness, -100, 100, false) {
+                            if cnx_bipolar_slider(&mut cols[0], Id::unique("sl_sharp"), "Sharpness", &mut state.picture_sharpness, -100, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
 
-                            if cnx_bipolar_slider(&mut cols[1], Id::new("sl_con"), "Contrast", &mut state.picture_contrast, -100, 100, false) {
+                            if cnx_bipolar_slider(&mut cols[1], Id::unique("sl_con"), "Contrast", &mut state.picture_contrast, -100, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
                             cols[1].add_space(10.0);
-                            if cnx_bipolar_slider(&mut cols[1], Id::new("sl_gam"), "Gamma", &mut state.picture_shadows, -100, 100, false) {
+                            if cnx_bipolar_slider(&mut cols[1], Id::unique("sl_gam"), "Gamma", &mut state.picture_shadows, -100, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
                             cols[1].add_space(10.0);
-                            if cnx_bipolar_slider(&mut cols[1], Id::new("sl_hdrb"), "HDR Boost", &mut state.picture_hdr_boost, 0, 100, false) {
+                            if cnx_bipolar_slider(&mut cols[1], Id::unique("sl_hdrb"), "HDR Boost", &mut state.picture_hdr_boost, 0, 100, false) {
                                 pic_changed = true;
                                 if dragging_any { is_dragging_now = true; }
                             }
@@ -1743,7 +1747,7 @@ pub(crate) fn show_viewing_panel(
                             ui.set_height(36.0);
                             ui.label(RichText::new("Deband (reduce banding)").font(font_outfit_medium(12.5)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if cnx_toggle(ui, Id::new("deband_tog"), &mut state.picture_deband) {
+                                if cnx_toggle(ui, Id::unique("deband_tog"), &mut state.picture_deband) {
                                     pic_changed = true;
                                 }
                             });
@@ -1752,7 +1756,7 @@ pub(crate) fn show_viewing_panel(
                             ui.set_height(36.0);
                             ui.label(RichText::new("HDR Tone-Mapping").font(font_outfit_medium(12.5)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if cnx_toggle(ui, Id::new("hdr_tm_tog"), &mut state.hdr_tm_enabled) {
+                                if cnx_toggle(ui, Id::unique("hdr_tm_tog"), &mut state.hdr_tm_enabled) {
                                     tm_changed = true;
                                     settings_changed = true;
                                 }
@@ -1762,7 +1766,7 @@ pub(crate) fn show_viewing_panel(
                             ui.add_space(4.0);
                             if let Some(p) = cnx_segmented(
                                 ui,
-                                Id::new("hdr_tm_str_seg"),
+                                Id::unique("hdr_tm_str_seg"),
                                 &[(None, "Light"), (None, "Medium"), (None, "Strong")],
                                 state.hdr_tm_strength.min(2) as usize,
                                 ui.available_width(),
@@ -1777,26 +1781,17 @@ pub(crate) fn show_viewing_panel(
                         ui.add_space(12.0);
                         ui.label(RichText::new("Picture fit (C)").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
                         ui.add_space(6.0);
-                        let fit_idx = match state.picture_fit_mode.as_str() {
-                            "fit" => 0, "fill" => 1, "100" => 2, "150" => 3, _ => 4,
-                        };
+                        let modes = crate::player_ui::PICTURE_FIT_MODES;
+                        let fit_idx = modes.iter().position(|(id, _)| *id == state.picture_fit_mode).unwrap_or(4);
                         if let Some(picked) = cnx_segmented(
                             ui,
-                            Id::new("pic_fit_seg"),
-                            &[(None, "Fit"), (None, "Fill"), (None, "100%"), (None, "150%"), (None, "Stretch")],
+                            Id::unique("pic_fit_seg"),
+                            &modes.map(|(_, label)| (None, label)),
                             fit_idx,
                             ui.available_width(),
                             false,
                         ) {
-                            let modes = ["fit", "fill", "100", "150", "stretch"];
-                            state.picture_fit_mode = modes[picked].into();
-                            match picked {
-                                0 => { state.view_panscan = 0.0; state.view_zoom = 0.0; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true }); }
-                                1 => { state.view_panscan = 1.0; state.view_zoom = 0.0; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true }); }
-                                2 => { state.view_panscan = 0.0; state.view_zoom = 0.0; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true }); }
-                                3 => { state.view_panscan = 0.0; state.view_zoom = 0.585; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true }); }
-                                _ => { state.view_panscan = 0.0; state.view_zoom = 0.0; command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: false }); }
-                            }
+                            state.set_picture_fit(modes[picked].0, snapshot, command_sender);
                             view_changed = true;
                         }
 
@@ -1869,7 +1864,7 @@ pub(crate) fn show_viewing_panel(
                         let sp_idx = speeds.iter().position(|&s| (s - snapshot.speed).abs() < 0.05).unwrap_or(2);
                         if let Some(p) = cnx_segmented(
                             ui,
-                            Id::new("pb_speed_seg"),
+                            Id::unique("pb_speed_seg"),
                             &[(None, "0.5×"), (None, "0.75×"), (None, "1×"), (None, "1.25×"), (None, "1.5×"), (None, "2×")],
                             sp_idx,
                             ui.available_width(),
@@ -1883,7 +1878,7 @@ pub(crate) fn show_viewing_panel(
                             ui.label(RichText::new("Repeat").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let cur = match snapshot.repeat { RepeatMode::Off => "Play next", RepeatMode::One => "Repeat one", RepeatMode::All => "Repeat all" };
-                                if let Some(i) = cnx_select(ui, Id::new("rep_sel"), 208.0, 32.0, cur, &["Play next", "Repeat one", "Repeat all"], false) {
+                                if let Some(i) = cnx_select(ui, Id::unique("rep_sel"), 208.0, 32.0, cur, &["Play next", "Repeat one", "Repeat all"], false) {
                                     let mode = match i { 1 => RepeatMode::One, 2 => RepeatMode::All, _ => RepeatMode::Off };
                                     command_sender(PlayerCommand::SetRepeat { token: snapshot.token, mode });
                                 }
@@ -1911,7 +1906,7 @@ pub(crate) fn show_viewing_panel(
                             ui.set_height(47.0);
                             ui.label(RichText::new("Audio Only").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if cnx_toggle(ui, Id::new("aud_only_tog"), &mut state.audio_only) {
+                                if cnx_toggle(ui, Id::unique("aud_only_tog"), &mut state.audio_only) {
                                     command_sender(PlayerCommand::SetAudioOnly { token: snapshot.token, enabled: state.audio_only });
                                 }
                             });
@@ -1921,7 +1916,7 @@ pub(crate) fn show_viewing_panel(
                             ui.set_height(44.0);
                             ui.label(RichText::new("Auto-skip Intro & Recap").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if cnx_toggle(ui, Id::new("auto_intro_tog"), &mut state.auto_skip_intro) {
+                                if cnx_toggle(ui, Id::unique("auto_intro_tog"), &mut state.auto_skip_intro) {
                                     settings_changed = true;
                                 }
                             });
@@ -1931,7 +1926,7 @@ pub(crate) fn show_viewing_panel(
                             ui.set_height(44.0);
                             ui.label(RichText::new("Auto-skip Credits / Play Next").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if cnx_toggle(ui, Id::new("auto_outro_tog"), &mut state.auto_skip_outro) {
+                                if cnx_toggle(ui, Id::unique("auto_outro_tog"), &mut state.auto_skip_outro) {
                                     settings_changed = true;
                                 }
                             });
@@ -1941,7 +1936,7 @@ pub(crate) fn show_viewing_panel(
                             ui.set_height(44.0);
                             ui.label(RichText::new("Timeline peek thumbnails").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if cnx_toggle(ui, Id::new("tl_peek_tog"), &mut state.timeline_peek) {
+                                if cnx_toggle(ui, Id::unique("tl_peek_tog"), &mut state.timeline_peek) {
                                     settings_changed = true;
                                 }
                             });
@@ -1951,7 +1946,7 @@ pub(crate) fn show_viewing_panel(
                             ui.set_height(44.0);
                             ui.label(RichText::new("Ambiance glow").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if cnx_toggle(ui, Id::new("amb_glow_tog"), &mut state.ambiance_glow) {
+                                if cnx_toggle(ui, Id::unique("amb_glow_tog"), &mut state.ambiance_glow) {
                                     settings_changed = true;
                                 }
                             });
@@ -2014,38 +2009,13 @@ pub(crate) fn show_viewing_panel(
             });
 
             if pic_changed {
-                command_sender(PlayerCommand::SetPictureControls {
-                    token: snapshot.token,
-                    enabled: true,
-                    lighting: state.picture_lighting,
-                    shadows: state.picture_shadows,
-                    contrast: state.picture_contrast,
-                    sharpness: state.picture_sharpness,
-                    vibrance: state.picture_vibrance,
-                    hue: state.picture_hue,
-                    deband: state.picture_deband,
-                    hdr_boost: state.picture_hdr_boost,
-                });
+                command_sender(state.picture_controls_command(snapshot, true));
             }
             if view_changed {
-                command_sender(PlayerCommand::SetViewingOptions {
-                    token: snapshot.token,
-                    aspect: state.view_aspect.clone(),
-                    zoom: state.view_zoom,
-                    panscan: state.view_panscan,
-                    rotate: state.view_rotate,
-                    hflip: state.view_hflip,
-                    vflip: state.view_vflip,
-                    ab_a: state.view_ab_a,
-                    ab_b: state.view_ab_b,
-                });
+                command_sender(state.viewing_options_command(snapshot));
             }
             if tm_changed {
-                command_sender(PlayerCommand::SetHdrToneMapping {
-                    token: snapshot.token,
-                    enabled: state.hdr_tm_enabled,
-                    strength: state.hdr_tm_strength,
-                });
+                command_sender(state.tone_mapping_command(snapshot));
             }
             if crop_changed {
                 command_sender(PlayerCommand::SetCrop {
@@ -2061,8 +2031,7 @@ pub(crate) fn show_viewing_panel(
 
 pub(crate) fn show_subs_audio_panel(
     ui: &mut Ui,
-    p_rect: Rect,
-    is_sheet: bool,
+    (p_rect, is_sheet): (Rect, bool),
     snapshot: &PlayerSnapshot,
     state: &mut PlayerUiState,
     action: &mut PlayerUiAction,
@@ -2079,37 +2048,18 @@ pub(crate) fn show_subs_audio_panel(
     }
     let single_pane = p_rect.width() < 560.0;
 
-    egui::Area::new(Id::new("cnx_subs_audio_panel"))
+    egui::Area::new(Id::unique("cnx_subs_audio_panel"))
         .order(Order::Foreground)
         .fixed_pos(p_rect.min)
         .constrain(false)
         .show(ui.ctx(), |ui| {
-            ui.set_clip_rect(p_rect);
-            let (outer_r, _) = ui.allocate_exact_size(p_rect.size(), Sense::hover());
-            ui.painter().add(panel_shadow().as_shape(outer_r, CornerRadius::same(R_PANEL)));
-            ui.painter().rect_filled(outer_r, CornerRadius::same(R_PANEL), SURFACE_PANEL);
-            ui.painter().rect_stroke(outer_r, CornerRadius::same(R_PANEL), Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
-
-            let inner = outer_r.shrink(S18);
-            let mut cui = ui.new_child(UiBuilder::new().max_rect(inner));
-            cui.set_max_size(inner.size());
-
-            if is_sheet {
-                cui.horizontal(|ui| {
-                    let (bk, b_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                    draw_cnx_icon(ui.painter(), Rect::from_center_size(bk.center(), vec2(16.0, 16.0)), CnxIcon::Back, TEXT_PRIMARY, 1.75);
-                    if b_resp.clicked() { state.subtitles_popup_open = false; }
-                    let hr = Rect::from_center_size(pos2(inner.center().x, bk.center().y), vec2(36.0, 4.0));
-                    ui.painter().rect_filled(hr, CornerRadius::same(2), Color32::from_white_alpha(77));
-                });
-                cui.add_space(6.0);
-            }
+            let (mut cui, inner) = panel_contents(ui, p_rect, is_sheet, || { state.subtitles_popup_open = false; });
 
             cui.horizontal(|ui| {
                 let cur_tab = if state.tracks_popover_tab == 0 { 1 } else { 0 };
                 if let Some(picked) = cnx_segmented(
                     ui,
-                    Id::new("sa_tabs"),
+                    Id::unique("sa_tabs"),
                     &[(Some(CnxIcon::Captions), "Subtitles"), (Some(CnxIcon::Volume), "Audio")],
                     cur_tab,
                     212.0,
@@ -2176,7 +2126,7 @@ pub(crate) fn show_subs_audio_panel(
                 egui::ScrollArea::vertical().max_height(body_h).auto_shrink([false, false]).show(&mut right_ui, |ui| {
                     let sel_lbl = tracks.iter().zip(track_labels.iter()).find(|(t, _)| t.selected).map(|(_, l)| l.as_str()).unwrap_or(if is_subs { "Off" } else { "Track" });
                     let opts: Vec<&str> = track_labels.iter().map(|s| s.as_str()).collect();
-                    if let Some(i) = cnx_select(ui, Id::new("mob_tr_sel"), ui.available_width(), 34.0, sel_lbl, &opts, opts.is_empty()) {
+                    if let Some(i) = cnx_select(ui, Id::unique("mob_tr_sel"), ui.available_width(), 34.0, sel_lbl, &opts, opts.is_empty()) {
                         if let Some(tr) = tracks.get(i) {
                             command_sender(PlayerCommand::SelectTrack { token: snapshot.token, id: tr.id, kind: kind.to_string() });
                         }
@@ -2282,7 +2232,7 @@ fn render_sa_right_pane(
             let (lr, _) = ui.allocate_exact_size(vec2((pane_w - 52.0).max(80.0), 22.0), Sense::hover());
             ui.painter().galley(pos2(lr.left(), lr.center().y - g.size().y * 0.5), g, TEXT_PRIMARY);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                cnx_toggle(ui, Id::new("sub_ov_tog"), &mut state.sub_style_override);
+                cnx_toggle(ui, Id::unique("sub_ov_tog"), &mut state.sub_style_override);
             });
         });
         ui.add_space(20.0);
@@ -2351,7 +2301,7 @@ fn render_sa_right_pane(
         ui.add_space(20.0);
 
         let mut pos_i = state.sub_pos as i32;
-        if cnx_bipolar_slider(ui, Id::new("sub_vpos"), "Vertical position", &mut pos_i, 50, 100, false) {
+        if cnx_bipolar_slider(ui, Id::unique("sub_vpos"), "Vertical position", &mut pos_i, 50, 100, false) {
             state.sub_pos = i64::from(pos_i);
             look_changed = true;
         }
@@ -2395,7 +2345,7 @@ fn render_sa_right_pane(
             ui.label(RichText::new("Equaliser").font(font_outfit_medium(13.0)).color(TEXT_PRIMARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let presets = ["Disabled", "Cinema", "Music", "Voice", "Bass"];
-                if let Some(i) = cnx_select(ui, Id::new("eq_pre_sel"), 208.0_f32.min(pane_w - 80.0), 32.0, &state.eq_preset, &presets, false) {
+                if let Some(i) = cnx_select(ui, Id::unique("eq_pre_sel"), 208.0_f32.min(pane_w - 80.0), 32.0, &state.eq_preset, &presets, false) {
                     state.eq_preset = presets[i].into();
                     state.eq_bands = match i {
                         1 => [3.0, 2.0, 1.0, 0.0, 0.0, 1.0, 2.0, 2.0, 1.0, 1.0],
@@ -2449,7 +2399,7 @@ fn render_sa_right_pane(
         let boost_cur = match state.audio_boost_preset.as_str() {
             "light" => "Light", "standard" => "Standard", "dynamic" => "Dynamic", "night" => "Night", _ => "Off",
         };
-        if let Some(i) = cnx_select(ui, Id::new("aud_boost_sel"), pane_w, 36.0, boost_cur, &boost_opts, false) {
+        if let Some(i) = cnx_select(ui, Id::unique("aud_boost_sel"), pane_w, 36.0, boost_cur, &boost_opts, false) {
             let ids = ["off", "light", "standard", "dynamic", "night"];
             state.audio_boost_preset = ids[i].into();
             command_sender(PlayerCommand::SetAudioBoostPreset { token: snapshot.token, preset: state.audio_boost_preset.clone() });
@@ -2459,7 +2409,7 @@ fn render_sa_right_pane(
             let cw0 = cols[0].available_width();
             cols[0].label(RichText::new("Audio channel / downmix").font(font_outfit_regular(11.0)).color(TEXT_SECONDARY));
             let dm_cur = match state.audio_downmix.as_str() { "stereo" => "Stereo (2.0)", "mono" => "Mono", _ => "Default (System)" };
-            if let Some(i) = cnx_select(&mut cols[0], Id::new("dm_sel"), cw0, 32.0, dm_cur, &["Default (System)", "Stereo (2.0)", "Mono"], false) {
+            if let Some(i) = cnx_select(&mut cols[0], Id::unique("dm_sel"), cw0, 32.0, dm_cur, &["Default (System)", "Stereo (2.0)", "Mono"], false) {
                 let modes = ["auto", "stereo", "mono"];
                 state.audio_downmix = modes[i].into();
                 command_sender(PlayerCommand::SetAudioDownmix { token: snapshot.token, mode: state.audio_downmix.clone() });
@@ -2489,7 +2439,7 @@ fn render_sa_right_pane(
                 .map(|(_, desc)| desc.as_str())
                 .unwrap_or("Autoselect device");
             let dev_labels: Vec<&str> = dev_entries.iter().map(|(_, desc)| desc.as_str()).collect();
-            if let Some(i) = cnx_select(&mut cols[1], Id::new("adev_sel"), cw1, 32.0, cur_label, &dev_labels, false) {
+            if let Some(i) = cnx_select(&mut cols[1], Id::unique("adev_sel"), cw1, 32.0, cur_label, &dev_labels, false) {
                 if let Some((dev_name, _)) = dev_entries.get(i) {
                     command_sender(PlayerCommand::SetAudioDevice {
                         token: snapshot.token,
@@ -2520,31 +2470,12 @@ fn show_queue_panel(
         }
     }
 
-    egui::Area::new(Id::new("cnx_queue_panel"))
+    egui::Area::new(Id::unique("cnx_queue_panel"))
         .order(Order::Foreground)
         .fixed_pos(p_rect.min)
         .constrain(false)
         .show(ui.ctx(), |ui| {
-            ui.set_clip_rect(p_rect);
-            let (outer_r, _) = ui.allocate_exact_size(p_rect.size(), Sense::hover());
-            ui.painter().add(panel_shadow().as_shape(outer_r, CornerRadius::same(R_PANEL)));
-            ui.painter().rect_filled(outer_r, CornerRadius::same(R_PANEL), SURFACE_PANEL);
-            ui.painter().rect_stroke(outer_r, CornerRadius::same(R_PANEL), Stroke::new(1.0, BORDER_HAIRLINE), StrokeKind::Inside);
-
-            let inner = outer_r.shrink(S18);
-            let mut cui = ui.new_child(UiBuilder::new().max_rect(inner));
-            cui.set_max_size(inner.size());
-
-            if is_sheet {
-                cui.horizontal(|ui| {
-                    let (bk, b_resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                    draw_cnx_icon(ui.painter(), Rect::from_center_size(bk.center(), vec2(16.0, 16.0)), CnxIcon::Back, TEXT_PRIMARY, 1.75);
-                    if b_resp.clicked() { state.panel = None; }
-                    let hr = Rect::from_center_size(pos2(inner.center().x, bk.center().y), vec2(36.0, 4.0));
-                    ui.painter().rect_filled(hr, CornerRadius::same(2), Color32::from_white_alpha(77));
-                });
-                cui.add_space(6.0);
-            }
+            let (mut cui, _) = panel_contents(ui, p_rect, is_sheet, || { state.panel = None; });
 
             cui.horizontal(|ui| {
                 ui.set_height(36.0);
@@ -2556,10 +2487,10 @@ fn show_queue_panel(
                     let shuf_r = Rect::from_min_size(pos2(pill_r.left() + 4.0, pill_r.top() + 4.0), vec2(28.0, 28.0));
                     let pin_r = Rect::from_min_size(pos2(pill_r.left() + 34.0, pill_r.top() + 4.0), vec2(28.0, 28.0));
                     let clr_r = Rect::from_min_size(pos2(pill_r.left() + 64.0, pill_r.top() + 4.0), vec2(28.0, 28.0));
-                    if cnx_icon_button(ui, Id::new("q_shuf"), shuf_r, CnxIcon::Shuffle, 15.0, snapshot.shuffle, false, 1.0, "Shuffle").clicked() {
+                    if cnx_icon_button(ui, Id::unique("q_shuf"), shuf_r, CnxIcon::Shuffle, 15.0, snapshot.shuffle, false, 1.0, "Shuffle").clicked() {
                         command_sender(PlayerCommand::SetShuffle { token: snapshot.token, enabled: !snapshot.shuffle });
                     }
-                    if cnx_icon_button(ui, Id::new("q_pin"), pin_r, CnxIcon::Pin, 15.0, state.queue_pinned, false, 1.0, "Pin queue").clicked() {
+                    if cnx_icon_button(ui, Id::unique("q_pin"), pin_r, CnxIcon::Pin, 15.0, state.queue_pinned, false, 1.0, "Pin queue").clicked() {
                         state.queue_pinned = !state.queue_pinned;
                     }
                     let clr_resp = ui.allocate_rect(clr_r, Sense::click());
@@ -2645,7 +2576,7 @@ fn show_bookmarks_popover(
         }
     }
 
-    egui::Area::new(Id::new("cnx_bookmarks_pop"))
+    egui::Area::new(Id::unique("cnx_bookmarks_pop"))
         .order(Order::Foreground)
         .fixed_pos(p_rect.min)
         .constrain(false)
@@ -2737,7 +2668,7 @@ fn show_bookmarks_popover(
                         let mut text_right = dr.left() - 6.0;
                         if can_end {
                             let er = Rect::from_center_size(pos2(dr.left() - 28.0, rr.center().y), vec2(46.0, 20.0));
-                            let e_resp = ui.interact(er, Id::new(("bm_e", &bm.id)), Sense::click());
+                            let e_resp = ui.interact(er, Id::unique(("bm_e", &bm.id)), Sense::click());
                             if e_resp.hovered() { ui.ctx().set_cursor_icon(CursorIcon::PointingHand); }
                             ui.painter().rect_filled(er, CornerRadius::same(5), if e_resp.hovered() { ACCENT_BUTTON } else { SURFACE_RAISED });
                             ui.painter().text(er.center(), Align2::CENTER_CENTER, "Set End", font_outfit_regular(10.0), TEXT_PRIMARY);
@@ -2753,7 +2684,7 @@ fn show_bookmarks_popover(
                         ui.painter().text(pos2(rr.left(), rr.center().y), Align2::LEFT_CENTER, stamp_txt, font_mono(11.5), ACCENT);
                         let g = layout_single_line(ui.ctx(), &bm.title, font_outfit_regular(12.0), TEXT_PRIMARY, (text_right - (rr.left() + stamp_w)).max(40.0));
                         ui.painter().galley(pos2(rr.left() + stamp_w, rr.center().y - g.size().y * 0.5), g, TEXT_PRIMARY);
-                        let d_resp = ui.interact(dr, Id::new(("bm_d", &bm.id)), Sense::click());
+                        let d_resp = ui.interact(dr, Id::unique(("bm_d", &bm.id)), Sense::click());
                         draw_cnx_icon(ui.painter(), Rect::from_center_size(dr.center(), vec2(12.0, 12.0)), CnxIcon::Trash, TEXT_SECONDARY, 1.5);
                         if d_resp.clicked() { del_id = Some(bm.id.clone()); }
                         else if r_resp.clicked() { command_sender(PlayerCommand::Seek { token: snapshot.token, seconds: bm.start_secs, exact: true }); }
@@ -2851,65 +2782,21 @@ fn cycle_picture_fit_mode(
     snapshot: &PlayerSnapshot,
     command_sender: &mut dyn FnMut(PlayerCommand),
 ) -> String {
-    const MODES: [(&str, &str); 5] = [
-        ("fit", "Fit"),
-        ("fill", "Fill"),
-        ("100", "100%"),
-        ("150", "150%"),
-        ("stretch", "Stretch"),
-    ];
+    use crate::player_ui::PICTURE_FIT_MODES as MODES;
     let cur = MODES
         .iter()
         .position(|(m, _)| *m == state.picture_fit_mode)
         .unwrap_or(0);
     let next_idx = (cur + 1) % MODES.len();
     let (next_mode, next_lbl) = MODES[next_idx];
-    state.picture_fit_mode = next_mode.to_string();
-    match next_idx {
-        0 => {
-            state.view_panscan = 0.0;
-            state.view_zoom = 0.0;
-            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true });
-        }
-        1 => {
-            state.view_panscan = 1.0;
-            state.view_zoom = 0.0;
-            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true });
-        }
-        2 => {
-            state.view_panscan = 0.0;
-            state.view_zoom = 0.0;
-            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true });
-        }
-        3 => {
-            state.view_panscan = 0.0;
-            state.view_zoom = 0.585;
-            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: true });
-        }
-        _ => {
-            state.view_panscan = 0.0;
-            state.view_zoom = 0.0;
-            command_sender(PlayerCommand::SetKeepAspect { token: snapshot.token, keep: false });
-        }
-    }
-    command_sender(PlayerCommand::SetViewingOptions {
-        token: snapshot.token,
-        aspect: state.view_aspect.clone(),
-        zoom: state.view_zoom,
-        panscan: state.view_panscan,
-        rotate: state.view_rotate,
-        hflip: state.view_hflip,
-        vflip: state.view_vflip,
-        ab_a: state.view_ab_a,
-        ab_b: state.view_ab_b,
-    });
+    state.set_picture_fit(next_mode, snapshot, command_sender);
+    command_sender(state.viewing_options_command(snapshot));
     format!("Picture: {next_lbl}")
 }
 
 fn handle_cnx_segment_skip(
     ui: &mut Ui,
-    win_rect: Rect,
-    layout: &CnxLayout,
+    (win_rect, layout): (Rect, &CnxLayout),
     snapshot: &PlayerSnapshot,
     state: &mut PlayerUiState,
     action: &mut PlayerUiAction,
@@ -2921,7 +2808,14 @@ fn handle_cnx_segment_skip(
     let mut prompt_rendered = false;
     let mut matched_seg: Option<(String, String, f64, bool, bool)> = None;
 
-    if snapshot.state == PlaybackState::Playing && snapshot.duration_secs > 1.0 && !state.is_seeking {
+    // Wait until playback is active, not seeking, and (for network streams) has buffered data
+    // so Skip Intro/Credits never flashes over a black loading frame or old media transition.
+    if snapshot.state == PlaybackState::Playing
+        && snapshot.duration_secs > 1.0
+        && !state.is_seeking
+        && !snapshot.seek_in_progress
+        && crate::player_ui::has_buffered_playback(snapshot)
+    {
         let cur_pos = snapshot.position_secs;
         for bm in &state.bookmarks {
             if state.skipped_segment_ids.contains(&bm.id) || state.dismissed_segment_ids.contains(&bm.id) {
@@ -2954,7 +2848,12 @@ fn handle_cnx_segment_skip(
 
     // The same end-of-episode window used by the cinema player when
     // there is no explicit credits marker.
-    if matched_seg.is_none() && snapshot.state == PlaybackState::Playing && !state.is_seeking
+    // Only show the fallback end-of-episode prompt when playback is ready and buffered.
+    if matched_seg.is_none()
+        && snapshot.state == PlaybackState::Playing
+        && !state.is_seeking
+        && !snapshot.seek_in_progress
+        && crate::player_ui::has_buffered_playback(snapshot)
         && snapshot.queue_index + 1 < snapshot.queue.len()
         && !state.bookmarks.iter().any(|b| matches!(b.category.to_ascii_lowercase().as_str(), "outro" | "credits"))
         && !state.no_outro
@@ -3014,89 +2913,78 @@ fn handle_cnx_segment_skip(
             let mut watch = false;
             let mut skip = false;
             if next {
-                // Netflix-style Next Episode end screen: dimmed backdrop around a
-                // small top-left live-video PiP cutout, next episode info, circular
-                // 5-second countdown button, Watch Credits pill, and 0-5 star rating.
+                // Full-bleed Next Episode poster backdrop, top-left live credits PiP with no
+                // Watch Credits badge, animated 5-level rating pill anchored at the PiP's
+                // bottom-right corner edge (2 left, Handshake center, 2 right), zero text below,
+                // and bottom-right Watch Credits (normal) + Next Episode (solid white with red bar).
                 let next_ep = state.series_data.as_ref().and_then(|s| s.next_episode.as_ref());
-                let cur_season = state.series_data.as_ref().map(|s| s.current_season).unwrap_or(1);
-                let next_title = next_ep
-                    .map(|e| format!("S{:02}E{:02} · {}", cur_season, e.number, e.title))
+                let rating_str_key = state
+                    .bookmark_fingerprint
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
                     .or_else(|| {
                         snapshot
-                            .queue
-                            .get(snapshot.queue_index + 1)
-                            .map(|q| q.title.clone())
-                            .filter(|s| !s.trim().is_empty())
+                            .path
+                            .as_ref()
+                            .map(|p| p.to_string_lossy().into_owned())
                     })
-                    .unwrap_or_else(|| "Next Episode".to_owned());
-                let next_desc = next_ep
-                    .map(|e| e.description.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("Playing next automatically when the countdown ends.")
-                    .to_owned();
-                let rating_key = Id::new("cnx_episode_rating").with(
-                    snapshot
-                        .path
-                        .as_ref()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                );
-                let mut rating = ui
-                    .ctx()
-                    .data(|d| d.get_temp::<u8>(rating_key))
-                    .unwrap_or(0);
+                    .unwrap_or_default();
+                let rating_key = Id::unique("cnx_episode_reaction").with(&rating_str_key);
+                let current_rating = state
+                    .episode_ratings
+                    .get(&rating_str_key)
+                    .and_then(|s| crate::skins::cinema::next_ep::EpisodeReaction::from_str(s));
                 let pip_w = (win_rect.width() * 0.24).clamp(180., 340.);
                 let pip_h = pip_w * 9. / 16.;
                 let pip_rect = Rect::from_min_size(
                     win_rect.min + vec2(32. * scale, 28. * scale),
                     vec2(pip_w, pip_h),
                 );
-                // Dim around the PiP cutout so the live credits keep playing visibly in the corner.
+                // Paint full-bleed Next Episode poster around the PiP cutout when available.
+                let poster_tex = next_ep
+                    .and_then(|ep| state.episode_thumbnails.get(&ep.id).copied())
+                    .and_then(|tex_id| {
+                        let tm = ui.ctx().tex_manager();
+                        let guard = tm.read();
+                        let meta = guard.meta(tex_id)?;
+                        Some((tex_id, vec2(meta.size[0] as f32, meta.size[1] as f32)))
+                    });
                 let dim = Color32::from_black_alpha(206);
                 let bg = ui.ctx().layer_painter(egui::LayerId::new(
                     Order::Middle,
-                    Id::new("cnx_next_ep_backdrop"),
+                    Id::unique("cnx_next_ep_backdrop"),
                 ));
-                // Top strip above PiP
-                bg.rect_filled(
-                    Rect::from_min_max(win_rect.min, pos2(win_rect.right(), pip_rect.top())),
-                    0,
-                    dim,
-                );
-                // Left strip beside PiP
-                bg.rect_filled(
-                    Rect::from_min_max(
-                        pos2(win_rect.left(), pip_rect.top()),
-                        pos2(pip_rect.left(), pip_rect.bottom()),
-                    ),
-                    0,
-                    dim,
-                );
-                // Right region beside PiP
-                bg.rect_filled(
-                    Rect::from_min_max(
-                        pos2(pip_rect.right(), pip_rect.top()),
-                        pos2(win_rect.right(), pip_rect.bottom()),
-                    ),
-                    0,
-                    dim,
-                );
-                // Bottom region below PiP
-                bg.rect_filled(
-                    Rect::from_min_max(
-                        pos2(win_rect.left(), pip_rect.bottom()),
-                        win_rect.max,
-                    ),
-                    0,
-                    dim,
-                );
+                if let Some((tex_id, tex_size)) = poster_tex {
+                    let uv = crate::skins::cinema::next_ep::cover_uv(win_rect, tex_size);
+                    // Draw poster in the 4 strips surrounding the live credits PiP cutout so credits stay visible inside pip_rect.
+                    let draw_strip = |strip: Rect| {
+                        if strip.width() <= 0.0 || strip.height() <= 0.0 {
+                            return;
+                        }
+                        let u0 = uv.left() + (strip.left() - win_rect.left()) / win_rect.width() * uv.width();
+                        let u1 = uv.left() + (strip.right() - win_rect.left()) / win_rect.width() * uv.width();
+                        let v0 = uv.top() + (strip.top() - win_rect.top()) / win_rect.height() * uv.height();
+                        let v1 = uv.top() + (strip.bottom() - win_rect.top()) / win_rect.height() * uv.height();
+                        bg.image(tex_id, strip, Rect::from_min_max(pos2(u0, v0), pos2(u1, v1)), Color32::WHITE);
+                    };
+                    draw_strip(Rect::from_min_max(win_rect.min, pos2(win_rect.right(), pip_rect.top())));
+                    draw_strip(Rect::from_min_max(pos2(win_rect.left(), pip_rect.top()), pos2(pip_rect.left(), pip_rect.bottom())));
+                    draw_strip(Rect::from_min_max(pos2(pip_rect.right(), pip_rect.top()), pos2(win_rect.right(), pip_rect.bottom())));
+                    draw_strip(Rect::from_min_max(pos2(win_rect.left(), pip_rect.bottom()), win_rect.max));
+                } else {
+                    bg.rect_filled(Rect::from_min_max(win_rect.min, pos2(win_rect.right(), pip_rect.top())), 0, dim);
+                    bg.rect_filled(Rect::from_min_max(pos2(win_rect.left(), pip_rect.top()), pos2(pip_rect.left(), pip_rect.bottom())), 0, dim);
+                    bg.rect_filled(Rect::from_min_max(pos2(pip_rect.right(), pip_rect.top()), pos2(win_rect.right(), pip_rect.bottom())), 0, dim);
+                    bg.rect_filled(Rect::from_min_max(pos2(win_rect.left(), pip_rect.bottom()), win_rect.max), 0, dim);
+                }
                 bg.rect_stroke(
                     pip_rect,
                     8.0,
                     Stroke::new(1.5, Color32::from_white_alpha(70)),
                     egui::StrokeKind::Outside,
                 );
-                egui::Area::new(Id::new("cnx_next_ep_pip"))
+                egui::Area::new(Id::unique("cnx_next_ep_pip"))
                     .order(Order::Foreground)
                     .fixed_pos(pip_rect.min)
                     .movable(false)
@@ -3105,167 +2993,54 @@ fn handle_cnx_segment_skip(
                         let resp = ui.allocate_rect(pip_rect, Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text("Click to return to credits");
-                        let pill = Rect::from_min_size(
-                            pip_rect.right_bottom() - vec2(114., 32.),
-                            vec2(104., 24.),
-                        );
-                        ui.painter().rect_filled(pill, 12.0, Color32::from_black_alpha(175));
-                        ui.painter().text(
-                            pill.center(),
-                            Align2::CENTER_CENTER,
-                            "Watch Credits",
-                            FontId::proportional(11.5),
-                            Color32::WHITE,
-                        );
                         if resp.clicked() {
                             watch = true;
                         }
                     });
 
-                let panel_pos = pos2(pip_rect.left(), (pip_rect.bottom() + 26. * scale).min(win_rect.bottom() - 210.));
-                let panel_w = (win_rect.width() - 64. * scale).clamp(320., 560.);
-                egui::Area::new(Id::new("cnx_segment_actions"))
+                let (_rating_interacted, rating_changed) = crate::skins::cinema::next_ep::render_pip_rating_control(
+                    ui.ctx(),
+                    pip_rect,
+                    rating_key,
+                    current_rating,
+                    scale,
+                    1.0,
+                );
+                if let Some(new_rating) = rating_changed {
+                    if !rating_str_key.is_empty() {
+                        let encoded = new_rating.map(|r| r.as_str().to_owned());
+                        if let Some(ref val) = encoded {
+                            state.episode_ratings.insert(rating_str_key.clone(), val.clone());
+                        } else {
+                            state.episode_ratings.remove(&rating_str_key);
+                        }
+                        action.episode_rating_update = Some((rating_str_key, encoded));
+                    }
+                }
+
+                let _ = secs_left;
+                let secondary = primary.translate(vec2(-214. * scale, 0.));
+                egui::Area::new(Id::unique("cnx_segment_actions"))
                     .order(Order::Foreground)
-                    .fixed_pos(panel_pos)
+                    .fixed_pos(secondary.min)
                     .movable(false)
                     .constrain(false)
                     .show(ui.ctx(), |ui| {
-                        ui.set_width(panel_w);
-                        ui.spacing_mut().item_spacing = vec2(10., 10.);
-                        ui.label(
-                            RichText::new("NEXT EPISODE")
-                                .size(11.5 * scale)
-                                .strong()
-                                .color(theme_accent),
+                        let (wc, ne) = crate::skins::cinema::next_ep::render_next_ep_action_buttons(
+                            ui,
+                            primary,
+                            secondary,
+                            &caption,
+                            remaining,
+                            22. * scale,
+                            &tk,
+                            1.0,
                         );
-                        ui.label(
-                            RichText::new(&next_title)
-                                .size(26. * scale)
-                                .strong()
-                                .color(Color32::WHITE),
-                        );
-                        ui.label(
-                            RichText::new(&next_desc)
-                                .size(13.5 * scale)
-                                .color(Color32::from_gray(195)),
-                        );
-                        ui.add_space(6. * scale);
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 12. * scale;
-                            let btn_size = vec2(204., 48.) * scale;
-                            let (btn_rect, btn_resp) =
-                                ui.allocate_exact_size(btn_size, Sense::click());
-                            let btn_resp = btn_resp.on_hover_cursor(CursorIcon::PointingHand);
-                            let p = ui.painter();
-                            p.rect_filled(
-                                btn_rect,
-                                8.0,
-                                if btn_resp.hovered() {
-                                    Color32::from_rgb(235, 235, 235)
-                                } else {
-                                    Color32::WHITE
-                                },
-                            );
-                            // Circular countdown animation ring
-                            let ring_center = btn_rect.left_center() + vec2(26. * scale, 0.);
-                            let ring_r = 13. * scale;
-                            p.circle_stroke(
-                                ring_center,
-                                ring_r,
-                                Stroke::new(2.5, Color32::from_gray(205)),
-                            );
-                            let segs = 32usize;
-                            let active_segs = ((segs as f32) * remaining).round() as usize;
-                            if active_segs > 1 {
-                                let pts: Vec<egui::Pos2> = (0..=active_segs)
-                                    .map(|i| {
-                                        let a = -std::f32::consts::FRAC_PI_2
-                                            + (i as f32 / segs as f32) * std::f32::consts::TAU;
-                                        ring_center + vec2(a.cos(), a.sin()) * ring_r
-                                    })
-                                    .collect();
-                                p.add(egui::Shape::line(pts, Stroke::new(3.0, theme_accent)));
-                            }
-                            p.text(
-                                ring_center,
-                                Align2::CENTER_CENTER,
-                                format!("{secs_left}"),
-                                FontId::proportional(11.5 * scale),
-                                Color32::BLACK,
-                            );
-                            p.text(
-                                btn_rect.center() + vec2(14. * scale, 0.),
-                                Align2::CENTER_CENTER,
-                                &caption,
-                                FontId::proportional(16. * scale),
-                                Color32::BLACK,
-                            );
-                            if btn_resp.clicked() {
-                                skip = true;
-                            }
-
-                            let wc_size = vec2(148., 48.) * scale;
-                            let wc = ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Watch Credits")
-                                            .size(14.5 * scale)
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(Color32::from_white_alpha(28))
-                                    .stroke(Stroke::new(1.0, Color32::from_white_alpha(70)))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .min_size(wc_size),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand);
-                            if wc.clicked() {
-                                watch = true;
-                            }
-                        });
-                        ui.add_space(6. * scale);
-                        // 0-5 star rating icons
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6. * scale;
-                            ui.label(
-                                RichText::new("Rate this episode")
-                                    .size(12.5 * scale)
-                                    .color(Color32::from_gray(175)),
-                            );
-                            for star in 1..=5u8 {
-                                let filled = star <= rating;
-                                let glyph = if filled { "★" } else { "☆" };
-                                let color = if filled {
-                                    Color32::from_rgb(255, 204, 51)
-                                } else {
-                                    Color32::from_gray(140)
-                                };
-                                let r = ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(glyph).size(19. * scale).color(color),
-                                        )
-                                        .fill(Color32::TRANSPARENT)
-                                        .stroke(Stroke::NONE)
-                                        .min_size(vec2(24., 24.) * scale),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(format!("Rate {star}/5"));
-                                if r.clicked() {
-                                    rating = if rating == star { 0 } else { star };
-                                    ui.ctx().data_mut(|d| d.insert_temp(rating_key, rating));
-                                }
-                            }
-                            if rating > 0 {
-                                ui.label(
-                                    RichText::new(format!("{rating}/5"))
-                                        .size(11.5 * scale)
-                                        .color(Color32::from_gray(175)),
-                                );
-                            }
-                        });
+                        watch |= wc;
+                        skip |= ne;
                     });
             } else {
-                egui::Area::new(Id::new("cnx_segment_actions"))
+                egui::Area::new(Id::unique("cnx_segment_actions"))
                     .order(Order::Foreground)
                     .fixed_pos(if is_credits { primary.min - vec2(214. * scale, 0.) } else { primary.min })
                     .movable(false)
@@ -3274,10 +3049,10 @@ fn handle_cnx_segment_skip(
                         ui.set_min_size(vec2(if is_credits { 416. } else { 202. }, 56.) * scale);
                         if is_credits {
                             let secondary = primary.translate(vec2(-214. * scale, 0.));
-                            watch = segment_button(ui, secondary, Id::new("cnx_watch_credits"),
+                            watch = segment_button(ui, secondary, Id::unique("cnx_watch_credits"),
                                 "Watch Credits", 22. * scale, &tk).clicked();
                         }
-                        skip = segment_button(ui, primary, Id::new("cnx_skip_segment"),
+                        skip = segment_button(ui, primary, Id::unique("cnx_skip_segment"),
                             &caption, 22. * scale, &tk).clicked();
                         let bar = Rect::from_min_size(primary.left_bottom() - vec2(0., 3.),
                             vec2(primary.width() * remaining, 3.));
@@ -3285,10 +3060,10 @@ fn handle_cnx_segment_skip(
                     });
             }
             if watch {
-                state.dismissed_segment_ids.insert(seg_id.clone());
+                state.dismissed_segment_ids.insert(seg_id);
                 state.active_skip_prompt_started = None;
             } else if skip {
-                state.skipped_segment_ids.insert(seg_id.clone());
+                state.skipped_segment_ids.insert(seg_id);
                 state.active_skip_prompt_started = None;
                 action.skips_delta = action.skips_delta.saturating_add(1);
                 if next {
@@ -3310,7 +3085,7 @@ fn handle_cnx_segment_skip(
         if let Some((msg, _)) = state.osd_message.as_ref().or(state.skip_toast.as_ref()) {
             ui.ctx().request_repaint_after(Duration::from_millis(80));
             let offset = 56.0_f32.min(win_rect.height() - 40.0).max(0.0);
-            egui::Area::new(Id::new("cnx_player_notice"))
+            egui::Area::new(Id::unique("cnx_player_notice"))
                 .order(Order::Foreground)
                 .anchor(Align2::CENTER_TOP, vec2(0.0, offset))
                 .interactable(false)
@@ -3325,7 +3100,7 @@ fn show_licences_dialog(ui: &mut Ui, win_rect: Rect, state: &mut PlayerUiState) 
     let dh = 640.0_f32.min(win_rect.height() - 48.0);
     let d_rect = Rect::from_center_size(win_rect.center(), vec2(dw, dh));
 
-    egui::Area::new(Id::new("cnx_licences_dlg"))
+    egui::Area::new(Id::unique("cnx_licences_dlg"))
         .order(Order::Tooltip)
         .fixed_pos(d_rect.min)
         .constrain(false)
@@ -3376,6 +3151,30 @@ fn show_licences_dialog(ui: &mut Ui, win_rect: Rect, state: &mut PlayerUiState) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picture_fit_cycle_resets_zoom_and_panscan_and_dispatches_both_commands() {
+        let snapshot = PlayerSnapshot::default();
+        let mut state = PlayerUiState {
+            picture_fit_mode: "fit".into(),
+            ..Default::default()
+        };
+        for (mode, zoom, panscan, keep) in [
+            ("fill", 0.0, 1.0, true),
+            ("100", 0.0, 0.0, true),
+            ("150", 0.585, 0.0, true),
+            ("stretch", 0.0, 0.0, false),
+            ("fit", 0.0, 0.0, true),
+        ] {
+            let mut commands = Vec::new();
+            cycle_picture_fit_mode(&mut state, &snapshot, &mut |cmd| commands.push(cmd));
+            assert_eq!(state.picture_fit_mode, mode);
+            assert!(matches!(commands.as_slice(), [
+                PlayerCommand::SetKeepAspect { keep: k, .. },
+                PlayerCommand::SetViewingOptions { zoom: z, panscan: p, .. }
+            ] if (*k, *z, *p) == (keep, zoom, panscan)));
+        }
+    }
 
     #[test]
     fn compute_layout_has_no_overlaps_and_stays_inside_window() {
@@ -3449,7 +3248,7 @@ mod tests {
             out.textures_delta.clear();
         }
         assert_eq!(state.panel, Some(PlayerPanel::Viewing));
-        assert!(ctx.memory(|m| m.area_rect(Id::new("cnx_viewing_panel")).is_some()));
+        assert!(ctx.memory(|m| m.area_rect(Id::unique("cnx_viewing_panel")).is_some()));
     }
 
     #[test]
@@ -3864,6 +3663,8 @@ mod tests {
             state: PlaybackState::Playing,
             position_secs: 58.0,
             duration_secs: 1500.0,
+            // Seed a buffered RAM range covering the intro window so network readiness passes.
+            ram_ranges: if zip { vec![(50.0, 90.0)] } else { Vec::new() },
             ..Default::default()
         };
         let mut ui_state = PlayerUiState {
@@ -3931,6 +3732,54 @@ mod tests {
             ui_state.zip_auto_skip(&at_skip, &mut |cmd| commands.push(cmd));
             assert!(matches!(commands.as_slice(), [PlayerCommand::Skip { seconds: 145., .. }]));
         }
+    }
+
+    #[test]
+    fn zip_skip_waits_for_downloaded_buffer() {
+        // Verify that a newly opened network stream with no buffered ranges neither shows
+        // the skip prompt nor fires an auto-skip seek at startup.
+        let ctx = egui::Context::default();
+        let tokens = crate::shell_tokens::ShellTokens::default();
+        let unbuffered = PlayerSnapshot {
+            token: 42,
+            path: Some("http://127.0.0.1:8000/valor-zip/new/ep.mkv".into()),
+            state: PlaybackState::Playing,
+            position_secs: 4.0,
+            duration_secs: 1800.0,
+            ..Default::default()
+        };
+        let mut ui_state = PlayerUiState {
+            auto_skip_intro: true,
+            bookmarks: vec![valor_core::models::Bookmark {
+                id: "intro-zero-buf".to_string(),
+                fingerprint: "fp".to_string(),
+                title: "Intro".to_string(),
+                start_secs: 0.0,
+                end_secs: Some(90.0),
+                category: "intro".to_string(),
+                created_at: chrono::Utc::now(),
+            }],
+            ..Default::default()
+        };
+        let mut commands = Vec::new();
+        ui_state.zip_auto_skip(&unbuffered, &mut |cmd| commands.push(cmd));
+        assert!(commands.is_empty(), "must not auto-skip before buffer exists");
+        assert!(ui_state.skipped_segment_ids.is_empty(), "intro must stay armed until buffered");
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0))),
+            ..Default::default()
+        };
+        ctx.begin_pass(raw);
+        egui::Area::new(Id::unique("test_unbuffered_skip"))
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(&ctx, |ui| {
+                ui.set_min_size(vec2(1280.0, 720.0));
+                ui.set_max_size(vec2(1280.0, 720.0));
+                let _ = show_cnx_player(ui, &unbuffered, &tokens, None, &mut ui_state, None, &mut |_| {});
+            });
+        let mut out = ctx.end_pass();
+        out.textures_delta.clear();
+        assert!(ui_state.active_skip_prompt_started.is_none(), "skip prompt must wait for buffer");
     }
 
     #[test]

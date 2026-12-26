@@ -208,17 +208,17 @@ Passing paths opens them directly (forwarding to any already-running instance). 
 
 ## 🧱 Architecture
 
-Valor is a Cargo workspace of eight crates:
+The Cargo workspace contains seven crates used by the desktop application and one standalone skin model crate.
 
 | Crate | Responsibility |
 |---|---|
 | `valor-app` | Binary entry point, single-instance IPC, Network Stream &amp; Source Picker, TMDB rematching, Valor Share server, Music, tray/power integration. |
-| `valor-ui` | egui interface: Home/Library/History/Servers/Settings pages, Netflix theme tokens, Cinema player skin, Stream Stats (`?`), Mini-player chrome. |
+| `valor-ui` | egui interface: Home/Library/History/Servers/Settings pages, JSON skin loading, theme tokens, player skin registry, Stream Stats (`?`), Mini-player chrome. |
 | `valor-player` | `libmpv` playback engine, OpenGL render target, rolling HTTP disk cache, seekable remote ZIP proxy (`remote_zip.rs`), speed probing, queue. |
 | `valor-library` | Incremental folder scanner, filename parser, file watcher, thumbnails, web-export importer. |
 | `valor-core` | SQLite database (WAL + FTS5), History JSON backup, BLAKE3 fingerprinting, models, settings (`config.toml`). |
 | `valor-cast` | LAN discovery (DLNA/Chromecast/Roku/AirPlay), probing, Direct Play/Remux/HLS transcode planning, embedded `librqbit` torrent engine and loopback range server. |
-| `valor-skins` | Skin token model, JSON bundle loading, sanitisation. |
+| `valor-skins` | Standalone skin manifest and token types with CSS and SVG sanitizers. The desktop app loads skins through `valor-ui`. |
 | `valor-walkthrough` | First-run guided walkthrough helpers. |
 
 **Data locations** (per-user via `directories`):

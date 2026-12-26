@@ -120,11 +120,11 @@ pub fn install_palette(ctx: &Context, t: &crate::shell_tokens::ShellTokens) {
         heat_2: t.accent.gamma_multiply(0.60),
         heat_glow: t.accent_hover.gamma_multiply(0.55),
     };
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("valor_uikit_palette"), pal));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("valor_uikit_palette"), pal));
 }
 
 pub fn palette(ctx: &Context) -> UiKitPalette {
-    ctx.data(|d| d.get_temp::<UiKitPalette>(egui::Id::new("valor_uikit_palette")))
+    ctx.data(|d| d.get_temp::<UiKitPalette>(egui::Id::unique("valor_uikit_palette")))
         .unwrap_or_default()
 }
 
@@ -255,7 +255,7 @@ impl<'a> Pill<'a> {
             ui.ctx(),
             self.prefix,
             font_reg,
-            if self.value.is_some() { tokens::TEXT_2 } else { tokens::TEXT_2 },
+            tokens::TEXT_2,
             (rect.width() - pad_x * 2.0).max(1.0),
         );
         let mut x = rect.min.x + pad_x;

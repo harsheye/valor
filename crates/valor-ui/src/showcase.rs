@@ -32,11 +32,11 @@ pub fn ambient(ui: &Ui, tex: Option<&TextureHandle>, home: bool) {
     let palette = tex
         .and_then(|t| {
             ui.ctx()
-                .data(|d| d.get_temp::<crate::texture_cache::AmbientPalette>(Id::new(("ambient", t.id()))))
+                .data(|d| d.get_temp::<crate::texture_cache::AmbientPalette>(Id::unique(("ambient", t.id()))))
         });
     let Some((slot, r)) = ui
         .ctx()
-        .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(Id::new("showcase_bg")))
+        .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(Id::unique("showcase_bg")))
     else {
         return;
     };
@@ -83,10 +83,7 @@ pub fn feature(
     ui: &mut Ui,
     state: &mut ShellState,
     cache: &mut LruTextureCache,
-    item: &MediaItem,
-    key: Option<&str>,
-    title: &str,
-    start: f64,
+    Entry(item, key, title, start, _): Entry<'_>,
     home: bool,
     preview: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
 ) -> bool {
@@ -107,7 +104,7 @@ pub fn feature(
         Rect::from_min_size(r.min, vec2((h / 1.5).min(w * 0.34), h))
     };
     let response = ui
-        .interact(cover, ui.id().with("feature-play"), Sense::click())
+        .interact(cover, ui.scope_id().with("feature-play"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
     ui.painter()
         .rect_filled(cover, 22, Color32::from_rgb(24, 24, 24));
@@ -240,7 +237,7 @@ pub fn feature(
         crate::icons::paint_asset(ui.painter(),hit.shrink(9.),icon,Color32::WHITE);
         if button.clicked() {
             preview_control_clicked=true;
-            state.hero_preview_muted=!state.hero_preview_muted;
+            state.hero_preview_muted = !state.hero_preview_muted;
         }
     }
     let play = !preview_control_clicked && (response.clicked() || play_clicked);
@@ -285,7 +282,7 @@ pub fn lane_range(
             );
             if ui.rect_contains_pointer(rect) {
                 ui.ctx()
-                    .data_mut(|d| d.insert_temp(Id::new("nf_arrow"), true));
+                    .data_mut(|d| d.insert_temp(Id::unique("nf_arrow"), true));
                 if ui.input(|i| i.pointer.primary_clicked()) {
                     start = if right {
                         (start + cols).min(max)
@@ -308,6 +305,12 @@ pub struct Entry<'a>(
     pub f64,
     pub f64,
 );
+impl<'a> Entry<'a> {
+    pub fn new(item: &'a MediaItem, key: Option<&'a str>, title: &'a str, start: f64) -> Self {
+        Self(item, key, title, start, item.duration)
+    }
+}
+
 fn arrival<'a>(state: &'a ShellState, item: &'a MediaItem, key: Option<&str>) -> Option<&'a MediaItem> {
     if state.discovered_media.is_empty() { return None; }
     let episodes = key.and_then(|k| state.library_cache.series_index.get(k))
@@ -349,7 +352,7 @@ pub fn lane(
     let cols = (((ui.available_width() + 16.) / stride).floor() as usize).max(1);
     let w = ((ui.available_width() + 16.) / cols as f32 - 16.).min(380.);
     let h = w * 0.5625;
-    let id = ui.id().with(("lane", name));
+    let id = ui.scope_id().with(("lane", name));
     let range = lane_range(ui, id, entries.len(), cols, h);
     let (_, row) = ui.allocate_space(vec2(ui.available_width(), h + 18.));
     for (col, index) in range.enumerate() {
@@ -364,10 +367,10 @@ pub fn lane(
                 &resp, &m.file_path, &m.fingerprint, &mut state.selected_media_info, action,
             );
         }
-        let clicked = resume(ui, state, cache, m, key, title, r, &resp, start, dur, action);
+        let clicked = resume(ui, state, cache, Entry(m, key, title, start, dur), r, &resp, action);
         if clicked && !ui
             .ctx()
-            .data(|d| d.get_temp::<bool>(Id::new("nf_arrow")).unwrap_or(false))
+            .data(|d| d.get_temp::<bool>(Id::unique("nf_arrow")).unwrap_or(false))
         {
             if key.is_some() && !m.is_missing && crate::view_models::needs_episode_mapping(m) {
                 *action = crate::shell::ShellAction::MapEpisode(m.fingerprint.clone());
@@ -393,22 +396,18 @@ pub fn resume(
     ui: &mut Ui,
     state: &ShellState,
     cache: &mut LruTextureCache,
-    item: &MediaItem,
-    key: Option<&str>,
-    title: &str,
+    Entry(item, key, title, start, duration): Entry<'_>,
     r: Rect,
     response: &Response,
-    start: f64,
-    duration: f64,
     action: &mut crate::shell::ShellAction,
 ) -> bool {
     if !ui.is_rect_visible(r) { return false; }
     if !item.is_missing && (key.is_none() || !crate::view_models::needs_episode_mapping(item)) && candidate(ui, response) {
         let mut current = item.clone();
         current.duration = duration;
-        tile(ui, state, &current, key, title, r, response, start);
+        tile(ui, state, Entry::new(&current, key, title, start), r, response);
         // The preview owns the artwork, badge, clicks and progress until it closes.
-        if ui.ctx().data(|d| d.get_temp::<Tile>(Id::new("nf_active"))
+        if ui.ctx().data(|d| d.get_temp::<Tile>(Id::unique("nf_active"))
             .is_some_and(|active| active.id == response.id)) {
             return false;
         }
@@ -514,19 +513,16 @@ pub fn candidate(ui: &Ui, response: &Response) -> bool {
     response.hovered()
         || ui.rect_contains_pointer(response.rect)
         || ui.ctx().data(|d| {
-            d.get_temp::<Tile>(Id::new("nf_active"))
+            d.get_temp::<Tile>(Id::unique("nf_active"))
                 .is_some_and(|v| v.id == response.id)
         })
 }
 pub fn tile(
     ui: &Ui,
     state: &ShellState,
-    item: &MediaItem,
-    key: Option<&str>,
-    title: &str,
+    Entry(item, key, title, start, _): Entry<'_>,
     r: Rect,
     response: &Response,
-    start: f64,
 ) {
     if !state.settings.skin_id.eq_ignore_ascii_case("netflix")
         || !ui.is_rect_visible(r)
@@ -541,7 +537,7 @@ pub fn tile(
     let hovered = response.hovered() || ui.rect_contains_pointer(r);
     let clip = key.is_none() && crate::video_grid::local_clip(item, state);
     ui.ctx().data_mut(|d| {
-        let active = Id::new("nf_active");
+        let active = Id::unique("nf_active");
         if hovered || d.get_temp::<Tile>(active).is_some_and(|v| v.id == id) {
             let tile = Tile {
                 id,
@@ -554,7 +550,7 @@ pub fn tile(
                 clip_rows: clip.then(|| clip_rows(item, state)),
             };
             if hovered {
-                d.insert_temp(Id::new("nf_target"), tile.clone());
+                d.insert_temp(Id::unique("nf_target"), tile.clone());
             }
             if d.get_temp::<Tile>(active).is_some_and(|v| v.id == id) {
                 d.insert_temp(active, tile);
@@ -601,9 +597,9 @@ fn expanded(tile: &Tile, screen: Rect) -> Rect {
 
 pub fn dismiss_preview(ctx: &Context) {
     ctx.data_mut(|d| {
-        d.remove::<Tile>(Id::new("nf_active"));
-        d.remove::<Tile>(Id::new("nf_target"));
-        d.remove::<(Id, f64)>(Id::new("nf_hover_dwell"));
+        d.remove::<Tile>(Id::unique("nf_active"));
+        d.remove::<Tile>(Id::unique("nf_target"));
+        d.remove::<(Id, f64)>(Id::unique("nf_hover_dwell"));
     });
 }
 
@@ -613,16 +609,16 @@ pub fn previews(
     cache: &mut LruTextureCache,
     action: &mut crate::shell::ShellAction,
 ) {
-    let active = Id::new("nf_active");
+    let active = Id::unique("nf_active");
     let (previous, target) = ui.ctx().data_mut(|d| {
-        let key = Id::new("nf_target");
+        let key = Id::unique("nf_target");
         let target = d.get_temp::<Tile>(key);
         d.remove::<Tile>(key);
         (d.get_temp::<Tile>(active), target)
     });
     let arrow = ui
         .ctx()
-        .data_mut(|d| d.remove_temp::<bool>(Id::new("nf_arrow")).unwrap_or(false));
+        .data_mut(|d| d.remove_temp::<bool>(Id::unique("nf_arrow")).unwrap_or(false));
     if arrow {
         *action = crate::shell::ShellAction::None;
     }
@@ -635,7 +631,7 @@ pub fn previews(
         dismiss_preview(ui.ctx());
         return;
     }
-    let dwell_id = Id::new("nf_hover_dwell");
+    let dwell_id = Id::unique("nf_hover_dwell");
     let now = ui.input(|i| i.time);
     let ready = if let Some(next) = target.as_ref() {
         let since = ui.ctx().data_mut(|d| {
@@ -822,7 +818,7 @@ pub fn previews(
         let saved = state.favourites.contains(&item.fingerprint);
         let icon = match n {
             0 => "play",
-            1 if state.playlists.iter().any(|pl| pl.item_ids.iter().any(|v| v == &item.file_path || v == &item.fingerprint)) => "check",
+            1 if state.playlists.iter().any(|pl| pl.item_ids.iter().any(|v| v == &item.id || v == &item.file_path || v == &item.fingerprint)) => "check",
             1 if b.hovered() => "folder-plus",
             1 => "plus",
             3 if state.active_queue_paths.iter().any(|v| v == std::path::Path::new(&item.file_path)) => "check",
@@ -885,10 +881,10 @@ pub fn previews(
             };
             state.library_tab_user_picked = true;
             ui.ctx().data_mut(|d| {
-                d.insert_temp(Id::new("valor_this_pc_main_view"), false);
+                d.insert_temp(Id::unique("valor_this_pc_main_view"), false);
                 d.remove::<Tile>(active);
                 if movie {
-                    d.insert_temp(Id::new("library_movie"), item.fingerprint.clone());
+                    d.insert_temp(Id::unique("library_movie"), item.fingerprint.clone());
                 }
             });
             *action = crate::shell::ShellAction::None;
@@ -965,7 +961,7 @@ pub fn previews(
 
 pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, background: bool) {
     let ctx = ui.ctx();
-    let id = Id::new("netflix_window");
+    let id = Id::unique("netflix_window");
     let (now, pointer, full) = ctx.input(|i| {
         (
             i.time,

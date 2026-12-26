@@ -44,13 +44,13 @@ impl PlayerSkin for VlcSkin {
 
     fn mount(&self, ctx: &egui::Context) {
         ctx.data_mut(|d| {
-            d.insert_temp(Id::new("vlc_skin_state"), VlcState::default());
+            d.insert_temp(Id::unique("vlc_skin_state"), VlcState::default());
         });
     }
 
     fn unmount(&self, ctx: &egui::Context) {
         ctx.data_mut(|d| {
-            d.remove::<VlcState>(Id::new("vlc_skin_state"));
+            d.remove::<VlcState>(Id::unique("vlc_skin_state"));
         });
         ctx.set_cursor_icon(CursorIcon::Default);
     }
@@ -60,20 +60,7 @@ impl PlayerSkin for VlcSkin {
     }
 }
 
-fn fmt_time(secs: f64) -> String {
-    if !secs.is_finite() || secs < 0.0 {
-        return "0:00".to_string();
-    }
-    let total = secs as u64;
-    let h = total / 3600;
-    let m = (total % 3600) / 60;
-    let s = total % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
-}
+use super::fmt_time;
 
 fn vlc_button(
     ui: &mut Ui,
@@ -116,7 +103,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     let tk = VlcTokens::for_viewport(win_rect, controller.tokens().accent);
 
     let mut state = ctx
-        .data(|d| d.get_temp::<VlcState>(Id::new("vlc_skin_state")))
+        .data(|d| d.get_temp::<VlcState>(Id::unique("vlc_skin_state")))
         .unwrap_or_default();
 
     let mut opened = false;
@@ -342,7 +329,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     if can_seek && seek_resp.hovered() || state.is_dragging_seek {
         ui.painter().circle_filled(Pos2::new(fill_x, track.center().y), tk.handle_r, tk.accent);
         if let Some(preview) = state.seek_preview {
-            let tip = format!("{}", fmt_time(preview));
+            let tip = fmt_time(preview);
             let g = ui.painter().layout_no_wrap(tip, FontId::proportional(tk.px(11.0)), tk.text_primary);
             let tr = Rect::from_center_size(
                 Pos2::new(fill_x.clamp(track.left() + tk.px(20.0), track.right() - tk.px(20.0)), track.top() - tk.px(16.0)),
@@ -369,39 +356,39 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         // ---- Left transport group: playlist, prev, play, next, stop,
         //      back10, fwd10 (VLC's classic order).
         let mut x = bar_rect.left() + pad;
-        let mut slot = |x: &mut f32| -> Rect {
+        let slot = |x: &mut f32| -> Rect {
             let r = Rect::from_center_size(Pos2::new(*x + btn * 0.5, row_cy), Vec2::splat(btn));
             *x += btn + gap;
             r
         };
 
         let playlist_r = slot(&mut x);
-        if vlc_button(ui, playlist_r, Id::new("vlc_playlist"), VlcIcon::Playlist, &tk, state.playlist_open, "Playlist").clicked() {
+        if vlc_button(ui, playlist_r, Id::unique("vlc_playlist"), VlcIcon::Playlist, &tk, state.playlist_open, "Playlist").clicked() {
             state.playlist_open = !state.playlist_open;
         }
         let prev_r = slot(&mut x);
-        if vlc_button(ui, prev_r, Id::new("vlc_prev"), VlcIcon::Prev, &tk, false, "Previous").clicked() {
+        if vlc_button(ui, prev_r, Id::unique("vlc_prev"), VlcIcon::Prev, &tk, false, "Previous").clicked() {
             controller.prev();
         }
         let play_r = slot(&mut x);
         let play_icon = if controller.playing { VlcIcon::Pause } else { VlcIcon::Play };
-        if vlc_button(ui, play_r, Id::new("vlc_play"), play_icon, &tk, false, "Play / Pause").clicked() {
+        if vlc_button(ui, play_r, Id::unique("vlc_play"), play_icon, &tk, false, "Play / Pause").clicked() {
             controller.toggle();
         }
         let next_r = slot(&mut x);
-        if vlc_button(ui, next_r, Id::new("vlc_next"), VlcIcon::Next, &tk, false, "Next").clicked() {
+        if vlc_button(ui, next_r, Id::unique("vlc_next"), VlcIcon::Next, &tk, false, "Next").clicked() {
             controller.next();
         }
         let stop_r = slot(&mut x);
-        if vlc_button(ui, stop_r, Id::new("vlc_stop"), VlcIcon::Stop, &tk, false, "Stop").clicked() {
+        if vlc_button(ui, stop_r, Id::unique("vlc_stop"), VlcIcon::Stop, &tk, false, "Stop").clicked() {
             controller.exit();
         }
         let back_r = slot(&mut x);
-        if vlc_button(ui, back_r, Id::new("vlc_back10"), VlcIcon::Back10, &tk, false, "Back 10s").clicked() {
+        if vlc_button(ui, back_r, Id::unique("vlc_back10"), VlcIcon::Back10, &tk, false, "Back 10s").clicked() {
             trigger_skip(controller, &mut state, -controller.ui_state().skip_secs.max(1.0));
         }
         let fwd_r = slot(&mut x);
-        if vlc_button(ui, fwd_r, Id::new("vlc_fwd10"), VlcIcon::Fwd10, &tk, false, "Forward 10s").clicked() {
+        if vlc_button(ui, fwd_r, Id::unique("vlc_fwd10"), VlcIcon::Fwd10, &tk, false, "Forward 10s").clicked() {
             trigger_skip(controller, &mut state, controller.ui_state().skip_secs.max(1.0));
         }
 
@@ -430,11 +417,11 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         // subtitles, volume slider + mute.
         let fs_r = Rect::from_center_size(Pos2::new(right_start - btn * 0.5, row_cy), Vec2::splat(btn));
         let fs_icon = if controller.fullscreen { VlcIcon::FullscreenExit } else { VlcIcon::Fullscreen };
-        if vlc_button(ui, fs_r, Id::new("vlc_fs"), fs_icon, &tk, false, "Fullscreen (F)").clicked() {
+        if vlc_button(ui, fs_r, Id::unique("vlc_fs"), fs_icon, &tk, false, "Fullscreen (F)").clicked() {
             controller.toggle_fullscreen();
         }
         let set_r = Rect::from_center_size(Pos2::new(fs_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
-        if vlc_button(ui, set_r, Id::new("vlc_settings"), VlcIcon::Settings, &tk, controller.ui_state().panel == Some(PlayerPanel::Viewing), "Viewing options").clicked() {
+        if vlc_button(ui, set_r, Id::unique("vlc_settings"), VlcIcon::Settings, &tk, controller.ui_state().panel == Some(PlayerPanel::Viewing), "Viewing options").clicked() {
             if controller.ui_state().panel == Some(PlayerPanel::Viewing) {
                 controller.ui_state_mut().panel = None;
             } else {
@@ -443,7 +430,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             }
         }
         let speed_r = Rect::from_center_size(Pos2::new(set_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
-        if vlc_button(ui, speed_r, Id::new("vlc_speed"), VlcIcon::Speed, &tk, false, &format!("Speed {:.2}x", controller.speed)).clicked() {
+        if vlc_button(ui, speed_r, Id::unique("vlc_speed"), VlcIcon::Speed, &tk, false, &format!("Speed {:.2}x", controller.speed)).clicked() {
             let next = match controller.speed {
                 s if s < 0.75 => 0.75,
                 s if s < 1.0 => 1.0,
@@ -457,7 +444,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
         let subs_r = Rect::from_center_size(Pos2::new(speed_r.left() - gap - btn * 0.5, row_cy), Vec2::splat(btn));
         let subs_active = controller.active_subtitle.is_some();
-        if vlc_button(ui, subs_r, Id::new("vlc_subs"), VlcIcon::Subtitles, &tk, subs_active, "Subtitles").clicked() {
+        if vlc_button(ui, subs_r, Id::unique("vlc_subs"), VlcIcon::Subtitles, &tk, subs_active, "Subtitles").clicked() {
             if controller.ui_state().subtitles_popup_open {
                 controller.ui_state_mut().subtitles_popup_open = false;
             } else {
@@ -475,7 +462,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         } else {
             VlcIcon::VolumeHigh
         };
-        if vlc_button(ui, mute_r, Id::new("vlc_mute"), vol_icon, &tk, false, "Mute (M)").clicked() {
+        if vlc_button(ui, mute_r, Id::unique("vlc_mute"), vol_icon, &tk, false, "Mute (M)").clicked() {
             controller.set_muted(!controller.muted);
         }
         let vol_track_r = Rect::from_center_size(
@@ -557,7 +544,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             tk.text_primary,
         );
         let close_r = Rect::from_center_size(Pos2::new(header.right() - tk.px(16.0), header.center().y), Vec2::splat(tk.px(22.0)));
-        if vlc_button(ui, close_r, Id::new("vlc_playlist_close"), VlcIcon::Close, &tk, false, "Close playlist").clicked() {
+        if vlc_button(ui, close_r, Id::unique("vlc_playlist_close"), VlcIcon::Close, &tk, false, "Close playlist").clicked() {
             state.playlist_open = false;
         }
         let queue = controller.snapshot().queue.clone();
@@ -569,7 +556,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                 break;
             }
             let row = Rect::from_min_size(Pos2::new(panel.left(), y), Vec2::new(panel.width(), row_h));
-            let resp = ui.interact(row, Id::new(("vlc_pl_row", i)), Sense::click());
+            let resp = ui.interact(row, Id::unique(("vlc_pl_row", i)), Sense::click());
             if resp.hovered() {
                 ctx.set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -607,7 +594,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     // ------------------------------------------------------------------
     if let Some((text, ts)) = state.osd.clone() {
         if ts.elapsed() < Duration::from_millis(1400) {
-            egui::Area::new(Id::new("vlc_osd"))
+            egui::Area::new(Id::unique("vlc_osd"))
                 .order(Order::Foreground)
                 .anchor(Align2::CENTER_TOP, Vec2::new(0.0, tk.px(18.0)))
                 .interactable(false)
@@ -651,7 +638,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     }
 
     controller.show_options(ui, opened);
-    ctx.data_mut(|d| d.insert_temp(Id::new("vlc_skin_state"), state));
+    ctx.data_mut(|d| d.insert_temp(Id::unique("vlc_skin_state"), state));
 }
 
 fn show_options(controller: &mut PlayerController<'_>, tracks: bool) {
@@ -735,13 +722,6 @@ fn elide(
     painter.layout_no_wrap(candidate, font, color)
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    text.chars().take(max_chars.saturating_sub(1)).collect::<String>() + "…"
-}
-
 #[test]
 fn vlc_toolbar_opens_options_and_tracks() {
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
@@ -773,7 +753,7 @@ fn vlc_toolbar_opens_options_and_tracks() {
         if panel == "context" {
             assert!(egui::Popup::is_any_open(&ctx));
         } else {
-            assert!(ctx.memory(|m| m.area_rect(Id::new(panel)).is_some()), "{panel}");
+            assert!(ctx.memory(|m| m.area_rect(Id::unique(panel)).is_some()), "{panel}");
         }
     }
 }

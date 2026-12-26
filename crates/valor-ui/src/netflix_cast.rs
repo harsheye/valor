@@ -80,7 +80,7 @@ pub(super) fn empty(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, h: f32
         }
     } else {
         let resp = ui
-            .interact(button, ui.id().with("rescan"), Sense::click())
+            .interact(button, ui.scope_id().with("rescan"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         p.rect_filled(
             button,
@@ -200,7 +200,7 @@ pub(super) fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, live:
     p.galley(pos2(x, r.top() + 32.), line, t.text_secondary);
     ui.interact(
         Rect::from_min_size(pos2(x, r.top() + 29.), vec2(width, 22.)),
-        Id::new("cast_media_title"),
+        Id::unique("cast_media_title"),
         Sense::hover(),
     )
     .on_hover_text(subtitle);
@@ -307,7 +307,7 @@ pub(super) fn discovery(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, h:
     if !scanning {
         let button = Rect::from_center_size(c + vec2(0., 87.), vec2(124., 30.));
         let resp = ui
-            .interact(button, Id::new("cast_empty_rescan_btn"), Sense::click())
+            .interact(button, Id::unique("cast_empty_rescan_btn"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         p.rect_filled(
             button,

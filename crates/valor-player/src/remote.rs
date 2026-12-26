@@ -22,9 +22,10 @@ pub(crate) fn pause_wait_for_stalls(stalls: u8, remaining: f64) -> f64 {
 #[derive(Default)]
 pub(crate) struct Remote {
     pub switch: Option<Switch>,
-    pub fallback: Option<PathBuf>,
+    pub fallback: Option<(PathBuf, SwitchMode)>,
     pub restore: Option<(bool, f64)>,
     pub paused_for_resume: bool,
+    pub direct_start: bool,
     sample: Option<Instant>,
     pub timeline_sample: Option<Instant>,
     previous_bytes: u64,
@@ -32,14 +33,23 @@ pub(crate) struct Remote {
     last_rate_sample: Option<Instant>,
     pub disk: Option<crate::disk_cache::Session>,
     pub zip_buffer: Option<(valor_core::settings::NetworkCache, u32)>,
+    pub zip_disk_ahead: f64,
     stalls: u8,
     stalled: bool,
     buffer: f64,
+    starving: bool,
     last_profile: Option<u8>,
     trace: Option<(Instant, u64)>,
     pub frame: bool,
     audio: bool,
 }
+// Hysteresis keeps background transfers from repeatedly restarting at the
+// low watermark. A complete tail needs no additional network capacity.
+fn playback_pressure(previous: bool, stalled: bool, ahead: f64, remaining: f64) -> bool {
+    stalled || ((remaining <= 0. || ahead + 0.25 < remaining)
+        && ahead < if previous { 7. } else { 3. })
+}
+
 impl Remote {
     pub fn pause_wait(&self, remaining: f64) -> f64 {
         let wait = pause_wait_for_stalls(self.stalls, remaining);
@@ -96,6 +106,10 @@ impl Remote {
     }
     pub fn seek(&mut self) {
         self.switch = None;
+        self.sample = None;
+        self.last_profile = None;
+        self.zip_disk_ahead = 0.;
+        self.buffer = 0.;
         self.mark("seek");
         self.frame = self.trace.is_some();
     }
@@ -104,25 +118,42 @@ impl Remote {
         self.audio = self.trace.is_some();
         self.frame = self.audio;
     }
-    pub fn sample(&mut self, m: &Mpv, remaining: f64) -> Option<bool> {
+    pub fn sample_with_disk(&mut self, m: &Mpv, remaining: f64, disk_ahead: f64) -> Option<bool> {
         if self.audio && m.get_property::<f64>("audio-pts").is_ok_and(f64::is_finite) {
             self.mark("audio-pts");
             self.audio = false;
         }
-        if self
-            .sample
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(1))
+        let elapsed = self.sample.map(|t| t.elapsed());
+        if elapsed.is_some_and(|d| d < Duration::from_millis(500))
         {
             return None;
         }
         self.sample = Some(Instant::now());
-        let buf = m
-            .get_property::<f64>("demuxer-cache-duration")
-            .unwrap_or(0.);
+        let buffered = m.get_property::<f64>("demuxer-cache-duration").ok()
+            .filter(|v| v.is_finite() && *v >= 0.);
+        let buf = buffered.unwrap_or_default();
         let stalled = m.get_property::<bool>("paused-for-cache").unwrap_or(false);
-        let draining = stalled
-            || (buf < 4. && self.buffer > buf + 0.25 && (remaining <= 0. || remaining > buf + 0.5));
+        let disk_backed = !stalled && buf >= 1.0 && disk_ahead.max(self.zip_disk_ahead) >= 5.0;
+        // A live stream may never expose a cache duration. Missing telemetry
+        // alone must not suspend a background save indefinitely.
+        self.starving = !disk_backed && (stalled || buffered.is_some_and(|seconds| {
+            let speed = m.get_property::<f64>("speed").unwrap_or(1.).clamp(0.1, 4.);
+            playback_pressure(self.starving, false, seconds / speed, remaining / speed)
+        }));
+        // Only shorten recovery when actual contiguous packets are arriving
+        // faster than playback. Do not extrapolate from aggregate traffic.
+        let recovering = stalled && self.stalled && buf >= 2.0
+            && elapsed.is_some_and(|d| buf - self.buffer >= 1.5 * d.as_secs_f64());
         self.buffer = buf;
+        if disk_backed {
+            self.stalls = 0;
+            self.stalled = false;
+            if self.last_profile != Some(u8::MAX) {
+                self.last_profile = Some(u8::MAX);
+                let _ = m.set_property("cache-pause-wait", 0.2_f64);
+            }
+            return Some(false);
+        }
         if stalled && !self.stalled {
             self.stalls = (self.stalls + 1).min(2);
         }
@@ -134,17 +165,25 @@ impl Remote {
             let int = |name: &str| m.get_property::<i64>(name).unwrap_or(-1);
             eprintln!("remote open={id} ms={} buffer_s={buf:.2} forward_bytes={} bytes_s={} stalled={stalled} dropped={} avsync_s={:.3}",start.elapsed().as_millis(),forward_bytes(m).unwrap_or(-1),int("cache-speed"),int("decoder-frame-drop-count"),m.get_property::<f64>("avsync").unwrap_or_default());
         }
-        // When a remote stream starves, require 10-15s of cushion before resuming
-        // so slow connections buffer cleanly instead of oscillating into timeouts.
-        if self.last_profile != Some(self.stalls) || (stalled && remaining > 0.0 && remaining < 16.0) {
-            self.last_profile = Some(self.stalls);
-            let _ = m.set_property("cache-pause-wait", self.pause_wait(remaining));
+        let profile = if recovering { 3 } else { self.stalls };
+        if self.last_profile != Some(profile) || (stalled && remaining > 0.0 && remaining < 16.0) {
+            self.last_profile = Some(profile);
+            let wait = self.pause_wait(remaining);
+            let _ = m.set_property("cache-pause-wait", if recovering { wait.min(2.) } else { wait });
         }
-        Some(draining)
+        Some(self.starving)
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchMode {
+    Manual,
+    Automatic,
+    Urgent,
+}
+
 pub(crate) struct Switch {
+    pub mode: SwitchMode,
     pub path: PathBuf,
     pub ready: Receiver<bool>,
     cancel: mpsc::Sender<()>,
@@ -155,13 +194,14 @@ impl Drop for Switch {
     }
 }
 impl Switch {
-    pub fn prepare(path: PathBuf, url: String) -> Self {
+    pub fn prepare(path: PathBuf, url: String, mode: SwitchMode) -> Self {
         let (tx, ready) = mpsc::channel();
         let (cancel, stop) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = tx.send(request(&url, stop).unwrap_or(false));
         });
         Self {
+            mode,
             path,
             ready,
             cancel,
@@ -212,7 +252,8 @@ fn request(url: &str, stop: Receiver<()>) -> std::io::Result<bool> {
 pub(crate) fn forward_bytes(m: &Mpv) -> Option<i64> {
     cache_state(m, |node| unsafe {
         let value = field(node, c"fw-bytes")?;
-        (value.format == sys::mpv_format_MPV_FORMAT_INT64).then(|| value.u.int64)
+        if value.format != sys::mpv_format_MPV_FORMAT_INT64 { return None; }
+        Some(value.u.int64)
     })
 }
 
@@ -252,7 +293,8 @@ pub(crate) fn packet_ranges(m: &Mpv) -> Vec<(f64, f64)> {
             let range = &*list.values.add(i);
             let seconds = |name| {
                 let v = field(range, name)?;
-                (v.format == sys::mpv_format_MPV_FORMAT_DOUBLE).then(|| v.u.double_)
+                if v.format != sys::mpv_format_MPV_FORMAT_DOUBLE { return None; }
+                Some(v.u.double_)
             };
             let start = seconds(c"start")?.max(0.);
             let end = seconds(c"end")?;
@@ -340,12 +382,12 @@ fn remote_decoder_benchmark() {
             loop {
                 assert!(now.elapsed().as_secs() < 15);
                 if seek {
-                    r.sample(&m, 50.);
+                    r.sample_with_disk(&m, 50., 0.);
                 }
                 match m.wait_event(0.05) {
                     Some(Ok(Event::FileLoaded)) => {
                         r.ready();
-                        r.sample(&m, 50.);
+                        r.sample_with_disk(&m, 50., 0.);
                     }
                     Some(Ok(Event::PlaybackRestart)) => {
                         if !seek && i == 0 {
@@ -378,4 +420,13 @@ fn remote_decoder_benchmark() {
             seeks[28]
         );
     }
+}
+
+#[test]
+fn download_pressure_has_separate_pause_and_resume_thresholds() {
+    assert!(playback_pressure(false, false, 2., 100.));
+    assert!(playback_pressure(true, false, 5., 100.));
+    assert!(!playback_pressure(true, false, 7., 100.));
+    assert!(!playback_pressure(true, false, 2., 2.));
+    assert!(playback_pressure(false, true, 8., 100.));
 }

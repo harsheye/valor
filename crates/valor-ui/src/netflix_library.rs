@@ -75,7 +75,7 @@ pub(crate) fn tab_cross_transition(
     current: TabContentKey,
     reduce_motion: bool,
 ) -> CrossTransition {
-    let id = egui::Id::new("valor_nf_lib_side_transition");
+    let id = egui::Id::unique("valor_nf_lib_side_transition");
     if reduce_motion {
         ui.ctx().data_mut(|d| {
             d.insert_temp(
@@ -428,7 +428,7 @@ fn render_underline_tabs_in_rect(
             vec2(slot, bar_rect.height()),
         );
         let resp = ui
-            .interact(r, ui.id().with(("nf_lib_pill_tab", i)), Sense::click())
+            .interact(r, ui.scope_id().with(("nf_lib_pill_tab", i)), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let selected = active_kind == tab;
         let col = if selected || resp.hovered() {
@@ -455,7 +455,7 @@ fn render_underline_tabs_in_rect(
             state.selected_series = None;
             state.selected_series_season = None;
             ui.ctx()
-                .data_mut(|d| d.remove::<String>(egui::Id::new("library_movie")));
+                .data_mut(|d| d.remove::<String>(egui::Id::unique("library_movie")));
             match tab {
                 NavTabKind::MyList => {
                     state.library_subview = LibrarySubView::Favourites;
@@ -486,7 +486,7 @@ fn render_underline_tabs_in_rect(
 
     if let Some(glide_r) = crate::ui_helpers::arke_glide_rect(
         ui,
-        egui::Id::new("valor_netflix_lib_tabs_glide"),
+        egui::Id::unique("valor_netflix_lib_tabs_glide"),
         active_key,
         active_rect,
         state.settings_reduce_motion,
@@ -603,7 +603,7 @@ fn render_right_toolbar(
         state.titlebar_popup_anchor = Pos2::new(filter_rect.left(), filter_rect.bottom() + 6.0);
         state.toggle_popup(popup);
         ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new("valor_popup_opened_this_frame"), true));
+            .data_mut(|d| d.insert_temp(egui::Id::unique("valor_popup_opened_this_frame"), true));
     }
 }
 
@@ -790,12 +790,14 @@ pub(crate) fn render_netflix_movie_card(
             crate::showcase::tile(
                 ui,
                 state,
-                &preview_item,
-                m.series_id.as_deref(),
-                &movie.display_title,
+                crate::showcase::Entry::new(
+                    &preview_item,
+                    m.series_id.as_deref(),
+                    &movie.display_title,
+                    movie.resume_pos_secs.unwrap_or(0.0),
+                ),
                 art_rect,
                 &response,
-                movie.resume_pos_secs.unwrap_or(0.0),
             );
         }
     }
@@ -971,7 +973,7 @@ pub(crate) fn render_netflix_movie_card(
         if state.library_tab == LibraryTab::Movies || state.library_subview == LibrarySubView::Favourites {
             ui.ctx().data_mut(|d| {
                 d.insert_temp(
-                    egui::Id::new("library_movie"),
+                    egui::Id::unique("library_movie"),
                     movie.primary_fingerprint.clone(),
                 )
             });
@@ -1029,12 +1031,9 @@ pub(crate) fn render_netflix_series_card(
             crate::showcase::tile(
                 ui,
                 state,
-                ep,
-                Some(&item.series_key),
-                &item.title,
+                crate::showcase::Entry::new(ep, Some(&item.series_key), &item.title, start),
                 art_rect,
                 &response,
-                start,
             );
         }
     }
@@ -1317,7 +1316,7 @@ pub(crate) fn paint_full_bleed_hero_bg(
 ) {
     let hero_bg = ui
         .ctx()
-        .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::new("movie_hero_bg")));
+        .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::unique("movie_hero_bg")));
     let full_bleed_rect = hero_bg
         .map(|(_, r)| r)
         .unwrap_or_else(|| ui.clip_rect());
@@ -1555,7 +1554,7 @@ pub(crate) fn render_netflix_movie_detail(
     // Clean top ambient glow that melts seamlessly into deep obsidian beneath Cast (Avengers reference).
     crate::showcase::ambient(ui, tex.as_ref(), true);
 
-    let detail_id = egui::Id::new("library_movie");
+    let detail_id = egui::Id::unique("library_movie");
     let escape_pressed = !state.settings_modal_open
         && !ui.ctx().egui_wants_keyboard_input()
         && ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1615,7 +1614,7 @@ pub(crate) fn render_netflix_movie_detail(
             .map_or(0.0, |_| 22.0);
         let win_h = ui
             .ctx()
-            .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::new("movie_hero_bg")))
+            .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::unique("movie_hero_bg")))
             .map(|(_, r)| r.height())
             .unwrap_or_else(|| ui.ctx().content_rect().height());
         // Reserve generous top breathing room above title/buttons so Actors sit right beneath cleanly.
@@ -1652,7 +1651,7 @@ pub(crate) fn render_netflix_movie_detail(
             + 8.0;
         let sidebar_menu_y = ui
             .ctx()
-            .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::new("movie_hero_bg")))
+            .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::unique("movie_hero_bg")))
             .map(|(_, r)| r.top() + 36.0)
             .unwrap_or(hero_rect.top() + 36.0);
         let back_rect = Rect::from_center_size(
@@ -1660,7 +1659,7 @@ pub(crate) fn render_netflix_movie_detail(
             vec2(back_w, 28.0),
         );
         let back_resp = ui
-            .interact(back_rect, ui.id().with("nf_detail_back"), Sense::click())
+            .interact(back_rect, ui.scope_id().with("nf_detail_back"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
         let back_hovered = back_resp.hovered() || ui.rect_contains_pointer(back_rect);
         let back_col = if back_hovered {
@@ -1850,7 +1849,7 @@ pub(crate) fn render_netflix_movie_detail(
             let fav_icon = crate::icons::love_icon(fav, false, false);
             if circle_action_button(
                 ui,
-                ui.id().with("nf_det_fav"),
+                ui.scope_id().with("nf_det_fav"),
                 fav_icon,
                 if fav { "Remove from My List" } else { "Add to My List" },
                 fav,
@@ -1866,7 +1865,7 @@ pub(crate) fn render_netflix_movie_detail(
             });
             if circle_action_button(
                 ui,
-                ui.id().with("nf_det_pl"),
+                ui.scope_id().with("nf_det_pl"),
                 if in_playlist { "check" } else { "plus" },
                 "Add to playlist",
                 in_playlist,
@@ -1881,7 +1880,7 @@ pub(crate) fn render_netflix_movie_detail(
                 .any(|p| p == std::path::Path::new(&movie.file_path));
             if circle_action_button(
                 ui,
-                ui.id().with("nf_det_q"),
+                ui.scope_id().with("nf_det_q"),
                 if queued { "check" } else { "queue" },
                 "Add to queue",
                 queued,
@@ -2046,7 +2045,7 @@ mod tests {
         );
         let items = vec![movie.clone()];
         let positions = HashMap::new();
-        ctx.data_mut(|d| d.insert_temp(egui::Id::new("library_movie"), movie.fingerprint.clone()));
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("library_movie"), movie.fingerprint.clone()));
 
         let mut out = ctx.run_ui(
             RawInput {
@@ -2108,7 +2107,7 @@ mod tests {
             tab: LibraryTab::Series,
             portrait: false,
         };
-        let mut frame = |key: TabContentKey| {
+        let frame = |key: TabContentKey| {
             let mut res = None;
             let mut out = ctx.run_ui(
                 RawInput {

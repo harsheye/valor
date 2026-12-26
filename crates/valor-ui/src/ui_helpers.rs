@@ -1,35 +1,6 @@
 
-use egui::{Align, Color32, CornerRadius, Frame, Layout, Pos2, Rect, RichText, Stroke, Ui, Vec2};
-use crate::{layout, shell_tokens::{typography, ShellTokens}};
-
-/// Soft theme-colored illumination with quiet, connected-screen line art.
-pub fn paint_atmosphere(ui: &Ui, rect: Rect, accent: Color32) {
-    let rect = rect.intersect(ui.clip_rect());
-    let painter = ui.painter().with_clip_rect(rect);
-    let mut mesh = egui::Mesh::default();
-    let cols = 24;
-    let rows = 16;
-    for y in 0..=rows {
-        for x in 0..=cols {
-            let u = x as f32 / cols as f32;
-            let v = y as f32 / rows as f32;
-            let edge = (u * (1. - u) * 4. * v * (1. - v) * 4.).clamp(0.,1.);
-            let glow = (-((u - 0.12).powi(2) * 7. + v.powi(2) * 9.)).exp() * edge;
-            let blue = (-((u - 0.92).powi(2) * 10. + (v - 0.08).powi(2) * 12.)).exp() * edge;
-            mesh.colored_vertex(egui::pos2(rect.left() + u * rect.width(), rect.top() + v * rect.height()),
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g().saturating_add((blue * 40.) as u8),
-                    accent.b().saturating_add((blue * 65.) as u8), ((glow * 22. + blue * 14.).min(34.)) as u8));
-        }
-    }
-    for y in 0..rows {
-        for x in 0..cols {
-            let i = (y * (cols + 1) + x) as u32;
-            mesh.add_triangle(i, i + 1, i + cols as u32 + 1);
-            mesh.add_triangle(i + 1, i + cols as u32 + 2, i + cols as u32 + 1);
-        }
-    }
-    painter.add(egui::Shape::mesh(mesh));
-}
+use egui::{Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Stroke, Ui, Vec2};
+use crate::shell_tokens::ShellTokens;
 
 pub fn paint_proximity_border(
     ui: &Ui,
@@ -74,145 +45,6 @@ pub fn paint_proximity_border(
             );
         }
     }
-}
-
-pub fn section_separator(ui: &mut Ui, tokens: &ShellTokens) {
-    ui.add_space(layout::SECTION_SPACING);
-    let w = if ui.available_width().is_finite() { ui.available_width() } else { 400.0 };
-    let (rect, _response) = ui.allocate_exact_size(
-        egui::vec2(w, layout::DIVIDER_H),
-        egui::Sense::hover(),
-    );
-    let snapped_y = layout::snap_to_pixel(rect.center().y, ui.ctx().pixels_per_point());
-    ui.painter().hline(
-        rect.x_range(),
-        snapped_y,
-        Stroke::new(layout::DIVIDER_H, tokens.divider),
-    );
-    ui.add_space(layout::SECTION_SPACING);
-}
-
-pub fn sub_divider(ui: &mut Ui, tokens: &ShellTokens) {
-    ui.add_space(layout::SECTION_SPACING * 0.5);
-    let w = if ui.available_width().is_finite() { ui.available_width() } else { 400.0 };
-    let (rect, _response) = ui.allocate_exact_size(
-        egui::vec2(w, layout::DIVIDER_H),
-        egui::Sense::hover(),
-    );
-    let snapped_y = layout::snap_to_pixel(rect.center().y, ui.ctx().pixels_per_point());
-    ui.painter().hline(
-        rect.x_range(),
-        snapped_y,
-        Stroke::new(layout::DIVIDER_H, tokens.divider),
-    );
-    ui.add_space(layout::SECTION_SPACING * 0.5);
-}
-
-pub fn toggle_switch(ui: &mut Ui, on: &mut bool, tokens: &ShellTokens) -> egui::Response {
-    let desired_size = Vec2::new(42.0, 24.0);
-    let (rect, mut response) = ui.allocate_exact_size(desired_size, egui::Sense::click());
-    if response.clicked() {
-        *on = !*on;
-        response.mark_changed();
-    }
-
-    if ui.is_rect_visible(rect) {
-        let how_on = if *on { 1.0 } else { 0.0 };
-        let bg_color = if *on {
-            tokens.accent
-        } else {
-            Color32::from_rgb(42, 46, 56)
-        };
-        ui.painter().rect_filled(rect, CornerRadius::ZERO, bg_color);
-        if !*on {
-            ui.painter().rect_stroke(
-                rect,
-                CornerRadius::ZERO,
-                Stroke::new(1.0, Color32::from_rgb(64, 70, 84)),
-                egui::StrokeKind::Inside,
-            );
-        }
-
-        let knob_size = 16.0;
-        let knob_x = egui::lerp((rect.left() + knob_size * 0.5 + 3.0)..=(rect.right() - knob_size * 0.5 - 3.0), how_on);
-        let knob_rect = Rect::from_center_size(egui::pos2(knob_x, rect.center().y), Vec2::splat(knob_size));
-        let knob_color = if *on { Color32::WHITE } else { Color32::from_rgb(180, 185, 195) };
-        ui.painter().rect_filled(knob_rect, CornerRadius::ZERO, knob_color);
-    }
-    response
-}
-
-pub fn segmented_pills(ui: &mut Ui, options: &[&str], selected_index: usize, tokens: &ShellTokens) -> Option<usize> {
-    let mut newly_selected = None;
-    Frame::new()
-        .fill(tokens.field_fill)
-        .corner_radius(CornerRadius::same(14))
-        .stroke(Stroke::new(1.0, tokens.field_border))
-        .inner_margin(egui::Margin::symmetric(2, 2))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                for (idx, label) in options.iter().enumerate() {
-                    let is_active = idx == selected_index;
-                    let (fill, text_color) = if is_active {
-                        (tokens.accent, tokens.window_bg)
-                    } else {
-                        (Color32::TRANSPARENT, tokens.text_secondary)
-                    };
-                    let btn = egui::Button::new(RichText::new(*label).size(12.0).strong().color(text_color))
-                        .fill(fill)
-                        .corner_radius(CornerRadius::same(12))
-                        .min_size(Vec2::new(42.0, 24.0));
-                    if ui.add(btn).clicked() && !is_active {
-                        newly_selected = Some(idx);
-                    }
-                }
-            });
-        });
-    newly_selected
-}
-
-pub fn hotkey_badge(ui: &mut Ui, key: &str, tokens: &ShellTokens) {
-    Frame::new()
-        .fill(tokens.field_fill)
-        .corner_radius(CornerRadius::same(6))
-        .stroke(Stroke::new(1.0, tokens.field_border))
-        .inner_margin(egui::Margin::symmetric(14, 6))
-        .show(ui, |ui| {
-            ui.label(RichText::new(key).size(12.5).strong().color(tokens.text_primary));
-        });
-}
-
-pub fn setting_card<R>(
-    ui: &mut Ui,
-    tokens: &ShellTokens,
-    title: &str,
-    subtitle: &str,
-    add: impl FnOnce(&mut Ui) -> R,
-) -> R {
-    Frame::new()
-        .fill(tokens.card_fill)
-        .stroke(Stroke::new(1.0, tokens.field_border))
-        .corner_radius(CornerRadius::same(12))
-        .inner_margin(egui::Margin::symmetric(20, 18))
-        .show(ui, |ui| {
-            let inner_w = ui.available_width();
-            if inner_w.is_finite() && inner_w > 0.0 {
-                ui.set_width(inner_w);
-            }
-            ui.vertical(|ui| {
-                if !title.is_empty() {
-                    ui.label(RichText::new(title).size(16.0).strong().color(tokens.text_primary));
-                    if !subtitle.is_empty() {
-                        ui.add_space(2.0);
-                        ui.label(RichText::new(subtitle).size(typography::SECONDARY).color(tokens.text_secondary));
-                    }
-                    ui.add_space(14.0);
-                }
-                add(ui)
-            }).inner
-        })
-        .inner
 }
 
 pub fn setting_row<R>(
@@ -398,91 +230,6 @@ pub fn modal_text_input(
             .align(egui::Align2::LEFT_CENTER)
             .frame(egui::Frame::NONE),
     )
-}
-
-pub fn modal_checkbox_pill(
-    ui: &mut Ui,
-    _id: egui::Id,
-    checked: &mut bool,
-    label: &str,
-    tokens: &ShellTokens,
-) -> bool {
-    let font = crate::cnx_theme::font_outfit_medium(12.0);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), tokens.text_primary);
-    let h = 28.0;
-    let w = (galley.size().x + 34.0).ceil();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let mut changed = false;
-    if resp.clicked() {
-        *checked = !*checked;
-        changed = true;
-    }
-
-    let bg = if *checked {
-        tokens.accent.gamma_multiply(if resp.hovered() { 0.22 } else { 0.15 })
-    } else if resp.hovered() {
-        tokens.hover_fill
-    } else {
-        tokens.control_track
-    };
-    let border = if *checked {
-        tokens.accent.gamma_multiply(0.55)
-    } else if resp.hovered() {
-        tokens.divider_strong
-    } else {
-        tokens.card_border
-    };
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(8),
-        bg,
-        Stroke::new(1.0, border),
-        egui::StrokeKind::Inside,
-    );
-
-    let box_rect = Rect::from_center_size(
-        egui::pos2(rect.left() + 14.0, rect.center().y),
-        egui::vec2(14.0, 14.0),
-    );
-    if *checked {
-        ui.painter()
-            .rect_filled(box_rect, CornerRadius::same(4), tokens.accent);
-        let check_r = Rect::from_center_size(box_rect.center(), egui::vec2(9.5, 9.5));
-        crate::cnx_kit::draw_cnx_icon(
-            ui.painter(),
-            check_r,
-            crate::cnx_kit::CnxIcon::Check,
-            crate::ui_kit::contrast_on_accent(tokens.accent),
-            1.8,
-        );
-    } else {
-        ui.painter().rect(
-            box_rect,
-            CornerRadius::same(4),
-            tokens.field_fill,
-            Stroke::new(1.0, tokens.divider_strong),
-            egui::StrokeKind::Inside,
-        );
-    }
-
-    let text_col = if *checked {
-        tokens.text_primary
-    } else {
-        tokens.text_secondary
-    };
-    ui.painter().text(
-        egui::pos2(rect.left() + 26.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        font,
-        text_col,
-    );
-    changed
 }
 
 pub fn apply_slim_dark_scrollbar_style(style: &mut egui::Style) {
@@ -687,22 +434,6 @@ struct ArkeGlideState<K> {
     anim: Option<(Rect, Rect, std::time::Instant)>,
 }
 
-/// Arrow-key stepping for a focused tab strip: Right/Down moves to the
-/// next slot, Left/Up wraps to the previous one. Returns the new index
-/// when a step key was pressed this frame.
-pub fn arke_tab_step_index(ui: &egui::Ui, focused: bool, idx: usize, len: usize) -> Option<usize> {
-    if !focused || len == 0 {
-        return None;
-    }
-    if ui.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowDown)) {
-        Some((idx + 1) % len)
-    } else if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp)) {
-        Some((idx + len - 1) % len)
-    } else {
-        None
-    }
-}
-
 pub fn arke_glide_rect<K: PartialEq + Clone + Send + Sync + 'static>(
     ui: &egui::Ui,
     id: egui::Id,
@@ -781,23 +512,6 @@ pub fn arke_glide_rect<K: PartialEq + Clone + Send + Sync + 'static>(
     Some(current)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arke_ease_out_is_monotonic_and_bounded() {
-        assert!((arke_ease_out(-0.5) - 0.0).abs() < 1e-6);
-        assert!((arke_ease_out(0.0) - 0.0).abs() < 1e-6);
-        assert!((arke_ease_out(1.0) - 1.0).abs() < 1e-6);
-        assert!((arke_ease_out(1.5) - 1.0).abs() < 1e-6);
-        let mid = arke_ease_out(0.5);
-        assert!(mid > 0.9 && mid < 1.0, "quintic ease-out at 0.5 should be ~0.96875, got {mid}");
-        assert!(arke_ease_out(0.2) < arke_ease_out(0.4));
-        assert!(arke_ease_out(0.4) < arke_ease_out(0.8));
-    }
-}
-
 pub fn slim_vscroll<R>(
     ui: &mut Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -836,4 +550,21 @@ pub fn slim_vscroll_rows<R>(
     });
     paint_arke_vscrollbar(ui, &mut out);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arke_ease_out_is_monotonic_and_bounded() {
+        assert!((arke_ease_out(-0.5) - 0.0).abs() < 1e-6);
+        assert!((arke_ease_out(0.0) - 0.0).abs() < 1e-6);
+        assert!((arke_ease_out(1.0) - 1.0).abs() < 1e-6);
+        assert!((arke_ease_out(1.5) - 1.0).abs() < 1e-6);
+        let mid = arke_ease_out(0.5);
+        assert!(mid > 0.9 && mid < 1.0, "quintic ease-out at 0.5 should be ~0.96875, got {mid}");
+        assert!(arke_ease_out(0.2) < arke_ease_out(0.4));
+        assert!(arke_ease_out(0.4) < arke_ease_out(0.8));
+    }
 }

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Valor — Desktop and web media players</title>
+<meta name="description" content="Play local videos, connect a media server or stream from remote ZIP archives. Explore Valor Desktop v1.1.4 with redesigned Netflix pages, compact ZIP episode picker, and 15× parallel streaming.">
+<meta property="og:image" content="https://valorplayer.site/assets/v114-hero-orbital.png">
+<link rel="icon" href="/assets/valor.png"><link rel="stylesheet" href="/styles.css?v=v114">
+<script defer src="/app.js?v=v114"></script><script defer src="/projects.js?v=v114"></script>
+</head><body class="landing">
+<header class="mast wrap"><a class="brand" href="/"><img src="/assets/valor.png" alt="">Valor</a>
+<nav><a href="#demo">Demo</a><a href="#features">Features</a><a href="#download">Downloads</a><a href="/about">About</a></nav>
+<a class="web" href="https://player.streamiteasy.xyz">Open web player ↗</a></header>
+<main>
+<section id="hero"><div class="wrap"><div class="lead">
+<small><i></i> Valor Desktop　/　v1.1.4</small>
+<h1>Your library.<br>Your cinema<span>.</span></h1>
+<p>Bring local files, media servers and remote archives into one player. Now with redesigned Netflix pages, a compact ZIP episode picker, and 15× parallel streaming with a 5-minute warm cache.</p>
+<div class="actions"><a class="primary" href="#download">Download v1.1.4 ↓</a><a class="watch" href="#demo" data-start="0"><b>▶</b> Watch demo <time>0:45</time></a></div>
+</div>
+<div class="preview"><div class="screen"><img src="/assets/v114-hero-orbital.png" alt="Valor v1.1.4 redesigned Netflix home page with gliding underline tabs and Continue watching row" fetchpriority="high"><img src="/assets/v114-zip-picker.png" alt="Valor v1.1.4 compact ZIP episode picker with TMDB poster, spelling suggestions and green watched tiles" aria-hidden="true"><img src="/assets/v114-theme-studio.png" alt="Valor Theme Studio showing Netflix, OLED Black, VLC Classic and Custom presets" aria-hidden="true"></div>
+<div class="themes"><span>Explore UI</span><button aria-pressed="true">Netflix UI</button><button aria-pressed="false">ZIP Picker</button><button aria-pressed="false">Theme Studio</button></div></div>
+</div></section>
+<section class="wrap tour" id="demo"><small><i></i> Desktop tour　/　45 seconds</small><h2>From library to playback.</h2>
+<div class="theatre"><video id="film" playsinline controls preload="metadata" aria-label="Valor Desktop v1.1.4 feature showcase with music" poster="/assets/demo-v3-poster.png" src="/assets/valor-demo-v3.mp4"></video>
+<div class="chapters">
+<button data-start="3"><img src="/assets/ch-netflix.png" alt="" loading="lazy">Netflix pages<time>0:03</time></button>
+<button data-start="11"><img src="/assets/ch-zip.png" alt="" loading="lazy">ZIP episode picker<time>0:11</time></button>
+<button data-start="15"><img src="/assets/ch-engine.png" alt="" loading="lazy">15× parallel engine<time>0:15</time></button>
+<button data-start="19"><img src="/assets/ch-magnet.png" alt="" loading="lazy">Magnet streaming<time>0:19</time></button>
+<button data-start="23"><img src="/assets/ch-next.png" alt="" loading="lazy">Next Episode &amp; more<time>0:23</time></button>
+<a href="/assets/valor-demo-v3.mp4" download>Download the demo ↓</a></div></div>
+<details><summary>Read the walkthrough</summary><p>The 45-second showcase opens with Valor v1.1.4’s redesigned Netflix pages (gliding underline tabs, scrolling hero backdrops, ambient washes, and the side Resume pill), followed by local browsing and instant search.</p><p>Next it highlights the compact ZIP Episode Picker (shimmer skeleton morph, borderless TMDB poster, live search with spelling suggestions, green watched tiles, and persistent multi-link URLs), the 15-connection parallel range engine with a 5-minute warm cache and instant seek cancellation, magnet streaming, the Next Episode PiP end screen with star rating, Jellyfin/Plex servers, Theme Studio, HDR tone mapping, 10-band EQ, Cast &amp; SyncPlay, 4K DV Stream Stats, and the v1.1.4 release summary.</p></details>
+</section>
+<section id="features" class="wrap block"><small><i></i> Inside Valor v1.1.4</small><h2>What can you play?</h2>
+<article class="feature" id="library"><div class="sequence"><img loading="lazy" src="/assets/v114-hero-coastal.png" alt="Valor redesigned Netflix page with scrolling hero backdrop and side Resume pill"><img loading="lazy" src="/assets/v114-browse-pc.png" alt="Valor This PC folder browser"><img loading="lazy" src="/assets/v114-watch-history.png" alt="Valor watch history heatmap and session log"></div><div><small>Redesigned UI &amp; Local Files</small><h3>Find a film in seconds.</h3><p>Glide across underline tabs with scrolling hero backdrops, ambient color washes and a side Resume pill. Scan any drive to build your library — thumbnails and watch history stay on your device.</p><a href="#demo" data-start="3">Play this chapter →</a></div></article>
+<article class="feature" id="player"><div class="sequence"><img loading="lazy" src="/assets/v114-zip-shimmer.png" alt="Valor compact ZIP episode picker shimmer skeleton"><img loading="lazy" src="/assets/v114-zip-picker.png" alt="Valor compact ZIP episode picker with TMDB poster, spelling suggestions and green watched tiles"><img loading="lazy" src="/assets/v114-engine.png" alt="Valor 15-connection parallel HTTP byte-range lanes and 5-minute warm cache"></div><div><small>Remote Archives &amp; Engine</small><h3>Skip the extraction.</h3><p>Paste a ZIP link for an instant shimmer-to-poster episode picker with live search, spelling suggestions and green watched tiles. Streams ramp up to 15 parallel connections with 32 MiB coalesced spans, a 5-minute warm cache, and instant seek cancellation.</p><a href="#demo" data-start="11">Play this chapter →</a></div></article>
+<article class="feature" id="peer"><div class="sequence"><img loading="lazy" src="/assets/v114-magnet.png" alt="Valor magnet streaming peer constellation"><img loading="lazy" src="/assets/v114-magnet-play.png" alt="Valor live magnet playback"><img loading="lazy" src="/assets/v114-next-ep.png" alt="Valor Netflix-style Next Episode end screen with credits PiP, circular 5s countdown and 5-star rating"></div><div><small>Magnets &amp; Next Episode</small><h3>Binge, uninterrupted.</h3><p>Stream straight from magnet links into live playback. When credits roll, Valor switches to a live PiP cutout with a circular 5-second countdown, instant standby episode swap, and 0–5 star ratings.</p><a href="#demo" data-start="19">Play this chapter →</a></div></article>
+<article class="feature" id="server"><div class="sequence"><img loading="lazy" src="/assets/v114-servers-api.png" alt="Valor Jellyfin and Plex connection flow"><img loading="lazy" src="/assets/v114-servers-grid.png" alt="Valor unified server library grid"><img loading="lazy" src="/assets/v114-integrations.png" alt="Valor TMDB, IntroDB and smart direct-link toast"></div><div><small>Valor Share &amp; Integrations</small><h3>Your servers, one player.</h3><p>Connect Jellyfin or Plex, share local folders across your home network with expiry controls, and let TMDB, IntroDB and direct-link auto-tagging keep metadata and skip timestamps ready.</p><a href="#demo" data-start="26">Play this chapter →</a></div></article>
+<div id="modules" class="platforms">
+<article><img loading="lazy" src="/assets/v114-hdr.png" alt="Valor HDR tone mapping split view" style="width:100%;border-radius:10px;margin-bottom:18px;border:1px solid #282931"><h3>HDR tone mapping</h3><p>Playing HDR footage on an SDR screen? Choose Reinhard, Hable or BT.2390 to adjust how highlights appear in real time.</p></article>
+<article><img loading="lazy" src="/assets/v114-eq.png" alt="Valor 10-band EQ with audio boost" style="width:100%;border-radius:10px;margin-bottom:18px;border:1px solid #282931"><h3>10-band EQ</h3><p>Adjust bass, mids and treble across ten bands with a built-in peak limiter and per-device audio output selection.</p></article>
+<article><img loading="lazy" src="/assets/v114-cast.png" alt="Valor Cast to a screen and SyncPlay" style="width:100%;border-radius:10px;margin-bottom:18px;border:1px solid #282931"><h3>Cast &amp; SyncPlay</h3><p>Send a film to Chromecast, Roku or AirPlay. For separate screens, join a SyncPlay room to keep playback in step.</p></article>
+</div>
+<article class="feature" id="whatsnew"><div class="sequence"><img loading="lazy" src="/assets/v114-whats-new.png" alt="What's new in Valor v1.1.4 summary card"><img loading="lazy" src="/assets/v114-stats-music.png" alt="Valor 4K Dolby Vision Stream Stats and music player"></div><div><small>Release Highlights · v1.1.4</small><h3>Built for pure playback speed.</h3><p>Automatic GitHub release checks with a live Settings toggle, redesigned Netflix pages, compact ZIP episode picker, persistent link resume after restart, 4K Dolby Vision stream stats, and a full music deck.</p><a href="#demo" data-start="40">Watch release recap →</a></div></article>
+</section>
+<section class="wrap block" id="download"><small><i></i> Version 1.1.4</small><h2>Choose your player.</h2>
+<div class="platforms">
+<article><h3>macOS</h3><p>Native desktop player (v1.1.4)</p><a href="https://github.com/harsheye/valor/releases/download/v1.1.4/Valor.dmg">Download DMG ↓</a></article>
+<article><h3>Windows</h3><p>Native installer (x64, v1.1.4)</p><a href="https://github.com/harsheye/valor/releases/download/v1.1.4/Valor-Setup.exe">Installer ↓</a>　<a href="https://github.com/harsheye/valor/releases/download/v1.1.4/SHA256SUMS">SHA256SUMS ↗</a></article>
+<article><h3>Web</h3><p>Open files and HLS streams</p><a href="https://player.streamiteasy.xyz">Launch player ↗</a></article>
+</div>
+<p>Linux users can <a href="https://github.com/harsheye/valor/tree/rust#quick-start">build from source ↗</a></p>
+</section>
+<section class="wrap block" id="faq"><small><i></i> Support</small><h2>Common questions.</h2>
+<details><summary>Where is my library stored?</summary><p>Valor Desktop keeps library data, thumbnails and watch history on your device. External servers and peer connections use the network.</p></details>
+<details><summary>Which files can I play?</summary><p>Desktop uses libmpv and FFmpeg for MKV, MP4, MOV, AVI, WebM, FLAC and other formats. Browser playback depends on your device and codec support.</p></details>
+<details><summary>What do I need for a magnet link?</summary><p>Use a link to media you have permission to share. At least one available peer must have the data. Other peers can see your IP address when you connect.</p></details>
+<details><summary>How do I report a problem?</summary><p>Include your operating system, Valor version and steps to reproduce it in a <a href="https://github.com/harsheye/valor/issues">GitHub issue ↗</a>.</p></details>
+</section>
+<section class="wrap block git"><small><i></i> Open source</small><h2>Valor on GitHub.</h2>
+<div class="actions"><a href="https://github.com/harsheye/valor/tree/rust">Source ↗</a><a href="https://github.com/harsheye/valor/releases/tag/v1.1.4">Release notes ↗</a><a href="https://github.com/harsheye/valor/stargazers"><b data-metric="stargazers_count">12</b> stars</a><a href="https://github.com/harsheye/valor/forks"><b data-metric="forks_count">0</b> forks</a><a href="https://github.com/harsheye/valor/issues"><b data-metric="open_issues_count">1</b> open items</a></div>
+<p><a data-commit href="https://github.com/harsheye/valor/commits/rust/">Latest Rust commits ↗</a></p></section>
+</main>
+<footer class="footer-band">
+    <div class="wrap">
+      <div class="footer-cta">
+        <div>
+          <h2>Your library,<br />on your terms.</h2>
+          <p>Download Valor v1.1.4 free under the MIT License.</p>
+        </div>
+        <div class="hero-btns">
+          <a class="btn btn-light" href="#download">Download v1.1.4</a>
+          <a class="btn btn-ghost-light" href="https://github.com/harsheye/valor" target="_blank" rel="noopener">View Source</a>
+        </div>
+      </div>
+
+      <div class="footer-cols">
+        <div style="display:flex;align-items:flex-start;gap:10px;">
+          <img src="assets/valor.png" alt="Valor" width="28" height="28" style="border-radius:6px;" />
+          <div>
+            <strong style="font-family:var(--font-display);font-size:18px;">valor</strong>
+            <p style="margin:6px 0 0;font-size:12.5px;color:rgba(255,255,255,0.52);max-width:250px;">Native Rust media player powered by libmpv &amp; egui. Not affiliated with Netflix, YouTube, VLC, Plex, Jellyfin, Trakt, TMDB, or Discord.</p>
+          </div>
+        </div>
+        <div>
+          <h4>Player</h4>
+          <a href="#library">01 Library &amp; UI</a>
+          <a href="#player">02 ZIP &amp; Engine</a>
+          <a href="#server">03 Valor Share</a>
+        </div>
+        <div>
+          <h4>Ecosystem</h4>
+          <a href="#modules">HDR Tone Mapping</a>
+          <a href="#modules">10-Band Music EQ</a>
+          <a href="#modules">Cast &amp; SyncPlay</a>
+        </div>
+        <div>
+          <h4>Project</h4>
+          <a href="https://github.com/harsheye/valor" target="_blank" rel="noopener">GitHub Repository</a>
+          <a href="https://github.com/harsheye/valor/releases/tag/v1.1.4" target="_blank" rel="noopener">Release v1.1.4</a>
+          <a href="https://github.com/harsheye/valor/blob/rust/LICENSE" target="_blank" rel="noopener">MIT License</a>
+          <a href="https://github.com/harsheye/valor/issues" target="_blank" rel="noopener">Issues</a>
+        </div>
+      </div>
+
+      <div class="footer-bottom">
+        <span>© 2026 Valor · MIT License</span>
+        <span>Built in Rust · Windows / macOS / Linux</span>
+      </div>
+      <div class="footer-watermark" aria-hidden="true">valor</div>
+    </div>
+  </footer></body></html>

@@ -492,7 +492,7 @@ pub fn render_add_to_playlist_modal(
 
     let mut close_modal = false;
 
-    egui::Area::new(egui::Id::new("valor_add_to_playlist_modal"))
+    egui::Area::new(egui::Id::unique("valor_add_to_playlist_modal"))
         .order(egui::Order::Foreground)
         .fixed_pos(screen_rect.min)
         .show(ctx, |ui| {
@@ -1187,14 +1187,14 @@ fn render_playlist_detail_page(
         .filter_map(|(_, m)| m.map(|item| item.duration))
         .sum();
 
-    let edit_active_key = egui::Id::new("pl_detail_title_editing");
-    let edit_buf_key = egui::Id::new("pl_detail_title_buf");
-    let focus_req_key = egui::Id::new("pl_detail_title_focus_req");
-    let picker_open_key = egui::Id::new("pl_detail_add_popover_open");
-    let picker_sel_key = egui::Id::new("pl_detail_add_selected_paths");
-    let picker_anchor_key = egui::Id::new("pl_detail_add_anchor");
-    let more_open_key = egui::Id::new("pl_detail_more_menu_open");
-    let delete_confirm_key = egui::Id::new("pl_detail_delete_confirm_id");
+    let edit_active_key = egui::Id::unique("pl_detail_title_editing");
+    let edit_buf_key = egui::Id::unique("pl_detail_title_buf");
+    let focus_req_key = egui::Id::unique("pl_detail_title_focus_req");
+    let picker_open_key = egui::Id::unique("pl_detail_add_popover_open");
+    let picker_sel_key = egui::Id::unique("pl_detail_add_selected_paths");
+    let picker_anchor_key = egui::Id::unique("pl_detail_add_anchor");
+    let more_open_key = egui::Id::unique("pl_detail_more_menu_open");
+    let delete_confirm_key = egui::Id::unique("pl_detail_delete_confirm_id");
 
     let mut editing_title_id: Option<String> = ui.ctx().data(|d| d.get_temp(edit_active_key)).flatten();
     let mut edit_buf: String = ui.ctx().data(|d| d.get_temp(edit_buf_key)).unwrap_or_default();
@@ -1357,7 +1357,7 @@ fn render_playlist_detail_page(
                         let is_editing = editing_title_id.as_deref() == Some(pl_id.as_str());
                         let title_w = ui.available_width().max(200.0);
                         if is_editing {
-                            let edit_id = egui::Id::new(("pl_inline_title_edit", pl_id.as_str()));
+                            let edit_id = egui::Id::unique(("pl_inline_title_edit", pl_id.as_str()));
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut edit_buf)
                                     .id(edit_id)
@@ -1806,7 +1806,13 @@ fn render_playlist_detail_page(
                             let thumb_rad = CornerRadius::same(6);
                             if let Some(m) = media {
                                 let hover = ui.interact(thumb_r, row_resp.id.with("preview"), Sense::hover());
-                                crate::showcase::tile(ui,state,m,None,&title,thumb_r,&hover,0.);
+                                crate::showcase::tile(
+                                    ui,
+                                    state,
+                                    crate::showcase::Entry::new(m, None, &title, 0.),
+                                    thumb_r,
+                                    &hover,
+                                );
                             }
                             let drawn = media.and_then(|m| {
                                 crate::media_pages::thumbnail_path(&m.fingerprint).and_then(|p| {
@@ -2398,10 +2404,10 @@ mod tests {
 
         for pl in [empty_pl, populated_pl] {
             state.playlists = vec![pl.clone()];
-            state.selected_playlist_id = Some(pl.id.clone());
+            state.selected_playlist_id = Some(pl.id);
             let mut action = ShellAction::None;
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                egui::CentralPanel::default().show_inside(ui, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
                     render_playlists_view(
                         ui,
                         &mut state,

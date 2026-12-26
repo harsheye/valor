@@ -324,13 +324,14 @@ fn save_media(
     url: &str,
     dest: &Path,
     stop: &AtomicBool,
+    playback: Option<&valor_player::SharedSnapshot>,
     progress: impl Fn(u64, Option<u64>, usize) + Sync,
 ) -> Result<(), &'static str> {
     let mut output = tempfile::Builder::new()
         .suffix(".part")
         .tempfile_in(dest.parent().ok_or("Choose a folder")?)
         .map_err(|_| "Cannot write to this folder")?;
-    valor_player::download::save(url, output.as_file_mut(), stop, progress)?;
+    valor_player::download::save_with_playback(url, output.as_file_mut(), stop, playback, progress)?;
 
     output
         .as_file()
@@ -410,12 +411,7 @@ impl super::ValorShellApp {
                     &folder.join(&key),
                     &dest,
                     &stop,
-                    || {
-                        let s = snap.read();
-                        s.state == valor_player::PlaybackState::Buffering
-                            || (s.state == valor_player::PlaybackState::Playing
-                                && s.remote_starving)
-                    },
+                    || valor_player::download::worker_budget(&snap.read()) == 0,
                     |a, b| {
                         let pct = a.saturating_mul(100) / b;
                         if progress.replace(pct) != pct {
@@ -429,11 +425,8 @@ impl super::ValorShellApp {
                 let _ = tx.send("Waiting for playback to recover…".into());
                 loop {
                     std::thread::sleep(Duration::from_millis(400));
-                    let s = snap.read();
                     if stop.load(Ordering::Relaxed)
-                        || !(s.state == valor_player::PlaybackState::Buffering
-                            || (s.state == valor_player::PlaybackState::Playing
-                                && s.remote_starving))
+                        || valor_player::download::worker_budget(&snap.read()) > 0
                     {
                         break;
                     }
@@ -484,9 +477,10 @@ impl super::ValorShellApp {
         });
         self.state.downloading = true;
         self.state.download_message = "Connecting…".into();
+        let playback = self.player.snapshot();
         std::thread::spawn(move || {
             let last = std::sync::Mutex::new(None::<std::time::Instant>);
-            let result = save_media(&url, &dest, &stop, |done, total, count| {
+            let result = save_media(&url, &dest, &stop, Some(&playback), |done, total, count| {
                 let mut at = last.lock().unwrap();
                 if at.is_some_and(|t| t.elapsed() < Duration::from_millis(250))
                     && total != Some(done)
@@ -587,7 +581,7 @@ mod media_download_tests {
             .unwrap();
         });
         let stop = AtomicBool::new(false);
-        let result = save_media(&url, &dest, &stop, |_, _, _| {
+        let result = save_media(&url, &dest, &stop, None, |_, _, _| {
             stop.store(true, Ordering::Relaxed)
         });
         server.join().unwrap();
@@ -597,6 +591,40 @@ mod media_download_tests {
             suggested_name("https://example.org/movie.mkv?token=secret", None),
             "movie.mkv"
         );
+    }
+
+    #[test]
+    fn download_rechecks_playback_between_range_batches() {
+        use valor_player::{PlaybackState, SharedSnapshot};
+        let snapshot = SharedSnapshot::default();
+        snapshot.write().path = Some("https://example.invalid/playing".into());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/movie", listener.local_addr().unwrap());
+        let total = 11 * 1024 * 1024 + 1;
+        let mut file = tempfile::tempfile().unwrap();
+        let counts = std::sync::Mutex::new(Vec::new());
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut received = 0;
+                while received < total {
+                    let mut conn = accept(&listener);
+                    let (a, b) = request(&mut conn).unwrap();
+                    let n = b - a + 1;
+                    if a > 0 {
+                        snapshot.write().state = PlaybackState::Playing;
+                    }
+                    write!(conn, "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {a}-{b}/{total}\r\nETag: \"v1\"\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n").unwrap();
+                    conn.write_all(&vec![42; n]).unwrap();
+                    received += n;
+                }
+            });
+            valor_player::download::save_with_playback(&url, &mut file, &AtomicBool::new(false),
+                Some(&snapshot), |_, _, n| counts.lock().unwrap().push(n)).unwrap();
+        });
+        assert_eq!(file.metadata().unwrap().len(), total as u64);
+        let counts = counts.into_inner().unwrap();
+        assert_eq!(counts.first(), Some(&4));
+        assert_eq!(counts.last(), Some(&1));
     }
 
     #[test]

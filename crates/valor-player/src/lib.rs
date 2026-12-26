@@ -75,8 +75,8 @@ pub struct PlayerSnapshot {
     /// times (offset + mpv time-pos); duration likewise.
     pub start_offset_secs: f64,
     /// True when the active path is a server-transcoded (unseekable pipe /
-    /// HLS-start) stream: client seeks must reopen at the target time
-    /// instead of mpv-seeking a pipe.
+    /// HLS-start) stream. Seeks beyond retained decoder packets reopen
+    /// the server URL at the target media time.
     pub server_started_stream: bool,
     /// Network input is opening or only permits sequential reads.
     #[serde(default)]
@@ -165,10 +165,12 @@ mod snapshot_tests {
 
     #[test]
     fn effective_seek_window_uses_cached_ranges_when_seek_blocked() {
-        let mut snap = PlayerSnapshot::default();
-        snap.seek_blocked = true;
-        snap.position_secs = 200.0;
-        snap.disk_ranges = vec![(190.0, 320.0), (500.0, 600.0)];
+        let mut snap = PlayerSnapshot {
+            seek_blocked: true,
+            position_secs: 200.0,
+            disk_ranges: vec![(190.0, 320.0), (500.0, 600.0)],
+            ..Default::default()
+        };
         assert_eq!(snap.effective_seek_window(), Some((190.0, 320.0)));
         assert_eq!(snap.seek_target(250.0), 250.0);
         assert_eq!(snap.seek_target(400.0), 320.0);

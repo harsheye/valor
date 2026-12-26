@@ -647,7 +647,7 @@ impl CastRuntime {
                     g.media_path = Some(probe.path.clone());
                     g.hls_dir = None;
                     g.hls_session = None;
-                    g.subtitle_source = sub_spec.clone();
+                    g.subtitle_source = sub_spec;
                 }
                 self.hls = None;
                 self.hls_prev = None;
@@ -753,9 +753,9 @@ impl CastRuntime {
                         if let Some(ref st) = self.server_state {
                             let mut g = st.write();
                             g.media_path = Some(probe.path.clone());
-                            g.hls_dir = Some(hls_dir.clone());
+                            g.hls_dir = Some(hls_dir);
                             g.hls_session = Some(Arc::clone(&hls));
-                            g.subtitle_source = sub_spec.clone();
+                            g.subtitle_source = sub_spec;
                         }
                         let url = format!(
                             "http://{lan_ip}:{}/hls/{}/master.m3u8",
@@ -825,11 +825,10 @@ impl CastRuntime {
                         subtitle_url.as_deref(),
                     )
                     .and_then(|_| dlna::play(ctrl))
-                    .and_then(|_| {
+                    .map(|_| {
                         if plan.mode == CastRouteMode::DirectPlay && start_secs > 1.0 {
                             let _ = dlna::seek(ctrl, start_secs);
                         }
-                        Ok(())
                     })
                 } else {
                     Err("DLNA device has no AVTransport control URL.".into())

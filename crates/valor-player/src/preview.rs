@@ -57,7 +57,7 @@ mod gl {
                     return address;
                 }
             }
-            return std::ptr::null_mut();
+            std::ptr::null_mut()
         }
         #[cfg(unix)]
         {

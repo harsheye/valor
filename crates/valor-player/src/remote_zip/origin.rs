@@ -17,7 +17,7 @@ pub(super) fn client() -> Result<reqwest::Client> {
                 webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
             );
             let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()
             .map_err(|_| RANGE)?
@@ -60,6 +60,14 @@ impl Archive {
             .filter(|&x| x <= self.len && n > 0 && n <= 8388608)
             .ok_or(super::BAD)?
             - 1;
+        // All readers of this entry observe the same server cooldown. Never
+        // occupy a global connection permit or hold the cache lock while idle.
+        if let Some(media) = media {
+            while let Some(wait) = media.meter.cooldown(std::time::Instant::now()) {
+                if request.cancelled(Some(media)) { return Err(CANCELLED); }
+                std::thread::sleep(wait.min(Duration::from_millis(50)));
+            }
+        }
         let permit = request.acquire(media)?;
         if media.is_some_and(Media::obsolete) || request.cancelled(media) {
             return Err(CANCELLED);
@@ -100,30 +108,26 @@ async fn download(
     meter: Option<Arc<crate::transfer::Meter>>,
 ) -> Result<Vec<u8>> {
     let _active = meter.as_ref().map(|m| m.begin());
-    let mut attempt = 0u32;
-    let mut response = loop {
-        let cloned = req.try_clone();
-        let builder = match cloned {
-            Some(b) => b,
-            None => {
-                break tokio::time::timeout(Duration::from_secs(20), req.send())
-                    .await
-                    .map_err(|_| RANGE)?
-                    .map_err(|_| RANGE)
-                    .and_then(|r| validate_zip_response(r, &expected, size))?;
+    let response = tokio::time::timeout(Duration::from_secs(20), req.send())
+        .await
+        .map_err(|_| RANGE)?
+        .map_err(|_| RANGE)?;
+    match response.status().as_u16() {
+        401 | 403 => return Err(super::ACCESS_DENIED),
+        404 | 410 => return Err(super::LINK_GONE),
+        429 | 503 => {
+            if let Some(meter) = &meter {
+                let delay = response.headers().get("retry-after")
+                    .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
+                    .unwrap_or(1).clamp(1, 60);
+                meter.defer_until(std::time::Instant::now() + Duration::from_secs(delay));
             }
-        };
-        let resp = tokio::time::timeout(Duration::from_secs(20), builder.send())
-            .await
-            .map_err(|_| RANGE)?
-            .map_err(|_| RANGE)?;
-        if resp.status().as_u16() == 403 && attempt < 3 {
-            attempt += 1;
-            tokio::time::sleep(Duration::from_millis(250 * u64::from(attempt))).await;
-            continue;
+            // The page scheduler retries after releasing the global permit.
+            return Err(RANGE);
         }
-        break validate_zip_response(resp, &expected, size)?;
-    };
+        _ => {}
+    }
+    let mut response = validate_zip_response(response, &expected, size)?;
     let mut data = Vec::with_capacity(size);
     while data.len() < size {
         let bytes = response.chunk().await.map_err(|_| RANGE)?.ok_or(RANGE)?;

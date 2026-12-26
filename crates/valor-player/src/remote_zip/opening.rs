@@ -76,7 +76,7 @@ fn element(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     }
     let size = uint(bytes.get(..len)?)? ^ (1 << (7 * len));
     let data = bytes.get(len..)?;
-    Some(data.split_at_checked(usize::try_from(size).ok()?)?)
+    data.split_at_checked(usize::try_from(size).ok()?)
 }
 
 // Use the next file's own duration, even if it has never been played.
