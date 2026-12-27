@@ -1,8 +1,8 @@
 use crate::{
     design_tokens::paint_cover_image,
     media_pages::{
-        attach_media_context_menu, card_is_remote, render_named_poster_card, thumbnail_path,
-        truncate_text,
+        attach_media_context_menu, card_is_remote, paint_tile_media_icons,
+        tile_art, tile_placeholder, truncate_text, NETFLIX_RED,
     },
     shell::ShellAction,
     shell_state::{ActivePopupMenu, LibrarySubView, ProgressFilter, ShellState},
@@ -722,31 +722,6 @@ pub(crate) fn render_header(
     });
 }
 
-fn paint_micro_badge(
-    painter: &egui::Painter,
-    pos_top_right: Pos2,
-    label: &str,
-    bg: Color32,
-    fg: Color32,
-) -> f32 {
-    let font = FontId::proportional(9.5);
-    let tw = painter
-        .layout_no_wrap(label.into(), font.clone(), fg)
-        .size()
-        .x;
-    let w = (tw + 10.0).max(24.0);
-    let rect = Rect::from_min_size(pos2(pos_top_right.x - w, pos_top_right.y), vec2(w, 17.0));
-    painter.rect_filled(rect, CornerRadius::same(4), bg);
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(4),
-        Stroke::new(0.75, Color32::from_white_alpha(28)),
-        StrokeKind::Inside,
-    );
-    painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
-    w + 5.0
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_netflix_movie_card(
     ui: &mut Ui,
@@ -818,15 +793,8 @@ pub(crate) fn render_netflix_movie_card(
             } else {
                 i.backdrop_path.clone().or_else(|| i.poster_path.clone())
             }
-        })
-        .or_else(|| thumbnail_path(&movie.primary_fingerprint));
-    let tex_key = art_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| movie.primary_fingerprint.clone());
-    let tex = art_path
-        .as_ref()
-        .and_then(|p| textures.get_or_request(ui.ctx(), &tex_key, Some(p)).cloned());
+        });
+    let (tex, pending) = tile_art(ui, textures, art_path.as_ref(), [movie.primary_fingerprint.as_str()]);
 
     ui.painter().rect_filled(visual, rad, tokens.card_fill);
     if let Some(t) = tex.as_ref() {
@@ -837,64 +805,22 @@ pub(crate) fn render_netflix_movie_card(
             let bottom_pad = if movie.progress.is_some_and(|p| p > 0.0) { 10.0 } else { 0.0 };
             crate::title_art::paint(ui.painter(), visual, Some(t), logo.as_ref(), "", bottom_pad);
         }
-    } else if art_path.is_some() && textures.pending() {
-        crate::motion::skeleton(ui, visual, state.settings_reduce_motion);
     } else {
-        render_named_poster_card(
-            ui,
-            visual,
-            &movie.display_title,
-            None,
-            None,
-            response.hovered(),
-            tokens,
-        );
+        tile_placeholder(ui, visual, pending, state.settings_reduce_motion);
     }
 
-    // Subtle corner micro-badges
-    let mut badge_x = visual.right() - 8.0;
-    let badge_y = visual.top() + 8.0;
-    if card_is_remote(&movie.primary_file_path) {
-        badge_x -= paint_micro_badge(
-            ui.painter(),
-            pos2(badge_x, badge_y),
-            "REMOTE",
-            Color32::from_rgba_unmultiplied(18, 24, 42, 220),
-            Color32::from_rgb(140, 180, 255),
-        );
-    }
-    if movie.is_hdr {
-        badge_x -= paint_micro_badge(
-            ui.painter(),
-            pos2(badge_x, badge_y),
-            "HDR",
-            Color32::from_rgba_unmultiplied(14, 14, 18, 215),
-            Color32::from_rgb(245, 200, 90),
-        );
-    }
-    if movie.height.unwrap_or(0) >= 2160 {
-        paint_micro_badge(
-            ui.painter(),
-            pos2(badge_x, badge_y),
-            "4K",
-            Color32::from_rgba_unmultiplied(14, 14, 18, 215),
-            Color32::WHITE,
-        );
-    }
+    // Unboxed minimalist corner icons (no pill boxes or bordered text)
+    paint_tile_media_icons(
+        ui.painter(),
+        pos2(visual.right() - 8.0, visual.top() + 8.0),
+        movie.height.unwrap_or(0) >= 2160,
+        movie.is_hdr,
+        card_is_remote(&movie.primary_file_path),
+    );
 
     // Flush bottom progress bar inside the card edge
     if let Some(p) = movie.progress.filter(|&p| p > 0.0) {
-        let track = Rect::from_min_size(
-            pos2(visual.left() + 6.0, visual.bottom() - 6.0),
-            vec2((visual.width() - 12.0).max(4.0), 3.0),
-        );
-        ui.painter()
-            .rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(65));
-        ui.painter().rect_filled(
-            Rect::from_min_size(track.min, vec2(track.width() * p.clamp(0.0, 1.0), 3.0)),
-            CornerRadius::same(2),
-            tokens.accent,
-        );
+        crate::ui_kit::tile_progress(ui.painter(), visual, 10, p, NETFLIX_RED);
     }
 
     ui.painter().rect_stroke(
@@ -983,6 +909,21 @@ pub(crate) fn render_netflix_movie_card(
     }
 }
 
+/// Width reserved at the trailing edge, including the caption gap.
+pub(crate) fn series_status(p: &egui::Painter, right: egui::Pos2, item: &SeriesCardViewModel) -> f32 {
+    if item.episode_count == 0 { return 0.; }
+    let (label, ink) = if item.is_completed {
+        ("✓ Watched".to_owned(), Color32::from_rgb(122, 224, 157))
+    } else {
+        (format!("{} left", item.episode_count.saturating_sub(item.watched_count)), Color32::WHITE)
+    };
+    let text = p.layout_no_wrap(label, FontId::proportional(11.5), ink);
+    let width = text.size().x + 16.;
+    p.rect_filled(Rect::from_center_size(right - vec2(width/2.,0.), vec2(width,19.)), 10, Color32::from_white_alpha(24));
+    p.galley(right - vec2(width-8.,text.size().y/2.), text, ink);
+    width + 8.
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_netflix_series_card(
     ui: &mut Ui,
@@ -1054,20 +995,9 @@ pub(crate) fn render_netflix_series_card(
             } else {
                 i.backdrop_path.clone().or_else(|| i.poster_path.clone())
             }
-        })
-        .or_else(|| thumbnail_path(&item.primary_fingerprint))
-        .or_else(|| {
-            item.episodes
-                .iter()
-                .find_map(|e| thumbnail_path(&e.fingerprint))
         });
-    let tex_key = art_path
-        .as_ref()
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|| item.primary_fingerprint.clone());
-    let tex = art_path
-        .as_ref()
-        .and_then(|p| textures.get_or_request(ui.ctx(), &tex_key, Some(p)).cloned());
+    let (tex, pending) = tile_art(ui, textures, art_path.as_ref(), std::iter::once(item.primary_fingerprint.as_str())
+            .chain(item.episodes.iter().map(|e| e.fingerprint.as_str())));
 
     ui.painter().rect_filled(visual, rad, tokens.card_fill);
     if let Some(t) = tex.as_ref() {
@@ -1077,18 +1007,8 @@ pub(crate) fn render_netflix_series_card(
             let bottom_pad = if item.progress > 0.0 { 10.0 } else { 0.0 };
             crate::title_art::paint(ui.painter(), visual, Some(t), logo.as_ref(), "", bottom_pad);
         }
-    } else if art_path.is_some() && textures.pending() {
-        crate::motion::skeleton(ui, visual, state.settings_reduce_motion);
     } else {
-        render_named_poster_card(
-            ui,
-            visual,
-            &item.title,
-            None,
-            None,
-            response.hovered(),
-            tokens,
-        );
+        tile_placeholder(ui, visual, pending, state.settings_reduce_motion);
     }
 
     // Top-left status / arrival badge
@@ -1097,7 +1017,7 @@ pub(crate) fn render_netflix_series_card(
             .episodes
             .iter()
             .any(|e| !e.is_missing && state.discovered_media.contains(&e.fingerprint));
-    let unwatched = item.episode_count.saturating_sub(item.watched_count);
+
     if has_new_ep {
         let tag = Rect::from_min_size(visual.min + vec2(8.0, 8.0), vec2(58.0, 17.0));
         ui.painter()
@@ -1109,77 +1029,20 @@ pub(crate) fn render_netflix_series_card(
             FontId::proportional(9.5),
             Color32::WHITE,
         );
-    } else if item.watched_count > 0 && unwatched > 0 {
-        let lbl = format!("{unwatched} LEFT");
-        let w = (lbl.len() as f32 * 6.0 + 12.0).max(46.0);
-        let tag = Rect::from_min_size(visual.min + vec2(8.0, 8.0), vec2(w, 17.0));
-        ui.painter().rect_filled(
-            tag,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(14, 14, 18, 215),
-        );
-        ui.painter().rect_stroke(
-            tag,
-            CornerRadius::same(4),
-            Stroke::new(0.75, Color32::from_white_alpha(28)),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            tag.center(),
-            Align2::CENTER_CENTER,
-            lbl,
-            FontId::proportional(9.5),
-            Color32::WHITE,
-        );
     }
 
-    // Top-right corner micro-badges
-    let mut badge_x = visual.right() - 8.0;
-    let badge_y = visual.top() + 8.0;
-    if card_is_remote(&item.primary_file_path) {
-        badge_x -= paint_micro_badge(
-            ui.painter(),
-            pos2(badge_x, badge_y),
-            "REMOTE",
-            Color32::from_rgba_unmultiplied(18, 24, 42, 220),
-            Color32::from_rgb(140, 180, 255),
-        );
-    }
-    if item.episodes.iter().any(|e| e.is_hdr) {
-        badge_x -= paint_micro_badge(
-            ui.painter(),
-            pos2(badge_x, badge_y),
-            "HDR",
-            Color32::from_rgba_unmultiplied(14, 14, 18, 215),
-            Color32::from_rgb(245, 200, 90),
-        );
-    }
-    if item.episodes.iter().any(|e| e.height.unwrap_or(0) >= 2160) {
-        paint_micro_badge(
-            ui.painter(),
-            pos2(badge_x, badge_y),
-            "4K",
-            Color32::from_rgba_unmultiplied(14, 14, 18, 215),
-            Color32::WHITE,
-        );
-    }
+    // Unboxed minimalist corner icons (no pill boxes or bordered text)
+    paint_tile_media_icons(
+        ui.painter(),
+        pos2(visual.right() - 8.0, visual.top() + 8.0),
+        item.episodes.iter().any(|e| e.height.unwrap_or(0) >= 2160),
+        item.episodes.iter().any(|e| e.is_hdr),
+        card_is_remote(&item.primary_file_path),
+    );
 
     // Flush bottom progress bar
-    if item.progress > 0.0 {
-        let track = Rect::from_min_size(
-            pos2(visual.left() + 6.0, visual.bottom() - 6.0),
-            vec2((visual.width() - 12.0).max(4.0), 3.0),
-        );
-        ui.painter()
-            .rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(65));
-        ui.painter().rect_filled(
-            Rect::from_min_size(
-                track.min,
-                vec2(track.width() * item.progress.clamp(0.0, 1.0), 3.0),
-            ),
-            CornerRadius::same(2),
-            tokens.accent,
-        );
+    if item.progress > 0.0 && !item.is_completed {
+        crate::ui_kit::tile_progress(ui.painter(), visual, 10, item.progress, NETFLIX_RED);
     }
 
     ui.painter().rect_stroke(
@@ -1210,28 +1073,16 @@ pub(crate) fn render_netflix_series_card(
             tokens.text_primary
         },
     );
-    let season_lbl = format!(
-        "{} season{}",
-        item.season_count,
-        if item.season_count == 1 { "" } else { "s" }
-    );
-    let ep_lbl = format!("{} eps", item.episode_count);
-    let status_lbl = if item.is_completed {
-        "Completed".to_string()
-    } else if unwatched > 0 && item.watched_count > 0 {
-        format!("{unwatched} left")
-    } else if let Some(y) = item.year.filter(|&y| y > 0) {
-        y.to_string()
-    } else {
-        String::new()
-    };
-    let sub = [season_lbl, ep_lbl, status_lbl]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
+    let reserve = series_status(ui.painter(), pos2(card_rect.right(), art_rect.bottom()+34.), item);
+    let mut sub = format!("{} season{} · {} ep{}", item.season_count,
+        if item.season_count == 1 { "" } else { "s" }, item.episode_count,
+        if item.episode_count == 1 { "" } else { "s" });
     let meta_font = FontId::proportional(11.5);
-    let sub = truncate_text(ui, &sub, meta_font.clone(), card_rect.width());
+    let available = (card_rect.width() - reserve).max(1.);
+    if ui.painter().layout_no_wrap(sub.clone(), meta_font.clone(), TEXT_MUTED).size().x > available {
+        sub = format!("{}S · {} eps", item.season_count, item.episode_count);
+    }
+    let sub = truncate_text(ui, &sub, meta_font.clone(), available);
     ui.painter().text(
         pos2(card_rect.left(), art_rect.bottom() + 26.0),
         Align2::LEFT_TOP,
@@ -1410,37 +1261,6 @@ fn push_hero_scrim_shapes(shapes: &mut Vec<egui::Shape>, rect: Rect, clip: Rect)
     shapes.push(egui::Shape::mesh(v_mesh));
 }
 
-fn circle_menu_button(ui: &mut Ui, fp: &str, action: &mut ShellAction) {
-    let (r, resp) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::click());
-    let resp = resp
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("More options");
-    let open = egui::Popup::menu(&resp).is_open();
-    let bg = if open || resp.hovered() {
-        Color32::from_rgba_unmultiplied(64, 64, 74, 235)
-    } else {
-        Color32::from_rgba_unmultiplied(24, 24, 30, 220)
-    };
-    ui.painter().circle_filled(r.center(), 19.5, bg);
-    ui.painter().circle_stroke(
-        r.center(),
-        19.5,
-        Stroke::new(1.0, Color32::from_white_alpha(65)),
-    );
-    crate::icons::paint_asset(ui.painter(), r.shrink(10.0), "more-horizontal", Color32::WHITE);
-    egui::Popup::menu(&resp).show(|ui| {
-        ui.set_min_width(184.0);
-        ui.spacing_mut().button_padding = vec2(12.0, 8.0);
-        if ui
-            .add_sized([184.0, 36.0], egui::Button::new("Change TMDB ID…").frame(false))
-            .clicked()
-        {
-            *action = ShellAction::ChangeTmdb(fp.to_owned());
-            ui.close();
-        }
-    });
-}
-
 pub(crate) fn render_netflix_cast_strip(
     ui: &mut Ui,
     textures: &mut LruTextureCache,
@@ -1543,19 +1363,20 @@ pub(crate) fn render_netflix_cast_strip(
 pub(crate) fn render_netflix_movie_detail(
     ui: &mut Ui,
     movie: &MediaItem,
-    start: f64,
+    position: Option<&PlaybackPosition>,
     state: &mut ShellState,
     tokens: &ShellTokens,
     textures: &mut LruTextureCache,
 ) -> ShellAction {
     let mut action = ShellAction::None;
+    let start = position.filter(|p| !p.completed).map_or(0., |p| p.position_secs);
     let info = state.tmdb_library_details.get(&movie.fingerprint).cloned();
     let tex = crate::showcase::art(ui, state, textures, &movie.fingerprint, None, false);
     // Clean top ambient glow that melts seamlessly into deep obsidian beneath Cast (Avengers reference).
     crate::showcase::ambient(ui, tex.as_ref(), true);
 
     let detail_id = egui::Id::unique("library_movie");
-    let escape_pressed = !state.settings_modal_open
+    let escape_pressed = !state.in_settings()
         && !ui.ctx().egui_wants_keyboard_input()
         && ui.input(|i| i.key_pressed(egui::Key::Escape));
     if escape_pressed {
@@ -1794,26 +1615,36 @@ pub(crate) fn render_netflix_movie_detail(
             ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
             let play_label = if start > 0.0 && movie.duration > start {
                 let left = format_duration_compact(movie.duration - start);
-                format!("▶  Resume · {left} left")
+                format!("Resume · {left} left")
             } else if start > 0.0 {
-                "▶  Resume".to_string()
+                "Resume".to_string()
             } else {
-                "▶  Play".to_string()
+                "Play".to_string()
             };
-            let play_btn = egui::Button::new(
-                RichText::new(play_label)
-                    .size(14.5)
-                    .strong()
-                    .color(Color32::BLACK),
-            )
-            .fill(Color32::WHITE)
-            .corner_radius(CornerRadius::same(20))
-            .min_size(vec2(120.0, 40.0));
-            if ui
-                .add(play_btn)
-                .on_hover_cursor(CursorIcon::PointingHand)
-                .clicked()
-            {
+            let action_pill = |ui: &mut Ui, icon, label: &str, primary: bool| {
+                let ink = if primary { Color32::BLACK } else { Color32::WHITE };
+                let font = FontId::proportional(if primary { 14.5 } else { 13.5 });
+                let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
+                let width = (galley.size().x + 56.).max(if primary { 120. } else { 94. });
+                let (r, resp) = ui.allocate_exact_size(vec2(width, 40.), Sense::click());
+                let hot = resp.hovered() || resp.has_focus();
+                let bg = match (primary, hot) {
+                    (true, true) => Color32::from_gray(220),
+                    (true, false) => Color32::WHITE,
+                    (false, true) => Color32::from_gray(62),
+                    (false, false) => Color32::from_black_alpha(140),
+                };
+                ui.painter().rect_filled(r, 20, bg);
+                if !primary {
+                    ui.painter().rect_stroke(r, 20, Stroke::new(1., Color32::from_white_alpha(65)), StrokeKind::Inside);
+                }
+                let center = r.center() - vec2(galley.size().x / 2. + 4., 0.);
+                crate::icons::paint_asset(ui.painter(), Rect::from_center_size(center, Vec2::splat(18.)), icon, ink);
+                ui.painter().galley(r.center() + vec2(12., 0.) - galley.size() / 2., galley, ink);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+            };
+            if action_pill(ui, "play", &play_label, true) {
                 if let Some(t) = tex.as_ref() {
                     crate::motion::origin(ui.ctx(), hero_rect, Some(t));
                 }
@@ -1825,18 +1656,7 @@ pub(crate) fn render_netflix_movie_detail(
             }
 
             if start > 0.0 {
-                let restart_btn = egui::Button::new(
-                    RichText::new("Restart").size(13.5).color(Color32::WHITE),
-                )
-                .fill(Color32::from_rgba_unmultiplied(24, 24, 30, 220))
-                .stroke(Stroke::new(1.0, Color32::from_white_alpha(55)))
-                .corner_radius(CornerRadius::same(20))
-                .min_size(vec2(84.0, 40.0));
-                if ui
-                    .add(restart_btn)
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .clicked()
-                {
+                if action_pill(ui, "restart", "Restart", false) {
                     action = ShellAction::PlayMediaFromMiniBar {
                         path: movie.file_path.clone().into(),
                         start_secs: 0.0,
@@ -1866,7 +1686,7 @@ pub(crate) fn render_netflix_movie_detail(
             if circle_action_button(
                 ui,
                 ui.scope_id().with("nf_det_pl"),
-                if in_playlist { "check" } else { "plus" },
+                if in_playlist { "check" } else { "wishlist" },
                 "Add to playlist",
                 in_playlist,
                 Color32::WHITE,
@@ -1889,7 +1709,9 @@ pub(crate) fn render_netflix_movie_detail(
                 action = ShellAction::EnqueueMedia(vec![movie.file_path.clone().into()]);
             }
 
-            circle_menu_button(ui, &movie.fingerprint, &mut action);
+            crate::media_pages::detail_menu(ui, &movie.fingerprint,
+                Some((movie, position.is_some_and(|p| p.completed))),
+                &mut state.selected_media_info, &mut action);
         });
 
         // Below Hero: Cast only (explicitly no "More Like This")
@@ -1933,6 +1755,44 @@ mod tests {
             is_missing: false,
             created_at: now,
             updated_at: now,
+        }
+    }
+
+    #[test]
+    fn detail_more_menu_supports_series_local_and_remote_movies() {
+        for (series, remote) in [(true, false), (false, false), (false, true)] {
+            let ctx = egui::Context::default();
+            let mut movie = sample_movie("menu", "Test", 1080, false);
+            movie.file_path = if remote { "https://example.org/movie.mkv".into() }
+                else { std::env::temp_dir().join("movie.mkv").to_string_lossy().into_owned() };
+            let frame = |click: Option<(Pos2, bool)>| {
+                let mut action = ShellAction::None;
+                let events = click.map(|(pos, pressed)| vec![Event::PointerMoved(pos),
+                    Event::PointerButton { pos, pressed, button: PointerButton::Primary,
+                        modifiers: Default::default() }]).unwrap_or_default();
+                let mut out = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| {
+                    crate::media_pages::detail_menu(ui, "menu", (!series).then_some((&movie, false)),
+                        &mut None, &mut action);
+                });
+                out.textures_delta.clear();
+                let labels = out.shapes.iter().filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size()/2.)),
+                    _ => None,
+                }).collect::<HashMap<_, _>>();
+                (action, labels)
+            };
+            frame(None);
+            for down in [true, false] { frame(Some((pos2(20., 20.), down))); }
+            frame(None);
+            let (_, labels) = frame(None);
+            assert!(labels.contains_key("Fix match…"), "{labels:?}");
+            assert_eq!(labels.contains_key("File info"), !series);
+            assert_eq!(labels.keys().any(|s| s.starts_with("Show in ")), !series && !remote);
+            let at = labels[if series { "Fix match…" } else { "Mark as watched" }];
+            frame(Some((at, true)));
+            let (action, _) = frame(Some((at, false)));
+            assert_eq!(action, if series { ShellAction::ChangeTmdb("menu".into()) }
+                else { ShellAction::MarkMovieWatched { fingerprint: "menu".into(), watched: true, duration: movie.duration } });
         }
     }
 

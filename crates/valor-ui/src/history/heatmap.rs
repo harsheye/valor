@@ -2,9 +2,9 @@
 //
 // Layout (Phase 3 target):
 //   - One continuous top surface: Activity heatmap, a subtle separator, then
-//     the Watch Time section with its smooth area chart.
-//   - Most Watched card (3 visible rows, 62x36 thumbs, relative bars).
-//   - History Tools card (icon tiles, separators, chevrons).
+//     the Watch time section with its smooth area chart.
+//   - Most watched card (3 visible rows, 62x36 thumbs, relative bars).
+//   - History tools card (icon tiles, separators, chevrons).
 // All values are computed from `day_stats` / `most_watched` — nothing is
 // hardcoded to the reference screenshot's example numbers.
 use crate::history::data::{format_duration_short, HistoryDayStat, MostWatchedItem};
@@ -25,8 +25,7 @@ pub const HEAT_MAX: Color32 = Color32::from_rgb(0xFF, 0x30, 0x45);
 // Phase 3 analytics-local palette (scoped to this rail; shared row tokens untouched).
 const AN_CARD: Color32 = Color32::from_rgb(0x14, 0x14, 0x16);
 const AN_BORDER: Color32 = Color32::from_rgb(0x27, 0x27, 0x2B);
-const AN_SEP: Color32 = Color32::from_rgb(0x27, 0x27, 0x2B);
-const AN_TILE: Color32 = Color32::from_rgb(0x20, 0x20, 0x23);
+const AN_SEP: Color32 = Color32::from_rgba_premultiplied(18,18,18,18);
 const AN_TOOLTIP_BG: Color32 = Color32::from_rgb(0x20, 0x20, 0x23);
 const AN_TOOLTIP_BORDER: Color32 = Color32::from_rgb(0x30, 0x30, 0x33);
 const AN_TRACK: Color32 = Color32::from_rgb(0x27, 0x27, 0x2B);
@@ -89,11 +88,7 @@ fn r(v: f32) -> CornerRadius {
 }
 
 fn font(size: f32, semi: bool) -> egui::FontId {
-    // Reference typeface is Inter (neutral grotesque). Only Inter Regular is
-    // bundled, so semibold requests map to the same family; callers use size
-    // and colour for hierarchy.
-    let _ = semi;
-    egui::FontId::new(size, egui::FontFamily::Proportional)
+    super::netflix::f(size, semi)
 }
 
 fn text_w(ui: &Ui, t: &str, f: &egui::FontId) -> f32 {
@@ -158,6 +153,7 @@ fn paint_tooltip(ui: &mut Ui, tip: &HoverTip, bounds: Rect) {
         .fold(0.0f32, f32::max);
     let w = inner_w + 20.0;
     let h = 14.0 + tip.lines.len() as f32 * 16.0 + 16.0;
+    let bounds = bounds.intersect(ui.clip_rect());
     let mut x = tip.rect.center().x - w * 0.5;
     x = x.clamp(bounds.min.x + 4.0, (bounds.max.x - w - 4.0).max(bounds.min.x + 4.0));
     let mut y = if tip.anchor_top {
@@ -184,36 +180,11 @@ fn paint_tooltip(ui: &mut Ui, tip: &HoverTip, bounds: Rect) {
     }
 }
 
-/// Compact transparent period selector ("Last 30 days ⌄"). Hover gets a subtle
-/// dark surface; there is no permanent border or button chrome.
+/// One period selector controls the full Activity view.
 fn range_dropdown(ui: &mut Ui, rect: Rect, current: RangeKind) -> Option<RangeKind> {
     let resp = ui.allocate_rect(rect, Sense::click());
-    let p = ui.painter().clone();
-    if resp.hovered() {
-        p.rect_filled(rect, r(6.0), Color32::from_rgb(0x1F, 0x1F, 0x22));
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    let f = font(11.5, false);
-    let label_color = if resp.hovered() { TEXT } else { MUTED };
-    p.text(
-        pos2(rect.max.x - 16.0, rect.center().y),
-        Align2::RIGHT_CENTER,
-        current.label(),
-        f,
-        label_color,
-    );
-    let c = pos2(rect.max.x - 8.0, rect.center().y);
-    crate::icons::paint_asset(&p, Rect::from_center_size(c, vec2(18., 18.)), "caret-down", label_color);
-    let mut chosen = None;
-    super::netflix::history_menu(&resp).show(|menu| {
-        menu.set_min_width(150.0);
-        for opt in RangeKind::all() {
-            if super::netflix::menu_item(menu, "clock-counter-clockwise", opt.label(), opt == current) {
-                chosen = Some(opt);
-                menu.close();
-            }
-        }
-    });
+    let options: Vec<_> = RangeKind::all().into_iter().map(|opt| (opt.label(), opt)).collect();
+    let chosen = crate::more::select(ui,&resp,current,&options);
     chosen
 }
 
@@ -234,8 +205,7 @@ pub(super) fn activity_height(days: i64) -> f32 {
 
 fn card_frame(ui: &mut Ui, rect: Rect) -> egui::Painter {
     let p = ui.painter().clone();
-    super::row::paint_rounded_h_gradient(&p, rect, r(11.), Color32::from_rgb(35, 25, 34), AN_CARD);
-    p.rect_stroke(rect, r(11.0), Stroke::new(1.0, AN_BORDER), StrokeKind::Inside);
+    p.hline(rect.x_range(), rect.bottom(), Stroke::new(1., AN_SEP));
     p
 }
 
@@ -253,12 +223,12 @@ pub fn rail_card_height(range: RangeKind, most_count: usize, has_trakt: bool) ->
 /// Last 7 days uses a dedicated horizontal strip and is shorter.
 pub fn heatmap_height(range: RangeKind) -> f32 {
     match range {
-        RangeKind::Days7 => 118.0,
+        RangeKind::Days7 => 188.0,
         _ => 188.0,
     }
 }
 
-/// Watch Time section: heading + value + comparison + 84px chart.
+/// Watch time section: heading + value + comparison + 84px chart.
 pub fn chart_height() -> f32 {
     178.0
 }
@@ -294,7 +264,7 @@ pub fn plan_heatmap(days: i64, width: f32, today: NaiveDate) -> HeatPlan {
         let offset = start.weekday().num_days_from_monday() as i64;
         let weeks = (offset + days + 6) / 7;
         let capacity = ((width + 3.) / 12.).floor().max(1.) as i64;
-        let group = (weeks + capacity - 1) / capacity;
+        let group = if days <= 366 { 1 } else { (weeks + capacity - 1) / capacity };
         ((weeks + group - 1) / group, group * 7)
     };
     HeatPlan { cols: cols as usize, pitch: (width + 3.) / cols as f32, bucket_days }
@@ -367,7 +337,7 @@ pub fn render_analytics_panel(
     let start = today - Duration::days(days - 1);
 
     // =====================================================================
-    // Shared top surface: Activity + separator + Watch Time
+    // Shared top surface: Activity + separator + Watch time
     // =====================================================================
     let hm_h = activity_height(days);
     let wt_h = chart_height();
@@ -384,20 +354,22 @@ pub fn render_analytics_panel(
         font(16.0, true),
         TEXT,
     );
-    let dd_rect = Rect::from_min_size(pos2(inner_r - 104.0, top_rect.min.y + 9.0), vec2(104.0, 22.0));
+    let dd_rect = Rect::from_min_size(pos2(inner_r - 126.0, top_rect.min.y + 1.0), vec2(126.0, 36.0));
     if let Some(sel) = range_dropdown(ui, dd_rect, range) {
         outcome = RailOutcome::SelectRange(sel);
     }
 
-    let strip = days <= 7;
-    let grid_x = inner_x + if strip { 0. } else { 29. };
-    let grid_y = top_rect.top() + if strip { 38. } else { 40. };
-    let plan = plan_heatmap(days, inner_r - grid_x, today);
-    let origin = if strip { start } else { start - Duration::days(start.weekday().num_days_from_monday() as i64) };
-    let rows = if strip { 1 } else { 7 };
-    let mut cells = Vec::with_capacity(plan.cols * rows);
+    let grid_y = top_rect.top() + 48.;
+    let plan = plan_heatmap(days, inner_r - inner_x - 32., today);
+    let cols = if days <= 7 { 1 } else { plan.cols };
+    let pitch = ((inner_r-inner_x-32.) / cols as f32).min(18.);
+    let side = (pitch - if pitch < 10. { 1. } else { 3. }).max(1.);
+    let grid_x = inner_r - pitch * cols as f32;
+    let origin = if days <= 7 { start } else { start - Duration::days(start.weekday().num_days_from_monday() as i64) };
+    let rows = 7;
+    let mut cells = Vec::with_capacity(cols * rows);
     let mut peak = 1;
-    for col in 0..plan.cols {
+    for col in 0..cols {
         for row in 0..rows {
             let first = origin + Duration::days(col as i64 * plan.bucket_days + row as i64);
             let mut date = first;
@@ -422,52 +394,30 @@ pub fn render_analytics_panel(
     }
 
     let small = font(10., false);
-    if !strip {
-        for (row, day) in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"].iter().enumerate() {
-            p.text(pos2(inner_x, grid_y + 7. + row as f32 * 17.), Align2::LEFT_CENTER, day, small.clone(), MUTED);
-        }
-        let y = grid_y + 132.;
-        let left = p.text(pos2(grid_x, y), Align2::LEFT_CENTER, start.format("%d %b %y").to_string(), small.clone(), MUTED);
-        let right = p.text(pos2(inner_r, y), Align2::RIGHT_CENTER, end.format("%d %b %y").to_string(), small.clone(), MUTED);
-        let weeks = plan.bucket_days / 7;
-        let label = if weeks > 1 { format!("{weeks} wk / col") } else { "Weekly".to_owned() };
-        if text_w(ui, &label, &small) + 12. <= right.left() - left.right() {
-            p.text(pos2((left.right() + right.left()) * 0.5, y), Align2::CENTER_CENTER, label, small.clone(), MUTED);
-        }
+    for row in 0..7 {
+        let day = origin + Duration::days(row);
+        p.text(pos2(grid_x - 8., grid_y + side/2. + row as f32 * 18.), Align2::RIGHT_CENTER,
+            day.format("%a").to_string(), small.clone(), MUTED);
+    }
+    if grid_x - inner_x > 152. {
+        p.text(pos2(inner_x, grid_y+8.), Align2::LEFT_CENTER,"Days watched",font(13.,true),TEXT);
+        let active = day_stats.values().filter(|d| d.date >= start && d.date <= end && d.watch_secs > 0).count();
+        p.text(pos2(inner_x,grid_y+38.),Align2::LEFT_CENTER,active.to_string(),font(24.,true),TEXT);
+        p.text(pos2(inner_x,grid_y+65.),Align2::LEFT_CENTER,start.format("From %d %b %Y").to_string(),small.clone(),MUTED);
     }
     let mut tip = None;
     for (col, row, dates, secs, sessions) in cells {
         let day = dates[0];
-        let x = grid_x + col as f32 * plan.pitch;
-        let y = grid_y + row as f32 * 17.;
-        let tile = Rect::from_min_size(pos2(x, y), vec2(plan.pitch - 3., if strip { 64. } else { 14. }));
+        let x = grid_x + col as f32 * pitch;
+        let y = grid_y + row as f32 * 18.;
+        let tile = Rect::from_min_size(pos2(x, y), vec2(side, side));
         let single = dates.len() == 1;
         let resp = ui.interact(tile, ui.scope_id().with(("history_activity", day)), if single { Sense::click() } else { Sense::hover() });
         let fill = heat_color(secs, peak);
-        if strip {
-            let shade = super::row::lerp_color(AN_CARD, fill, 0.48);
-            super::row::paint_rounded_h_gradient(&p, tile, r(7.), shade, fill);
-        } else {
-            p.rect_filled(tile, r(3.), fill);
-        }
-        if days == 1 {
-            let left = x + 13.;
-            p.text(pos2(left, y + 21.), Align2::LEFT_CENTER, day.format("%a, %d %b %Y").to_string(),
-                font(13., true), TEXT);
-            let label = if sessions == 1 { "1 session".to_owned() } else { format!("{sessions} sessions") };
-            p.text(pos2(left, y + 43.), Align2::LEFT_CENTER, label, font(11., false), TEXT);
-            p.text(pos2(tile.right() - 13., tile.center().y), Align2::RIGHT_CENTER,
-                format_duration_short(secs), font(18., true), TEXT);
-        } else if strip {
-            let cx = tile.center().x;
-            let color = if secs > 0 { Color32::WHITE } else { MUTED };
-            p.text(pos2(cx, y + 13.), Align2::CENTER_CENTER, day.format("%a").to_string(), small.clone(), color);
-            p.text(pos2(cx, y + 32.), Align2::CENTER_CENTER, day.format("%d").to_string(), font(16., true), TEXT);
-            p.text(pos2(cx, y + 51.), Align2::CENTER_CENTER, day.format("%b").to_string(), small.clone(), color);
-        }
+        p.rect_filled(tile, r(3.), fill);
         let selected = selected_day.is_some_and(|d| dates.contains(&d));
         if selected || resp.hovered() {
-            p.rect_stroke(tile, r(if strip { 7. } else { 3. }), Stroke::new(if selected { 2. } else { 1. }, TEXT), StrokeKind::Inside);
+            p.rect_stroke(tile, r(3.), Stroke::new(if selected { 2. } else { 1. }, TEXT), StrokeKind::Inside);
         }
         if resp.hovered() {
             if single { ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand); }
@@ -481,7 +431,7 @@ pub fn render_analytics_panel(
         if single && resp.clicked() { outcome = RailOutcome::ToggleDay(day); }
     }
 
-    // ----- Separator between Activity and Watch Time -----
+    // ----- Separator between Activity and Watch time -----
     let wt_top = top_rect.min.y + hm_h;
     let wt_rect = Rect::from_min_size(pos2(top_rect.min.x, wt_top), vec2(top_rect.width(), wt_h));
     p.line_segment(
@@ -489,19 +439,14 @@ pub fn render_analytics_panel(
         Stroke::new(1.0, AN_SEP),
     );
 
-    // ----- Watch Time -----
+    // ----- Watch time -----
     p.text(
         pos2(inner_x, wt_top + 20.0),
         Align2::LEFT_CENTER,
-        "Watch Time",
+        "Watch time",
         font(16.0, true),
         TEXT,
     );
-    let dd2 = Rect::from_min_size(pos2(inner_r - 104.0, wt_top + 9.0), vec2(104.0, 22.0));
-    if let Some(sel) = range_dropdown(ui, dd2, range) {
-        outcome = RailOutcome::SelectRange(sel);
-    }
-
     let secs_in = |from: NaiveDate, to: NaiveDate| -> u32 {
         day_stats
             .values()
@@ -647,7 +592,7 @@ pub fn render_analytics_panel(
     }
 
     // =====================================================================
-    // Most Watched
+    // Most watched
     // =====================================================================
     let mw_h = most_height(most_watched.len());
     let mw_rect = Rect::from_min_size(
@@ -659,20 +604,15 @@ pub fn render_analytics_panel(
     p.text(
         pos2(inner_x, mw_rect.min.y + 20.0),
         Align2::LEFT_CENTER,
-        "Most Watched",
+        "Most watched",
         font(16.0, true),
         TEXT,
     );
-    let dd3 = Rect::from_min_size(pos2(inner_r - 104.0, mw_rect.min.y + 9.0), vec2(104.0, 22.0));
-    if let Some(sel) = range_dropdown(ui, dd3, range) {
-        outcome = RailOutcome::SelectRange(sel);
-    }
-
     if most_watched.is_empty() {
         p.text(
             pos2(inner_x, mw_rect.min.y + 46.0),
             Align2::LEFT_CENTER,
-            "Nothing watched yet — your top titles will appear here.",
+            "No titles watched in this range.",
             font(11.5, false),
             MUTED,
         );
@@ -691,7 +631,7 @@ pub fn render_analytics_panel(
                 p.rect_filled(row_rect, r(8.0), HOVER);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            // Thumbnail spans the text + bar block (62x36).
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &m.title));
             let trect = Rect::from_min_size(pos2(row_rect.min.x, ry + 1.0), vec2(78.0, 44.0));
             paint_small_thumb(ui, textures, trect, m);
             let tx = trect.max.x + 11.0;
@@ -721,7 +661,7 @@ pub fn render_analytics_panel(
     }
 
     // =====================================================================
-    // History Tools
+    // History tools
     // =====================================================================
     let th_h = tools_height(trakt_connected);
     let th_rect = Rect::from_min_size(
@@ -733,14 +673,14 @@ pub fn render_analytics_panel(
     p.text(
         pos2(inner_x, th_rect.min.y + 20.0),
         Align2::LEFT_CENTER,
-        "History Tools",
+        "History tools",
         font(16.0, true),
         TEXT,
     );
     let tools: Vec<(&str, &str, ToolKind)> = vec![
-        ("Export History", "Save as JSON, CSV or TXT", ToolKind::Export),
-        ("Clear History", "Remove all watch records", ToolKind::Clear),
-        ("Merge/Sync History", "Sync from other devices", ToolKind::Sync),
+        ("Export history", "Save as JSON, CSV or TXT", ToolKind::Export),
+        ("Merge/sync with Trakt", if trakt_connected { "Sync with Trakt" } else { "Connect Trakt in Settings" }, ToolKind::Sync),
+        ("Clear history", "Remove all watch records", ToolKind::Clear),
     ];
     let mut ty = th_rect.min.y + 34.0;
     let row_h = 52.0;
@@ -750,13 +690,12 @@ pub fn render_analytics_panel(
         if resp.hovered() {
             p.rect_filled(row_rect, r(8.0), HOVER);
         }
-        // Icon tile with subtle square background.
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, *title));
         let tile = Rect::from_min_size(pos2(row_rect.min.x, row_rect.center().y - 16.0), vec2(32.0, 32.0));
-        p.rect_filled(tile, r(7.0), AN_TILE);
-        p.rect_stroke(tile, r(7.0), Stroke::new(1.0, AN_SEP), StrokeKind::Inside);
+
         draw_tool_icon(&p, tile.center(), *kind);
         let tx2 = tile.max.x + 11.0;
-        p.text(pos2(tx2, row_rect.min.y + 17.0), Align2::LEFT_CENTER, *title, font(12.5, true), TEXT);
+        p.text(pos2(tx2, row_rect.min.y + 17.0), Align2::LEFT_CENTER, *title, font(12.5, true), if matches!(kind, ToolKind::Clear) { ACCENT } else { TEXT });
         p.text(pos2(tx2, row_rect.min.y + 34.0), Align2::LEFT_CENTER, *desc, font(11.0, false), MUTED);
         draw_chev_right(&p, pos2(row_rect.max.x - 8.0, row_rect.center().y));
         if resp.clicked() {
@@ -804,35 +743,10 @@ fn draw_tool_icon(p: &egui::Painter, c: egui::Pos2, kind: ToolKind) {
 }
 
 fn paint_small_thumb(ui: &mut Ui, textures: &mut LruTextureCache, rect: Rect, m: &MostWatchedItem) {
-    let mut tex: Option<egui::TextureHandle> = None;
-    if let Some(p) = m.backdrop_path.as_ref().or(m.poster_path.as_ref()) {
-        tex = textures.get_or_request(ui.ctx(), &format!("{}:art", m.fingerprint), Some(p)).cloned();
-    }
-    if tex.is_none() {
-        if let Some(p) = &m.thumbnail_path {
-            tex = textures.get_or_request(ui.ctx(), &format!("history-thumb:{}", m.fingerprint), Some(p)).cloned();
-        }
-    }
     let p = ui.painter().clone();
-    if let Some(h) = tex {
-        let ts = h.size_vec2();
-        let (a, b) = if ts.x > 0.0 && ts.y > 0.0 {
-            let tr = rect.width() / rect.height();
-            let sr = ts.x / ts.y;
-            if sr > tr {
-                let mg = (1.0 - tr / sr) * 0.5;
-                (pos2(mg, 0.0), pos2(1.0 - mg, 1.0))
-            } else {
-                let mg = (1.0 - sr / tr) * 0.5;
-                (pos2(0.0, mg), pos2(1.0, 1.0 - mg))
-            }
-        } else {
-            (pos2(0.0, 0.0), pos2(1.0, 1.0))
-        };
-        egui::Image::new(egui::load::SizedTexture::from_handle(&h))
-            .uv(Rect::from_min_max(a, b))
-            .corner_radius(r(5.0))
-            .paint_at(ui, rect);
+    if let Some(h) = super::row::history_texture(ui, textures, &m.fingerprint, m.thumbnail_path.as_ref(),
+        m.backdrop_path.as_ref().or(m.poster_path.as_ref())) {
+        crate::design_tokens::paint_cover_image(ui, &h, rect, r(5.));
     } else {
         // Dark neutral fallback — never a bright placeholder.
         p.rect_filled(rect, r(5.0), Color32::from_rgb(0x1E, 0x1E, 0x22));
@@ -877,7 +791,7 @@ mod tests {
                 let lead = if days <= 7 { 0 } else { start.weekday().num_days_from_monday() as i64 };
                 assert!(plan.cols as i64 * plan.bucket_days >= days + lead);
                 assert!((plan.pitch * plan.cols as f32 - 252.).abs() < 0.001);
-                assert!(plan.pitch >= 12.);
+                if days == 365 { assert_eq!(plan.bucket_days, 7); assert!(plan.cols >= 53); } else { assert!(plan.pitch >= 12.); }
                 if days <= 7 { assert_eq!(plan.cols, days as usize); }
             }
         }
@@ -886,6 +800,7 @@ mod tests {
     #[test]
     fn activity_labels_stay_inside_their_section() {
         let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
         let mut textures = LruTextureCache::new();
         let today = Local::now().date_naive();
         for range in RangeKind::all() {
@@ -901,7 +816,14 @@ mod tests {
                 });
                 output.textures_delta.clear();
                 let mut labels = Vec::new();
+                let mut squares = 0;
                 for shape in output.shapes {
+                    if let egui::Shape::Rect(r) = &shape.shape {
+                        if r.rect.top() >= 48. && r.rect.bottom() < height && r.rect.width() > 2. {
+                            assert!((r.rect.width()-r.rect.height()).abs() < 0.1, "stretched activity cell");
+                            squares += 1;
+                        }
+                    }
                     if let egui::Shape::Text(text) = shape.shape {
                         if text.pos.y >= height { continue; }
                         let bounds = Rect::from_min_size(text.pos, text.galley.size());
@@ -911,6 +833,7 @@ mod tests {
                         labels.push(bounds);
                     }
                 }
+                assert!(squares > 0);
                 assert!(labels.len() >= 5);
             }
         }

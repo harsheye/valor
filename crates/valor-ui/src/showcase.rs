@@ -172,14 +172,12 @@ pub fn feature(
         button_painter.set_opacity(1. - transition);
         let inset = if play_button.is_pointer_button_down_on() { -1.5 } else { hover * 2. };
         button_painter.rect_filled(play.expand(inset), 20, Color32::from_gray((255. - 24. * hover) as u8));
+        crate::icons::paint_asset(&button_painter, Rect::from_center_size(
+            play.center() - vec2(if start > 0. { 34. } else { 22. }, 0.), Vec2::splat(18.)), "play", Color32::BLACK);
         button_painter.text(
-            play.center(),
+            play.center() + vec2(11., 0.),
             Align2::CENTER_CENTER,
-            if start > 0. {
-                "▶  Resume"
-            } else {
-                "▶  Play"
-            },
+            if start > 0. { "Resume" } else { "Play" },
             FontId::proportional(16.),
             Color32::BLACK,
         );
@@ -479,7 +477,7 @@ struct Tile {
 
 impl Tile {
     fn footer_height(&self) -> f32 {
-        self.clip_rows.as_ref().map_or(if self.start > 0. { 139. } else { 115. }, |rows| 86. + 18. * rows.len() as f32)
+        self.clip_rows.as_ref().map_or(if self.key.is_some() || self.start > 0. { 146. } else { 115. }, |rows| 86. + 18. * rows.len() as f32)
     }
 }
 
@@ -624,7 +622,7 @@ pub fn previews(
     }
     if arrow
         || !state.settings.skin_id.eq_ignore_ascii_case("netflix")
-        || state.settings_modal_open
+        || state.in_settings()
         || state.active_popup.is_some()
         || egui::Popup::is_any_open(ui.ctx())
     {
@@ -640,8 +638,8 @@ pub fn previews(
             d.insert_temp(dwell_id, (next.id, since));
             since
         });
-        let delay = if state.settings_reduce_motion { 0. } else { 0.24 };
-        if now - since < delay { ui.ctx().request_repaint(); }
+        let delay = 0.36;
+        if now - since < delay { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay - (now - since))); }
         now - since >= delay && !ui.input(|i| i.pointer.any_down())
     } else {
         ui.ctx().data_mut(|d| d.remove::<(Id, f64)>(dwell_id));
@@ -864,6 +862,7 @@ pub fn previews(
             17.,
             Color32::from_gray(if button.hovered() { 85 } else { 47 }),
         );
+        painter.circle_stroke(details.center(), 17., Stroke::new(1., Color32::GRAY));
         crate::icons::paint_asset(
             &painter, Rect::from_center_size(details.center(), vec2(21., 21.)),
             "caret-down", Color32::WHITE,
@@ -917,13 +916,18 @@ pub fn previews(
             );
         }
     } else {
+        let series = key.and_then(|k| state.library_cache.series_index.get(k))
+            .and_then(|&i| state.library_cache.series.get(i));
         let mut metadata = Vec::new();
         if let Some(info) = info.filter(|_| !episode_card) {
             if !info.release_year.is_empty() { metadata.push(info.release_year.clone()); }
             if !info.certification.is_empty() { metadata.push(info.certification.clone()); }
-            if key.is_some() && info.total_seasons > 0 {
+            if series.is_none() && key.is_some() && info.total_seasons > 0 {
                 metadata.push(format!("{} season{}", info.total_seasons, if info.total_seasons == 1 { "" } else { "s" }));
             }
+        }
+        if let Some(series) = series {
+            metadata.push(format!("{} season{}", series.season_count, if series.season_count == 1 { "" } else { "s" }));
         }
         let duration = if episode_card && item.duration <= 0. { episode.and_then(|d| d.runtime_mins).map_or(duration, |m| m as f64 * 60.) } else { duration };
         if duration > 0. { metadata.push(crate::shell::format_gallery_duration(duration)); }
@@ -932,20 +936,36 @@ pub fn previews(
         }
         let genres = info.map(|i| i.genres.iter().take(3).cloned().collect::<Vec<_>>().join("  •  ")).unwrap_or_default();
         let specs = metadata.join("   ·   ");
-        let (first, second) = if episode_card || start > 0. || genres.is_empty() || specs.is_empty() {
+        let (first, second) = if key.is_some() || start > 0. || genres.is_empty() || specs.is_empty() {
             (label, if specs.is_empty() { genres } else { specs })
         } else { (specs, genres) };
-        for (text, y, size, color) in [(first, 44., 14., Color32::WHITE), (second, 68., 13., Color32::from_gray(208))] {
-            let font = FontId::proportional(size);
-            painter.text(p + vec2(0., y), Align2::LEFT_TOP,
-                crate::ui_helpers::truncate_text_exact(&painter, &text, font.clone(), w - 32.),
-                font, color);
+        let right = panel.right() - 16.;
+        let line = p.y + 57.;
+        let reserve = series.map_or(0., |s| crate::netflix_library::series_status(&painter, pos2(right, line), s));
+        let mut left = p.x;
+        let mut name = first.as_str();
+        if let (Some(sn), Some(en)) = (item.season_number, item.episode_number) {
+            let marker = format!("S{sn}:E{en}");
+            let tag = painter.layout_no_wrap(marker.clone(), FontId::proportional(13.), Color32::WHITE);
+            let rect = Rect::from_min_size(pos2(left,line-10.),vec2(tag.size().x+16.,20.));
+            painter.rect_filled(rect,10,Color32::from_white_alpha(24));
+            painter.galley(pos2(left+8.,line-tag.size().y/2.),tag,Color32::WHITE);
+            left = rect.right()+8.;
+            name = name.strip_prefix(&marker).unwrap_or(name).trim();
         }
-        if start > 0. && duration > 0. {
-            let bar = p + vec2(0., 103.);
-            let len = (panel.width() - 32.).max(1.);
+        for (text,x,y,limit) in [(name,left,line,right-reserve),(second.as_str(),p.x,line+26.,right)] {
+            let font = FontId::proportional(14.);
+            painter.text(pos2(x,y), Align2::LEFT_CENTER,
+                crate::ui_helpers::truncate_text_exact(&painter, text, font.clone(), (limit-x).max(1.)),
+                font, Color32::from_gray(191));
+        }
+        let fraction = if start > 0. && duration > 0. { start/duration }
+            else { series.filter(|_| !episode_card).map_or(0., |s| s.progress as f64) };
+        if fraction > 0. {
+            let bar = pos2(p.x, panel.bottom() - 18.);
+            let len = (panel.right() - 16. - bar.x).max(1.);
             painter.hline(bar.x..=bar.x + len, bar.y, Stroke::new(3., Color32::from_gray(85)));
-            painter.hline(bar.x..=bar.x + len * (start / duration).clamp(0., 1.) as f32,
+            painter.hline(bar.x..=bar.x + len * fraction.clamp(0., 1.) as f32,
                 bar.y, Stroke::new(3., Color32::from_rgb(232, 20, 32)));
         }
     }
@@ -959,6 +979,7 @@ pub fn previews(
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn window_controls(ui: &Ui, action: &mut crate::shell::ShellAction, background: bool) {
     let ctx = ui.ctx();
     let id = Id::unique("netflix_window");

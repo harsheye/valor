@@ -2017,8 +2017,8 @@ fn render_playlist_detail_page(
         });
 
     if more_open && more_btn_rect != Rect::NOTHING {
-        let menu_w = 180.0;
-        let menu_h = 76.0;
+        let menu_w = 238.0;
+        let menu_h = 88.0;
         let screen = ui.ctx().content_rect();
         let pos = pos2(
             (more_btn_rect.min.x).min(screen.max.x - menu_w - 12.0),
@@ -2028,55 +2028,16 @@ fn render_playlist_detail_page(
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ui.ctx(), |ui| {
-                egui::Frame::new()
-                    .fill(tokens.chrome_bg)
-                    .stroke(Stroke::new(1.0, tokens.divider))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(egui::Margin::same(6))
-                    .show(ui, |ui| {
-                        ui.set_width(menu_w - 12.0);
-                        let (ren_r, ren_resp) =
-                            ui.allocate_exact_size(vec2(menu_w - 12.0, 32.0), Sense::click());
-                        if ren_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            ui.painter().rect_filled(
-                                ren_r,
-                                CornerRadius::same(7),
-                                tokens.hover_fill,
-                            );
-                        }
-                        ui.painter().text(
-                            pos2(ren_r.left() + 10.0, ren_r.center().y),
-                            Align2::LEFT_CENTER,
-                            "Rename",
-                            FontId::proportional(13.0),
-                            tokens.text_primary,
-                        );
-                        if ren_resp.clicked() {
+                crate::more::frame().show(ui, |ui| {
+                        crate::more::begin(ui,224.,74.);
+                        if crate::more::row(ui,"pencil-simple","Rename") {
                             editing_title_id = Some(pl_id.clone());
                             edit_buf = pl.name.clone();
                             request_title_focus = true;
                             more_open = false;
                         }
 
-                        let (del_r, del_resp) =
-                            ui.allocate_exact_size(vec2(menu_w - 12.0, 32.0), Sense::click());
-                        if del_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            ui.painter().rect_filled(
-                                del_r,
-                                CornerRadius::same(7),
-                                tokens.danger_bg,
-                            );
-                        }
-                        ui.painter().text(
-                            pos2(del_r.left() + 10.0, del_r.center().y),
-                            Align2::LEFT_CENTER,
-                            "Delete playlist",
-                            FontId::proportional(13.0),
-                            tokens.danger,
-                        );
-                        if del_resp.clicked() {
+                        if crate::more::row(ui,"trash","Delete playlist") {
                             delete_confirm_id = Some(pl_id.clone());
                             more_open = false;
                         }

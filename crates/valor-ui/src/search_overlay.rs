@@ -745,6 +745,12 @@ fn fmt_runtime(secs: f64) -> String {
     }
 }
 
+// The input and results live on separate layers. Share one clock so typing
+// during the reveal keeps the two surfaces attached without restarting it.
+pub(crate) fn opening(ui: &Ui, reduced: bool) -> f32 {
+    crate::motion::popup(ui, egui::Id::unique("search_surface_open"), reduced)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_search_overlay(
     ui: &mut Ui,
@@ -771,7 +777,7 @@ pub fn render_search_overlay(
         return;
     }
     if state.search_dropdown_dismissed
-        || state.settings_modal_open
+        || state.in_settings()
         || state.theme_modal_open
     {
         return;
@@ -787,7 +793,11 @@ pub fn render_search_overlay(
             )
         });
 
-    let modal_bounds: Option<Rect> = ui.ctx().data(|d| d.get_temp(egui::Id::unique("valor_search_modal_bounds")));
+    let modal_bounds: Option<Rect> = if state.active_popup == Some(crate::shell_state::ActivePopupMenu::SmallSearch) {
+        ui.ctx().data(|d| d.get_temp(egui::Id::unique("valor_search_modal_bounds")))
+    } else {
+        None
+    };
     let drop_w = modal_bounds.map(|r| r.width()).unwrap_or_else(|| 640.0_f32.min((window_rect.width() - 32.0).max(300.0)));
     let drop_x = modal_bounds.map(|r| r.left()).unwrap_or_else(|| {
         (search_r.center().x - drop_w * 0.5)
@@ -939,9 +949,13 @@ pub fn render_search_overlay(
 
     let area_resp = egui::Area::new(egui::Id::unique("valor_global_search_dropdown"))
         .order(egui::Order::Foreground)
+        .fade_in(modal_bounds.is_none() && !state.settings_reduce_motion)
         .constrain(modal_bounds.is_none())
         .fixed_pos(Pos2::new(drop_x, drop_y))
         .show(ui.ctx(), |ui| {
+            if modal_bounds.is_some() {
+                ui.multiply_opacity(0.18 + 0.82 * opening(ui, state.settings_reduce_motion));
+            }
             Frame::new()
                 .fill(card_bg)
                 .stroke(Stroke::new(1.0, PANEL_STROKE))

@@ -1,7 +1,4 @@
-use crate::{
-    shell::ShellAction,
-    shell_state::{ShellState, ThisPcViewMode},
-};
+use crate::{shell::ShellAction, shell_state::ShellState};
 use egui::{Color32, Key, Response, Ui};
 use std::path::{Path, PathBuf};
 use valor_core::models::MediaItem;
@@ -9,16 +6,6 @@ use valor_core::models::MediaItem;
 struct Drag(Vec<PathBuf>);
 
 pub fn files(state: &ShellState) -> &[MediaItem] {
-    if state.this_pc_view == ThisPcViewMode::Columns {
-        if let Some(folder) = state
-            .folder_cache
-            .folder_cards
-            .iter()
-            .find(|f| Some(&f.path) == state.this_pc_column_selected.as_ref())
-        {
-            return &folder.kids;
-        }
-    }
     &state.folder_cache.visible_videos
 }
 

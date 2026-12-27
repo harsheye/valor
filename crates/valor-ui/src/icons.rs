@@ -628,17 +628,38 @@ icon_assets! {
 }
 
 fn supplied(id: &str) -> Option<&'static str> {
+    match id {
+        "heart" => return Some(include_str!("../../../assets/icons/valor-icons/actions/favourite.svg")),
+        "dots-three" | "action.dots_horizontal" | "more-horizontal" => return Some(include_str!("../../../assets/icons/valor-icons/actions/more.svg")),
+        "queue" | "transport.playlist" => return Some(include_str!("../../../assets/icons/valor-icons/actions/queue.svg")),
+        "restart" => return Some(include_str!("../../../assets/icons/valor-icons/actions/restart.svg")),
+        "play" | "transport.play" => return Some(include_str!("../../../assets/icons/valor-icons/actions/resume.svg")),
+        "wishlist" => return Some(include_str!("../../../assets/icons/valor-icons/actions/wishlist.svg")),
+        "4k" => return Some(include_str!("../../../assets/icons/valor-icons/badges/4k.svg")),
+        "remote-wifi" => return Some(include_str!("../../../assets/icons/valor-icons/badges/remote-wifi.svg")),
+        "episodes" => return Some(include_str!("../../../assets/icons/valor-icons/player/episodes.svg")),
+        "picture-in-picture" | "transport.pip" => return Some(include_str!("../../../assets/icons/valor-icons/player/pip.svg")),
+        "speedometer" | "transport.speed" | "dock.speed" => return Some(include_str!("../../../assets/icons/valor-icons/player/speed.svg")),
+        "subtitles" | "transport.subtitles" | "dock.subtitles" => return Some(include_str!("../../../assets/icons/valor-icons/player/subtitles.svg")),
+        "sidebar-collapse" => return Some(include_str!("../../../assets/icons/valor-icons/sidebar/collapse.svg")),
+        "nav.favourites" => return Some(include_str!("../../../assets/icons/valor-icons/sidebar/favourites.svg")),
+        "nav.history" | "history" => return Some(include_str!("../../../assets/icons/valor-icons/sidebar/history.svg")),
+        "nav.library" => return Some(include_str!("../../../assets/icons/valor-icons/sidebar/library.svg")),
+        "nav.lists" => return Some(include_str!("../../../assets/icons/valor-icons/sidebar/lists.svg")),
+        "nav.stream" | "globe" | "network" => return Some(include_str!("../../../assets/icons/valor-icons/sidebar/network.svg")),
+        "nav.playlists" => return Some(include_str!("../../../assets/icons/valor-icons/sidebar/playlists.svg")),
+        "nav.scans" => return Some(include_str!("../../../assets/icons/valor-icons/sidebar/scans.svg")),
+        "nav.this_pc" | "computer" => return Some(include_str!("../../../assets/icons/valor-icons/sidebar/this-mac.svg")),
+        "fix-match" => return Some(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="14" width="8" height="8" rx="2"/><rect x="14" y="2" width="8" height="8" rx="2" stroke-dasharray="2 5"/><path d="M10 2H9a3 3 0 0 0-3 3v5m-3-3 3 3 3-3"/></svg>"#),
+        _ => {}
+    }
     asset(match id {
         "settings.integrations" => "plugs",
         "nav.select_media" | "home" => "house-line",
-        "nav.this_pc" | "computer" => "desktop",
-        "nav.library" => "books",
-        "nav.stream" | "globe" | "network" => "cloud",
         "hamburger" | "menu" | "action.list" | "view-list" => "list",
         "nav.settings" | "settings" => "gear-six",
         "filter" => "sliders",
         "action.back" | "back" => "arrow-left",
-        "nav.history" | "history" => "clock-counter-clockwise",
         "action.folder" => "folder",
         "action.folder_plus" => "folder-plus",
         "action.grid" | "view-grid" => "squares-four",
@@ -652,28 +673,21 @@ fn supplied(id: &str) -> Option<&'static str> {
         "action.bookmark" => "bookmark-simple",
         "action.edit" => "pencil-simple",
         "transport.audio" => "music-note-simple",
-        "transport.speed" | "dock.speed" => "speedometer",
         "dock.lock" => "lock-simple",
         "video" => "film-strip",
         "tv" => "television-simple",
-        "4k" => "four-k",
         "action.search" | "search" => "magnifying-glass",
-        "action.dots_horizontal" | "more-horizontal" => "dots-three",
         "action.dots_vertical" | "more-vertical" => "dots-three-vertical",
         "action.close" | "close" => "x",
         "action.trash" => "trash",
         "minimize" => "minus",
         "maximize" => "frame-corners",
         "restore" => "arrows-in-simple",
-        "transport.play" => "play",
         "transport.pause" => "pause",
         "transport.volume" => "speaker-simple-high",
         "transport.volume_mute" => "speaker-simple-slash",
         "transport.fullscreen" => "corners-out",
         "transport.exit_fullscreen" => "corners-in",
-        "transport.pip" => "picture-in-picture",
-        "transport.subtitles" | "dock.subtitles" => "subtitles",
-        "transport.playlist" => "queue",
         "cast" => "screencast",
         "refresh" => "arrows-clockwise",
         other => other,
@@ -700,7 +714,7 @@ fn icon_pixels(ctx: &Context, rect: Rect) -> (Rect, u32) {
     (Rect::from_min_size(min / scale, extent / scale), size)
 }
 
-pub(crate) fn paint_asset(painter: &egui::Painter, rect: Rect, name: &'static str, tint: Color32) -> bool {
+pub fn paint_asset(painter: &egui::Painter, rect: Rect, name: &'static str, tint: Color32) -> bool {
     let rect = caret_bounds(rect, name);
     let ctx = painter.ctx();
     let (rect, size) = icon_pixels(ctx, rect);
@@ -891,5 +905,14 @@ fn every_supplied_svg_has_smooth_edges_at_control_sizes() {
             assert!(image.pixels.iter().any(|p| matches!(p.a(), 1..=254)),
                 "missing edge coverage at {size}px for {}", path.display());
         }
+    }
+}
+
+
+#[test]
+fn valor_icons_render_at_menu_size() {
+    for id in ["heart", "dots-three", "queue", "restart", "play", "wishlist", "4k", "remote-wifi", "episodes", "picture-in-picture", "speedometer", "subtitles", "sidebar-collapse", "nav.favourites", "nav.history", "nav.library", "nav.lists", "nav.stream", "nav.playlists", "nav.scans", "nav.this_pc", "fix-match"] {
+        let image = render_svg_to_image(supplied(id).unwrap(), 20, 20).unwrap();
+        assert!(image.pixels.iter().any(|pixel| pixel.a() > 128), "{id}");
     }
 }

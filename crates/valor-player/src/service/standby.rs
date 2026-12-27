@@ -173,6 +173,9 @@ impl PlayerCore {
         let monitor = mpv.create_client(None).ok();
         let _ = mpv.observe_property("time-pos", Format::Double, 1);
         let _ = mpv.observe_property("duration", Format::Double, 2);
+        if let Some(prefs) = &core.video_preferences {
+            prefs.apply(&mpv);
+        }
         apply_track_preferences_to_mpv(
             &mpv,
             &core.preferred_audio_lang,

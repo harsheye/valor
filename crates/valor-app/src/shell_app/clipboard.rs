@@ -168,76 +168,30 @@ impl StreamBar {
     }
     pub(super) fn show(&mut self, ctx: &egui::Context) -> StreamAction {
         use egui::{
-            vec2, Align, Button, Color32, CornerRadius, Frame, Id, Key, Layout, Margin,
+            vec2, Button, Color32, CornerRadius, Frame, Id, Key, Margin,
             RichText, Stroke, TextEdit,
         };
         let id = Id::unique("network_stream_bar");
         let mut close = false;
         let mut submit = false;
-        let surface = Color32::from_rgb(24, 24, 30);
+        let surface = Color32::from_rgb(14, 12, 14);
         let border = Color32::from_white_alpha(26);
-        let modal = stream_ui::dialog(id).show(ctx, |ui| {
-                let width = stream_ui::width(ctx, 460.);
+        let mut dialog=stream_ui::dialog(id);
+        dialog.frame=dialog.frame.map(|f|f.corner_radius(20));
+        let modal = dialog.show(ctx, |ui| {
+                let width = stream_ui::width(ctx, 552.);
+                let roomy = ctx.content_rect().height() >= 640. && self.extra.is_empty();
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = vec2(8., 8.);
                 ui.visuals_mut().override_text_color = Some(Color32::WHITE);
                 let muted = Color32::from_gray(165);
 
-                // Hero header with soft ambient glow and NO eyebrow dot
-                let (hdr, _) = ui.allocate_exact_size(vec2(width, 72.), egui::Sense::hover());
-                let hp = ui.painter_at(hdr.expand(24.));
-                let glow_c = egui::pos2(hdr.left() + 54., hdr.top() + 18.);
-                for (r, a) in [(115., 9), (74., 15)] {
-                    hp.circle_filled(glow_c, r, Color32::from_rgba_unmultiplied(229, 9, 20, a));
-                }
-                let badge_label = if self.resume { "RESUME" } else { "OPEN STREAM" };
-                let bf = egui::FontId::proportional(10.);
-                let bcol = Color32::from_rgb(255, 138, 144);
-                let bg_w = ui.painter().layout_no_wrap(badge_label.into(), bf.clone(), bcol).size().x + 16.;
-                let br = egui::Rect::from_min_size(hdr.min, vec2(bg_w, 20.));
-                ui.painter().rect_filled(br, CornerRadius::same(10), Color32::from_rgba_unmultiplied(229, 9, 20, 36));
-                ui.painter().rect_stroke(br, CornerRadius::same(10), Stroke::new(1., Color32::from_rgba_unmultiplied(229, 9, 20, 100)), egui::StrokeKind::Inside);
-                ui.painter().text(br.center(), egui::Align2::CENTER_CENTER, badge_label, bf, bcol);
-
-                let close_r = egui::Rect::from_center_size(
-                    egui::pos2(hdr.right() - 15., hdr.top() + 14.),
-                    vec2(30., 30.),
-                );
-                let close_resp = ui
-                    .interact(close_r, id.with("hdr_close"), egui::Sense::click())
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .on_hover_text("Close (Esc)");
-                ui.painter().circle_filled(
-                    close_r.center(),
-                    14.,
-                    Color32::from_white_alpha(if close_resp.hovered() { 38 } else { 18 }),
-                );
-                let xs = Stroke::new(1.6, Color32::from_white_alpha(230));
-                ui.painter().line_segment([close_r.center() + vec2(-4.2, -4.2), close_r.center() + vec2(4.2, 4.2)], xs);
-                ui.painter().line_segment([close_r.center() + vec2(4.2, -4.2), close_r.center() + vec2(-4.2, 4.2)], xs);
-                if close_resp.clicked() {
-                    close = true;
-                }
-
-                ui.painter().text(
-                    egui::pos2(hdr.left(), hdr.top() + 39.),
-                    egui::Align2::LEFT_CENTER,
-                    if self.resume { "Resume playback" } else { "Open a stream" },
-                    egui::FontId::proportional(21.5),
-                    Color32::WHITE,
-                );
-                ui.painter().text(
-                    egui::pos2(hdr.left(), hdr.top() + 62.),
-                    egui::Align2::LEFT_CENTER,
-                    if self.resume {
-                        "Paste the original ZIP to resume or a new link to open it."
-                    } else {
-                        "Paste a video, playlist, magnet, torrent, or ZIP link."
-                    },
-                    egui::FontId::proportional(12.5),
-                    muted,
-                );
-                ui.add_space(8.);
+                let bg=ui.painter().add(egui::Shape::Noop);
+                close=stream_ui::stream_header(ui,if self.resume{"Resume playback"}else{"Open a stream"},false);
+                ui.vertical_centered(|ui|{
+                    ui.label(RichText::new(if self.resume{"Paste the original ZIP to resume or a new link to open it."}else{"Paste a link and press play."}).size(14.).color(muted));
+                });
+                ui.add_space(if roomy {22.}else{6.});
 
                 // macOS delivers Ctrl+V as a key event. Feed it through the
                 // same paste handling as Cmd+V without duplicating native pastes.
@@ -254,10 +208,10 @@ impl StreamBar {
                 // Primary link slot: clean single-line card (no ugly 5-line raw dump, no floating Done button)
                 // A single-line TextEdit strips line breaks before validation. Route
                 // multi-part pastes through the same fields as the ZIP editor.
-                if !self.focused || ui.memory(|m| m.has_focus(id.with("url")) || m.focused().is_none()) {
+                if (!self.focused && self.extra.is_empty()) || ui.memory(|m| m.has_focus(id.with("url")) || m.focused().is_none()) {
                     let pasted = ui.input_mut(|i| {
                         let index = i.events.iter().position(|event|
-                            matches!(event, egui::Event::Paste(text) if text.lines().count() > 1 || self.resume || !self.raw_edit))?;
+                            matches!(event, egui::Event::Paste(text) if text.lines().count() > 1 || self.resume || (self.extra.is_empty() && !self.raw_edit)))?;
                         Some(i.events.remove(index))
                     });
                     if let Some(egui::Event::Paste(text)) = pasted {
@@ -272,7 +226,7 @@ impl StreamBar {
                 }
                 let first_line = self.input.lines().map(str::trim).find(|l| !l.is_empty());
                 let mut raw_edit = self.raw_edit;
-                let show_card = width >= 280. && !raw_edit
+                let show_card = self.extra.is_empty() && width >= 280. && !raw_edit
                     && first_line.is_some_and(|l| valor_ui::media_stats::inspect_url(l).is_remote);
 
                 let mut field_enter = false;
@@ -289,20 +243,19 @@ impl StreamBar {
                     };
                     let (cr, cresp) = ui.allocate_exact_size(vec2(width, 46.), egui::Sense::click());
                     let p = ui.painter();
-                    p.rect_filled(cr, CornerRadius::same(10), surface);
+                    p.rect_filled(cr, CornerRadius::same(23), surface);
                     p.rect_stroke(
                         cr,
-                        CornerRadius::same(10),
+                        CornerRadius::same(23),
                         Stroke::new(1., if cresp.hovered() { Color32::from_white_alpha(52) } else { border }),
                         egui::StrokeKind::Inside,
                     );
-                    let pill_r = egui::Rect::from_min_size(egui::pos2(cr.left() + 10., cr.center().y - 11.), vec2(46., 22.));
-                    p.rect_filled(pill_r, CornerRadius::same(6), Color32::from_white_alpha(18));
-                    p.text(pill_r.center(), egui::Align2::CENTER_CENTER, if self.extra.is_empty() { "Link" } else { "Part 1" }, egui::FontId::proportional(11.), Color32::from_gray(215));
-
+                    let pill_r = egui::Rect::from_center_size(cr.left_center()+vec2(26.,0.),vec2(18.,18.));
+                    link_icon(p,pill_r.center());
                     let clear_r = egui::Rect::from_center_size(egui::pos2(cr.right() - 20., cr.center().y), vec2(26., 26.));
                     let paste_r = egui::Rect::from_center_size(egui::pos2(clear_r.left() - 22., cr.center().y), vec2(32., 26.));
-                    let text_max = (paste_r.left() - pill_r.right() - 18.).max(60.);
+                    let text_max = (paste_r.left() - pill_r.right() - 49.).max(60.);
+                    if pasted_link(self.input.trim()).is_ok(){check_icon(p,paste_r.left_center()-vec2(17.,0.));}
                     let short_txt = valor_ui::ui_helpers::truncate_text_exact(
                         p, &display, egui::FontId::proportional(12.5), text_max,
                     );
@@ -350,13 +303,13 @@ impl StreamBar {
                         raw_edit = true;
                         self.focused = false;
                     }
-                } else {
+                } else if self.extra.is_empty() {
                     let active = !self.focused || ui.memory(|m| m.has_focus(id.with("url")));
                     let field_frame = Frame::new()
                         .fill(surface)
-                        .corner_radius(CornerRadius::same(10))
-                        .stroke(Stroke::new(1., if active { Color32::from_rgba_unmultiplied(229, 9, 20, 150) } else { border }))
-                        .inner_margin(Margin::symmetric(12, 10));
+                        .corner_radius(CornerRadius::same(23))
+                        .stroke(Stroke::new(1., if active { Color32::from_rgb(223,110,135) } else { border }))
+                        .inner_margin(Margin { left: 46, right: 44, top: 14, bottom: 14 });
                     let field = field_frame
                         .show(ui, |ui| {
                             ui.add(
@@ -369,6 +322,10 @@ impl StreamBar {
                             )
                         })
                         .inner;
+                    link_icon(ui.painter(),field.rect.left_center()-vec2(22.,0.));
+                    if pasted_link(self.input.trim()).is_ok(){
+                        check_icon(ui.painter(),field.rect.right_center()+vec2(20.,0.));
+                    }
                     if !self.focused {
                         field.request_focus();
                         self.focused = true;
@@ -389,15 +346,15 @@ impl StreamBar {
                     ui.add_space(2.);
                     egui::ScrollArea::vertical()
                         .id_salt("more_zip_links")
-                        .max_height(132.)
+                        .max_height((ctx.content_rect().height()-396.).clamp(76.,172.))
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 6.;
-                            for (i, part) in self.extra.iter_mut().enumerate() {
+                            for (i, part) in std::iter::once(&mut self.input).chain(self.extra.iter_mut()).enumerate() {
                                 ui.horizontal(|ui| {
                                     ui.add_sized(
                                         vec2(48., 34.),
                                         egui::Label::new(
-                                            RichText::new(format!("Part {}", i + 2))
+                                            RichText::new(format!("Part {}", i + 1))
                                                 .size(11.5)
                                                 .color(Color32::from_gray(175)),
                                         ),
@@ -410,13 +367,18 @@ impl StreamBar {
                                         .inner_margin(Margin::symmetric(10, 7))
                                         .show(ui, |ui| {
                                             ui.set_width((part_w - 20.).max(60.));
-                                            ui.add(
-                                                TextEdit::singleline(part)
-                                                    .desired_width(f32::INFINITY)
-                                                    .frame(Frame::NONE)
-                                                    .font(egui::FontId::proportional(12.0))
-                                                    .hint_text("Paste additional ZIP part URL"),
-                                            );
+                                            let field = ui.add(TextEdit::singleline(part)
+                                                .id(if i == 0 { id.with("url") } else { id.with(("part",i)) })
+                                                .desired_width(f32::INFINITY)
+                                                .frame(Frame::NONE)
+                                                .font(egui::FontId::proportional(12.0))
+                                                .hint_text("Paste ZIP part URL"));
+                                            if i == 0 && !self.focused {
+                                                field.request_focus();
+                                                self.focused = true;
+                                            }
+                                            if field.changed() { self.error = None; }
+                                            field_enter |= field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                                         });
                                     let rm = ui
                                         .add(
@@ -437,22 +399,12 @@ impl StreamBar {
                         });
                 }
                 if let Some(i) = remove {
-                    self.extra.remove(i);
-                }
-
-                // Inline "+ Add part" link (no heavy button box, no floating Done button)
-                if self.extra.len() < 15 {
-                    let add_resp = ui.add(
-                        egui::Label::new(
-                            RichText::new("+ Add part")
-                                .size(12.5)
-                                .color(Color32::from_gray(180)),
-                        )
-                        .sense(egui::Sense::click()),
-                    );
-                    if add_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        self.extra.push(String::new());
+                    if i == 0 {
+                        self.input = self.extra.remove(0);
+                    } else {
+                        self.extra.remove(i-1);
                     }
+                    self.error = None;
                 }
 
                 if let Some(code) = self.error {
@@ -471,31 +423,47 @@ impl StreamBar {
                 ui.add_space(6.);
                 let enabled = !self.input.trim().is_empty();
                 let valid = enabled && pasted_link(self.input.trim()).is_ok();
-                ui.horizontal(|ui| {
-                    let hint = if valid {
-                        RichText::new("Link detected").size(12.).color(Color32::from_rgb(92, 214, 134))
-                    } else {
-                        RichText::new("Press ⌘V to paste quickly").size(12.).color(Color32::from_gray(132))
-                    };
-                    ui.label(hint);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let cta_label = if self.resume { "Resume" } else { "Play" };
-                        let cta = Button::new(
-                            RichText::new(cta_label)
-                                .size(13.5)
-                                .strong()
-                                .color(Color32::WHITE),
-                        )
-                        .fill(if enabled { stream_ui::RED } else { Color32::from_gray(55) })
-                        .stroke(Stroke::NONE)
-                        .corner_radius(9)
-                        .min_size(vec2(if width < 260. { 80. } else { 108. }, 36.));
-                        let play = ui
-                            .add_enabled(enabled, cta)
-                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                        submit = enabled && (play.clicked() || field_enter || (show_card && ui.input(|i| i.key_pressed(Key::Enter))));
-                    });
+                let hint=if valid{RichText::new("Link detected").size(12.).color(Color32::from_rgb(106,222,144))}
+                    else{RichText::new("Paste a video, playlist, torrent or ZIP link").size(12.).color(muted)};
+                ui.horizontal(|ui|{ui.add_space(16.);ui.label(hint);});
+                if roomy {ui.add_space(14.);}
+                if width>=300. && ctx.content_rect().height()>480. {
+                    let url=self.input.trim().to_ascii_lowercase();
+                    let kind=if valor_player::remote_zip::url_hints_zip(&url)||!self.extra.is_empty(){3}
+                        else if url.starts_with("magnet:")||url.contains(".torrent"){2}
+                        else if url.contains(".m3u")||url.contains(".pls"){1}else{0};
+                    let (bar,_)=ui.allocate_exact_size(vec2(width,48.),egui::Sense::hover());
+                    ui.painter().rect_filled(bar,12,surface);
+                    for (i,label) in ["Video","Playlist","Torrent","ZIP"].iter().enumerate(){
+                        let r=egui::Rect::from_min_size(bar.min+vec2(i as f32*width/4.,0.),vec2(width/4.,48.)).shrink(3.);
+                        let active=valid&&kind==i;
+                        if active{ui.painter().rect(r,9,valor_ui::ui_kit::page_colors(ui.ctx()).1,Stroke::new(1.,Color32::from_rgb(224,115,138)),egui::StrokeKind::Inside);}
+                        let ink=if active{Color32::WHITE}else{muted};
+                        let offset=if width>=390.{12.}else{0.};
+                        if offset>0. {kind_icon(ui.painter(),r.center()-vec2(25.,0.),i,ink);}
+                        ui.painter().text(r.center()+vec2(offset,0.),egui::Align2::CENTER_CENTER,*label,egui::FontId::proportional(13.),ink);
+                    }
+                }
+                if roomy {ui.add_space(24.);}
+                ui.vertical_centered(|ui|{
+                    let cta=stream_ui::button(if self.resume{"Resume"}else{"Play"},true,width.min(254.)).fill(Color32::from_rgb(199,40,35)).corner_radius(26).min_size(vec2(width.min(254.),if roomy{52.}else{40.}));
+                    let play=ui.add_enabled(enabled,cta).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let c=play.rect.center()-vec2(if self.resume{39.}else{29.},0.);
+                    ui.painter().add(egui::Shape::convex_polygon(vec![c+vec2(-4.,-7.),c+vec2(7.,0.),c+vec2(-4.,7.)],if enabled{Color32::WHITE}else{muted},Stroke::NONE));
+                    submit=enabled&&(play.clicked()||field_enter||(show_card&&ui.input(|i|i.key_pressed(Key::Enter))));
                 });
+                if self.extra.len()<15 {
+                    if roomy {ui.add_space(6.);}
+                    ui.vertical_centered(|ui|{
+                        if ui.add(egui::Button::new(RichText::new("+ Add part").size(15.).color(Color32::from_gray(198))).frame(false)).clicked(){
+                            self.extra.push(String::new());
+                        }
+                    });
+                }
+                stream_ui::stream_background(ui,bg);
+                if ctx.current_pass_index()==0 && ui.min_rect().center().distance(ctx.content_rect().center())>1. {
+                    ctx.request_discard("Center resized stream form");
+                }
             });
         if close || modal.should_close() {
             return StreamAction::Close;
@@ -516,6 +484,33 @@ impl StreamBar {
             }
         }
         StreamAction::Keep
+    }
+}
+
+use egui::{vec2, Color32, Stroke};
+fn check_icon(p:&egui::Painter,c:egui::Pos2){
+    let pen=Stroke::new(1.6,Color32::from_rgb(115,211,144));
+    p.circle_stroke(c,8.,pen);
+    p.add(egui::Shape::line(vec![c+vec2(-4.,0.),c+vec2(-1.,3.),c+vec2(4.,-3.)],pen));
+}
+fn link_icon(p:&egui::Painter,c:egui::Pos2){
+    let pen=Stroke::new(1.6,Color32::from_rgb(231,114,137));
+    for k in [-1.,1.] {
+        p.add(egui::Shape::line([(1.,3.),(-1.,3.),(-3.,1.),(-3.,-2.),(1.,-6.),(4.,-7.),(7.,-4.),(6.,-1.),(4.,1.)].map(|(x,y)|c+vec2(x*k,y*k)).to_vec(),pen));
+    }
+}
+fn kind_icon(p:&egui::Painter,c:egui::Pos2,i:usize,ink:Color32){
+    let pen=Stroke::new(1.4,ink);
+    match i {
+        0|1=>{valor_ui::icons::paint_asset(p,egui::Rect::from_center_size(c,vec2(17.,17.)),if i==0{"film-strip"}else{"queue"},ink);}
+        2=>{
+            p.add(egui::Shape::line([(-6.,-6.),(-6.,2.),(-4.,5.),(0.,7.),(4.,5.),(6.,2.),(6.,-6.),(3.,-6.),(3.,2.),(0.,4.),(-3.,2.),(-3.,-6.),(-6.,-6.)].map(|(x,y)|c+vec2(x,y)).to_vec(),pen));
+            for x in [-6.,3.] {p.line_segment([c+vec2(x,-3.),c+vec2(x+3.,-3.)],pen);}
+        }
+        _=>{
+            p.add(egui::Shape::closed_line([(-5.,-7.),(1.,-7.),(5.,-3.),(5.,7.),(-5.,7.)].map(|(x,y)|c+vec2(x,y)).to_vec(),pen));
+            for y in [-5.,-2.,1.,4.] {p.circle_filled(c+vec2(-2.,y),0.9,ink);}
+        }
     }
 }
 

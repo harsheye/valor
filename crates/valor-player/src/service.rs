@@ -112,7 +112,72 @@ pub struct RenderBridge {
 
 mod standby;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VideoPreferences {
+    decoder: String,
+    tone: String,
+    font: String,
+    color: String,
+    scale: u8,
+    backdrop: String,
+    audio: String,
+    subtitles: String,
+    show_subtitles: bool,
+    output: String,
+}
+
+impl From<&valor_core::settings::Settings> for VideoPreferences {
+    fn from(s: &valor_core::settings::Settings) -> Self {
+        Self {
+            decoder: s.decoding_mode.clone(),
+            tone: s.tone_mapping_mode.clone(),
+            font: s.subtitle_font.clone(),
+            color: s.subtitle_color.clone(),
+            scale: s.subtitle_scale_pct,
+            backdrop: s.subtitle_backdrop.clone(),
+            audio: s.default_audio_lang.clone(),
+            subtitles: s.default_sub_lang.clone(),
+            show_subtitles: s.subtitles_overlay,
+            output: s.display_output.clone(),
+        }
+    }
+}
+
+impl VideoPreferences {
+    fn hwdec(&self) -> &str {
+        match self.decoder.as_str() {
+            "software" => "no",
+            "d3d11va" | "nvdec" => &self.decoder,
+            _ => "auto-safe",
+        }
+    }
+
+    fn apply(&self, mpv: &Mpv) {
+        let _ = mpv.set_property("hwdec", self.hwdec());
+        // Keep the embedded SDR surface in Rec.709. The renderer cannot
+        // advertise HDR passthrough, even on an HDR-capable display.
+        let tone = match self.tone.as_str() {
+            "clip" | "hable" | "mobius" => self.tone.as_str(),
+            _ if self.output == "auto" && self.tone == "auto" => "auto",
+            _ => "bt.2446a",
+        };
+        let _ = mpv.set_property("tone-mapping", tone);
+        let font = if self.font == "Mono" { "monospace" } else { self.font.as_str() };
+        let _ = mpv.set_property("sub-font", font);
+        let _ = mpv.set_property("sub-scale", f64::from(self.scale.clamp(75,150)) / 100.);
+        let _ = mpv.set_property("sub-color", self.color.as_str());
+        let (style, color) = match self.backdrop.as_str() {
+            "transparent" => ("outline-and-shadow", "#00000000"),
+            "opaque" => ("background-box", "#FF000000"),
+            _ => ("background-box", "#AA000000"),
+        };
+        let _ = mpv.set_property("sub-border-style", style);
+        let _ = mpv.set_property("sub-back-color", color);
+    }
+}
+
 struct PlayerCore {
+    video_preferences: Option<VideoPreferences>,
     standby: Option<standby::Standby>,
     retired: Vec<standby::Standby>,
     network_cache: Arc<RwLock<NetworkCache>>,
@@ -368,6 +433,7 @@ impl PlayerService {
         let network_cache = Arc::new(RwLock::new(NetworkCache::default()));
         let seek_slot = Arc::new((StdMutex::new(SeekCoalesceSlot::default()), Condvar::new()));
         let core = PlayerCore {
+            video_preferences: None,
             seek_slot: Arc::clone(&seek_slot),
             standby: None,
             retired: Vec::new(),
@@ -488,6 +554,17 @@ impl PlayerService {
             seek_slot,
             seek_guard,
         }
+    }
+
+    pub fn set_video_preferences(&self, prefs: VideoPreferences) {
+        let mut core = self.core.lock();
+        if let Some(mpv) = core.mpv.as_ref() {
+            prefs.apply(mpv);
+        }
+        core.preferred_audio_lang.clone_from(&prefs.audio);
+        core.preferred_sub_lang.clone_from(&prefs.subtitles);
+        core.subtitles_enabled = prefs.show_subtitles;
+        core.video_preferences = Some(prefs);
     }
 
     pub fn set_network_cache(&self, config: NetworkCache) {
@@ -2618,7 +2695,8 @@ impl PlayerCore {
                     self.ever_loaded = false;
                     if let Some(mpv) = self.mpv.as_mut() {
                         let _ = mpv.command("vf", &["remove", "@dovi"]);
-                        let _ = mpv.set_property("hwdec", "auto-safe");
+                        let decoder = self.video_preferences.as_ref().map_or("auto-safe", VideoPreferences::hwdec);
+                        let _ = mpv.set_property("hwdec", decoder);
                     }
                     let mut snap = self.snapshot.write();
                     snap.state = PlaybackState::Loading;

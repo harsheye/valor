@@ -131,10 +131,109 @@ pub fn extract_thumbnail_to_file(
 
 #[cfg(not(windows))]
 pub fn extract_thumbnail_to_file(
-    _file_path: &std::path::Path,
-    _output_path: &std::path::Path,
-    _max_w: u32,
-    _max_h: u32,
+    file_path: &std::path::Path,
+    output_path: &std::path::Path,
+    max_w: u32,
+    max_h: u32,
 ) -> Result<(), String> {
-    Err("Thumbnail extraction only supported on Windows".into())
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let ffmpeg = valor_cast::find_binary("ffmpeg").ok_or("FFmpeg unavailable")?;
+    let dir = output_path.parent().ok_or("Missing thumbnail directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let scale =
+        format!("scale={max_w}:{max_h}:force_original_aspect_ratio=decrease:out_range=full");
+    // Seek past opening titles. Short clips may only have a frame at the start.
+    for seek in ["10", "0"] {
+        let tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        let out = tmp.reopen().map_err(|e| e.to_string())?;
+        let mut child = Command::new(&ffmpeg)
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-protocol_whitelist",
+                "file",
+                "-threads",
+                "1",
+                "-ss",
+                seek,
+                "-i",
+            ])
+            .arg(file_path)
+            .args([
+                "-map",
+                "0:V:0",
+                "-frames:v",
+                "1",
+                "-vf",
+                &scale,
+                "-pix_fmt",
+                "yuvj420p",
+                "-threads",
+                "1",
+                "-q:v",
+                "3",
+                "-c:v",
+                "mjpeg",
+                "-f",
+                "image2pipe",
+                "pipe:1",
+            ])
+            .stdout(out)
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(12) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Thumbnail extraction timed out".into());
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        if status.success() && tmp.as_file().metadata().is_ok_and(|m| m.len() > 0) {
+            // Publish only complete frames to the thumbnail directory index.
+            tmp.persist(output_path).map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+    }
+    Err("No video frame available".into())
+}
+
+#[cfg(all(test, not(windows)))]
+#[test]
+fn thumbnail_extractor_handles_short_clips_and_failed_inputs() {
+    let Some(ffmpeg) = valor_cast::find_binary("ffmpeg") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let video = dir.path().join("short clip.mp4");
+    let poster = dir.path().join("frame.jpg");
+    assert!(std::process::Command::new(ffmpeg)
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:duration=0.5",
+            "-c:v",
+            "mpeg4"
+        ])
+        .arg(&video)
+        .status()
+        .unwrap()
+        .success());
+    extract_thumbnail_to_file(&video, &poster, 384, 384).unwrap();
+    assert_eq!(image::image_dimensions(&poster).unwrap(), (384, 216));
+    let failed = dir.path().join("failed.jpg");
+    std::fs::write(&video, b"invalid video").unwrap();
+    assert!(extract_thumbnail_to_file(&video, &failed, 384, 384).is_err());
+    assert!(!failed.exists());
 }

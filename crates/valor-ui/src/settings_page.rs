@@ -1,7 +1,7 @@
 use egui::{
     pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId,
     Frame, Id, Key, Layout, Mesh, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
-    TextureHandle, TextureOptions, Ui, Vec2,
+    TextureHandle, TextureOptions, Ui,
 };
 use std::ops::RangeInclusive;
 
@@ -9,13 +9,12 @@ use crate::{
     cnx_kit::cnx_select,
     icons::IconRegistry,
     settings_components::{
-        action_button, paint_focus_ring, segmented_control, toggle, ButtonVariant, ThemeOption,
-        MIN_HIT_TARGET,
+        action_button, paint_focus_ring, toggle, ButtonVariant, ThemeOption, MIN_HIT_TARGET,
     },
     shell::ShellAction,
     shell_state::ShellState,
     shell_tokens::ShellTokens,
-    ui_kit::{contrast_on_accent, layout_single_line_ellipsis},
+    ui_kit::contrast_on_accent,
 };
 
 const AUDIO_LANG_OPTIONS: &[(&str, &str)] = &[
@@ -64,7 +63,6 @@ pub struct SettingsCategory {
     pub id: &'static str,
     pub title: &'static str,
     pub icon: &'static str,
-    pub description: &'static str,
 }
 
 pub const SETTINGS_CATEGORIES: &[SettingsCategory] = &[
@@ -72,55 +70,46 @@ pub const SETTINGS_CATEGORIES: &[SettingsCategory] = &[
         id: "playback",
         title: "Playback",
         icon: "settings.playback",
-        description: "Playback, automation, language and network media caching.",
     },
     SettingsCategory {
         id: "picture",
         title: "Picture",
         icon: "settings.picture",
-        description: "Colour, 10-bit HDR tone-mapping, hardware decoding and visual effects.",
     },
     SettingsCategory {
         id: "audio",
         title: "Audio",
         icon: "transport.volume",
-        description: "Equalizer, default volume, mute state, output device and language.",
     },
     SettingsCategory {
         id: "subtitles",
         title: "Subtitles",
         icon: "transport.subtitles",
-        description: "Live subtitle appearance, language, size, colour and font.",
     },
     SettingsCategory {
         id: "casting",
         title: "Streaming",
         icon: "nav.stream",
-        description: "Resolution caps, hardware encoding, HDR tone-mapping and subtitle handling.",
     },
     SettingsCategory {
         id: "library",
         title: "Library",
         icon: "folder",
-        description: "Watched folders, exclusions and library scanning.",
     },
     SettingsCategory {
         id: "integrations",
         title: "Integrations",
         icon: "settings.integrations",
-        description: "Trakt.tv, TMDB, OMDb, IntroDB, TheIntroDB, OpenSubtitles and Discord.",
     },
     SettingsCategory {
         id: "general",
         title: "General",
         icon: "settings",
-        description: "Theme, interface text size, privacy and application info.",
     },
     SettingsCategory {
         id: "permissions",
         title: "Permissions",
         icon: "settings.permissions",
-        description: "Network, startup, background and folder access.",
     },
 ];
 
@@ -193,6 +182,7 @@ enum ConfirmDialogKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum IntegrationDialogKind {
+    Discord,
     Tmdb,
     Omdb,
     Trakt,
@@ -240,6 +230,9 @@ fn appearance_with_icons(
                 .on_hover_text(*name);
             let center = rect.center();
             ui.painter().circle_filled(center, 12.0, *col);
+            if resp.has_focus() {
+                paint_focus_ring(ui, rect, 14, tokens.accent);
+            }
             if active {
                 ui.painter()
                     .circle_stroke(center, 14.5, Stroke::new(1.8, tokens.text_primary));
@@ -281,9 +274,20 @@ fn appearance_with_icons(
                 }
             });
 
-        if outline_icon_button(ui, tokens, icons, Some("refresh"), "Reset", 94.0).clicked() {
+        if outline_icon_button(ui, tokens, icons, Some("refresh"), "Reset colors", 122.0).clicked()
+        {
             settings.accent_color.clear();
             settings.theme_background.clear();
+            state.skin_load_error = None;
+        }
+        if outline_icon_button(ui, tokens, icons, None, "Reset theme", 110.).clicked() {
+            let d = valor_core::settings::Settings::default();
+            settings.skin_id = d.skin_id;
+            settings.custom_skin_path = d.custom_skin_path;
+            settings.theme_mode = d.theme_mode;
+            settings.theme_accent = d.theme_accent;
+            settings.accent_color = d.accent_color;
+            settings.theme_background = d.theme_background;
             state.skin_load_error = None;
         }
         if outline_icon_button(
@@ -323,16 +327,7 @@ pub fn render(
     tokens: &ShellTokens,
     icons: &IconRegistry,
 ) -> ShellAction {
-    render_modal(ui, ui.max_rect(), state, tokens, icons)
-}
-
-pub fn render_modal(
-    ui: &mut Ui,
-    window_rect: Rect,
-    state: &mut ShellState,
-    tokens: &ShellTokens,
-    icons: &IconRegistry,
-) -> ShellAction {
+    let window_rect = ui.max_rect();
     crate::cnx_theme::install_cnx_fonts(ui.ctx());
 
     let mut action = ShellAction::None;
@@ -342,14 +337,13 @@ pub fn render_modal(
     let shortcuts_open_id = scope_id.with("settings_shortcuts_modal");
     let confirm_dialog_id = scope_id.with("settings_confirm_dialog");
     let integration_dialog_id = scope_id.with("settings_integration_dialog");
-    let slider_dragging_id = scope_id.with("settings_slider_dragging");
-    let pending_save_id = scope_id.with("settings_pending_save");
 
     let mut shortcuts_open: bool = ui.data(|d| d.get_temp(shortcuts_open_id)).unwrap_or(false);
     let mut confirm_dialog: Option<ConfirmDialogKind> =
         ui.data(|d| d.get_temp(confirm_dialog_id)).unwrap_or(None);
-    let mut integration_dialog: Option<IntegrationDialogKind> =
-        ui.data(|d| d.get_temp(integration_dialog_id)).unwrap_or(None);
+    let mut integration_dialog: Option<IntegrationDialogKind> = ui
+        .data(|d| d.get_temp(integration_dialog_id))
+        .unwrap_or(None);
     let mut slider_is_dragging = false;
 
     let dismiss = ui
@@ -363,228 +357,171 @@ pub fn render_modal(
             integration_dialog = None;
         } else if shortcuts_open {
             shortcuts_open = false;
+        } else if ui.data(|d| {
+            d.get_temp::<bool>(Id::unique("settings_whats_new_open"))
+                .unwrap_or(false)
+        }) {
+            ui.data_mut(|d| d.insert_temp(Id::unique("settings_whats_new_open"), false));
+        } else if !state.settings_search.is_empty() {
+            state.settings_search.clear();
         } else {
-            state.settings_modal_open = false;
+            state.leave_settings();
         }
     }
-
-    let modal_w = (window_rect.width() * 0.92).min(1180.0);
-    let modal_h = (window_rect.height() - 36.0).min((modal_w * 0.56).clamp(550.0, 670.0));
-    let modal_rect = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
-    let sub_dialog_active =
-        confirm_dialog.is_some() || shortcuts_open || integration_dialog.is_some();
 
     if state.settings_section >= SETTINGS_CATEGORIES.len() {
         state.settings_section = 0;
     }
 
-    let mut modal_tokens = tokens.clone();
+    let mut page_tokens = tokens.clone();
     if matches!(state.settings.skin_id.as_str(), "netflix" | "vlc") {
-        modal_tokens.content_surface = Color32::from_rgb(13, 13, 15);
-        modal_tokens.card_fill = Color32::from_rgb(22, 22, 26);
-        modal_tokens.field_fill = Color32::from_rgb(20, 20, 24);
-        modal_tokens.control_track = Color32::from_rgb(48, 48, 54);
-        modal_tokens.divider = Color32::from_white_alpha(26);
-        modal_tokens.divider_strong = Color32::from_white_alpha(52);
-        modal_tokens.row_divider = Color32::from_white_alpha(22);
-        modal_tokens.card_border = Color32::from_white_alpha(30);
-        modal_tokens.field_border = Color32::from_white_alpha(38);
+        page_tokens.content_surface = Color32::from_rgb(13, 13, 15);
+        page_tokens.card_fill = Color32::from_rgb(22, 22, 26);
+        page_tokens.field_fill = Color32::from_rgb(20, 20, 24);
+        page_tokens.control_track = Color32::from_rgb(48, 48, 54);
+        page_tokens.divider = Color32::from_white_alpha(26);
+        page_tokens.divider_strong = Color32::from_white_alpha(52);
+        page_tokens.row_divider = Color32::from_white_alpha(22);
+        page_tokens.card_border = Color32::from_white_alpha(30);
+        page_tokens.field_border = Color32::from_white_alpha(38);
     }
-    let mt = &modal_tokens;
+    let mt = &page_tokens;
 
-    egui::Area::new(scope_id.with("settings_central_modal"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(window_rect.min)
-        .show(ui.ctx(), |ui| {
-            let backdrop_resp = ui.allocate_rect(window_rect, Sense::click());
-            ui.painter().rect_filled(
-                window_rect,
-                CornerRadius::ZERO,
-                Color32::from_rgba_unmultiplied(0, 0, 0, 125),
-            );
-            if backdrop_resp.clicked() && !sub_dialog_active {
-                if let Some(pos) = backdrop_resp.interact_pointer_pos() {
-                    if !modal_rect.contains(pos) {
-                        state.settings_modal_open = false;
-                        return;
+    // The cinema shell paints a continuous background beneath the rail and page.
+    if !state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+        ui.painter().rect_filled(window_rect, 0, mt.content_surface);
+    }
+    let pad = (window_rect.width() * 0.038).clamp(12., 56.);
+    let mut content = window_rect.shrink2(vec2(pad, 16.));
+    if content.width() > 1400. {
+        content = Rect::from_center_size(content.center(), vec2(1400., content.height()));
+    }
+    let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(content));
+    inner_ui.set_clip_rect(content.intersect(ui.clip_rect()));
+    if !mt.is_light_mode {
+        inner_ui.visuals_mut().hyperlink_color = Color32::from_rgb(255, 120, 128);
+    }
+    let target = render_header(&mut inner_ui, state, mt, icons);
+    inner_ui.add_space(8.);
+    render_tab_strip(&mut inner_ui, state, mt, icons);
+    inner_ui.add_space(16.);
+    let active_idx = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
+    let cat = &SETTINGS_CATEGORIES[active_idx];
+    let (cue_opacity, cue_dy) = crate::ui_helpers::arke_cue_transition(
+        &inner_ui,
+        egui::Id::unique("valor_settings_body_cue"),
+        active_idx,
+        state.settings_reduce_motion,
+    );
+    crate::ui_helpers::slim_vscroll(&mut inner_ui, ("settings_body", active_idx), |ui| {
+        if cue_opacity < 0.999 {
+            ui.set_opacity(cue_opacity);
+        }
+        if cue_dy > 0.01 {
+            ui.add_space(cue_dy);
+        }
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 0,
+                right: 10,
+                top: 2,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                if let Some(term) = target {
+                    let section = match (cat.id, term) {
+                        ("playback", t) if t.contains("cache") => "Network Media Handler",
+                        (
+                            "playback",
+                            "Media keys" | "Confirm quit" | "Queue end repeat"
+                            | "Keyboard shortcuts",
+                        ) => "Language & controls",
+                        ("general", t) if t.contains("history") || t.contains("progress") => {
+                            "Privacy"
+                        }
+                        ("general", t)
+                            if t.contains("version")
+                                || t.contains("release")
+                                || t.contains("tour")
+                                || t.contains("Quit") =>
+                        {
+                            "About Valor"
+                        }
+                        ("permissions", t) if t.contains("folders") => "Files & removable drives",
+                        ("permissions", t) if t.contains("login") || t.contains("background") => {
+                            "Background & startup"
+                        }
+                        ("audio", t)
+                            if t.contains("volume")
+                                || t.contains("device")
+                                || t.contains("language")
+                                || t.contains("muted") =>
+                        {
+                            "Audio output"
+                        }
+                        ("picture", "Timeline previews" | "Ambient glow") => "Visual effects",
+                        ("picture", "Hardware decode decoder" | "HDR tone mapping") => {
+                            "Video processing"
+                        }
+                        ("subtitles", "Font" | "Text size" | "Text color colour" | "Backdrop") => {
+                            "Appearance"
+                        }
+                        _ => "",
+                    };
+                    if section.is_empty() {
+                        ui.scroll_to_cursor(Some(Align::Min));
+                    } else {
+                        ui.data_mut(|d| {
+                            d.insert_temp(Id::unique("settings_jump"), section.to_owned())
+                        });
                     }
                 }
-            }
-
-            ui.allocate_rect(modal_rect, Sense::click());
-
-            ui.painter().rect(
-                modal_rect,
-                CornerRadius::same(18),
-                mt.content_surface,
-                Stroke::new(1.0, mt.divider_strong),
-                StrokeKind::Inside,
-            );
-
-            let pad_x = (modal_w * 0.032).clamp(16.0, 38.0);
-            let pad_top = 20.0;
-            let pad_bottom = 18.0;
-            let content_rect = Rect::from_min_max(
-                pos2(modal_rect.min.x + pad_x, modal_rect.min.y + pad_top),
-                pos2(modal_rect.max.x - pad_x, modal_rect.max.y - pad_bottom),
-            );
-
-            let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
-            inner_ui.set_clip_rect(content_rect);
-
-            render_modal_header(&mut inner_ui, state, mt, icons);
-            inner_ui.add_space(8.0);
-
-            if state.settings.skin_id == "vlc" && inner_ui.available_width() >= 820.0 {
-                let mut body = inner_ui.available_rect_before_wrap();
-                let rail = Rect::from_min_size(body.min, vec2(158., body.height()));
-                let mut nav = inner_ui.new_child(egui::UiBuilder::new().max_rect(rail));
-                egui::ScrollArea::vertical().id_salt("vlc_settings_nav").show(&mut nav, |ui| {
-                    for (i, cat) in SETTINGS_CATEGORIES.iter().enumerate() {
-                        if i == 0 || i == 5 {
-                            ui.add_space(8.);
-                            ui.label(RichText::new(if i == 0 { "WATCHING" } else { "APPLICATION" })
-                                .size(11.).strong().color(mt.text_secondary));
-                            ui.add_space(5.);
+                match cat.id {
+                    "playback" => render_playback_tab(
+                        ui,
+                        state,
+                        mt,
+                        icons,
+                        &mut shortcuts_open,
+                        &mut slider_is_dragging,
+                        &mut action,
+                    ),
+                    "picture" => render_picture_tab(ui, state, mt, icons, &mut slider_is_dragging),
+                    "audio" => render_audio_tab(ui, state, mt, icons, &mut slider_is_dragging),
+                    "subtitles" => {
+                        render_subtitles_tab(ui, state, mt, &mut slider_is_dragging);
+                    }
+                    "casting" => render_streaming_tab(ui, state, mt),
+                    "library" => {
+                        if let Some(act) = render_library_tab(ui, state, mt, icons) {
+                            action = act;
                         }
-                        let selected = state.settings_section == i;
-                        let (r, resp) = ui.allocate_exact_size(vec2(148., 39.), Sense::click());
-                        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, cat.title));
-                        if selected || resp.hovered() || resp.has_focus() {
-                            ui.painter().rect_filled(r, 8., if selected { mt.accent.gamma_multiply(0.2) } else { mt.hover_fill });
+                    }
+                    "integrations" => {
+                        render_integrations_tab(
+                            ui,
+                            state,
+                            mt,
+                            icons,
+                            &mut integration_dialog,
+                            &mut action,
+                        );
+                    }
+                    "general" => {
+                        if let Some(act) =
+                            render_general_tab(ui, state, mt, icons, &mut confirm_dialog)
+                        {
+                            action = act;
                         }
-                        let fg = if selected { mt.text_primary } else { mt.text_secondary };
-                        icons.paint_icon(ui, cat.icon, Rect::from_center_size(pos2(r.left()+19.,r.center().y),vec2(17.,17.)), if selected { mt.accent } else { fg });
-                        ui.painter().text(pos2(r.left()+36.,r.center().y), Align2::LEFT_CENTER, cat.title, FontId::proportional(14.), fg);
-                        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() { state.settings_section = i; }
                     }
-                });
-                inner_ui.painter().vline(rail.right(), rail.y_range(), Stroke::new(1., mt.divider));
-                body.min.x = rail.right() + 20.;
-                inner_ui = inner_ui.new_child(egui::UiBuilder::new().max_rect(body));
-                inner_ui.set_clip_rect(body);
-            } else {
-                render_tab_strip(&mut inner_ui, state, mt, icons);
-                inner_ui.add_space(16.0);
-            }
-
-            let active_idx = state.settings_section.min(SETTINGS_CATEGORIES.len() - 1);
-            let cat = &SETTINGS_CATEGORIES[active_idx];
-            let (cue_opacity, cue_dy) = crate::ui_helpers::arke_cue_transition(
-                &inner_ui,
-                egui::Id::unique("valor_settings_body_cue"),
-                active_idx,
-                state.settings_reduce_motion,
-            );
-            crate::ui_helpers::slim_vscroll(
-                &mut inner_ui,
-                ("settings_modal_body", active_idx),
-                |ui| {
-                    if cue_opacity < 0.999 {
-                        ui.set_opacity(cue_opacity);
+                    "permissions" => {
+                        render_permissions_tab(ui, state, mt, icons, &mut action);
                     }
-                    if cue_dy > 0.01 {
-                        ui.add_space(cue_dy);
-                    }
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin {
-                            left: 0,
-                            right: 10,
-                            top: 2,
-                            bottom: 8,
-                        })
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            match cat.id {
-                                "playback" => render_playback_tab(
-                                    ui,
-                                    state,
-                                    mt,
-                                    icons,
-                                    &mut shortcuts_open,
-                                    &mut slider_is_dragging,
-                                    &mut action,
-                                ),
-                                "picture" => render_picture_tab(
-                                    ui,
-                                    state,
-                                    mt,
-                                    icons,
-                                    &mut slider_is_dragging,
-                                ),
-                                "audio" => render_audio_tab(
-                                    ui,
-                                    state,
-                                    mt,
-                                    icons,
-                                    &mut slider_is_dragging,
-                                ),
-                                "subtitles" => {
-                                    render_subtitles_tab(
-                                        ui,
-                                        state,
-                                        mt,
-                                        &mut slider_is_dragging,
-                                    );
-                                }
-                                "casting" => render_streaming_tab(ui, state, mt),
-                                "library" => {
-                                    if let Some(act) = render_library_tab(ui, state, mt, icons) {
-                                        action = act;
-                                    }
-                                }
-                                "integrations" => {
-                                    render_integrations_tab(
-                                        ui,
-                                        state,
-                                        mt,
-                                        icons,
-                                        &mut integration_dialog,
-                                        &mut action,
-                                    );
-                                }
-                                "general" => {
-                                    if let Some(act) = render_general_tab(
-                                        ui,
-                                        state,
-                                        mt,
-                                        icons,
-                                        &mut confirm_dialog,
-                                    ) {
-                                        action = act;
-                                    }
-                                }
-                                "permissions" => {
-                                    render_permissions_tab(ui, state, mt, icons, &mut action);
-                                }
-                                _ => {}
-                            }
-                        });
-                },
-            );
-        });
-
-    let mut pending_save: bool = ui.data(|d| d.get_temp(pending_save_id)).unwrap_or(false);
-    let was_dragging: bool = ui.data(|d| d.get_temp(slider_dragging_id)).unwrap_or(false);
-    let settings_changed = state.settings != before_settings;
-    if settings_changed {
-        pending_save = true;
-        if state.settings.valor_share != before_settings.valor_share && action == ShellAction::None {
-            action = ShellAction::SaveValorShareSettings;
-        }
-
-    }
-
-    if pending_save && (!slider_is_dragging || (was_dragging && !slider_is_dragging)) {
-        state.save_preferences();
-        pending_save = false;
-    }
-
-    ui.data_mut(|d| {
-        d.insert_temp(slider_dragging_id, slider_is_dragging);
-        d.insert_temp(pending_save_id, pending_save);
+                    _ => {}
+                }
+            });
     });
-
     if shortcuts_open {
         render_shortcuts_dialog(ui, mt, &mut shortcuts_open);
     }
@@ -600,14 +537,46 @@ pub fn render_modal(
         );
     }
     if let Some(kind) = confirm_dialog {
-        if let Some(act) = render_confirmation_dialog(
-            ui,
-            state,
-            mt,
-            kind,
-            &mut confirm_dialog,
-        ) {
+        if let Some(act) = render_confirmation_dialog(ui, state, mt, kind, &mut confirm_dialog) {
             action = act;
+        }
+    }
+
+    for (service, changed) in [
+        ("introdb", state.settings.introdb_enabled != before_settings.introdb_enabled),
+        ("theintrodb", state.settings.theintrodb_enabled != before_settings.theintrodb_enabled),
+        ("discord", state.settings.discord_client_id != before_settings.discord_client_id
+            || state.settings.discord_rpc_enabled != before_settings.discord_rpc_enabled),
+        (
+            "tmdb",
+            state.settings.tmdb_api_key != before_settings.tmdb_api_key
+            || state.settings.tmdb_enabled != before_settings.tmdb_enabled,
+        ),
+        (
+            "omdb",
+            state.settings.omdb_api_key != before_settings.omdb_api_key
+            || state.settings.omdb_enabled != before_settings.omdb_enabled,
+        ),
+        (
+            "opensubtitles",
+            state.settings.opensubtitles_api_key != before_settings.opensubtitles_api_key
+            || state.settings.opensubtitles_auto_download != before_settings.opensubtitles_auto_download,
+        ),
+        (
+            "trakt",
+            state.settings.trakt_access_token != before_settings.trakt_access_token
+            || state.settings.trakt_scrobble != before_settings.trakt_scrobble,
+        ),
+    ] {
+        if changed {
+            state.api_connection_status.remove(service);
+            state.api_connection_checking.remove(service);
+        }
+    }
+    if state.settings != before_settings {
+        state.settings_save_pending = true;
+        if state.settings.valor_share != before_settings.valor_share && action == ShellAction::None {
+            action = ShellAction::SaveValorShareSettings;
         }
     }
 
@@ -620,39 +589,142 @@ pub fn render_modal(
     action
 }
 
-fn render_modal_header(
+// Keep the index free of credentials, paths and other user data.
+const SEARCH_TERMS: [&str; 9] = [
+    "Always on top|Skip step|Play next episode|Skip intros|Skip outros|Resume playback|Media keys|Confirm quit|Queue end repeat|Keyboard shortcuts|Network cache RAM disk retention torrent",
+    "HDR tone mapping|Hardware decode decoder|Timeline previews|Ambient glow|Display output",
+    "Equalizer EQ preset|Boost|Output device|Default volume|Start muted|Preferred audio language",
+    "Show subtitles|Preferred subtitle language|Font|Text size|Text color colour|Backdrop",
+    "Cast to device and media server|Resolution height|Bitrate|Encoder transcoding|HDR conversion|Force stereo|Normalize volume|Stream or burn subtitles",
+    "Watched folders add remove open|Folder Scans rescan|Exclude folders restore exclusions",
+    "TMDB|OMDb|Trakt scrobble ratings|Discord|OpenSubtitles hash auto download|IntroDB|TheIntroDB|Player lyrics|Check connections",
+    "Appearance theme skin import reset|Accent color colour picker|Text size|Watch history privacy|Playback progress|About Valor version updates|What’s new release notes|Replay tour|Quit Valor|Default apps",
+    "Local network discovery firewall|Scan devices casting|Launch at login startup sign in|Run in background|Files watched folders removable drives",
+];
+
+fn search_matches(query: &str) -> Vec<(usize, &'static str)> {
+    let query = query.trim().to_lowercase().replace('\'', "’");
+    if query.is_empty() {
+        return Vec::new();
+    }
+    SETTINGS_CATEGORIES
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, cat)| {
+            SEARCH_TERMS[idx]
+                .split('|')
+                .chain([cat.title])
+                .find(|term| {
+                    let text = format!("{} {term}", cat.title).to_lowercase();
+                    query.split_whitespace().all(|word| text.contains(word))
+                })
+                .map(|term| (idx, term))
+        })
+        .collect()
+}
+
+fn render_header(
     ui: &mut Ui,
     state: &mut ShellState,
     tokens: &ShellTokens,
     icons: &IconRegistry,
-) {
-    let header_h = 34.0;
-    let (row_rect, _) =
-        ui.allocate_exact_size(vec2(ui.available_width(), header_h), Sense::hover());
-
-    ui.painter().text(
-        pos2(row_rect.left(), row_rect.center().y),
-        Align2::LEFT_CENTER,
-        "Settings",
-        crate::cnx_theme::font_outfit_semibold(26.0),
-        tokens.text_primary,
-    );
-
-    let close_rect = Rect::from_min_size(
-        pos2(row_rect.right() - 32.0, row_rect.center().y - 16.0),
-        vec2(32.0, 32.0),
-    );
-    let close_resp = ui
-        .allocate_rect(close_rect, Sense::click())
-        .on_hover_text("Close settings (Esc)");
-    if close_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter().rect_filled(close_rect, 8, tokens.hover_fill);
+) -> Option<&'static str> {
+    let mut target = None;
+    let id = Id::unique("settings_search");
+    if ui.input_mut(|i| {
+        i.consume_key(egui::Modifiers::COMMAND, Key::F)
+            || i.consume_key(egui::Modifiers::COMMAND, Key::K)
+    }) {
+        ui.memory_mut(|m| m.request_focus(id));
     }
-    icons.paint_icon(ui, "close", close_rect.shrink(6.0), tokens.text_primary);
-    if close_resp.clicked() {
-        state.settings_modal_open = false;
+    let mut enter = false;
+    let cat = &SETTINGS_CATEGORIES[state.settings_section.min(SETTINGS_CATEGORIES.len() - 1)];
+    let reset = |ui: &mut Ui, state: &mut ShellState| {
+        if matches!(cat.id, "audio" | "playback") {
+            let label = format!("Reset {}", cat.title.to_lowercase());
+            if ghost_icon_link(ui, tokens, icons, "refresh", &label).clicked() {
+                reset_section(&mut state.settings, cat.id);
+            }
+        }
+    };
+    let compact = ui.available_width() < 510.;
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 40.), Layout::left_to_right(Align::Center), |ui| {
+        ui.label(RichText::new("Settings")
+            .font(crate::cnx_theme::font_outfit_semibold(if compact { 23. } else { 28. }))
+            .color(tokens.text_primary));
+        if !compact {
+            ui.add_space(10.);
+            reset(ui, state);
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !state.settings_search.is_empty()
+                && ui.button("×").on_hover_text("Clear search").clicked()
+            {
+                state.settings_search.clear();
+            }
+            let width = (ui.available_width() - 48.).clamp(80., 290.);
+            let focus = ui.memory(|m| m.has_focus(id));
+            Frame::new()
+                .fill(tokens.card_fill)
+                .corner_radius(7)
+                .stroke(Stroke::new(
+                    1.,
+                    if focus {
+                        tokens.accent
+                    } else {
+                        tokens.field_border
+                    },
+                ))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(16., 16.), Sense::hover());
+                        crate::icons::paint_asset(
+                            ui.painter(),
+                            ir,
+                            "search",
+                            tokens.text_secondary,
+                        );
+
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut state.settings_search)
+                                .id(id)
+                                .desired_width(width)
+                                .frame(Frame::NONE)
+                                .hint_text(
+                                    RichText::new("Search settings").color(tokens.text_secondary),
+                                )
+                                .text_color(tokens.text_primary),
+                        );
+                        enter = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    })
+                });
+        });
+    });
+    if compact {
+        reset(ui, state);
     }
+    if !state.settings_search.trim().is_empty() {
+        let results = search_matches(&state.settings_search);
+        if results.is_empty() {
+            ui.colored_label(
+                tokens.text_secondary,
+                "No matching settings. Try a different term.",
+            );
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (idx, term) in results {
+                let title = SETTINGS_CATEGORIES[idx].title;
+                if ui.button(format!("{title}  ·  {term}")).clicked() || enter {
+                    state.settings_section = idx;
+                    target = Some(term);
+                    state.settings_search.clear();
+                    break;
+                }
+            }
+        });
+    }
+    target
 }
 
 fn render_tab_strip(
@@ -665,9 +737,9 @@ fn render_tab_strip(
 
     let width = ui.available_width();
     let font = crate::cnx_theme::font_outfit_medium(if width >= 1000.0 { 14.5 } else { 13.0 });
-    let compact = width < 900.0;
-    let icon_sz = if compact { 15.0 } else { 17.0 };
-    let gap = if compact { 5.0 } else { 7.0 };
+    let compact = width < 970.0;
+    let icon_sz = if compact { 0.0 } else { 17.0 };
+    let gap = if compact { 0.0 } else { 7.0 };
     let total: f32 = SETTINGS_CATEGORIES
         .iter()
         .map(|cat| {
@@ -705,6 +777,7 @@ fn render_tab_strip(
                 let tab_h = if compact { 34.0 } else { 42.0 };
 
                 let (tab_rect, resp) = ui.allocate_exact_size(vec2(tab_w, tab_h), Sense::click());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, cat.title));
                 if resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
@@ -740,10 +813,14 @@ fn render_tab_strip(
             active_tab_rect,
             state.settings_reduce_motion,
         ) {
-            ui.painter()
-                .rect_filled(glide_r, CornerRadius::same(1), tokens.accent);
+            ui.painter().rect_filled(
+                glide_r,
+                CornerRadius::same(1),
+                Color32::from_rgb(232, 32, 45),
+            );
         }
 
+        let ids: Vec<_> = slots.iter().map(|slot| slot.5.id).collect();
         for (idx, cat, font, tab_rect, icon_rect, resp, selected) in slots {
             let fg = if selected || resp.hovered() {
                 tokens.text_primary
@@ -751,7 +828,9 @@ fn render_tab_strip(
                 tokens.text_secondary
             };
 
-            icons.paint_icon(ui, cat.icon, icon_rect, fg);
+            if !compact {
+                icons.paint_icon(ui, cat.icon, icon_rect, fg);
+            }
             ui.painter().text(
                 pos2(icon_rect.right() + gap, tab_rect.center().y),
                 Align2::LEFT_CENTER,
@@ -762,21 +841,29 @@ fn render_tab_strip(
 
             if resp.has_focus() {
                 paint_focus_ring(ui, tab_rect, 8, tokens.accent);
-                if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowRight)) {
                     state.settings_section = (idx + 1) % SETTINGS_CATEGORIES.len();
-                } else if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                    ui.memory_mut(|m| m.request_focus(ids[state.settings_section]));
+                } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft)) {
                     state.settings_section =
                         (idx + SETTINGS_CATEGORIES.len() - 1) % SETTINGS_CATEGORIES.len();
+                    ui.memory_mut(|m| m.request_focus(ids[state.settings_section]));
                 }
             }
             if resp.clicked() {
                 state.settings_section = idx;
+                state.settings_search.clear();
             }
         }
     });
 }
 
 fn group_heading(ui: &mut Ui, title: &str, tokens: &ShellTokens) {
+    let jump = Id::unique("settings_jump");
+    if ui.data(|d| d.get_temp::<String>(jump).as_deref() == Some(title)) {
+        ui.data_mut(|d| d.remove::<String>(jump));
+        ui.scroll_to_cursor(Some(Align::Min));
+    }
     ui.label(
         RichText::new(title)
             .font(crate::cnx_theme::font_outfit_semibold(19.0))
@@ -799,7 +886,7 @@ fn two_columns(
     mut col: impl FnMut(usize, &mut Ui),
 ) {
     let avail = ui.available_width();
-    if avail < 680.0 {
+    if avail < 744.0 {
         ui.vertical(|ui| {
             ui.set_width(avail);
             col(0, ui);
@@ -811,7 +898,7 @@ fn two_columns(
         return;
     }
 
-    let gap = 44.0;
+    let gap = if avail < 960. { 32. } else { 44. };
     let left_w = ((avail - gap) * left_frac).floor();
     let right_w = (avail - gap - left_w).floor().max(180.0);
     let top_y = ui.cursor().min.y;
@@ -823,28 +910,24 @@ fn two_columns(
 
     ui.allocate_ui_with_layout(vec2(avail, 0.0), Layout::left_to_right(Align::Min), |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
-        let l_resp = ui.allocate_ui_with_layout(
-            vec2(left_w, 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
+        let l_resp =
+            ui.allocate_ui_with_layout(vec2(left_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(left_w);
                 ui.set_max_width(left_w);
+                ui.spacing_mut().item_spacing.x = 8.;
                 col(0, ui);
-            },
-        );
+            });
         left_bottom = l_resp.response.rect.bottom();
 
         ui.add_space(gap);
 
-        let r_resp = ui.allocate_ui_with_layout(
-            vec2(right_w, 0.0),
-            Layout::top_down(Align::Min),
-            |ui| {
+        let r_resp =
+            ui.allocate_ui_with_layout(vec2(right_w, 0.0), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(right_w);
                 ui.set_max_width(right_w);
+                ui.spacing_mut().item_spacing.x = 8.;
                 col(1, ui);
-            },
-        );
+            });
         right_bottom = r_resp.response.rect.bottom();
     });
 
@@ -867,7 +950,7 @@ fn flat_select_row(
     let w = ui.available_width();
     let select_w = (w * 0.54).clamp(150.0, 260.0);
     let mut picked = None;
-    ui.allocate_ui_with_layout(vec2(w, 48.0), Layout::left_to_right(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(w, 40.0), Layout::left_to_right(Align::Center), |ui| {
         ui.label(RichText::new(label).size(14.5).color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             picked = cnx_select(ui, id, select_w, 34.0, current, options, false);
@@ -876,16 +959,10 @@ fn flat_select_row(
     picked
 }
 
-fn flat_toggle_row(
-    ui: &mut Ui,
-    tokens: &ShellTokens,
-    id: Id,
-    label: &str,
-    on: &mut bool,
-) -> bool {
+fn flat_toggle_row(ui: &mut Ui, tokens: &ShellTokens, id: Id, label: &str, on: &mut bool) -> bool {
     let w = ui.available_width();
     let mut changed = false;
-    ui.allocate_ui_with_layout(vec2(w, 48.0), Layout::left_to_right(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(w, 40.0), Layout::left_to_right(Align::Center), |ui| {
         ui.label(RichText::new(label).size(14.5).color(tokens.text_primary));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = toggle(ui, id, on, label, tokens).changed();
@@ -905,7 +982,7 @@ fn flat_icon_toggle_row(
 ) -> bool {
     let w = ui.available_width();
     let mut changed = false;
-    ui.allocate_ui_with_layout(vec2(w, 50.0), Layout::left_to_right(Align::Center), |ui| {
+    ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
         let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
         icons.paint_icon(ui, icon, ir, tokens.text_secondary);
         ui.add_space(6.0);
@@ -918,7 +995,10 @@ fn flat_icon_toggle_row(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum SliderStyle { Slim, Cache }
+enum SliderStyle {
+    Slim,
+    Cache,
+}
 
 fn slider_track(
     ui: &mut Ui,
@@ -931,7 +1011,11 @@ fn slider_track(
     let min_v = *range.start();
     let max_v = *range.end();
     *value = (*value).clamp(min_v, max_v);
-    let height = if style == SliderStyle::Cache { 26.0 } else { 36.0 };
+    let height = if style == SliderStyle::Cache {
+        26.0
+    } else {
+        36.0
+    };
     let (hit_rect, mut resp) =
         ui.allocate_exact_size(vec2(track_w, height), Sense::click_and_drag());
     if resp.hovered() || resp.dragged() {
@@ -956,9 +1040,11 @@ fn slider_track(
                 resp.mark_changed();
             }
         }
-        if style == SliderStyle::Cache { resp.request_focus(); }
+        if style == SliderStyle::Cache {
+            resp.request_focus();
+        }
     }
-    if resp.has_focus() && !ui.ctx().egui_wants_keyboard_input() {
+    if resp.has_focus() {
         let step = ui.input(|i| if i.modifiers.shift { 5 } else { 1 });
         let mut next = *value;
         ui.input(|i| {
@@ -998,12 +1084,13 @@ fn slider_track(
         }
         let thumb_center = pos2(thumb_x, cy);
         if resp.has_focus() || (style == SliderStyle::Cache && resp.dragged()) {
-            let accent = if style == SliderStyle::Cache { tokens.accent.gamma_multiply(0.85) } else { tokens.accent };
-            ui.painter().circle_stroke(
-                thumb_center,
-                thumb_r + 3.0,
-                Stroke::new(2.0, accent),
-            );
+            let accent = if style == SliderStyle::Cache {
+                tokens.accent.gamma_multiply(0.85)
+            } else {
+                tokens.accent
+            };
+            ui.painter()
+                .circle_stroke(thumb_center, thumb_r + 3.0, Stroke::new(2.0, accent));
         }
         ui.painter()
             .circle_filled(thumb_center, thumb_r, Color32::WHITE);
@@ -1027,33 +1114,30 @@ fn slim_slider(
     let label_w = 50.0;
     let track_w = (avail - label_w - 10.0).max(80.0);
 
-    let resp = ui.allocate_ui_with_layout(
-        vec2(avail, 36.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            let resp = slider_track(ui, value, range, track_w, SliderStyle::Slim, tokens);
-            ui.add_space(10.0);
-            let (lbl_rect, _) = ui.allocate_exact_size(vec2(label_w, 36.0), Sense::hover());
-            ui.painter().text(
-                pos2(lbl_rect.right(), lbl_rect.center().y),
-                Align2::RIGHT_CENTER,
-                value_text,
-                FontId::new(13.5, FontFamily::Proportional),
-                tokens.text_primary,
-            );
-            resp
-        },
-    ).inner;
+    let resp = ui
+        .allocate_ui_with_layout(
+            vec2(avail, 36.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                let resp = slider_track(ui, value, range, track_w, SliderStyle::Slim, tokens);
+                ui.add_space(10.0);
+                let (lbl_rect, _) = ui.allocate_exact_size(vec2(label_w, 36.0), Sense::hover());
+                ui.painter().text(
+                    pos2(lbl_rect.right(), lbl_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    value_text,
+                    FontId::new(13.5, FontFamily::Proportional),
+                    tokens.text_primary,
+                );
+                resp
+            },
+        )
+        .inner;
     let dragging = resp.dragged();
     (resp, dragging)
 }
 
-fn solid_accent_button(
-    ui: &mut Ui,
-    tokens: &ShellTokens,
-    label: &str,
-    min_w: f32,
-) -> Response {
+fn solid_accent_button(ui: &mut Ui, tokens: &ShellTokens, label: &str, min_w: f32) -> Response {
     let font = crate::cnx_theme::font_outfit_medium(13.5);
     let galley = ui
         .painter()
@@ -1069,8 +1153,7 @@ fn solid_accent_button(
         tokens.accent
     };
     let fg = contrast_on_accent(fill);
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(8), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     if resp.has_focus() {
         paint_focus_ring(ui, rect, 8, tokens.accent);
     }
@@ -1110,8 +1193,13 @@ fn outline_icon_button(
             tokens.card_border
         },
     );
-    ui.painter()
-        .rect(rect, CornerRadius::same(8), fill, stroke, StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(8),
+        fill,
+        stroke,
+        StrokeKind::Inside,
+    );
     if resp.has_focus() {
         paint_focus_ring(ui, rect, 8, tokens.accent);
     }
@@ -1119,10 +1207,7 @@ fn outline_icon_button(
     let content_w = galley.size().x + icon_space;
     let start_x = rect.center().x - content_w * 0.5;
     if let Some(icon_name) = icon {
-        let ir = Rect::from_center_size(
-            pos2(start_x + 8.0, rect.center().y),
-            vec2(15.0, 15.0),
-        );
+        let ir = Rect::from_center_size(pos2(start_x + 8.0, rect.center().y), vec2(15.0, 15.0));
         if let Some(reg) = icons {
             reg.paint_icon(ui, icon_name, ir, tokens.text_primary);
         } else {
@@ -1161,6 +1246,10 @@ fn ghost_icon_link(
         .layout_no_wrap(label.to_string(), font.clone(), tokens.text_primary);
     let w = galley.size().x + 28.0;
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    if resp.has_focus() {
+        paint_focus_ring(ui, rect, 6, tokens.accent);
+    }
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         ui.painter()
@@ -1193,7 +1282,14 @@ fn playback_select(
     current: &str,
     options: &[&str],
 ) -> Option<usize> {
-    flat_select_row(ui, tokens, Id::unique(("playback", label)), label, current, options)
+    flat_select_row(
+        ui,
+        tokens,
+        Id::unique(("playback", label)),
+        label,
+        current,
+        options,
+    )
 }
 
 fn cache_split_slider(
@@ -1241,11 +1337,7 @@ fn cache_split_slider(
                 .size(13.)
                 .color(tokens.text_primary),
         );
-        let left = ui.add(
-            egui::DragValue::new(forward)
-                .range(10..=90)
-                .suffix("%"),
-        );
+        let left = ui.add(egui::DragValue::new(forward).range(10..=90).suffix("%"));
 
         dragging |= left.dragged();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1255,7 +1347,11 @@ fn cache_split_slider(
                     .color(tokens.text_primary),
             );
             let mut backward = 100 - *forward;
-            let right = ui.add(egui::DragValue::new(&mut backward).range(10..=90).suffix("%"));
+            let right = ui.add(
+                egui::DragValue::new(&mut backward)
+                    .range(10..=90)
+                    .suffix("%"),
+            );
             if right.changed() {
                 *forward = 100 - backward;
             }
@@ -1266,11 +1362,7 @@ fn cache_split_slider(
         handle.mark_changed();
     }
     handle.widget_info(|| {
-        egui::WidgetInfo::slider(
-            ui.is_enabled(),
-            *forward as f64,
-            "Forward cache percentage",
-        )
+        egui::WidgetInfo::slider(ui.is_enabled(), *forward as f64, "Forward cache percentage")
     });
     let p = ui.painter();
     let y = track.center().y;
@@ -1386,9 +1478,6 @@ fn network_cache_controls(
 ) {
     *cache = cache.normalized();
     group_heading(ui, "Network Media Handler", tokens);
-    ui.label(RichText::new("Drag the divider to balance rewind and playback ahead. Buffer sizes and splits update during playback. For direct links, switching disk caching on or off takes effect on the next open.")
-        .size(13.).color(tokens.text_secondary));
-    ui.add_space(12.);
     let mut buffer = |ui: &mut Ui, disk: bool| {
         cache_panel(ui, tokens, |ui| {
             ui.horizontal(|ui| {
@@ -1594,6 +1683,58 @@ fn network_cache_controls(
     }
 }
 
+fn reset_section(s: &mut valor_core::settings::Settings, section: &str) {
+    let d = valor_core::settings::Settings::default();
+    match section {
+        "playback" => {
+            s.always_on_top = d.always_on_top;
+            s.skip_secs = d.skip_secs;
+            s.auto_next = d.auto_next;
+            s.auto_skip_intro = d.auto_skip_intro;
+            s.auto_skip_outro = d.auto_skip_outro;
+            s.pause_info_card = d.pause_info_card;
+            s.system_media_controls = d.system_media_controls;
+            s.confirm_quit_while_playing = d.confirm_quit_while_playing;
+            s.end_of_collection_action = d.end_of_collection_action;
+        }
+        "audio" => {
+            s.music_eq = d.music_eq;
+            s.volume = d.volume;
+            s.is_muted = d.is_muted;
+            s.audio_device = d.audio_device;
+            s.default_audio_lang = d.default_audio_lang;
+        }
+        _ => {}
+    }
+}
+
+fn video_processing_rows(
+    ui: &mut Ui,
+    tokens: &ShellTokens,
+    settings: &mut valor_core::settings::Settings,
+) {
+    let modes = ["auto", "clip", "hable", "mobius", "bt.2446a"];
+    let labels = ["Auto", "Clip", "Hable", "Mobius", "BT.2446A"];
+    let index = modes
+        .iter()
+        .position(|m| *m == settings.tone_mapping_mode)
+        .unwrap_or(0);
+    if let Some(i) = playback_select(ui, tokens, "HDR mapping", labels[index], &labels) {
+        settings.tone_mapping_mode = modes[i].into();
+    }
+    hairline(ui, tokens);
+
+    let modes = ["auto-safe", "software", "nvdec", "d3d11va"];
+    let labels = ["Auto (recommended)", "Software", "NVDEC", "D3D11VA"];
+    let index = modes
+        .iter()
+        .position(|m| *m == settings.decoding_mode)
+        .unwrap_or(0);
+    if let Some(i) = playback_select(ui, tokens, "Hardware decode", labels[index], &labels) {
+        settings.decoding_mode = modes[i].into();
+    }
+}
+
 fn render_playback_tab(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -1607,28 +1748,8 @@ fn render_playback_tab(
     two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
         0 => {
             group_heading(ui, "Video", tokens);
-            let modes = ["auto", "clip", "hable", "mobius", "bt.2446a"];
-            let labels = ["Auto", "Clip", "Hable", "Mobius", "BT.2446A"];
-            let index = modes
-                .iter()
-                .position(|m| *m == settings.tone_mapping_mode)
-                .unwrap_or(0);
-            if let Some(i) = playback_select(ui, tokens, "HDR mapping", labels[index], &labels) {
-                settings.tone_mapping_mode = modes[i].into();
-            }
+            video_processing_rows(ui, tokens, settings);
             hairline(ui, tokens);
-
-            let modes = ["auto-safe", "software", "nvdec", "d3d11va"];
-            let labels = ["Auto (recommended)", "Software", "NVDEC", "D3D11VA"];
-            let index = modes
-                .iter()
-                .position(|m| *m == settings.decoding_mode)
-                .unwrap_or(0);
-            if let Some(i) = playback_select(ui, tokens, "Decoder", labels[index], &labels) {
-                settings.decoding_mode = modes[i].into();
-            }
-            hairline(ui, tokens);
-
             flat_toggle_row(
                 ui,
                 tokens,
@@ -1636,11 +1757,7 @@ fn render_playback_tab(
                 "Always on top",
                 &mut settings.always_on_top,
             );
-            ui.label(
-                RichText::new("Keep the video player above other apps at any window size.")
-                    .size(12.0)
-                    .color(tokens.text_secondary),
-            );
+
             hairline(ui, tokens);
 
             let step = format!("{} seconds", settings.skip_secs);
@@ -1670,21 +1787,26 @@ fn render_playback_tab(
             }
             hairline(ui, tokens);
 
-            let mut skip_intros = settings.auto_skip_intro;
-            if flat_icon_toggle_row(
+            flat_icon_toggle_row(
                 ui,
                 tokens,
                 icons,
                 "dock.fast_forward",
-                Id::unique(("automation", "Skip intros & outros")),
-                "Skip intros & outros",
-                &mut skip_intros,
-            ) {
-                settings.auto_skip_intro = skip_intros;
-                settings.auto_skip_outro = skip_intros;
-            }
+                Id::unique("skip_intro"),
+                "Skip intros",
+                &mut settings.auto_skip_intro,
+            );
             hairline(ui, tokens);
-
+            flat_icon_toggle_row(
+                ui,
+                tokens,
+                icons,
+                "dock.fast_forward",
+                Id::unique("skip_outro"),
+                "Skip outros",
+                &mut settings.auto_skip_outro,
+            );
+            hairline(ui, tokens);
             flat_icon_toggle_row(
                 ui,
                 tokens,
@@ -1730,30 +1852,17 @@ fn render_playback_tab(
             }
             hairline(ui, tokens);
 
-            let w = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(w, 52.0), Layout::left_to_right(Align::Center), |ui| {
-                ui.label(
-                    RichText::new("When the queue ends")
-                        .size(14.5)
-                        .color(tokens.text_primary),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let keys = ["home", "replay", "stay_open"];
-                    let mut idx = keys
-                        .iter()
-                        .position(|k| *k == settings.end_of_collection_action)
-                        .unwrap_or(0);
-                    if segmented_control(
-                        ui,
-                        Id::unique("set_when_ends"),
-                        &["Exit player", "Repeat", "Stay"],
-                        &mut idx,
-                        tokens,
-                    ) {
-                        settings.end_of_collection_action = keys[idx].to_string();
-                    }
-                });
-            });
+            let keys = ["home", "replay", "stay_open"];
+            let options = ["Exit player", "Repeat", "Stay open"];
+            let idx = keys
+                .iter()
+                .position(|k| *k == settings.end_of_collection_action)
+                .unwrap_or(0);
+            if let Some(i) =
+                playback_select(ui, tokens, "When the queue ends", options[idx], &options)
+            {
+                settings.end_of_collection_action = keys[i].into();
+            }
         }
         _ => {
             flat_toggle_row(
@@ -1773,7 +1882,7 @@ fn render_playback_tab(
             );
             hairline(ui, tokens);
             let w = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(w, 50.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.label(
                     RichText::new("Keyboard shortcuts")
                         .size(14.5)
@@ -1789,6 +1898,15 @@ fn render_playback_tab(
     });
     ui.add_space(14.);
     hairline(ui, tokens);
+    ui.add_space(14.);
+    ui.horizontal_wrapped(|ui| {
+        ui.colored_label(tokens.text_secondary, "Related settings");
+        for idx in [1, 2, 3] {
+            if ui.link(SETTINGS_CATEGORIES[idx].title).clicked() {
+                state.settings_section = idx;
+            }
+        }
+    });
     ui.add_space(14.);
     network_cache_controls(
         ui,
@@ -1853,7 +1971,8 @@ fn ensure_picture_preview_textures(ctx: &egui::Context) -> (TextureHandle, Textu
             let in_cabin_wall = u >= cabin_x0 && u <= cabin_x1 && v >= cabin_y0 && v <= cabin_y1;
             let in_cabin_roof = v >= roof_peak_y
                 && v <= cabin_y0
-                && (u - roof_peak_x).abs() <= ((v - roof_peak_y) / (cabin_y0 - roof_peak_y)) * 0.082;
+                && (u - roof_peak_x).abs()
+                    <= ((v - roof_peak_y) / (cabin_y0 - roof_peak_y)) * 0.082;
             let in_win1 = (0.665..=0.695).contains(&u) && (0.51..=0.548).contains(&v);
             let in_win2 = (0.728..=0.758).contains(&u) && (0.512..=0.55).contains(&v);
 
@@ -1970,6 +2089,7 @@ fn render_picture_tab(
 
     two_columns(ui, tokens, 0.52, |col_idx, ui| match col_idx {
         0 => {
+            group_heading(ui, "Picture preview", tokens);
             let preview_w = ui.available_width();
             let preview_h = (preview_w * 0.63).clamp(180.0, 315.0);
             let (rect, resp) =
@@ -1986,6 +2106,15 @@ fn render_picture_tab(
                 }
             }
 
+            if resp.has_focus() {
+                paint_focus_ring(ui, rect, 12, tokens.accent);
+                if ui.input(|i| i.key_pressed(Key::ArrowRight)) {
+                    split = (split + 0.05).min(0.92);
+                }
+                if ui.input(|i| i.key_pressed(Key::ArrowLeft)) {
+                    split = (split - 0.05).max(0.08);
+                }
+            }
             if state.settings.ambiance_glow {
                 ui.painter().rect_stroke(
                     rect.expand(2.0),
@@ -1997,13 +2126,11 @@ fn render_picture_tab(
 
             let (sdr_tex, hdr_tex) = ensure_picture_preview_textures(ui.ctx());
             let split_x = rect.left() + rect.width() * split;
-            let p = ui.painter();
+            let p = ui.painter().clone();
 
             // Left SDR half.
-            let left_clip = p.with_clip_rect(Rect::from_min_max(
-                rect.min,
-                pos2(split_x, rect.max.y),
-            ));
+            let left_clip =
+                p.with_clip_rect(Rect::from_min_max(rect.min, pos2(split_x, rect.max.y)));
             left_clip.image(
                 sdr_tex.id(),
                 rect,
@@ -2012,10 +2139,8 @@ fn render_picture_tab(
             );
 
             // Right HDR half.
-            let right_clip = p.with_clip_rect(Rect::from_min_max(
-                pos2(split_x, rect.min.y),
-                rect.max,
-            ));
+            let right_clip =
+                p.with_clip_rect(Rect::from_min_max(pos2(split_x, rect.min.y), rect.max));
             let hdr_tint = match state.settings.tone_mapping_mode.as_str() {
                 "clip" => Color32::from_rgb(245, 240, 240),
                 "hable" => Color32::from_rgb(255, 248, 242),
@@ -2030,6 +2155,26 @@ fn render_picture_tab(
                 hdr_tint,
             );
 
+            for (point, align, label) in [
+                (
+                    rect.left_top() + vec2(12., 10.),
+                    Align2::LEFT_TOP,
+                    "Original",
+                ),
+                (
+                    rect.right_top() + vec2(-12., 10.),
+                    Align2::RIGHT_TOP,
+                    "Adjusted",
+                ),
+            ] {
+                p.text(
+                    point,
+                    align,
+                    label,
+                    FontId::proportional(13.),
+                    Color32::WHITE,
+                );
+            }
             // Outer rounded border + crisp split line + circular handle.
             p.rect_stroke(
                 rect,
@@ -2067,45 +2212,7 @@ fn render_picture_tab(
         }
         _ => {
             group_heading(ui, "Video processing", tokens);
-            let hdr_keys = ["auto", "clip", "hable", "mobius", "bt.2446a"];
-            let hdr_labels = ["Auto", "Clip", "Hable", "Mobius", "BT.2446a"];
-            let hdr_idx = hdr_keys
-                .iter()
-                .position(|k| *k == state.settings.tone_mapping_mode)
-                .unwrap_or(0);
-            if let Some(i) = flat_select_row(
-                ui,
-                tokens,
-                Id::unique("set_hdr_tone_map"),
-                "HDR mapping",
-                hdr_labels[hdr_idx],
-                &hdr_labels,
-            ) {
-                state.settings.tone_mapping_mode = hdr_keys[i].to_string();
-            }
-            hairline(ui, tokens);
-
-            let dec_keys = ["auto-safe", "software", "nvdec", "d3d11va"];
-            let dec_labels = ["Auto (recommended)", "Software", "NVDEC", "D3D11VA"];
-            let dec_idx = if state.settings.decoding_mode == "auto" {
-                0
-            } else {
-                dec_keys
-                    .iter()
-                    .position(|k| *k == state.settings.decoding_mode)
-                    .unwrap_or(0)
-            };
-            if let Some(i) = flat_select_row(
-                ui,
-                tokens,
-                Id::unique("set_hw_decode"),
-                "Hardware decode",
-                dec_labels[dec_idx],
-                &dec_labels,
-            ) {
-                state.settings.decoding_mode = dec_keys[i].to_string();
-            }
-
+            video_processing_rows(ui, tokens, &mut state.settings);
             ui.add_space(6.0);
             hairline(ui, tokens);
             ui.add_space(16.0);
@@ -2130,7 +2237,6 @@ fn render_picture_tab(
     });
 
     ui.data_mut(|d| d.insert_temp(split_id, split));
-
     ui.add_space(18.0);
     hairline(ui, tokens);
     ui.add_space(12.0);
@@ -2146,12 +2252,7 @@ fn render_picture_tab(
             );
             ui.add_space(14.0);
             let disp_keys = ["hdr_to_sdr", "auto", "sdr", "hdr_passthrough"];
-            let disp_labels = [
-                "HDR10 → SDR",
-                "Auto",
-                "SDR (Rec.709)",
-                "HDR10 Passthrough",
-            ];
+            let disp_labels = ["HDR10 → SDR", "Auto", "SDR (Rec.709)", "HDR10 Passthrough"];
             let disp_idx = disp_keys
                 .iter()
                 .position(|k| *k == state.settings.display_output)
@@ -2208,7 +2309,7 @@ fn render_audio_tab(
                 Layout::left_to_right(Align::Center),
                 |ui| {
                     ui.label(
-                        RichText::new("Equalizer")
+                        RichText::new("Music equalizer")
                             .font(crate::cnx_theme::font_outfit_semibold(19.0))
                             .color(tokens.text_primary),
                     );
@@ -2235,11 +2336,6 @@ fn render_audio_tab(
                                 state.settings.music_eq.bands = EQ_PRESETS[i - 1].1;
                             }
                         }
-                        ui.label(
-                            RichText::new("Preset")
-                                .size(13.5)
-                                .color(tokens.text_secondary),
-                        );
                     });
                 },
             );
@@ -2255,11 +2351,7 @@ fn render_audio_tab(
                 vec2(ui.available_width(), 36.0),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.label(
-                        RichText::new("Boost")
-                            .size(14.5)
-                            .color(tokens.text_primary),
-                    );
+                    ui.label(RichText::new("Boost").size(14.5).color(tokens.text_primary));
                     ui.add_space(18.0);
                     let (_resp, dragging) = slim_slider(
                         ui,
@@ -2317,7 +2409,7 @@ fn render_audio_tab(
             hairline(ui, tokens);
 
             let w = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(w, 52.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.label(
                     RichText::new("Default volume")
                         .size(14.5)
@@ -2350,7 +2442,7 @@ fn render_audio_tab(
             hairline(ui, tokens);
 
             let lang_w = (ui.available_width() * 0.54).clamp(150.0, 260.0);
-            ui.allocate_ui_with_layout(vec2(w, 50.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
                 ui.label(
                     RichText::new("Preferred language")
                         .size(14.5)
@@ -2434,7 +2526,18 @@ fn render_audio_eq_graph(
         } else if let Some(pt) = resp.interact_pointer_pos() {
             *value = ((zero - pt.y) / unit).round().clamp(-12.0, 12.0) as i32;
         }
-        if resp.dragged() || resp.hovered() {
+        if resp.has_focus() {
+            if ui.input(|input| input.key_pressed(Key::ArrowUp)) {
+                *value = (*value + 1).min(12);
+            }
+            if ui.input(|input| input.key_pressed(Key::ArrowDown)) {
+                *value = (*value - 1).max(-12);
+            }
+            if ui.input(|input| input.key_pressed(Key::Home)) {
+                *value = 0;
+            }
+        }
+        if resp.dragged() || resp.hovered() || resp.has_focus() {
             selected = Some(i);
         }
         p.text(
@@ -2485,7 +2588,12 @@ fn render_audio_eq_graph(
         let point = points[i];
         let center = pos2(
             point.x.clamp(body.left() + 26.0, body.right() - 26.0),
-            point.y + if point.y < plot.top() + 18.0 { 22.0 } else { -22.0 },
+            point.y
+                + if point.y < plot.top() + 18.0 {
+                    22.0
+                } else {
+                    -22.0
+                },
         );
         p.rect_filled(
             Rect::from_center_size(center, vec2(48.0, 20.0)),
@@ -2523,7 +2631,8 @@ fn ensure_subtitle_preview_texture(ctx: &egui::Context) -> TextureHandle {
             let u = px as f32 / (w - 1) as f32;
 
             // Misty mountain ridges + fog layers + evergreen slope.
-            let ridge_far = 0.24 - 0.14 * ((u - 0.62) * 5.0).cos().max(0.0) + 0.02 * (u * 23.0).sin();
+            let ridge_far =
+                0.24 - 0.14 * ((u - 0.62) * 5.0).cos().max(0.0) + 0.02 * (u * 23.0).sin();
             let ridge_mid =
                 0.42 - 0.11 * ((u - 0.30) * 4.2).cos().max(0.0) + 0.018 * (u * 31.0).cos();
             let ridge_near =
@@ -2608,10 +2717,19 @@ fn render_subtitles_tab(
             let vlc = state.settings.skin_id == "vlc";
             if vlc {
                 let y = rect.bottom() - 14.;
-                ui.painter().hline(rect.left()+12. ..=rect.right()-12., y, Stroke::new(3., Color32::GRAY));
-                ui.painter().hline(rect.left()+12. ..=rect.center().x, y, Stroke::new(3., tokens.accent));
+                ui.painter().hline(
+                    rect.left() + 12. ..=rect.right() - 12.,
+                    y,
+                    Stroke::new(3., Color32::GRAY),
+                );
+                ui.painter().hline(
+                    rect.left() + 12. ..=rect.center().x,
+                    y,
+                    Stroke::new(3., tokens.accent),
+                );
             }
-            let preview_size = 16.0 * (state.settings.subtitle_scale_pct.clamp(75, 150) as f32 / 100.0);
+            let preview_size =
+                16.0 * (state.settings.subtitle_scale_pct.clamp(75, 150) as f32 / 100.0);
             let fg_col = parse_hex_color(&state.settings.subtitle_color).unwrap_or(Color32::WHITE);
             let bg_col = match state.settings.subtitle_backdrop.as_str() {
                 "transparent" | "clear" => Color32::TRANSPARENT,
@@ -2623,35 +2741,39 @@ fn render_subtitles_tab(
                 "Outfit" => crate::cnx_theme::font_outfit_medium(preview_size),
                 _ => FontId::new(preview_size, FontFamily::Proportional),
             };
-            let galley = ui.painter().layout_no_wrap(
-                "We made it just in time.".to_string(),
-                font,
-                fg_col,
-            );
+            let galley =
+                ui.painter()
+                    .layout_no_wrap("We made it just in time.".to_string(), font, fg_col);
             let pill_size = galley.size() + vec2(20.0, 10.0);
             let pill_rect = Rect::from_center_size(
-                pos2(rect.center().x, rect.bottom() - if vlc {
-                    14. + f32::from(state.settings.vlc_subtitle_gap) + pill_size.y * 0.5
-                } else { 28. }),
+                pos2(
+                    rect.center().x,
+                    rect.bottom()
+                        - if vlc {
+                            14. + f32::from(state.settings.vlc_subtitle_gap) + pill_size.y * 0.5
+                        } else {
+                            28.
+                        },
+                ),
                 pill_size,
             );
             if bg_col != Color32::TRANSPARENT {
                 ui.painter()
                     .rect_filled(pill_rect, CornerRadius::same(6), bg_col);
             }
-            ui.painter().galley(
-                pill_rect.center() - galley.size() * 0.5,
-                galley,
-                fg_col,
-            );
+            ui.painter()
+                .galley(pill_rect.center() - galley.size() * 0.5, galley, fg_col);
 
             ui.add_space(16.0);
 
             if vlc {
                 ui.label("Timeline gap");
-                let response = ui.add(egui::Slider::new(&mut state.settings.vlc_subtitle_gap, 4..=44).suffix(" px"));
+                let response = ui.add(
+                    egui::Slider::new(&mut state.settings.vlc_subtitle_gap, 4..=44).suffix(" px"),
+                );
                 *slider_is_dragging |= response.dragged();
             }
+            ui.colored_label(tokens.text_secondary, "Preferred language");
             let cur_lang = if !state.settings.subtitles_overlay
                 || state.settings.default_sub_lang.eq_ignore_ascii_case("off")
             {
@@ -2706,7 +2828,7 @@ fn render_subtitles_tab(
 
             let w = ui.available_width();
             let sub_lbl_w = 104.0;
-            ui.allocate_ui_with_layout(vec2(w, 52.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
                 let (lr, _) = ui.allocate_exact_size(vec2(sub_lbl_w, 52.0), Sense::hover());
                 ui.painter().text(
                     lr.left_center(),
@@ -2717,13 +2839,7 @@ fn render_subtitles_tab(
                 );
                 let mut pct = i32::from(state.settings.subtitle_scale_pct);
                 let pct_text = format!("{pct}%");
-                let (resp, dragging) = slim_slider(
-                    ui,
-                    &mut pct,
-                    75..=150,
-                    &pct_text,
-                    tokens,
-                );
+                let (resp, dragging) = slim_slider(ui, &mut pct, 75..=150, &pct_text, tokens);
                 *slider_is_dragging |= dragging;
                 if resp.changed() {
                     state.settings.subtitle_scale_pct = pct.clamp(75, 150) as u8;
@@ -2743,12 +2859,8 @@ fn render_subtitles_tab(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     for (name, hex_val, col) in SUB_COLOR_SWATCHES {
-                        let active = state
-                            .settings
-                            .subtitle_color
-                            .eq_ignore_ascii_case(hex_val);
-                        let (r, resp) =
-                            ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+                        let active = state.settings.subtitle_color.eq_ignore_ascii_case(hex_val);
+                        let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                         let resp = resp
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .on_hover_text(*name);
@@ -2808,13 +2920,8 @@ fn render_subtitles_tab(
                 } else {
                     tokens.text_primary
                 };
-                ui.painter().text(
-                    r.center(),
-                    Align2::CENTER_CENTER,
-                    "Reset",
-                    font,
-                    col,
-                );
+                ui.painter()
+                    .text(r.center(), Align2::CENTER_CENTER, "Reset", font, col);
                 ui.painter().hline(
                     (r.left() + 6.0)..=(r.right() - 6.0),
                     r.bottom() - 3.0,
@@ -2849,250 +2956,220 @@ fn render_subtitles_tab(
 // TAB 5: Streaming
 // ---------------------------------------------------------------------------
 
+fn stream_choice<T: PartialEq + Clone>(
+    ui: &mut Ui,
+    id: Id,
+    value: &mut T,
+    options: &[(T, &str)],
+) -> bool {
+    let labels: Vec<_> = options.iter().map(|(_, label)| *label).collect();
+    let current = options
+        .iter()
+        .find(|(v, _)| v == value)
+        .map_or("Saved preference", |(_, label)| *label);
+    if let Some(i) = cnx_select(
+        ui,
+        id,
+        ui.available_width().min(260.),
+        32.,
+        current,
+        &labels,
+        false,
+    ) {
+        *value = options[i].0.clone();
+        return true;
+    }
+    false
+}
+
+fn reset_streaming(s: &mut valor_core::settings::Settings) {
+    let defaults = valor_core::settings::CastPreferences::default();
+    let c = &mut s.cast;
+    c.max_height = defaults.max_height;
+    c.max_bitrate_mbps = defaults.max_bitrate_mbps;
+    c.preferred_encoder = defaults.preferred_encoder;
+    c.force_software_encode = defaults.force_software_encode;
+    c.force_sdr = defaults.force_sdr;
+    c.force_stereo = defaults.force_stereo;
+    c.normalize_loudness = defaults.normalize_loudness;
+    c.start_subtitle = defaults.start_subtitle;
+    c.always_burn_subtitles = defaults.always_burn_subtitles;
+    let server = &mut s.valor_share;
+    let d = valor_core::settings::ValorShareSettings::default();
+    server.max_stream_height = d.max_stream_height;
+    server.max_stream_bitrate_mbps = d.max_stream_bitrate_mbps;
+    server.stream_encoder = d.stream_encoder;
+    server.stream_force_sdr = d.stream_force_sdr;
+    server.stream_force_stereo = d.stream_force_stereo;
+    server.stream_normalize_loudness = d.stream_normalize_loudness;
+    server.stream_burn_subtitles = d.stream_burn_subtitles;
+}
+
 fn render_streaming_tab(ui: &mut Ui, state: &mut ShellState, tokens: &ShellTokens) {
-    two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
-        0 => {
-            group_heading(ui, "Cast to device", tokens);
-
-            let res_vals = [0u32, 2160, 1080, 720, 480];
-            let res_labels = ["Auto (up to 4K)", "4K", "1080p", "720p", "480p"];
-            let r_idx = res_vals
-                .iter()
-                .position(|v| *v == state.settings.cast.max_height)
-                .unwrap_or(0);
-            if let Some(i) = flat_select_row(
-                ui,
-                tokens,
-                Id::unique("stream_cast_res"),
-                "Resolution",
-                res_labels[r_idx],
-                &res_labels,
-            ) {
-                state.settings.cast.max_height = res_vals[i];
-            }
-            hairline(ui, tokens);
-
-            let br_vals = [0u32, 20, 12, 8, 4];
-            let br_labels = [
-                "Auto (recommended)",
-                "20 Mbps",
-                "12 Mbps",
-                "8 Mbps",
-                "4 Mbps",
-            ];
-            let b_idx = br_vals
-                .iter()
-                .position(|v| *v == state.settings.cast.max_bitrate_mbps)
-                .unwrap_or(0);
-            if let Some(i) = flat_select_row(
-                ui,
-                tokens,
-                Id::unique("stream_cast_br"),
-                "Bitrate",
-                br_labels[b_idx],
-                &br_labels,
-            ) {
-                state.settings.cast.max_bitrate_mbps = br_vals[i];
-            }
-            hairline(ui, tokens);
-
-            let mut encs = vec![
-                ("auto", "Auto (H.265)"),
-                ("software", "CPU (x264)"),
-            ];
-            if cfg!(target_os = "macos") {
-                encs.push(("videotoolbox", "VideoToolbox"));
-            } else {
-                encs.extend([
-                    ("nvenc", "NVENC"),
-                    ("qsv", "QSV"),
-                    ("amf", "AMF"),
-                ]);
-            }
-            let cur_enc = encs
-                .iter()
-                .find(|(c, _)| c.eq_ignore_ascii_case(&state.settings.cast.preferred_encoder))
-                .map(|(_, l)| *l)
-                .unwrap_or("Auto (H.265)");
-            let enc_labels: Vec<&str> = encs.iter().map(|(_, l)| *l).collect();
-            if let Some(i) = flat_select_row(
-                ui,
-                tokens,
-                Id::unique("stream_cast_enc"),
-                "Encoder",
-                cur_enc,
-                &enc_labels,
-            ) {
-                state.settings.cast.preferred_encoder = encs[i].0.to_string();
-                state.settings.cast.force_software_encode = encs[i].0 == "software";
-            }
-            hairline(ui, tokens);
-
-            flat_toggle_row(
-                ui,
-                tokens,
-                Id::unique("stream_cast_hdr"),
-                "HDR conversion",
-                &mut state.settings.cast.force_sdr,
-            );
-            hairline(ui, tokens);
-            flat_toggle_row(
-                ui,
-                tokens,
-                Id::unique("stream_cast_stereo"),
-                "Stereo",
-                &mut state.settings.cast.force_stereo,
-            );
-            hairline(ui, tokens);
-            flat_toggle_row(
-                ui,
-                tokens,
-                Id::unique("stream_cast_norm"),
-                "Normalize volume",
-                &mut state.settings.cast.normalize_loudness,
-            );
+    let c = &mut state.settings.cast;
+    let server = &mut state.settings.valor_share;
+    let heights = [
+        (0, "Original"),
+        (2160, "4K"),
+        (1080, "1080p"),
+        (720, "720p"),
+        (480, "480p"),
+        (360, "360p"),
+    ];
+    let rates = [
+        (0, "Auto"),
+        (20, "20 Mbps"),
+        (12, "12 Mbps"),
+        (8, "8 Mbps"),
+        (4, "4 Mbps"),
+    ];
+    let mut encoders = vec![
+        (String::from("auto"), "Auto"),
+        ("software".into(), "CPU (x264)"),
+    ];
+    if cfg!(target_os = "macos") {
+        encoders.push(("videotoolbox".into(), "VideoToolbox"));
+    }
+    let cast_count = encoders.len();
+    encoders.extend([
+        ("nvenc".into(), "NVENC"),
+        ("qsv".into(), "QSV"),
+        ("amf".into(), "AMF"),
+    ]);
+    if cfg!(windows) {
+        encoders.push(("mf".into(), "Windows MF"));
+    }
+    let narrow = ui.available_width() < 620.;
+    for (row, label) in [
+        "Output",
+        "Maximum resolution",
+        "Maximum bitrate",
+        "Video encoder",
+        "Convert HDR to SDR",
+        "Force stereo",
+        "Normalize volume",
+        "Subtitles",
+    ]
+    .iter()
+    .enumerate()
+    {
+        if narrow && row > 0 {
+            ui.label(*label);
         }
-        _ => {
-            group_heading(ui, "Media server", tokens);
-
-            let res_vals = [0u32, 2160, 1080, 720, 480, 360];
-            let res_labels = ["Auto (up to 4K)", "4K", "1080p", "720p", "480p", "360p"];
-            let r_idx = res_vals
-                .iter()
-                .position(|v| *v == state.settings.valor_share.max_stream_height)
-                .unwrap_or(0);
-            if let Some(i) = flat_select_row(
-                ui,
-                tokens,
-                Id::unique("stream_srv_res"),
-                "Resolution",
-                res_labels[r_idx],
-                &res_labels,
-            ) {
-                state.settings.valor_share.max_stream_height = res_vals[i];
+        ui.columns(if narrow { 2 } else { 3 }, |cols| {
+            if !narrow {
+                cols[0].allocate_ui_with_layout(
+                    vec2(cols[0].available_width(), 36.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.label(RichText::new(*label).size(14.5).color(tokens.text_primary));
+                    },
+                );
             }
-            hairline(ui, tokens);
-
-            let br_vals = [0u32, 20, 12, 8, 4];
-            let br_labels = [
-                "Auto (recommended)",
-                "20 Mbps",
-                "12 Mbps",
-                "8 Mbps",
-                "4 Mbps",
-            ];
-            let b_idx = br_vals
-                .iter()
-                .position(|v| *v == state.settings.valor_share.max_stream_bitrate_mbps)
-                .unwrap_or(0);
-            if let Some(i) = flat_select_row(
-                ui,
-                tokens,
-                Id::unique("stream_srv_br"),
-                "Bitrate",
-                br_labels[b_idx],
-                &br_labels,
-            ) {
-                state.settings.valor_share.max_stream_bitrate_mbps = br_vals[i];
+            for (index, ui) in cols.iter_mut().skip(usize::from(!narrow)).enumerate() {
+                let cast = index == 0;
+                let title = if cast {
+                    "Cast to device"
+                } else {
+                    "Media server"
+                };
+                let id = Id::unique(("output", index, row));
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 36.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| match row {
+                        0 => group_heading(ui, title, tokens),
+                        1 => {
+                            stream_choice(
+                                ui,
+                                id,
+                                if cast {
+                                    &mut c.max_height
+                                } else {
+                                    &mut server.max_stream_height
+                                },
+                                if cast { &heights[..5] } else { &heights },
+                            );
+                        }
+                        2 => {
+                            stream_choice(
+                                ui,
+                                id,
+                                if cast {
+                                    &mut c.max_bitrate_mbps
+                                } else {
+                                    &mut server.max_stream_bitrate_mbps
+                                },
+                                &rates,
+                            );
+                        }
+                        3 => {
+                            let options = if cast && cfg!(target_os = "macos") {
+                                &encoders[..cast_count]
+                            } else {
+                                &encoders[..]
+                            };
+                            if stream_choice(
+                                ui,
+                                id,
+                                if cast {
+                                    &mut c.preferred_encoder
+                                } else {
+                                    &mut server.stream_encoder
+                                },
+                                options,
+                            ) && cast
+                            {
+                                c.force_software_encode = c.preferred_encoder == "software";
+                            }
+                        }
+                        7 => {
+                            stream_choice(
+                                ui,
+                                id,
+                                if cast {
+                                    &mut c.always_burn_subtitles
+                                } else {
+                                    &mut server.stream_burn_subtitles
+                                },
+                                &[(false, "Stream"), (true, "Burn in")],
+                            );
+                        }
+                        _ => {
+                            let flag = match (cast, row) {
+                                (true, 4) => &mut c.force_sdr,
+                                (false, 4) => &mut server.stream_force_sdr,
+                                (true, 5) => &mut c.force_stereo,
+                                (false, 5) => &mut server.stream_force_stereo,
+                                (true, _) => &mut c.normalize_loudness,
+                                (false, _) => &mut server.stream_normalize_loudness,
+                            };
+                            toggle(ui, id, flag, &format!("{title} {label}"), tokens);
+                        }
+                    },
+                );
             }
-            hairline(ui, tokens);
-
-            let encs = [
-                ("auto", "Auto (H.265)"),
-                ("nvenc", "NVENC"),
-                ("qsv", "QSV"),
-                ("amf", "AMF"),
-                ("software", "CPU (x264)"),
-            ];
-            let cur_enc = encs
-                .iter()
-                .find(|(c, _)| {
-                    c.eq_ignore_ascii_case(&state.settings.valor_share.stream_encoder)
-                })
-                .map(|(_, l)| *l)
-                .unwrap_or("Auto (H.265)");
-            let enc_labels: Vec<&str> = encs.iter().map(|(_, l)| *l).collect();
-            if let Some(i) = flat_select_row(
-                ui,
-                tokens,
-                Id::unique("stream_srv_enc"),
-                "Encoder",
-                cur_enc,
-                &enc_labels,
-            ) {
-                state.settings.valor_share.stream_encoder = encs[i].0.to_string();
-            }
-            hairline(ui, tokens);
-
-            flat_toggle_row(
-                ui,
-                tokens,
-                Id::unique("stream_srv_hdr"),
-                "HDR conversion",
-                &mut state.settings.valor_share.stream_force_sdr,
-            );
-            hairline(ui, tokens);
-            flat_toggle_row(
-                ui,
-                tokens,
-                Id::unique("stream_srv_stereo"),
-                "Stereo",
-                &mut state.settings.valor_share.stream_force_stereo,
-            );
-            hairline(ui, tokens);
-            flat_toggle_row(
-                ui,
-                tokens,
-                Id::unique("stream_srv_norm"),
-                "Normalize volume",
-                &mut state.settings.valor_share.stream_normalize_loudness,
-            );
-        }
-    });
-
-    ui.add_space(14.0);
-    hairline(ui, tokens);
-    ui.add_space(10.0);
-
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 44.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.label(
-                RichText::new("Subtitle options")
-                    .font(crate::cnx_theme::font_outfit_semibold(18.0))
-                    .color(tokens.text_primary),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 12.0;
-                toggle(
-                    ui,
-                    Id::unique("stream_sub_burn"),
-                    &mut state.settings.cast.always_burn_subtitles,
-                    "Burn subtitles",
-                    tokens,
-                );
-                ui.label(
-                    RichText::new("Burn subtitles")
-                        .size(14.0)
-                        .color(tokens.text_primary),
-                );
-                ui.add_space(16.0);
-                toggle(
-                    ui,
-                    Id::unique("stream_sub_stream"),
-                    &mut state.settings.cast.start_subtitle,
-                    "Stream subtitles",
-                    tokens,
-                );
-                ui.label(
-                    RichText::new("Stream subtitles")
-                        .size(14.0)
-                        .color(tokens.text_primary),
-                );
-            });
-        },
+        });
+        hairline(ui, tokens);
+    }
+    flat_toggle_row(
+        ui,
+        tokens,
+        Id::unique("cast_start_sub"),
+        "Start casting with subtitles",
+        &mut c.start_subtitle,
     );
+    ui.colored_label(tokens.text_secondary,"Subtitle handling applies to selected tracks. Image subtitles require burning. Server conversion applies to transcoded HLS streams.");
+    if !server.allow_transcoding || server.stream_method != "hls" {
+        ui.colored_label(
+            tokens.text_secondary,
+            "Check the transcoding and stream method in Network to use server HLS conversion.",
+        );
+    }
+    ui.add_space(12.);
+    if outline_icon_button(ui, tokens, None, None, "Reset streaming", 148.).clicked() {
+        reset_streaming(&mut state.settings);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3142,270 +3219,222 @@ fn format_with_commas(n: usize) -> String {
 
 fn render_library_tab(
     ui: &mut Ui,
-    state: &ShellState,
+    state: &mut ShellState,
     tokens: &ShellTokens,
     icons: &IconRegistry,
 ) -> Option<ShellAction> {
     let mut out = None;
 
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 38.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.label(
-                RichText::new("Watched folders")
-                    .font(crate::cnx_theme::font_outfit_semibold(19.0))
-                    .color(tokens.text_primary),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                if ghost_icon_link(ui, tokens, icons, "refresh", "Rescan").clicked() {
-                    out = Some(ShellAction::ScanAllFolders);
-                }
-                if solid_accent_button(ui, tokens, "+ Add folder", 122.0).clicked() {
+    two_columns(ui, tokens, 0.57, |col, ui| {
+        let full_w = ui.available_width();
+        if col == 0 {
+            group_heading(ui, "Watched folders", tokens);
+            ui.horizontal_wrapped(|ui| {
+                if solid_accent_button(ui, tokens, "+ Add folder", 120.).clicked() {
                     out = Some(ShellAction::AddFolderPicker);
                 }
-            });
-        },
-    );
-
-    ui.add_space(10.0);
-
-    let full_w = ui.available_width();
-    let col_folder = (full_w * 0.48).max(160.0);
-    let col_items = (full_w * 0.18).max(80.0);
-    let col_scan = (full_w * 0.24).max(90.0);
-    let x_folder = 0.0_f32;
-    let x_items = col_folder + 12.0;
-    let x_scan = x_items + col_items + 12.0;
-    let x_menu = (x_scan + col_scan + 8.0).min(full_w - 36.0);
-
-    // Table header.
-    let (hdr_r, _) = ui.allocate_exact_size(vec2(full_w, 26.0), Sense::hover());
-    for (x, txt) in [
-        (x_folder, "FOLDER"),
-        (x_items, "ITEMS"),
-        (x_scan, "LAST SCAN"),
-    ] {
-        ui.painter().text(
-            pos2(hdr_r.left() + x, hdr_r.center().y),
-            Align2::LEFT_CENTER,
-            txt,
-            FontId::new(11.0, FontFamily::Proportional),
-            tokens.text_secondary,
-        );
-    }
-    hairline(ui, tokens);
-
-    if state.root_folders.is_empty() {
-        ui.add_space(16.0);
-        ui.label(
-            RichText::new("No folders added yet. Click + Add folder to begin scanning media.")
-                .size(13.5)
-                .color(tokens.text_secondary),
-        );
-        ui.add_space(12.0);
-    } else {
-        for (idx, folder) in state.root_folders.iter().enumerate() {
-            let path_str = folder.path.display().to_string();
-            let count_key = valor_core::path_utils::normalize_path_string(&path_str);
-            let item_count = state.folder_counts.get(&count_key).copied().unwrap_or(0);
-            let items_label = format!("{} items", format_with_commas(item_count));
-            let scan_raw = state
-                .scan_status
-                .get(&folder.path)
-                .map(String::as_str)
-                .unwrap_or("Not scanned");
-            let scan_short = if scan_raw.starts_with("Scan complete") {
-                "Scanned"
-            } else if scan_raw.starts_with("Scanning:") {
-                "Scanning…"
-            } else if scan_raw.starts_with("Scan failed") {
-                "Unavailable"
-            } else {
-                scan_raw
-            };
-
-            let (row_r, _) = ui.allocate_exact_size(vec2(full_w, 60.0), Sense::hover());
-
-            // Folder icon + name + path inside [x_folder, x_items - 12].
-            let icon_r = Rect::from_center_size(
-                pos2(row_r.left() + x_folder + 11.0, row_r.center().y),
-                vec2(22.0, 22.0),
-            );
-            icons.paint_icon(ui, "folder", icon_r, tokens.text_secondary);
-
-            let text_x = row_r.left() + x_folder + 34.0;
-            let text_w = (x_items - 46.0).max(60.0);
-            let name_g = layout_single_line_ellipsis(
-                ui.ctx(),
-                &folder.name,
-                crate::cnx_theme::font_outfit_semibold(14.5),
-                tokens.text_primary,
-                text_w,
-            );
-            ui.painter()
-                .galley(pos2(text_x, row_r.center().y - 17.0), name_g, tokens.text_primary);
-            let path_g = layout_single_line_ellipsis(
-                ui.ctx(),
-                &path_str,
-                FontId::proportional(12.5),
-                tokens.text_secondary,
-                text_w,
-            );
-            ui.painter()
-                .galley(pos2(text_x, row_r.center().y + 3.0), path_g, tokens.text_secondary);
-
-            // Items column.
-            ui.painter().text(
-                pos2(row_r.left() + x_items, row_r.center().y),
-                Align2::LEFT_CENTER,
-                &items_label,
-                FontId::proportional(13.5),
-                tokens.text_primary,
-            );
-
-            // Last scan column.
-            let scan_rect = Rect::from_min_max(
-                pos2(row_r.left() + x_scan, row_r.top()),
-                pos2(row_r.left() + x_menu - 8.0, row_r.bottom()),
-            );
-            let scan_g = layout_single_line_ellipsis(
-                ui.ctx(),
-                scan_short,
-                FontId::proportional(13.5),
-                tokens.text_primary,
-                scan_rect.width().max(40.0),
-            );
-            ui.painter().galley(
-                pos2(scan_rect.left(), row_r.center().y - scan_g.size().y * 0.5),
-                scan_g,
-                tokens.text_primary,
-            );
-            ui.interact(scan_rect, Id::unique(("lib_scan_tip", idx)), Sense::hover())
-                .on_hover_text(scan_raw);
-
-            // Menu column (•••).
-            let mr = Rect::from_center_size(
-                pos2(row_r.right() - 16.0, row_r.center().y),
-                vec2(32.0, 32.0),
-            );
-            let mresp = ui.interact(mr, Id::unique(("lib_folder_menu", idx)), Sense::click());
-            if mresp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                ui.painter().rect_filled(mr, 8, tokens.hover_fill);
-            }
-            icons.paint_icon(
-                ui,
-                "more-horizontal",
-                mr.shrink(6.0),
-                tokens.text_primary,
-            );
-            egui::Popup::menu(&mresp)
-                .frame(egui::Frame::popup(ui.style()).fill(tokens.card_fill).corner_radius(5).inner_margin(3))
-                .show(|ui| {
-                    ui.set_width(200.);
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    for (icon, label, action, color) in [
-                        ("refresh", "Rescan", ShellAction::ScanFolder(folder.path.clone()), tokens.text_primary),
-                        ("folder", "Exclude subfolder…", ShellAction::ExcludeSubfolderInRoot(folder.path.clone()), tokens.text_primary),
-                        ("trash", "Remove", ShellAction::RemoveFolder(folder.path.clone()), tokens.danger_text),
-                    ] {
-                        if crate::ui_kit::menu_action(ui, icon, label, color, tokens.hover_fill, None) {
-                            out = Some(action);
-                            ui.close();
-                        }
-                    }
-                });
-            hairline(ui, tokens);
-        }
-    }
-
-    ui.add_space(22.0);
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 32.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.label(
-                RichText::new("Excluded folders")
-                    .font(crate::cnx_theme::font_outfit_semibold(19.0))
-                    .color(tokens.text_primary),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let button = outline_icon_button(ui, tokens, Some(icons), None, "Exclude folder…", 124.0);
-                if let [root] = state.root_folders.as_slice() {
-                    if button.clicked() {
-                        out = Some(ShellAction::ExcludeSubfolderInRoot(root.path.clone()));
-                    }
-                } else {
-                    egui::Popup::menu(&button)
-                        .frame(egui::Frame::popup(ui.style()).fill(tokens.card_fill).corner_radius(5))
-                        .show(|ui| {
-                            ui.set_width(220.);
-                            ui.label(if state.root_folders.is_empty() { "Add a library folder first." } else { "Choose a parent folder" });
-                            egui::ScrollArea::vertical().max_height(288.).show(ui, |ui| {
-                                for root in &state.root_folders {
-                                    if crate::ui_kit::menu_action(ui, "folder", &root.path.display().to_string(), tokens.text_primary, tokens.hover_fill, None) {
-                                        out = Some(ShellAction::ExcludeSubfolderInRoot(root.path.clone()));
-                                        ui.close();
-                                    }
-                                }
-                            });
-                        });
+                if ghost_icon_link(ui, tokens, icons, "refresh", "Rescan all").clicked() {
+                    out = Some(ShellAction::ScanAllFolders);
                 }
             });
-        },
-    );
-    ui.add_space(6.0);
-
-    if state.excluded_paths.is_empty() {
-        ui.add_space(8.0);
-        ui.label(
-            RichText::new("No folders excluded")
-                .size(13.5)
-                .color(tokens.text_secondary),
-        );
-    } else {
-        for excluded in &state.excluded_paths {
-            let ex_path = excluded.display().to_string();
-            let short_label = format_excluded_folder(excluded, &state.root_folders);
-            ui.allocate_ui_with_layout(
-                vec2(full_w, 48.0),
-                Layout::left_to_right(Align::Center),
-                |ui| {
-                    let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                    icons.paint_icon(ui, "folder", ir, tokens.text_secondary);
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(&short_label)
-                            .size(14.0)
-                            .color(tokens.text_primary),
-                    )
-                    .on_hover_text(&ex_path);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let (rr, rresp) =
-                            ui.allocate_exact_size(vec2(72.0, 30.0), Sense::click());
-                        if rresp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                            ui.painter().rect_filled(rr, 6, tokens.hover_fill);
-                        }
-                        ui.painter().text(
-                            rr.center(),
-                            Align2::CENTER_CENTER,
-                            "Restore",
-                            FontId::proportional(13.5),
-                            tokens.text_primary,
-                        );
-                        if rresp.clicked() {
-                            out = Some(ShellAction::IncludeSubfolder(excluded.clone()));
-                        }
+            ui.add_space(10.);
+            if state.root_folders.is_empty() {
+                ui.colored_label(
+                    tokens.text_secondary,
+                    "Add a folder to start scanning for media.",
+                );
+            }
+            for folder in &state.root_folders {
+                let path = &folder.path;
+                let key =
+                    valor_core::path_utils::normalize_path_string(&path.display().to_string());
+                let count = state.folder_counts.get(&key).copied().unwrap_or_default();
+                let status = state.scan_status.get(path).map(String::as_str).unwrap_or(
+                    if folder.is_missing {
+                        "Unavailable"
+                    } else {
+                        "Not scanned"
+                    },
+                );
+                Frame::new()
+                    .fill(tokens.card_fill)
+                    .stroke(Stroke::new(1., tokens.card_border))
+                    .corner_radius(12)
+                    .inner_margin(14)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(egui::Label::new(RichText::new(&folder.name).strong().size(15.)).truncate())
+                            .on_hover_text(path.display().to_string());
+                        ui.add_space(3.);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 12.;
+                            ui.colored_label(
+                                tokens.text_secondary,
+                                format!("{} items", format_with_commas(count)),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(status).color(
+                                    if status.starts_with("Scan failed") {
+                                        tokens.danger_text
+                                    } else {
+                                        tokens.text_secondary
+                                    },
+                                ))
+                                .truncate(),
+                            )
+                            .on_hover_text(status);
+                        });
+                        ui.add_space(10.);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(10., 8.);
+                            ui.spacing_mut().button_padding = vec2(9., 6.);
+                            if ui
+                                .add_enabled(
+                                    !status.starts_with("Scanning"),
+                                    egui::Button::new("Scan now"),
+                                )
+                                .clicked()
+                            {
+                                out = Some(ShellAction::ScanFolder(path.clone()));
+                            }
+                            if ui.button("Open").clicked() {
+                                out = Some(ShellAction::OpenWatchedFolder(path.clone()));
+                            }
+                            if ui.button("Exclude subfolder…").clicked() {
+                                out = Some(ShellAction::ExcludeSubfolderInRoot(path.clone()));
+                            }
+                            if ui
+                                .button(RichText::new("Remove").color(tokens.danger_text))
+                                .clicked()
+                            {
+                                out = Some(ShellAction::RemoveFolder(path.clone()));
+                            }
+                        });
                     });
-                },
-            );
+                ui.add_space(8.);
+            }
             hairline(ui, tokens);
+            ui.add_space(12.);
+            if ui.link("Open Folder Scans →").clicked() {
+                out = Some(ShellAction::SelectNav(crate::shell_state::NavItem::Scans));
+            }
+            if ui.link("System permissions →").clicked() {
+                state.settings_section = 8;
+            }
+            return;
         }
-    }
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 32.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(
+                    RichText::new("Excluded folders")
+                        .font(crate::cnx_theme::font_outfit_semibold(19.0))
+                        .color(tokens.text_primary),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let button = outline_icon_button(
+                        ui,
+                        tokens,
+                        Some(icons),
+                        None,
+                        "Exclude folder…",
+                        124.0,
+                    );
+                    if let [root] = state.root_folders.as_slice() {
+                        if button.clicked() {
+                            out = Some(ShellAction::ExcludeSubfolderInRoot(root.path.clone()));
+                        }
+                    } else {
+                        egui::Popup::menu(&button)
+                            .frame(
+                                egui::Frame::popup(ui.style())
+                                    .fill(tokens.card_fill)
+                                    .corner_radius(5),
+                            )
+                            .show(|ui| {
+                                ui.set_width(220.);
+                                ui.label(if state.root_folders.is_empty() {
+                                    "Add a library folder first."
+                                } else {
+                                    "Choose a parent folder"
+                                });
+                                egui::ScrollArea::vertical()
+                                    .max_height(288.)
+                                    .show(ui, |ui| {
+                                        for root in &state.root_folders {
+                                            if crate::ui_kit::menu_action(
+                                                ui,
+                                                "folder",
+                                                &root.path.display().to_string(),
+                                                tokens.text_primary,
+                                                tokens.hover_fill,
+                                                None,
+                                            ) {
+                                                out = Some(ShellAction::ExcludeSubfolderInRoot(
+                                                    root.path.clone(),
+                                                ));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                            });
+                    }
+                });
+            },
+        );
+        ui.add_space(6.0);
 
+        if state.excluded_paths.is_empty() {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("No folders excluded")
+                    .size(13.5)
+                    .color(tokens.text_secondary),
+            );
+        } else {
+            for excluded in &state.excluded_paths {
+                let ex_path = excluded.display().to_string();
+                let short_label = format_excluded_folder(excluded, &state.root_folders);
+                ui.allocate_ui_with_layout(
+                    vec2(full_w, 48.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                        icons.paint_icon(ui, "folder", ir, tokens.text_secondary);
+                        ui.add_space(10.0);
+                        ui.add_sized(
+                            vec2((full_w - 130.).max(50.), 30.),
+                            egui::Label::new(&short_label).truncate(),
+                        )
+                        .on_hover_text(&ex_path);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (rr, rresp) =
+                                ui.allocate_exact_size(vec2(72.0, 30.0), Sense::click());
+                            if rresp.has_focus() {
+                                paint_focus_ring(ui, rr, 6, tokens.accent);
+                            }
+                            if rresp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                ui.painter().rect_filled(rr, 6, tokens.hover_fill);
+                            }
+                            ui.painter().text(
+                                rr.center(),
+                                Align2::CENTER_CENTER,
+                                "Restore",
+                                FontId::proportional(13.5),
+                                tokens.text_primary,
+                            );
+                            if rresp.clicked() {
+                                out = Some(ShellAction::IncludeSubfolder(excluded.clone()));
+                            }
+                        });
+                    },
+                );
+                hairline(ui, tokens);
+            }
+        }
+    });
     out
 }
 
@@ -3414,41 +3443,51 @@ fn render_library_tab(
 // ---------------------------------------------------------------------------
 
 fn any_api_checking(state: &ShellState) -> bool {
-    [
-        "tmdb",
-        "omdb",
-        "theintrodb",
-        "introdb",
-        "opensubtitles",
-        "trakt",
-    ]
-    .iter()
-    .any(|id| state.api_connection_checking.contains(*id))
+    state.api_connection_checking.iter().any(|id| state.can_check_integration(id))
 }
 
-enum IntegrationControl<'a> {
-    Toggle(&'a mut bool),
-    ConnectButton,
+impl IntegrationDialogKind {
+    fn service(self) -> &'static str {
+        match self {
+            Self::Tmdb => "tmdb",
+            Self::Omdb => "omdb",
+            Self::Trakt => "trakt",
+            Self::Discord => "discord",
+            Self::OpenSubtitles => "opensubtitles",
+        }
+    }
 }
 
 fn integration_status_visual(
     state: &ShellState,
     service_id: &str,
-    configured: bool,
     tokens: &ShellTokens,
 ) -> (Color32, &'static str) {
+    if !state.integration_configured(service_id) {
+        return (tokens.text_secondary, "Not connected");
+    }
+    if !state.can_check_integration(service_id) {
+        let label = match service_id {
+            "trakt" => "Scrobbling off",
+            "opensubtitles" => "Auto-download off",
+            _ => "Disabled",
+        };
+        return (tokens.text_secondary, label);
+    }
+    if state.api_connection_checking.contains(service_id) {
+        return (tokens.text_secondary, "Checking…");
+    }
     match state.api_connection_status.get(service_id) {
         Some(crate::shell::ApiConnectionStatus::Active) => {
             (Color32::from_rgb(34, 197, 94), "Connected")
         }
         Some(crate::shell::ApiConnectionStatus::Invalid(_)) => {
-            (Color32::from_rgb(248, 113, 113), "Invalid key")
+            (Color32::from_rgb(248, 113, 113), "Check failed")
         }
         Some(crate::shell::ApiConnectionStatus::Unreachable(_)) => {
             (Color32::from_rgb(251, 191, 36), "Unreachable")
         }
-        None if configured => (Color32::from_rgb(34, 197, 94), "Connected"),
-        None => (tokens.text_secondary, "Not connected"),
+        None => (tokens.text_secondary, "Not checked"),
     }
 }
 
@@ -3456,62 +3495,50 @@ fn integration_row(
     ui: &mut Ui,
     tokens: &ShellTokens,
     icons: &IconRegistry,
-    id: Id,
     (icon, name): (&str, &str),
-    (dot_color, status_text): (Color32, &str),
-    control: IntegrationControl<'_>,
-) -> (bool, bool) {
-    let w = ui.available_width();
-    let mut row_clicked = false;
-    let mut btn_clicked = false;
-
-    ui.allocate_ui_with_layout(vec2(w, 56.0), Layout::left_to_right(Align::Center), |ui| {
-        let left_w = (w - 96.0).max(150.0);
-        let (left_r, left_resp) = ui.allocate_exact_size(vec2(left_w, 46.0), Sense::click());
-        if left_resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    (color, status): (Color32, &str),
+    configurable: bool,
+    controls: impl FnOnce(&mut Ui),
+) -> bool {
+    let width = ui.available_width();
+    let controls_width = 90.;
+    let compact = width < controls_width + 176.;
+    let mut clicked = false;
+    let heading = |ui: &mut Ui, width: f32| {
+        let (r, hit) = ui.allocate_exact_size(vec2(width, 50.), Sense::click());
+        hit.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
+        if hit.has_focus() {
+            paint_focus_ring(ui, r, 6, tokens.accent);
         }
-        row_clicked = left_resp.clicked();
-
-        let icon_r = Rect::from_center_size(pos2(left_r.left() + 14.0, left_r.center().y), vec2(22.0, 22.0));
-        icons.paint_icon(ui, icon, icon_r, tokens.text_primary);
-
-        let name_x = left_r.left() + 38.0;
-        let name_g = ui.painter().layout_no_wrap(
-            name.to_string(),
-            crate::cnx_theme::font_outfit_semibold(15.0),
-            tokens.text_primary,
-        );
-        let name_w = name_g.size().x;
-        ui.painter().galley(
-            pos2(name_x, left_r.center().y - name_g.size().y * 0.5),
-            name_g,
-            tokens.text_primary,
-        );
-
-        let dot_x = (name_x + name_w + 18.0).max(left_r.left() + 150.0).min(left_r.right() - 80.0);
-        ui.painter()
-            .circle_filled(pos2(dot_x, left_r.center().y), 3.5, dot_color);
-        ui.painter().text(
-            pos2(dot_x + 9.0, left_r.center().y),
-            Align2::LEFT_CENTER,
-            status_text,
-            FontId::proportional(13.0),
-            tokens.text_secondary,
-        );
-
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| match control {
-            IntegrationControl::Toggle(on) => {
-                btn_clicked = toggle(ui, id, on, name, tokens).changed();
-            }
-            IntegrationControl::ConnectButton => {
-                btn_clicked =
-                    outline_icon_button(ui, tokens, Some(icons), None, "Connect", 88.0).clicked();
-            }
-        });
+        let center = r.left_center();
+        icons.paint_icon(ui, icon, Rect::from_center_size(center + vec2(14., 0.), vec2(22., 22.)), tokens.text_primary);
+        let inline = width >= 288.;
+        let dot = center + if inline { vec2(width - 130., 0.) } else { vec2(42., 11.) };
+        ui.painter().text(center + vec2(38., if inline { 0. } else { -10. }), Align2::LEFT_CENTER, name,
+            crate::cnx_theme::font_outfit_semibold(15.), tokens.text_primary);
+        ui.painter().circle_filled(dot, 3.5, color);
+        ui.painter().text(dot + vec2(10., 0.), Align2::LEFT_CENTER, status,
+            FontId::proportional(12.5), tokens.text_secondary);
+        let hit = hit.on_hover_cursor(CursorIcon::PointingHand);
+        if configurable {
+            hit.on_hover_text(format!("Configure {name}")).clicked()
+        } else {
+            hit.clicked()
+        }
+    };
+    ui.push_id(name, |ui| {
+        if compact {
+            clicked = heading(ui, width);
+            ui.horizontal(|ui| { controls(ui); });
+            ui.add_space(8.);
+        } else {
+            ui.allocate_ui_with_layout(vec2(width, 64.), Layout::left_to_right(Align::Center), |ui| {
+                clicked = heading(ui, width - controls_width - 12.);
+                ui.with_layout(Layout::right_to_left(Align::Center), controls);
+            });
+        }
     });
-
-    (row_clicked, btn_clicked)
+    clicked
 }
 
 fn render_integrations_tab(
@@ -3522,215 +3549,68 @@ fn render_integrations_tab(
     integration_dialog: &mut Option<IntegrationDialogKind>,
     out_action: &mut ShellAction,
 ) {
-    group_heading(ui, "Integrations", tokens);
-    ui.label(
-        RichText::new("Connected services directory.")
-            .size(13.5)
-            .color(tokens.text_secondary),
-    );
-    ui.add_space(14.0);
-
-    two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
-        0 => {
-            ui.label(
-                RichText::new("Metadata & activity")
-                    .font(crate::cnx_theme::font_outfit_semibold(17.5))
-                    .color(tokens.text_primary),
-            );
-            ui.add_space(6.0);
-
-            // TMDB
-            let tmdb_cfg =
-                state.settings.tmdb_enabled && !state.settings.tmdb_api_key.trim().is_empty();
-            let (dot, st) = integration_status_visual(state, "tmdb", tmdb_cfg, tokens);
-            let (row_click, toggled) = integration_row(
-                ui,
-                tokens,
-                icons,
-                Id::unique("int_tmdb"),
-                ("settings.tmdb", "TMDB"),
-                (dot, st),
-                IntegrationControl::Toggle(&mut state.settings.tmdb_enabled),
-            );
-            if row_click || (toggled && state.settings.tmdb_enabled && state.settings.tmdb_api_key.trim().is_empty()) {
-                *integration_dialog = Some(IntegrationDialogKind::Tmdb);
-            }
-            hairline(ui, tokens);
-
-            // OMDb
-            let omdb_has_key = !state.settings.omdb_api_key.trim().is_empty();
-            let mut omdb_on = omdb_has_key;
-            let (dot, st) = integration_status_visual(state, "omdb", omdb_has_key, tokens);
-            let (row_click, toggled) = integration_row(
-                ui,
-                tokens,
-                icons,
-                Id::unique("int_omdb"),
-                ("settings.omdb", "OMDb"),
-                (dot, st),
-                IntegrationControl::Toggle(&mut omdb_on),
-            );
-            if row_click || toggled {
-                *integration_dialog = Some(IntegrationDialogKind::Omdb);
-            }
-            hairline(ui, tokens);
-
-            // Trakt
-            let trakt_connected = !state.settings.trakt_access_token.trim().is_empty();
-            let (dot, st) = integration_status_visual(state, "trakt", trakt_connected, tokens);
-            if trakt_connected {
-                let mut trakt_on = state.settings.trakt_scrobble;
-                let (row_click, toggled) = integration_row(
-                    ui,
-                    tokens,
-                    icons,
-                    Id::unique("int_trakt"),
-                    ("settings.trakt", "Trakt"),
-                    (dot, st),
-                    IntegrationControl::Toggle(&mut trakt_on),
-                );
-                if toggled {
-                    state.settings.trakt_scrobble = trakt_on;
-                }
-                if row_click {
-                    *integration_dialog = Some(IntegrationDialogKind::Trakt);
-                }
-            } else {
-                let (row_click, clicked) = integration_row(
-                    ui,
-                    tokens,
-                    icons,
-                    Id::unique("int_trakt"),
-                    ("settings.trakt", "Trakt"),
-                    (dot, st),
-                    IntegrationControl::ConnectButton,
-                );
-                if row_click || clicked {
-                    *integration_dialog = Some(IntegrationDialogKind::Trakt);
-                }
-            }
-            hairline(ui, tokens);
-
-            // Discord
-            let (dot, st) = integration_status_visual(
-                state,
-                "discord",
-                state.settings.discord_rpc_enabled,
-                tokens,
-            );
-            if state.settings.discord_rpc_enabled {
-                integration_row(
-                    ui,
-                    tokens,
-                    icons,
-                    Id::unique("int_discord"),
-                    ("settings.discord", "Discord"),
-                    (dot, st),
-                    IntegrationControl::Toggle(&mut state.settings.discord_rpc_enabled),
-                );
-            } else {
-                let (row_click, clicked) = integration_row(
-                    ui,
-                    tokens,
-                    icons,
-                    Id::unique("int_discord"),
-                    ("settings.discord", "Discord"),
-                    (dot, st),
-                    IntegrationControl::ConnectButton,
-                );
-                if row_click || clicked {
-                    state.settings.discord_rpc_enabled = true;
-                }
-            }
+    use IntegrationDialogKind::*;
+    two_columns(ui, tokens, 0.5, |col, ui| {
+        let title = if col == 0 { "Metadata & activity" } else { "Subtitles & timestamps" };
+        ui.label(RichText::new(title).font(crate::cnx_theme::font_outfit_semibold(17.5)).color(tokens.text_primary));
+        ui.add_space(6.);
+        let services: &[_] = if col == 0 {
+            &[(Tmdb, "settings.tmdb", "TMDB"), (Omdb, "settings.omdb", "OMDb"),
+              (Trakt, "settings.trakt", "Trakt"), (Discord, "settings.discord", "Discord")]
+        } else {
+            &[(OpenSubtitles, "settings.opensubtitles", "OpenSubtitles")]
+        };
+        for (index, &(kind, icon, name)) in services.iter().enumerate() {
+            if index > 0 { hairline(ui, tokens); }
+            let id = kind.service();
+            let configured = state.integration_configured(id);
+            let status = integration_status_visual(state, id, tokens);
+            let mut edit = false;
+            let row = integration_row(ui, tokens, icons, (icon, name), status,
+                true, |ui| {
+                    if configured {
+                        let settings = &mut state.settings;
+                        let (enabled, label) = match kind {
+                            Tmdb => (&mut settings.tmdb_enabled, "TMDB metadata"),
+                            Omdb => (&mut settings.omdb_enabled, "OMDb ratings"),
+                            Trakt => (&mut settings.trakt_scrobble, "Trakt scrobbling"),
+                            Discord => (&mut settings.discord_rpc_enabled, "Share Discord activity"),
+                            OpenSubtitles => (&mut settings.opensubtitles_auto_download, "Auto-download subtitles"),
+                        };
+                        toggle(ui, Id::unique(id), enabled, label, tokens).on_hover_text(label);
+                    } else {
+                        edit = outline_icon_button(ui, tokens, None, None, "Connect", 88.).clicked();
+                    }
+                });
+            if row || edit { *integration_dialog = Some(kind); }
         }
-        _ => {
-            ui.label(
-                RichText::new("Subtitles & timestamps")
-                    .font(crate::cnx_theme::font_outfit_semibold(17.5))
-                    .color(tokens.text_primary),
-            );
-            ui.add_space(6.0);
-
-            // OpenSubtitles
-            let osub_has_key = !state.settings.opensubtitles_api_key.trim().is_empty();
-            let osub_cfg = osub_has_key && state.settings.opensubtitles_auto_download;
-            let (dot, st) = integration_status_visual(state, "opensubtitles", osub_has_key, tokens);
-            let mut osub_on = osub_cfg || osub_has_key;
-            let (row_click, toggled) = integration_row(
-                ui,
-                tokens,
-                icons,
-                Id::unique("int_osub"),
-                ("settings.opensubtitles", "OpenSubtitles"),
-                (dot, st),
-                IntegrationControl::Toggle(&mut osub_on),
-            );
-            if toggled && osub_has_key {
-                state.settings.opensubtitles_auto_download = osub_on;
-            }
-            if row_click || (toggled && !osub_has_key) {
-                *integration_dialog = Some(IntegrationDialogKind::OpenSubtitles);
-            }
-            hairline(ui, tokens);
-
-            // IntroDB
-            let (dot, st) =
-                integration_status_visual(state, "introdb", state.settings.introdb_enabled, tokens);
-            integration_row(
-                ui,
-                tokens,
-                icons,
-                Id::unique("int_introdb"),
-                ("settings.introdb", "IntroDB"),
-                (dot, st),
-                IntegrationControl::Toggle(&mut state.settings.introdb_enabled),
-            );
-            hairline(ui, tokens);
-
-            // TheIntroDB
-            let (dot, st) = integration_status_visual(
-                state,
-                "theintrodb",
-                state.settings.theintrodb_enabled,
-                tokens,
-            );
-            if state.settings.theintrodb_enabled {
-                integration_row(
-                    ui,
-                    tokens,
-                    icons,
-                    Id::unique("int_theintrodb"),
-                    ("settings.theintrodb", "TheIntroDB"),
-                    (dot, st),
-                    IntegrationControl::Toggle(&mut state.settings.theintrodb_enabled),
-                );
-            } else {
-                let (row_click, clicked) = integration_row(
-                    ui,
-                    tokens,
-                    icons,
-                    Id::unique("int_theintrodb"),
-                    ("settings.theintrodb", "TheIntroDB"),
-                    (dot, st),
-                    IntegrationControl::ConnectButton,
-                );
-                if row_click || clicked {
-                    state.settings.theintrodb_enabled = true;
+        if col == 1 {
+            for (id, icon, name) in [
+                ("introdb", "settings.introdb", "IntroDB"),
+                ("theintrodb", "settings.theintrodb", "TheIntroDB"),
+            ] {
+                hairline(ui, tokens);
+                let status = integration_status_visual(state, id, tokens);
+                let enabled = if id == "introdb" {
+                    &mut state.settings.introdb_enabled
+                } else {
+                    &mut state.settings.theintrodb_enabled
+                };
+                if integration_row(ui, tokens, icons, (icon, name), status, false, |ui| {
+                    toggle(ui, Id::unique(id), enabled, name, tokens);
+                }) {
+                    *enabled = !*enabled;
                 }
             }
             hairline(ui, tokens);
-
-            let enabled = state.settings.audio_lyrics;
-            let (clicked, _) = integration_row(
-                ui,
-                tokens,
-                icons,
-                Id::unique("player_lyrics"),
-                ("transport.audio", "Player lyrics"),
-                (if enabled { tokens.accent } else { tokens.text_secondary }, "Local files"),
-                IntegrationControl::Toggle(&mut state.settings.audio_lyrics),
-            );
-            if clicked { state.settings.audio_lyrics = !enabled; }
+            let enabled = &mut state.settings.audio_lyrics;
+            let color = tokens.text_secondary;
+            if integration_row(ui, tokens, icons, ("transport.audio", "Player lyrics"),
+                (color, if *enabled { "Local files" } else { "Disabled" }), false, |ui| {
+                    toggle(ui, Id::unique("player_lyrics"), enabled, "Player lyrics", tokens);
+                }) {
+                *enabled = !*enabled;
+            }
         }
     });
 
@@ -3738,9 +3618,29 @@ fn render_integrations_tab(
     hairline(ui, tokens);
     ui.add_space(12.0);
 
+    let mut any_enabled = false;
+    for (id, label) in [
+        ("tmdb", "TMDB"),
+        ("omdb", "OMDb"),
+        ("trakt", "Trakt"),
+        ("discord", "Discord"),
+        ("opensubtitles", "OpenSubtitles"),
+        ("introdb", "IntroDB"),
+        ("theintrodb", "TheIntroDB"),
+    ] {
+        use crate::shell::ApiConnectionStatus::{Invalid, Unreachable};
+        if !state.can_check_integration(id) { continue; }
+        any_enabled = true;
+        if let Some(Invalid(reason) | Unreachable(reason)) = state.api_connection_status.get(id) {
+            if !state.api_connection_checking.contains(id) {
+                ui.colored_label(tokens.danger_text, format!("{label} · {reason}"));
+            }
+        }
+    }
     let checking = any_api_checking(state);
     if checking {
-        ui.ctx().request_repaint();
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(100));
     }
     ui.allocate_ui_with_layout(
         vec2(ui.available_width(), 44.0),
@@ -3752,11 +3652,11 @@ fn render_integrations_tab(
                 } else {
                     "Check connections"
                 };
-                if outline_icon_button(ui, tokens, Some(icons), None, lbl, 148.0).clicked()
-                    && !checking
-                {
-                    *out_action = ShellAction::CheckAllApiConnections;
-                }
+                ui.add_enabled_ui(any_enabled && !checking, |ui| {
+                    if outline_icon_button(ui, tokens, Some(icons), None, lbl, 148.0).clicked() {
+                        *out_action = ShellAction::CheckAllApiConnections;
+                    }
+                });
             });
         },
     );
@@ -3776,7 +3676,7 @@ fn render_theme_preview_grid(
     let cols = if avail_w >= 640.0 { 4 } else { 2 };
     let gap = 14.0_f32;
     let card_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
-    let card_h = (card_w * 0.56).clamp(96.0, 134.0);
+    let card_h = (card_w * 0.46).clamp(84.0, 110.0);
 
     for (row_idx, chunk) in SETTINGS_THEMES.chunks(cols).enumerate() {
         if row_idx > 0 {
@@ -3788,27 +3688,29 @@ fn render_theme_preview_grid(
                 let active = selected_id == theme.id;
                 ui.vertical(|ui| {
                     ui.set_width(card_w);
-                    let (rect, resp) =
-                        ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                    let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
                     if resp.hovered() {
                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                     }
                     paint_mini_player_card(ui, rect, theme, active, resp.hovered(), tokens);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, theme.name)
+                    });
+                    if resp.has_focus() {
+                        paint_focus_ring(ui, rect, 10, tokens.accent);
+                    }
                     ui.add_space(6.0);
                     ui.allocate_ui_with_layout(
                         vec2(card_w, 20.0),
                         Layout::centered_and_justified(egui::Direction::LeftToRight),
                         |ui| {
-                            ui.label(
-                                RichText::new(theme.name)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(if active {
-                                        tokens.text_primary
-                                    } else {
-                                        tokens.text_secondary
-                                    }),
-                            );
+                            ui.label(RichText::new(theme.name).size(13.5).strong().color(
+                                if active {
+                                    tokens.text_primary
+                                } else {
+                                    tokens.text_secondary
+                                },
+                            ));
                         },
                     );
                     if resp.clicked() {
@@ -3836,11 +3738,7 @@ fn paint_mini_player_card(
             Color32::from_rgb(205, 18, 28),
             Color32::from_rgb(76, 8, 12),
         ),
-        "oled-black" => (
-            Color32::BLACK,
-            Color32::from_rgb(8, 8, 10),
-            Color32::BLACK,
-        ),
+        "oled-black" => (Color32::BLACK, Color32::from_rgb(8, 8, 10), Color32::BLACK),
         "vlc" => (
             Color32::from_rgb(38, 18, 4),
             Color32::from_rgb(245, 130, 12),
@@ -3936,6 +3834,29 @@ fn paint_mini_player_card(
     p.rect_stroke(rect, CornerRadius::same(12), border, StrokeKind::Inside);
 }
 
+fn software_update_row(ui: &mut Ui, tokens: &ShellTokens, status: Option<&str>) -> Response {
+    let action = if status.is_some() {
+        "View update"
+    } else {
+        "Check for updates"
+    };
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 50.),
+        Layout::right_to_left(Align::Center),
+        |ui| {
+            let button = outline_icon_button(ui, tokens, None, None, action, 144.);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let label = RichText::new(status.unwrap_or("Software updates"))
+                    .size(14.5)
+                    .color(tokens.text_primary);
+                ui.add(egui::Label::new(label).wrap());
+            });
+            button
+        },
+    )
+    .inner
+}
+
 fn render_general_tab(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -3943,77 +3864,82 @@ fn render_general_tab(
     icons: &IconRegistry,
     confirm_dialog: &mut Option<ConfirmDialogKind>,
 ) -> Option<ShellAction> {
-    group_heading(ui, "Appearance", tokens);
-    let mut out_action = appearance_with_icons(ui, state, tokens, Some(icons));
-
-    ui.add_space(16.0);
-    ui.allocate_ui_with_layout(
-        vec2(ui.available_width(), 40.0),
-        Layout::left_to_right(Align::Center),
-        |ui| {
-            ui.label(
-                RichText::new("Text size")
-                    .size(14.5)
-                    .color(tokens.text_primary),
-            );
-            ui.add_space(28.0);
-            let vals = [120u8, 110, 100, 90];
-            let labels = [
-                "Extra Large (120%)",
-                "Large (110%)",
-                "Medium (Recommended)",
-                "Small (90%)",
-            ];
-            let idx = vals
-                .iter()
-                .position(|v| *v == state.settings.text_scale_pct)
-                .unwrap_or(2);
-            if let Some(i) = cnx_select(
-                ui,
-                Id::unique("set_interface_text_size"),
-                ui.available_width().clamp(210.0, 290.0),
-                34.0,
-                labels[idx],
-                &labels,
-                false,
-            ) {
-                state.settings.text_scale_pct = vals[i];
-            }
-        },
-    );
-
-    ui.add_space(14.0);
-    hairline(ui, tokens);
-    ui.add_space(14.0);
-
+    let mut out_action = None;
     two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
         0 => {
+            group_heading(ui, "Appearance", tokens);
+            out_action = appearance_with_icons(ui, state, tokens, Some(icons));
+
+            ui.add_space(16.0);
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 40.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("Text size")
+                            .size(14.5)
+                            .color(tokens.text_primary),
+                    );
+                    ui.add_space(28.0);
+                    let vals = [120u8, 110, 100, 90];
+                    let labels = [
+                        "Extra Large (120%)",
+                        "Large (110%)",
+                        "Medium (Recommended)",
+                        "Small (90%)",
+                    ];
+                    let idx = vals
+                        .iter()
+                        .position(|v| *v == state.settings.text_scale_pct)
+                        .unwrap_or(2);
+                    if let Some(i) = cnx_select(
+                        ui,
+                        Id::unique("set_interface_text_size"),
+                        ui.available_width().clamp(210.0, 290.0),
+                        34.0,
+                        labels[idx],
+                        &labels,
+                        false,
+                    ) {
+                        state.settings.text_scale_pct = vals[i];
+                    }
+                },
+            );
+        }
+        _ => {
+            ui.spacing_mut().item_spacing.x = 8.;
             group_heading(ui, "Privacy", tokens);
-            let mut clear_hist = false;
-            if flat_icon_toggle_row(
+            flat_toggle_row(
                 ui,
                 tokens,
-                icons,
-                "history",
-                Id::unique("gen_clear_history"),
-                "Clear history",
-                &mut clear_hist,
-            ) {
-                *confirm_dialog = Some(ConfirmDialogKind::ClearWatchHistory);
-            }
+                Id::unique("keep_history"),
+                "Keep watch history",
+                &mut state.settings.keep_watch_history,
+            );
             hairline(ui, tokens);
-            let mut reset_prog = false;
-            if flat_icon_toggle_row(
+            flat_toggle_row(
                 ui,
                 tokens,
-                icons,
-                "history",
-                Id::unique("gen_reset_progress"),
-                "Reset progress",
-                &mut reset_prog,
-            ) {
-                *confirm_dialog = Some(ConfirmDialogKind::ClearResumePositions);
-            }
+                Id::unique("save_progress"),
+                "Save playback progress",
+                &mut state.settings.save_playback_progress,
+            );
+            ui.label(
+                RichText::new(
+                    "Changes apply to future local saves. Existing records stay on this device.",
+                )
+                .size(12.5)
+                .color(tokens.text_secondary),
+            );
+            ui.add_space(8.);
+            ui.horizontal_wrapped(|ui| {
+                if outline_icon_button(ui, tokens, None, None, "Clear history", 118.).clicked() {
+                    *confirm_dialog = Some(ConfirmDialogKind::ClearWatchHistory);
+                }
+                if outline_icon_button(ui, tokens, None, None, "Reset progress", 132.).clicked() {
+                    *confirm_dialog = Some(ConfirmDialogKind::ClearResumePositions);
+                }
+            });
 
             #[cfg(windows)]
             {
@@ -4033,11 +3959,10 @@ fn render_general_tab(
                     }
                 });
             }
-        }
-        _ => {
+            ui.add_space(16.);
             group_heading(ui, "About Valor", tokens);
             let w = ui.available_width();
-            ui.allocate_ui_with_layout(vec2(w, 50.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
                 let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                 icons.paint_icon(ui, "info", ir, tokens.text_secondary);
                 ui.add_space(6.0);
@@ -4063,20 +3988,27 @@ fn render_general_tab(
                 &mut state.settings.auto_update_enabled,
             );
             hairline(ui, tokens);
+            if software_update_row(ui, tokens, state.update_label.as_deref()).clicked() {
+                state.update_check_requested = state.update_label.is_none();
+                state.update_open = true;
+                ui.ctx().request_repaint();
+            }
+            hairline(ui, tokens);
             let whats_new_id = Id::unique("settings_whats_new_open");
             let mut whats_new_open = ui
                 .ctx()
                 .data(|d| d.get_temp::<bool>(whats_new_id).unwrap_or(false));
-            let (wn_r, wn_resp) = ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
+            let (wn_r, wn_resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+            if wn_resp.has_focus() {
+                paint_focus_ring(ui, wn_r, 8, tokens.accent);
+            }
             if wn_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
                     .rect_filled(wn_r, CornerRadius::same(8), tokens.hover_fill);
             }
-            let wn_ir = Rect::from_center_size(
-                pos2(wn_r.left() + 10.0, wn_r.center().y),
-                vec2(16.0, 16.0),
-            );
+            let wn_ir =
+                Rect::from_center_size(pos2(wn_r.left() + 10.0, wn_r.center().y), vec2(16.0, 16.0));
             icons.paint_icon(ui, "info", wn_ir, tokens.accent);
             ui.painter().text(
                 pos2(wn_r.left() + 30.0, wn_r.center().y),
@@ -4087,9 +4019,11 @@ fn render_general_tab(
             );
             let ver_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
             let ver_font = FontId::proportional(11.0);
-            let ver_galley =
-                ui.painter()
-                    .layout_no_wrap(ver_tag.clone(), ver_font.clone(), Color32::from_rgb(255, 118, 126));
+            let ver_galley = ui.painter().layout_no_wrap(
+                ver_tag.clone(),
+                ver_font.clone(),
+                Color32::from_rgb(255, 118, 126),
+            );
             let pill_w = ver_galley.size().x + 14.0;
             let pill_r = Rect::from_center_size(
                 pos2(wn_r.right() - 26.0 - pill_w * 0.5, wn_r.center().y),
@@ -4125,311 +4059,64 @@ fn render_general_tab(
                 ui.ctx().data_mut(|d| d.insert_temp(whats_new_id, true));
             }
             if whats_new_open {
-                let mut close_wn = false;
-                let modal_w = (ui.ctx().content_rect().width() - 64.0).clamp(300.0, 520.0);
-                let max_list_h = (ui.ctx().content_rect().height() - 240.0).clamp(180.0, 360.0);
+                // Published notes: docs/releases/v1.2.0.md and the v1.2.0 package tag.
+                let mut close = false;
+                let bounds = ui.ctx().content_rect();
                 let modal = egui::Modal::new(Id::unique("valor_whats_new_modal"))
-                    .backdrop_color(Color32::from_black_alpha(196))
-                    .frame(
-                        egui::Frame::new()
-                            .fill(Color32::from_rgb(16, 16, 20))
-                            .corner_radius(18)
-                            .inner_margin(egui::Margin::same(24))
-                            .stroke(Stroke::new(1.0, Color32::from_white_alpha(28)))
-                            .shadow(egui::Shadow {
-                                offset: [0, 22],
-                                blur: 52,
-                                spread: 2,
-                                color: Color32::from_black_alpha(180),
-                            }),
-                    )
+                    .backdrop_color(Color32::from_black_alpha(192))
+                    .frame(Frame::new().fill(tokens.content_surface).corner_radius(14).inner_margin(22)
+                        .stroke(Stroke::new(1., tokens.divider_strong)))
                     .show(ui.ctx(), |ui| {
-                        ui.set_width(modal_w);
-                        let (hdr_rect, _) = ui.allocate_exact_size(vec2(modal_w, 78.0), Sense::hover());
-                        let hp = ui.painter_at(hdr_rect.expand(24.0));
-                        // Soft ambient crimson glow behind the hero header.
-                        let glow_c = pos2(hdr_rect.left() + 64.0, hdr_rect.top() + 18.0);
-                        for (radius, alpha) in [(130.0, 10), (88.0, 16), (48.0, 22)] {
-                            hp.circle_filled(
-                                glow_c,
-                                radius,
-                                Color32::from_rgba_unmultiplied(229, 9, 20, alpha),
-                            );
-                        }
-                        // Eyebrow pill badge.
-                        let badge_text = format!("NEW IN v{}", env!("CARGO_PKG_VERSION"));
-                        let badge_font = FontId::proportional(10.5);
-                        let badge_galley = ui.painter().layout_no_wrap(
-                            badge_text.clone(),
-                            badge_font.clone(),
-                            Color32::from_rgb(255, 132, 138),
-                        );
-                        let bw = badge_galley.size().x + 26.0;
-                        let br = Rect::from_min_size(hdr_rect.min, vec2(bw, 22.0));
-                        ui.painter().rect_filled(
-                            br,
-                            CornerRadius::same(11),
-                            Color32::from_rgba_unmultiplied(229, 9, 20, 40),
-                        );
-                        ui.painter().rect_stroke(
-                            br,
-                            CornerRadius::same(11),
-                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 9, 20, 110)),
-                            StrokeKind::Inside,
-                        );
-                        ui.painter().circle_filled(
-                            pos2(br.left() + 10.0, br.center().y),
-                            3.0,
-                            Color32::from_rgb(255, 78, 88),
-                        );
-                        ui.painter().text(
-                            pos2(br.left() + 18.0, br.center().y),
-                            Align2::LEFT_CENTER,
-                            badge_text,
-                            badge_font,
-                            Color32::from_rgb(255, 148, 152),
-                        );
-                        // Circular close button top-right.
-                        let close_r = Rect::from_center_size(
-                            pos2(hdr_rect.right() - 14.0, hdr_rect.top() + 14.0),
-                            vec2(30.0, 30.0),
-                        );
-                        let close_resp = ui
-                            .interact(close_r, Id::unique("valor_wn_close_x"), Sense::click())
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Close (Esc)");
-                        ui.painter().circle_filled(
-                            close_r.center(),
-                            14.0,
-                            Color32::from_white_alpha(if close_resp.hovered() { 38 } else { 18 }),
-                        );
-                        let xs = Stroke::new(1.6, Color32::from_white_alpha(230));
-                        ui.painter().line_segment(
-                            [close_r.center() + vec2(-4.2, -4.2), close_r.center() + vec2(4.2, 4.2)],
-                            xs,
-                        );
-                        ui.painter().line_segment(
-                            [close_r.center() + vec2(4.2, -4.2), close_r.center() + vec2(-4.2, 4.2)],
-                            xs,
-                        );
-                        if close_resp.clicked() {
-                            close_wn = true;
-                        }
-                        // Title + subtitle.
-                        ui.painter().text(
-                            pos2(hdr_rect.left(), hdr_rect.top() + 42.0),
-                            Align2::LEFT_CENTER,
-                            "What's new in Valor",
-                            FontId::proportional(23.0),
-                            Color32::WHITE,
-                        );
-                        ui.painter().text(
-                            pos2(hdr_rect.left(), hdr_rect.top() + 67.0),
-                            Align2::LEFT_CENTER,
-                            "Smoother remote playback and episode changes.",
-                            FontId::proportional(13.0),
-                            Color32::from_gray(172),
-                        );
-
-                        ui.add_space(12.0);
-                        let notes: [(&str, &str, &str, Color32, u8); 4] = [
-                            (
-                                "Smarter episode changes",
-                                "Valor keeps playing the intro if the next scene needs more buffer. You can still skip manually.",
-                                "NEW",
-                                Color32::from_rgb(48, 209, 88),
-                                0,
-                            ),
-                            (
-                                "Smoother skips",
-                                "Buffered jumps and prepared episodes use a short fade that follows the first rendered frame.",
-                                "REDESIGN",
-                                Color32::from_rgb(229, 9, 20),
-                                1,
-                            ),
-                            (
-                                "Simpler link dialogs",
-                                "See which link or archive is opening, then retry, edit or replace a failed link from one compact dialog.",
-                                "UPDATED",
-                                Color32::from_rgb(138, 92, 255),
-                                2,
-                            ),
-                            (
-                                "Adaptive downloads",
-                                "Downloads prioritize the current scene and adapt to your connection and cache limits.",
-                                "FASTER",
-                                Color32::from_rgb(56, 189, 248),
-                                3,
-                            ),
-                        ];
-
-                        egui::ScrollArea::vertical()
-                            .id_salt("valor_whats_new_scroll")
-                            .max_height(max_list_h)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 8.0;
-                                for (idx, (title, desc, tag, accent, icon_kind)) in
-                                    notes.iter().enumerate()
-                                {
-                                    let card_w = ui.available_width();
-                                    let (cr, cresp) = ui.allocate_exact_size(
-                                        vec2(card_w, 72.0),
-                                        Sense::hover(),
-                                    );
-                                    let p = ui.painter();
-                                    let fill = if cresp.hovered() {
-                                        Color32::from_rgb(29, 29, 36)
-                                    } else {
-                                        Color32::from_rgb(23, 23, 29)
-                                    };
-                                    let stroke = if cresp.hovered() {
-                                        accent.gamma_multiply(0.55)
-                                    } else {
-                                        Color32::from_white_alpha(16)
-                                    };
-                                    p.rect_filled(cr, CornerRadius::same(12), fill);
-                                    p.rect_stroke(
-                                        cr,
-                                        CornerRadius::same(12),
-                                        Stroke::new(1.0, stroke),
-                                        StrokeKind::Inside,
-                                    );
-                                    // Accent icon square.
-                                    let icon_box = Rect::from_center_size(
-                                        pos2(cr.left() + 30.0, cr.center().y),
-                                        vec2(38.0, 38.0),
-                                    );
-                                    p.rect_filled(
-                                        icon_box,
-                                        CornerRadius::same(10),
-                                        accent.gamma_multiply(0.18),
-                                    );
-                                    p.rect_stroke(
-                                        icon_box,
-                                        CornerRadius::same(10),
-                                        Stroke::new(1.0, accent.gamma_multiply(0.38)),
-                                        StrokeKind::Inside,
-                                    );
-                                    let ic = icon_box.center();
-                                    let ist = Stroke::new(1.6, *accent);
-                                    match icon_kind {
-                                        0 => {
-                                            // Circular refresh arrow
-                                            p.circle_stroke(ic, 7.0, ist);
-                                            p.line_segment(
-                                                [ic + vec2(4.5, -5.8), ic + vec2(8.0, -5.5)],
-                                                ist,
-                                            );
-                                            p.line_segment(
-                                                [ic + vec2(7.0, -2.0), ic + vec2(8.0, -5.5)],
-                                                ist,
-                                            );
-                                        }
-                                        1 => {
-                                            // Layered cinema screen
-                                            let r = Rect::from_center_size(ic, vec2(15.0, 11.0));
-                                            p.rect_stroke(r, CornerRadius::same(2), ist, StrokeKind::Inside);
-                                            p.add(egui::Shape::convex_polygon(
-                                                vec![
-                                                    ic + vec2(-2.0, -3.0),
-                                                    ic + vec2(-2.0, 3.0),
-                                                    ic + vec2(3.2, 0.0),
-                                                ],
-                                                *accent,
-                                                Stroke::NONE,
-                                            ));
-                                        }
-                                        2 => {
-                                            // Compact episode picker grid
-                                            for (dx, dy) in [(-4.5, -4.5), (4.5, -4.5), (-4.5, 4.5), (4.5, 4.5)] {
-                                                p.rect_filled(
-                                                    Rect::from_center_size(ic + vec2(dx, dy), vec2(6.0, 6.0)),
-                                                    CornerRadius::same(2),
-                                                    *accent,
-                                                );
-                                            }
-                                        }
-                                        _ => {
-                                            // Lightning bolt for speed
-                                            p.line_segment([ic + vec2(1.5, -8.0), ic + vec2(-4.5, 1.0)], ist);
-                                            p.line_segment([ic + vec2(-4.5, 1.0), ic + vec2(1.5, 1.0)], ist);
-                                            p.line_segment([ic + vec2(1.5, 1.0), ic + vec2(-1.5, 8.0)], ist);
-                                        }
-                                    }
-                                    // Title + tag pill.
-                                    let tx = cr.left() + 62.0;
-                                    let title_bounds = p.text(
-                                        pos2(tx, cr.top() + 22.0),
-                                        Align2::LEFT_CENTER,
-                                        *title,
-                                        FontId::proportional(14.5),
-                                        Color32::WHITE,
-                                    );
-                                    let tf = FontId::proportional(9.5);
-                                    let tg = p.layout_no_wrap((*tag).to_owned(), tf.clone(), *accent);
-                                    let tw = tg.size().x + 12.0;
-                                    let tr = Rect::from_center_size(
-                                        pos2(title_bounds.right() + 8.0 + tw * 0.5, cr.top() + 22.0),
-                                        vec2(tw, 17.0),
-                                    );
-                                    if tr.right() <= cr.right() - 12.0 {
-                                        p.rect_filled(tr, CornerRadius::same(8), accent.gamma_multiply(0.16));
-                                        p.text(tr.center(), Align2::CENTER_CENTER, *tag, tf, *accent);
-                                    }
-                                    // Wrapped description.
-                                    let desc_w = (cr.right() - 14.0 - tx).max(120.0);
-                                    let desc_galley = p.layout(
-                                        (*desc).to_owned(),
-                                        FontId::proportional(12.0),
-                                        Color32::from_gray(172),
-                                        desc_w,
-                                    );
-                                    p.galley(
-                                        pos2(tx, cr.top() + 36.0),
-                                        desc_galley,
-                                        Color32::from_gray(172),
-                                    );
-                                    let _ = idx;
+                        ui.set_width((bounds.width()-80.).clamp(240.,620.));
+                        ui.horizontal(|ui| {
+                            group_heading(ui,"What’s new in Valor",tokens);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                close = ui.button("×").on_hover_text("Dismiss").clicked();
+                            });
+                        });
+                        ui.colored_label(tokens.text_secondary, "Version 1.2.0   ·   December 27, 2026");
+                        ui.add_space(14.);
+                        egui::ScrollArea::vertical().max_height((bounds.height()-210.).max(80.)).show(ui, |ui| {
+                            Frame::new().fill(tokens.card_fill).inner_margin(16).corner_radius(8).show(ui, |ui| {
+                                ui.colored_label(tokens.accent, RichText::new("NEW").strong());
+                                group_heading(ui,"One paste for videos and ZIPs",tokens);
+                                ui.label("Paste a video or archive link to preview the title, correct the match and choose where to start.");
+                                ui.add_space(8.);
+                                if ui.link("Explore Playback →").clicked() {
+                                    state.settings_section = 0;
+                                    close = true;
                                 }
                             });
-
-                        ui.add_space(16.0);
+                            for (kind,detail) in [
+                                ("Improved", "Browse local folders as cards with file counts, sizes and playback controls."),
+                                ("Improved", "Filter watch history and review your activity by day."),
+                                ("New", "Check for updates and read release notes in Settings."),
+                                ("Fixed", "Pasting a direct video into Resume no longer forces it through the ZIP reader."),
+                            ] {
+                                ui.add_space(10.);
+                                ui.label(RichText::new(kind).strong().color(tokens.text_primary));
+                                ui.label(RichText::new(detail).color(tokens.text_secondary));
+                                ui.add_space(6.);
+                                hairline(ui,tokens);
+                            }
+                        });
+                        ui.add_space(12.);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!("Valor v{} · GitHub Releases", env!("CARGO_PKG_VERSION")))
-                                    .size(11.5)
-                                    .color(Color32::from_gray(132)),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let got_it = egui::Button::new(
-                                    RichText::new("Got it")
-                                        .size(13.5)
-                                        .strong()
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(Color32::from_rgb(229, 9, 20))
-                                .stroke(Stroke::NONE)
-                                .corner_radius(9)
-                                .min_size(vec2(92.0, 36.0));
-                                if ui
-                                    .add(got_it)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                                {
-                                    close_wn = true;
-                                }
+                            ui.hyperlink_to("View all releases ↗","https://github.com/harsheye/valor/releases");
+                            ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
+                                close |= solid_accent_button(ui,tokens,"Got it",90.).clicked();
                             });
                         });
                     });
-                if close_wn || modal.should_close() {
+                if close || modal.should_close() {
                     ui.ctx().data_mut(|d| d.insert_temp(whats_new_id, false));
                 }
             }
             hairline(ui, tokens);
-
-            let (tour_r, tour_resp) =
-                ui.allocate_exact_size(vec2(w, 50.0), Sense::click());
+            let (tour_r, tour_resp) = ui.allocate_exact_size(vec2(w, 42.0), Sense::click());
+            if tour_resp.has_focus() {
+                paint_focus_ring(ui, tour_r, 8, tokens.accent);
+            }
             if tour_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 ui.painter()
@@ -4453,11 +4140,11 @@ fn render_general_tab(
             );
             icons.paint_icon(ui, "chevron-right", chev_r, tokens.text_secondary);
             if tour_resp.clicked() {
-                state.settings_modal_open = false;
+                state.leave_settings();
                 state.tour.start();
             }
 
-            if state.tray_ready || !state.settings.valor_share.run_in_background {
+            {
                 hairline(ui, tokens);
                 ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -4478,79 +4165,6 @@ fn render_general_tab(
 // TAB 9: Permissions
 // ---------------------------------------------------------------------------
 
-fn paint_lan_diagram(ui: &mut Ui, tokens: &ShellTokens, icons: &IconRegistry) {
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 72.0), Sense::hover());
-    let p = ui.painter();
-    let line_col = tokens.text_primary;
-
-    let laptop_c = pos2(rect.center().x - 104.0, rect.center().y + 2.0);
-    let tv_c = pos2(rect.center().x + 104.0, rect.center().y + 2.0);
-
-    // Laptop screen + base.
-    let l_scr = Rect::from_center_size(laptop_c - vec2(0.0, 4.0), vec2(52.0, 34.0));
-    p.rect_stroke(l_scr, 4, Stroke::new(1.5, line_col), StrokeKind::Inside);
-    p.line_segment(
-        [
-            pos2(l_scr.left() - 6.0, l_scr.bottom() + 4.0),
-            pos2(l_scr.right() + 6.0, l_scr.bottom() + 4.0),
-        ],
-        Stroke::new(2.0, line_col),
-    );
-    p.add(Shape::convex_polygon(
-        vec![
-            l_scr.center() + vec2(-3.0, -5.0),
-            l_scr.center() + vec2(5.0, 0.0),
-            l_scr.center() + vec2(-3.0, 5.0),
-        ],
-        line_col,
-        Stroke::NONE,
-    ));
-
-    // TV screen + stand.
-    let tv_scr = Rect::from_center_size(tv_c - vec2(0.0, 4.0), vec2(62.0, 40.0));
-    p.rect_stroke(tv_scr, 4, Stroke::new(1.5, line_col), StrokeKind::Inside);
-    p.line_segment(
-        [
-            pos2(tv_c.x - 14.0, tv_scr.bottom() + 5.0),
-            pos2(tv_c.x + 14.0, tv_scr.bottom() + 5.0),
-        ],
-        Stroke::new(2.0, line_col),
-    );
-    p.line_segment(
-        [
-            pos2(tv_c.x, tv_scr.bottom()),
-            pos2(tv_c.x, tv_scr.bottom() + 5.0),
-        ],
-        Stroke::new(2.0, line_col),
-    );
-    p.add(Shape::convex_polygon(
-        vec![
-            tv_scr.center() + vec2(-3.0, -5.0),
-            tv_scr.center() + vec2(5.0, 0.0),
-            tv_scr.center() + vec2(-3.0, 5.0),
-        ],
-        line_col,
-        Stroke::NONE,
-    ));
-
-    // Dashed accent bridge + wifi glyph above center.
-    let bridge_l = l_scr.right() + 12.0;
-    let bridge_r = tv_scr.left() - 12.0;
-    let bridge_y = rect.center().y;
-    let mut x = bridge_l;
-    while x + 6.0 <= bridge_r {
-        p.line_segment(
-            [pos2(x, bridge_y), pos2((x + 6.0).min(bridge_r), bridge_y)],
-            Stroke::new(2.0, tokens.accent),
-        );
-        x += 12.0;
-    }
-
-    let wifi_r = Rect::from_center_size(pos2(rect.center().x, bridge_y - 16.0), vec2(20.0, 20.0));
-    icons.paint_icon(ui, "settings.wifi", wifi_r, tokens.accent);
-}
-
 fn render_permissions_tab(
     ui: &mut Ui,
     state: &mut ShellState,
@@ -4561,7 +4175,7 @@ fn render_permissions_tab(
     two_columns(ui, tokens, 0.5, |col_idx, ui| match col_idx {
         0 => {
             group_heading(ui, "Local network", tokens);
-            paint_lan_diagram(ui, tokens, icons);
+
             ui.add_space(4.0);
 
             let receivers = state
@@ -4577,14 +4191,14 @@ fn render_permissions_tab(
             } else {
                 "Idle"
             };
-            let casting_text = if state.share_server_url.is_some()
-                || receivers > 0
-                || !state.discovered_valor_peers.is_empty()
-
-            {
-                "Ready"
+            let casting_text = if state.cast_snapshot.device.is_some() {
+                "Connected"
+            } else if scanning {
+                "Scanning…"
+            } else if receivers > 0 {
+                "Device found"
             } else {
-                "No devices found"
+                "No devices detected"
             };
 
             let w = ui.available_width();
@@ -4592,20 +4206,25 @@ fn render_permissions_tab(
                 ("settings.signal", "Discovery", discovery_text),
                 ("cast", "Casting", casting_text),
             ] {
-                ui.allocate_ui_with_layout(vec2(w, 42.0), Layout::left_to_right(Align::Center), |ui| {
-                    let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                    icons.paint_icon(ui, icon, ir, tokens.text_primary);
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(label).size(14.5).color(tokens.text_primary));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if val == "Ready" {
-                            let (cr, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
-                            icons.paint_icon(ui, "check", cr, tokens.text_primary);
-                            ui.add_space(4.0);
-                        }
-                        ui.label(RichText::new(val).size(13.5).color(tokens.text_primary));
-                    });
-                });
+                ui.allocate_ui_with_layout(
+                    vec2(w, 42.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        let (ir, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+                        icons.paint_icon(ui, icon, ir, tokens.text_primary);
+                        ui.add_space(8.0);
+                        ui.label(RichText::new(label).size(14.5).color(tokens.text_primary));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if val == "Connected" {
+                                let (cr, _) =
+                                    ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+                                icons.paint_icon(ui, "check", cr, tokens.text_primary);
+                                ui.add_space(4.0);
+                            }
+                            ui.label(RichText::new(val).size(13.5).color(tokens.text_primary));
+                        });
+                    },
+                );
                 hairline(ui, tokens);
             }
 
@@ -4615,11 +4234,15 @@ fn render_permissions_tab(
                 if solid_accent_button(ui, tokens, "Scan devices", 126.0).clicked() {
                     *action = ShellAction::Permission("scan");
                 }
-                #[cfg(target_os = "macos")]
-                if outline_icon_button(ui, tokens, Some(icons), None, "Local Network", 126.0).clicked() {
+                if outline_icon_button(ui, tokens, Some(icons), None, "Local Network", 126.0)
+                    .clicked()
+                {
                     *action = ShellAction::Permission("network");
                 }
                 let (fw_r, fw_resp) = ui.allocate_exact_size(vec2(86.0, 32.0), Sense::click());
+                if fw_resp.has_focus() {
+                    paint_focus_ring(ui, fw_r, 6, tokens.accent);
+                }
                 if fw_resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
@@ -4662,8 +4285,15 @@ fn render_permissions_tab(
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    if outline_icon_button(ui, tokens, Some(icons), None, "Allow private LAN", 130.0)
-                        .clicked()
+                    if outline_icon_button(
+                        ui,
+                        tokens,
+                        Some(icons),
+                        None,
+                        "Allow private LAN",
+                        130.0,
+                    )
+                    .clicked()
                     {
                         *action = ShellAction::Permission("allow");
                     }
@@ -4709,9 +4339,14 @@ fn render_permissions_tab(
             }
             ui.add_space(16.0);
 
-            ui.label(RichText::new(&state.login_status).size(12.5).color(tokens.text_secondary));
+            if !state.login_status.is_empty() {
+                ui.label(RichText::new(&state.login_status).size(12.5).color(tokens.text_secondary));
+            }
             let btn_w = ui.available_width();
             let (btn_r, btn_resp) = ui.allocate_exact_size(vec2(btn_w, 38.0), Sense::click());
+            if btn_resp.has_focus() {
+                paint_focus_ring(ui, btn_r, 8, tokens.accent);
+            }
             if btn_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
@@ -4734,7 +4369,11 @@ fn render_permissions_tab(
             ui.painter().text(
                 pos2(btn_r.left() + 36.0, btn_r.center().y),
                 Align2::LEFT_CENTER,
-                if cfg!(target_os = "macos") { "Open Login Items" } else { "Open system settings" },
+                if cfg!(target_os = "macos") {
+                    "Open Login Items"
+                } else {
+                    "Open system settings"
+                },
                 FontId::proportional(13.5),
                 tokens.text_primary,
             );
@@ -4754,224 +4393,81 @@ fn render_permissions_tab(
     ui.add_space(14.0);
 
     group_heading(ui, "Files & removable drives", tokens);
-    if cfg!(target_os = "macos") {
-        ui.label(RichText::new("Choose a folder to scan. If access is denied, allow Valor in Files & Folders, then retry.")
-            .size(13.0).color(tokens.text_secondary));
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if solid_accent_button(ui, tokens, "Add folder", 112.0).clicked() {
-                *action = ShellAction::AddFolderPicker;
-            }
-            if outline_icon_button(ui, tokens, Some(icons), None, "Files & Folders", 136.0).clicked() {
-                *action = ShellAction::Permission("files");
-            }
-        });
-        for root in &state.root_folders {
-            ui.add_space(8.0);
-            let status = state
+    ui.colored_label(tokens.text_secondary, "Your system controls access to folders and removable drives. Reconnect missing drives or allow access, then scan again.");
+    ui.add_space(8.);
+    ui.horizontal_wrapped(|ui| {
+        if solid_accent_button(ui, tokens, "+ Add folder", 120.).clicked() {
+            *action = ShellAction::AddFolderPicker;
+        }
+        if outline_icon_button(ui, tokens, None, None, "System permissions", 166.).clicked() {
+            *action = ShellAction::Permission("files");
+        }
+    });
+    ui.add_space(6.);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 18.;
+        if ui.link("Manage in Library →").clicked() {
+            state.settings_section = 5;
+        }
+        if ui.link("Folder Scans →").clicked() {
+            *action = ShellAction::SelectNav(crate::shell_state::NavItem::Scans);
+        }
+    });
+    ui.add_space(14.);
+    hairline(ui, tokens);
+    ui.add_space(10.);
+    if state.root_folders.is_empty() {
+        ui.colored_label(tokens.text_secondary, "No watched folders yet.");
+    }
+    for (index, root) in state.root_folders.iter().enumerate() {
+        if index > 0 {
+            ui.add_space(8.);
+            hairline(ui, tokens);
+            ui.add_space(8.);
+        }
+        let status = if root.is_missing {
+            "Folder unavailable"
+        } else {
+            state
                 .scan_status
                 .get(&root.path)
                 .map(String::as_str)
-                .unwrap_or(if root.is_missing {
-                    "Folder unavailable"
-                } else {
-                    "Access not checked"
-                });
-            let failed = status.starts_with("Scan failed:") || status == "Folder unavailable";
-            let scanning = status.starts_with("Scanning");
-            let pill_label = if status.starts_with("Scan complete") {
-                "Scanned"
-            } else if scanning {
-                "Scanning…"
-            } else if failed {
-                "Unavailable"
-            } else {
-                "Ready"
-            };
-            let pill_color = if failed {
-                tokens.danger_text
-            } else if scanning {
-                tokens.accent
-            } else if status.starts_with("Scan complete") {
-                Color32::from_rgb(52, 211, 153)
-            } else {
-                tokens.text_secondary
-            };
-            cache_panel(ui, tokens, |ui| {
-                ui.horizontal(|ui| {
-                    let (icon_r, _) = ui.allocate_exact_size(vec2(32., 32.), Sense::hover());
-                    ui.painter().rect_filled(
-                        icon_r,
-                        8,
-                        tokens.field_fill,
-                    );
-                    icons.paint_icon(ui, "folder", icon_r.shrink(7.), tokens.text_secondary);
-                    ui.add_space(6.0);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 2.0;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(&root.name)
-                                    .font(crate::cnx_theme::font_outfit_semibold(14.5))
-                                    .color(tokens.text_primary),
-                            );
-                            egui::Frame::new()
-                                .fill(pill_color.gamma_multiply(0.14))
-                                .stroke(Stroke::new(1.0, pill_color.gamma_multiply(0.4)))
-                                .corner_radius(CornerRadius::same(10))
-                                .inner_margin(egui::Margin::symmetric(7, 1))
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        RichText::new(pill_label)
-                                            .size(11.0)
-                                            .strong()
-                                            .color(pill_color),
-                                    );
-                                });
-                        });
-                        ui.label(
-                            RichText::new(root.path.display().to_string())
-                                .size(12.0)
-                                .color(tokens.text_secondary),
-                        );
-                        ui.label(
-                            RichText::new(status)
-                                .size(12.0)
-                                .color(if failed {
-                                    tokens.danger_text
-                                } else {
-                                    tokens.text_secondary.gamma_multiply(0.85)
-                                }),
-                        );
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if !scanning
-                            && outline_icon_button(
-                                ui,
-                                tokens,
-                                Some(icons),
-                                None,
-                                if failed { "Retry" } else { "Scan" },
-                                80.0,
-                            )
-                            .clicked()
-                        {
-                            *action = ShellAction::ScanFolder(root.path.clone());
-                        }
-                    });
-                });
-            });
-        }
-        return;
+                .unwrap_or("Access not checked")
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(&root.name)
+                .on_hover_text(root.path.display().to_string());
+            ui.colored_label(tokens.text_secondary, status);
+            if ui
+                .add_enabled(
+                    !status.starts_with("Scanning"),
+                    egui::Button::new("Scan now"),
+                )
+                .clicked()
+            {
+                *action = ShellAction::ScanFolder(root.path.clone());
+            }
+        });
     }
-    let full_w = ui.available_width();
-    let left_col_w = (full_w * 0.34).clamp(228.0, 290.0);
-    let manage_w = 92.0;
-    let select_w = (full_w - left_col_w - manage_w - 28.0).clamp(140.0, 520.0);
-
-    // Row 1: Scoped folder access.
-    let folder_summary = if state.root_folders.is_empty() {
-        "No folders added".to_string()
-    } else {
-        state
-            .root_folders
+    if !cfg!(target_os = "macos") {
+        hairline(ui, tokens);
+        let keys = ["all", "ask", "off"];
+        let labels = ["All connected drives", "Ask each time", "Disabled"];
+        let idx = keys
             .iter()
-            .take(3)
-            .map(|f| f.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut folder_opts: Vec<String> = vec![folder_summary.clone()];
-    for root in &state.root_folders {
-        let status = state
-            .scan_status
-            .get(&root.path)
-            .map(String::as_str)
-            .unwrap_or("Ready");
-        folder_opts.push(format!("{} — {}", root.name, status));
-    }
-    let folder_opt_refs: Vec<&str> = folder_opts.iter().map(String::as_str).collect();
-
-    ui.allocate_ui_with_layout(vec2(full_w, 48.0), Layout::left_to_right(Align::Center), |ui| {
-        let (lbl_r, _) = ui.allocate_exact_size(vec2(left_col_w, 48.0), Sense::hover());
-        icons.paint_icon(
+            .position(|k| *k == state.settings.scoped_removable_drive_access)
+            .unwrap_or(0);
+        if let Some(i) = flat_select_row(
             ui,
-            "folder",
-            Rect::from_center_size(pos2(lbl_r.left() + 9.0, lbl_r.center().y), vec2(18.0, 18.0)),
-            tokens.text_primary,
-        );
-        ui.painter().text(
-            pos2(lbl_r.left() + 26.0, lbl_r.center().y),
-            Align2::LEFT_CENTER,
-            "Scoped folder access",
-            FontId::proportional(14.5),
-            tokens.text_primary,
-        );
-        ui.add_space(10.0);
-        if let Some(idx) = cnx_select(
-            ui,
-            Id::unique("perm_scoped_folders"),
-            select_w,
-            34.0,
-            &folder_summary,
-            &folder_opt_refs,
-            false,
-        ) {
-            if idx > 0 {
-                if let Some(root) = state.root_folders.get(idx - 1) {
-                    *action = ShellAction::ScanFolder(root.path.clone());
-                }
-            }
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if outline_icon_button(ui, tokens, Some(icons), None, "Manage", manage_w).clicked() {
-                *action = ShellAction::AddFolderPicker;
-            }
-        });
-    });
-
-    hairline(ui, tokens);
-
-    // Row 2: Scoped removable drive access.
-    let drive_keys = ["all", "ask", "off"];
-    let drive_labels = ["All connected drives", "Ask each time", "Disabled"];
-    let d_idx = drive_keys
-        .iter()
-        .position(|k| *k == state.settings.scoped_removable_drive_access)
-        .unwrap_or(0);
-    ui.allocate_ui_with_layout(vec2(full_w, 48.0), Layout::left_to_right(Align::Center), |ui| {
-        let (lbl_r, _) = ui.allocate_exact_size(vec2(left_col_w, 48.0), Sense::hover());
-        icons.paint_icon(
-            ui,
-            "settings.usb",
-            Rect::from_center_size(pos2(lbl_r.left() + 9.0, lbl_r.center().y), vec2(18.0, 18.0)),
-            tokens.text_primary,
-        );
-        ui.painter().text(
-            pos2(lbl_r.left() + 26.0, lbl_r.center().y),
-            Align2::LEFT_CENTER,
-            "Scoped removable drive access",
-            FontId::proportional(14.5),
-            tokens.text_primary,
-        );
-        ui.add_space(10.0);
-        if let Some(i) = cnx_select(
-            ui,
+            tokens,
             Id::unique("perm_removable_drives"),
-            select_w,
-            34.0,
-            drive_labels[d_idx],
-            &drive_labels,
-            false,
+            "Removable drives",
+            labels[idx],
+            &labels,
         ) {
-            state.settings.scoped_removable_drive_access = drive_keys[i].to_string();
+            state.settings.scoped_removable_drive_access = keys[i].into();
         }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if outline_icon_button(ui, tokens, Some(icons), None, "Manage", manage_w).clicked() {
-                *action = ShellAction::Permission("files");
-            }
-        });
-    });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4990,50 +4486,61 @@ fn render_integration_dialog(
     let screen = ui.ctx().content_rect();
     let modal_w = 460.0_f32.min(screen.width() - 32.0);
 
-    egui::Area::new(Id::unique("settings_int_backdrop"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ui.ctx(), |ui| {
-            let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(165));
-            if resp.clicked() {
-                *dialog = None;
-            }
-        });
-
-    egui::Area::new(Id::unique("settings_int_modal"))
-        .order(egui::Order::Tooltip)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ui.ctx(), |ui| {
+    let modal = egui::Modal::new(Id::unique("settings_int_modal"))
+        .backdrop_color(Color32::from_black_alpha(175))
+        .frame(
             Frame::new()
                 .fill(tokens.card_fill)
-                .stroke(Stroke::new(1.0, tokens.card_border))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(22.0)
+                .stroke(Stroke::new(1., tokens.card_border))
+                .corner_radius(14)
+                .inner_margin(22),
+        )
+        .show(ui.ctx(), |ui| {
+            egui::ScrollArea::vertical()
+                .max_height((screen.height() - 88.).max(100.))
                 .show(ui, |ui| {
                     let inner_w = modal_w - 44.0;
                     ui.set_width(inner_w);
                     let title = match kind {
+                        IntegrationDialogKind::Discord => "Configure Discord",
                         IntegrationDialogKind::Tmdb => "Configure TMDB",
                         IntegrationDialogKind::Omdb => "Configure OMDb",
                         IntegrationDialogKind::Trakt => "Configure Trakt.tv",
                         IntegrationDialogKind::OpenSubtitles => "Configure OpenSubtitles",
                     };
-                    ui.label(
-                        RichText::new(title)
-                            .size(18.0)
-                            .strong()
-                            .color(tokens.text_primary),
-                    );
-                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let title_width = (ui.available_width() - 42.).max(60.);
+                        ui.add_sized(
+                            vec2(title_width, 32.),
+                            egui::Label::new(RichText::new(title)
+                                .font(crate::cnx_theme::font_outfit_semibold(20.))
+                                .color(tokens.text_primary)).truncate().halign(Align::Min),
+                        );
+                        if ui.add_sized(vec2(30., 30.), egui::Button::new(
+                            RichText::new("×").size(20.).color(tokens.text_primary))
+                            .fill(tokens.field_fill).corner_radius(9))
+                            .on_hover_text("Close dialog").clicked() {
+                            *dialog = None;
+                        }
+                    });
+                    ui.add_space(10.);
+                    hairline(ui, tokens);
+                    ui.add_space(16.);
 
                     match kind {
+                        IntegrationDialogKind::Discord => {
+                            ui.label("Enter your Discord application ID to connect to the desktop client. When enabled, Valor shares only whether you’re watching video or listening to music.");
+                            ui.add_space(8.);
+                            styled_text_input(ui,Id::unique("discord_client_id"),&mut state.settings.discord_client_id,"Application ID",false,inner_w,tokens);
+                            flat_toggle_row(ui,tokens,Id::unique("share_discord"),"Share activity",&mut state.settings.discord_rpc_enabled);
+                        }
                         IntegrationDialogKind::Tmdb => {
                             ui.label(
-                                RichText::new("v3 API key or v4 Read Access Token (stored locally)")
-                                    .size(13.0)
-                                    .color(tokens.text_secondary),
+                                RichText::new(
+                                    "v3 API key or v4 Read Access Token (stored locally)",
+                                )
+                                .size(13.0)
+                                .color(tokens.text_secondary),
                             );
                             ui.add_space(8.0);
                             styled_text_input(
@@ -5055,12 +4562,11 @@ fn render_integration_dialog(
                             );
                         }
                         IntegrationDialogKind::Omdb => {
-                            ui.label(
-                                RichText::new("Optional OMDb API key for IMDb ratings (stored locally)")
-                                    .size(13.0)
-                                    .color(tokens.text_secondary),
-                            );
-                            ui.add_space(8.0);
+                            ui.label(RichText::new("API key").strong().color(tokens.text_primary));
+                            ui.add_space(4.);
+                            ui.colored_label(tokens.text_secondary,
+                                "Optional. Valor stores this key locally to fetch IMDb ratings.");
+                            ui.add_space(12.);
                             styled_text_input(
                                 ui,
                                 Id::unique("dlg_omdb_key"),
@@ -5070,6 +4576,9 @@ fn render_integration_dialog(
                                 inner_w,
                                 tokens,
                             );
+                            ui.add_space(10.);
+                            flat_toggle_row(ui, tokens, Id::unique("dlg_omdb_on"),
+                                "Enable OMDb ratings", &mut state.settings.omdb_enabled);
                         }
                         IntegrationDialogKind::Trakt => {
                             let connected = !state.settings.trakt_access_token.trim().is_empty();
@@ -5133,9 +4642,7 @@ fn render_integration_dialog(
                                             Some(format!("Copied code {user_code}."));
                                     }
                                     ui.label(
-                                        RichText::new("—")
-                                            .size(13.0)
-                                            .color(tokens.text_secondary),
+                                        RichText::new("—").size(13.0).color(tokens.text_secondary),
                                     );
                                     let link_resp = ui
                                         .add(
@@ -5249,12 +4756,20 @@ fn render_integration_dialog(
 
                     ui.add_space(16.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if solid_accent_button(ui, tokens, "Done", 84.0).clicked() {
+                        let check = state.can_check_integration(kind.service()) && !state.api_connection_checking.contains(kind.service());
+                        if check && solid_accent_button(ui, tokens, "Save & check", 128.).clicked() {
+                            *out_action = ShellAction::CheckApiConnection(kind.service().into());
+                            *dialog = None;
+                        }
+                        if outline_icon_button(ui, tokens, None, None, "Done", 78.).clicked() {
                             *dialog = None;
                         }
                     });
                 });
         });
+    if modal.should_close() {
+        *dialog = None;
+    }
 }
 
 fn styled_text_input(
@@ -5347,7 +4862,8 @@ fn styled_text_input(
     );
     if paste_clicked {
         ui.memory_mut(|m| m.request_focus(id));
-        ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        ui.ctx()
+            .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
     }
 }
 
@@ -5369,38 +4885,29 @@ fn render_confirmation_dialog(
         ),
         ConfirmDialogKind::ClearResumePositions => (
             "Clear all resume positions?",
-            "This resets playback progress for every video so each one starts from the beginning.",
+            "This clears watch history and resets playback progress for every video.",
             "Clear resume positions",
         ),
         ConfirmDialogKind::ResetDefaults => (
             "Reset settings to defaults?",
-            "All playback, picture, audio, subtitle and appearance settings will return to their default values.",
+            "All preferences will reset, including integration credentials, saved servers and sharing rules.",
             "Reset defaults",
         ),
     };
 
-    egui::Area::new(Id::unique("settings_confirm_backdrop"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ui.ctx(), |ui| {
-            let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(165));
-            if resp.clicked() {
-                *confirm_dialog = None;
-            }
-        });
-
     let modal_w = 440.0_f32.min(screen.width() - 32.0);
-    egui::Area::new(Id::unique("settings_confirm_modal"))
-        .order(egui::Order::Tooltip)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ui.ctx(), |ui| {
+    let modal = egui::Modal::new(Id::unique("settings_confirm_modal"))
+        .backdrop_color(Color32::from_black_alpha(175))
+        .frame(
             Frame::new()
                 .fill(tokens.card_fill)
-                .stroke(Stroke::new(1.0, tokens.card_border))
-                .corner_radius(CornerRadius::same(18))
-                .inner_margin(24.0)
+                .stroke(Stroke::new(1., tokens.card_border))
+                .corner_radius(14)
+                .inner_margin(22),
+        )
+        .show(ui.ctx(), |ui| {
+            egui::ScrollArea::vertical()
+                .max_height((screen.height() - 88.).max(100.))
                 .show(ui, |ui| {
                     ui.set_width(modal_w - 48.0);
                     ui.label(
@@ -5410,16 +4917,11 @@ fn render_confirmation_dialog(
                             .color(tokens.text_primary),
                     );
                     ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(body)
-                            .size(13.5)
-                            .color(tokens.text_secondary),
-                    );
+                    ui.label(RichText::new(body).size(13.5).color(tokens.text_secondary));
                     ui.add_space(22.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        if action_button(ui, confirm_label, ButtonVariant::Danger, tokens)
-                            .clicked()
+                        if action_button(ui, confirm_label, ButtonVariant::Danger, tokens).clicked()
                         {
                             match kind {
                                 ConfirmDialogKind::ClearWatchHistory => {
@@ -5434,7 +4936,6 @@ fn render_confirmation_dialog(
                                 }
                                 ConfirmDialogKind::ResetDefaults => {
                                     state.settings = valor_core::settings::Settings::default();
-                                    state.save_preferences();
                                 }
                             }
                             *confirm_dialog = None;
@@ -5445,6 +4946,9 @@ fn render_confirmation_dialog(
                     });
                 });
         });
+    if modal.should_close() {
+        *confirm_dialog = None;
+    }
 
     out
 }
@@ -5453,27 +4957,18 @@ fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, shortcuts_open: &m
     let screen = ui.ctx().content_rect();
     let modal_w = 680.0_f32.min(screen.width() - 32.0);
 
-    egui::Area::new(Id::unique("cnx_shortcuts_backdrop"))
-        .order(egui::Order::Foreground)
-        .fixed_pos(screen.min)
-        .show(ui.ctx(), |ui| {
-            let (_, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-            ui.painter()
-                .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(165));
-            if resp.clicked() {
-                *shortcuts_open = false;
-            }
-        });
-
-    egui::Area::new(Id::unique("cnx_shortcuts_modal"))
-        .order(egui::Order::Tooltip)
-        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-        .show(ui.ctx(), |ui| {
+    let modal = egui::Modal::new(Id::unique("cnx_shortcuts_modal"))
+        .backdrop_color(Color32::from_black_alpha(175))
+        .frame(
             Frame::new()
                 .fill(tokens.card_fill)
-                .stroke(Stroke::new(1.0, tokens.card_border))
-                .corner_radius(CornerRadius::same(18))
-                .inner_margin(24.0)
+                .stroke(Stroke::new(1., tokens.card_border))
+                .corner_radius(14)
+                .inner_margin(22),
+        )
+        .show(ui.ctx(), |ui| {
+            egui::ScrollArea::vertical()
+                .max_height((screen.height() - 88.).max(100.))
                 .show(ui, |ui| {
                     ui.set_width(modal_w - 48.0);
                     ui.horizontal(|ui| {
@@ -5492,7 +4987,8 @@ fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, shortcuts_open: &m
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if action_button(ui, "Close", ButtonVariant::Default, tokens).clicked() {
+                            if action_button(ui, "Close", ButtonVariant::Default, tokens).clicked()
+                            {
                                 *shortcuts_open = false;
                             }
                         });
@@ -5541,6 +5037,9 @@ fn render_shortcuts_dialog(ui: &mut Ui, tokens: &ShellTokens, shortcuts_open: &m
                     });
                 });
         });
+    if modal.should_close() {
+        *shortcuts_open = false;
+    }
 }
 
 fn shortcut_group(ui: &mut Ui, tokens: &ShellTokens, title: &str, rows: &[(&str, &[&str])]) {
@@ -5584,6 +5083,28 @@ mod tests {
     use crate::shell_state::NavItem;
 
     #[test]
+    fn software_update_actions_align_to_the_trailing_edge() {
+        let tokens = ShellTokens::from_skin_id("netflix");
+        for width in [300., 524.] {
+            for status in [
+                None,
+                Some("Valor v1.1.6 available"),
+                Some("Valor v1.1.6 ready to install"),
+            ] {
+                let ctx = egui::Context::default();
+                let mut out = ctx.run_ui(Default::default(), |ui| {
+                    ui.set_width(width);
+                    let row = ui.available_rect_before_wrap();
+                    let button = software_update_row(ui, &tokens, status).rect;
+                    assert!((button.right() - row.right()).abs() < 1.);
+                    assert!((button.center().y - row.top() - 25.).abs() < 1.);
+                });
+                out.textures_delta.clear();
+            }
+        }
+    }
+
+    #[test]
     fn both_slider_styles_clamp_and_report_click_changes() {
         let tokens = ShellTokens::from_skin_id("netflix");
         for style in [SliderStyle::Cache, SliderStyle::Slim] {
@@ -5591,7 +5112,10 @@ mod tests {
             let mut value = -1;
             let mut frame = |events| {
                 let mut result = None;
-                let input = egui::RawInput { events, ..Default::default() };
+                let input = egui::RawInput {
+                    events,
+                    ..Default::default()
+                };
                 let mut output = ctx.run_ui(input, |ui| {
                     let r = slider_track(ui, &mut value, 0..=100, 200.0, style, &tokens);
                     result = Some((r.rect.center(), value, r.changed(), r.has_focus()));
@@ -5602,7 +5126,10 @@ mod tests {
             let (pos, initial, _, _) = frame(vec![]);
             assert_eq!(initial, 0);
             let click = |pressed| egui::Event::PointerButton {
-                pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
             };
             frame(vec![egui::Event::PointerMoved(pos), click(true)]);
             let (_, value, changed, focused) = frame(vec![click(false)]);
@@ -5693,7 +5220,85 @@ mod tests {
     }
 
     #[test]
-    fn modal_categories_include_permissions() {
+    fn search_across_tabs_and_return_to_folder() {
+        for (index, query) in [
+            "queue",
+            "HDR mapping",
+            "EQ",
+            "backdrop",
+            "bitrate",
+            "rescan",
+            "trakt",
+            "what's new",
+            "firewall",
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert!(
+                search_matches(query).iter().any(|(i, _)| *i == index),
+                "{query}"
+            );
+        }
+        assert!(search_matches("  ").is_empty());
+        assert!(search_matches("not-a-setting").is_empty());
+        let mut state = ShellState::new();
+        state.selected_nav = NavItem::Library;
+        state.selected_folder = Some("Movies".into());
+        state.open_settings();
+        assert!(state.in_settings());
+        state.leave_settings();
+        assert_eq!(state.selected_folder, Some("Movies".into()));
+        assert_eq!(state.selected_nav, NavItem::Library);
+    }
+
+    #[test]
+    fn streaming_reset_preserves_server_identity_and_other_preferences() {
+        let mut s = valor_core::settings::Settings::default();
+        s.valor_share.enabled = true;
+        s.valor_share.start_at_sign_in = true;
+        s.cast.upscale_height = 1080;
+        let original = s.clone();
+        s.valor_share.stream_burn_subtitles = true;
+        s.valor_share.stream_encoder = "software".into();
+        s.cast.max_height = 480;
+        assert!(!s.cast.always_burn_subtitles);
+        assert_eq!(s.valor_share.max_stream_height, 0);
+        reset_streaming(&mut s);
+        assert_eq!(s, original);
+    }
+
+    #[test]
+    fn integration_credentials_are_not_proof_of_connection() {
+        let mut state = ShellState::new();
+        state.settings.tmdb_enabled = true;
+        state.settings.tmdb_api_key = "fixture".into();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        assert_eq!(
+            integration_status_visual(&state, "tmdb", &tokens).1,
+            "Not checked"
+        );
+        state.api_connection_checking.insert("tmdb".into());
+        assert_eq!(
+            integration_status_visual(&state, "tmdb", &tokens).1,
+            "Checking…"
+        );
+        state.api_connection_checking.clear();
+        state
+            .api_connection_status
+            .insert("tmdb".into(), crate::shell::ApiConnectionStatus::Active);
+        assert_eq!(
+            integration_status_visual(&state, "tmdb", &tokens).1,
+            "Connected"
+        );
+        state.settings.tmdb_enabled = false;
+        assert_eq!(integration_status_visual(&state, "tmdb", &tokens).1, "Disabled");
+        state.settings.tmdb_api_key.clear();
+        assert_eq!(integration_status_visual(&state, "tmdb", &tokens).1, "Not connected");
+    }
+
+    #[test]
+    fn page_categories_include_permissions() {
         let ids: Vec<&str> = SETTINGS_CATEGORIES.iter().map(|c| c.id).collect();
         assert_eq!(
             ids,
@@ -5740,13 +5345,44 @@ mod tests {
         let start = pos2(208., 49.);
         frame(vec![Event::PointerMoved(start), button(start, true)]);
         for (x, expected) in [(108., 25), (308., 75), (8., 10), (408., 90)] {
-            assert_eq!(frame(vec![Event::PointerMoved(pos2(x, 49.))]), (expected, true));
+            assert_eq!(
+                frame(vec![Event::PointerMoved(pos2(x, 49.))]),
+                (expected, true)
+            );
         }
         assert_eq!(frame(vec![button(pos2(408., 49.), false)]), (90, false));
     }
 
     #[test]
-    fn headless_settings_modal_renders_all_tabs_and_sizes() {
+    fn shared_heading_aligns_with_settings_search() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let mut state = ShellState::new();
+        for width in [360., 1080.] {
+            for tab in 0..SETTINGS_CATEGORIES.len() {
+                state.settings_section = tab;
+                let mut out = ctx.run_ui(egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 180.))),
+                    ..Default::default()
+                }, |ui| { render_header(ui, &mut state, &tokens, &icons); });
+                out.textures_delta.clear();
+                let title = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Settings" => Some(t.pos + t.galley.size() * 0.5),
+                    _ => None,
+                }).unwrap();
+                let icon = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Mesh(m) if m.calc_bounds().center().x > title.x + 90. => Some(m.calc_bounds().center()),
+                    _ => None,
+                }).unwrap();
+                assert!((title.y - icon.y).abs() <= 1., "{width} {tab}: {title:?} {icon:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn headless_settings_page_renders_all_tabs_and_sizes() {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::from_skin_id("cnx");
         let icons = IconRegistry::new();
@@ -5767,15 +5403,18 @@ mod tests {
             (1280.0, 800.0, 1.0, 8),
         ]
         .into_iter()
+        .chain((0..SETTINGS_CATEGORIES.len()).map(|tab| (560., 540., 1., tab)))
         .chain((0..SETTINGS_CATEGORIES.len()).map(|tab| (1180.0, 800.0, 1.0, tab)))
         .chain((0..SETTINGS_CATEGORIES.len()).map(|tab| (960.0, 600.0, 1.0, tab)))
         {
             ctx.set_zoom_factor(zoom);
             let mut state = ShellState::new();
             state.selected_nav = NavItem::Home;
-            state.settings_modal_open = true;
+            state.open_settings();
             state.settings_section = tab;
-            if w == 1180.0 { state.settings.skin_id = "vlc".into(); }
+            if w == 1180.0 {
+                state.settings.skin_id = "vlc".into();
+            }
             if w == 960.0 {
                 state.settings.skin_id = "netflix".into();
             }
@@ -5798,6 +5437,326 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_search_and_release_notes_dismiss_before_navigation() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let mut state = ShellState::new();
+        state.settings_reduce_motion = true;
+        state.open_settings();
+        let frame = |state: &mut ShellState, events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    render(ui, state, &tokens, &icons);
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+        };
+        let press = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut state, vec![]);
+        ctx.memory_mut(|m| m.request_focus(Id::unique("settings_search")));
+        frame(&mut state, vec![egui::Event::Text("bitrate".into())]);
+        assert_eq!(state.settings_search, "bitrate");
+        frame(&mut state, vec![press(Key::Enter)]);
+        assert_eq!(state.settings_section, 4);
+        assert!(state.settings_search.is_empty());
+        state.settings_section = 7;
+        ctx.data_mut(|d| d.insert_temp(Id::unique("settings_whats_new_open"), true));
+        frame(&mut state, vec![]);
+        let shapes = frame(&mut state, vec![]);
+        assert!(shapes.iter().any(
+            |s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="What’s new in Valor")
+        ));
+        assert!(state.dismiss_overlay(&ctx));
+        frame(&mut state, vec![]);
+        assert!(state.in_settings());
+        assert!(!ctx.data(|d| d
+            .get_temp::<bool>(Id::unique("settings_whats_new_open"))
+            .unwrap_or_default()));
+        assert!(state.dismiss_overlay(&ctx));
+        frame(&mut state, vec![]);
+        assert!(!state.in_settings());
+    }
+
+    #[test]
+    fn settings_actions_route_to_real_shell_handlers() {
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.settings = Default::default();
+        state.settings_reduce_motion = true;
+        state.open_settings();
+        let root = std::path::PathBuf::from("/Media/Movies");
+        state.root_folders.push(crate::shell_state::FolderTreeNode {
+            name: "Movies".into(),
+            path: root.clone(),
+            is_expanded: false,
+            is_missing: false,
+            has_subfolders: false,
+            children: vec![],
+        });
+        let excluded = root.join("Skip");
+        state.excluded_paths.push(excluded.clone());
+        for (tab, label, expected) in [
+            (5, "Open", ShellAction::OpenWatchedFolder(root.clone())),
+            (5, "Scan now", ShellAction::ScanFolder(root.clone())),
+            (5, "Remove", ShellAction::RemoveFolder(root.clone())),
+            (5, "Restore", ShellAction::IncludeSubfolder(excluded)),
+            (5, "Rescan all", ShellAction::ScanAllFolders),
+            (
+                5,
+                "Open Folder Scans →",
+                ShellAction::SelectNav(NavItem::Scans),
+            ),
+            (
+                5,
+                "Exclude folder…",
+                ShellAction::ExcludeSubfolderInRoot(root),
+            ),
+            (6, "Check connections", ShellAction::CheckAllApiConnections),
+            (8, "Scan devices", ShellAction::Permission("scan")),
+            (8, "Scan now", ShellAction::ScanFolder(std::path::PathBuf::from("/Media/Movies"))),
+            (8, "Folder Scans →", ShellAction::SelectNav(NavItem::Scans)),
+            #[cfg(target_os = "macos")]
+            (8, "Open Login Items", ShellAction::Permission("startup")),
+            (8, "System permissions", ShellAction::Permission("files")),
+            (8, "+ Add folder", ShellAction::AddFolderPicker),
+            (8, "Firewall", ShellAction::Permission("firewall")),
+        ] {
+            state.settings_section = tab;
+            let mut frame = |events| {
+                let mut action = ShellAction::None;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 850.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        action = render(ui, &mut state, &tokens, &icons);
+                    },
+                );
+                out.textures_delta.clear();
+                let center = out.shapes.iter().find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => {
+                        // Wrapped links share a line origin. Click only the visible glyphs.
+                        Some(t.galley.rows[0].rect_without_leading_space().center() + t.pos.to_vec2())
+                    }
+                    _ => None,
+                });
+                (action, center)
+            };
+            frame(vec![]);
+            let point = frame(vec![]).1.unwrap_or_else(|| panic!("Missing {label}"));
+            let events = |pressed| {
+                vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]
+            };
+            frame(events(true));
+            assert_eq!(frame(events(false)).0, expected, "{label}");
+        }
+    }
+
+    #[test]
+    fn configured_switches_preserve_credentials_and_do_not_dispatch_checks() {
+        let ctx = egui::Context::default();
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let mut state = ShellState::new();
+        state.settings = Default::default();
+        let s = &mut state.settings;
+        s.tmdb_enabled = true;
+        s.discord_rpc_enabled = true;
+        s.tmdb_api_key = "tmdb".into();
+        s.omdb_api_key = "omdb".into();
+        s.trakt_access_token = "trakt".into();
+        s.discord_client_id = "123".into();
+        s.opensubtitles_api_key = "subtitles".into();
+        let before = s.clone();
+        let frame = |state: &mut ShellState, events| {
+            let mut dialog = None;
+            let mut action = ShellAction::None;
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1260., 900.))),
+                events, ..Default::default()
+            }, |ui| render_integrations_tab(ui, state, &tokens, &icons, &mut dialog, &mut action));
+            output.textures_delta.clear();
+            assert!(dialog.is_none());
+            assert_eq!(action, ShellAction::None);
+            output.shapes.into_iter().filter_map(|shape| match shape.shape {
+                Shape::Rect(r) if r.rect.size() == vec2(48., 28.) => Some(r.rect.center()),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        frame(&mut state, vec![]);
+        let switches = frame(&mut state, vec![]);
+        assert_eq!(switches.len(), 8);
+        for (id, point) in ["tmdb", "omdb", "trakt", "discord", "opensubtitles"].into_iter().zip(switches) {
+            for enabled in [false, true] {
+                for pressed in [true, false] {
+                    frame(&mut state, vec![egui::Event::PointerMoved(point),
+                        egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                            pressed, modifiers: Default::default() }]);
+                }
+                assert_eq!(state.can_check_integration(id), enabled, "{id}");
+                assert!(state.integration_configured(id));
+            }
+        }
+        assert!(state.settings == before);
+    }
+
+    #[test]
+    fn integration_buttons_reach_the_shell_without_changing_preferences() {
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let renderer = ShellRenderer::new(&tokens, &icons);
+        for (index, (id, title)) in [
+            ("tmdb", "Configure TMDB"), ("omdb", "Configure OMDb"),
+            ("trakt", "Configure Trakt.tv"), ("discord", "Configure Discord"),
+            ("opensubtitles", "Configure OpenSubtitles"),
+            ("introdb", ""), ("theintrodb", ""),
+        ].into_iter().enumerate() {
+            for configured in [false, true] {
+                if !configured && title.is_empty() { continue; }
+                let ctx = egui::Context::default();
+                let mut state = ShellState::new();
+                state.settings = Default::default();
+                state.settings.skin_id = "netflix".into();
+                state.settings_reduce_motion = true;
+                state.open_settings();
+                state.settings_section = 6;
+                if configured {
+                    state.settings.tmdb_enabled = true;
+                    state.settings.discord_rpc_enabled = true;
+                    state.settings.tmdb_api_key = "fixture".into();
+                    state.settings.omdb_api_key = "fixture".into();
+                    state.settings.trakt_access_token = "fixture".into();
+                    state.settings.discord_client_id = "1234".into();
+                    state.settings.opensubtitles_api_key = "fixture".into();
+                }
+                let before = state.settings.clone();
+                let mut frame = |events| {
+                    let mut action = ShellAction::None;
+                    let mut out = ctx.run_ui(egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1260., 900.))),
+                        events, ..Default::default()
+                    }, |ui| {
+                        if title.is_empty() {
+                            render_integrations_tab(ui, &mut state, &tokens, &icons, &mut None, &mut action);
+                        } else {
+                            action = renderer.show(ui, &mut state, 0, 0);
+                        }
+                    });
+                    out.textures_delta.clear();
+                    let labels = out.shapes.into_iter().filter_map(|s| match s.shape {
+                        Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5)),
+                        _ => None,
+                    }).collect::<Vec<_>>();
+                    (action, labels)
+                };
+                let mut click = |label: &str, n: usize| {
+                    frame(vec![]);
+                    let (_, labels) = frame(vec![]);
+                    let point = labels.iter().filter(|(text, _)| text == label).nth(n)
+                        .unwrap_or_else(|| panic!("Missing {label} for {id}")).1;
+                    let events = |pressed| vec![
+                        egui::Event::PointerMoved(point),
+                        egui::Event::PointerButton { pos: point, button: egui::PointerButton::Primary,
+                            pressed, modifiers: Default::default() },
+                    ];
+                    frame(events(true));
+                    frame(events(false)).0
+                };
+                let name = ["TMDB", "OMDb", "Trakt", "Discord", "OpenSubtitles", "IntroDB", "TheIntroDB"][index];
+                if title.is_empty() {
+                    assert_eq!(click(name, 0), ShellAction::None);
+                    assert!(!state.can_check_integration(id));
+                    state.api_connection_status.insert(id.into(), crate::shell::ApiConnectionStatus::Active);
+                    state.api_connection_checking.insert(id.into());
+                    assert_eq!(integration_status_visual(&state, id, &tokens).1, "Disabled");
+                    assert!(!any_api_checking(&state));
+                    continue;
+                } else {
+                    let action = if configured { click(name, 0) } else { click("Connect", index) };
+                    assert_eq!(action, ShellAction::None);
+                    if configured {
+                        assert_eq!(click("Save & check", 0), ShellAction::CheckApiConnection(id.into()));
+                    } else if id == "trakt" {
+                        assert_eq!(click("Connect Trakt", 0), ShellAction::StartTraktDeviceAuth);
+                    } else {
+                        frame(vec![]);
+                        assert!(frame(vec![]).1.iter().any(|(text, _)| text == title), "{id}");
+                    }
+                }
+                assert!(state.settings == before, "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn omdb_close_keeps_the_masked_key_and_dispatches_no_action() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let icons = IconRegistry::new();
+        let mut state = ShellState::new();
+        state.settings.omdb_api_key = "masked-test-value".into();
+        let mut dialog = Some(IntegrationDialogKind::Omdb);
+        let mut close = None;
+        for frame in 0..5 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(480., 520.))),
+                ..Default::default()
+            };
+            if frame >= 3 {
+                let pos = close.expect("missing dialog close button");
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: frame == 3,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut action = ShellAction::None;
+            let mut output = ctx.run_ui(input, |ui| {
+                render_integration_dialog(ui, &mut state, &tokens, &icons,
+                    IntegrationDialogKind::Omdb, &mut dialog, &mut action);
+            });
+            output.textures_delta.clear();
+            for shape in output.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    assert!(!text.galley.text().contains("masked-test-value"));
+                    if text.galley.text() == "×" {
+                        close = Some(text.pos + text.galley.size() * 0.5);
+                    }
+                }
+            }
+            assert_eq!(action, ShellAction::None);
+            assert_eq!(dialog.is_none(), frame == 4);
+            assert_eq!(state.settings.omdb_api_key, "masked-test-value");
+        }
+    }
+
+    #[test]
     fn populated_tabs_render_folder_counts_and_service_status() {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::from_skin_id("netflix");
@@ -5807,7 +5766,7 @@ mod tests {
         state.settings.tmdb_enabled = true;
         state.settings.tmdb_api_key = "tmdb_test".into();
         state.settings.omdb_api_key = "omdb_test".into();
-        state.settings_modal_open = true;
+        state.open_settings();
         let movies_path = std::path::PathBuf::from("/Media/Movies");
         state.root_folders.push(crate::shell_state::FolderTreeNode {
             name: "Movies".into(),

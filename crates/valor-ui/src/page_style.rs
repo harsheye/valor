@@ -186,7 +186,10 @@ pub fn dialogs(
     if state.selected_nav == NavItem::History
         && state.settings.skin_id.eq_ignore_ascii_case("netflix")
     {
-        let fields = media.map(|m| media_fields(state, m)).unwrap_or_default();
+        let mut fields = media.map(|m| media_fields(state, m)).unwrap_or_default();
+        if let Some(total) = history.and_then(|h| state.media_telemetry.get(&h.fingerprint)) {
+            fields.push(("Skips used (all sessions)", total.skips_used.to_string()));
+        }
         if crate::history::netflix::media_info(ui.ctx(), media, history, fields) {
             state.selected_media_info = None;
         }

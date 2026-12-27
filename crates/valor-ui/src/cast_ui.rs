@@ -11,6 +11,8 @@ use egui::{
     RichText, Sense, Stroke, StrokeKind, Ui,
 };
 use std::path::PathBuf;
+mod file_share;
+pub use file_share::FileShare;
 use valor_cast::{CastPrepStage, CastProtocol};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -222,7 +224,8 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
             + 3. * spacing
         + if preparing { 38. + spacing } else { 0. }
     };
-    let desired_h = base_h + error_h + list_h + options_h;
+    let show_share = motion.is_some() && state.file_share.available;
+    let desired_h = base_h + error_h + list_h + options_h + if show_share { 64. } else { 0. };
     let modal_h = desired_h.min((window_rect.height() - 32.).max(120.));
     let modal_rect = Rect::from_center_size(window_rect.center(), vec2(modal_w, modal_h));
 
@@ -419,6 +422,10 @@ fn render_picker(ui: &mut Ui, window_rect: Rect, state: &mut ShellState, tokens:
                 cui.add_space(8.0);
             }
 
+            if show_share {
+                state.file_share.controls(cui, tokens, cinema);
+                cui.add_space(8.);
+            }
             let target_path = state
                 .cast_target_path
                 .clone()
@@ -818,7 +825,7 @@ pub fn render_active_cast_bar(
     tokens: &ShellTokens,
 ) {
     let snap = &state.cast_snapshot;
-    if matches!(snap.stage, CastPrepStage::Idle | CastPrepStage::Error) || state.cast_modal_open || state.settings_modal_open {
+    if matches!(snap.stage, CastPrepStage::Idle | CastPrepStage::Error) || state.cast_modal_open || state.in_settings() {
         return;
     }
 

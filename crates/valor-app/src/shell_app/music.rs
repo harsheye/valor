@@ -643,6 +643,19 @@ impl Music {
         }
         self.error = "Could not start audio playback".into();
     }
+    pub(super) fn has_queue(&self) -> bool {
+        !self.queue.is_empty() && !self.interrupted
+    }
+    pub(super) fn transport_key(&mut self, key: i32) {
+        if self.has_queue() {
+            match key {
+                1 => self.toggle(),
+                2 => self.step(true),
+                3 => self.step(false),
+                _ => {}
+            }
+        }
+    }
     pub(super) fn playing(&self) -> bool {
         !self.queue.is_empty() && !self.paused && !self.interrupted && self.error.is_empty()
     }

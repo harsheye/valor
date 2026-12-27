@@ -125,47 +125,74 @@ fn expand(from: Rect, to: Rect, t: f32) -> Rect {
 }
 
 pub fn skeleton(ui: &Ui, r: Rect, reduced: bool) {
+    let radius = if r.height() <= 24. { 2.0 } else { 4.0 };
+    skeleton_rad(ui, r, radius, reduced);
+}
+
+/// Netflix-style charcoal skeleton with a smooth 20° diagonal shimmer wave.
+pub fn skeleton_rad(ui: &Ui, r: Rect, radius: f32, reduced: bool) {
     if !ui.is_rect_visible(r) {
         return;
     }
     let p = ui.painter();
-    p.rect_filled(r, 9, Color32::from_gray(36));
-    if !reduced {
-        let phase = ui.input(|i| (i.time as f32 * 0.85 - r.left() * 0.00045).rem_euclid(1.));
-        let x = r.left() + r.width() * (phase * 1.7 - 0.35);
-        let p = p.with_clip_rect(r.shrink(3.).intersect(p.clip_rect()));
-        for n in 1..=6 {
-            p.rect_filled(
-                Rect::from_center_size(
-                    pos2(x, r.center().y),
-                    vec2(r.width() * n as f32 * 0.1, r.height()),
-                ),
-                8,
-                Color32::from_white_alpha(4),
-            );
-        }
-        ui.ctx().request_repaint();
+    let rad = CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
+    if reduced {
+        p.rect_filled(r, rad, Color32::from_rgb(0x22, 0x22, 0x22));
+        return;
     }
+    p.rect_filled(r, rad, Color32::from_rgb(0x1E, 0x1E, 0x1E));
+    let clip = r.shrink(0.5).intersect(p.clip_rect());
+    if !clip.is_positive() {
+        return;
+    }
+    let phase = ui.input(|i| {
+        (i.time as f32 / 1.4 - (r.left() * 0.00055 + r.top() * 0.00025)).rem_euclid(1.0)
+    });
+    // Move the gradient stops with the wave so its peak stays at #353535.
+    let skew = r.height() * 20_f32.to_radians().tan();
+    let half = r.width() * 0.36;
+    let center = r.left() - half + phase * (r.width() + skew + 2. * half);
+    let mut mesh = epaint::Mesh::default();
+    for i in 0..=16 {
+        let t = (i as f32 - 8.) / 8.;
+        let x = center + t * half;
+        // White at 26/255 over #1E1E1E reaches #353535.
+        let alpha = (13. * (1. + (std::f32::consts::PI * t).cos())).round() as u8;
+        let col = Color32::from_white_alpha(alpha);
+        mesh.colored_vertex(pos2(x, r.top()), col);
+        mesh.colored_vertex(pos2(x - skew, r.bottom()), col);
+        if i > 0 {
+            let base = (i - 1) * 2;
+            mesh.add_triangle(base, base + 1, base + 2);
+            mesh.add_triangle(base + 1, base + 3, base + 2);
+        }
+    }
+    p.with_clip_rect(clip).add(Shape::mesh(mesh));
+    ui.ctx().request_repaint();
 }
 
 pub fn skeleton_grid(ui: &mut Ui, reduced: bool) {
     let w = ui.available_width();
+    let gap = 8.0;
     let cols = ((w / 196.) as usize).max(1);
-    let width = (w + 12.) / cols as f32;
-    let height = width * 0.54;
+    let cell_w = (w + gap) / cols as f32;
+    let tile_w = (cell_w - gap).max(40.0);
+    let tile_h = tile_w * 0.5625;
     for _ in 0..2 {
-        let (_, row) = ui.allocate_space(vec2(w, height + 32.));
+        let (_, hdr) = ui.allocate_space(vec2(w, 22.0));
+        skeleton_rad(
+            ui,
+            Rect::from_min_size(hdr.min, vec2((w * 0.22).clamp(110.0, 180.0), 14.0)),
+            2.0,
+            reduced,
+        );
+        let (_, row) = ui.allocate_space(vec2(w, tile_h + 18.0));
         for c in 0..cols {
             let r = Rect::from_min_size(
-                row.min + vec2(c as f32 * width, 0.),
-                vec2(width - 12., height),
+                row.min + vec2(c as f32 * cell_w, 0.),
+                vec2(tile_w, tile_h),
             );
-            skeleton(ui, r, reduced);
-            skeleton(
-                ui,
-                Rect::from_min_size(r.left_bottom() + vec2(0., 8.), vec2(width * 0.6, 9.)),
-                reduced,
-            );
+            skeleton_rad(ui, r, 4.0, reduced);
         }
     }
 }
@@ -231,6 +258,29 @@ pub fn dropdown(ui: &mut Ui, size: Vec2, t: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shimmer_tilts_twenty_degrees_and_reduced_motion_is_static() {
+        let ctx = Context::default();
+        let rect = Rect::from_min_size(pos2(10., 10.), vec2(200., 100.));
+        for reduced in [false, true] {
+            let mut output = ctx.run_ui(RawInput::default(), |ui| skeleton(ui, rect, reduced));
+            output.textures_delta.clear();
+            let base = Color32::from_gray(if reduced { 0x22 } else { 0x1e });
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Rect(r)
+                if r.fill == base && r.corner_radius == CornerRadius::same(4))));
+            let mesh = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Mesh(mesh) => Some(mesh),
+                _ => None,
+            });
+            assert_eq!(mesh.is_none(), reduced);
+            if let Some(mesh) = mesh {
+                let delta = mesh.vertices[0].pos - mesh.vertices[1].pos;
+                assert!((delta.x.atan2(-delta.y).to_degrees() - 20.).abs() < 0.01);
+                assert_eq!(mesh.vertices.iter().map(|v| v.color.a()).max(), Some(26));
+            }
+        }
+    }
+
     #[test]
     fn missing_art_never_draws_an_empty_outline() {
         let ctx = Context::default();

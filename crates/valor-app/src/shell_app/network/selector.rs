@@ -4,11 +4,15 @@ use std::sync::mpsc::Receiver;
 use valor_ui::ui_helpers::truncate_text_exact;
 
 use egui::{pos2, Pos2};
-use valor_ui::{motion::skeleton, shell_state::ShellState};
-const ROSE: Color32 = Color32::from_rgb(255, 116, 119);
-const CYAN: Color32 = Color32::from_rgb(103, 220, 238);
-const MUTED: Color32 = Color32::from_rgb(170, 177, 191);
-const LINE: Color32 = Color32::from_rgb(53, 55, 64);
+use valor_ui::{
+    media_pages::paint_tile_media_icons,
+    motion::skeleton_rad,
+    shell_state::ShellState,
+};
+use stream_ui::RED;
+const LINK: Color32 = Color32::from_rgb(212, 216, 226);
+const MUTED: Color32 = Color32::from_rgb(179, 179, 179);
+const LINE: Color32 = Color32::from_gray(46);
 const ROW: f32 = 60.;
 
 #[derive(Clone, Debug, Default)]
@@ -96,7 +100,9 @@ impl SelectorUiState {
         let (images, art) = std::sync::mpsc::channel();
         self.pending = Some(rx);
         self.artwork = Some(art);
+        let auto = self.auto;
         std::thread::spawn(move || {
+            let started = std::time::Instant::now();
             let hits = tmdb_search(TmdbSearchKind::All, &query, ["tv", "movie"], |url| {
                 tmdb_get_json(&token, url)
             });
@@ -106,7 +112,7 @@ impl SelectorUiState {
                 return;
             };
             let mut posters = Vec::new();
-            let results = hits
+            let results: Vec<TmdbMatchItem> = hits
                 .take(12)
                 .map(|(hit, poster)| {
                     if let Some(path) = poster {
@@ -123,6 +129,15 @@ impl SelectorUiState {
                     }
                 })
                 .collect();
+            // Don't make the episode poster wait for unrelated movie results.
+            if auto {
+                posters.sort_by_key(|(kind, id, _)| {
+                    !results.iter().any(|hit| hit.id == *id && hit.media_type == *kind
+                        && hit.title.eq_ignore_ascii_case(&query))
+                });
+            }
+            tracing::debug!(elapsed_ms = started.elapsed().as_millis() as u64,
+                count = results.len(), "Selector metadata ready");
             // Results remain selectable even if the image CDN is slow.
             if tx.send(Some(results)).is_err() {
                 return;
@@ -415,10 +430,17 @@ fn text(ui: &Ui, at: Pos2, value: &str, size: f32, color: Color32, width: f32) -
 }
 
 fn link(ui: &mut Ui, at: Pos2, label: &str, width: f32) -> bool {
-    let rect = text(ui, at, label, 14., CYAN, width);
-    ui.interact(rect.expand(3.), ui.scope_id().with(label), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
+    let rect = text(ui, at, label, 14., LINK, width);
+    let resp = ui
+        .interact(rect.expand(3.), ui.scope_id().with(label), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.hovered() {
+        ui.painter().line_segment(
+            [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
+            Stroke::new(1., Color32::WHITE),
+        );
+    }
+    resp.clicked()
 }
 
 fn synopsis(ui: &Ui, rect: Rect, value: &str) {
@@ -459,6 +481,8 @@ impl Preview {
         );
         let (header, _) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
         let (body, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+        let divider = header.left_bottom() + vec2(0., 5.);
+        ui.painter().line_segment([divider, divider + vec2(width, 0.)], Stroke::new(1., LINE));
         let max_poster = if zip {
             (h - 158.).clamp(108., 204.)
         } else {
@@ -502,41 +526,161 @@ fn footer(ui: &mut Ui, remember: Option<&mut bool>, reduced: bool) {
         ui.visuals_mut().selection.bg_fill = stream_ui::RED;
         ui.checkbox(remember, "Remember links on this device");
     } else {
-        let (r, _) = ui.allocate_exact_size(vec2(190., 18.), Sense::hover());
-        skeleton(ui, r, reduced);
+        let (r, _) = ui.allocate_exact_size(vec2(190., 16.), Sense::hover());
+        skeleton_rad(ui, r, 2.0, reduced);
     }
 }
+/// Filename metadata is provisional. Only the verified ZIP directory can
+/// supply playable entries, fingerprints and saved matches.
+pub(super) struct ZipPreview {
+    info: valor_library::parser::ParsedFilename,
+    lookup: SelectorUiState,
+}
+
+impl ZipPreview {
+    pub(super) fn from_link(input: &str) -> Option<Self> {
+        let links = valor_player::remote_zip::split_links(input);
+        let [link] = links.as_slice() else { return None };
+        if !valor_player::remote_zip::url_hints_zip(link) {
+            return None;
+        }
+        // Decode just the basename, never the signed path or query string.
+        let mut path = url::Url::parse(link).ok()?;
+        path.set_query(None);
+        path.set_fragment(None);
+        let leaf = path.path_segments()?.next_back()?;
+        if !leaf.to_ascii_lowercase().ends_with(".zip") { return None; }
+        let name = valor_player::display_name_from_url(path.as_str());
+        let (media, extension) = name.rsplit_once('.')?;
+        if !extension.eq_ignore_ascii_case("zip") { return None; }
+        let info = identify(media);
+        if info.episode.is_none() || info.title.trim().is_empty()
+            || valor_player::is_generic_or_opaque_remote_title(&info.title) {
+            return None;
+        }
+        Some(Self { info, lookup: SelectorUiState::default() })
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, reduced: bool, token: &str,
+        textures: &mut valor_ui::LruTextureCache) -> bool {
+        let lookup = &mut self.lookup;
+        if !lookup.auto_searched && !token.trim().is_empty() {
+            lookup.auto_searched = true;
+            lookup.auto = true;
+            lookup.query = self.info.title.clone();
+            lookup.requested = lookup.query.clone();
+            lookup.search(ui.ctx().clone(), token.to_owned(), lookup.query.clone());
+        }
+        lookup.poll(true, self.info.year);
+        lookup.poll_artwork();
+        loading_layout(ui, false, reduced, Some((self, textures)))
+    }
+
+    pub(super) fn reconcile(self, items: &[SelectorItem], target: &mut SelectorUiState) {
+        let Some(first) = items.first() else { return };
+        let actual = identify(&first.raw_name);
+        if target.active_match.is_some() || !self.lookup.auto_searched
+            || !actual.title.eq_ignore_ascii_case(&self.info.title)
+            || actual.episode.is_none() || actual.year != self.info.year {
+            return;
+        }
+        // Retain the prepared episode map and watch history. Reuse both
+        // completed results and in-flight requests for the confirmed title.
+        let lookup = self.lookup;
+        target.auto_searched = true;
+        target.auto = true;
+        target.preview_only = lookup.preview_only;
+        target.active_match = lookup.active_match;
+        target.query = lookup.query;
+        target.requested = lookup.requested;
+        target.results = lookup.results;
+        target.pending = lookup.pending;
+        target.artwork = lookup.artwork;
+        target.status = lookup.status;
+    }
+}
+
 pub(in crate::shell_app) fn show_loading(ui: &mut Ui, direct: bool, reduced: bool) -> bool {
+    loading_layout(ui, direct, reduced, None)
+}
+
+fn loading_layout(ui: &mut Ui, direct: bool, reduced: bool,
+    preview: Option<(&ZipPreview, &mut valor_ui::LruTextureCache)>) -> bool {
     let layout = Preview::new(ui, !direct, 4);
-    let block = |r| skeleton(ui, r, reduced);
-    block(Rect::from_min_size(
-        layout.header.min + vec2(0., 5.),
-        vec2(134., 20.),
-    ));
-    block(layout.poster);
-    for (i, factor) in [0.8, 0.42, 0.6, 0.32, 0.9].iter().enumerate() {
-        let at = layout.details.min + vec2(0., i as f32 * layout.details.height().min(165.) / 5.);
-        block(Rect::from_min_size(
-            at,
-            vec2(layout.details.width() * factor, if i == 0 { 20. } else { 13. }),
-        ));
+    let block = |r, rad| skeleton_rad(ui, r, rad, reduced);
+    if let Some((preview, textures)) = preview {
+        let info = &preview.info;
+        let matched = preview.lookup.active_match.as_ref();
+        text(ui, layout.header.left_center(), "CHECKING ZIP", 14., MUTED, layout.header.width() - 40.);
+        poster(ui, layout.poster, matched, None, textures, preview.lookup.pending.is_some(), reduced);
+        let d = layout.details;
+        text(ui, d.min + vec2(0., 14.), &info.title, if layout.compact { 17. } else { 22. }, Color32::WHITE, d.width());
+        let mut episode = format!("S{:02}E{:02}", info.season.unwrap_or(1), info.episode.unwrap_or_default());
+        if let Some(res) = &info.resolution {
+            episode.push_str(&format!("  ·  {res}"));
+        }
+        text(ui, d.min + vec2(0., 40.), &episode, 13., MUTED, d.width());
+        if let Some(m) = matched {
+            text(ui, d.min + vec2(0., 62.), &facts(m), 14., RED, d.width());
+            synopsis(ui, Rect::from_min_max(d.min + vec2(0., 80.), d.max), &m.overview);
+        } else if preview.lookup.pending.is_some() {
+            block(Rect::from_min_size(d.min + vec2(0., 58.), vec2(d.width() * 0.5, 12.)), 2.);
+        }
+    } else {
+        block(
+            Rect::from_min_size(layout.header.min + vec2(0., 6.), vec2(134., 16.)),
+            2.0,
+        );
+        block(layout.poster, 4.0);
+        for (i, factor) in [0.78, 0.42, 0.62].iter().enumerate() {
+            let at = layout.details.min + vec2(0., 8. + i as f32 * 24.);
+            block(
+                Rect::from_min_size(
+                    at,
+                    vec2(layout.details.width() * factor, if i == 0 { 22. } else { 12. }),
+                ),
+                2.0,
+            );
+        }
+        let pill_y = layout.details.min.y + 84.;
+        if pill_y + 14. <= layout.details.bottom() {
+            let mut px = layout.details.min.x;
+            for pw in [42., 48., 44.] {
+                if px + pw <= layout.details.right() {
+                    block(Rect::from_min_size(pos2(px, pill_y), vec2(pw, 14.)), 2.0);
+                    px += pw + 8.;
+                }
+            }
+        }
     }
     if direct {
-        block(Rect::from_min_size(
-            layout.list.min,
-            vec2(layout.list.width(), layout.list.height().min(56.)),
-        ))
+        block(
+            Rect::from_min_size(
+                layout.list.min,
+                vec2(layout.list.width(), layout.list.height().min(50.)),
+            ),
+            4.0,
+        );
     } else {
-        block(Rect::from_min_size(
-            layout.section.min + vec2(0., 8.),
-            vec2(112., 16.),
-        ));
+        block(
+            Rect::from_min_size(layout.section.min + vec2(0., 8.), vec2(112., 14.)),
+            2.0,
+        );
         let mut row = Rect::from_min_size(
-            layout.list.min + vec2(0., 5.),
-            vec2(layout.list.width(), ROW - 10.),
+            layout.list.min + vec2(0., 6.),
+            vec2(layout.list.width(), ROW - 12.),
         );
         while row.bottom() <= layout.list.bottom() {
-            block(row);
+            let mut left = row.left();
+            if row.width() >= 430. {
+                block(Rect::from_min_size(row.min, vec2(84., 48.)), 4.);
+                left += 96.;
+            }
+            let width = row.right() - left;
+            for (y, fraction) in [(8., 0.58), (28., 0.38)] {
+                block(Rect::from_min_size(pos2(left, row.top() + y), vec2(width * fraction, 11.)), 2.);
+            }
+            block(Rect::from_center_size(row.right_center() - vec2(28., 0.), vec2(50., 12.)), 2.);
             row = row.translate(vec2(0., ROW));
         }
     }
@@ -550,19 +694,21 @@ fn poster(
     ui: &Ui,
     rect: Rect,
     m: Option<&TmdbMatchItem>,
+    fingerprint: Option<&str>,
     textures: &mut valor_ui::LruTextureCache,
     loading: bool,
     reduced: bool,
 ) {
     let path = m.and_then(|m| m.poster_path.as_ref());
-    if let Some(tex) = path.and_then(|p| textures.get_or_request(ui.ctx(), &p.to_string_lossy(), Some(p))) {
-        valor_ui::design_tokens::paint_cover_image(ui, tex, rect, CornerRadius::same(10));
-    } else if loading || path.is_some() {
-        skeleton(ui, rect, reduced);
+    let (texture, pending) = valor_ui::media_pages::tile_art(ui, textures, path, fingerprint);
+    if let Some(tex) = texture {
+        valor_ui::design_tokens::paint_cover_image(ui, &tex, rect, CornerRadius::same(4));
+    } else if loading || pending {
+        skeleton_rad(ui, rect, 4.0, reduced);
     } else {
-        ui.painter().rect_filled(rect, 10, Color32::from_rgb(32, 34, 43));
+        ui.painter().rect_filled(rect, 4, Color32::from_rgb(0x18, 0x18, 0x1C));
         ui.painter()
-            .rect_stroke(rect, 10, Stroke::new(1., LINE), egui::StrokeKind::Inside);
+            .rect_stroke(rect, 4, Stroke::new(1., LINE), egui::StrokeKind::Inside);
         triangle(ui, rect.center(), 9., MUTED);
     }
 }
@@ -631,7 +777,7 @@ fn match_search(
     if let Some(corrected) = &sel.correction {
         if ui
             .add(
-                egui::Label::new(egui::RichText::new(format!("Did you mean “{corrected}”?")).color(CYAN))
+                egui::Label::new(egui::RichText::new(format!("Did you mean “{corrected}”?")).color(LINK))
                     .truncate()
                     .sense(Sense::click()),
             )
@@ -658,9 +804,9 @@ fn match_search(
     }
     if sel.pending.is_some() || action.search_tmdb.is_some() {
         let (r, _) = ui.allocate_exact_size(vec2(width, 72.), Sense::hover());
-        skeleton(ui, r, reduced);
+        skeleton_rad(ui, r, 4.0, reduced);
     } else if !sel.status.is_empty() {
-        ui.colored_label(ROSE, &sel.status);
+        ui.colored_label(RED, &sel.status);
     } else if sel.results.is_empty() {
         ui.label(
             egui::RichText::new("Search by title or numeric TMDB ID, then select a result.").color(MUTED),
@@ -682,14 +828,18 @@ fn match_search(
                     let p = ui.painter();
                     p.rect_filled(
                         r,
-                        9,
-                        Color32::from_white_alpha(if resp.hovered() { 25 } else { 12 }),
+                        4,
+                        Color32::from_rgb(
+                            if resp.hovered() { 0x24 } else { 0x1A },
+                            if resp.hovered() { 0x24 } else { 0x1A },
+                            if resp.hovered() { 0x28 } else { 0x1E },
+                        ),
                     );
                     if active {
-                        p.rect_stroke(r, 9, Stroke::new(1., CYAN), egui::StrokeKind::Inside);
+                        p.rect_stroke(r, 4, Stroke::new(1., RED), egui::StrokeKind::Inside);
                     }
                     let art = Rect::from_min_size(r.min + vec2(10., 9.), vec2(58., 87.));
-                    poster(ui, art, Some(m), textures, false, reduced);
+                    poster(ui, art, Some(m), None, textures, false, reduced);
                     let at = art.right_top() + vec2(12., 10.);
                     let w = r.right() - at.x - 10.;
                     text(ui, at, &m.title, 16., Color32::WHITE, w);
@@ -699,10 +849,10 @@ fn match_search(
                         at + vec2(0., 21.),
                         &format!("{kind}   ·   TMDB ID {}", m.id),
                         12.,
-                        CYAN,
+                        MUTED,
                         w,
                     );
-                    text(ui, at + vec2(0., 39.), &facts(m), 12., ROSE, w);
+                    text(ui, at + vec2(0., 39.), &facts(m), 12., RED, w);
                     synopsis(
                         ui,
                         Rect::from_min_max(at + vec2(0., 52.), r.max - vec2(8., 4.)),
@@ -732,7 +882,7 @@ fn state_label(pos: Option<&PlaybackPosition>) -> (String, Color32) {
             } else {
                 format!("{}:{:02}", t / 60, t % 60)
             };
-            (format!("Resume {time}"), ROSE)
+            (format!("Resume {time}"), RED)
         }
         _ => ("Unplayed".into(), MUTED),
     }
@@ -744,12 +894,15 @@ fn progress(ui: &Ui, r: Rect, pos: Option<&PlaybackPosition>) {
         ui.painter().rect_filled(
             Rect::from_min_size(r.min, vec2(r.width() * frac, r.height())),
             2,
-            ROSE,
+            RED,
         );
     }
 }
+#[allow(clippy::too_many_arguments)]
 fn episode_row(
     ui: &Ui,
+    textures: &mut valor_ui::LruTextureCache,
+    reduced: bool,
     r: Rect,
     e: &SelectorItem,
     label: &str,
@@ -760,14 +913,26 @@ fn episode_row(
     let compact = r.width() < 430.;
     let icon = r.right_center() - vec2(if compact { 14. } else { 65. }, 0.);
     let sx = icon.x - if compact { 112. } else { 146. };
-    let w = sx - r.left() - 12.;
+
     if hover && e.supported {
         ui.painter()
-            .rect_filled(r.shrink(1.), 7, Color32::from_white_alpha(12));
+            .rect_filled(r.shrink(1.), 4, Color32::from_rgb(0x22, 0x22, 0x26));
     }
     ui.painter()
         .line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1., LINE));
-    let left = r.left_center() + vec2(5., 0.);
+    let mut left = r.left_center() + vec2(5., 0.);
+    if !compact {
+        let thumb = Rect::from_min_size(r.min + vec2(4., 6.), vec2(84., 48.));
+        let (frame, pending) = valor_ui::media_pages::tile_art(ui, textures, None, [e.fingerprint.as_str()]);
+        if let Some(tex) = frame {
+            valor_ui::design_tokens::paint_cover_image(ui, &tex, thumb, CornerRadius::same(4));
+            left.x += 96.;
+        } else if pending {
+            skeleton_rad(ui, thumb, 4., reduced);
+            left.x += 96.;
+        }
+    }
+    let w = sx - left.x - 7.;
     text(
         ui,
         left - vec2(0., 9.),
@@ -791,9 +956,9 @@ fn episode_row(
         icon.x - sx - 10.,
     );
     if e.supported {
-        triangle(ui, icon, 6., ROSE);
+        triangle(ui, icon, 6., RED);
         if !compact {
-            text(ui, icon + vec2(13., 0.), "Play", 14., ROSE, 48.);
+            text(ui, icon + vec2(13., 0.), "Play", 14., RED, 48.);
         }
         progress(
             ui,
@@ -928,7 +1093,7 @@ pub(super) fn show_with_tmdb(
     }
     action.close = close_button(ui, close, "close_preview", "Close (Esc)");
     let loading = sel.pending.is_some() || action.search_tmdb.is_some();
-    poster(ui, layout.poster, m, textures, loading, reduced);
+    poster(ui, layout.poster, m, Some(&first.fingerprint), textures, loading, reduced);
     let d = layout.details;
     let tight = d.height() < 155.;
     let step = if tight { 19. } else { 24. };
@@ -946,7 +1111,7 @@ pub(super) fn show_with_tmdb(
     if year.is_empty() {
         year = info.year.map(|y| y.to_string()).unwrap_or_else(|| if is_zip && m.is_none() { "Unmatched".into() } else { kind.into() });
     }
-    line(1.1, &year, 14., ROSE);
+    line(1.1, &year, 14., RED);
     let quality = [info.source.as_deref(), info.resolution.as_deref()]
         .into_iter()
         .flatten()
@@ -974,7 +1139,19 @@ pub(super) fn show_with_tmdb(
     } else {
         quality
     };
-    line(2.2, &summary, 13., MUTED);
+
+    let is_4k = info.resolution.as_deref().is_some_and(|r| r.contains("4K") || r.contains("2160"))
+        || first.detail.contains("2160")
+        || first.detail.contains("4K");
+    let is_hdr = first.raw_name.to_ascii_uppercase().contains("HDR") || first.detail.contains("HDR");
+    let icons = paint_tile_media_icons(
+        ui.painter(),
+        pos2(d.right() - 2., top.y + step * 2.2 - 7.),
+        is_4k,
+        is_hdr,
+        true,
+    );
+    text(ui, top + vec2(0., step * 2.2), &summary, 13., MUTED, (d.width() - icons - 8.).max(0.));
     let extra = if is_zip {
         m.filter(|m| m.id > 0)
             .map(|m| format!("TMDB ID {}", m.id))
@@ -1098,6 +1275,8 @@ pub(super) fn show_with_tmdb(
                     );
                     episode_row(
                         ui,
+                        textures,
+                        reduced,
                         r,
                         e,
                         &label,
@@ -1135,13 +1314,16 @@ pub(super) fn show_with_tmdb(
         let p = ui.painter();
         p.rect_filled(
             r,
-            12,
-            Color32::from_rgba_unmultiplied(242, 61, 77, if resp.hovered() { 65 } else { 23 }),
+            4,
+            if resp.hovered() {
+                Color32::from_rgb(0xF4, 0x06, 0x12)
+            } else {
+                RED
+            },
         );
-        p.rect_stroke(r, 12, Stroke::new(1., ROSE), egui::StrokeKind::Inside);
-        let g = p.layout_no_wrap(label, FontId::proportional(16.), Color32::WHITE);
+        let g = p.layout_no_wrap(label, FontId::proportional(15.5), Color32::WHITE);
         let at = r.center() - g.size() * 0.5 + vec2(11., 0.);
-        triangle(ui, pos2(at.x - 17., r.center().y), 7., Color32::WHITE);
+        triangle(ui, pos2(at.x - 17., r.center().y), 6.5, Color32::WHITE);
         p.galley(at, g, Color32::WHITE);
         progress(
             ui,
@@ -1327,7 +1509,12 @@ fn loading_skeleton_fits_without_status_text() {
                         .shapes
                         .iter()
                         .filter_map(|s| match &s.shape {
-                            egui::Shape::Rect(r) if r.fill == Color32::from_gray(36) => Some(r.rect),
+                            egui::Shape::Rect(r)
+                                if r.fill == Color32::from_rgb(0x1E, 0x1E, 0x1E)
+                                    || r.fill == Color32::from_rgb(0x22, 0x22, 0x22) =>
+                            {
+                                Some(r.rect)
+                            }
                             _ => None,
                         })
                         .collect();
@@ -1417,6 +1604,57 @@ fn series_list_keeps_episode_rows_between_metadata_and_footer() {
 #[cfg(test)]
 mod matching_tests {
     use super::*;
+    #[test]
+    fn zip_preview_shows_episode_before_io_and_rejects_different_contents() {
+        let link = "https://example.org/signed/Walking%20on%20Thin%20Ice%20S01E01%20Korean%201080p%20WEB-DL%20ESub%20[BollyFlix].mkv.zip?bytes=1401665304";
+        let mut preview = ZipPreview::from_link(link).unwrap();
+        assert_eq!(preview.info.title, "Walking on Thin Ice");
+        assert_eq!(preview.info.episode, Some(1));
+        assert!(ZipPreview::from_link("https://example.org/opaque.zip").is_none());
+        assert!(ZipPreview::from_link(&format!("{link}\n{link}")).is_none());
+        let ctx = egui::Context::default();
+        let mut cache = valor_ui::LruTextureCache::new();
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            preview.show(ui, true, "", &mut cache);
+        });
+        out.textures_delta.clear();
+        let labels: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
+        }).collect();
+        assert!(labels.contains(&"Walking on Thin Ice"), "{labels:?}");
+        assert!(labels.iter().any(|s| s.contains("S01E01")));
+        assert!(!labels.contains(&"READY TO PLAY"));
+        preview.lookup.auto_searched = true;
+        let mut state = SelectorUiState::default();
+        preview.reconcile(&[row("Another.Show.S01E01.mkv", "other")], &mut state);
+        assert!(!state.auto_searched);
+    }
+
+    #[test]
+    fn confirmed_zip_reuses_pending_lookup_and_keeps_saved_matches() {
+        let make = || {
+            let mut preview = ZipPreview::from_link("https://example.org/Ghost.Soldier.S01E01.mkv.zip").unwrap();
+            preview.lookup.auto = true;
+            preview.lookup.auto_searched = true;
+            preview.lookup.requested = preview.info.title.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            preview.lookup.pending = Some(rx);
+            (preview, tx)
+        };
+        let rows = [row("Ghost.Soldier.S01E01.mkv", "ep")];
+        let (preview, tx) = make();
+        let mut target = SelectorUiState::default();
+        preview.reconcile(&rows, &mut target);
+        assert!(target.auto_searched && target.pending.is_some());
+        tx.send(Some(vec![candidate(true)])).unwrap();
+        target.poll(true, None);
+        assert_eq!(target.active_match.as_ref().unwrap().id, 42);
+        let (preview, _) = make();
+        target.active_match.as_mut().unwrap().id = 100;
+        preview.reconcile(&rows, &mut target);
+        assert_eq!(target.active_match.unwrap().id, 100);
+    }
+
     fn candidate(tv: bool) -> TmdbMatchItem {
         TmdbMatchItem {
             id: 42,
@@ -1591,7 +1829,7 @@ mod matching_tests {
                 ] {
                     assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label&&s.clip_rect.contains_rect(Rect::from_min_size(t.pos,t.galley.size())))),"{label}");
                 }
-                assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.fill==ROSE&&r.rect.height()==3.&&r.rect.width()>80.)));
+                assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Rect(r) if r.fill==RED&&r.rect.height()==3.&&r.rect.width()>80.)));
             }
         }
     }

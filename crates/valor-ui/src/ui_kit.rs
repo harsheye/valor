@@ -132,17 +132,17 @@ pub fn palette(ctx: &Context) -> UiKitPalette {
 pub(crate) fn menu_action(
     ui: &mut Ui, icon: &'static str, label: &str, color: Color32, hover: Color32, selected: Option<Color32>,
 ) -> bool {
-    let width = ui.available_width().max(ui.min_rect().width()).clamp(166., 220.);
+    let width = ui.available_width().max(ui.min_rect().width()).clamp(150., 240.);
     let (rect, resp) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
     if let Some(fill) = selected {
         ui.painter().rect_filled(rect, 3, fill);
         ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2(3., rect.height())), 0, palette(ui.ctx()).accent);
     }
-    if resp.hovered() || resp.has_focus() { ui.painter().rect_filled(rect, 3, hover); }
-    crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(17., 0.), vec2(17., 17.)), icon, color);
-    let line = layout_single_line_ellipsis(ui.ctx(), label, FontId::proportional(14.), color, (width-40.).max(1.));
+    if resp.hovered() || resp.has_focus() { ui.painter().rect_filled(rect, 8, hover); }
+    crate::icons::paint_asset(ui.painter(), Rect::from_center_size(rect.left_center() + vec2(21., 0.), vec2(20., 20.)), icon, color);
+    let line = layout_single_line_ellipsis(ui.ctx(), label, FontId::proportional(14.), color, (width-48.).max(1.));
     if line.elided { resp.clone().on_hover_text(label); }
-    ui.painter().galley(rect.left_center() + vec2(34., -line.size().y/2.), line, color);
+    ui.painter().galley(rect.left_center() + vec2(42., -line.size().y/2.), line, color);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
@@ -904,4 +904,77 @@ impl DebugOverlayState {
             tokens::ACCENT_LIGHT,
         );
     }
+}
+
+// A rounded gradient with an optional raised folder tab. The fan origin
+// sits below the tab so all triangles stay inside the silhouette.
+pub fn gradient_surface(r: Rect, radius: f32, colors: (Color32, Color32), tab: bool) -> egui::Shape {
+    let mut mesh = egui::Mesh::default();
+    let mut point = |x: f32, y: f32| {
+        let t =
+            ((x - r.left()) / r.width() * 0.42 + (y - r.top()) / r.height() * 0.58).clamp(0., 1.);
+        mesh.colored_vertex(pos2(x, y), colors.0.lerp_to_gamma(colors.1, t));
+    };
+    point(r.left() + r.width() * 0.26, r.center().y);
+    let d = if tab { r.height() * 0.11 } else { 0. };
+    let a = radius.min(r.height() * 0.35).min(r.width() * 0.25);
+    for (i, (x, y)) in [
+        (r.left() + a, r.top() + a),
+        (r.right() - a, r.top() + a + d),
+        (r.right() - a, r.bottom() - a),
+        (r.left() + a, r.bottom() - a),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if tab && i == 1 {
+            point(r.left() + r.width() * 0.34, r.top());
+            point(r.left() + r.width() * 0.34 + d, r.top() + d);
+        }
+        for j in 0..=10 {
+            let angle = (2. + i as f32 + j as f32 / 10.) * std::f32::consts::FRAC_PI_2;
+            point(x + a * angle.cos(), y + a * angle.sin());
+        }
+    }
+    let n = mesh.vertices.len() as u32;
+    for i in 1..n {
+        mesh.add_triangle(0, i, if i + 1 == n { 1 } else { i + 1 });
+    }
+    mesh.into()
+}
+
+
+/// Rounded wine wash fading to a solid base before the action area.
+pub fn page_colors(ctx: &egui::Context) -> (Color32, Color32) {
+    ctx.data(|d| d.get_temp(egui::Id::unique("page_dialog_colors")))
+        .unwrap_or((Color32::from_gray(15), Color32::from_gray(36)))
+}
+
+pub fn tile_progress(p: &egui::Painter, rect: egui::Rect, radius: u8, progress: f32, color: Color32) {
+    let strip = egui::Rect::from_min_max(rect.left_bottom() - egui::vec2(0.,3.),rect.max);
+    let painter = p.with_clip_rect(strip);
+    painter.rect_filled(rect, radius, Color32::from_white_alpha(65));
+    let mut filled = strip;
+    filled.set_width(rect.width()*progress.clamp(0.,1.));
+    painter.with_clip_rect(filled).rect_filled(rect, radius, color);
+}
+
+pub fn dialog_surface(ctx: &egui::Context, rect: egui::Rect, radius: f32) -> egui::Shape {
+    let (base, glow) = page_colors(ctx);
+    let mut mesh = egui::Mesh::default();
+    for i in 0..=64 {
+        let v = (1. - (std::f32::consts::PI * i as f32 / 64.).cos()) * 0.5;
+        let y = rect.top() + rect.height()*v;
+        let dy = (radius - (y-rect.top()).min(rect.bottom()-y)).max(0.);
+        let inset = radius - (radius*radius-dy*dy).max(0.).sqrt();
+        let strength = (1.-v*1.8).max(0.).powf(1.6);
+        mesh.colored_vertex(egui::pos2(rect.left()+inset,y),base.lerp_to_gamma(glow,strength));
+        mesh.colored_vertex(egui::pos2(rect.right()-inset,y),base.lerp_to_gamma(glow,strength*0.48));
+        if i>0 {
+            let n=i*2;
+            mesh.add_triangle(n-2,n-1,n);
+            mesh.add_triangle(n,n-1,n+1);
+        }
+    }
+    mesh.into()
 }

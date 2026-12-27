@@ -11,6 +11,8 @@ pub(super) struct Runtime {
     pub(super) hide_at_login: bool,
 }
 
+const LOGIN_UNAVAILABLE: &str = "Login item unavailable.";
+
 #[cfg(target_os = "macos")]
 fn login(request: Option<bool>) -> Result<(bool, &'static str), &'static str> {
     extern "C" {
@@ -22,7 +24,7 @@ fn login(request: Option<bool>) -> Result<(bool, &'static str), &'static str> {
         1 => Ok((true, "Registered with macOS")),
         2 => Ok((true, "Approval needed in Login Items")),
         -2 => Err("Login Items requires macOS 13 or later."),
-        _ => Err("Check Login Items. Install Valor in Applications and retry."),
+        _ => Err(LOGIN_UNAVAILABLE),
     }
 }
 
@@ -232,6 +234,7 @@ impl ValorShellApp {
                 rt.pending = None;
             }
         }
+        let settings_visible = state.in_settings();
         let prefs = &mut state.settings.valor_share;
         let change = rt
             .login
@@ -241,7 +244,7 @@ impl ValorShellApp {
         if change.is_none()
             && rt
                 .next_check
-                .is_some_and(|next| now < next || !state.settings_modal_open)
+                .is_some_and(|next| now < next || !settings_visible)
         {
             return;
         }
@@ -254,7 +257,12 @@ impl ValorShellApp {
             }
             Err(msg) => {
                 prefs.start_at_sign_in = rt.login.unwrap_or(false);
-                state.login_status = msg.into();
+                // Keep the system shortcut available when registration cannot be queried.
+                state.login_status = if msg == LOGIN_UNAVAILABLE {
+                    String::new()
+                } else {
+                    msg.into()
+                };
                 if change.is_some() {
                     state.status_toast = Some((msg.into(), now));
                 }

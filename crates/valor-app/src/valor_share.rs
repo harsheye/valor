@@ -243,6 +243,7 @@ pub struct ValorShareSnapshot {
     pub settings: ValorShareSettings,
     pub items: Vec<MediaItem>,
     index: HashMap<String, usize>,
+    file_rules: HashMap<String, usize>,
     revision: u64,
     item_versions: HashMap<String, u64>,
     counts: Mutex<Option<(String, usize, usize)>>,
@@ -288,6 +289,7 @@ impl Default for ValorShareSnapshot {
             settings: ValorShareSettings::default(),
             items: Vec::new(),
             index: HashMap::new(),
+            file_rules: HashMap::new(),
             revision: 0,
             library_roots: Vec::new(),
             matches: HashMap::new(),
@@ -392,6 +394,7 @@ impl ValorShareManager {
                 *snap.compat.lock() = Default::default();
                 snap.items.clear();
                 snap.index.clear();
+                snap.file_rules.clear();
                 snap.item_versions.clear();
                 snap.matches.clear();
                 snap.positions.clear();
@@ -472,6 +475,7 @@ impl ValorShareManager {
             }
             snap.settings = settings.clone();
             snap.revision = revision;
+            snap.file_rules = file_rule_index(settings, &items);
             snap.index = index;
             snap.item_versions = versions;
             snap.items = items;
@@ -1216,6 +1220,23 @@ fn shared_folders_keep_hierarchy_without_host_paths() {
     assert_eq!(shared_folder(file, &rule, &[]), "");
 }
 
+// Resolve only indexed local files. Never accept a filesystem path from a client.
+fn file_rule_index(settings: &ValorShareSettings, items: &[MediaItem]) -> HashMap<String, usize> {
+    let mut rules = HashMap::new();
+    for rule in settings.rules.iter().filter(|r| r.scope_kind == "item") {
+        rules.entry(norm_cmp_path(&rule.target_path)).or_insert_with(Vec::new).push(&rule.id);
+    }
+    let mut index = HashMap::new();
+    if !rules.is_empty() {
+        for (i, item) in items.iter().enumerate() {
+            if let Some(ids) = rules.get(&norm_cmp_path(&item.file_path)) {
+                for id in ids { index.insert((*id).clone(), i); }
+            }
+        }
+    }
+    index
+}
+
 pub fn rule_matches_item(rule: &ValorShareRule, item: &MediaItem) -> bool {
     match rule.scope_kind.as_str() {
         "all" => true,
@@ -1602,7 +1623,7 @@ fn handle_http_client(
         if !path_only.starts_with("/api/valor/") && compat::dav_options(&mut stream, &snapshot, path_only) {
             return;
         }
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, X-Emby-Authorization, X-Emby-Token, X-MediaBrowser-Token, X-Plex-Token, X-Plex-Client-Identifier, X-Plex-Product, X-Plex-Version, X-Valor-Auth, X-Valor-Token, X-Valor-Enc, Range, Content-Type, Accept-Encoding\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Allow-Methods: GET, POST, HEAD, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, X-Emby-Authorization, X-Emby-Token, X-MediaBrowser-Token, X-Plex-Token, X-Plex-Client-Identifier, X-Plex-Product, X-Plex-Version, X-Valor-Auth, X-Valor-Token, X-Valor-Enc, Range, Content-Type, Accept-Encoding\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         let _ = stream.write_all(resp.as_bytes());
         return;
     }
@@ -1634,7 +1655,12 @@ fn handle_http_client(
 
     let now_unix = chrono::Utc::now().timestamp();
 
-    if !path_only.starts_with("/api/valor/") {
+    if matches!(method, "GET" | "HEAD") && path_only == valor_player::download::lan_link::EMBED_PATH {
+        let _ = valor_player::download::lan_link::serve_embed(&mut stream, method == "HEAD");
+        return;
+    }
+    let watch = path_only.strip_prefix("/watch/");
+    if watch.is_none() && !path_only.starts_with("/api/valor/") {
         compat::handle(&mut stream, &snapshot, method, path_only, &query, &headers, &body, now_unix);
         return;
     }
@@ -1690,6 +1716,44 @@ fn handle_http_client(
             }),
             client_accepts_gzip,
         );
+        return;
+    }
+
+    if method == "GET" && path_only == "/api/valor/discover" {
+        let is_loopback = stream.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
+        if !is_loopback {
+            write_simple(&mut stream, "403 Forbidden", "application/json", b"{\"error\":\"Loopback only\"}");
+            return;
+        }
+        let (enabled, private_sharing, instance_id, server_name, port) = {
+            let snap = snapshot.read();
+            (
+                snap.settings.enabled,
+                snap.settings.private_sharing,
+                snap.settings.instance_id.clone(),
+                snap.settings.server_name.clone(),
+                snap.settings.port,
+            )
+        };
+        let mut servers = Vec::new();
+        if enabled && !private_sharing {
+            let lan_ip = detect_local_lan_ip();
+            servers.push(serde_json::json!({
+                "device_id": instance_id,
+                "name": server_name,
+                "origin": format!("http://{lan_ip}:{port}"),
+                "port": port,
+            }));
+        }
+        for peer in discover_valor_peers(Duration::from_millis(900), &instance_id, port) {
+            servers.push(serde_json::json!({
+                "device_id": peer.device_id,
+                "name": peer.name,
+                "origin": peer.base_url,
+                "port": port,
+            }));
+        }
+        write_json_gz(&mut stream, "200 OK", &serde_json::json!({ "servers": servers }), client_accepts_gzip);
         return;
     }
 
@@ -2094,17 +2158,60 @@ fn handle_http_client(
         return;
     }
 
-    if (method == "GET" || method == "HEAD") && path_only.starts_with("/api/valor/stream/") {
-        let fp = percent_decode(&path_only["/api/valor/stream/".len()..]);
-        if fp.is_empty() || fp.contains("..") || fp.contains('/') || fp.contains('\\') {
-            write_simple(&mut stream, "400 Bad Request", "text/plain", b"Invalid stream identifier");
-            return;
-        }
+    let watch_rule = watch.and_then(|slug| {
+        let cinema = slug.starts_with('v');
+        let snap = snapshot.read();
+        let mut ids = snap.file_rules.keys().filter(|id| {
+            valor_player::download::lan_link::watch_path(id, cinema) == path_only
+        });
+        let id = ids.next()?;
+        // Never pick an arbitrary file if two aliases collide.
+        ids.next().is_none().then(|| (id.clone(), cinema))
+    });
+    if watch.is_some() && watch_rule.is_none() {
+        write_simple(&mut stream, "404 Not Found", "text/plain", b"This file is no longer shared.");
+        return;
+    }
+    let file_route = watch_rule.as_ref().map(|(id, _)| id.as_str())
+        .or_else(|| path_only.strip_prefix("/api/valor/file/"));
+    if matches!(method, "GET" | "HEAD") && (file_route.is_some() || path_only.starts_with("/api/valor/stream/")) {
         let auth_start=std::time::Instant::now();
+        let fp;
         let target_info = {
             let snap = snapshot.read();
             let parsed_auth = extract_request_credentials(&headers, &query, &snap, now_unix);
-            authorized_item(&snap, now_unix, &parsed_auth, &fp)
+            let rule_id = file_route;
+            if let Some(id) = rule_id {
+                let item = snap.file_rules.get(id).and_then(|i| snap.items.get(*i));
+                let Some(item) = item.filter(|_| snap.settings.enabled && snap.settings.rules.iter()
+                    .any(|r| r.id == id && r.is_active_at(now_unix))) else {
+                    drop(snap);
+                    write_simple(&mut stream, "404 Not Found", "text/plain", b"This file is no longer shared.");
+                    return;
+                };
+                fp = item.fingerprint.clone();
+            } else {
+                fp = percent_decode(&path_only["/api/valor/stream/".len()..]);
+            }
+            if fp.is_empty() || fp.contains("..") || fp.contains('/') || fp.contains('\\') {
+                write_simple(&mut stream, "400 Bad Request", "text/plain", b"Invalid stream identifier");
+                return;
+            }
+            let authorized = authorized_item(&snap, now_unix, &parsed_auth, &fp);
+            if rule_id.is_some() && authorized.is_none() {
+                drop(snap);
+                let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"VALOR file\"\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            if let (Some((id, cinema)), Some((_, rule))) = (&watch_rule, authorized) {
+                let protected = rule.access_mode == "password";
+                drop(snap);
+                let _ = valor_player::download::lan_link::serve_watch(
+                    &mut stream, &format!("/api/valor/file/{id}"), *cinema, protected, method == "HEAD",
+                );
+                return;
+            }
+            authorized
              .map(|(it, rule)| {
                 let expiry = parsed_auth.stream_st.as_deref().and_then(|t|t.split_once('.')?.0.parse::<i64>().ok())
                     .or_else(||snap.sessions.get(parsed_auth.session_token.as_ref()?).map(|s|s.expires_at))
@@ -2980,6 +3087,7 @@ fn share_prefs(cfg: &ValorShareSettings, target_height: u32) -> valor_core::sett
         force_sdr: cfg.stream_force_sdr,
         force_stereo: cfg.stream_force_stereo,
         normalize_loudness: cfg.stream_normalize_loudness,
+        always_burn_subtitles: cfg.stream_burn_subtitles,
         ..Default::default()
     }
 }
@@ -4514,6 +4622,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn file_rule_links_authorize_each_range_request() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"0123456789ABCDEF").unwrap();
+        let mut item = mk_item("local_file", file.path().to_str().unwrap());
+        item.size_bytes = 16;
+        let mut settings = test_settings();
+        let port = settings.port;
+        settings.rules[0].scope_kind = "item".into();
+        settings.rules[0].target_path = item.file_path.clone();
+        let mut manager = ValorShareManager::new();
+        let mut apply = |settings: &ValorShareSettings| manager.update_data(settings, std::slice::from_ref(&item), &HashMap::new());
+        apply(&settings);
+        let request = |path: &str, extra: &str| {
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(socket, "GET {path} HTTP/1.1\r\nHost: localhost\r\n{extra}Connection: close\r\n\r\n").unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).unwrap();
+            response
+        };
+        let get = |suffix: &str, extra: &str| request(&format!("/api/valor/file/test{suffix}"), extra);
+        let watch = valor_player::download::lan_link::watch_path("test", true);
+        let page = request(&watch, "");
+        let direct = "/api/valor/file/test";
+        assert!(page.starts_with("HTTP/1.1 200") && page.contains("<iframe"));
+        assert!(page.contains("src=\"/watch/embed?theme=valor-crimson#url="));
+        assert!(!page.contains("https://"));
+        assert!(page.contains(&valor_player::download::lan_link::embed_url(direct, true)));
+        assert!(request("/watch/unknown", "").contains("404 Not Found"));
+        assert!(get("/watch", "").contains("404 Not Found"));
+        let part = get("", "Range: bytes=4-9\r\n");
+        assert!(part.starts_with("HTTP/1.1 206") && part.ends_with("456789"));
+        assert!(get("x", "").contains("404 Not Found"));
+        settings.rules[0].enabled = false;
+        settings.rules.push(test_settings().rules.remove(0));
+        settings.rules[1].id = "other".into();
+        apply(&settings);
+        assert!(get("", "").contains("404 Not Found"));
+        assert!(request(&watch, "").contains("404 Not Found"));
+        settings.rules[0].enabled = true;
+        settings.rules[0].access_mode = "password".into();
+        settings.rules[0].username = "alice".into();
+        settings.rules[0].password = ValorShareRule::hash_password("secret");
+        apply(&settings);
+        assert!(get("", "").contains("401 Unauthorized"));
+        assert!(request(&watch, "").contains("401 Unauthorized"));
+        let private = request(&watch, "Authorization: Basic YWxpY2U6c2VjcmV0\r\n");
+        assert!(private.contains("<video") && !private.contains("streamiteasy.xyz/embed"));
+        assert!(!private.contains("secret") && !private.contains("YWxpY2U6c2VjcmV0"));
+        assert!(get("", "Authorization: Basic YWxpY2U6c2VjcmV0\r\n").starts_with("HTTP/1.1 200"));
+        settings.rules[0].expires_at_unix = Some(1);
+        apply(&settings);
+        assert!(get("", "").contains("404 Not Found"));
+        assert!(request(&watch, "").contains("404 Not Found"));
+    }
+
+    #[test]
     fn http_share_server_auth_and_range_stream_roundtrip() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(tmp.path(), b"0123456789ABCDEF").unwrap();
@@ -4811,6 +4975,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn server_subtitles_are_independent_of_cast() {
+        let mut s = valor_core::settings::Settings::default();
+        s.cast.always_burn_subtitles = true;
+        assert!(!share_prefs(&s.valor_share, 720).always_burn_subtitles);
+        s.cast.always_burn_subtitles = false;
+        s.valor_share.stream_burn_subtitles = true;
+        assert!(share_prefs(&s.valor_share, 720).always_burn_subtitles);
+    }
+
+    #[test]
     fn hls_start_offset_stamp_is_idempotent_and_correct() {
         let pl = "#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:2.0,\nseg_00000.ts\n";
         let once = stamp_hls_start_offset(pl.as_bytes(), 124.0);
@@ -4840,6 +5014,7 @@ pub(crate) mod tests {
         let public_item = mk_item("fp_pub", r"F:/Movies/Public.mkv");
         let secret_item = mk_item("fp_sec", r"F:/Private/Secret.mkv");
         let snap = ValorShareSnapshot {
+            file_rules: HashMap::new(),
             bridge: Default::default(),
             rate_window: Default::default(),
             settings: ValorShareSettings {
@@ -4913,5 +5088,39 @@ pub(crate) mod tests {
 
         let authed = authorized_items_for(&snap, 1000, Some(&("alice".into(), "s3cr3t".into())));
         assert_eq!(authed.len(), 2);
+    }
+
+    #[test]
+    fn watch_embed_css_has_uncorrupted_cinema_styles() {
+        let settings = test_settings();
+        let port = settings.port;
+        let mut manager = ValorShareManager::new();
+        manager.update_data(&settings, &[], &HashMap::new());
+
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(
+            socket,
+            "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+            valor_player::download::lan_link::EMBED_PATH
+        )
+        .unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).unwrap();
+        let split = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let headers = String::from_utf8_lossy(&response[..split]);
+        assert!(headers.starts_with("HTTP/1.1 200 OK"));
+        let html = String::from_utf8(gunzip_body(&response[split + 4..]).unwrap()).unwrap();
+        let css_start = html.find("<style>").unwrap() + "<style>".len();
+        let css_end = css_start + html[css_start..].find("</style>").unwrap();
+        let css = &html[css_start..css_end];
+        assert!(!css.contains("@import"));
+        let cinema_idx = css.find(".cinema-player").unwrap();
+        let prefix = &css[..cinema_idx];
+        assert_eq!(
+            prefix.matches('"').count() % 2,
+            0,
+            "unbalanced double quotes in watch embed CSS before .cinema-player"
+        );
+        assert!(css.contains(".cinema-icon"));
     }
 }

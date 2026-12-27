@@ -68,6 +68,8 @@ pub fn cached_thumbnail_dir() -> Option<&'static PathBuf> {
 
 struct ThumbDirIndex {
     valid_stems: HashSet<String>,
+    jobs: HashMap<String, usize>,
+    during_scan: HashSet<String>,
     initialized: bool,
     last_refresh: Instant,
 }
@@ -75,6 +77,8 @@ struct ThumbDirIndex {
 static THUMB_INDEX: LazyLock<RwLock<ThumbDirIndex>> = LazyLock::new(|| {
     RwLock::new(ThumbDirIndex {
         valid_stems: HashSet::new(),
+        jobs: HashMap::new(),
+        during_scan: HashSet::new(),
         initialized: false,
         last_refresh: Instant::now() - Duration::from_secs(60),
     })
@@ -99,6 +103,7 @@ fn scan_thumbnail_dir_into_index(dir: &PathBuf) {
         }
     }
     let mut guard = THUMB_INDEX.write();
+    stems.extend(guard.during_scan.drain());
     guard.valid_stems = stems;
     guard.initialized = true;
     guard.last_refresh = Instant::now();
@@ -109,10 +114,33 @@ pub fn register_thumbnail_ready(fingerprint: &str) {
     if fingerprint.is_empty() {
         return;
     }
-    THUMB_INDEX
-        .write()
-        .valid_stems
-        .insert(fingerprint.to_string());
+    let mut index = THUMB_INDEX.write();
+    if THUMB_SCAN_RUNNING.load(Ordering::Acquire) {
+        index.during_scan.insert(fingerprint.to_owned());
+    }
+    index.valid_stems.insert(fingerprint.to_owned());
+}
+
+/// Lives with a queued extraction or download, including coalesced jobs.
+pub struct ThumbnailJob(String);
+
+impl ThumbnailJob {
+    pub fn new(fp: &str) -> Self {
+        *THUMB_INDEX.write().jobs.entry(fp.to_owned()).or_default() += 1;
+        Self(fp.to_owned())
+    }
+}
+
+impl Drop for ThumbnailJob {
+    fn drop(&mut self) {
+        let mut index = THUMB_INDEX.write();
+        if let Some(count) = index.jobs.get_mut(&self.0) {
+            *count -= 1;
+            if *count == 0 {
+                index.jobs.remove(&self.0);
+            }
+        }
+    }
 }
 
 pub fn thumbnail_path(fingerprint: &str) -> Option<PathBuf> {
@@ -131,9 +159,11 @@ pub fn thumbnail_path(fingerprint: &str) -> Option<PathBuf> {
     }
     if !THUMB_SCAN_RUNNING.swap(true, Ordering::AcqRel) {
         let dir_clone = dir.clone();
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("valor-thumb-index".into())
-            .spawn(move || scan_thumbnail_dir_into_index(&dir_clone));
+            .spawn(move || scan_thumbnail_dir_into_index(&dir_clone)).is_err() {
+            THUMB_SCAN_RUNNING.store(false, Ordering::Release);
+        }
     }
     None
 }
@@ -331,84 +361,104 @@ fn paint_play_triangle(painter: &egui::Painter, c: Pos2, r: f32, col: Color32) {
     ));
 }
 
-pub(crate) fn render_named_poster_card(
-    ui: &mut Ui,
-    rect: Rect,
-    title: &str,
-    subtitle_badge: Option<&str>,
-    progress: Option<f32>,
-    is_hovered: bool,
-    tokens: &ShellTokens,
-) {
-    let radius = CornerRadius::same(10);
-    let base_color = title_color(title, tokens);
-    ui.painter().rect_filled(rect, radius, base_color);
+/// Paints unboxed, minimalist 4K, HDR, and Remote icons in a tile's top-right
+/// corner without pill boxes or bordered text.
+pub fn paint_tile_media_icons(
+    painter: &egui::Painter,
+    top_right: Pos2,
+    is_4k: bool,
+    is_hdr: bool,
+    is_remote: bool,
+) -> f32 {
+    let mut x = top_right.x;
+    let cy = top_right.y + 7.0;
+    let shadow = Color32::from_black_alpha(190);
 
-    let dark_overlay = Rect::from_min_max(
-        egui::pos2(rect.left(), rect.top() + rect.height() * 0.45),
-        rect.max,
-    );
-    ui.painter().rect_filled(
-        dark_overlay,
-        CornerRadius {
-            nw: 0,
-            ne: 0,
-            sw: 10,
-            se: 10,
-        },
-        Color32::from_rgba_unmultiplied(12, 10, 9, 195),
-    );
-
-    let circle_center = rect.center() - Vec2::new(0.0, 8.0);
-    ui.painter().circle_filled(circle_center, 24.0, Color32::from_black_alpha(110));
-    ui.painter().circle_stroke(circle_center, 24.0, Stroke::new(1.25, Color32::from_white_alpha(70)));
-    ui.painter().text(
-        circle_center,
-        Align2::CENTER_CENTER,
-        title_letter(title),
-        FontId::proportional(20.0),
-        Color32::WHITE,
-    );
-
-    if let Some(sub) = subtitle_badge {
-        ui.painter().text(
-            egui::pos2(rect.center().x, rect.bottom() - 16.0),
-            Align2::CENTER_CENTER,
-            sub,
-            FontId::proportional(11.0),
-            Color32::from_gray(205),
-        );
+    let layers = [(Vec2::new(0., 1.), shadow), (Vec2::ZERO, Color32::WHITE)];
+    if is_remote {
+        for (offset, color) in layers {
+            let r = Rect::from_center_size(egui::pos2(x - 8., cy) + offset, Vec2::splat(17.));
+            crate::icons::paint_asset(painter, r, "remote-wifi", color);
+        }
+        x -= 22.;
     }
+    if is_hdr {
+        for (offset, color) in layers {
+            let c = egui::pos2(x - 6., cy) + offset;
+            for (center, size) in [(c, 6.), (c - Vec2::new(5., 4.), 2.5)] {
+                for dx in [-1., 1.] {
+                    for dy in [-1., 1.] {
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![center, center + Vec2::new(dx * size, 0.),
+                                 center + Vec2::new(dx, dy) * size * 0.28,
+                                 center + Vec2::new(0., dy * size)],
+                            color, Stroke::NONE,
+                        ));
+                    }
+                }
+            }
+        }
+        x -= 20.;
+    }
+    if is_4k {
+        for (offset, color) in layers {
+            let r = Rect::from_center_size(egui::pos2(x - 12., cy) + offset, Vec2::new(24., 16.));
+            crate::icons::paint_asset(painter, r, "4k", color);
+        }
+        x -= 28.;
+    }
+    top_right.x - x
+}
 
-    if let Some(p) = progress {
-        if p > 0.0 {
-            let track = Rect::from_min_size(
-                egui::pos2(rect.left() + 12.0, rect.bottom() - 10.0),
-                Vec2::new((rect.width() - 24.0).max(4.0), 3.0),
-            );
-            ui.painter().rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(55));
-            let bar = Rect::from_min_size(
-                track.min,
-                Vec2::new(track.width() * p.clamp(0.0, 1.0), 3.0),
-            );
-            ui.painter().rect_filled(bar, CornerRadius::same(2), tokens.accent);
+pub const NETFLIX_RED: Color32 = Color32::from_rgb(229, 9, 20);
+
+/// Prefer matched artwork, then the active video or another episode's frame.
+/// A failed decode falls through instead of leaving a permanent shimmer.
+pub fn tile_art<'a>(
+    ui: &Ui,
+    textures: &mut LruTextureCache,
+    artwork: Option<&PathBuf>,
+    fingerprints: impl IntoIterator<Item = &'a str>,
+) -> (Option<egui::TextureHandle>, bool) {
+    let mut pending = false;
+    if let Some(path) = artwork {
+        let key = path.to_string_lossy();
+        if let Some(tex) = textures.get_or_request(ui.ctx(), &key, Some(path)) {
+            return (Some(tex.clone()), false);
+        }
+        pending = textures.pending_for(&key);
+        if pending {
+            return (None, true);
         }
     }
+    for fp in fingerprints {
+        if fp.is_empty() { continue; }
+        if let Some(path) = thumbnail_path(fp) {
+            if let Some(tex) = textures.get_or_request(ui.ctx(), fp, Some(&path)) {
+                return (Some(tex.clone()), false);
+            }
+            if textures.pending_for(fp) {
+                return (None, true);
+            }
+        } else {
+            let index = THUMB_INDEX.read();
+            pending |= index.jobs.contains_key(fp) || index.valid_stems.contains(fp)
+                || (!index.initialized && THUMB_SCAN_RUNNING.load(Ordering::Acquire));
+        }
+    }
+    if pending {
+        // Workers do not own an egui context. Refresh static reduced-motion tiles too.
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+    (None, pending)
+}
 
-    if is_hovered {
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.5, tokens.accent),
-            egui::StrokeKind::Inside,
-        );
+pub(crate) fn tile_placeholder(ui: &Ui, rect: Rect, pending: bool, reduced: bool) {
+    if pending {
+        crate::motion::skeleton(ui, rect, reduced || crate::motion::reduced(ui.ctx()));
     } else {
-        ui.painter().rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, tokens.divider),
-            egui::StrokeKind::Inside,
-        );
+        ui.painter().rect_filled(rect, 4, Color32::from_gray(24));
+        paint_play_triangle(ui.painter(), rect.center(), 9., Color32::from_white_alpha(80));
     }
 }
 
@@ -470,11 +520,7 @@ fn media_menu(
     heading: Option<CardHeading<'_>>,
 ) {
     let palette = crate::ui_kit::palette(&resp.ctx);
-    let frame = Frame::popup(&resp.ctx.global_style())
-        .fill(palette.card)
-        .stroke(Stroke::new(1., palette.line))
-        .corner_radius(13)
-        .inner_margin(6);
+    let frame = crate::more::frame();
     let popup = if heading.is_some() {
         egui::Popup::menu(resp)
             .align(egui::RectAlign::BOTTOM_END)
@@ -483,7 +529,7 @@ fn media_menu(
         egui::Popup::context_menu(resp)
     };
     popup.width(220.).frame(frame).show(|ui| {
-        ui.set_width(220.);
+        crate::more::begin(ui,220.,510.);
         ui.spacing_mut().item_spacing.y = 2.;
         let local = !card_is_remote(file_path);
         let manage = local && this_pc && std::path::Path::new(file_path).is_absolute();
@@ -528,7 +574,7 @@ fn media_menu(
                 separator(ui);
             }
             let entry = |ui: &mut Ui, icon, label: &str| {
-                crate::ui_kit::menu_action(ui, icon, label, palette.text, palette.card_hover, None)
+                crate::more::row(ui, icon, label)
             };
             let mut selected = None;
             if entry(ui, "play", "Play in Valor") {
@@ -558,7 +604,7 @@ fn media_menu(
                     target_path: file_path.into(),
                 });
             }
-            if !fingerprint.is_empty() && entry(ui, "pencil-simple", "Change TMDB ID…") {
+            if !fingerprint.is_empty() && entry(ui, "fix-match", "Fix match…") {
                 selected = Some(ShellAction::ChangeTmdb(fingerprint.into()));
             }
             separator(ui);
@@ -678,7 +724,8 @@ fn dots_menu_fits_and_requests_trash_confirmation() {
     frame(None);
     frame(Some((pos2(930., 565.), true)));
     frame(Some((pos2(930., 565.), false)));
-    frame(None);
+    // Let the 190ms menu reveal finish before clicking the final row.
+    for _ in 0..15 { frame(None); }
     let (_, labels) = frame(None);
     let trash = labels[TRASH_LABEL];
     assert!(
@@ -703,6 +750,7 @@ pub(crate) struct UnifiedMediaCard<'a> {
     pub fingerprint: &'a str,
     pub meta_line: &'a str,
     pub duration_secs: f64,
+    pub is_4k: bool,
     pub is_hdr: bool,
     pub episode_tag: Option<String>,
     pub progress: Option<f32>,
@@ -785,7 +833,8 @@ pub(crate) fn render_unified_media_card(
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
 
-    let tile_radius = CornerRadius::same(if gallery { 5 } else { 10 });
+    let explorer = scope_salt == "this_pc";
+    let tile_radius = CornerRadius::same(4);
     let details = state.tmdb_library_details.get(card.fingerprint).filter(|_| !gallery || card.is_remote);
     if let Some(info) = details.filter(|_|!netflix) {
         let cast = info.cast.iter().map(|p| p.name.as_str()).take(6).collect::<Vec<_>>().join(", ");
@@ -803,16 +852,17 @@ pub(crate) fn render_unified_media_card(
             info.poster_path.clone().or_else(|| info.backdrop_path.clone())
         }
     });
-    let texture_key = artwork.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|| card.fingerprint.to_owned());
-    let thumb = artwork.or_else(|| thumbnail_path(card.fingerprint));
-    let texture = thumb
-        .as_ref()
-        .and_then(|p| textures.get_or_request(ui.ctx(), &texture_key, Some(p)));
+    let (texture, loading) = tile_art(ui, textures, artwork.as_ref(), [card.fingerprint]);
+    let texture = texture.as_ref();
     if response.clicked() && !state.select_mode {
         crate::motion::origin(ui.ctx(), thumb_rect, texture);
     }
+    let missing = texture.is_none();
     if let Some(tex) = texture {
-        ui.painter().rect_filled(thumb_rect, tile_radius, tokens.content_surface);
+        let surface = if explorer {
+            tokens.card_fill.lerp_to_gamma(title_color(card.title, tokens), 0.13)
+        } else { tokens.content_surface };
+        ui.painter().rect_filled(thumb_rect, tile_radius, surface);
         let turn = if gallery {
             state.video_metadata.read().get(card.file_path).map_or(0, |m| m.rotate)
         } else { 0 };
@@ -827,15 +877,14 @@ pub(crate) fn render_unified_media_card(
             let logo = crate::title_art::logo(ui.ctx(), state, textures, info);
             crate::title_art::paint(ui.painter(), thumb_rect, Some(&background), logo.as_ref(), "", 12.);
         }
+    }
+    if missing {
+        tile_placeholder(ui, thumb_rect, loading, state.settings_reduce_motion);
+    }
+    if !loading {
         if let Some(p) = card.progress {
             if p > 0.0 {
-                let track = Rect::from_min_size(
-                    egui::pos2(thumb_rect.left() + 8.0, thumb_rect.bottom() - 7.0),
-                    Vec2::new((thumb_rect.width() - 16.0).max(4.0), 3.0),
-                );
-                ui.painter().rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(60));
-                let bar = Rect::from_min_size(track.min, Vec2::new(track.width() * p.clamp(0.0, 1.0), 3.0));
-                ui.painter().rect_filled(bar, CornerRadius::same(2), tokens.accent);
+                crate::ui_kit::tile_progress(ui.painter(), thumb_rect, 4, p, if netflix { NETFLIX_RED } else { tokens.accent });
             }
         }
         ui.painter().rect_stroke(
@@ -848,85 +897,37 @@ pub(crate) fn render_unified_media_card(
             StrokeKind::Inside,
         );
         if response.hovered() {
-            ui.painter().circle_filled(thumb_rect.center(), 22.0, tokens.accent);
-            paint_play_triangle(
-                ui.painter(),
-                thumb_rect.center(),
-                7.5,
-                crate::ui_kit::contrast_on_accent(tokens.accent),
-            );
+            ui.painter().circle_filled(thumb_rect.center(), 22., tokens.accent);
+            paint_play_triangle(ui.painter(), thumb_rect.center(), 7.5, crate::ui_kit::contrast_on_accent(tokens.accent));
         }
-    } else if (thumb.is_some() && textures.pending()) || (card.is_remote && state.network_syncing_all) {
-        crate::motion::skeleton(ui, thumb_rect, state.settings_reduce_motion);
-    } else {
-        render_named_poster_card(
-            ui,
-            thumb_rect,
-            card.title,
-            None,
-            card.progress,
-            response.hovered(),
-            tokens,
-        );
     }
 
-    if card.is_hdr {
-        let hdr_badge = Rect::from_min_size(
-            thumb_rect.min + Vec2::new(8.0, 8.0),
-            Vec2::new(34.0, 18.0),
-        );
-        ui.painter().rect_filled(
-            hdr_badge,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(210, 150, 20, 215),
-        );
-        ui.painter().text(
-            hdr_badge.center(),
-            Align2::CENTER_CENTER,
-            "HDR",
-            FontId::proportional(10.0),
-            Color32::BLACK,
-        );
-    }
-
-    // REMOTE tag: polled server media (stream_url file_path). Derived
-    // from the card's is_remote flag (set from the URL scheme by the
-    // card builders / library merge).
-    if card.is_remote {
-        let remote_w = 52.0_f32;
-        let remote_badge = Rect::from_min_size(
-            egui::pos2(thumb_rect.min.x + 8.0, thumb_rect.bottom() - 26.0),
-            Vec2::new(remote_w, 18.0),
-        );
-        ui.painter().rect_filled(
-            remote_badge,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(20, 24, 40, 225),
-        );
-        ui.painter().text(
-            remote_badge.center(),
-            Align2::CENTER_CENTER,
-            "REMOTE",
-            FontId::proportional(10.0),
-            Color32::from_rgb(140, 180, 255),
-        );
-    }
-
-    if let Some(ep) = &card.episode_tag {
+    let ep_offset = if let Some(ep) = &card.episode_tag {
         let ep_w = (ep.len() as f32 * 7.2 + 12.0).max(46.0);
         let badge = Rect::from_min_size(
             egui::pos2(thumb_rect.max.x - ep_w - 8.0, thumb_rect.min.y + 8.0),
             Vec2::new(ep_w, 18.0),
         );
-        ui.painter().rect_filled(badge, CornerRadius::same(4), Color32::from_rgb(26, 48, 80));
+        ui.painter().rect_filled(badge, CornerRadius::same(3), Color32::from_rgba_unmultiplied(16, 18, 26, 215));
         ui.painter().text(
             badge.center(),
             Align2::CENTER_CENTER,
             ep,
             FontId::proportional(10.5),
-            Color32::from_rgb(168, 204, 255),
+            Color32::from_rgb(205, 222, 255),
         );
-    }
+        ep_w + 8.0
+    } else {
+        0.0
+    };
+
+    paint_tile_media_icons(
+        ui.painter(),
+        egui::pos2(thumb_rect.max.x - 8.0 - ep_offset, thumb_rect.min.y + 8.0),
+        card.is_4k,
+        card.is_hdr,
+        card.is_remote,
+    );
 
     let mut metadata = card.meta_line.to_owned();
     if card.duration_secs > 0.0 {
@@ -1031,25 +1032,21 @@ pub(crate) fn render_unified_media_card(
     if d_resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    for dx in [-5., 0., 5.] {
-        ui.painter().circle_filled(
-            dots_rect.center() + Vec2::new(dx, 0.), 1.5,
-            if active { tokens.text_primary } else { tokens.text_secondary },
-        );
-    }
+    crate::icons::paint_asset(ui.painter(), Rect::from_center_size(dots_rect.center(), Vec2::splat(18.)),
+        "more-horizontal", if active { tokens.text_primary } else { tokens.text_secondary });
 
     let title_max_w = (card_rect.width() - if compact { 28. } else { 56. }).max(1.);
     let disp_title = crate::ui_helpers::truncate_text_exact(
         ui.painter(),
         card.title,
-        FontId::proportional(13.0),
+        FontId::proportional(if explorer { 14. } else { 13. }),
         title_max_w,
     );
     ui.painter().text(
         egui::pos2(card_rect.min.x, title_y + 9.0),
         Align2::LEFT_CENTER,
         disp_title,
-        FontId::proportional(13.0),
+        FontId::proportional(if explorer { 14. } else { 13. }),
         if response.hovered() { tokens.accent } else { tokens.text_primary },
     );
 
@@ -1713,6 +1710,7 @@ fn render_movie_grid(
                             fingerprint: &movie.primary_fingerprint,
                             meta_line: &meta_line,
                             duration_secs: movie.duration_secs,
+                            is_4k: movie.height.unwrap_or_default() >= 2160,
                             is_hdr: movie.is_hdr,
                             episode_tag: None,
                             progress: movie.progress,
@@ -1986,61 +1984,26 @@ fn render_series_grid(
                                 } else {
                                     i.backdrop_path.clone().or_else(|| i.poster_path.clone())
                                 });
-                            let (tex_key, thumb_path) = if let Some(p) = tmdb_poster {
-                                (p.to_string_lossy().into_owned(), Some(p))
-                            } else if let Some(p) = thumbnail_path(&item.primary_fingerprint) {
-                                (item.primary_fingerprint.clone(), Some(p))
-                            } else if let Some((fp, p)) = item.episodes.iter().find_map(|e| {
-                                thumbnail_path(&e.fingerprint).map(|p| (e.fingerprint.clone(), p))
-                            }) {
-                                (fp, Some(p))
-                            } else {
-                                (item.primary_fingerprint.clone(), None)
-                            };
-
-                            let mut drew_image = false;
-                            if let Some(texture) = textures.get_or_request(ui.ctx(), &tex_key, thumb_path.as_ref()) {
-                                let tile_radius = CornerRadius { nw: 10, ne: 10, sw: 0, se: 0 };
+                            let frames = std::iter::once(item.primary_fingerprint.as_str())
+                                .chain(item.episodes.iter().map(|e| e.fingerprint.as_str()));
+                            let (texture, pending) = tile_art(ui, textures, tmdb_poster.as_ref(), frames);
+                            if let Some(texture) = texture.as_ref() {
+                                let tile_radius = CornerRadius::same(4);
                                 ui.painter().rect_filled(rect, tile_radius, tokens.content_surface);
                                 crate::design_tokens::paint_cover_image(ui, texture, rect, tile_radius);
                                 if item.progress > 0.0 {
-                                    let track = Rect::from_min_size(
-                                        egui::pos2(rect.left() + 8.0, rect.bottom() - 7.0),
-                                        Vec2::new((rect.width() - 16.0).max(4.0), 3.0),
-                                    );
-                                    ui.painter().rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(65));
-                                    let bar = Rect::from_min_size(
-                                        track.min,
-                                        Vec2::new(track.width() * item.progress.clamp(0.0, 1.0), 3.0),
-                                    );
-                                    ui.painter().rect_filled(bar, CornerRadius::same(2), tokens.accent);
+                                    crate::ui_kit::tile_progress(ui.painter(), rect, 4, item.progress, tokens.accent);
                                 }
-                                drew_image = true;
+                            } else {
+                                tile_placeholder(ui, rect, pending, state.settings_reduce_motion);
                             }
-                            if !drew_image {
-                                render_named_poster_card(
-                                    ui,
-                                    rect,
-                                    &item.title,
-                                    None,
-                                    Some(item.progress),
-                                    response.hovered(),
-                                    tokens,
-                                );
-                            }
-                            if item.episodes.iter().any(|e| e.is_hdr) {
-                                let hdr_badge = Rect::from_min_size(rect.min + Vec2::new(8.0, 8.0), Vec2::new(34.0, 18.0));
-                                ui.painter().rect_filled(hdr_badge, CornerRadius::same(4), Color32::from_black_alpha(188));
-                                ui.painter().text(hdr_badge.center(), Align2::CENTER_CENTER, "HDR", FontId::proportional(10.0), Color32::WHITE);
-                            }
-                            if card_is_remote(&item.primary_file_path) {
-                                let remote_badge = Rect::from_min_size(
-                                    egui::pos2(rect.min.x + 8.0, rect.bottom() - 26.0),
-                                    Vec2::new(52.0, 18.0),
-                                );
-                                ui.painter().rect_filled(remote_badge, CornerRadius::same(4), Color32::from_rgba_unmultiplied(20, 24, 40, 225));
-                                ui.painter().text(remote_badge.center(), Align2::CENTER_CENTER, "REMOTE", FontId::proportional(10.0), Color32::from_rgb(140, 180, 255));
-                            }
+                            paint_tile_media_icons(
+                                ui.painter(),
+                                egui::pos2(rect.right() - 8.0, rect.top() + 8.0),
+                                item.episodes.iter().any(|e| e.height.unwrap_or(0) >= 2160),
+                                item.episodes.iter().any(|e| e.is_hdr),
+                                card_is_remote(&item.primary_file_path),
+                            );
 
                 if response.clicked() {
                     state.selected_series = Some(item.series_key.clone());
@@ -2056,9 +2019,12 @@ fn render_series_grid(
                 ui.scope_builder(egui::UiBuilder::new().max_rect(menu), |ui| {
                                     ui.visuals_mut().widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                                     ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::NONE;
-                                    ui.menu_button(RichText::new("•••").size(11.).color(tokens.text_secondary), |ui| {
-                                        if ui.button("Change TMDB ID…").clicked() {
-                                            *_action = ShellAction::ChangeTmdb(item.primary_fingerprint.clone());
+                                    let (_, resp)=ui.allocate_exact_size(menu.size(),Sense::click());
+                                    crate::icons::paint_asset(ui.painter(),menu.shrink2(Vec2::new(9.,3.)),"dots-three",tokens.text_primary);
+                                    egui::Popup::menu(&resp).gap(7.).frame(crate::more::frame()).show(|ui|{
+                                        crate::more::begin(ui,224.,36.);
+                                        if crate::more::row(ui,"fix-match","Fix match…"){
+                                            *_action=ShellAction::ChangeTmdb(item.primary_fingerprint.clone());
                                             ui.close();
                                         }
                                     });
@@ -2231,8 +2197,9 @@ pub fn render_library(
             }
             let start = positions.get(&movie.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
             if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-                return crate::netflix_library::render_netflix_movie_detail(ui, movie, start, state, tokens, textures);
+                return crate::netflix_library::render_netflix_movie_detail(ui, movie, positions.get(&movie.fingerprint), state, tokens, textures);
             }
+            let mut file_info = None;
             crate::ui_helpers::slim_vscroll(ui,"movie_feature",|ui|{
                 let info = state.tmdb_library_details.get(&movie.fingerprint);
                 let tex = crate::showcase::art(ui,state,textures,&movie.fingerprint,None,true);
@@ -2252,7 +2219,7 @@ pub fn render_library(
                             LibraryTab::Series => "← All series",
                             _ => "← All movies",
                         };
-                        if detail_back(ui, back_label) || (!state.settings_modal_open && !ui.ctx().egui_wants_keyboard_input()
+                        if detail_back(ui, back_label) || (!state.in_settings() && !ui.ctx().egui_wants_keyboard_input()
                             && ui.input(|i| i.key_pressed(egui::Key::Escape))) {
                             ui.ctx().data_mut(|d| d.remove::<String>(id));
                         }
@@ -2290,12 +2257,13 @@ pub fn render_library(
                             if crate::icons::love_button(ui, fav, tokens.text_primary).clicked() {
                                 action=ShellAction::ToggleFavourite(movie.fingerprint.clone());
                             }
-                            detail_menu(ui,&movie.fingerprint,&mut action);
+                            detail_menu(ui, &movie.fingerprint, Some((movie, positions.get(&movie.fingerprint).is_some_and(|p| p.completed))), &mut file_info, &mut action);
                         });
                     });
                 });
                 if let Some(info) = info { cast_strip(ui,textures,info); }
             });
+            if file_info.is_some() { state.selected_media_info = file_info; }
             return action;
         }
     }
@@ -2886,17 +2854,53 @@ fn detail_back(ui: &mut Ui, text: &str) -> bool {
     response.clicked() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
 }
 
-pub(crate) fn detail_menu(ui: &mut Ui, fp: &str, action: &mut ShellAction) {
-    egui::containers::menu::MenuButton::from_button(egui::Button::new(RichText::new("•••").size(18.).color(ui.visuals().text_color())).frame(false).min_size(Vec2::splat(38.)))
-        .config(egui::containers::menu::MenuConfig::default())
-        .ui(ui, |ui| {
-            ui.set_min_width(190.);
-            ui.spacing_mut().button_padding = Vec2::new(12., 9.);
-            if ui.add_sized([190., 40.], egui::Button::new("Change TMDB ID").frame(false)).clicked() {
-                *action = ShellAction::ChangeTmdb(fp.to_owned());
+pub(crate) fn detail_menu(
+    ui: &mut Ui,
+    fp: &str,
+    movie: Option<(&MediaItem, bool)>,
+    selected_info: &mut Option<String>,
+    action: &mut ShellAction,
+) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More options"));
+    let popup = egui::Popup::menu(&resp).gap(7.);
+    let active = popup.is_open() || resp.hovered() || resp.has_focus();
+    let fill = if active { Color32::from_rgb(63,63,68) } else { Color32::from_black_alpha(125) };
+    ui.painter().circle_filled(r.center(), 19.5, fill);
+    ui.painter().circle_stroke(r.center(), 19.5,
+        Stroke::new(1., Color32::from_white_alpha(if active { 115 } else { 65 })));
+    crate::icons::paint_asset(ui.painter(), r.shrink(9.), "more-horizontal", Color32::WHITE);
+    popup.width(224.).frame(crate::more::frame()).show(|ui| {
+        crate::more::begin(ui,224.,if movie.is_some(){166.}else{36.});
+        let row=crate::more::row;
+        if let Some((item, watched)) = movie {
+            if row(ui, "check", if watched { "Mark as unwatched" } else { "Mark as watched" }) {
+                *action = ShellAction::MarkMovieWatched {
+                    fingerprint: fp.into(), duration: item.duration, watched: !watched,
+                };
                 ui.close();
             }
-        }).0.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("More options");
+            let reveal = if cfg!(target_os = "macos") { "Show in Finder" }
+                else if cfg!(windows) { "Show in Explorer" } else { "Show in folder" };
+            if !item.is_missing && std::path::Path::new(&item.file_path).is_absolute()
+                && row(ui, "folder-open", reveal) {
+                *action = ShellAction::OpenInExplorer(item.file_path.clone().into());
+                ui.close();
+            }
+            if row(ui, "info", "File info") {
+                *selected_info = Some(fp.into());
+                ui.close();
+            }
+            let (line, _) = ui.allocate_exact_size(Vec2::new(224., 14.), Sense::hover());
+            ui.painter().hline(line.x_range().shrink(8.), line.center().y,
+                Stroke::new(1., Color32::from_white_alpha(44)));
+        }
+        if row(ui, "fix-match", "Fix match…") {
+            *action = ShellAction::ChangeTmdb(fp.into());
+            ui.close();
+        }
+    });
 }
 
 pub(crate) fn cast_strip(ui: &mut Ui, textures: &mut LruTextureCache, info: &crate::shell_state::TmdbSeriesInfo) {
@@ -3125,7 +3129,7 @@ fn render_series_detail_page(
                         });
 
                         ui.add_space(12.0);
-                        let has_tmdb_key = !state.settings.tmdb_api_key.trim().is_empty();
+                        let has_tmdb_key = state.can_check_integration("tmdb");
                         let is_syncing = state.tmdb_pending.contains(&item.series_key);
                         let synopsis = tmdb_info
                             .as_ref()
@@ -3137,7 +3141,7 @@ fn render_series_detail_page(
                                 } else if is_syncing {
                                     "Syncing series details from TMDB...".to_string()
                                 } else if !has_tmdb_key {
-                                    "Add a TMDB key in Settings to see series and episode details.".to_string()
+                                    "Set up and enable TMDB in Settings to see series and episode details.".to_string()
                                 } else {
                                     use crate::shell::ApiConnectionStatus;
                                     match state.api_connection_status.get("tmdb") {
@@ -3250,7 +3254,7 @@ fn render_series_detail_page(
                                     action = ShellAction::ToggleFavourite(fav_fp.to_string());
                                 }
                             }
-                            detail_menu(ui,&item.primary_fingerprint,&mut action);
+                            detail_menu(ui, &item.primary_fingerprint, None, &mut state.selected_media_info, &mut action);
                         });
                     },
                 );
@@ -3668,6 +3672,18 @@ fn render_series_detail_page(
 #[cfg(test)]
 mod series_detail_tests {
     use super::{is_air_date_future, parse_sxxexx_from_filename};
+
+    #[test]
+    fn thumbnail_jobs_track_overlapping_batches_and_failure() {
+        use super::{ThumbnailJob, THUMB_INDEX};
+        let fp = "test-overlapping-thumbnail-jobs";
+        let first = ThumbnailJob::new(fp);
+        let second = ThumbnailJob::new(fp);
+        drop(first);
+        assert_eq!(THUMB_INDEX.read().jobs.get(fp), Some(&1));
+        drop(second);
+        assert!(!THUMB_INDEX.read().jobs.contains_key(fp));
+    }
 
     #[test]
     fn parses_sxxexx_from_release_filename() {

@@ -325,6 +325,11 @@ impl LruTextureCache {
         self.get_or_request(ctx, fingerprint, Some(&pb))
     }
 
+    pub fn pending_for(&self, key: &str) -> bool {
+        let state = self.loader.state.lock();
+        state.queued_keys.contains(key) || state.in_flight.contains(key)
+    }
+
     pub(crate) fn pending(&self) -> bool {
         let state = self.loader.state.lock();
         !state.queue.is_empty() || !state.in_flight.is_empty()

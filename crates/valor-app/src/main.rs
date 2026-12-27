@@ -91,7 +91,7 @@ fn main() -> eframe::Result<()> {
             .with_decorations(cfg!(target_os = "macos"))
             .with_fullsize_content_view(true)
             .with_title_shown(false)
-            .with_titlebar_buttons_shown(false)
+            .with_titlebar_buttons_shown(cfg!(target_os = "macos"))
             .with_titlebar_shown(false)
             .with_transparent(false),
         renderer: eframe::Renderer::Glow,

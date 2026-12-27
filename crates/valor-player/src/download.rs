@@ -334,3 +334,5 @@ fn download_budget_yields_to_remote_open_seek_and_starvation() {
     s.path = Some("local.mkv".into());
     assert_eq!(worker_budget(&s), 4);
 }
+
+pub mod lan_link;

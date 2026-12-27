@@ -122,6 +122,7 @@ pub(super) struct Network {
     pending: Option<mpsc::Receiver<Outcome>>,
     archive_hint: Option<mpsc::Receiver<()>>,
     loading_zip: bool,
+    zip_preview: Option<selector::ZipPreview>,
     pending_since: Option<std::time::Instant>,
     result: Option<Outcome>,
     pub(super) stream: Option<Stream>,
@@ -185,7 +186,7 @@ impl ValorShellApp {
                 if !rematched { lookup.tags(row.file_name.as_deref().unwrap_or_default()); }
                 let (season, episode) = (row.season_number, row.episode_number);
                 let title = row.title.clone();
-                let token = load_tmdb_token(&settings.tmdb_api_key);
+                let token = self.tmdb_token.clone();
                 let (tx, rx) = mpsc::channel();
                 self.network.next_markers.as_mut().unwrap().pending = Some(rx);
                 std::thread::spawn(move || {
@@ -282,6 +283,7 @@ impl Network {
         let (tx, rx) = mpsc::channel();
         self.archive_hint = Some(rx);
         self.entries.clear();
+        self.zip_preview = selector::ZipPreview::from_link(&input);
         self.selector_ui = selector::SelectorUiState::default();
         self.opening = false;
         self.run(move || {
@@ -297,6 +299,9 @@ impl Network {
             // another title's archive recovery dialog.
             self.resume = None;
             self.opening = false;
+        }
+        if !matches!(outcome, Ok(NetOutcome::List(_))) {
+            self.zip_preview = None;
         }
         self.result = Some(outcome);
     }
@@ -1551,6 +1556,10 @@ impl ValorShellApp {
                 }
                 r => {
                     net.pending = None;
+                    if let Some(start) = net.pending_since {
+                        tracing::debug!(elapsed_ms = start.elapsed().as_millis() as u64,
+                            archive = net.loading_zip, "Remote inspection complete");
+                    }
                     let outcome = r.unwrap_or(Err("Unable to inspect this stream."));
                     if let Err(error) = &outcome {
                         let input = net.input.clone();
@@ -1661,7 +1670,11 @@ impl ValorShellApp {
         let modal = stream_ui::contents(parent, reduced, |ui| {
             match &net.result {
                 None => {
-                    cancel = selector::show_loading(ui, !net.loading_zip, reduced);
+                    cancel = if let Some(preview) = &mut net.zip_preview {
+                        preview.show(ui, reduced, &self.tmdb_token, &mut self.textures)
+                    } else {
+                        selector::show_loading(ui, !net.loading_zip, reduced)
+                    };
                 }
                 Some(Err(e)) => {
                     let failed_host = net.input.lines().map(str::trim)
@@ -1707,6 +1720,9 @@ impl ValorShellApp {
                         })
                         .collect();
                     net.selector_ui.prepare(&items, &self.state, &self.positions);
+                    if let Some(preview) = net.zip_preview.take() {
+                        preview.reconcile(&items, &mut net.selector_ui);
+                    }
                     let action = selector::show_with_tmdb(
                         ui,
                         &items,
@@ -1840,6 +1856,7 @@ impl ValorShellApp {
                 net.resume = None;
             }
             net.pending = None;
+            net.zip_preview = None;
             net.result = None;
         } else if let Some(i) = pick {
             match net.result.take() {

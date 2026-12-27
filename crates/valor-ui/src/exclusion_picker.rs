@@ -102,7 +102,7 @@ fn exclusion_picker_resets_outside_path_and_keeps_settings_open() {
     let ctx = egui::Context::default();
     let mut state = ShellState::new();
     let root = std::env::current_dir().unwrap();
-    state.settings_modal_open = true;
+    state.open_settings();
     state.exclude_modal_root = Some(root.clone());
     state.exclude_modal_current = root.parent().map(PathBuf::from);
     let mut out = ctx.run_ui(Default::default(), |ui| {
@@ -112,5 +112,5 @@ fn exclusion_picker_resets_outside_path_and_keeps_settings_open() {
     assert_eq!(state.exclude_modal_current, Some(root));
     assert!(state.dismiss_overlay(&ctx));
     assert!(state.exclude_modal_root.is_none());
-    assert!(state.settings_modal_open);
+    assert!(state.in_settings());
 }

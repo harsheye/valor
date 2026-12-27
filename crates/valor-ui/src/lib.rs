@@ -10,6 +10,8 @@ pub mod history;
 pub mod icons;
 pub mod layout;
 mod exclusion_picker;
+mod pc_browser;
+mod more;
 mod pc_selection;
 pub mod media_pages;
 pub mod media_stats;

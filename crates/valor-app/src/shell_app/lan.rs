@@ -101,6 +101,7 @@ impl PeerPrompts {
             state.network_active_section=0;
             state.network_browsing_server_id=None;
             ctx.data_mut(|d| d.insert_temp(Id::unique("valor_this_pc_main_view"),false));
+            state.server_edit_id = None;
             state.server_form_kind="valor".into();
             state.server_form_name=peer.name.clone();
             state.server_form_url=peer.base_url.clone();
@@ -445,6 +446,9 @@ impl ValorShellApp {
         self.lan
             .manual
             .retain(|id| servers.iter().any(|s| s.id == *id));
+        for (id,result) in &mut self.state.sync_batch {
+            if result.is_none() && !servers.iter().any(|s| s.id == *id) { *result = Some(false); }
+        }
         // Drain all feeds even when three slower peers are still connecting.
         for server in servers {
             if !server.auto_sync {
@@ -489,7 +493,10 @@ impl ValorShellApp {
                 continue;
             }
             let peer = self.lan.peers.entry(server.id.clone()).or_default();
-            if peer.auth_blocked { continue; }
+            if peer.auth_blocked {
+                if forced { self.state.sync_batch.insert(server.id.clone(),Some(false)); }
+                continue;
+            }
             if !forced && peer.next.is_some_and(|t| t > now) {
                 continue;
             }
@@ -533,6 +540,13 @@ impl ValorShellApp {
         result: Result<Box<ServerWorkerMsg>, String>,
     ) -> Option<ServerWorkerMsg> {
         self.lan.running.remove(&id);
+        // A queued manual refresh can follow a poll that was already running.
+        if !self.lan.manual.contains(&id) {
+            if let Some(slot @ None) = self.state.sync_batch.get_mut(&id) {
+                let current = self.state.settings.media_servers.iter().any(|s|s.id==id && s.base_url==base);
+                *slot = Some(current && self.lan.peers.contains_key(&id) && result.is_ok());
+            }
+        }
         self.lan.next_poll = Instant::now();
         self.state.network_syncing_all =
             !self.lan.running.is_empty() || !self.lan.manual.is_empty();
@@ -593,7 +607,6 @@ impl ValorShellApp {
         }
         if !self.state.network_syncing_all && self.lan.peers.values().all(|p| p.failures == 0) {
             self.state.server_status = Some("Connected!".into());
-            self.state.network_connect_error = None;
         }
         result.ok().map(|msg| *msg)
     }

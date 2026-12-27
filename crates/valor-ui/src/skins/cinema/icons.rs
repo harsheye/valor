@@ -55,7 +55,7 @@ pub fn draw_icon(
         CinemaIcon::VolumeHigh => "speaker-simple-high",
         CinemaIcon::VolumeMuted => "speaker-simple-slash",
         CinemaIcon::NextEpisode => "skip-forward",
-        CinemaIcon::Episodes => "queue",
+        CinemaIcon::Episodes => "episodes",
         CinemaIcon::AudioSubs => "subtitles",
         CinemaIcon::FullscreenEnter => "corners-out",
         CinemaIcon::FullscreenExit => "corners-in",

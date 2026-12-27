@@ -3,8 +3,8 @@ use crate::history::heatmap::{
     activity_days, activity_height, chart_height, most_height, render_analytics_panel, tools_height, RailOutcome,
 };
 use crate::history::row::{
-    detail_height, measure_row_height_for_width, render_expanded_panel, render_history_row,
-    RowOutcome, ACCENT, ACCENT_PRIMARY, ACCENT_SURFACE, BG, BORDER, CARD, CONTROL, HOVER, MUTED, PANEL_GAP, ROW_GAP,
+    measure_row_height_for_width, render_history_row,
+    RowOutcome, ACCENT, ACCENT_PRIMARY, ACCENT_SURFACE, BG, BORDER, CARD, CONTROL, HOVER, MUTED, ROW_GAP,
     TEXT,
 };
 use crate::history::{MediaFilter, SortKind, StatusFilter};
@@ -41,12 +41,8 @@ fn r(v: f32) -> CornerRadius {
     CornerRadius::same(v.round() as u8)
 }
 
-fn f(size: f32, semi: bool) -> egui::FontId {
-    // VALOR History typography: Inter (bundled Regular only). Semibold is
-    // requested via the same face; egui renders Regular — matches reference
-    // weight closely without adding new font assets to the History scope.
-    let _ = semi;
-    egui::FontId::new(size, egui::FontFamily::Proportional)
+pub(super) fn f(size: f32, _semi: bool) -> egui::FontId {
+    egui::FontId::proportional(size)
 }
 
 fn text_w(ui: &Ui, t: &str, font: &egui::FontId) -> f32 {
@@ -55,34 +51,13 @@ fn text_w(ui: &Ui, t: &str, font: &egui::FontId) -> f32 {
 }
 
 pub(super) fn history_menu<'a>(button: &'a egui::Response) -> egui::Popup<'a> {
-    egui::Popup::menu(button).frame(egui::Frame::popup(&button.ctx.global_style())
-        .fill(Color32::from_gray(37)).stroke(Stroke::new(1., Color32::from_gray(58)))
-        .corner_radius(5).inner_margin(3))
+    egui::Popup::menu(button).gap(7.).frame(crate::more::frame())
 }
 
 pub(super) fn menu_item(ui: &mut Ui, icon: &'static str, label: &str, selected: bool) -> bool {
     let color = if icon == "trash" { Color32::from_rgb(255, 131, 145) } else { TEXT };
     crate::ui_kit::menu_action(ui, if selected { "check" } else { icon }, label, color,
-        Color32::from_gray(58), selected.then_some(Color32::from_gray(46)))
-}
-
-fn filter_choices<T: Copy + PartialEq>(ui: &mut Ui, title: &str, options: &[(&str, T)], selected: &mut T) {
-    ui.label(egui::RichText::new(title).size(12.0).color(MUTED));
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
-        ui.spacing_mut().button_padding = vec2(10.0, 7.0);
-        for &(label, value) in options {
-            let active = *selected == value;
-            let button = egui::Button::new(egui::RichText::new(label).size(12.5).color(TEXT))
-                .fill(if active { ACCENT_SURFACE } else { CONTROL })
-                .stroke(Stroke::new(1.0, if active { ACCENT_PRIMARY } else { BORDER }))
-                .corner_radius(7);
-            if ui.add(button).clicked() {
-                *selected = value;
-            }
-        }
-    });
+        crate::more::HOVER, selected.then_some(Color32::from_gray(46)))
 }
 
 fn kind_matches(filter: MediaFilter, item: &crate::history::data::HistoryItem) -> bool {
@@ -116,12 +91,12 @@ pub fn render_history_page(
             state.history_ui.clear_confirm_open = false;
         } else if state.history_selected_day.is_some() {
             state.history_selected_day = None;
+        } else if state.history_ui.analytics_open {
+            state.history_ui.analytics_open = false;
         } else if !state.history_search.is_empty() {
             state.history_search.clear();
         }
     }
-
-    // The shell paints the gradient across the entire window before centering this page.
 
     let current_year = Local::now().date_naive().year();
     let selected_year = state.history_ui.selected_year.unwrap_or(current_year);
@@ -144,6 +119,7 @@ pub fn render_history_page(
         session.end_time.hash(&mut revision);
         session.end_pos_secs.to_bits().hash(&mut revision);
         session.start_pos_secs.to_bits().hash(&mut revision);
+        session.completed.hash(&mut revision);
     }
     let revision = revision.finish();
     if state.history_ui.cached_snapshot.is_none()
@@ -170,7 +146,7 @@ pub fn render_history_page(
     let days = activity_days(state.history_ui.range, &snapshot.day_stats, Local::now().date_naive());
     let most_watched = most_watched_in_range(&snapshot.day_groups, days);
 
-    // Counts across ALL items (unique media) for pills
+    // Counts across ALL items (unique media) for tabs
     let mut count_all: HashSet<String> = HashSet::new();
     let mut count_shows: HashSet<String> = HashSet::new();
     let mut count_movies: HashSet<String> = HashSet::new();
@@ -193,49 +169,41 @@ pub fn render_history_page(
         }
     }
 
-    let win_w = available.width();
-    let total_w = win_w;
-    let pad_x = if total_w < 760.0 { 12.0 } else { 24.0 };
+    let total_w = available.width();
+    let pad_x = if total_w < 760.0 { 12.0 } else { 32.0 };
     // Width already excludes the navigation sidebar.
-    let show_rail = total_w >= 1280.0 && available.height() >= 580.0;
+    let show_rail = total_w >= 1080.0 && available.height() >= 580.0;
     let rail_w = if show_rail {
-        (total_w * 0.22).clamp(300.0, 340.0)
+        336.
     } else {
         0.0
     };
-    let rail_gap = if show_rail { 24.0 } else { 0.0 };
+    let rail_gap = if show_rail { 48.0 } else { 0.0 };
     let main_w = (total_w - pad_x * 2.0 - rail_w - rail_gap).max(1.0);
     // Give the scrollbar its own gutter. Keep the header and cards aligned.
     let gutter = if show_rail { rail_gap * 0.5 } else { pad_x };
-    let main_rect = Rect::from_min_size(
-        available.min + vec2(pad_x, 18.0),
-        vec2(main_w + gutter, available.height() - 18.0),
-    );
-    let mut scroll_ui = outer_ui.new_child(egui::UiBuilder::new().max_rect(main_rect).id_salt("hist_main_child"));
-    scroll_ui.shrink_clip_rect(main_rect);
-    crate::ui_helpers::apply_slim_dark_scrollbar_style(scroll_ui.style_mut());
-
-    let scroll_out = scroll_ui.scope(|ui| {
-        ui.set_width(ui.available_width());
+    let header = Rect::from_min_size(available.min + vec2(pad_x, 0.), vec2(main_w, available.height()));
+    let x = header.left();
+    let top_y = header.top() + 18.;
+    let compact = header.width() < 510.;
+    {
+        let ui = &mut *outer_ui;
         let p = ui.painter().clone();
-        let x = ui.cursor().min.x;
-        let avail = main_w;
-        let top_y = ui.cursor().min.y;
-        let compact = avail < 410.0;
+        let avail = header.width();
         p.text(
             pos2(x, top_y + 20.0),
             Align2::LEFT_CENTER,
-            "Watch History",
+            if state.history_ui.analytics_open && !show_rail { "Activity" } else { "Watch history" },
             f(if compact { 21.0 } else { 28.0 }, true),
             TEXT,
         );
-        let sync_label = if state.history_ui.syncing {
+        let sync_label = if state.history_ui.trakt.syncing {
             "Syncing…"
         } else {
-            "Sync History"
+            "Sync"
         };
         let sf = f(13.0, false);
-        let sw = if compact { 34.0 } else { 128.0 };
+        let sw = if compact { 34.0 } else { 100.0 };
         let sh = 36.0f32;
         let menu_w = 40.0f32;
         let menu_gap = 10.0f32;
@@ -246,18 +214,19 @@ pub fn render_history_page(
                 .with(("history_control", sync_rect.min.x.to_bits(), sync_rect.min.y.to_bits())),
             Sense::click(),
         );
+        sresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Sync watch history with Trakt"));
         let sp = ui.painter();
-        sp.rect_filled(sync_rect, r(8.0), if sresp.hovered() { HOVER } else { CONTROL });
-        sp.rect_stroke(sync_rect, r(8.0), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        sp.rect_filled(sync_rect, crate::more::CONTROL_RADIUS, if sresp.hovered() { HOVER } else { CONTROL });
+        sp.rect_stroke(sync_rect, crate::more::CONTROL_RADIUS, Stroke::new(1.0, BORDER), StrokeKind::Inside);
         // refresh icon (16px, 8px icon-to-text gap)
-        let ic = pos2(sync_rect.min.x + 16.0, sync_rect.center().y);
+        let ic = pos2(sync_rect.min.x + if compact { 17. } else { 20. }, sync_rect.center().y);
         crate::icons::paint_asset(sp, Rect::from_center_size(ic, vec2(19., 19.)), "arrows-clockwise", TEXT);
         if !compact {
             sp.text(
-                pos2(sync_rect.min.x + 30.0, sync_rect.center().y),
+                pos2(sync_rect.min.x + 36.0, sync_rect.center().y),
                 Align2::LEFT_CENTER,
                 sync_label,
-                sf,
+                sf.clone(),
                 TEXT,
             );
         }
@@ -265,17 +234,7 @@ pub fn render_history_page(
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         if sresp.clicked() {
-            if trakt_connected && !state.history_ui.syncing {
-                state.history_ui.syncing = true;
-                action = ShellAction::SyncTraktHistory;
-            } else if !trakt_connected {
-                state.history_ui.toast = Some(ToastState {
-                    message: "Connect Trakt in Settings to sync history".to_string(),
-                    action_label: None,
-                    undo_session_id: None,
-                    expires_at: std::time::Instant::now() + std::time::Duration::from_secs(4),
-                });
-            }
+            action = sync_history(state);
         }
         sresp.on_hover_text("Sync watch history with Trakt");
 
@@ -286,9 +245,10 @@ pub fn render_history_page(
                 .with(("history_control", menu_rect.min.x.to_bits(), menu_rect.min.y.to_bits())),
             Sense::click(),
         );
+        mresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More history actions"));
         let mp = ui.painter();
-        mp.rect_filled(menu_rect, r(8.0), if mresp.hovered() { HOVER } else { CONTROL });
-        mp.rect_stroke(menu_rect, r(8.0), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        mp.rect_filled(menu_rect, crate::more::CONTROL_RADIUS, if mresp.hovered() { HOVER } else { CONTROL });
+        mp.rect_stroke(menu_rect, crate::more::CONTROL_RADIUS, Stroke::new(1.0, BORDER), StrokeKind::Inside);
         crate::icons::paint_asset(mp, Rect::from_center_size(menu_rect.center(), vec2(20., 20.)), "dots-three-vertical", TEXT);
         if mresp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -296,9 +256,8 @@ pub fn render_history_page(
         let _ = mresp.clone().on_hover_text("More actions");
         let mut menu_action = ShellAction::None;
         history_menu(&mresp).show(|menu| {
-            menu.set_min_width(200.0);
+            crate::more::begin(menu,224.,114.);
             if menu_item(menu, "folder-open", "Export history…", false) {
-                // handled below via export popover toggle in tools; here open filters area export
                 state.history_ui.export_menu_open = true;
                 menu.close();
             }
@@ -307,7 +266,7 @@ pub fn render_history_page(
                 menu.close();
             }
             if trakt_connected && menu_item(menu, "arrows-clockwise", "Sync with Trakt", false) {
-                menu_action = ShellAction::SyncTraktHistory;
+                menu_action = sync_history(state);
                 menu.close();
             }
         });
@@ -315,44 +274,115 @@ pub fn render_history_page(
             action = menu_action;
         }
 
-        ui.allocate_space(vec2(avail, 53.0));
-        if show_rail {
+        if !show_rail {
+            let open = state.history_ui.analytics_open;
+            let w = if compact { 34. } else { 102. };
+            let rect = Rect::from_min_size(sync_rect.min - vec2(w + 8., 0.), vec2(w, sh));
+            let label = if open { "Show history list" } else { "Activity and history tools" };
+            let resp = ui.interact(rect, ui.scope_id().with("history_activity"), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, label));
+            p.rect_filled(rect, crate::more::CONTROL_RADIUS, if open { ACCENT_SURFACE } else if resp.hovered() { HOVER } else { CONTROL });
+            p.rect_stroke(rect, 8, Stroke::new(1., if open { ACCENT } else { BORDER }), StrokeKind::Inside);
+            let c = rect.left_center() + vec2(17., 0.);
+            for (i, h) in [8., 16., 12.].into_iter().enumerate() {
+                p.rect_filled(Rect::from_min_size(c + vec2(i as f32 * 6. - 8., 8. - h), vec2(4., h)), 1, TEXT);
+            }
+            if !compact {
+                p.text(c + vec2(16., 0.), Align2::LEFT_CENTER, if open { "History" } else { "Activity" }, sf, TEXT);
+            }
+            if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(label).clicked() {
+                state.history_ui.analytics_open = !open;
+            }
+        }
+    }
+    let panel_top = top_y + 53.;
+    let inline = !show_rail && state.history_ui.analytics_open;
+    let main_rect = Rect::from_min_max(pos2(x, panel_top), pos2(x + main_w + gutter, available.bottom()));
+    let mut scroll_ui = outer_ui.new_child(egui::UiBuilder::new().max_rect(main_rect).id_salt("hist_main_child"));
+    scroll_ui.shrink_clip_rect(main_rect);
+    crate::ui_helpers::apply_slim_dark_scrollbar_style(scroll_ui.style_mut());
+
+    let draw_activity = |ui: &mut Ui, rail_w: f32, state: &mut ShellState, textures: &mut LruTextureCache, action: &mut ShellAction| {
+        let total_rail_h = activity_height(days)
+            + chart_height()
+            + 10.0
+            + most_height(most_watched.len())
+            + 10.0
+            + tools_height(trakt_connected)
+            + 10.0;
+                ui.set_width(rail_w);
+                let (inner, _) = ui.allocate_exact_size(vec2(rail_w, total_rail_h), Sense::hover());
+                let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt("hist_panel_child"));
+                let out = render_analytics_panel(
+                    &mut panel_ui,
+                    textures,
+                    inner,
+                    &snapshot.day_stats,
+                    &most_watched,
+                    state.history_ui.range,
+                    state.history_selected_day,
+                    trakt_connected,
+                    1.0,
+                );
+                match out {
+                    RailOutcome::ToggleDay(d) => {
+                        if state.history_selected_day == Some(d) {
+                            state.history_selected_day = None;
+                        } else {
+                            state.history_selected_day = Some(d);
+                        }
+                        state.history_ui.analytics_open = false;
+                        if state.history_selected_day.is_some() {
+                            state.history_ui.filters_open = true;
+                        }
+                    }
+                    RailOutcome::SelectRange(rg) => {
+                        state.history_ui.range = rg;
+                    }
+                    RailOutcome::ExportHistory => {
+                        state.history_ui.export_menu_open = true;
+                    }
+                    RailOutcome::ClearHistory => {
+                        state.history_ui.clear_confirm_open = true;
+                    }
+                    RailOutcome::SyncHistory => {
+                        *action = sync_history(state);
+                    }
+                    RailOutcome::OpenMostWatched(fp) => {
+                        state.selected_media_info = Some(fp);
+                    }
+                    RailOutcome::None => {}
+                }
+    };
+
+    if !inline {
+        let ui = &mut scroll_ui;
+        let p = ui.painter().clone();
+        let avail = main_w;
+        if avail >= 600. && available.height() >= 530. {
             let stats = &snapshot.stats;
             let summary = [
                 ("Items watched", stats.unique_items.to_string()),
                 ("Watch time", format_duration_short(stats.total_watch_secs)),
                 ("Active days this year", stats.active_days_year.to_string()),
-                ("Streak in days", stats.streak_days.to_string()),
+                ("Day streak", stats.streak_days.to_string()),
             ];
             let strip = Rect::from_min_size(ui.cursor().min, vec2(avail, 76.0));
-            let palette = [
-                ("film-strip", Color32::from_rgb(255, 111, 129)),
-                ("clock-counter-clockwise", Color32::from_rgb(181, 150, 255)),
-                ("check", Color32::from_rgb(103, 217, 196)),
-                ("flag", Color32::from_rgb(255, 183, 102)),
-            ];
             for (i, (label, value)) in summary.iter().enumerate() {
                 let left = x + (avail + 8.) * i as f32 / 4.;
-                let tile = Rect::from_min_size(pos2(left, strip.top()), vec2((avail - 24.) / 4., strip.height()));
-                let (icon, color) = palette[i];
-                let shade = |weight| super::row::lerp_color(CARD, color, weight);
-                super::row::paint_rounded_h_gradient(&p, tile, r(10.), shade(0.13), shade(0.025));
-                p.rect_stroke(tile, r(10.), Stroke::new(1., shade(0.22)), StrokeKind::Inside);
-                let center = pos2(tile.right() - 25., tile.center().y);
-                p.circle_filled(center, 16., shade(0.15));
-                crate::icons::paint_asset(&p, Rect::from_center_size(center, vec2(19., 19.)), icon, color);
+                let color = TEXT;
                 p.text(
-                    pos2(left + 18.0, strip.top() + 22.0),
+                    pos2(left, strip.top() + 22.0),
                     Align2::LEFT_CENTER,
                     label,
                     f(12.0, false),
                     Color32::from_gray(195),
                 );
                 p.text(
-                    pos2(left + 18.0, strip.top() + 49.0),
+                    pos2(left, strip.top() + 49.0),
                     Align2::LEFT_CENTER,
                     value,
-                    f(21.0, true),
+                    f(26.0, true),
                     color,
                 );
             }
@@ -361,49 +391,50 @@ pub fn render_history_page(
 
         // ---- Toolbar ----
         let toolbar_y = ui.cursor().min.y;
-        let pills: [(MediaFilter, String); 4] = [
+        let tabs: [(MediaFilter, String); 4] = [
             (MediaFilter::All, format!("All ({})", count_all.len())),
             (MediaFilter::Shows, format!("Shows ({})", count_shows.len())),
             (MediaFilter::Movies, format!("Movies ({})", count_movies.len())),
             (MediaFilter::Videos, format!("Videos ({})", count_videos.len())),
         ];
-        let pill_f = f(if avail < 300.0 { 11.5 } else { 13.0 }, true);
+        let tab_font = f(if avail < 300.0 { 11.5 } else { 13.0 }, true);
         let mut px = x;
-        let pill_h = 32.0;
+        let tab_height = 36.0;
         let ctrl_h = 36.0;
-        let tab_width = pills.iter().map(|(_, label)| text_w(ui, label, &pill_f) + 20.).sum::<f32>();
+        let tab_width = tabs.iter().map(|(_, label)| text_w(ui, label, &tab_font) + 20.).sum::<f32>();
         let counts = tab_width <= avail;
         let stretch = avail < tab_width + 460.;
         let extra = if stretch && counts { (avail - tab_width) / 4. } else { 0. };
-        for (kind, full) in &pills {
+        for (kind, full) in &tabs {
             let label = if counts {
                 full.as_str()
             } else {
                 full.split_whitespace().next().unwrap_or_default()
             };
             let w = if counts {
-                text_w(ui, label, &pill_f) + 20.0 + extra
+                text_w(ui, label, &tab_font) + 20.0 + extra
             } else {
                 avail / 4.0
             };
             let active = state.history_ui.media_filter == *kind;
-            let pr = Rect::from_min_size(pos2(px, toolbar_y + (ctrl_h - pill_h) * 0.5), vec2(w, pill_h));
+            let pr = Rect::from_min_size(pos2(px, toolbar_y + (ctrl_h - tab_height) * 0.5), vec2(w, tab_height));
             let resp = ui.interact(
                 pr,
                 ui.scope_id()
                     .with(("history_control", pr.min.x.to_bits(), pr.min.y.to_bits())),
                 Sense::click(),
             );
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, label));
             let p3 = ui.painter();
             if active || resp.hovered() {
-                p3.rect_filled(pr.shrink2(vec2(2., 0.)), r(8.), if active { ACCENT_SURFACE } else { HOVER });
+                p3.rect_filled(pr.shrink2(vec2(2., 0.)), crate::more::CONTROL_RADIUS, if active { TEXT } else { HOVER });
             }
             p3.text(
                 pr.center(),
                 Align2::CENTER_CENTER,
                 label,
-                pill_f.clone(),
-                if active { Color32::from_rgb(255, 135, 148) } else if resp.hovered() { TEXT } else { MUTED },
+                tab_font.clone(),
+                if active { BG } else if resp.hovered() { TEXT } else { MUTED },
             );
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -425,7 +456,7 @@ pub fn render_history_page(
         let sort_text = state.history_ui.sort.label().to_string();
         let sort_f = f(13.0, false);
         let filt_w = if active_count > 0 { 104. } else { 86. };
-        let sort_w = (text_w(ui, &sort_text, &sort_f) + 60.0).clamp(118.0, 190.0);
+        let sort_w = (text_w(ui, &sort_text, &sort_f) + 44.0).clamp(104.0, 170.0);
         let gap8 = 8.0;
         let fixed_controls = filt_w + gap8 + sort_w + gap8;
         let remaining = avail - (px - x) - 12.0;
@@ -439,7 +470,7 @@ pub fn render_history_page(
             (remaining - fixed_controls).min(260.0)
         };
         let toolbar_y = toolbar_y + if wrapped { 42.0 } else { 0.0 };
-        let sort_w = if separate_search { (avail - filt_w - gap8).max(1.) } else { sort_w };
+        let sort_w = if separate_search { sort_w.min((avail - filt_w - gap8).max(1.)) } else { sort_w };
         let mut rx = if wrapped {
             x
         } else {
@@ -453,11 +484,14 @@ pub fn render_history_page(
                 .with(("history_control", filt_rect.min.x.to_bits(), filt_rect.min.y.to_bits())),
             Sense::click(),
         );
+        fres.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &filter_label));
         let fp = ui.painter();
         let filt_active = state.history_ui.filters_open
             || state.history_ui.status_filter != StatusFilter::Any
             || state.history_ui.min_duration_secs > 0
             || state.history_selected_day.is_some();
+        fp.rect(filt_rect, crate::more::CONTROL_RADIUS, if fres.hovered() { HOVER } else { CONTROL },
+            Stroke::new(1., BORDER), StrokeKind::Inside);
         let filter_color = if filt_active || fres.hovered() { ACCENT_PRIMARY } else { TEXT };
         // funnel icon (18px)
         let fc = pos2(filt_rect.min.x + 17.0, filt_rect.center().y);
@@ -485,41 +519,9 @@ pub fn render_history_page(
                 .with(("history_control", sort_rect.min.x.to_bits(), sort_rect.min.y.to_bits())),
             Sense::click(),
         );
-        let sop = ui.painter();
-        sop.rect_filled(sort_rect, r(8.0), if sores.hovered() { HOVER } else { CONTROL });
-        sop.rect_stroke(sort_rect, r(8.0), Stroke::new(1.0, BORDER), StrokeKind::Inside);
-        // sort icon: up/down arrows (reference "⇕")
-        let sic = pos2(sort_rect.min.x + 16.0, sort_rect.center().y);
-        crate::icons::paint_asset(sop, Rect::from_center_size(sic, vec2(19., 19.)), "caret-up-down", TEXT);
-        sop.text(
-            pos2(sort_rect.min.x + 28.0, sort_rect.center().y),
-            Align2::LEFT_CENTER,
-            crate::ui_helpers::truncate_text_exact(sop, &sort_text, sort_f.clone(), (sort_w - 53.).max(1.)),
-            sort_f,
-            TEXT,
-        );
-        // trailing chevron
-        let chc = pos2(sort_rect.max.x - 14.0, sort_rect.center().y);
-        crate::icons::paint_asset(sop, Rect::from_center_size(chc, vec2(18.,18.)), "caret-down", MUTED);
-        if sores.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-        let mut chosen_sort: Option<SortKind> = None;
-        history_menu(&sores).show(|menu| {
-            menu.set_min_width(190.0);
-            for opt in [
-                SortKind::Newest,
-                SortKind::Oldest,
-                SortKind::Title,
-                SortKind::Duration,
-                SortKind::Progress,
-            ] {
-                if menu_item(menu, "caret-up-down", opt.label(), opt == state.history_ui.sort) {
-                    chosen_sort = Some(opt);
-                    menu.close();
-                }
-            }
-        });
+        let sorts = [SortKind::Newest, SortKind::Oldest, SortKind::Title, SortKind::Duration, SortKind::Progress]
+            .map(|opt| (opt.label(), opt));
+        let chosen_sort = crate::more::select(ui, &sores, state.history_ui.sort, &sorts);
         if let Some(s) = chosen_sort {
             state.history_ui.sort = s;
         }
@@ -533,8 +535,8 @@ pub fn render_history_page(
         };
         let search_rect = Rect::from_min_size(pos2(rx, toolbar_y), vec2(search_w, ctrl_h));
         let sp_search = ui.painter();
-        sp_search.rect_filled(search_rect, r(8.0), CONTROL);
-        sp_search.rect_stroke(search_rect, r(8.0), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+        sp_search.rect_filled(search_rect, crate::more::CONTROL_RADIUS, CONTROL);
+        sp_search.rect_stroke(search_rect, crate::more::CONTROL_RADIUS, Stroke::new(1.0, BORDER), StrokeKind::Inside);
         let gc = pos2(search_rect.min.x + 17.0, search_rect.center().y);
         sp_search.circle_stroke(gc - vec2(1.0, 1.0), 5.0, Stroke::new(1.5, MUTED));
         sp_search.line_segment([gc + vec2(2.5, 2.5), gc + vec2(6.0, 6.0)], Stroke::new(1.5, MUTED));
@@ -569,57 +571,25 @@ pub fn render_history_page(
                     ];
                     let dur_opts: [(&str, u32); 5] =
                         [("Any", 0), ("5m+", 300), ("15m+", 900), ("30m+", 1800), ("1h+", 3600)];
-                    egui::Frame::new()
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0, BORDER))
-                        .corner_radius(10)
-                        .inner_margin(14)
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
+                    crate::more::frame().corner_radius(6).inner_margin(10).show(ui, |ui| {
+                            ui.set_width(ui.available_width().min(342.));
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("Filters").strong().color(TEXT));
                                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.button("Done").clicked() {
+                                    if ui.add(egui::Button::new("Done").corner_radius(crate::more::CONTROL_RADIUS).min_size(vec2(72.,36.)).fill(CONTROL)).clicked() {
                                         state.history_ui.filters_open = false;
                                     }
-                                    if ui.add_enabled(active_count > 0, egui::Button::new("Reset")).clicked() {
+                                    if ui.add_enabled(active_count > 0, egui::Button::new("Reset").corner_radius(crate::more::CONTROL_RADIUS).min_size(vec2(68.,36.)).frame(false)).clicked() {
                                         state.history_ui.status_filter = StatusFilter::Any;
                                         state.history_ui.min_duration_secs = 0;
                                         state.history_selected_day = None;
                                     }
                                 });
                             });
-                            ui.add_space(10.0);
-                            if ui.available_width() >= 660.0 {
-                                ui.columns(2, |cols| {
-                                    filter_choices(
-                                        &mut cols[0],
-                                        "Playback status",
-                                        &status_opts,
-                                        &mut state.history_ui.status_filter,
-                                    );
-                                    filter_choices(
-                                        &mut cols[1],
-                                        "Minimum watch time",
-                                        &dur_opts,
-                                        &mut state.history_ui.min_duration_secs,
-                                    );
-                                });
-                            } else {
-                                filter_choices(
-                                    ui,
-                                    "Playback status",
-                                    &status_opts,
-                                    &mut state.history_ui.status_filter,
-                                );
-                                ui.add_space(10.0);
-                                filter_choices(
-                                    ui,
-                                    "Minimum watch time",
-                                    &dur_opts,
-                                    &mut state.history_ui.min_duration_secs,
-                                );
-                            }
+                            state.history_ui.status_filter = crate::more::select_row(ui, "Playback status",
+                                state.history_ui.status_filter, &status_opts, 146.);
+                            state.history_ui.min_duration_secs = crate::more::select_row(ui, "Minimum watch time",
+                                state.history_ui.min_duration_secs, &dur_opts, 146.);
                             if let Some(day) = state.history_selected_day {
                                 ui.add_space(8.0);
                                 if ui.button(format!("{}   ×", day.format("%d %b %Y"))).clicked() {
@@ -729,7 +699,7 @@ pub fn render_history_page(
                             Sense::click(),
                         );
                         let bp = ui.painter();
-                        bp.rect_filled(br, r(8.0), ACCENT);
+                        bp.rect_filled(br, crate::more::CONTROL_RADIUS, ACCENT);
                         bp.text(br.center(), Align2::CENTER_CENTER, bl, f(12.5, true), Color32::WHITE);
                         if bres.clicked() {
                             state.history_ui.media_filter = MediaFilter::All;
@@ -749,22 +719,11 @@ pub fn render_history_page(
                             count: usize,
                             total_secs: u32,
                         },
-                        Row {
-                            item: &'a crate::history::data::HistoryItem,
-                            key: String,
-                            height: f32,
-                        },
-                        Panel {
-                            item: &'a crate::history::data::HistoryItem,
-                            key: String,
-                        },
+                        Row(&'a crate::history::data::HistoryItem),
                     }
                     let hdr_h = 34.0f32;
                     let row_h = measure_row_height_for_width(avail, 1.0);
 
-                    let painter = ui.painter().clone();
-                    let panel_h = |item: &crate::history::data::HistoryItem| detail_height(&painter, avail, item);
-                    let group_gap = 6.0f32;
                     let tail = 30.0f32;
 
                     let mut flat: Vec<Flat> = Vec::new();
@@ -782,57 +741,26 @@ pub fn render_history_page(
                             total_secs: tot,
                         });
                         total_h += hdr_h;
-                        if !state.history_ui.collapsed_days.contains(&g.date) {
-                            for it in matched.iter() {
-                                let key = format!("{}|{}", it.fingerprint, it.day);
-                                let is_exp = state.history_ui.expanded.contains(&key);
-                                let rh = row_h;
-                                flat.push(Flat::Row {
-                                    item: it,
-                                    key: key.clone(),
-                                    height: rh,
-                                });
-                                // Expanded header touches its panel (unified container).
-                                total_h += rh + if is_exp { PANEL_GAP } else { ROW_GAP };
-                                if is_exp {
-                                    flat.push(Flat::Panel { item: it, key });
-                                    total_h += panel_h(it) + ROW_GAP;
-                                }
-                            }
+                        for it in matched.iter() {
+                            flat.push(Flat::Row(it));
+                            total_h += row_h + ROW_GAP;
                         }
-                        total_h += group_gap;
                     }
                     total_h += tail;
 
-                    let list_top = ui.cursor().min.y;
                     let (_, list_rect) = ui.allocate_space(vec2(avail, total_h));
                     let clip = ui.clip_rect();
                     let vis_top = clip.min.y;
                     let vis_bottom = clip.max.y;
                     let mut yy = list_rect.min.y;
-                    let _ = list_top;
-
-                    // sticky header candidate
-                    let mut sticky: Option<(Rect, &DayGroup, usize, u32)> = None;
-                    let mut first_visible_header_top: Option<f32> = None;
 
                     for (idx, entry) in flat.iter().enumerate() {
-                        // Expanded header->panel gap is PANEL_GAP; every other row
-                        // step is ROW_GAP (pre-gap applied via yy offset below).
                         let h = match entry {
                             Flat::Header { .. } => hdr_h,
-                            Flat::Row { height, key, .. } => {
-                                *height
-                                    + if state.history_ui.expanded.contains(key) {
-                                        PANEL_GAP
-                                    } else {
-                                        ROW_GAP
-                                    }
-                            }
-                            Flat::Panel { item, .. } => panel_h(item) + ROW_GAP,
+                            Flat::Row(_) => row_h + ROW_GAP,
                         };
                         let rrect = Rect::from_min_size(pos2(list_rect.min.x, yy), vec2(avail, h));
-                        let visible = yy + h >= vis_top - 40.0 && yy <= vis_bottom + 40.0;
+                        let visible = yy + h >= vis_top && yy <= vis_bottom;
                         if visible {
                             let mut item_ui =
                                 ui.new_child(egui::UiBuilder::new().max_rect(rrect).id_salt(("hist_flat", idx)));
@@ -842,189 +770,39 @@ pub fn render_history_page(
                                     count,
                                     total_secs,
                                 } => {
-                                    if first_visible_header_top.is_none() {
-                                        first_visible_header_top = Some(yy);
-                                    }
                                     render_day_header(
                                         &mut item_ui,
                                         rrect,
                                         group,
                                         *count,
                                         *total_secs,
-                                        state.history_ui.collapsed_days.contains(&group.date),
-                                        1.0,
                                     );
-                                    // click toggles collapse: use transparent overlay
-                                    let resp = item_ui.allocate_rect(rrect, Sense::click());
-                                    if resp.clicked() {
-                                        if state.history_ui.collapsed_days.contains(&group.date) {
-                                            state.history_ui.collapsed_days.remove(&group.date);
-                                        } else {
-                                            state.history_ui.collapsed_days.insert(group.date);
-                                        }
-                                    }
-                                    if resp.hovered() {
-                                        item_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
                                 }
-                                Flat::Row { item, key, height } => {
-                                    let inner_rect = Rect::from_min_size(rrect.min, vec2(avail, *height));
-                                    let is_exp = state.history_ui.expanded.contains(key);
-                                    let is_fav = state.favourites.contains(&item.fingerprint);
-                                    let has_bm = state.history_ui.bookmarks.contains(&item.fingerprint);
-                                    let out = render_history_row(
-                                        state,
-                                        &mut item_ui,
-                                        textures,
-                                        inner_rect,
-                                        item,
-                                        trakt_connected,
-                                        true,
-                                        true,
-                                        is_fav,
-                                        has_bm,
-                                        is_exp,
-                                        1.0,
-                                    );
-                                    let was_expand = matches!(out, RowOutcome::ToggleExpand);
+                                Flat::Row(item) => {
+                                    let inner_rect = Rect::from_min_size(rrect.min, vec2(avail, row_h));
+                                    let out = render_history_row(state, &mut item_ui, textures, inner_rect, item, trakt_connected, 1.);
                                     handle_row_outcome(out, item, state, &mut action, trakt_connected);
-                                    if was_expand {
-                                        if is_exp {
-                                            state.history_ui.expanded.remove(key);
-                                        } else {
-                                            state.history_ui.expanded.insert(key.clone());
-                                        }
-                                    }
                                 }
-                                Flat::Panel { item, key } => {
-                                    let _ = key;
-                                    let inner_rect = Rect::from_min_size(rrect.min, vec2(avail, panel_h(item)));
-                                    let is_fav = state.favourites.contains(&item.fingerprint);
-                                    let has_bm = state.history_ui.bookmarks.contains(&item.fingerprint);
-                                    let out = render_expanded_panel(
-                                        &mut item_ui,
-                                        textures,
-                                        inner_rect,
-                                        item,
-                                        is_fav,
-                                        has_bm,
-                                        trakt_connected,
-                                        state.history_ui.trakt.pending.contains(&item.fingerprint),
-                                        1.0,
-                                    );
-                                    let was_expand = matches!(out, RowOutcome::ToggleExpand);
-                                    handle_row_outcome(out, item, state, &mut action, trakt_connected);
-                                    let _ = was_expand;
-                                }
-                            }
-                        } else if let Flat::Header {
-                            group,
-                            count,
-                            total_secs,
-                        } = entry
-                        {
-                            if yy + h < vis_top {
-                                sticky = Some((rrect, group, *count, *total_secs));
                             }
                         }
                         yy += h;
                     }
-
-                    if let Some((_, sgroup, scount, stot)) = sticky {
-                        // Only stick if the next visible header hasn't scrolled into place
-                        let stick_top = vis_top.max(list_rect.min.y);
-                        let show_sticky = first_visible_header_top.map(|t| t > stick_top + hdr_h).unwrap_or(true);
-                        if show_sticky {
-                            let srect = Rect::from_min_size(pos2(list_rect.min.x, stick_top), vec2(avail, hdr_h));
-                            let sp2 = ui.painter();
-                            sp2.rect_filled(srect, r(8.0), BG);
-                            render_day_header(
-                                ui,
-                                srect,
-                                sgroup,
-                                scount,
-                                stot,
-                                state.history_ui.collapsed_days.contains(&sgroup.date),
-                                1.0,
-                            );
-                            let resp = ui.allocate_rect(srect, Sense::click());
-                            if resp.clicked() {
-                                if state.history_ui.collapsed_days.contains(&sgroup.date) {
-                                    state.history_ui.collapsed_days.remove(&sgroup.date);
-                                } else {
-                                    state.history_ui.collapsed_days.insert(sgroup.date);
-                                }
-                            }
-                        }
-                    }
+                }
+                if !show_rail {
+                    draw_activity(ui, main_w, state, textures, &mut action);
                 }
             });
-    });
-    let _ = scroll_out;
+    }
 
-    // ---- Right rail ----
-    if rail_w > 0.0 {
-        let rail_x = pad_x + main_w + rail_gap;
-        let rail_rect = Rect::from_min_size(
-            pos2(available.min.x + rail_x, available.min.y + 20.0),
-            vec2(rail_w + pad_x, available.height() - 20.0),
-        );
+    if show_rail || inline {
+        let rail_w = if inline { main_w } else { rail_w };
+        let origin = if inline { pos2(x, panel_top) } else { pos2(header.right() + rail_gap, available.top() + 20.) };
+        let rail_rect = Rect::from_min_max(origin, available.max);
         let mut rail_ui = outer_ui.new_child(egui::UiBuilder::new().max_rect(rail_rect).id_salt("hist_rail_child"));
         rail_ui.shrink_clip_rect(rail_rect);
         crate::ui_helpers::apply_slim_dark_scrollbar_style(rail_ui.style_mut());
-        let total_rail_h = activity_height(days)
-            + chart_height()
-            + 10.0
-            + most_height(most_watched.len())
-            + 10.0
-            + tools_height(trakt_connected)
-            + 10.0;
         crate::ui_helpers::slim_vscroll(&mut rail_ui, "hist_rail_scroll", |ui| {
-                ui.set_width(rail_w);
-                let (inner, _) = ui.allocate_exact_size(vec2(rail_w, total_rail_h), Sense::hover());
-                let mut panel_ui = ui.new_child(egui::UiBuilder::new().max_rect(inner).id_salt("hist_panel_child"));
-                let out = render_analytics_panel(
-                    &mut panel_ui,
-                    textures,
-                    inner,
-                    &snapshot.day_stats,
-                    &most_watched,
-                    state.history_ui.range,
-                    state.history_selected_day,
-                    trakt_connected,
-                    1.0,
-                );
-                match out {
-                    RailOutcome::ToggleDay(d) => {
-                        if state.history_selected_day == Some(d) {
-                            state.history_selected_day = None;
-                        } else {
-                            state.history_selected_day = Some(d);
-                        }
-                        if state.history_selected_day.is_some() {
-                            state.history_ui.filters_open = true;
-                        }
-                    }
-                    RailOutcome::SelectRange(rg) => {
-                        state.history_ui.range = rg;
-                    }
-                    RailOutcome::ExportHistory => {
-                        state.history_ui.export_menu_open = true;
-                    }
-                    RailOutcome::ClearHistory => {
-                        state.history_ui.clear_confirm_open = true;
-                    }
-                    RailOutcome::SyncHistory => {
-                        if trakt_connected && !state.history_ui.syncing {
-                            state.history_ui.syncing = true;
-                            action = ShellAction::SyncTraktHistory;
-                        }
-                    }
-                    RailOutcome::OpenMostWatched(fp) => {
-                        state.selected_media_info = Some(fp);
-                    }
-                    RailOutcome::None => {}
-                }
+            draw_activity(ui, rail_w, state, textures, &mut action);
             });
     }
 
@@ -1056,6 +834,25 @@ pub fn render_history_page(
     action
 }
 
+fn connect_trakt_hint(state: &mut ShellState) {
+    state.history_ui.toast = Some(ToastState {
+        message: "Connect Trakt in Settings to sync history".to_owned(),
+        action_label: None,
+        undo_session_id: None,
+        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(4),
+    });
+}
+
+fn sync_history(state: &mut ShellState) -> ShellAction {
+    if state.settings.trakt_access_token.is_empty() {
+        connect_trakt_hint(state);
+    } else if !state.history_ui.trakt.syncing {
+        state.history_ui.trakt.syncing = true;
+        return ShellAction::SyncTraktHistory;
+    }
+    ShellAction::None
+}
+
 fn handle_row_outcome(
     out: RowOutcome,
     item: &crate::history::data::HistoryItem,
@@ -1064,7 +861,7 @@ fn handle_row_outcome(
     trakt_connected: bool,
 ) {
     match out {
-        RowOutcome::None | RowOutcome::ToggleExpand => {}
+        RowOutcome::None => {}
         RowOutcome::Resume { path, start_secs } => {
             *action = ShellAction::PlayMediaFromMiniBar {
                 path,
@@ -1099,8 +896,6 @@ fn handle_row_outcome(
             state.selected_media_info = Some(fp);
         }
         RowOutcome::ToggleBookmark(fp) => {
-            // handled after scroll via pending channel (needs ctx); stash title in toast-less action:
-            // directly flip local set and emit Save/Delete here — title/pos from item.
             if state.history_ui.bookmarks.contains(&fp) {
                 state.history_ui.bookmarks.remove(&fp);
                 *action = ShellAction::DeleteBookmark(fp);
@@ -1116,6 +911,8 @@ fn handle_row_outcome(
         RowOutcome::MarkTrakt(payload) => {
             if trakt_connected {
                 *action = state.history_ui.request_watch(payload, item.trakt_watched);
+            } else {
+                connect_trakt_hint(state);
             }
         }
     }
@@ -1127,36 +924,19 @@ fn render_day_header(
     group: &DayGroup,
     filtered_videos: usize,
     total_secs: u32,
-    collapsed: bool,
-    scale: f32,
 ) {
-    let _ = scale;
     let today = Local::now().date_naive();
     let yesterday = today - chrono::Duration::days(1);
     let (prefix, pcol) = if group.date == today {
-        ("Today  ", ACCENT_PRIMARY)
+        ("Today, ", TEXT)
     } else if group.date == yesterday {
-        ("Yesterday  ", ACCENT_PRIMARY)
+        ("Yesterday, ", TEXT)
     } else {
         ("", TEXT)
     };
     let p = ui.painter();
     let cy = rect.center().y;
     let mut x = rect.min.x + 2.0;
-    // calendar icon
-    let ic = pos2(x + 8.0, cy);
-    let ist = Stroke::new(1.6, ACCENT_PRIMARY);
-    let irect = Rect::from_center_size(ic, vec2(14.0, 13.0));
-    p.rect_stroke(irect, r(2.0), ist, StrokeKind::Inside);
-    p.line_segment(
-        [
-            pos2(irect.min.x, irect.min.y + 4.0),
-            pos2(irect.max.x, irect.min.y + 4.0),
-        ],
-        ist,
-    );
-    x += 22.0;
-    // Reference: 15px semibold, red calendar icon + relative label, white date.
     if !prefix.is_empty() {
         let w = text_w(ui, prefix, &f(15.0, true));
         p.text(pos2(x, cy), Align2::LEFT_CENTER, prefix, f(15.0, true), pcol);
@@ -1168,21 +948,15 @@ fn render_day_header(
     // right meta
     let item_word = if filtered_videos == 1 { "item" } else { "items" };
     let right = format!("{filtered_videos} {item_word} · {}", format_duration_short(total_secs));
-    if rect.right() - x > text_w(ui, &right, &f(12.0, false)) + 22.0 {
+    if rect.right() - x > text_w(ui, &right, &f(12.0, false)) + 2.0 {
         p.text(
-            pos2(rect.max.x - 22.0, cy),
+            pos2(rect.max.x - 2.0, cy),
             Align2::RIGHT_CENTER,
             &right,
             f(12.0, false),
             MUTED,
         );
     }
-    // chevron
-    let cc = pos2(rect.max.x - 10., cy);
-    crate::icons::paint_asset(p, Rect::from_center_size(cc, vec2(20.,20.)),
-        if collapsed { "caret-down" } else { "caret-up" }, MUTED);
-    let _ = x;
-    let _ = HOVER;
 }
 
 fn render_export_popover(ui: &mut Ui, state: &mut ShellState, bounds: Rect, scale: f32) -> Option<ShellAction> {
@@ -1220,7 +994,7 @@ fn render_export_popover(ui: &mut Ui, state: &mut ShellState, bounds: Rect, scal
                 let br = Rect::from_min_size(pos2(rect.min.x + 12.0, yy), vec2(w - 24.0, 32.0));
                 let resp = ui.allocate_rect(br, Sense::click());
                 if resp.hovered() {
-                    p.rect_filled(br, r(8.0), HOVER);
+                    p.rect_filled(br, crate::more::CONTROL_RADIUS, HOVER);
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
                 p.text(
@@ -1237,7 +1011,7 @@ fn render_export_popover(ui: &mut Ui, state: &mut ShellState, bounds: Rect, scal
                 yy += 36.0;
             }
         });
-    if ui.input(|i| i.pointer.any_pressed()) && !ui.rect_contains_pointer(pop_rect) {
+    if ui.input(|i| i.pointer.any_pressed()) && !ui.input(|i| i.pointer.interact_pos().is_some_and(|pos| pop_rect.contains(pos))) {
         state.history_ui.export_menu_open = false;
     }
     out
@@ -1289,15 +1063,15 @@ fn render_clear_confirm_popover_anchor(
             let confirm = Rect::from_min_size(pos2(rect.max.x - 106.0, by), vec2(92.0, 30.0));
             let cres = ui.allocate_rect(cancel, Sense::click());
             let cp = ui.painter();
-            cp.rect_filled(cancel, r(8.0), CARD);
-            cp.rect_stroke(cancel, r(8.0), Stroke::new(1.0, BORDER), StrokeKind::Inside);
+            cp.rect_filled(cancel, crate::more::CONTROL_RADIUS, CARD);
+            cp.rect_stroke(cancel, crate::more::CONTROL_RADIUS, Stroke::new(1.0, BORDER), StrokeKind::Inside);
             cp.text(cancel.center(), Align2::CENTER_CENTER, "Cancel", f(12.5, false), TEXT);
             if cres.clicked() {
                 state.history_ui.clear_confirm_open = false;
             }
             let dres = ui.allocate_rect(confirm, Sense::click());
             let dp = ui.painter();
-            dp.rect_filled(confirm, r(8.0), ACCENT);
+            dp.rect_filled(confirm, crate::more::CONTROL_RADIUS, ACCENT);
             dp.text(
                 confirm.center(),
                 Align2::CENTER_CENTER,
@@ -1314,7 +1088,7 @@ fn render_clear_confirm_popover_anchor(
                 out = Some(ShellAction::ClearHistory { reset_positions: false });
             }
         });
-    if ui.input(|i| i.pointer.any_pressed()) && !ui.rect_contains_pointer(pop_rect) && !ui.rect_contains_pointer(anchor)
+    if ui.input(|i| i.pointer.any_pressed()) && !ui.input(|i| i.pointer.interact_pos().is_some_and(|pos| pop_rect.contains(pos))) && !ui.rect_contains_pointer(anchor)
     {
         state.history_ui.clear_confirm_open = false;
     }
@@ -1334,50 +1108,13 @@ impl BookmarkRequest {
     pub const EXPORT_TXT: u8 = 2;
 }
 
-pub(crate) fn paint_background(outer_ui: &Ui, available: Rect) {
-    outer_ui.painter().rect_filled(available, CornerRadius::ZERO, BG);
-    {
-        // Cinematic ambient: deep burgundy near the top fading into BG.
-        // Cheap vertical strip mesh (no blur), clipped to the page rect.
-        let painter = outer_ui.painter();
-        let mut mesh = egui::epaint::Mesh::default();
-        let top = Color32::from_rgba_unmultiplied(0x2A, 0x0E, 0x14, 110);
-        let zero = Color32::from_rgba_unmultiplied(0xA5, 0x1C, 0x30, 0);
-        let h = (available.height() * 0.38).max(120.0);
-        let y1 = available.min.y + h * 0.45;
-        let y2 = available.min.y + h;
-        for (y, c) in [
-            (available.min.y, top),
-            (y1, Color32::from_rgba_unmultiplied(0x2A, 0x0E, 0x14, 40)),
-            (y2, zero),
-        ] {
-            let base = mesh.vertices.len() as u32;
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(available.min.x, y),
-                uv: egui::epaint::WHITE_UV,
-                color: c,
-            });
-            mesh.vertices.push(egui::epaint::Vertex {
-                pos: pos2(available.max.x, y),
-                uv: egui::epaint::WHITE_UV,
-                color: c,
-            });
-            if base >= 2 {
-                mesh.indices
-                    .extend_from_slice(&[base - 2, base - 1, base + 1, base - 2, base + 1, base]);
-            }
-        }
-        painter.add(egui::Shape::mesh(mesh));
-    }
-}
-
 #[cfg(test)]
 mod layout_tests {
     use super::*;
 
     #[test]
-    fn compact_history_keeps_filters_inside_content_without_analytics() {
-        for width in [320.0, 420.0, 580.0, 760.0, 1010.0, 1240.0] {
+    fn history_keeps_filters_inside_content_and_summary_on_desktop() {
+        for width in [320.0, 420.0, 580.0, 760.0, 1010.0, 1240.0, 1280.0] {
             let ctx = egui::Context::default();
             let mut state = ShellState::new();
             state.history_ui.filters_open = true;
@@ -1398,7 +1135,7 @@ mod layout_tests {
             for shape in output.shapes {
                 if let egui::Shape::Text(text) = shape.shape {
                     let label = text.galley.job.text.as_str();
-                    assert!(!matches!(label, "Activity" | "Analytics" | "Items watched"));
+
                     assert!(
                         text.pos.x >= bounds.left() && text.pos.x + text.galley.size().x <= bounds.right() + 1.0,
                         "{label} outside {width}"
@@ -1406,7 +1143,8 @@ mod layout_tests {
                     labels.push(label.to_owned());
                 }
             }
-            for required in ["Watch History", "In progress", "1h+", "Done"] {
+            assert_eq!(labels.iter().any(|l| l == "Items watched"), width >= 624.);
+            for required in ["Watch history", "Playback status", "Minimum watch time", "Any status", "Any", "Done"] {
                 assert!(labels.iter().any(|l| l == required), "{required} missing at {width}");
             }
         }
@@ -1444,6 +1182,112 @@ mod layout_tests {
         }
     }
 
+    fn history_clicks(width: f32, sessions: &[WatchSession]) -> impl FnMut(&mut ShellState, &str) -> ShellAction + '_ {
+        let ctx = egui::Context::default();
+        let mut textures = LruTextureCache::new();
+        move |state: &mut ShellState, label: &str| {
+            let mut point = None;
+            let mut action = ShellAction::None;
+            for frame in 0..4 {
+                let mut input = egui::RawInput {
+                    // Let the 190 ms menu reveal finish across the two layout frames before pressing.
+                    predicted_dt: 0.1,
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 960.))),
+                    ..Default::default()
+                };
+                if frame >= 2 {
+                    let pos = point.unwrap_or_else(|| panic!("missing {label} at {width}"));
+                    input.events = vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos, button: if label == "Row menu" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary },
+                            pressed: frame == 2, modifiers: Default::default(),
+                        },
+                    ];
+                }
+                let mut output = ctx.run_ui(input, |ui| {
+                    action = render_history_page(ui, &mut textures, state, sessions, &[]);
+                });
+                output.textures_delta.clear();
+                for shape in output.shapes {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        if t.galley.text() == label && (label != "Activity" || t.pos.y < 70.) {
+                            point = Some(t.pos + t.galley.size() * 0.5);
+                        } else if label == "Row menu" && t.galley.text().contains("Winter") {
+                            // The analytics rail repeats the title in the top titles list.
+                            if point.is_none_or(|pos: egui::Pos2| t.pos.y < pos.y - 4. && t.pos.x < width * 0.55) {
+                                point = Some(t.pos + vec2(4., 4.));
+                            }
+                        }
+                    }
+                }
+            }
+            action
+        }
+    }
+
+    #[test]
+    fn history_playback_search_and_overflow() {
+        let now = chrono::Utc::now();
+        for width in [320., 1040., 1920.] {
+            for (label, position, completed, expected) in [
+                ("Play", 0., false, 0.),
+                ("Resume", 45., false, 45.),
+                ("Replay", 45., true, 0.),
+            ] {
+                let mut state = ShellState::new();
+                let fp = "zip-episode";
+                let url = "http://127.0.0.1:0/valor-zip/zip-episode";
+                state.live_temp_links.insert(fp.into(), (url.into(), None));
+                let sessions = [WatchSession {
+                    id: "one".into(), fingerprint: fp.into(), collection_id: None,
+                    item_title: "Winter S01E02".into(), start_time: now - chrono::Duration::seconds(45),
+                    end_time: now, start_pos_secs: 0., end_pos_secs: position, completed, stopped_early: !completed,
+                }];
+                let mut click = history_clicks(width, &sessions);
+                state.history_search = "absent".into();
+                click(&mut state, "Clear filters");
+                assert!(state.history_search.is_empty());
+                state.history_search = "winter".into();
+                assert_eq!(click(&mut state, label), ShellAction::PlayMediaFromMiniBar {
+                    path: url.into(), start_secs: expected, audio_only: false,
+                });
+                if label == "Resume" {
+                    click(&mut state, "Row menu");
+                    assert_eq!(click(&mut state, "Add to favourites"), ShellAction::ToggleFavourite(fp.into()));
+                    click(&mut state, "Row menu");
+                    assert_eq!(click(&mut state, "Remove from history"), ShellAction::DeleteHistorySession("one".into()));
+                    assert_eq!(click(&mut state, "Undo"), ShellAction::UndoDeleteHistorySession("one".into()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_activity_and_desktop_tools_dispatch_actions() {
+        for width in [600., 1600.] {
+            let mut state = ShellState::new();
+            state.settings.trakt_access_token = "test".into();
+            let mut click = history_clicks(width, &[]);
+            if width < 1080. {
+                click(&mut state, "Activity");
+                assert!(state.history_ui.analytics_open);
+            }
+            assert_eq!(click(&mut state, "Export history"), ShellAction::None);
+            assert_eq!(click(&mut state, "CSV"), ShellAction::ExportHistory(BookmarkRequest::EXPORT_CSV));
+            assert_eq!(click(&mut state, "Clear history"), ShellAction::None);
+            assert_eq!(click(&mut state, "Cancel"), ShellAction::None);
+            assert!(!state.history_ui.clear_confirm_open);
+            assert_eq!(click(&mut state, "Merge/sync with Trakt"), ShellAction::SyncTraktHistory);
+            assert_eq!(click(&mut state, "Syncing…"), ShellAction::None);
+            use crate::history::trakt::TraktSyncEvent;
+            state.history_ui.trakt.apply_event(TraktSyncEvent::WatchedCacheUpdated(Default::default()));
+            assert_eq!(click(&mut state, "Sync"), ShellAction::SyncTraktHistory);
+            state.history_ui.trakt.apply_event(TraktSyncEvent::MarkFailed { fingerprint: String::new() });
+            assert!(!state.history_ui.trakt.syncing);
+        }
+    }
+
     #[test]
     fn sort_menu_opens_with_primary_click() {
         let ctx = egui::Context::default();
@@ -1474,7 +1318,22 @@ mod layout_tests {
                 render_history_page(&mut content, &mut textures, &mut state, &[], &[]);
             });
             output.textures_delta.clear();
+            if frame == 1 {
+                let point = click_at.expect("sort control was rendered");
+                assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Rect(panel) if panel.rect.contains(point)
+                        && panel.rect.height() <= 40. && panel.rect.width() > 100.
+                        && panel.corner_radius == CornerRadius::same(5)
+                )), "sort trigger must be rectangular");
+            }
             for shape in output.shapes {
+                if let egui::Shape::Rect(panel) = &shape.shape {
+                    if panel.fill == Color32::from_rgb(26,25,29) && panel.rect.height() > 140. {
+                        assert!(panel.corner_radius.nw <= 6);
+                        assert!(panel.rect.width() < 220., "oversized sort popup {:?}", panel.rect);
+                        assert!((panel.rect.left() - click_at.unwrap().x).abs() < 40.);
+                    }
+                }
                 if let egui::Shape::Text(text) = shape.shape {
                     if text.galley.job.text.starts_with("Date (Newest)") {
                         click_at = Some(text.pos + vec2(10.0, 6.0));
@@ -1511,12 +1370,12 @@ mod layout_tests {
             for shape in output.shapes {
                 if let egui::Shape::Text(text) = shape.shape {
                     match text.galley.job.text.as_str() {
-                        "Watch History" => {
+                        "Watch history" => {
                             assert!(text.pos.x >= 302.0, "history header overlapped the sidebar");
                             found_header = true;
                         }
                         "Activity" => {
-                            assert!(text.pos.x >= 1350.0, "analytics did not use the content origin");
+                            assert!((text.pos.x - (1680. - 32. - 336. + 14.)).abs() < 1., "analytics did not use the content origin");
                             found_activity = true;
                         }
                         _ => {}

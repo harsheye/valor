@@ -8,7 +8,7 @@ version = "0.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
 dependencies = [
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -830,7 +830,7 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -890,7 +890,7 @@ dependencies = [
  "tokio-util",
  "truehd",
  "ttf-parser",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -1368,6 +1368,21 @@ dependencies = [
  "option-ext",
  "redox_users 0.5.3",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "discord-rich-presence"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "52792f3c48f70b2f35735e1496e44debb0bf2d5bb2cbddf3bf1709507a6f53d7"
+dependencies = [
+ "log",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "serde_repr",
+ "thiserror 2.0.21",
+ "uuid 0.8.2",
 ]
 
 [[package]]
@@ -3397,7 +3412,7 @@ dependencies = [
  "tracing",
  "url",
  "urlencoding",
- "uuid",
+ "uuid 1.29.3",
  "walkdir",
  "windows 0.62.2",
 ]
@@ -5499,7 +5514,7 @@ dependencies = [
  "smallvec",
  "time",
  "url",
- "uuid",
+ "uuid 1.29.3",
 ]
 
 [[package]]
@@ -7013,6 +7028,15 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc5cf98d8186244414c848017f0e2676b3fcb46807f6668a97dfe67359a3c4b7"
+dependencies = [
+ "getrandom 0.2.17",
+]
+
+[[package]]
+name = "uuid"
 version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
@@ -7036,7 +7060,7 @@ dependencies = [
 
 [[package]]
 name = "valor-app"
-version = "1.1.5"
+version = "1.2.0"
 dependencies = [
  "arboard",
  "axum",
@@ -7045,6 +7069,7 @@ dependencies = [
  "cc",
  "chrono",
  "directories 5.0.1",
+ "discord-rich-presence",
  "eframe",
  "egui",
  "egui_glow",
@@ -7059,6 +7084,7 @@ dependencies = [
  "raw-window-handle",
  "rfd",
  "ring",
+ "rustls",
  "serde",
  "serde_json",
  "strsim",
@@ -7068,6 +7094,7 @@ dependencies = [
  "tracing-subscriber",
  "trash",
  "tray-icon",
+ "ureq",
  "url",
  "valor-cast",
  "valor-core",
@@ -7080,7 +7107,7 @@ dependencies = [
 
 [[package]]
 name = "valor-cast"
-version = "1.1.5"
+version = "1.2.0"
 dependencies = [
  "flate2",
  "libc",
@@ -7098,7 +7125,7 @@ dependencies = [
 
 [[package]]
 name = "valor-core"
-version = "1.1.5"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -7118,7 +7145,7 @@ dependencies = [
 
 [[package]]
 name = "valor-library"
-version = "1.1.5"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "chrono",
@@ -7136,7 +7163,7 @@ dependencies = [
 
 [[package]]
 name = "valor-player"
-version = "1.1.5"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -7159,7 +7186,7 @@ dependencies = [
 
 [[package]]
 name = "valor-skins"
-version = "1.1.5"
+version = "1.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -7167,7 +7194,7 @@ dependencies = [
 
 [[package]]
 name = "valor-ui"
-version = "1.1.5"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "directories 5.0.1",
@@ -7186,7 +7213,7 @@ dependencies = [
 
 [[package]]
 name = "valor-walkthrough"
-version = "1.1.5"
+version = "1.2.0"
 dependencies = [
  "egui",
 ]
@@ -8071,7 +8098,7 @@ dependencies = [
  "serde_repr",
  "tracing",
  "uds_windows",
- "uuid",
+ "uuid 1.29.3",
  "windows-sys 0.61.2",
  "winnow 1.0.5",
  "zbus_macros",

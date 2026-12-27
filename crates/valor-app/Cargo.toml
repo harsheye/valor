@@ -5,8 +5,12 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+raw-window-handle = "0.6"
+discord-rich-presence = "1.2"
 strsim = "0.11"
 url = "2"
+ureq = { version = "3.1", default-features = false, features = ["rustls-no-provider","rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 caramel-streamer = { git = "https://github.com/Zouhairmaj/caramel", rev = "051d7f489224dc0c024af040f7f7d611a6c0e798" }
 libmpv2 = "=7.0.1"
 lofty = "0.22"
@@ -39,7 +43,6 @@ nom-exif = "3.8"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
-raw-window-handle = "0.6"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

@@ -257,8 +257,6 @@ pub enum ThisPcViewMode {
     Details,
     #[default]
     Icons,
-    Columns,
-    Tiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -299,7 +297,7 @@ pub struct ThisPcTab {
 impl ThisPcTab {
     pub fn folder_title(folder: Option<&Path>) -> String {
         match folder {
-            None => "This PC".to_string(),
+            None => crate::pc_browser::DEVICE_NAME.to_string(),
             Some(p) => {
                 if let Some((srv_id, lib_id)) = parse_server_folder_path(p) {
                     return lib_id.unwrap_or(srv_id);
@@ -592,6 +590,7 @@ pub struct TmdbSeriesInfo {
 
 pub struct ShellState {
     pub settings: valor_core::settings::Settings,
+    pub(crate) settings_save_pending: bool,
     pub selected_media_info: Option<String>,
     pub skin_load_error: Option<String>,
     pub settings_section: usize,
@@ -619,6 +618,7 @@ pub struct ShellState {
     pub available_audio_devices: Vec<(String, String)>,
     pub cast_modal_open: bool,
     pub cast_target_path: Option<PathBuf>,
+    pub file_share: crate::cast_ui::FileShare,
     pub cast_target_start_secs: f64,
     pub cast_filter_proto: usize,
     pub cast_manual_ip: String,
@@ -637,7 +637,7 @@ pub struct ShellState {
     pub permission_message: String,
     pub tray_ready: bool,
     pub tour: valor_walkthrough::Tour,
-    pub settings_modal_open: bool,
+    settings_return: Option<(NavItem, Option<PathBuf>)>,
     pub recent_submenu_open: bool,
     pub quit_at_end_of_playlist: bool,
     pub mini_bar_dismissed_fingerprint: Option<String>,
@@ -669,6 +669,9 @@ pub struct ShellState {
     pub exclude_modal_root: Option<PathBuf>,
     pub exclude_modal_current: Option<PathBuf>,
     pub scan_modal_open: bool,
+    pub update_open: bool,
+    pub update_check_requested: bool,
+    pub update_label: Option<String>,
     pub notices: Vec<(&'static str, String, std::time::Instant)>,
     pub status_toast: Option<(String, std::time::Instant)>,
     pub library_filter: crate::view_models::FilterPill,
@@ -703,7 +706,6 @@ pub struct ShellState {
     pub this_pc_sort_asc: bool,
     pub this_pc_col_widths: [f32; 7],
     pub video_metadata: crate::video_grid::MetadataCache,
-    pub this_pc_column_selected: Option<PathBuf>,
     pub this_pc_tabs: Vec<ThisPcTab>,
     pub active_this_pc_tab: usize,
     pub this_pc_next_tab_id: u64,
@@ -735,6 +737,8 @@ pub struct ShellState {
     pub api_connection_status: std::collections::HashMap<String, crate::shell::ApiConnectionStatus>,
     /// Service ids with a check currently in flight (spinner in the UI).
     pub api_connection_checking: std::collections::HashSet<String>,
+    /// A TMDB credential was resolved outside the settings file. Never expose its value.
+    pub tmdb_external_key: bool,
     /// Trakt ratings the user gave on Trakt, keyed by tmdb id (`"movie:123"` /
     /// `"show:456"` / `"episode:456:1:2"`) plus a lowercase-title fallback.
     /// Populated from `GET /users/{id}/ratings/*` when Trakt is connected and
@@ -760,9 +764,10 @@ pub struct ShellState {
     pub network_tiles: std::collections::HashMap<String, valor_core::models::MediaItem>,
     pub all_remote_items: Vec<ServerMediaItem>,
     // Never persist reachability. Cached catalogs need a successful sync this session.
-    connected_server_ids: HashSet<String>,
+    pub(crate) connected_server_ids: HashSet<String>,
     pub discovered_valor_peers: Vec<DiscoveredValorPeer>,
     pub server_status: Option<String>,
+    pub server_edit_id: Option<String>,
     pub server_form_kind: String,
     pub server_form_name: String,
     pub server_form_url: String,
@@ -797,8 +802,11 @@ pub struct ShellState {
     pub network_last_scan_peers: usize,
     pub network_last_scan_secs: Option<f64>,
     pub network_last_scan_at: Option<std::time::Instant>,
+    /// Manual requests only. Background refreshes cannot complete a button.
+    pub sync_batch: HashMap<String, Option<bool>>,
+    pub sync_results: HashMap<String, Option<bool>>,
+    pub connect_result: Option<bool>,
     pub network_syncing_all: bool,
-    pub network_syncing_server_id: Option<String>,
     pub network_connecting_server: bool,
     pub network_connect_error: Option<String>,
     pub network_folder: String,
@@ -905,6 +913,34 @@ impl Default for ShellState {
 }
 
 impl ShellState {
+    pub fn integration_configured(&self, id: &str) -> bool {
+        let s = &self.settings;
+        match id {
+            "tmdb" => self.tmdb_external_key || !s.tmdb_api_key.trim().is_empty(),
+            "omdb" => !s.omdb_api_key.trim().is_empty(),
+            "discord" => !s.discord_client_id.trim().is_empty(),
+            "trakt" => !s.trakt_access_token.trim().is_empty(),
+            "opensubtitles" => !s.opensubtitles_api_key.trim().is_empty(),
+            "introdb" | "theintrodb" => true,
+            _ => false,
+        }
+    }
+
+    pub fn can_check_integration(&self, id: &str) -> bool {
+        let s = &self.settings;
+        self.integration_configured(id) && match id {
+            "tmdb" => s.tmdb_enabled,
+            "omdb" => s.omdb_enabled,
+            "discord" => s.discord_rpc_enabled,
+            "trakt" => s.trakt_scrobble,
+            "opensubtitles" => s.opensubtitles_auto_download,
+            "introdb" => s.introdb_enabled,
+            "theintrodb" => s.theintrodb_enabled,
+            _ => false,
+        }
+    }
+
+
     pub fn new() -> Self {
         let (worker_tx, work_rx) = channel::<PathBuf>();
         let (res_tx, worker_rx) = channel::<FolderWorkerMsg>();
@@ -954,7 +990,9 @@ impl ShellState {
         };
 
         Self {
+            network_port_input: loaded_settings.valor_share.port.to_string(),
             settings: loaded_settings,
+            settings_save_pending: false,
             selected_media_info: None,
             skin_load_error: None,
             settings_section: 0,
@@ -978,6 +1016,7 @@ impl ShellState {
             available_audio_devices: Vec::new(),
             cast_modal_open: false,
             cast_target_path: None,
+            file_share: Default::default(),
             cast_target_start_secs: 0.0,
             cast_filter_proto: 0,
             cast_manual_ip: String::new(),
@@ -996,7 +1035,7 @@ impl ShellState {
             permission_message: String::new(),
             tray_ready: false,
             tour: Default::default(),
-            settings_modal_open: false,
+            settings_return: None,
             recent_submenu_open: false,
             quit_at_end_of_playlist: false,
             mini_bar_dismissed_fingerprint: None,
@@ -1028,6 +1067,9 @@ impl ShellState {
             exclude_modal_root: None,
             exclude_modal_current: None,
             scan_modal_open: false,
+            update_open: false,
+            update_check_requested: false,
+            update_label: None,
             notices,
             status_toast: None,
             library_filter: crate::view_models::FilterPill::All,
@@ -1051,7 +1093,6 @@ impl ShellState {
             this_pc_sort_asc: true,
             this_pc_col_widths: [380.0, 152.0, 112.0, 88.0, 92.0, 86.0, 78.0],
             video_metadata: Default::default(),
-            this_pc_column_selected: None,
             this_pc_tabs: vec![ThisPcTab::new(1, None)],
             active_this_pc_tab: 0,
             this_pc_next_tab_id: 2,
@@ -1078,6 +1119,7 @@ impl ShellState {
             trakt_status_msg: None,
             api_connection_status: std::collections::HashMap::new(),
             api_connection_checking: std::collections::HashSet::new(),
+            tmdb_external_key: false,
             trakt_ratings: std::collections::HashMap::new(),
             list_sort_col: 0,
             list_sort_asc: true,
@@ -1100,6 +1142,7 @@ impl ShellState {
             connected_server_ids: HashSet::new(),
             discovered_valor_peers: Vec::new(),
             server_status: None,
+            server_edit_id: None,
             server_form_kind: "valor".to_string(),
             server_form_name: String::new(),
             server_form_url: String::new(),
@@ -1124,7 +1167,6 @@ impl ShellState {
             share_active_streams: 0,
             share_outgoing_mbps: 0.0,
             share_stream_detail: None,
-            network_port_input: "9472".to_string(),
             network_port_error: None,
             network_confirm_stop_open: false,
             network_scanning_lan: false,
@@ -1133,8 +1175,10 @@ impl ShellState {
             network_last_scan_peers: 0,
             network_last_scan_secs: None,
             network_last_scan_at: None,
+            sync_batch: HashMap::new(),
+            sync_results: HashMap::new(),
+            connect_result: None,
             network_syncing_all: false,
-            network_syncing_server_id: None,
             network_connecting_server: false,
             network_connect_error: None,
             network_folder: String::new(),
@@ -1322,7 +1366,6 @@ impl ShellState {
             }
         }
         self.selected_folder = target;
-        self.this_pc_column_selected = None;
         self.this_pc_editing_path = None;
     }
 
@@ -1341,7 +1384,6 @@ impl ShellState {
             tab.title = resolved_title;
         }
         self.selected_folder = prev.clone();
-        self.this_pc_column_selected = None;
         self.this_pc_editing_path = None;
         Some(prev)
     }
@@ -1361,7 +1403,6 @@ impl ShellState {
             tab.title = resolved_title;
         }
         self.selected_folder = next.clone();
-        self.this_pc_column_selected = None;
         self.this_pc_editing_path = None;
         Some(next)
     }
@@ -1402,7 +1443,6 @@ impl ShellState {
         self.this_pc_tabs.push(tab);
         self.active_this_pc_tab = self.this_pc_tabs.len() - 1;
         self.selected_folder = folder;
-        self.this_pc_column_selected = None;
         self.this_pc_editing_path = None;
     }
 
@@ -1411,7 +1451,6 @@ impl ShellState {
         if let Some(tab) = self.this_pc_tabs.get(idx) {
             self.active_this_pc_tab = idx;
             self.selected_folder = tab.folder.clone();
-            self.this_pc_column_selected = None;
             self.this_pc_editing_path = None;
         }
     }
@@ -1423,11 +1462,10 @@ impl ShellState {
                 tab.back_stack.clear();
                 tab.forward_stack.clear();
                 tab.folder = None;
-                tab.title = "This PC".to_string();
+                tab.title = crate::pc_browser::DEVICE_NAME.to_string();
             }
             self.active_this_pc_tab = 0;
             self.selected_folder = None;
-            self.this_pc_column_selected = None;
             self.this_pc_editing_path = None;
             return;
         }
@@ -1441,16 +1479,34 @@ impl ShellState {
             if let Some(tab) = self.this_pc_tabs.get(self.active_this_pc_tab) {
                 self.selected_folder = tab.folder.clone();
             }
-            self.this_pc_column_selected = None;
             self.this_pc_editing_path = None;
         }
+    }
+
+    pub fn sync_outcome(&self) -> Option<bool> {
+        if self.sync_batch.is_empty() || self.sync_batch.values().any(Option::is_none) {
+            None
+        } else {
+            Some(self.sync_batch.values().all(|result| *result == Some(true)))
+        }
+    }
+
+    pub fn reset_server_form(&mut self) {
+        self.server_edit_id = None;
+        self.server_form_name.clear();
+        self.server_form_url.clear();
+        self.server_form_user.clear();
+        self.server_form_pass.clear();
+        self.server_form_token.clear();
+        self.network_connect_error = None;
     }
 
     pub fn edit_peer_access(&mut self, server: &valor_core::settings::MediaServerConfig) {
         self.network_scroll_target = Some(0);
         self.network_active_section = 0;
         self.network_browsing_server_id = None;
-        self.server_form_kind = "valor".into();
+        self.server_edit_id = Some(server.id.clone());
+        self.server_form_kind = server.kind.clone();
         self.server_form_name = server.name.clone();
         self.server_form_url = server.base_url.clone();
         self.server_form_user = server.username.clone();
@@ -1486,7 +1542,10 @@ impl ShellState {
 
     pub fn persist_settings(&mut self) -> bool {
         match self.settings.save() {
-            Ok(()) => true,
+            Ok(()) => {
+                self.settings_save_pending = false;
+                true
+            }
             Err(error) => {
                 // A TOML parse error can contain the original line, including credentials.
                 if let valor_core::settings::SettingsError::Io(source) = error {
@@ -1498,10 +1557,23 @@ impl ShellState {
         }
     }
 
-    pub fn save_preferences(&mut self) {
-        if self.persist_settings() {
-            self.notify("Settings saved", "Your changes are saved on this device.");
+    /// Settings controls update the live model. Commit once when navigation
+    /// leaves Settings, including sidebar, folder, Back and Escape navigation.
+    pub fn flush_settings_on_leave(&mut self) {
+        if self.take_settings_commit(false) {
+            self.persist_settings();
         }
+    }
+
+    pub fn flush_pending_settings(&mut self) {
+        if self.take_settings_commit(true) {
+            self.persist_settings();
+        }
+    }
+
+    fn take_settings_commit(&mut self, quitting: bool) -> bool {
+        // A failed write reports once, without retrying on every paint.
+        (quitting || !self.in_settings()) && std::mem::take(&mut self.settings_save_pending)
     }
 
     pub fn set_server_connected(&mut self, id: &str, connected: bool) {
@@ -1816,6 +1888,31 @@ impl ShellState {
     }
 
     /// Dismiss one layer in reverse render order. The caller consumes the event.
+    pub fn in_settings(&self) -> bool {
+        self.selected_nav == NavItem::Settings && self.selected_folder.is_none()
+    }
+
+    pub fn open_settings(&mut self) {
+        if !self.in_settings() {
+            self.settings_return = Some((self.selected_nav, self.selected_folder.take()));
+            self.selected_nav = NavItem::Settings;
+            self.settings_search.clear();
+            self.close_popup();
+        }
+    }
+
+    pub fn leave_settings(&mut self) {
+        if self.in_settings() {
+            (self.selected_nav, self.selected_folder) =
+                self.settings_return.take().unwrap_or((NavItem::Home, None));
+            self.settings_search.clear();
+        }
+    }
+
+    pub fn toggle_settings(&mut self) {
+        if self.in_settings() { self.leave_settings(); } else { self.open_settings(); }
+    }
+
     pub fn dismiss_overlay(&mut self, ctx: &egui::Context) -> bool {
         if crate::cnx_kit::dismiss_select(ctx) { return true; }
         if self.share_modal.take().is_some() {
@@ -1832,7 +1929,7 @@ impl ShellState {
             }
         } else if self.exclude_modal_root.take().is_some() {
             self.exclude_modal_current = None;
-        } else if self.settings_modal_open {
+        } else if self.in_settings() {
             // Settings owns its nested confirmation and shortcuts dialogs.
             ctx.data_mut(|d| d.insert_temp(egui::Id::unique("settings_dismiss_top"), true));
         } else if self.theme_modal_open {
@@ -1991,6 +2088,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_commit_once_after_navigation_or_quit() {
+        let mut state = ShellState::new();
+        state.selected_nav = NavItem::Library;
+        state.open_settings();
+        state.settings_save_pending = true;
+        for section in [1, 3, 6] {
+            state.settings_section = section;
+            assert!(!state.take_settings_commit(false));
+        }
+        state.leave_settings();
+        assert!(state.take_settings_commit(false));
+        assert!(!state.take_settings_commit(false));
+        state.open_settings();
+        state.settings_save_pending = true;
+        state.selected_nav = NavItem::Servers;
+        assert!(state.take_settings_commit(false));
+        state.open_settings();
+        assert!(!state.take_settings_commit(true));
+        state.settings_save_pending = true;
+        assert!(state.take_settings_commit(true));
+    }
+
+    #[test]
     fn tmdb_series_info_serde_roundtrip_with_tuple_maps() {
         let mut info = TmdbSeriesInfo {
             tmdb_id: 42,
@@ -2079,19 +2199,19 @@ mod overlay_escape_tests {
         let icons = IconRegistry::new();
         let mut state = ShellState::new();
         state.settings.skin_id = "netflix".into();
-        state.settings_modal_open = true;
+        state.open_settings();
         state.cast_modal_open = true;
         state.cast_snapshot.stage = valor_cast::CastPrepStage::Playing;
         state.selected_media_info = Some("movie".into());
         assert!(state.dismiss_overlay(&ctx));
         assert!(!state.cast_modal_open && state.cast_actions.is_empty());
-        assert!(state.settings_modal_open);
+        assert!(state.in_settings());
         assert!(state.dismiss_overlay(&ctx));
         let mut output = ctx.run_ui(Default::default(), |ui| {
-            crate::settings_page::render_modal(ui, ui.max_rect(), &mut state, &tokens, &icons);
+            crate::settings_page::render(ui, &mut state, &tokens, &icons);
         });
         output.textures_delta.clear();
-        assert!(!state.settings_modal_open);
+        assert!(!state.in_settings());
         assert!(state.selected_media_info.is_some());
         assert!(state.dismiss_overlay(&ctx));
         assert!(!state.dismiss_overlay(&ctx));

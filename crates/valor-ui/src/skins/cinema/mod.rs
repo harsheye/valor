@@ -1863,7 +1863,9 @@ mod tests {
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1920., 1080.));
         let tk = CinemaTokens::for_viewport(screen, tokens.accent);
         for pos in [
-            Pos2::new(66., 66.),
+            // macOS reserves the upper left for the native window controls.
+            Pos2::new(tk.top_back_left, tk.top_back_top)
+                + Vec2::splat(tk.top_back_glyph / 2.),
             Pos2::new(960., screen.bottom() - tk.seekbar_bottom),
             Pos2::new(28. + tk.slot_w / 2., screen.bottom() - tk.control_row_bottom - tk.control_row_h / 2.),
         ] {

@@ -128,11 +128,8 @@ pub struct HistoryUiState {
     pub status_filter: StatusFilter,
     pub min_duration_secs: u32,
     pub range: RangeKind,
-    pub expanded: HashSet<String>,
-    pub collapsed_days: HashSet<NaiveDate>,
     pub bookmarks: HashSet<String>,
     pub analytics_open: bool,
-    pub syncing: bool,
 }
 
 impl HistoryUiState {

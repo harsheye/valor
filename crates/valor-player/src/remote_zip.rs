@@ -740,6 +740,18 @@ fn served_as_media(probe: &origin::ProbeResponse) -> bool {
         })
 }
 
+// A signed link can advertise its byte length. Treat it only as a seek hint:
+// the server's Content-Range and the received body must still prove the tail.
+fn zip_tail_range(url: &url::Url, limit: u64) -> String {
+    let size = url.query_pairs().find(|(name, _)| name == "bytes")
+        .and_then(|(_, value)| value.parse::<u64>().ok())
+        .filter(|&size| (22..=i64::MAX as u64).contains(&size));
+    match size {
+        Some(size) => format!("bytes={}-{}", size.saturating_sub(limit), size - 1),
+        None => format!("bytes=-{limit}"),
+    }
+}
+
 fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> Result<Source> {
     let input = pixeldrain_file(&input).unwrap_or(input);
     let Ok(mut u) = url::Url::parse(&input) else {
@@ -781,7 +793,7 @@ fn single(input: String, stop: Option<&tokio_util::sync::CancellationToken>) -> 
         let limit = 65633 + MAX_PADDING as u64;
         let probe = origin::probe_range(
             u.as_str(),
-            &format!("bytes=-{limit}"),
+            &zip_tail_range(&u, limit),
             limit as usize + 1,
             true,
             0,
@@ -2056,7 +2068,7 @@ impl Collection {
         Ok(Source::Play(stream))
     }
 }
-fn bounds(value: &str, size: u64) -> Option<(u64, u64)> {
+pub(crate) fn bounds(value: &str, size: u64) -> Option<(u64, u64)> {
     let (a, b) = value.strip_prefix("bytes=")?.split_once('-')?;
     let start = if a.is_empty() {
         size.saturating_sub(b.parse().ok()?)
@@ -3885,6 +3897,19 @@ mod tests {
         out.extend_from_slice(&cd_offset.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes());
         out
+    }
+
+    #[test]
+    fn zip_tail_range_uses_only_valid_lengths() {
+        let range = |q: &str| zip_tail_range(
+            &url::Url::parse(&format!("https://example.org/ep.mkv.zip?{q}")).unwrap(),
+            65633 + MAX_PADDING as u64,
+        );
+        assert_eq!(range("bytes=1401665304"), "bytes=1401595575-1401665303");
+        assert_eq!(range("bytes=250"), "bytes=0-249");
+        for q in ["", "bytes=0", "bytes=invalid", "bytes=18446744073709551615"] {
+            assert_eq!(range(q), "bytes=-69729");
+        }
     }
 
     #[test]

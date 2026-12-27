@@ -6,7 +6,7 @@ const PAGES: [(&str, &str); 5] = [
     ("home", "Home"),
     ("nav.library", "Library"),
     ("transport.audio", "Music"),
-    ("computer", "This PC"),
+    ("computer", crate::pc_browser::DEVICE_NAME),
     ("globe", "Network"),
 ];
 
@@ -160,7 +160,7 @@ pub(super) fn update(ui: &Ui, rect: Rect, state: &mut ShellState, pc: bool) -> S
             || ctx.data(|d| d.get_temp::<String>(Id::unique("library_movie")).is_some()));
     if media_detail
         || !inside
-        || state.settings_modal_open
+        || state.in_settings()
         || state.cast_modal_open
         || state.scan_modal_open
         || state.theme_modal_open

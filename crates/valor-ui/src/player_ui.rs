@@ -1294,115 +1294,118 @@ pub fn show(
         }
     }
 
-    let left = cfg!(target_os = "macos");
-    let anchor = if left { egui::Align2::LEFT_TOP } else { egui::Align2::RIGHT_TOP };
-    let corner_zone = anchor.align_size_within_rect(Vec2::new(150., 45.), rect);
-    if pointer_position.is_some_and(|p| corner_zone.contains(p)) {
-        let start = state.window_hover_start.get_or_insert_with(Instant::now);
-        if let Some(delay) = Duration::from_millis(500).checked_sub(start.elapsed()) {
-            ui.ctx().request_repaint_after(delay);
-        }
-    } else {
-        state.window_hover_start = None;
-    }
-
-    if state.window_hover_start.is_some_and(|start| start.elapsed() >= Duration::from_millis(500)) {
-        let btn_w = 46.0;
-        let btn_h = 32.0;
-        let cluster_rect = anchor.align_size_within_rect(Vec2::new(btn_w * 3., btn_h), rect);
-        let radius = if left { CornerRadius { se: 6, ..Default::default() } }
-            else { CornerRadius { sw: 6, ..Default::default() } };
-        ui.painter().rect_filled(cluster_rect, radius, Color32::from_black_alpha(220));
-        let edge = if left { cluster_rect.right() } else { cluster_rect.left() };
-        let border = Stroke::new(1.0, Color32::from_white_alpha(35));
-        ui.painter().vline(edge, cluster_rect.top()..=cluster_rect.bottom() - 6., border);
-        let bottom = if left { cluster_rect.left()..=cluster_rect.right() - 6. }
-            else { cluster_rect.left() + 6. ..=cluster_rect.right() };
-        ui.painter().hline(bottom, cluster_rect.bottom(), border);
-
-        let min_rect = Rect::from_min_size(cluster_rect.min, Vec2::new(btn_w, btn_h));
-        let max_rect = Rect::from_min_size(
-            Pos2::new(cluster_rect.min.x + btn_w, cluster_rect.min.y),
-            Vec2::new(btn_w, btn_h),
-        );
-        let close_rect = Rect::from_min_size(
-            Pos2::new(cluster_rect.min.x + btn_w * 2.0, cluster_rect.min.y),
-            Vec2::new(btn_w, btn_h),
-        );
-
-        let min_resp = ui
-            .allocate_rect(min_rect, Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if min_resp.hovered() {
-            ui.painter().rect_filled(
-                min_rect,
-                if left { CornerRadius::ZERO } else { radius },
-                Color32::from_white_alpha(30),
-            );
-        }
-        ui.painter().line_segment(
-            [
-                Pos2::new(min_rect.center().x - 5.0, min_rect.center().y),
-                Pos2::new(min_rect.center().x + 5.0, min_rect.center().y),
-            ],
-            Stroke::new(1.5, Color32::WHITE),
-        );
-        if min_resp.clicked() {
-            action.minimize_window = true;
-        }
-
-        let max_resp = ui
-            .allocate_rect(max_rect, Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if max_resp.hovered() {
-            ui.painter().rect_filled(
-                max_rect,
-                CornerRadius::ZERO,
-                Color32::from_white_alpha(30),
-            );
-        }
-        let is_max = state.is_fullscreen || ui.input(|i| i.viewport().maximized.unwrap_or(false));
-        if is_max {
-            let box1 = Rect::from_center_size(max_rect.center() + Vec2::new(1.5, -1.5), Vec2::splat(8.0));
-            let box2 = Rect::from_center_size(max_rect.center() + Vec2::new(-1.5, 1.5), Vec2::splat(8.0));
-            ui.painter().rect_stroke(box1, CornerRadius::ZERO, Stroke::new(1.1, Color32::WHITE), egui::StrokeKind::Inside);
-            ui.painter().rect_filled(box2, CornerRadius::ZERO, Color32::from_black_alpha(200));
-            ui.painter().rect_stroke(box2, CornerRadius::ZERO, Stroke::new(1.1, Color32::WHITE), egui::StrokeKind::Inside);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let left = cfg!(target_os = "macos");
+        let anchor = if left { egui::Align2::LEFT_TOP } else { egui::Align2::RIGHT_TOP };
+        let corner_zone = anchor.align_size_within_rect(Vec2::new(150., 45.), rect);
+        if pointer_position.is_some_and(|p| corner_zone.contains(p)) {
+            let start = state.window_hover_start.get_or_insert_with(Instant::now);
+            if let Some(delay) = Duration::from_millis(500).checked_sub(start.elapsed()) {
+                ui.ctx().request_repaint_after(delay);
+            }
         } else {
-            let box_rect = Rect::from_center_size(max_rect.center(), Vec2::splat(10.0));
-            ui.painter().rect_stroke(
-                box_rect,
-                CornerRadius::ZERO,
-                Stroke::new(1.2, Color32::WHITE),
-                egui::StrokeKind::Inside,
-            );
-        }
-        if max_resp.clicked() {
-            action.maximize_window = true;
+            state.window_hover_start = None;
         }
 
-        let close_resp = ui
-            .allocate_rect(close_rect, Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if close_resp.hovered() {
-            ui.painter().rect_filled(
-                close_rect,
-                if left { radius } else { CornerRadius::ZERO },
-                Color32::from_rgb(220, 45, 45),
+        if state.window_hover_start.is_some_and(|start| start.elapsed() >= Duration::from_millis(500)) {
+            let btn_w = 46.0;
+            let btn_h = 32.0;
+            let cluster_rect = anchor.align_size_within_rect(Vec2::new(btn_w * 3., btn_h), rect);
+            let radius = if left { CornerRadius { se: 6, ..Default::default() } }
+                else { CornerRadius { sw: 6, ..Default::default() } };
+            ui.painter().rect_filled(cluster_rect, radius, Color32::from_black_alpha(220));
+            let edge = if left { cluster_rect.right() } else { cluster_rect.left() };
+            let border = Stroke::new(1.0, Color32::from_white_alpha(35));
+            ui.painter().vline(edge, cluster_rect.top()..=cluster_rect.bottom() - 6., border);
+            let bottom = if left { cluster_rect.left()..=cluster_rect.right() - 6. }
+                else { cluster_rect.left() + 6. ..=cluster_rect.right() };
+            ui.painter().hline(bottom, cluster_rect.bottom(), border);
+
+            let min_rect = Rect::from_min_size(cluster_rect.min, Vec2::new(btn_w, btn_h));
+            let max_rect = Rect::from_min_size(
+                Pos2::new(cluster_rect.min.x + btn_w, cluster_rect.min.y),
+                Vec2::new(btn_w, btn_h),
             );
-        }
-        let cx = close_rect.center().x;
-        let cy = close_rect.center().y;
-        ui.painter().line_segment(
-            [Pos2::new(cx - 4.5, cy - 4.5), Pos2::new(cx + 4.5, cy + 4.5)],
-            Stroke::new(1.5, Color32::WHITE),
-        );
-        ui.painter().line_segment(
-            [Pos2::new(cx + 4.5, cy - 4.5), Pos2::new(cx - 4.5, cy + 4.5)],
-            Stroke::new(1.5, Color32::WHITE),
-        );
-        if close_resp.clicked() {
-            action.close_window = true;
+            let close_rect = Rect::from_min_size(
+                Pos2::new(cluster_rect.min.x + btn_w * 2.0, cluster_rect.min.y),
+                Vec2::new(btn_w, btn_h),
+            );
+
+            let min_resp = ui
+                .allocate_rect(min_rect, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if min_resp.hovered() {
+                ui.painter().rect_filled(
+                    min_rect,
+                    if left { CornerRadius::ZERO } else { radius },
+                    Color32::from_white_alpha(30),
+                );
+            }
+            ui.painter().line_segment(
+                [
+                    Pos2::new(min_rect.center().x - 5.0, min_rect.center().y),
+                    Pos2::new(min_rect.center().x + 5.0, min_rect.center().y),
+                ],
+                Stroke::new(1.5, Color32::WHITE),
+            );
+            if min_resp.clicked() {
+                action.minimize_window = true;
+            }
+
+            let max_resp = ui
+                .allocate_rect(max_rect, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if max_resp.hovered() {
+                ui.painter().rect_filled(
+                    max_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_white_alpha(30),
+                );
+            }
+            let is_max = state.is_fullscreen || ui.input(|i| i.viewport().maximized.unwrap_or(false));
+            if is_max {
+                let box1 = Rect::from_center_size(max_rect.center() + Vec2::new(1.5, -1.5), Vec2::splat(8.0));
+                let box2 = Rect::from_center_size(max_rect.center() + Vec2::new(-1.5, 1.5), Vec2::splat(8.0));
+                ui.painter().rect_stroke(box1, CornerRadius::ZERO, Stroke::new(1.1, Color32::WHITE), egui::StrokeKind::Inside);
+                ui.painter().rect_filled(box2, CornerRadius::ZERO, Color32::from_black_alpha(200));
+                ui.painter().rect_stroke(box2, CornerRadius::ZERO, Stroke::new(1.1, Color32::WHITE), egui::StrokeKind::Inside);
+            } else {
+                let box_rect = Rect::from_center_size(max_rect.center(), Vec2::splat(10.0));
+                ui.painter().rect_stroke(
+                    box_rect,
+                    CornerRadius::ZERO,
+                    Stroke::new(1.2, Color32::WHITE),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if max_resp.clicked() {
+                action.maximize_window = true;
+            }
+
+            let close_resp = ui
+                .allocate_rect(close_rect, Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            if close_resp.hovered() {
+                ui.painter().rect_filled(
+                    close_rect,
+                    if left { radius } else { CornerRadius::ZERO },
+                    Color32::from_rgb(220, 45, 45),
+                );
+            }
+            let cx = close_rect.center().x;
+            let cy = close_rect.center().y;
+            ui.painter().line_segment(
+                [Pos2::new(cx - 4.5, cy - 4.5), Pos2::new(cx + 4.5, cy + 4.5)],
+                Stroke::new(1.5, Color32::WHITE),
+            );
+            ui.painter().line_segment(
+                [Pos2::new(cx + 4.5, cy - 4.5), Pos2::new(cx - 4.5, cy + 4.5)],
+                Stroke::new(1.5, Color32::WHITE),
+            );
+            if close_resp.clicked() {
+                action.close_window = true;
+            }
         }
     }
 
@@ -2638,9 +2641,8 @@ pub fn show(
         }
 
         if state.more_options_open {
-            let is_yt_settings = player_layout.popup_style == crate::skin::PopupStyle::YoutubeSettings;
-            let more_pop_w = if is_yt_settings { 235.0 } else { 195.0 };
-            let more_pop_h = if is_yt_settings { 268.0 } else { 196.0 };
+            let more_pop_w=248.;
+            let more_pop_h=(rect.height()-110.).clamp(90.,354.);
             let more_pop_rect = Rect::from_min_max(
                 Pos2::new(rect.right() - more_pop_w - 12.0, control_y - more_pop_h - 18.0),
                 Pos2::new(rect.right() - 12.0, control_y - 18.0),
@@ -2657,31 +2659,12 @@ pub fn show(
                 .order(egui::Order::Foreground)
                 .fixed_pos(more_pop_rect.min)
                 .show(ui.ctx(), |ui| {
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(30, 30, 30))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(58, 58, 58)))
-                        .corner_radius(CornerRadius::same(4))
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.set_width(more_pop_w - 16.0);
-                            let item_btn = |ui: &mut Ui, label: &str| -> egui::Response {
-                                let (item_rect, item_resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::click());
-                                if item_resp.hovered() {
-                                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                                    ui.painter().rect_filled(item_rect, CornerRadius::same(2), Color32::from_white_alpha(30));
-                                }
-                                ui.painter().text(
-                                    Pos2::new(item_rect.left() + 8.0, item_rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    label,
-                                    FontId::proportional(13.0),
-                                    Color32::WHITE,
-                                );
-                                item_resp
-                            };
-
+                    crate::more::frame().show(ui, |ui| {
+                            crate::more::begin(ui,more_pop_w-14.,more_pop_h);
+                            egui::ScrollArea::vertical().max_height(more_pop_h-14.).show(ui,|ui|{
+                            let item_btn=|ui:&mut Ui,label:&str| crate::more::row(ui,crate::more::icon(label),label.trim_start_matches("✓ "));
                             let zoom_label = if state.zoom_to_fill { "✓ Zoom to fill" } else { "Zoom to fill" };
-                            if item_btn(ui, zoom_label).clicked() {
+                            if item_btn(ui, zoom_label) {
                                 state.zoom_to_fill = !state.zoom_to_fill;
                                 command_sender(PlayerCommand::SetZoomToFill {
                                     token: snapshot.token,
@@ -2690,7 +2673,7 @@ pub fn show(
                                 state.more_options_open = false;
                             }
                             let audio_label = if state.audio_only { "✓ Audio only" } else { "Audio only" };
-                            if item_btn(ui, audio_label).clicked() {
+                            if item_btn(ui, audio_label) {
                                 state.audio_only = !state.audio_only;
                                 command_sender(PlayerCommand::SetAudioOnly {
                                     token: snapshot.token,
@@ -2699,7 +2682,7 @@ pub fn show(
                                 state.more_options_open = false;
                             }
                             let auto_label = if state.auto_next { "✓ Auto-Next" } else { "Auto-Next" };
-                            if item_btn(ui, auto_label).clicked() {
+                            if item_btn(ui, auto_label) {
                                 state.auto_next = !state.auto_next;
                                 action.toggle_auto_next = true;
                                 state.more_options_open = false;
@@ -2711,38 +2694,39 @@ pub fn show(
                             } else {
                                 "HDR Boost (SDR)"
                             };
-                            if item_btn(ui, hdr_label).clicked() {
+                            if item_btn(ui, hdr_label) {
                                 command_sender(PlayerCommand::SetHdrBoost {
                                     token: snapshot.token,
                                     enabled: !snapshot.hdr_boost,
                                 });
                                 state.more_options_open = false;
                             }
-                            if item_btn(ui, "Picture / Color Grading").clicked() {
+                            if item_btn(ui, "Picture / Color Grading") {
                                 state.panel = Some(PlayerPanel::Picture);
                                 state.more_options_open = false;
                                 panel_just_opened = true;
                             }
-                            if item_btn(ui, "Viewing Options").clicked() {
+                            if item_btn(ui, "Viewing Options") {
                                 state.panel = Some(PlayerPanel::Viewing);
                                 state.more_options_open = false;
                                 panel_just_opened = true;
                             }
-                            if item_btn(ui, &format!("Playback speed ({:.2}x)", snapshot.speed)).clicked() {
+                            if item_btn(ui, &format!("Playback speed ({:.2}x)", snapshot.speed)) {
                                 state.panel = Some(PlayerPanel::Speed);
                                 state.more_options_open = false;
                                 panel_just_opened = true;
                             }
-                            if item_btn(ui, "Bookmarks").clicked() {
+                            if item_btn(ui, "Bookmarks") {
                                 state.panel = Some(PlayerPanel::Bookmarks);
                                 state.more_options_open = false;
                                 panel_just_opened = true;
                             }
-                            if item_btn(ui, "Queue").clicked() {
+                            if item_btn(ui, "Queue") {
                                 state.panel = Some(PlayerPanel::Queue);
                                 state.more_options_open = false;
                                 panel_just_opened = true;
                             }
+});
                         });
                 });
         }

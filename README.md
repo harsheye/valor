@@ -5,12 +5,12 @@
 <h1 align="center">Valor</h1>
 
 <p align="center">
-  <strong>A fast, native Rust desktop media player and library.</strong><br>
-  Designed around a sleek Netflix-inspired interface — scan your folders, stream remote videos and multi-part ZIP archives, pick up right where you left off, or cast to your TV.
+  <strong>A native desktop media player built with Rust and libmpv.</strong><br>
+  Browse your folders, play a link or a ZIP of episodes, and pick up where you left off.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.1.5-E50914" alt="Valor v1.1.5">
+  <img src="https://img.shields.io/badge/Version-1.2.0-E50914" alt="Valor v1.2.0">
   <img src="https://img.shields.io/badge/Rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/UI-eframe%20%2F%20egui-blue" alt="eframe / egui">
   <img src="https://img.shields.io/badge/Video-libmpv-green" alt="libmpv">
@@ -19,43 +19,39 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/harsheye/valor/releases/tag/v1.1.5"><strong>Download v1.1.5</strong></a> ·
-  <a href="docs/releases/v1.1.5.md">Release Notes</a> ·
+  <a href="https://github.com/harsheye/valor/releases/tag/v1.2.0"><strong>Download v1.2.0</strong></a> ·
+  <a href="docs/releases/v1.2.0.md">Release Notes</a> ·
   <a href="#-how-to-use">How to Use</a> ·
   <a href="#-quick-start">Build from Source</a>
 </p>
 
 ---
 
-Valor is a **native Rust** media player. Video is decoded by **libmpv** and rendered directly into the app's OpenGL surface with the egui interface drawn in the same frame — zero browser engine, near-zero idle CPU, and support for virtually every container and codec FFmpeg can decode.
+## What’s new in 1.2.0
 
-This guide showcases the **Netflix theme** and **Cinema player** — Valor's flagship interface with flat `#141414` surfaces, `#E50914` accents, hover-animated drawers, full-bleed hero banners, and distraction-free playback controls.
+**Paste a link to get started.** Valor checks whether it points to a video or an archive. Preview the movie, pick an episode or correct a TMDB match before playing. You can paste a new video into Resume without carrying over another title’s position.
 
-## 🖼️ Screenshots
+| Task | Where to go |
+| --- | --- |
+| Play a folder | Open **This Mac** or **This PC** and press the play button on a folder card. |
+| Correct a series title | Choose **Change match** in the ZIP preview. Search by title or TMDB ID and select a result for all episodes. |
+| Find a recent session | Open **History**, choose a day and narrow the list by media type or playback status. |
+| Keep resume points without a viewing log | Turn off **Keep watch history** and leave **Save playback progress** on in Settings. |
+| Share one local video | In the Cast panel choose **Share this file**, then **Copy link**. Anyone on the local network with the link can play it until you stop sharing or end playback. |
 
-### Player
-<p align="center">
-  <img src="docs/screenshots/player-playback.jpg" alt="Valor Netflix Cinema Player" width="100%">
-</p>
+## Screenshots
 
-### Player Controls & Remote ZIP Streaming
-<table>
-  <tr>
-    <td align="center" width="33%"><strong>Stream Stats (<code>?</code>)</strong></td>
-    <td align="center" width="33%"><strong>Audio &amp; Subtitles</strong></td>
-    <td align="center" width="34%"><strong>Remote ZIP Episode Picker</strong></td>
-  </tr>
-  <tr>
-    <td><img src="docs/screenshots/player-stats.png" alt="Valor Stream Stats Panel"></td>
-    <td><img src="docs/screenshots/player-tracks.jpg" alt="Valor Audio and Subtitles Drawer"></td>
-    <td><img src="docs/screenshots/network-zip-picker.jpg" alt="Valor Remote ZIP Episode Picker"></td>
-  </tr>
-</table>
+![Valor Home with a film backdrop and Continue watching](website/assets/v120-home.png)
 
-### Home &amp; Continue Watching
-<p align="center">
-  <img src="docs/screenshots/theme-netflix.png" alt="Valor Netflix Theme Home Screen" width="100%">
-</p>
+| Local folders | Watch history |
+| --- | --- |
+| ![This Mac with folder sizes and play buttons](website/assets/v120-folders.png) | ![History filters, resume actions and daily activity](website/assets/v120-history.png) |
+| **Open a stream** | **Choose an episode** |
+| ![Stream dialog for video, playlist, torrent and ZIP links](website/assets/v120-stream.png) | ![ZIP preview with four episodes and the Find match action](website/assets/v120-archive.png) |
+| **Network sources** | **Playback settings** |
+| ![Nearby devices and server connection form](website/assets/v120-network.png) | ![Playback controls and settings search](website/assets/v120-settings.png) |
+
+Captured in Valor 1.2.0 on macOS with a sample library. Select any screenshot to see it at full size.
 
 ## ✨ Features
 
@@ -65,18 +61,17 @@ This guide showcases the **Netflix theme** and **Cinema player** — Valor's fla
 - **Stream Stats (`?`)** — native scrollable drawer displaying resolution, frame rate, codec & hardware decoder (`HEVC`, `H.264`, `AV1`, `VT`, `NVDEC`, etc.), audio format, file size, throughput, buffer ahead, playback speed, seek mode, and **masked URL / token / expiry** info for remote links.
 - **Per-series audio & subtitle memory** — automatically remembers your chosen audio and subtitle tracks across episodes of the same series, including distinguishing duplicate-language tracks (e.g., a 2nd English subtitle) and respecting explicit subtitle-off choices.
 - **Instant, non-blocking track switching** — audio and subtitle changes run off the UI thread with no intrusive top tooltip pill.
-- **Exact PTS buffer bar** — the timeline shows buffered RAM and disk data accurately against playback time, with a clean red circular ring when buffering or opening media.
+- **Exact PTS buffer bar** — the timeline shows buffered RAM and disk data accurately against playback time, with a red indicator during buffering.
 - **Always on Top** — pins regular playback windows (no window size cap) as well as compact viewing.
 - **Animated Now Playing indicator** — live equalizer bars in the Episodes drawer mark the active episode, and duplicate episode titles matching the series name are suppressed.
 - **Full playback engine** — hardware decoding (`hwdec=auto-safe`), HDR tone mapping (Reinhard, BT.2390, BT.2446a, Hable) + HDR boost, libass subtitles, up to 200% volume boost with peak limiter, 10-band equalizer, skip-intro/outro, auto-next countdown, frame stepping, picture controls, and `0.25×–4×` pitch-corrected speed.
 
-### 🌐 Network Streams &amp; Remote ZIP Streaming
-- **Stream directly from remote ZIP archives** — paste up to **16 HTTP(S) ZIP links** (or `onlinezipviewer.com` wrappers) in **Network Stream**. Valor parses ZIP and ZIP64 central directories, sorts `SxxExx` episodes across multi-part archives, and streams supported entries (stored and regular 32 KiB stored-DEFLATE layouts) with full seeking over a private loopback proxy.
-- **Persistent remembered links** — links are remembered by default so remote archives survive restarts without re-pasting; resuming starts playback immediately while validating links in the background.
-- **Keep-alive ZIP cache** — leaving the player back to the library keeps the active ZIP stream and its RAM page cache (up to 96 × 2 MiB pages, playhead-nearest eviction) warm until `retention_minutes` expires, another stream opens, or Valor closes.
-- **Active-page-first prefetching** — serves the current playhead page before starting ahead prefetches, preventing speculative requests from stalling or popping ahead of playback.
-- **Rolling disk cache for direct HTTP streams** — enabled by default (3,000 MB split between rewind and read-ahead, configurable in **Settings → Playback → Network Media Handler**).
-- **Multi-link consolidation &amp; Source Picker** — playing multiple links for the same movie or show groups them under **one TMDB entry** while keeping every distinct URL. Resuming displays saved **speed, latency, and quality** stats with live background probing so you can pick the fastest or highest-quality source.
+### 🌐 Network streams and remote ZIPs
+
+- Paste a direct HTTP(S) video, an archive or multiple ZIP parts. Valor can identify links without filename extensions.
+- Play supported archive entries over HTTP range requests. Seek and switch episodes without waiting for the entire archive to download.
+- Use **Find match** or **Change match** on the preview. Title and numeric ID searches show selectable results. Spelling suggestions are optional.
+- Keep links on this device for later playback, or replace expired links from the recovery window. Saved episode progress stays separate from the series match.
 
 ### 📚 Library, TMDB &amp; History
 - **Incremental scanning &amp; BLAKE3 fingerprinting** — add folders once; unchanged files are skipped and resume positions survive renames and moves.
@@ -84,10 +79,9 @@ This guide showcases the **Netflix theme** and **Cinema player** — Valor's fla
 - **Redesigned TMDB Search &amp; Rematch** — search with **All / Movies / TV Shows** tabs (powered by `/search/multi`), numeric ID lookup across endpoints, auto-search, and full **Show ↔ Movie rematching** for both local and remote/ZIP items.
 - **History retention &amp; Trakt sync** — keeps metadata snapshots for removed files (marked **Missing** / **Temporary**), backs up sessions to local JSON, and syncs watched state with Trakt.
 - **Instant FTS5 search** — SQLite full-text search across your entire library.
-- **Flat Netflix-style modals** — **Network Stream**, **Choose Source**, and **TMDB Search &amp; Rematch** all match the `#141414` / `#303030` / `#E50914` theme.
 
 ### 🎵 Music, Casting &amp; Valor Share
-- **Music player** — dedicated view with **Tracks**, **Favourites**, **Queue**, and **Playlists**, lossless formats (`FLAC`, `WAV`, `ALAC`, `MP3`, `OGG`/`Opus`, `AAC`, `M4B`), 10-band EQ presets (**Flat**, **Bass**, **Vocals**, **Bright**), cover art, credits, lyrics, and play stats.
+- **Music player** — dedicated view with **Tracks**, **Favourites**, **Queue**, and **Playlists**, audio formats (`FLAC`, `WAV`, `ALAC`, `MP3`, `OGG`/`Opus`, `AAC`, `M4B`), 10-band EQ presets (**Flat**, **Bass**, **Vocals**, **Bright**), cover art, credits, lyrics, and play stats.
 - **Cast to TV** — DLNA, Chromecast, Roku, and AirPlay discovery (or add by IP) with Direct Play, Remux, or HLS transcoding and HDR passthrough/tone-mapping.
 - **SyncPlay (Watch Together)** — synchronized rooms across connected Valor instances.
 - **Valor Share server** — built-in LAN media server (HTTP `9472`, discovery `9473`) with encrypted X25519 + AEAD handshake, granular folder/credential/expiry rules, adaptive HLS/AAC streaming, and background tray hosting.
@@ -98,7 +92,7 @@ This guide showcases the **Netflix theme** and **Cinema player** — Valor's fla
 ## 🧭 How to Use
 
 ### 1. Download &amp; Install
-Grab the latest builds from [**Releases (v1.1.5)**](https://github.com/harsheye/valor/releases/tag/v1.1.5):
+Grab the latest builds from [**Releases (v1.2.0)**](https://github.com/harsheye/valor/releases/tag/v1.2.0):
 - **Apple Silicon Mac:** Open `Valor.dmg` and drag **Valor** into **Applications**. (Ad hoc signed, not notarized.)
 - **Windows x64 (Installer):** Run `Valor-Setup.exe`. Choose **Install** on a fresh PC, or **Update** if Valor is already in `%LOCALAPPDATA%\Valor` (quit from the system tray first — your library, history, and settings stay intact).
 - **Windows x64 (Portable):** Extract `Valor-Windows-x64-Portable.zip` and run `valor-app.exe` keeping `libmpv-2.dll` and `tools\` beside it.
@@ -108,17 +102,18 @@ Grab the latest builds from [**Releases (v1.1.5)**](https://github.com/harsheye/
 1. Open **Settings → Appearance** and select the **Netflix** theme.
 2. Select the **Cinema** player skin for the matching hover drawers, red timeline, and top-right utility bar.
 
-### 3. Add Local Media
-1. Open **Library** and click **Add folder**, or drag-and-drop files/folders directly into Valor.
-2. Browse **Movies**, **Shows**, **Videos**, and **Playlists** from the top tab bar.
-3. Click any card to view its poster, synopsis, cast, and episode list, or click **Resume** to jump straight back into playback.
+### 3. Add local media or a server
 
-### 4. Stream Remote Videos &amp; Multi-Part ZIPs
-1. Open **Network Stream** (cloud icon in the sidebar or top bar).
-2. Paste a direct HTTP(S) video link, an `onlinezipviewer.com` link, or **up to 16 ZIP archive links** (one per line, or via **+ Add part**).
-3. Click **Play** — for ZIP archives, pick a starting episode from the sorted list (`S01E01`, `S01E02`, etc.) showing part number, file size, resolution, and saved resume position.
-4. Valor remembers your links by default and keeps your active ZIP stream cached in RAM when you return to the library (until your configured retention timer expires).
-5. If you play multiple links for the same movie or show, clicking **Resume** opens the **Choose Source** picker comparing saved speed, latency, and quality across every link so you can choose the best one.
+1. Drop a folder onto **This Mac** or **This PC**. Open the card to browse its contents or press play to start the folder.
+2. For a network library, open **Network → Sources**. Enter the server details or use **Scan nearby** under **Nearby devices** to find a Valor Share server.
+3. Select a title to play it in Valor. Use **Network → Your server** to manage what you share.
+
+### 4. Stream a video or a ZIP
+
+1. Press **Ctrl+V** or **⌘V** on macOS with a link on the clipboard. You can also use **Open stream** on the Network page.
+2. For multiple ZIP parts, paste one URL per line. Wait for the movie or episode preview.
+3. Check the title, adjust **Remember links on this device** and choose **Play movie** or an episode. The list shows which episodes are played, in progress or unplayed.
+4. If the URL expires, paste fresh links into Resume. A different direct video opens with its own playback position.
 
 ### Torrent and magnet playback
 Paste a magnet or an HTTP(S) .torrent link into Network Stream, or open a local .torrent file. Choose a video from the collection. Valor also supports audio-only torrents, matching subtitle files and compatible ZIPs inside torrents. Playback depends on available peers. See [ZIP and torrent playback](docs/ZIP_AND_TORRENT_PLAYBACK.md) for seeking, storage and resume behavior.
@@ -153,6 +148,7 @@ Open **Settings → Playback → Network Media Handler** to:
 | `C` | Cycle picture fit |
 | `K` | Bookmarks panel |
 | `[` / `]` | Playback speed down / up (`0.5×–2×` in `0.25` steps) |
+| `Ctrl+V` / `⌘V` | Open a link or media path from the clipboard |
 | `Ctrl+O` / `Ctrl+Shift+O` | Open file / multiple files |
 | `Ctrl+Q` | Queue panel |
 | `F` / `F11` | Toggle fullscreen |
@@ -252,7 +248,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs formatting, cli
 
 ## 📖 Documentation
 
-- [`docs/releases/v1.1.5.md`](docs/releases/v1.1.5.md) — latest release notes.
+- [`docs/releases/v1.2.0.md`](docs/releases/v1.2.0.md) — latest release notes.
 - [`docs/REMOTE_ZIP_PLAYBACK.md`](docs/REMOTE_ZIP_PLAYBACK.md) — remote ZIP archive streaming architecture and tests.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — toolkit decisions, database schema, HDR analysis, benchmarks.
 - [`docs/SHELL_SPEC.md`](docs/SHELL_SPEC.md) — shell layout, surfaces, typography, and spacing tokens.

@@ -111,7 +111,7 @@ pub(crate) fn media_info(
                         .add(
                             Button::new(RichText::new("×").size(21.).color(TEXT))
                                 .min_size(vec2(30., 30.))
-                                .corner_radius(15)
+                                .corner_radius(crate::more::CONTROL_RADIUS)
                                 .fill(Color32::from_gray(42)),
                         )
                         .on_hover_text("Close (Esc)")
@@ -169,6 +169,8 @@ pub(crate) fn media_info(
                                     .color(MUTED_DETAIL),
                                 );
                             });
+                            ui.label(RichText::new(format!("{} session{}  ·  Position {}", h.plays,
+                                if h.plays == 1 { "" } else { "s" }, format_duration_short(h.paused_at_secs))).color(MUTED_DETAIL));
                             ui.add(
                                 egui::ProgressBar::new(progress)
                                     .fill(ACCENT)

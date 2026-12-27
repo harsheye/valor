@@ -19,8 +19,7 @@ pub enum MediaKind {
     Video,
 }
 
-/// One individual playback session, preserved for the expanded panel and
-/// for accurate day-range analytics after same-day aggregation.
+/// One playback session retained for analytics after same-day aggregation.
 #[derive(Debug, Clone)]
 pub struct HistorySessionRow {
     pub session_id: String,
@@ -969,15 +968,16 @@ mod watch_time_tests {
     }
 
     #[test]
-    fn trakt_panel_shows_pending_until_confirmed() {
-        use crate::history::{row, trakt::TraktSyncEvent, HistoryUiState};
+    fn trakt_row_shows_pending_until_confirmed() {
+        use crate::history::{row, trakt::TraktSyncEvent};
         use egui::{pos2, vec2, Event, PointerButton, Pos2, Rect};
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
         let mut textures = crate::texture_cache::LruTextureCache::new();
-        let mut history = HistoryUiState::default();
+        let mut shell = crate::shell_state::ShellState::new();
         let session = session(0., 45., 45);
-        let mut frame = |state: &HistoryUiState, click: Option<(Pos2, bool)>| {
+        let mut frame = |shell: &crate::shell_state::ShellState, click: Option<(Pos2, bool)>| {
+            let state = &shell.history_ui;
             let snap = build_history_snapshot(
                 std::slice::from_ref(&session),
                 &[],
@@ -1013,60 +1013,54 @@ mod watch_time_tests {
                 |ui| {
                     let rect = Rect::from_min_size(
                         pos2(30., 30.),
-                        vec2(1100., row::measure_expanded_height(1.)),
+                        vec2(1100., row::measure_row_height(1.)),
                     );
-                    result = row::render_expanded_panel(
-                        ui,
-                        &mut textures,
-                        rect,
-                        item,
-                        false,
-                        false,
-                        true,
-                        state.trakt.pending.contains(&item.fingerprint),
-                        1.,
-                    );
+                    result = row::render_history_row(shell, ui, &mut textures, rect, item, true, 1.);
                 },
             );
             out.textures_delta.clear();
-            let labels = out
-                .shapes
-                .into_iter()
-                .filter_map(|shape| {
-                    if let egui::Shape::Text(t) = shape.shape {
-                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() / 2.))
-                    } else {
-                        None
-                    }
-                })
-                .collect::<HashMap<_, _>>();
-            (result, labels)
+            let check = out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Circle(c) if c.radius == 8.5 || c.fill == row::SUCCESS => Some((c.center, c.fill)),
+                _ => None,
+            });
+            (result, check)
         };
-        let pos = frame(&history, None).1["Mark watched"];
-        frame(&history, Some((pos, true)));
-        let row::RowOutcome::MarkTrakt(payload) = frame(&history, Some((pos, false))).0 else {
+        let (pos, fill) = frame(&shell, None).1.unwrap();
+        assert_ne!(fill, row::SUCCESS);
+        for (dx, info) in [(-80., true), (-40., false)] {
+            let point = pos + vec2(dx, 0.);
+            frame(&shell, Some((point, true)));
+            let out = frame(&shell, Some((point, false))).0;
+            match out {
+                row::RowOutcome::OpenDetails(fp) if info => assert_eq!(fp, session.fingerprint),
+                row::RowOutcome::ToggleBookmark(fp) if !info => assert_eq!(fp, session.fingerprint),
+                _ => panic!("unexpected icon action {out:?}"),
+            }
+        }
+        frame(&shell, Some((pos, true)));
+        let row::RowOutcome::MarkTrakt(payload) = frame(&shell, Some((pos, false))).0 else {
             panic!("missing watch action")
         };
         let fp = payload.fingerprint.clone();
         assert!(matches!(
-            history.request_watch(payload.clone(), false),
+            shell.history_ui.request_watch(payload.clone(), false),
             crate::shell::ShellAction::MarkTraktWatched(_)
         ));
         assert_eq!(
-            history.request_watch(payload, false),
+            shell.history_ui.request_watch(payload, false),
             crate::shell::ShellAction::None
         );
-        let pending = frame(&history, None).1;
-        assert!(pending.contains_key("Syncing…") && !pending.contains_key("On Trakt"));
-        frame(&history, Some((pos, true)));
+        let pending = frame(&shell, None).1;
+        assert!(pending.is_none());
+        frame(&shell, Some((pos, true)));
         assert!(matches!(
-            frame(&history, Some((pos, false))).0,
+            frame(&shell, Some((pos, false))).0,
             row::RowOutcome::None
         ));
-        history
+        shell.history_ui
             .trakt
             .apply_event(TraktSyncEvent::MarkSucceeded { fingerprint: fp });
-        assert!(frame(&history, None).1.contains_key("On Trakt"));
+        assert_eq!(frame(&shell, None).1.unwrap().1, row::SUCCESS);
     }
 
     #[test]

@@ -27,6 +27,7 @@ pub enum TraktSyncEvent {
 
 #[derive(Debug, Default)]
 pub struct TraktHistoryState {
+    pub syncing: bool,
     pub watched_keys: HashSet<String>,
     pub pending: HashSet<String>,
     pub confirmed_marks: HashSet<String>,
@@ -38,6 +39,7 @@ impl TraktHistoryState {
     pub fn apply_event(&mut self, ev: TraktSyncEvent) -> Option<String> {
         match ev {
             TraktSyncEvent::WatchedCacheUpdated(keys) => {
+                self.syncing = false;
                 self.watched_keys = keys;
                 self.last_cache_refresh = Some(std::time::Instant::now());
                 None
@@ -47,6 +49,11 @@ impl TraktHistoryState {
                 self.watched_keys.insert(fingerprint.clone());
                 self.confirmed_marks.insert(fingerprint);
                 None
+            }
+            // A full history sync has no individual media fingerprint.
+            TraktSyncEvent::MarkFailed { fingerprint } if fingerprint.is_empty() => {
+                self.syncing = false;
+                Some("Could not sync Trakt history. Try again.".to_owned())
             }
             TraktSyncEvent::MarkFailed { fingerprint } => {
                 self.pending.remove(&fingerprint);

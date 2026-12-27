@@ -691,25 +691,20 @@ impl FolderCard {
         }
 
         if open_path.as_ref() == Some(data.path) {
-            let pop_w = 196.0;
+            let pop_w = 238.0;
             let screen = ui.ctx().content_rect();
             let pos = Pos2::new(
                 (more_r.right() - pop_w).clamp(screen.left() + 8.0, (screen.right() - pop_w - 8.0).max(8.0)),
-                (more_r.bottom() + 6.0).min((screen.bottom() - 180.0).max(8.0)),
+                (more_r.bottom() + 6.0).min((screen.bottom() - 210.0).max(8.0)),
             );
             let pop_area = egui::Area::new(card_id.with("more_pop"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(pos)
                 .show(ui.ctx(), |ui| {
-                    egui::Frame::new()
-                        .fill(colors::CARD)
-                        .stroke(Stroke::new(1.0, colors::BORDER))
-                        .corner_radius(CornerRadius::same(12))
-                        .inner_margin(8.0)
-                        .show(ui, |ui| {
-                            ui.set_width(pop_w - 16.0);
-                            for (idx, (lbl, col)) in [
-                                ("Open in Explorer", colors::TEXT),
+                    crate::more::frame().show(ui, |ui| {
+                            crate::more::begin(ui,224.,190.);
+                            for (idx, (lbl, _col)) in [
+                                (if cfg!(target_os="macos"){"Show in Finder"}else{"Open in Explorer"}, colors::TEXT),
                                 ("Add to playlist", colors::TEXT),
                                 ("Share to Network…", colors::TEXT),
                                 ("Rescan", colors::TEXT),
@@ -718,20 +713,7 @@ impl FolderCard {
                             .into_iter()
                             .enumerate()
                             {
-                                let (rr, rr_resp) =
-                                    ui.allocate_exact_size(vec2(pop_w - 16.0, 32.0), Sense::click());
-                                if rr_resp.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    ui.painter().rect_filled(rr, radii::BTN, colors::BTN);
-                                }
-                                ui.painter().text(
-                                    Pos2::new(rr.left() + 10.0, rr.center().y),
-                                    Align2::LEFT_CENTER,
-                                    lbl,
-                                    FontId::proportional(13.0),
-                                    col,
-                                );
-                                if rr_resp.clicked() {
+                                if crate::more::row(ui,crate::more::icon(lbl),lbl) {
                                     match idx {
                                         0 => *action = ShellAction::OpenInExplorer(data.path.clone()),
                                         1 => {

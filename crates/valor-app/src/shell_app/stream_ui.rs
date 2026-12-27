@@ -3,24 +3,24 @@ use egui::{
 };
 
 
-pub(super) const RED: Color32 = Color32::from_rgb(229, 9, 20);
+pub(super) const RED: Color32 = valor_ui::media_pages::NETFLIX_RED;
 pub(super) const SECONDARY: Color32 = Color32::from_gray(189);
 
 
 pub(super) fn dialog(id: Id) -> Modal {
     Modal::new(id)
-        .backdrop_color(Color32::from_black_alpha(196))
+        .backdrop_color(Color32::from_black_alpha(212))
         .frame(
             Frame::new()
-                .fill(Color32::from_rgb(16, 16, 20))
+                .fill(Color32::from_rgb(0x14, 0x14, 0x14))
                 .inner_margin(24)
-                .stroke(Stroke::new(1., Color32::from_white_alpha(28)))
-                .corner_radius(18)
+                .stroke(Stroke::new(1., Color32::from_white_alpha(30)))
+                .corner_radius(6)
                 .shadow(egui::Shadow {
                     offset: [0, 22],
                     blur: 52,
                     spread: 2,
-                    color: Color32::from_black_alpha(180),
+                    color: Color32::from_black_alpha(195),
                 }),
         )
 }
@@ -43,7 +43,7 @@ pub(super) fn contents<T>(
     modal.area = modal.area.fade_in(false)
         .anchor(Align2::CENTER_CENTER, offset);
     modal.backdrop_color = modal.backdrop_color.gamma_multiply(progress);
-    modal.frame = modal.frame.map(|frame| frame.multiply_with_opacity(progress));
+    modal.frame = modal.frame.map(|frame| frame.corner_radius(22).multiply_with_opacity(progress));
     modal.show(parent.ctx(), |ui| {
         ui.multiply_opacity(progress);
         ui.spacing_mut().item_spacing = vec2(8., 10.);
@@ -130,174 +130,75 @@ pub(super) fn button(label: &str, primary: bool, width: f32) -> Button<'static> 
             .strong()
             .color(Color32::WHITE),
     )
-    .fill(if primary { RED } else { Color32::from_gray(49) })
+    .fill(if primary { RED } else { Color32::from_rgb(0x26, 0x26, 0x26) })
     .stroke(Stroke::NONE)
-    .corner_radius(7)
+    .corner_radius(4)
     .min_size(vec2(width, 40.))
 }
 
-fn issue_body(ui: &mut Ui, message: &str, host: &str, reason: Option<&str>) -> bool {
-    let w = ui.available_width();
-    let (hdr, _) = ui.allocate_exact_size(vec2(w, 46.), Sense::hover());
-    let badge_c = hdr.left_center() + vec2(20., 0.);
-    let badge_r = Rect::from_center_size(badge_c, vec2(40., 40.));
-    ui.painter().rect_filled(
-        badge_r,
-        egui::CornerRadius::same(12),
-        Color32::from_rgba_unmultiplied(229, 45, 55, 44),
-    );
-    ui.painter().rect_stroke(
-        badge_r,
-        egui::CornerRadius::same(12),
-        Stroke::new(1., Color32::from_rgba_unmultiplied(255, 110, 90, 95)),
-        egui::StrokeKind::Inside,
-    );
-    let warn_ink = Stroke::new(1.7, Color32::from_rgb(255, 128, 108));
-    ui.painter().circle_stroke(badge_c, 9.5, warn_ink);
-    ui.painter().line_segment([badge_c - vec2(0., 4.5), badge_c + vec2(0., 1.2)], warn_ink);
-    ui.painter().circle_filled(badge_c + vec2(0., 4.6), 1.1, warn_ink.color);
+pub(super) fn stream_background(ui:&Ui, bg:egui::layers::ShapeIdx) {
+    let rect=ui.min_rect().expand(24.);
+    ui.painter().set(bg,valor_ui::ui_kit::dialog_surface(ui.ctx(),rect,20.));
+}
 
-    let close = close_icon(ui, hdr);
-    let tx = badge_r.right() + 14.;
-    let font = egui::FontId::proportional(if w < 280. { 16. } else { 20. });
-    let heading = valor_ui::ui_helpers::truncate_text_exact(
-        ui.painter(), "Stream unavailable", font.clone(), (w - 90.).max(50.),
-    );
-    ui.painter().text(
-        egui::pos2(tx, hdr.center().y - 10.),
-        Align2::LEFT_CENTER,
-        heading,
-        font,
-        Color32::WHITE,
-    );
-    use valor_player::remote_zip;
-    let status_pill = if let Some(reason) = reason {
-        reason
-    } else if let Some(title) = ["VAL-117","VAL-118","VAL-119","VAL-120"].into_iter()
-        .map(valor_ui::playback_dialog::explain).find(|(_,_,help)| *help == message).map(|(_,title,_)| title) {
-        title
-    } else if message == remote_zip::UNSUPPORTED {
-        "Unsupported file"
-    } else if message.contains("ZIP") || message.contains("archive") || message.contains("compression") {
-        "Archive issue"
-    } else if message == remote_zip::WEB_PAGE {
-        "Browser page"
-    } else if message == remote_zip::HOTLINK {
-        "External playback blocked"
-    } else if message == remote_zip::LIMIT {
-        "Transfer limit"
-    } else if message == remote_zip::LINK_GONE {
-        "File unavailable"
-    } else if message.to_ascii_lowercase().contains("permission")
-        || message.to_ascii_lowercase().contains("sign in")
-    {
-        "Access denied"
-    } else if message.to_ascii_lowercase().contains("expired")
-        || message.to_ascii_lowercase().contains("gone")
-        || message.to_ascii_lowercase().contains("removed")
-    {
-        "404 · Link expired"
-    } else {
-        "Connection error"
-    };
-    let pf = egui::FontId::proportional(10.5);
-    let pcol = Color32::from_rgb(255, 148, 122);
-    let status_pill = valor_ui::ui_helpers::truncate_text_exact(
-        ui.painter(), status_pill, pf.clone(), (w - 103.).max(48.),
-    );
-    let pg = ui.painter().layout_no_wrap(status_pill.clone(), pf.clone(), pcol);
-    let pr = Rect::from_min_size(
-        egui::pos2(tx, hdr.center().y + 4.),
-        vec2(pg.size().x + 14., 18.),
-    );
-    ui.painter().rect_filled(pr, egui::CornerRadius::same(9), Color32::from_rgba_unmultiplied(245, 110, 68, 34));
-    ui.painter().rect_stroke(
-        pr,
-        egui::CornerRadius::same(9),
-        Stroke::new(1., Color32::from_rgba_unmultiplied(245, 130, 88, 90)),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().text(pr.center(), Align2::CENTER_CENTER, status_pill, pf, pcol);
-
-    ui.add_space(10.);
-    ui.label(
-        RichText::new(message)
-            .size(13.5)
-            .color(Color32::from_gray(182)),
-    );
-
-    if !host.trim().is_empty() {
-        ui.add_space(8.);
-        let (chip, _) = ui.allocate_exact_size(vec2(w, 38.), Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(chip, egui::CornerRadius::same(10), Color32::from_rgb(24, 24, 30));
-        p.rect_stroke(
-            chip,
-            egui::CornerRadius::same(10),
-            Stroke::new(1., Color32::from_white_alpha(20)),
-            egui::StrokeKind::Inside,
-        );
-        let gc = chip.left_center() + vec2(20., 0.);
-        let gs = Stroke::new(1.2, Color32::from_gray(155));
-        p.circle_stroke(gc, 6.5, gs);
-        p.line_segment([gc - vec2(6.5, 0.), gc + vec2(6.5, 0.)], gs);
-        p.add(egui::Shape::ellipse_stroke(gc, vec2(3.1, 6.5), gs));
-        let hf = egui::FontId::proportional(12.5);
-        let ht = valor_ui::ui_helpers::truncate_text_exact(p, host, hf.clone(), (w - 48.).max(80.));
-        p.text(
-            chip.left_center() + vec2(36., 0.),
-            Align2::LEFT_CENTER,
-            ht,
-            hf,
-            Color32::from_gray(205),
-        );
-    }
-
-    ui.add_space(14.);
+pub(super) fn stream_header(ui:&mut Ui, title:&str, failed:bool)->bool{
+    let w=ui.available_width();
+    let compact=ui.ctx().content_rect().height()<if failed {510.}else{640.};
+    let h=if compact{48.}else if failed{148.}else{120.};
+    if !compact {ui.add_space(14.);}
+    let (row,_)=ui.allocate_exact_size(vec2(w,h),Sense::hover());
+    let close=close_icon(ui,Rect::from_min_size(row.min,vec2(w,28.)));
+    let p=ui.painter();
+    let monitor=Rect::from_center_size(row.center()-vec2(0.,5.),vec2(h*1.42,h*0.86));
+    let rose=Color32::from_rgb(233,116,139);
+    let stroke=Stroke::new(if compact{2.}else{3.},rose);
+    p.rect(monitor,10,Color32::from_rgb(14,12,13),Stroke::new(1.,rose),egui::StrokeKind::Inside);
+    let c=monitor.center();
+    let d=h*0.13;
+    p.add(egui::Shape::closed_line(vec![c+vec2(-d*0.7,-d),c+vec2(d,0.),c+vec2(-d*0.7,d)],stroke));
+    if failed {p.line_segment([c+vec2(-d,d)*1.7,c+vec2(d,-d)*1.7],stroke);}
+    p.rect_filled(Rect::from_center_size(row.center_bottom()-vec2(0.,2.),vec2(h*0.58,4.)),2,rose);
+    if !compact {ui.add_space(20.);}
+    ui.vertical_centered(|ui|{
+        ui.label(RichText::new(title).strong().size(if w<300.{18.}else if compact{22.}else{29.}).color(Color32::WHITE));
+    });
     close
 }
 
-pub(super) fn error_dialog(ui: &mut Ui, message: &str, host: &str) -> (bool, bool, bool, bool) {
-    let w = width(ui.ctx(), 460.);
-    ui.set_width(w);
-    let close = issue_body(ui, message, host, None);
-    let mut retry = false;
-    let mut paste_new = false;
-    let mut edit = false;
-    ui.allocate_ui_with_layout(vec2(w, 36.), egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true), |ui| {
-        ui.spacing_mut().item_spacing.x = 6.;
-        let retry_btn = Button::new(
-            RichText::new("Retry").size(13.5).strong().color(Color32::WHITE),
-        )
-        .fill(RED)
-        .stroke(Stroke::NONE)
-        .corner_radius(9)
-        .min_size(vec2(72., 36.));
-        if ui.add(retry_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            retry = true;
-        }
-        let edit_btn = Button::new(
-            RichText::new("Edit links").size(13.5).color(Color32::WHITE),
-        )
-        .fill(Color32::from_rgb(38, 38, 46))
-        .stroke(Stroke::new(1., Color32::from_white_alpha(26)))
-        .corner_radius(9)
-        .min_size(vec2(84., 36.));
-        if ui.add(edit_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            edit = true;
-        }
-        let paste_btn = Button::new(
-            RichText::new("Paste new link").size(13.5).color(Color32::WHITE),
-        )
-        .fill(Color32::from_rgb(38, 38, 46))
-        .stroke(Stroke::new(1., Color32::from_white_alpha(26)))
-        .corner_radius(9)
-        .min_size(vec2(104., 36.));
-        if ui.add(paste_btn).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            paste_new = true;
-        }
+fn issue_body(ui:&mut Ui,message:&str,host:&str,reason:Option<&str>)->bool{
+    ui.spacing_mut().item_spacing.y=6.;
+    let denied=message==valor_player::remote_zip::ACCESS_DENIED;
+    let close=stream_header(ui,reason.unwrap_or("Can’t play this stream"),true);
+    ui.vertical_centered(|ui|{
+        let detail=if denied{"The provider denied access to this link."}else{message};
+        let msg=ui.label(RichText::new(detail).size(if ui.available_width()>480. {16.} else {13.5}).color(Color32::from_gray(215)));
+        if !host.is_empty(){msg.on_hover_text(format!("{host}\n{message}"));}
     });
-    (retry, paste_new, edit, close)
+    ui.add_space(5.);
+    close
+}
+
+pub(super) fn error_dialog(ui:&mut Ui,message:&str,host:&str)->(bool,bool,bool,bool){
+    let w=width(ui.ctx(),if ui.ctx().content_rect().height()<510.{460.}else{610.});
+    ui.set_width(w);
+    let bg=ui.painter().add(egui::Shape::Noop);
+    let close=issue_body(ui,message,host,None);
+    let mut retry=false;
+    let mut edit=false;
+    let paste=ui.vertical_centered(|ui|{
+        let wide=ui.ctx().content_rect().height()>=510.;
+        if wide { ui.add_space(10.); }
+        ui.add(button("Paste new link",true,w.min(256.)).fill(Color32::from_rgb(198,40,34)).corner_radius(26).min_size(vec2(w.min(256.),if wide{52.}else{40.}))).clicked()
+    }).inner;
+    if ui.ctx().content_rect().height()>=510. {ui.add_space(12.);}
+    ui.horizontal(|ui|{
+        ui.spacing_mut().item_spacing.x=0.;
+        ui.add_space((w-176.)/2.);
+        retry=ui.add_sized([88.,32.],Button::new("Retry").frame(false)).clicked();
+        edit=ui.add_sized([88.,32.],Button::new("Edit links").frame(false)).clicked();
+    });
+    stream_background(ui,bg);
+    (retry,paste,edit,close)
 }
 
 pub(super) enum Recovery<'a> {
@@ -317,6 +218,7 @@ pub(super) fn remote_issue(
     let (code, title, help) = explain(raw);
     let modal = contents(parent, reduced, |ui| {
         ui.set_width(width(ui.ctx(), 540.));
+        let bg=ui.painter().add(egui::Shape::Noop);
         let close = issue_body(ui, help, "", Some(title));
         let mut choice = close.then_some(Choice::Back);
         ui.horizontal_wrapped(|ui| {
@@ -339,6 +241,7 @@ pub(super) fn remote_issue(
             }
             ui.colored_label(SECONDARY, code);
         });
+        stream_background(ui,bg);
         choice
     });
     if modal.should_close() { Some(Choice::Back) } else { modal.inner }
@@ -383,9 +286,45 @@ mod tests {
                 }
                 heights.push(painted.height());
             }
-            assert!(heights[2] < heights[1] - 80.);
+            // The taller error illustration has its own stable, centered layout.
+            assert!((310.0..440.0).contains(&heights[2]), "{heights:?}");
             assert_eq!(heights[2], heights[3]);
             assert_eq!(heights[4], heights[1]);
+        }
+    }
+
+    #[test]
+    fn quit_dialog_actions_and_escape() {
+        for (label, quit) in [("Keep playing", false), ("Quit Valor", true), ("Escape", false)] {
+            let ctx = Context::default();
+            let mut pos = egui::Pos2::ZERO;
+            for frame in 0..5 {
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(360., 400.))),
+                    ..Default::default()
+                };
+                if label == "Escape" && frame == 4 {
+                    input.events.push(egui::Event::Key {
+                        key: egui::Key::Escape, physical_key: None, pressed: true,
+                        repeat: false, modifiers: Default::default(),
+                    });
+                } else if label != "Escape" && frame >= 3 {
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    input.events.push(egui::Event::PointerButton {
+                        pos, button: egui::PointerButton::Primary, pressed: frame == 3,
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut result = None;
+                let mut out = ctx.run_ui(input, |ui| result = confirm_quit(ui.ctx()));
+                out.textures_delta.clear();
+                for shape in out.shapes {
+                    if let egui::Shape::Text(t) = shape.shape {
+                        if t.galley.text() == label { pos = t.pos + t.galley.size() * 0.5; }
+                    }
+                }
+                assert_eq!(result, (frame == 4).then_some(quit), "{label}");
+            }
         }
     }
 
@@ -501,12 +440,12 @@ mod tests {
                 out.textures_delta.clear();
                 if !loading {
                     assert!(body.center().distance(screen.center()) < 1., "{body:?}");
-                    assert!(body.height() < 250. && body.width() <= 461., "{body:?}");
+                    assert!(body.height() < 440. && body.width() <= 611. && screen.contains_rect(body), "{body:?}");
                     if let Some(previous) = last_error {
                         assert_eq!(body, previous);
                     }
                     last_error = Some(body);
-                    for label in ["Access denied", "Retry", "Edit links", "Paste new link"] {
+                    for label in ["Can’t play this stream", "The provider denied access to this link.", "Retry", "Edit links", "Paste new link"] {
                         assert!(out.shapes.iter().any(|s| matches!(&s.shape,
                             egui::Shape::Text(t) if t.galley.text() == label &&
                             body.expand(1.).contains_rect(Rect::from_min_size(t.pos, t.galley.size()))
@@ -563,4 +502,50 @@ mod tests {
             }
         }
     }
+}
+
+/// Dismissal always keeps the current playback session.
+pub(super) fn confirm_quit(ctx: &Context) -> Option<bool> {
+    use valor_ui::cnx_kit::{draw_cnx_icon, CnxIcon};
+    let modal = dialog(Id::unique("confirm_quit_playing")).show(ctx, |ui| {
+        let w = width(ctx, 384.);
+        ui.set_width(w);
+        ui.spacing_mut().item_spacing = vec2(10., 8.);
+        if header(ui, "Quit Valor?", true) {
+            return Some(false);
+        }
+        ui.add_space(4.);
+        ui.label(RichText::new("Playback is still in progress. Quitting will stop playback and close Valor.")
+            .size(15.).color(SECONDARY));
+        ui.add_space(14.);
+        let compact = w < 310.;
+        let size = vec2(if compact { w } else { (w - 10.) / 2. }, 46.);
+        let mut answer = None;
+        let mut actions = |ui: &mut Ui| {
+            for (quit, label, glyph) in [(false, "Keep playing", CnxIcon::PlayFilled), (true, "Quit Valor", CnxIcon::StopSquare)] {
+                let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+                let hot = response.hovered() || response.has_focus();
+                let fill = match (quit, hot) {
+                    (true, true) => Color32::from_rgb(248, 30, 41),
+                    (true, false) => RED,
+                    (false, true) => Color32::from_gray(76),
+                    (false, false) => Color32::from_gray(48),
+                };
+                let painter = ui.painter();
+                painter.rect_filled(rect, 8., fill);
+                if response.has_focus() {
+                    painter.rect_stroke(rect.expand(2.), 10., Stroke::new(2., Color32::WHITE), egui::StrokeKind::Outside);
+                }
+                let text = painter.layout_no_wrap(label.into(), egui::FontId::proportional(14.), Color32::WHITE);
+                let center = rect.center() - vec2(text.size().x * 0.5 + 4., 0.);
+                draw_cnx_icon(painter, Rect::from_center_size(center, vec2(17., 17.)), glyph, Color32::WHITE, 1.6);
+                painter.galley(rect.center() + vec2(12., 0.) - text.size() * 0.5, text, Color32::WHITE);
+                if response.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() { answer = Some(quit); }
+            }
+        };
+        if compact { actions(ui); } else { ui.horizontal(actions); }
+        answer
+    });
+    modal.inner.or_else(|| modal.should_close().then_some(false))
 }

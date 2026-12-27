@@ -299,6 +299,8 @@ pub struct ValorShareSettings {
     #[serde(default)]
     pub stream_normalize_loudness: bool,
     #[serde(default)]
+    pub stream_burn_subtitles: bool,
+    #[serde(default)]
     pub private_sharing: bool,
     #[serde(default = "default_true")]
     pub client_compatibility: bool,
@@ -330,6 +332,7 @@ impl Default for ValorShareSettings {
             stream_force_sdr: false,
             stream_force_stereo: false,
             stream_normalize_loudness: false,
+            stream_burn_subtitles: false,
             private_sharing: false,
             client_compatibility: true,
             rules: Vec::new(),
@@ -448,6 +451,8 @@ pub struct Settings {
     pub ambiance_glow: bool,
     pub glass_blur_enabled: bool,
     pub pause_info_card: bool,
+    pub keep_watch_history: bool,
+    pub save_playback_progress: bool,
     pub subtitles_overlay: bool,
     pub stats_overlay: bool,
     pub timeline_peek: bool,
@@ -495,6 +500,8 @@ pub struct Settings {
     pub tmdb_api_key: String,
     #[serde(default)]
     pub omdb_api_key: String,
+    #[serde(default = "default_true")]
+    pub omdb_enabled: bool,
     #[serde(default)]
     pub theintrodb_api_key: String,
     #[serde(default = "default_true")]
@@ -506,6 +513,7 @@ pub struct Settings {
     pub opensubtitles_auto_download: bool,
     pub opensubtitles_hash_match: bool,
     pub discord_rpc_enabled: bool,
+    pub discord_client_id: String,
     #[serde(default = "default_true")]
     pub audio_lyrics: bool,
     #[serde(default = "default_true")]
@@ -567,6 +575,8 @@ impl Default for Settings {
             ambiance_glow: true,
             glass_blur_enabled: true,
             pause_info_card: true,
+            keep_watch_history: true,
+            save_playback_progress: true,
             subtitles_overlay: true,
             stats_overlay: false,
             timeline_peek: true,
@@ -595,6 +605,7 @@ impl Default for Settings {
             tmdb_enabled: false,
             tmdb_api_key: String::new(),
             omdb_api_key: String::new(),
+            omdb_enabled: true,
             theintrodb_api_key: String::new(),
             theintrodb_enabled: true,
             introdb_enabled: true,
@@ -603,6 +614,7 @@ impl Default for Settings {
             opensubtitles_auto_download: true,
             opensubtitles_hash_match: true,
             discord_rpc_enabled: false,
+            discord_client_id: String::new(),
             music_eq: MusicEq::default(),
             audio_lyrics: true,
             audio_credits: true,
@@ -713,6 +725,19 @@ mod tests {
         assert_eq!(loaded.network_cache.ram_split(), (64, 192));
         s.network_cache.disk_mb = i32::MAX;
         assert_eq!(s.network_cache.normalized().disk_mb, 3000);
+    }
+
+    #[test]
+    fn output_and_privacy_defaults_survive_old_configs_and_roundtrip() {
+        let mut settings: Settings = toml::from_str("version = 1").unwrap();
+        assert!(settings.keep_watch_history && settings.save_playback_progress);
+        assert!(!settings.valor_share.stream_burn_subtitles);
+        settings.keep_watch_history = false;
+        settings.valor_share.stream_burn_subtitles = true;
+        let saved = toml::to_string(&settings).unwrap();
+        let restored: Settings = toml::from_str(&saved).unwrap();
+        assert_eq!(restored, settings);
+        assert!(!restored.cast.always_burn_subtitles);
     }
 
     #[test]

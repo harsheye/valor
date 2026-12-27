@@ -306,8 +306,8 @@ fn format_track_label(tr: &PlayerTrack, dup_idx: usize) -> String {
 }
 
 pub(crate) fn show_window_actions(ui: &Ui, win_rect: Rect, state: &mut PlayerUiState, action: &mut PlayerUiAction) {
-    if !state.is_fullscreen {
-        let left = cfg!(target_os = "macos");
+    if !cfg!(target_os = "macos") && !state.is_fullscreen {
+        let left = false;
         let anchor = if left { Align2::LEFT_TOP } else { Align2::RIGHT_TOP };
         let corner_zone = anchor.align_size_within_rect(vec2(160., if left { 34. } else { 56. }), win_rect);
         let in_corner = ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| corner_zone.contains(p));

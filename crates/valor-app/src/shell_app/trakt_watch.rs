@@ -21,6 +21,7 @@ impl ValorShellApp {
     pub(super) fn reset_trakt_account(&mut self) {
         // Replies from the old account must not update the new account's history.
         (self.trakt_tx, self.trakt_rx) = mpsc::channel();
+        self.state.api_connection_checking.remove("trakt");
         self.state.history_ui.trakt = Default::default();
         self.state.history_ui.repeat_watch = None;
         self.state.history_ui.cached_snapshot = None;
@@ -52,7 +53,7 @@ impl ValorShellApp {
     pub(super) fn submit_trakt_watch(&mut self, mut payload: TraktMarkPayload) {
         let token = self.state.settings.trakt_access_token.trim().to_owned();
         // Carry the TMDB token so the worker can resolve missing show/movie IDs off the UI thread.
-        let tmdb_token = load_tmdb_token(&self.state.settings.tmdb_api_key);
+        let tmdb_token = self.tmdb_token.clone();
         let tx = self.trakt_tx.clone();
         let fingerprint = payload.fingerprint.clone();
         let result = std::thread::Builder::new()
