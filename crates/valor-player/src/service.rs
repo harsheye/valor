@@ -623,7 +623,10 @@ impl PlayerService {
                     snap.state = PlaybackState::Loading;
                     snap.error_message = None;
                     snap.seek_blocked = is_remote_stream_path(&path);
-                    snap.buffered_seek = None; snap.ram_ranges.clear(); snap.disk_ranges.clear();
+                    snap.buffered_seek = None;
+                    snap.queued_range = None;
+                    snap.cache_pause = None;
+                    snap.ram_ranges.clear(); snap.disk_ranges.clear();
                     snap.transfer = None;
                     snap.zip_connections = None;
                     snap.range_stats = None;
@@ -674,6 +677,8 @@ impl PlayerService {
                         let target = if dur > 0.0 { clamped.min(dur) } else { clamped };
                         let target = snap.seek_target(target);
                         snap.position_secs = target;
+                        snap.cache_pause = None;
+                        snap.queued_range = None;
                         let remote = snap.path.as_deref().is_some_and(is_remote_stream_path);
                         snap.seek_in_progress |= remote;
                         (target, remote)
@@ -710,6 +715,8 @@ impl PlayerService {
                         let target = if dur > 0.0 { clamped.min(dur) } else { clamped };
                         let target = snap.seek_target(target);
                         snap.position_secs = target;
+                        snap.cache_pause = None;
+                        snap.queued_range = None;
                         let remote = snap.path.as_deref().is_some_and(is_remote_stream_path);
                         snap.seek_in_progress |= remote;
                         (target, remote)
@@ -740,6 +747,8 @@ impl PlayerService {
                         let target = if dur > 0.0 { clamped.min(dur) } else { clamped };
                         let target = snap.seek_target(target);
                         snap.position_secs = target;
+                        snap.cache_pause = None;
+                        snap.queued_range = None;
                         // Keep the requested playhead position until the seek settles.
                         snap.seek_in_progress = true;
                         (target, snap.path.as_deref().is_some_and(is_remote_stream_path))
@@ -771,6 +780,8 @@ impl PlayerService {
                         let target = if dur > 0.0 { clamped.min(dur) } else { clamped };
                         let target = snap.seek_target(target);
                         snap.position_secs = target;
+                        snap.cache_pause = None;
+                        snap.queued_range = None;
                         snap.seek_in_progress = true;
                         (target, snap.path.as_deref().is_some_and(is_remote_stream_path))
                     } else {
@@ -781,7 +792,7 @@ impl PlayerService {
                 let (lock, cv) = &*self.seek_slot;
                 if let Ok(mut guard) = lock.lock() {
                     guard.schedule_skip(token, remote, Instant::now());
-                    guard.pending = Some((token, PendingSeekTarget::SkipAbsolute { seconds: target, exact: false }));
+                    guard.pending = Some((token, PendingSeekTarget::SkipAbsolute { seconds: target, exact: true }));
                     cv.notify_one();
                 }
                 Ok(())
@@ -1309,7 +1320,7 @@ impl PlayerCore {
             }
             PlayerCommand::SkipRel { token, seconds } if token == active_token => {
                 let cur = self.snapshot.read().position_secs.max(0.0);
-                self.begin_skip((cur + seconds).max(0.0), false);
+                self.begin_skip((cur + seconds).max(0.0), true);
             }
             PlayerCommand::FrameStep { token } if token == active_token => self
                 .mpv()?
@@ -1941,7 +1952,9 @@ impl PlayerCore {
         if self.seek_slot.0.lock().is_ok_and(|slot| slot.pending.is_some()) {
             return;
         }
-        if skip.token == self.token && skip.started_at.elapsed().as_secs() < 2
+        // An exact seek on a slow link can still be decoding from the prior
+        // keyframe after two seconds. Keep the requested base until it settles.
+        if skip.token == self.token && skip.started_at.elapsed().as_secs() < 30
             && self.mpv.as_ref().is_some_and(|mpv| mpv.get_property::<bool>("seeking").unwrap_or(false)) {
             return;
         }
@@ -2613,7 +2626,10 @@ impl PlayerCore {
                         snapshot.token = self.token;
                         snapshot.start_offset_secs = self.start_offset_secs;
                         snapshot.seek_blocked = seek_blocked;
-                        snapshot.buffered_seek = None; snapshot.ram_ranges.clear(); snapshot.disk_ranges.clear();
+                        snapshot.buffered_seek = None;
+                        snapshot.queued_range = None;
+                        snapshot.cache_pause = None;
+                        snapshot.ram_ranges.clear(); snapshot.disk_ranges.clear();
                         snapshot.server_started_stream = self.server_started_stream;
                         snapshot.chapters = chapters;
                         snapshot.file_size_bytes = file_size_bytes;
@@ -2792,6 +2808,7 @@ impl PlayerCore {
                         cache.protect_playhead(playback_byte);
                     }
                     let disk = self.remote.disk.as_ref().map(|cache| cache.timeline(duration)).unwrap_or_default();
+                    let queued = crate::remote::queued_range(mpv, self.start_offset_secs);
                     let ram = crate::remote::packet_ranges(mpv).into_iter()
                         .map(|(a,b)| (a + self.start_offset_secs, b + self.start_offset_secs)).collect();
                     let mut snap = self.snapshot.write();
@@ -2806,6 +2823,7 @@ impl PlayerCore {
                         };
                         snap.disk_ranges = disk;
                         snap.ram_ranges = ram;
+                        snap.queued_range = queued.filter(|_| !snap.seek_in_progress);
                         snap.sequential_only = self
                             .remote
                             .disk
@@ -3006,7 +3024,18 @@ impl PlayerCore {
                     // window is satisfied (cache-pause-wait), at which
                     // point paused-for-cache clears and we go Playing.
                     let cache_paused = mpv.get_property::<bool>("paused-for-cache").unwrap_or(false);
+                    // mpv reports progress toward its active cache-pause threshold,
+                    // including changes to the wait target during recovery.
+                    let filling = cache_paused && !paused && !self.remote.paused_for_resume
+                        && !mpv.get_property::<bool>("seeking").unwrap_or(true);
+                    let percent = if filling && mpv.get_property::<f64>("demuxer-cache-duration")
+                        .is_ok_and(|secs| secs.is_finite() && secs >= 0.) {
+                        mpv.get_property::<i64>("cache-buffering-state").ok()
+                            .filter(|v| (0..100).contains(v)).map(|v| v as u8)
+                    } else { None };
                     let mut snap = self.snapshot.write();
+                    snap.cache_pause = (filling && !snap.seek_in_progress && !snap.retry_in_progress)
+                        .then(|| (snap.cache_pause.map_or_else(Instant::now, |p| p.0), percent));
                     if self.remote.paused_for_resume {
                         snap.state = PlaybackState::Buffering;
                     } else if snap.state == PlaybackState::Playing && (paused || cache_paused) {
@@ -4744,7 +4773,10 @@ fn publish_item(
         .then(|| crate::VideoTransition::AwaitingFrame(Instant::now()));
     state.seek_blocked = is_remote;
     state.zip_byte_position = None;
-    state.buffered_seek = None; state.ram_ranges.clear(); state.disk_ranges.clear();
+    state.buffered_seek = None;
+    state.queued_range = None;
+    state.cache_pause = None;
+    state.ram_ranges.clear(); state.disk_ranges.clear();
     state.sequential_only = false;
     state.path = Some(path.clone());
     state.title = Some(title.clone());
@@ -5341,6 +5373,82 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "run scripts/test_buffering.py for the throttled long-GOP fixture"]
+    fn playback_buffering_and_skips() {
+        use super::*;
+        let stall = std::env::var_os("VALOR_TEST_STALL").is_some();
+        let player = PlayerService::spawn(None);
+        player.set_network_cache(NetworkCache {
+            disk_enabled: !stall, disk_mb: 64, retention_minutes: 0, ..Default::default()
+        });
+        player.send(PlayerCommand::Open {
+            paths: vec![std::env::var("VALOR_STRESS_URL").unwrap().into()],
+            start_index: 0, start_position_secs: 0., origin: Default::default(), server_started: false,
+        }).unwrap();
+
+        let start = Instant::now();
+        let mut next = start;
+        let mut count = 0;
+        let mut base = None;
+        let mut accelerated = false;
+        let mut measured = false;
+        let mut drained = false;
+        let mut resumed = false;
+        loop {
+            std::thread::sleep(Duration::from_millis(10));
+            player.pump();
+            let s = player.snapshot().read().clone();
+            assert!(start.elapsed() < Duration::from_secs(35), "{:?} at {}", s.state, s.position_secs);
+            assert_ne!(s.state, PlaybackState::Error);
+            let Some(core) = player.core.try_lock() else { continue };
+            let Some(m) = &core.mpv else { continue };
+            let Ok(pts) = m.get_property::<f64>("time-pos") else { continue };
+            let playing = s.state == PlaybackState::Playing && !s.seek_in_progress
+                && !m.get_property::<bool>("seeking").unwrap_or(true)
+                && !m.get_property::<bool>("paused-for-cache").unwrap_or(true);
+            if stall {
+                if !accelerated && playing && pts > 0.1 {
+                    m.set_property("speed", 3.0_f64).unwrap();
+                    accelerated = true;
+                }
+                if pts > 20. && s.state == PlaybackState::Buffering {
+                    drained |= s.queued_range.is_none() && crate::remote::forward_bytes(m) == Some(0);
+                    measured |= s.cache_pause.is_some_and(|(since, pct)|
+                        since.elapsed().as_millis() >= 1500 && matches!(pct, Some(1..=99)));
+                }
+                if measured && playing {
+                    assert!(s.cache_pause.is_none());
+                    resumed |= s.queued_range.is_some_and(|(a,b)| a <= pts + 1. && b > pts + 1.)
+                        && !s.ram_ranges.iter().any(|&(a,b)| a <= pts && pts <= b)
+                        && crate::remote::forward_bytes(m).unwrap_or_default() > 0;
+                }
+                if pts > 31. {
+                    assert!(drained && measured && resumed, "drained={drained} measured={measured} resumed={resumed}");
+                    break;
+                }
+                continue;
+            }
+            drop(core);
+            if playing && pts > 0.4 && !s.seek_blocked {
+                base.get_or_insert(s.position_secs);
+            }
+            let Some(origin) = base else { continue };
+            if count < 3 && Instant::now() >= next {
+                player.send(PlayerCommand::SkipRel { token: s.token, seconds: 10. }).unwrap();
+                count += 1;
+                next = Instant::now() + Duration::from_millis(170);
+            } else if count == 3 && playing && pts > origin + 30.25 {
+                assert!(pts < origin + 32., "landed at {pts}");
+                player.send(PlayerCommand::SkipRel { token: s.token, seconds: -10. }).unwrap();
+                count += 1;
+            } else if count == 4 && playing && pts > origin + 20.75 && pts < origin + 22. {
+                break;
+            }
+        }
+    }
+
 
     #[test]
     #[ignore = "run scripts/stress_remote.py with a local test clip"]

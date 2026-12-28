@@ -1616,6 +1616,7 @@ fn direct_movie_selector_displays_clean_title_without_episode_tags_or_add_part()
             assert!(center.distance(screen.center()) < 1., "{center:?}");
         }
         if frame == 2 {
+            stream_ui::assert_translucent_backdrop(&out, screen);
             texts = out
                 .shapes
                 .iter()
@@ -2058,6 +2059,9 @@ mod matching_tests {
                 closed = modal.should_close() || action.close;
             });
             out.textures_delta.clear();
+            if frame == 2 {
+                stream_ui::assert_translucent_backdrop(&out, ctx.content_rect());
+            }
             assert_eq!(closed, frame == 12);
             assert_eq!(action.pick, (frame == 7).then_some(0), "frame {frame}");
             assert_eq!(remember, frame >= 10);

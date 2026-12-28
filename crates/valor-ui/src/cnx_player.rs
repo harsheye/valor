@@ -392,7 +392,7 @@ pub(crate) fn paint_cache_ranges(
     let has_disk = !snapshot.disk_ranges.is_empty();
     let has_ram = !snapshot.ram_ranges.is_empty();
     let fallback = (!has_disk && !has_ram).then_some(snapshot.buffered_seek).flatten();
-    if !has_disk && !has_ram && fallback.is_none() {
+    if !has_disk && !has_ram && fallback.is_none() && snapshot.queued_range.is_none() {
         return;
     }
     let painter = ui.painter();
@@ -428,6 +428,9 @@ pub(crate) fn paint_cache_ranges(
         draw_span(start, end, disk_col);
     }
     for &(start, end) in &snapshot.ram_ranges {
+        draw_span(start, end, ram_col);
+    }
+    if let Some((start, end)) = snapshot.queued_range {
         draw_span(start, end, ram_col);
     }
     if let Some((start, end)) = fallback {
@@ -791,18 +794,9 @@ pub fn show_cnx_player(
         state.prefers_reduced_motion,
     );
 
-    // Loading spinner: stays until Playing (first frame), gone the
-    // moment playback starts. CNX previously had no spinner at all.
-    if matches!(
-        snapshot.state,
-        PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking
-    ) {
-        let center = layout.video.center();
-        let t = if state.prefers_reduced_motion { ui.input(|i| i.time) * 0.25 } else {
-            ui.ctx().request_repaint();
-            ui.input(|i| i.time)
-        };
-        crate::spinner::render_red_arc_spinner(ui, center, 26.0, t);
+    if matches!(snapshot.state, PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking)
+        || snapshot.seek_in_progress {
+        crate::spinner::buffering_loader(ui, layout.video, theme_accent, state.prefers_reduced_motion, snapshot);
     }
 
     if let Some(cmd) = subtitle_margin_change(ui, snapshot.token, compute_static_sub_margin_y(&layout)) {
@@ -824,20 +818,20 @@ pub fn show_cnx_player(
                     command_sender(PlayerCommand::Play { token: snapshot.token });
                 }
             }
-            if i.key_pressed(Key::ArrowLeft) {
+            for _ in 0..i.num_presses(Key::ArrowLeft) {
                 if i.modifiers.alt {
                     action.leave = true;
                 } else {
                     let delta = state.skip_secs.max(1.0);
                     crate::player_ui::issue_skip_rel(state, snapshot, -delta, command_sender);
-                    let new_pos = (snapshot.position_secs - delta).max(0.0);
+                    let new_pos = state.seek_hold.map_or(snapshot.position_secs, |(pos, _)| pos);
                     push_osd(state, &fmt_time_hms(new_pos, false));
                 }
             }
-            if i.key_pressed(Key::ArrowRight) {
+            for _ in 0..i.num_presses(Key::ArrowRight) {
                 let delta = state.skip_secs.max(1.0);
                 crate::player_ui::issue_skip_rel(state, snapshot, delta, command_sender);
-                let new_pos = (snapshot.position_secs + delta).min(snapshot.duration_secs.max(0.0));
+                let new_pos = state.seek_hold.map_or(snapshot.position_secs, |(pos, _)| pos);
                 push_osd(state, &fmt_time_hms(new_pos, false));
             }
             if i.key_pressed(Key::ArrowUp) {
@@ -3419,6 +3413,29 @@ mod tests {
     }
 
     #[test]
+    fn queued_packets_survive_resume_without_extending_seekability() {
+        let ctx = egui::Context::default();
+        let track = Rect::from_min_size(pos2(10., 30.), vec2(600., 4.));
+        let mut s = PlayerSnapshot {
+            state: PlaybackState::Playing, position_secs: 28., duration_secs: 60.,
+            ram_ranges: vec![(0., 19.96)], queued_range: Some((28., 34.)),
+            ..Default::default()
+        };
+        assert!(!s.playable_landing(30.));
+        let painted = |snapshot: &PlayerSnapshot| {
+            let mut out = ctx.run_ui(Default::default(), |ui| paint_buffered_seek(ui, track, snapshot));
+            out.textures_delta.clear();
+            out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Rect(r)
+                if (r.rect.left() - 290.).abs() < 0.1 && (r.rect.right() - 350.).abs() < 0.1))
+        };
+        assert!(painted(&s));
+        s.ram_ranges.clear();
+        assert!(painted(&s));
+        s.queued_range = None;
+        assert!(!painted(&s));
+    }
+
+    #[test]
     fn smooth_seek_rel_pins_dot_and_compounds_deltas() {
         let ctx = egui::Context::default();
         let tokens = crate::shell_tokens::ShellTokens::default();
@@ -3444,7 +3461,7 @@ mod tests {
                 pressed: true,
                 repeat: false,
                 modifiers: egui::Modifiers::NONE,
-            }],
+            }; 2],
             vec![egui::Event::Key {
                 key: Key::ArrowRight,
                 physical_key: None,
@@ -3482,8 +3499,8 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(seek_targets, vec![10.0, 10.0], "rapid skips must compound cleanly via seek_hold");
-        assert_eq!(ui_state.seek_hold.map(|(p, _)| p), Some(120.0));
+        assert_eq!(seek_targets, vec![10.0, 10.0, 10.0], "rapid skips must compound cleanly via seek_hold");
+        assert_eq!(ui_state.seek_hold.map(|(p, _)| p), Some(130.0));
     }
 
     #[test]

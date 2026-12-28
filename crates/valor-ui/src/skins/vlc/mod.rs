@@ -209,10 +209,10 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             if i.key_pressed(Key::Space) {
                 controller.toggle();
             }
-            if i.key_pressed(Key::ArrowLeft) {
+            for _ in 0..i.num_presses(Key::ArrowLeft) {
                 trigger_skip(controller, &mut state, -controller.ui_state().skip_secs.max(1.0));
             }
-            if i.key_pressed(Key::ArrowRight) {
+            for _ in 0..i.num_presses(Key::ArrowRight) {
                 trigger_skip(controller, &mut state, controller.ui_state().skip_secs.max(1.0));
             }
             if i.key_pressed(Key::ArrowUp) {
@@ -306,6 +306,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         Pos2::new(seek_rect.right(), seek_rect.center().y + seek_h * 0.5),
     );
     ui.painter().rect_filled(track, tk.pill_radius, tk.track_bg);
+    crate::cnx_player::paint_buffered_seek(ui, track, controller.snapshot());
     let frac = (cur_pos / max_pos).clamp(0.0, 1.0) as f32;
     let fill_x = track.left() + track.width() * frac;
     if frac > 0.0 {
@@ -611,11 +612,11 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     }
 
     // ------------------------------------------------------------------
-    // Buffering / loading: VLC shows a small spinner in the center.
+    // Buffering / loading
     // ------------------------------------------------------------------
-    if controller.buffering && controller.error().is_none() {
-        crate::spinner::playback_spinner(ui, win_rect.center(), tk.px(22.), tk.accent,
-            controller.ui_state().prefers_reduced_motion);
+    if (controller.buffering || seeking) && controller.error().is_none() {
+        crate::spinner::buffering_loader(ui, win_rect, tk.accent,
+            controller.ui_state().prefers_reduced_motion, controller.snapshot());
     }
 
     // Subtitles (VLC renders them low, in a plain sans font).
@@ -672,7 +673,7 @@ fn trigger_skip(controller: &mut PlayerController<'_>, state: &mut VlcState, del
         (base + delta).max(0.0)
     };
     state.seek_hold = Some((target, Instant::now()));
-    controller.skip_to(target, false);
+    controller.skip_to(target, true);
     state.osd_push(format!("{} {}", if delta >= 0.0 { "+" } else { "-" }, delta.abs().round()));
 }
 

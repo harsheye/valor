@@ -2181,11 +2181,8 @@ pub fn render_library(
     let other_videos = std::sync::Arc::clone(&state.library_cache.other_videos);
     let mut action = ShellAction::None;
     if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-        if let Some(series) = state.selected_series.as_ref().and_then(|k|series.iter().find(|s| &s.series_key==k)) {
-            return render_series_detail_page(ui,series,state,positions,textures);
-        }
-    }
-    {
+        crate::netflix_library::details::capture(ui.ctx(), state);
+    } else {
         let id = egui::Id::unique("library_movie");
         if let Some(movie) = ui.ctx().data(|d|d.get_temp::<String>(id)).and_then(|fp|active_items.iter().find(|m|m.fingerprint==fp)) {
             if let Some(sc) = series.iter().find(|s| s.episodes.iter().any(|e| e.fingerprint == movie.fingerprint)
@@ -2196,9 +2193,6 @@ pub fn render_library(
                 return render_series_detail_page(ui, sc, state, positions, textures);
             }
             let start = positions.get(&movie.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
-            if state.settings.skin_id.eq_ignore_ascii_case("netflix") {
-                return crate::netflix_library::render_netflix_movie_detail(ui, movie, positions.get(&movie.fingerprint), state, tokens, textures);
-            }
             let mut file_info = None;
             crate::ui_helpers::slim_vscroll(ui,"movie_feature",|ui|{
                 let info = state.tmdb_library_details.get(&movie.fingerprint);
@@ -2769,7 +2763,7 @@ pub fn compute_history_summary(sessions: &[WatchSession]) -> (String, usize) {
     (watch_time_str, display_sessions.len())
 }
 
-fn parse_sxxexx_from_filename(file_path: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_sxxexx_from_filename(file_path: &str) -> Option<(u32, u32)> {
     let stem = std::path::Path::new(file_path)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -2799,7 +2793,7 @@ fn parse_sxxexx_from_filename(file_path: &str) -> Option<(u32, u32)> {
     None
 }
 
-fn is_air_date_future(air_date: &str) -> bool {
+pub(crate) fn is_air_date_future(air_date: &str) -> bool {
     let trimmed = air_date.trim();
     if trimmed.is_empty() {
         return false;

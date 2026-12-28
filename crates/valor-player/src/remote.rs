@@ -322,6 +322,22 @@ pub(crate) fn buffered_seek(m: &Mpv, position: f64) -> Option<(f64, f64)> {
     })
 }
 
+/// The current, possibly incomplete GOP can play even when it isn't seekable.
+/// Read both timestamps from one demuxer snapshot so seeks can't mix ranges.
+pub(crate) fn queued_range(m: &Mpv, offset: f64) -> Option<(f64, f64)> {
+    cache_state(m, |node| unsafe {
+        let timestamp = |key| {
+            let value = field(node, key)?;
+            if value.format != sys::mpv_format_MPV_FORMAT_DOUBLE { return None; }
+            let pts = value.u.double_ + offset;
+            pts.is_finite().then_some(pts)
+        };
+        let start = timestamp(c"reader-pts")?;
+        let end = timestamp(c"cache-end")?;
+        (end > start).then_some((start, end))
+    })
+}
+
 pub(crate) fn packet_ranges(m: &Mpv) -> Vec<(f64, f64)> {
     cache_state(m, |node| unsafe {
         let ranges = field(node, c"seekable-ranges")?;

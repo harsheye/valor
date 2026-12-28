@@ -136,12 +136,57 @@ int valor_transport_key(bool enabled) {
 }
 
 
+// The player shares the main window with the library. Only change its
+// Spaces membership while pinned, and never target a key dialog instead.
+static __weak NSWindow *playerWindow;
+static NSWindowCollectionBehavior originalBehavior;
+static NSWindowLevel originalLevel;
+static bool pinned;
+
+void valor_set_window_pinned(bool enabled) {
+    NSWindow *window = playerWindow;
+    if (!window || enabled == pinned) return;
+    pinned = enabled;
+    if (!enabled) {
+        window.collectionBehavior = originalBehavior;
+        window.level = originalLevel;
+        return;
+    }
+
+    originalLevel = window.level;
+    originalBehavior = window.collectionBehavior;
+    NSWindowCollectionBehavior behavior = originalBehavior;
+    behavior &= ~(NSWindowCollectionBehaviorMoveToActiveSpace |
+                  NSWindowCollectionBehaviorFullScreenPrimary |
+                  NSWindowCollectionBehaviorFullScreenNone);
+    behavior |= NSWindowCollectionBehaviorCanJoinAllSpaces |
+                NSWindowCollectionBehaviorFullScreenAuxiliary;
+    if (@available(macOS 13.0, *)) {
+        behavior &= ~(NSWindowCollectionBehaviorPrimary | NSWindowCollectionBehaviorAuxiliary);
+        behavior |= NSWindowCollectionBehaviorCanJoinAllApplications;
+    }
+    // AppKit evaluates eligibility for other apps' full-screen Spaces when
+    // assigning the behavior. Restore the Dock and Cmd-Tab role immediately.
+    BOOL restoreRegular = NSApp.activationPolicy == NSApplicationActivationPolicyRegular &&
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+    window.level = NSFloatingWindowLevel;
+    window.collectionBehavior = behavior;
+    if (restoreRegular) [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+}
+
 // Keep AppKit's own buttons, tracking areas, keyboard behavior and zoom menu.
 // The full-size content view draws underneath the transparent title bar.
 void valor_position_window_buttons(void *viewPtr, double x, double y, bool hidden) {
     NSView *view = (__bridge NSView *)viewPtr;
     NSWindow *window = view.window;
     if (!window) return;
+    if (playerWindow != window) {
+        bool wasPinned = pinned;
+        valor_set_window_pinned(false);
+        playerWindow = window;
+        pinned = false;
+        valor_set_window_pinned(wasPinned);
+    }
     NSWindowButton kinds[] = {NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton};
     for (int i = 0; i < 3; i++) {
         NSButton *button = [window standardWindowButton:kinds[i]];

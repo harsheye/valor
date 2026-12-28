@@ -134,7 +134,7 @@ fn trigger_cinema_skip(
     if !controller.can_seek() { return; }
     let target = controller.snapshot().seek_target(target);
     state.seek_hold = Some((target, Instant::now()));
-    controller.skip_to(target, false);
+    controller.skip_to(target, true);
 
 }
 
@@ -424,11 +424,10 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             {
                 toggle_play = true;
             }
-            if i.consume_key(egui::Modifiers::NONE, Key::ArrowLeft) {
-                skip_delta = Some(-10.0);
-            }
-            if i.consume_key(egui::Modifiers::NONE, Key::ArrowRight) {
-                skip_delta = Some(10.0);
+            let left = i.count_and_consume_key(egui::Modifiers::NONE, Key::ArrowLeft);
+            let right = i.count_and_consume_key(egui::Modifiers::NONE, Key::ArrowRight);
+            if left != right {
+                skip_delta = Some(10. * (right as f64 - left as f64));
             }
             if i.consume_key(egui::Modifiers::NONE, Key::M) {
                 toggle_mute = true;
@@ -531,8 +530,8 @@ fn render_cinema(ui: &mut Ui, controller: &mut PlayerController<'_>) {
 
     draw_cinema_volume_osd(ui, win_rect, &tk, &mut state, prefers_reduced);
 
-    if controller.buffering && controller.error().is_none() {
-        crate::spinner::playback_spinner(ui, win_rect.center(), crate::spinner::cinema_radius(win_rect), tk.accent, prefers_reduced);
+    if (controller.buffering || seeking) && controller.error().is_none() {
+        crate::spinner::buffering_loader(ui, win_rect, tk.accent, prefers_reduced, controller.snapshot());
     }
 
     if controller.snapshot().state == PlaybackState::Finished && next_ep_opt.is_none() {
@@ -1665,6 +1664,69 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cinema_only_draws_measured_progress_during_a_long_cache_pause() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let mut snap = sample_snapshot("https://example.invalid/movie.mp4");
+        let mut player = PlayerUiState::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
+        let now = Instant::now();
+        let long = now - Duration::from_secs(2);
+        for (state, since, percent, label) in [
+            (PlaybackState::Buffering, now, Some(37), false),
+            (PlaybackState::Buffering, long, None, false),
+            (PlaybackState::Buffering, long, Some(37), true),
+            (PlaybackState::Playing, long, Some(37), false),
+        ] {
+            snap.state = state;
+            snap.cache_pause = Some((since, percent));
+            let mut out = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(screen), ..Default::default()
+            }, |ui| {
+                let mut send = |_| {};
+                let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+                render_cinema(ui, &mut ctrl);
+            });
+            out.textures_delta.clear();
+            let ring = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Mesh(m)
+                if m.calc_bounds().center().distance(screen.center()) < 2. && m.calc_bounds().width() > 80.));
+            assert_eq!(ring, state == PlaybackState::Buffering);
+            let visible = out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
+                if t.galley.text() == "37%" && (t.pos + t.galley.size() * 0.5).distance(screen.center()) < 2.));
+            assert_eq!(visible, label);
+        }
+    }
+
+    #[test]
+    fn batched_arrow_presses_request_the_full_exact_skip() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let tokens = ShellTokens::from_skin_id("netflix");
+        let snap = sample_snapshot("movie.mp4");
+        let mut player = PlayerUiState::default();
+        let mut targets = Vec::new();
+        let events = vec![egui::Event::Key {
+            key: Key::ArrowRight, pressed: true, repeat: true,
+            physical_key: None, modifiers: Default::default(),
+        }; 3];
+        let mut out = ctx.run_ui(egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.))),
+            events, ..Default::default()
+        }, |ui| {
+            let mut send = |cmd| {
+                if let PlayerCommand::Skip { seconds, exact, .. } = cmd {
+                    targets.push((seconds, exact));
+                }
+            };
+            let mut ctrl = PlayerController::new(&snap, &tokens, None, &mut player, None, &mut send);
+            render_cinema(ui, &mut ctrl);
+        });
+        out.textures_delta.clear();
+        assert_eq!(targets, [(150., true)]);
     }
 
     #[test]

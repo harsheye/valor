@@ -1373,15 +1373,26 @@ impl ValorShellApp {
         ctx.request_repaint();
     }
 
-    fn set_window_pinned(&mut self, ctx: &egui::Context, pinned: bool) {
+    fn set_window_pinned(&mut self, _ctx: &egui::Context, pinned: bool) {
         if self.window_pinned != pinned {
             self.window_pinned = pinned;
-            let level = if pinned {
-                egui::WindowLevel::AlwaysOnTop
-            } else {
-                egui::WindowLevel::Normal
-            };
-            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            #[cfg(target_os = "macos")]
+            {
+                extern "C" {
+                    fn valor_set_window_pinned(enabled: bool);
+                }
+                // AppKit runs on the UI thread. WindowLevel alone only affects the current Space.
+                unsafe { valor_set_window_pinned(pinned) };
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let level = if pinned {
+                    egui::WindowLevel::AlwaysOnTop
+                } else {
+                    egui::WindowLevel::Normal
+                };
+                _ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(level));
+            }
         }
     }
 
@@ -2477,12 +2488,18 @@ impl ValorShellApp {
                 self.resume_save_state.last_saved_at = std::time::Instant::now();
                 self.resume_save_state.last_completed = position.completed;
                 if position.completed {
-                    if !self.positions.get(&fingerprint).is_some_and(|p| p.completed) {
-                        self.state.notify("Marked watched", session.item_title.clone());
-                    }
                     self.state.discovered_media.remove(&fingerprint);
                     if trakt_watch::should_sync(&self.state.settings, &position, self.positions.get(&fingerprint)) {
                         self.mark_played_on_trakt(&fingerprint, &session.item_title, true);
+                    }
+                    if !self.positions.get(&fingerprint).is_some_and(|p| p.completed) {
+                        let trakt = &mut self.state.history_ui.trakt;
+                        if trakt.pending.contains(&fingerprint) {
+                            // Let the Trakt reply report the combined outcome once.
+                            trakt.locally_saved_pending.insert(fingerprint.clone());
+                        } else {
+                            self.state.notify("Marked watched", session.item_title.clone());
+                        }
                     }
                 }
                 if progress {
@@ -3561,7 +3578,7 @@ impl eframe::App for ValorShellApp {
                     let success = matches!(&other, valor_ui::history::trakt::TraktSyncEvent::MarkSucceeded { .. });
                     self.state.history_ui.cached_snapshot = None;
                     let error = self.state.history_ui.trakt.apply_event(other);
-                    if let Some(err_msg) = error.or_else(|| success.then(|| "Marked watched on Trakt".into())) {
+                    if let Some(err_msg) = error.or_else(|| success.then(|| "Synced to Trakt".into())) {
                         self.state.notify(if success { "Marked watched" } else { "Trakt sync failed" }, err_msg);
                     }
                 }
@@ -3887,7 +3904,10 @@ impl eframe::App for ValorShellApp {
                 if !missing.is_empty() { self.refresh_matches(missing); }
             }
             let now_unix = chrono::Utc::now().timestamp();
-            let tmdb_sig = (self.state.data_revision, self.items.len() + self.state.all_remote_items.len() + self.state.network_tiles.len(), self.state.selected_series.clone(), self.state.selected_series_season, now_unix / 60);
+            let detail = self.state.netflix_detail.as_ref();
+            let open_series = detail.and_then(|d| d.series.clone()).or_else(|| self.state.selected_series.clone());
+            let open_season = detail.and_then(|d| d.season).or(self.state.selected_series_season);
+            let tmdb_sig = (self.state.data_revision, self.items.len() + self.state.all_remote_items.len() + self.state.network_tiles.len(), open_series.clone(), open_season, now_unix / 60);
             let tmdb_sig_id = egui::Id::unique("valor_tmdb_series_scan_sig");
             let should_scan = ctx.data(|d| d.get_temp::<(u64, usize, Option<String>, Option<u32>, i64)>(tmdb_sig_id)) != Some(tmdb_sig.clone());
             if should_scan {
@@ -3899,11 +3919,11 @@ impl eframe::App for ValorShellApp {
                     &self.positions,
                     &self.state.tmdb_overrides,
                 );
-                series_cards.sort_by_key(|c| self.state.selected_series.as_ref() != Some(&c.series_key));
+                series_cards.sort_by_key(|c| open_series.as_ref() != Some(&c.series_key));
                 for card in series_cards {
-                    let open = self.state.selected_series.as_ref() == Some(&card.series_key);
+                    let open = open_series.as_ref() == Some(&card.series_key);
                     if self.state.tmdb_pending.len() >= if open { 4 } else { 3 } { break; }
-                    let selected = self.state.selected_series_season.filter(|_| open);
+                    let selected = open_season.filter(|_| open);
                     if self.state.tmdb_info_for(&card.series_key).is_some_and(|info| {
                         (!open || now_unix - info.fetched_at < 3600) && card.episodes.iter().map(|ep| ep.season_number.unwrap_or(1)).chain(selected).all(|season|
                             info.episode_details.keys().any(|(s, _)| *s == season))
@@ -5297,6 +5317,7 @@ impl eframe::App for ValorShellApp {
                 self.is_fullscreen = fullscreen;
                 self.player_ui.is_fullscreen = fullscreen;
                 if fullscreen {
+                    self.set_window_pinned(&ctx, false);
                     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                 } else {
@@ -5457,8 +5478,7 @@ impl eframe::App for ValorShellApp {
             }
             return;
         }
-        // While a magnet resolves, the status line shows torrent
-        // progress so the wait is informative, not a dead spinner.
+        // Peer speed is useful here, but torrent completion cannot predict playback readiness.
         if self.opening_media.is_some() {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) || (self.resolving_magnet.is_none() && self.opening_since.elapsed().as_secs() >= 35) {
                 self.opening_token=self.opening_token.wrapping_add(1);
@@ -5480,13 +5500,12 @@ impl eframe::App for ValorShellApp {
                 match self.torrent.progress() {
                     Some(p) if !p.status_text.is_empty() => p.status_text,
                     Some(p) if p.ready && p.total_bytes > 0 => {
-                        let pct = p.progress_pct as u32;
                         let mbps = if p.download_speed_bps > 0 {
                             format!(" · {:.1} MB/s", p.download_speed_bps as f64 / 1_048_576.0)
                         } else {
                             String::new()
                         };
-                        format!("Connecting to peers… {pct}%{mbps}")
+                        format!("Connecting to peers…{mbps}")
                     }
                     _ => "Connecting to peers…".to_string(),
                 }
@@ -5515,11 +5534,7 @@ impl eframe::App for ValorShellApp {
                     }
                     if show_spinner {
                         let center = rect.center();
-                        let radius = if netflix {
-                            valor_ui::spinner::cinema_radius(rect)
-                        } else {
-                            36. * (rect.height() / 1080.).clamp(0.55, 1.5)
-                        };
+                        let radius = valor_ui::spinner::cinema_radius(rect);
                         if netflix {
                             ui.painter().rect_filled(rect, 0, egui::Color32::from_black_alpha(155));
                         }
@@ -5739,10 +5754,11 @@ impl eframe::App for ValorShellApp {
         let video_before = self.state.in_settings()
             .then(|| valor_player::service::VideoPreferences::from(&self.state.settings));
         let touring = self.state.tour.active();
+        let mut overlay_requested = false;
         let action = egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-                renderer.show_with_music(
+                let result = renderer.show_with_music(
                     ui,
                     &mut self.state,
                     self.items.len(),
@@ -5754,7 +5770,18 @@ impl eframe::App for ValorShellApp {
                     &mut self.textures,
                     (!mini_video_active && !self.network.busy()).then_some(&mut hero_source as &mut dyn valor_ui::hero_preview::HeroPreviewSource),
                     |ui, state| self.music.library(ui, &self.items, state, &self.icons, &self.tokens, netflix),
-                )
+                );
+                if let Some(request) = valor_ui::hero_preview::take_overlay(ui.ctx()).filter(|_| !mini_video_active && !self.network.busy()) {
+                    overlay_requested = true;
+                    // Overlay playback takes precedence over the home billboard.
+                    hero_source.request = Some((request.path.clone(),request.start));
+                    hero_source.seen = true;
+                    let bridge=hero_source.bridge.clone();
+                    // Pump the renderer during loading too. It preserves the artwork until a frame is ready.
+                    request.painter.set(request.slot,video_surface(request.rect,hero_source.error.clone(),None,10.,SurfaceFit::Original,None,
+                        move |fbo,w,h,_|bridge.render_frame(fbo,w,h)));
+                }
+                result
             })
             .inner;
         if touring && !self.state.tour.active() {
@@ -5763,8 +5790,8 @@ impl eframe::App for ValorShellApp {
             }
         }
         self.music.dialogs(ui.ctx(), &mut self.state.settings, &self.icons, &self.tokens);
-        let on_home = self.state.selected_nav == NavItem::Home && !self.network.busy()
-            && self.state.selected_folder.is_none()
+        let on_home = (self.state.selected_nav == NavItem::Home || overlay_requested) && !self.network.busy()
+            && (self.state.selected_folder.is_none() || overlay_requested)
             && !self.state.in_settings() && !self.state.cast_modal_open
             && ctx.input(|i| i.viewport().visible().unwrap_or(true)
                 && !i.viewport().minimized.unwrap_or(false) && !i.viewport().close_requested())
@@ -5777,7 +5804,7 @@ impl eframe::App for ValorShellApp {
         }
         if let Some((path, start)) = hero_source.request.filter(|_| on_home) {
             self.hero_preview.set_muted(self.state.hero_preview_muted);
-            if self.state.hero_preview_playing {
+            if overlay_requested || self.state.hero_preview_playing {
                 self.hero_preview.play(&path, start);
                 self.hero_preview.set_paused(false);
                 ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -8609,7 +8636,8 @@ impl ValorShellApp {
 
     fn prioritize_open_movie(&mut self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
-        let Some(fp) = ctx.data(|d| d.get_temp::<String>(egui::Id::unique("library_movie"))) else { return };
+        let Some(fp) = self.state.netflix_detail.as_ref().filter(|d| d.series.is_none()).map(|d| d.fp.clone())
+            .or_else(|| ctx.data(|d| d.get_temp::<String>(egui::Id::unique("library_movie")))) else { return };
         if self.last_detail_request.as_ref().is_some_and(|(last, at)| last == &fp && at.elapsed().as_secs() < 60) { return; }
         if self.detail_worker.load(Ordering::Acquire) { return; }
         let Some(item) = self.items.iter().chain(self.state.library_cache.active_items.iter()).find(|i| i.fingerprint == fp).cloned() else { return };

@@ -1215,11 +1215,11 @@ pub fn show(
         });
     }
     let skip_step = state.skip_secs.max(1.0);
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
+    for _ in 0..ui.input_mut(|i| i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft)) {
         issue_skip_rel(state, snapshot, -skip_step, command_sender);
         action.skips_delta += 1;
     }
-    if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
+    for _ in 0..ui.input_mut(|i| i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)) {
         issue_skip_rel(state, snapshot, skip_step, command_sender);
         action.skips_delta += 1;
     }
@@ -2757,27 +2757,12 @@ pub fn show(
         }
     }
 
-    if snapshot.state == PlaybackState::Loading || snapshot.state == PlaybackState::Buffering {
-        if tokens.skin.player_layout.loading_spinner == crate::skin::LoadingSpinnerStyle::RedArc {
-            egui::Area::new(ui.scope_id().with("player_loading_nf"))
-                .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .interactable(false)
-                .show(ui.ctx(), |ui| {
-                    let (spin_rect, _) = ui.allocate_exact_size(Vec2::splat(64.0), Sense::hover());
-                    let t = ui.input(|i| i.time);
-                    crate::spinner::render_red_arc_spinner(ui, spin_rect.center(), crate::spinner::cinema_radius(ui.ctx().content_rect()), t);
-                });
-        } else {
-            egui::Area::new(ui.scope_id().with("player_loading"))
-                .order(egui::Order::Foreground)
-                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                .interactable(false)
-                .show(ui.ctx(), |ui| {
-                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(40.), Sense::hover());
-                    crate::spinner::playback_spinner(ui, slot.center(), 17., tokens.accent, state.prefers_reduced_motion);
-                });
-        }
+    if matches!(snapshot.state, PlaybackState::Loading | PlaybackState::Buffering | PlaybackState::Seeking)
+        || snapshot.seek_in_progress {
+        let color = if tokens.skin.player_layout.loading_spinner == crate::skin::LoadingSpinnerStyle::RedArc {
+            Color32::from_rgb(229, 9, 20)
+        } else { tokens.accent };
+        crate::spinner::buffering_loader(ui, rect, color, state.prefers_reduced_motion, snapshot);
     }
 
     if let Some(message) = error {

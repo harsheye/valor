@@ -43,7 +43,7 @@ pub(super) fn contents<T>(
     let mut modal = dialog(id);
     modal.area = modal.area.fade_in(false)
         .anchor(Align2::CENTER_CENTER, offset);
-    modal.backdrop_color = Color32::from_rgb(23,24,28).gamma_multiply(progress);
+    modal.backdrop_color = Color32::from_black_alpha(128).gamma_multiply(progress);
     modal.frame = modal.frame.map(|frame| frame.fill(style::PANEL).stroke(Stroke::new(1.,Color32::from_rgb(56,59,67))).corner_radius(28).inner_margin(32).shadow(egui::Shadow::NONE).multiply_with_opacity(progress));
     modal.show(parent.ctx(), |ui| {
         ui.multiply_opacity(progress);
@@ -271,6 +271,15 @@ pub(super) fn remote_issue(
 }
 
 #[cfg(test)]
+pub(super) fn assert_translucent_backdrop(out: &egui::FullOutput, screen: Rect) {
+    let backdrop = out.shapes.iter().rev().find_map(|s| match &s.shape {
+        egui::Shape::Rect(r) if r.rect == screen => Some(r.fill),
+        _ => None,
+    }).expect("full-screen modal backdrop");
+    assert!((1..255).contains(&backdrop.a()), "backdrop: {backdrop:?}");
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -303,6 +312,7 @@ mod tests {
                 let delta = painted.center() - screen.center();
                 assert!(delta.x.abs() < 1., "{frame}: {painted:?}");
                 if reduced || frame >= 3 {
+                    assert_translucent_backdrop(&out, screen);
                     assert!(delta.y.abs() < 1., "{frame}: {painted:?}");
                 } else {
                     assert!((0.0..=14.5).contains(&delta.y));

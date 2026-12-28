@@ -518,13 +518,20 @@ pub fn slim_vscroll<R>(
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
     let set_y_id = ui.make_persistent_id(&id_salt).with("arke_set_y");
     let mut area = egui::ScrollArea::vertical()
-        .id_salt(id_salt)
+        .id_salt(&id_salt)
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     if let Some(y) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(set_y_id)) {
         area = area.vertical_scroll_offset(y);
     }
+    let prev_y_id = ui.make_persistent_id(&id_salt).with("arke_prev_y");
+    let prev_y = ui.ctx().data(|d| d.get_temp::<f32>(prev_y_id));
     let mut out = area.show(ui, |inner_ui| add_contents(inner_ui));
+    if prev_y.is_some_and(|py| (out.state.clamped_offset().y - py).abs() > 0.5) {
+        let now = ui.ctx().input(|i| i.time);
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("nf_last_scroll_at"), now));
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(prev_y_id, out.state.clamped_offset().y));
     paint_arke_vscrollbar(ui, &mut out);
     out
 }
@@ -538,7 +545,7 @@ pub fn slim_vscroll_rows<R>(
 ) -> egui::scroll_area::ScrollAreaOutput<R> {
     let set_y_id = ui.make_persistent_id(&id_salt).with("arke_set_y");
     let mut area = egui::ScrollArea::vertical()
-        .id_salt(id_salt)
+        .id_salt(&id_salt)
         .auto_shrink([false, false])
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     if let Some(y) = ui.ctx().data_mut(|d| d.remove_temp::<f32>(set_y_id)) {

@@ -10,6 +10,46 @@ pub trait HeroPreviewSource {
     fn preview(&mut self, ui: &Ui, rect: Rect, path: &Path, start_secs: f64) -> Option<Shape>;
 }
 
+/// A paint slot lets the app reuse its preview player without drawing over controls.
+#[derive(Clone)]
+pub struct OverlayPreview {
+    pub rect: Rect,
+    pub painter: egui::Painter,
+    pub slot: egui::layers::ShapeIdx,
+    pub path: PathBuf,
+    pub start: f64,
+}
+
+pub(crate) fn request_overlay(
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    path: &str,
+    start: f64,
+) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let request = OverlayPreview {
+        rect,
+        painter: painter.clone(),
+        slot: painter.add(Shape::Noop),
+        path: path.into(),
+        start,
+    };
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(egui::Id::unique("nf_video_request"), request));
+}
+
+pub fn take_overlay(ctx: &egui::Context) -> Option<OverlayPreview> {
+    ctx.data_mut(|d| {
+        let id = egui::Id::unique("nf_video_request");
+        let request = d.get_temp::<OverlayPreview>(id);
+        d.remove::<OverlayPreview>(id);
+        request
+    })
+}
+
 const DELAY: f64 = 3.0;
 
 pub(crate) fn billboard(ui: &mut Ui, available: f32) -> Rect {
@@ -20,7 +60,11 @@ pub(crate) fn billboard(ui: &mut Ui, available: f32) -> Rect {
     let (row, _) = ui.allocate_exact_size(egui::vec2(available, height), egui::Sense::hover());
     let mut center = row.center();
     // Center on the window until an expanded sidebar needs the space.
-    center.x = viewport.center().x.max(row.left() + width * 0.5).min(row.right() - width * 0.5);
+    center.x = viewport
+        .center()
+        .x
+        .max(row.left() + width * 0.5)
+        .min(row.right() - width * 0.5);
     Rect::from_center_size(center, egui::vec2(width, height))
 }
 

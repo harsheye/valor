@@ -406,6 +406,7 @@ impl<'a> ShellRenderer<'a> {
         hero: Option<&mut dyn crate::hero_preview::HeroPreviewSource>,
         music: impl FnOnce(&mut Ui, &mut ShellState),
     ) -> ShellAction {
+        let hero=hero.filter(|_|state.netflix_detail.is_none() && !crate::showcase::preview_active(ui.ctx()));
         crate::cnx_theme::install_cnx_fonts(ui.ctx());
         crate::ui_kit::install_palette(ui.ctx(), self.tokens);
         ui.ctx().all_styles_mut(|style| {
@@ -450,6 +451,11 @@ impl<'a> ShellRenderer<'a> {
         }
 
         let is_netflix_theme = state.settings.skin_id.eq_ignore_ascii_case("netflix");
+        if is_netflix_theme {
+            crate::netflix_library::details::capture(ui.ctx(), state);
+        } else {
+            state.netflix_detail = None;
+        }
         if state.selected_nav != NavItem::Library || state.library_tab != crate::view_models::LibraryTab::Movies {
             ui.ctx().data_mut(|d| d.remove::<String>(egui::Id::unique("library_movie")));
         }
@@ -754,9 +760,6 @@ impl<'a> ShellRenderer<'a> {
         );
         let (page_opacity, offset) = crate::ui_helpers::arke_cue_transition(
             ui, egui::Id::unique("shell_navigation_transition"), page, state.settings_reduce_motion);
-        let (page_opacity, offset) = if is_netflix_theme {
-            edge_scroll::transition(ui, state, (page_opacity,offset*2.))
-        } else { (page_opacity, offset) };
         if is_netflix_theme && (page_opacity < 0.05 || state.in_settings()) {
             crate::showcase::dismiss_preview(ui.ctx());
         }
@@ -795,14 +798,19 @@ impl<'a> ShellRenderer<'a> {
             action = content_action;
         }
         if is_netflix_theme && !pc {state.library_view=original_view;}
-        if is_netflix_theme && action == ShellAction::None {
-            action = edge_scroll::update(ui, content_rect, state, pc);
+        if is_netflix_theme {
+            crate::netflix_library::details::capture(ui.ctx(), state);
+            if state.netflix_detail.is_some() {
+                action = crate::netflix_library::details::show(ui.ctx(), state, positions, textures);
+            }
         }
-        if state.selected_media_info.is_some() || state.history_ui.repeat_watch.is_some()
-            || ui.ctx().memory(|m| m.top_modal_layer().is_some())
+        if (state.netflix_detail.is_none()
+            && ui.ctx().memory(|m| m.top_modal_layer().is_some()))
+            || state.selected_media_info.is_some()
+            || state.history_ui.repeat_watch.is_some()
         {
             crate::showcase::dismiss_preview(ui.ctx());
-        } else if !state.in_settings() {
+        } else if state.netflix_detail.is_none() && !state.in_settings() {
             crate::showcase::previews(ui, state, textures, &mut action);
         }
 
@@ -840,7 +848,6 @@ impl<'a> ShellRenderer<'a> {
             self.render_theme_modal(ui, available_rect, state);
         }
         crate::exclusion_picker::show(ui.ctx(), state, &mut action);
-        self.render_notification(ui, available_rect, state);
         crate::cast_ui::render_active_cast_bar(ui, available_rect, state, self.tokens);
         crate::cast_ui::render_cast_picker_modal(ui, available_rect, state, self.tokens);
         crate::playlists_tab::render_add_to_playlist_modal(
@@ -1094,85 +1101,74 @@ impl<'a> ShellRenderer<'a> {
         state.notices.retain(|(title, _, at)| {
             at.elapsed().as_secs() < if *title == "Update available" { 12 } else { 5 }
         });
-        if state.notices.is_empty() { return; }
         let bounds = ui.ctx().content_rect();
-        let mut top = if state.status_toast.is_some() {
-            ui.ctx().data(|d| d.get_temp::<f32>(egui::Id::unique("status_bottom")))
-                .unwrap_or(bounds.top() + 128.) + 10.
-        } else {
-            bounds.top() + 48.
+        if state.status_toast.is_some() {
+            state.notices.clear();
+            self.render_notification(ui, bounds, state);
+            return;
+        }
+        let Some((title, body, at)) = state.notices.first() else { return };
+        let top = bounds.top() + 88.;
+        let playback_top = bounds.top() + 100.;
+        let playback_accent = match *title {
+            "Playing from link" | "Trakt sync failed" => Some(Color32::from_rgb(0xE5, 0x09, 0x14)),
+            "Marked watched" => Some(Color32::from_rgb(99, 218, 168)),
+            "Marked unwatched" => Some(Color32::from_rgb(193, 199, 218)),
+            _ => None,
         };
-        let mut playback_top = bounds.top() + 100.;
-        let mut next_repaint: Option<std::time::Duration> = None;
-        for (title, body, at) in &state.notices {
-            let playback_accent = match *title {
-                "Playing from link" => Some(Color32::from_rgb(0xE5, 0x09, 0x14)),
-                "Marked watched" => Some(Color32::from_rgb(99, 218, 168)),
-                "Marked unwatched" => Some(Color32::from_rgb(193, 199, 218)),
-                _ => None,
-            };
-            if let Some(accent) = playback_accent {
-                let (height, animating) = Self::paint_playback_notice(ui, bounds, playback_top, title, body, *at, accent);
-                playback_top += height + 10.;
-                if animating {
-                    next_repaint = Some(std::time::Duration::ZERO);
-                } else {
-                    let until_exit = (4.50 - at.elapsed().as_secs_f32()).clamp(0.016, 0.25);
-                    let wait = std::time::Duration::from_secs_f32(until_exit);
-                    next_repaint = Some(next_repaint.map_or(wait, |prev| prev.min(wait)));
-                }
-                continue;
+        if let Some(accent) = playback_accent {
+            let (_, animating) = Self::paint_playback_notice(ui, bounds, playback_top, title, body, *at, accent);
+            if animating {
+                ui.ctx().request_repaint();
+            } else {
+                let until_exit = (4.50 - at.elapsed().as_secs_f32()).clamp(0.016, 0.25);
+                let wait = std::time::Duration::from_secs_f32(until_exit);
+                ui.ctx().request_repaint_after(wait);
             }
-            let ink = self.tokens.text_primary;
-            let muted = self.tokens.text_secondary;
-            let painter = ui.painter();
-            let width = (bounds.width() - 36.).clamp(150., 356.);
-            let text_max_w = width - 76.;
-            let title_g = painter.layout((*title).to_owned(),
-                crate::cnx_theme::font_outfit_semibold(15.), ink, text_max_w);
-            let mut body_job = egui::text::LayoutJob::simple(
-                body.clone(),
-                FontId::proportional(13.),
-                muted,
-                text_max_w,
-            );
-            body_job.wrap.max_rows = 2;
-            let body_g = painter.layout_job(body_job);
-            let height = (title_g.size().y + body_g.size().y + 31.).max(68.);
-            let update = *title == "Update available";
-            let response = egui::Area::new(egui::Id::unique(("valor-notice", at)))
-                .order(egui::Order::Tooltip).interactable(update).movable(false)
-                .fixed_pos(egui::pos2(bounds.right() - width - 18., top))
-                .show(ui.ctx(), |ui| {
-                    let (rect, hit) = ui.allocate_exact_size(vec2(width, height),
-                        if update { Sense::click() } else { Sense::hover() });
-                    if update && hit.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        state.update_open = true;
-                        ui.ctx().request_repaint();
-                    }
-                    let p = ui.painter().clone();
-                    p.add(self.notice_frame().paint(rect.shrink(1.)));
-                    let icon = Rect::from_center_size(rect.left_center() + vec2(32., 0.), vec2(32., 32.));
-                    let glyph = match *title {
-                        "Update available" => "settings.download",
-                        "Server connected" | "App connected" => "check",
-                        _ => "info",
-                    };
-                    self.notice_icon(ui, icon, glyph);
-                    let text = rect.min + vec2(60., 14.);
-                    let body_pos = text + vec2(0., title_g.size().y + 3.);
-                    p.galley(text, title_g, ink);
-                    p.galley(body_pos, body_g, muted);
-                });
-            top = response.response.rect.bottom() + 8.;
-            let fallback = std::time::Duration::from_millis(250);
-            next_repaint = Some(next_repaint.map_or(fallback, |prev| prev.min(fallback)));
+            return;
         }
-        match next_repaint {
-            Some(wait) if wait.is_zero() => ui.ctx().request_repaint(),
-            Some(wait) => ui.ctx().request_repaint_after(wait),
-            None => ui.ctx().request_repaint_after(std::time::Duration::from_millis(250)),
-        }
+        let ink = self.tokens.text_primary;
+        let muted = self.tokens.text_secondary;
+        let painter = ui.painter();
+        let width = (bounds.width() - 36.).clamp(150., 356.);
+        let text_max_w = width - 76.;
+        let title_g = painter.layout((*title).to_owned(),
+            crate::cnx_theme::font_outfit_semibold(15.), ink, text_max_w);
+        let mut body_job = egui::text::LayoutJob::simple(
+            body.clone(),
+            FontId::proportional(13.),
+            muted,
+            text_max_w,
+        );
+        body_job.wrap.max_rows = 2;
+        let body_g = painter.layout_job(body_job);
+        let height = (title_g.size().y + body_g.size().y + 31.).max(68.);
+        let update = *title == "Update available";
+        egui::Area::new(egui::Id::unique(("valor-notice", at)))
+            .order(egui::Order::Tooltip).interactable(update).movable(false)
+            .fixed_pos(egui::pos2(bounds.right() - width - 18., top))
+            .show(ui.ctx(), |ui| {
+                let (rect, hit) = ui.allocate_exact_size(vec2(width, height),
+                    if update { Sense::click() } else { Sense::hover() });
+                if update && hit.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    state.update_open = true;
+                    ui.ctx().request_repaint();
+                }
+                let p = ui.painter().clone();
+                p.add(self.notice_frame().paint(rect.shrink(1.)));
+                let icon = Rect::from_center_size(rect.left_center() + vec2(32., 0.), vec2(32., 32.));
+                let glyph = match *title {
+                    "Update available" => "settings.download",
+                    "Server connected" | "App connected" => "check",
+                    _ => "info",
+                };
+                self.notice_icon(ui, icon, glyph);
+                let text = rect.min + vec2(60., 14.);
+                let body_pos = text + vec2(0., title_g.size().y + 3.);
+                p.galley(text, title_g, ink);
+                p.galley(body_pos, body_g, muted);
+            });
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
 
     fn render_notification(&self, ui: &Ui, bounds: Rect, state: &mut ShellState) {
@@ -1255,7 +1251,6 @@ impl<'a> ShellRenderer<'a> {
                         });
                     });
             });
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("status_bottom"), card.response.rect.bottom()));
         if card.response.contains_pointer() {
             last_active = std::time::Instant::now();
         }
@@ -2480,7 +2475,7 @@ impl<'a> ShellRenderer<'a> {
                         }
                         "settings" => state.open_settings(),
                         _ => {
-                            return edge_scroll::select(ui.ctx(), state, icon);
+                            return select_sidebar_page(ui.ctx(), state, icon);
                         }
                     }
                 }
@@ -2642,7 +2637,7 @@ impl<'a> ShellRenderer<'a> {
         }
         y += pitch;
         if paint_rail_btn(ui, y, "transport.audio", "Music", state.selected_nav == NavItem::Music) {
-            action = edge_scroll::select(ui.ctx(), state, "transport.audio");
+            action = select_sidebar_page(ui.ctx(), state, "transport.audio");
         }
         y += pitch;
         let is_server_selected = state
@@ -7636,6 +7631,14 @@ impl<'a> ShellRenderer<'a> {
             }
         }
 
+        let by_fp = |fp: &str| state.library_cache.fingerprint_index.get(fp).map(|&i| &active_items[i]);
+        let mut latest_history = std::collections::HashMap::new();
+        for entry in history {
+            if entry.progress_ratio > 0.01 && entry.progress_ratio < 0.96 && !entry.current_item_fingerprint.is_empty() {
+                let latest = latest_history.entry(entry.current_item_fingerprint.as_str()).or_insert(entry);
+                if entry.last_played_at > latest.last_played_at { *latest = entry; }
+            }
+        }
         let mut continue_items: Vec<HomeContinueCard> = Vec::new();
         for sc in series_cards.iter() {
             let mut best_ep = crate::view_models::series_play_target(&sc.episodes, positions)
@@ -7648,12 +7651,8 @@ impl<'a> ShellRenderer<'a> {
             // A history-only entry can fill a missing position, but must not
             // resurrect an episode that has since been completed or reset.
             for ep in sc.episodes.iter().filter(|ep| !ep.is_missing && !positions.contains_key(&ep.fingerprint)) {
-                for entry in history {
-                    if entry.progress_ratio > 0.01
-                        && entry.progress_ratio < 0.96
-                        && !entry.current_item_fingerprint.is_empty()
-                        && entry.current_item_fingerprint == ep.fingerprint
-                        && sc.last_watched_at.is_none_or(|last| entry.last_played_at > last)
+                if let Some(entry) = latest_history.get(ep.fingerprint.as_str()) {
+                    if sc.last_watched_at.is_none_or(|last| entry.last_played_at > last)
                     {
                         let dur = ep.duration.max(entry.duration_secs).max(1.0);
                         let pos_secs = if entry.position_secs > 5.0 {
@@ -7680,6 +7679,7 @@ impl<'a> ShellRenderer<'a> {
 
         let mut seen_cw_fp: std::collections::HashSet<String> = std::collections::HashSet::new();
         for item in active_items.iter() {
+            if !positions.contains_key(&item.fingerprint) { continue; }
             if crate::video_grid::local_clip(item, state) || crate::view_models::classify_media_item(item) == crate::view_models::MediaCategory::Series {
                 continue;
             }
@@ -7699,9 +7699,7 @@ impl<'a> ShellRenderer<'a> {
         }
         for entry in history {
             if entry.progress_ratio > 0.01 && entry.progress_ratio < 0.96 && !entry.current_item_fingerprint.is_empty() {
-                if let Some(item) = active_items
-                    .iter()
-                    .find(|i| i.fingerprint == entry.current_item_fingerprint)
+                if let Some(item) = by_fp(&entry.current_item_fingerprint)
                 {
                     if crate::video_grid::local_clip(item, state) || crate::view_models::classify_media_item(item) == crate::view_models::MediaCategory::Series {
                         continue;
@@ -7760,9 +7758,8 @@ impl<'a> ShellRenderer<'a> {
             .map(HomeContinueCard::resume_target)
             .or_else(|| {
                 history.iter().find_map(|entry| {
-                    active_items
-                        .iter()
-                        .find(|i| !entry.current_item_fingerprint.is_empty() && i.fingerprint == entry.current_item_fingerprint && !crate::video_grid::local_clip(i, state))
+                    by_fp(&entry.current_item_fingerprint)
+                        .filter(|i| !entry.current_item_fingerprint.is_empty() && !crate::video_grid::local_clip(i, state))
                         .map(|i| {
                             let start = positions
                                 .get(&i.fingerprint)
@@ -7779,50 +7776,30 @@ impl<'a> ShellRenderer<'a> {
                     .map(|i| (PathBuf::from(&i.file_path), 0.0, display_name_for_item(i)))
             });
 
-        enum HomeRecentCard<'a> {
-            Movie(&'a MediaItem),
-            Series {
-                card: &'a crate::view_models::SeriesCardViewModel,
-                latest_created: chrono::DateTime<chrono::Utc>,
-            },
-        }
-        let mut recent_items: Vec<HomeRecentCard> = Vec::new();
-        for sc in series_cards.iter() {
-            let latest_created = sc
-                .episodes
-                .iter()
-                .map(|e| e.created_at)
-                .max()
-                .unwrap_or(sc.created_at);
-            recent_items.push(HomeRecentCard::Series {
-                card: sc,
-                latest_created,
-            });
-        }
-        for item in active_items.iter() {
-            if crate::view_models::classify_media_item(item) != crate::view_models::MediaCategory::Series {
-                recent_items.push(HomeRecentCard::Movie(item));
-            }
-        }
-        recent_items.sort_by(|a, b| {
-            let (ca, ta) = match a {
-                HomeRecentCard::Movie(m) => (m.created_at, m.title.as_str()),
-                HomeRecentCard::Series { latest_created, card, .. } => (*latest_created, card.title.as_str()),
+        use crate::shell_state::HomeCard;
+        let recent_items = std::sync::Arc::clone(&state.library_cache.recent);
+        let home_entry = |card: HomeCard| {
+            let (m, key, title) = match card {
+                HomeCard::Movie(i) => {
+                    let m = &active_items[i];
+                    (m, None, m.title.as_str())
+                }
+                HomeCard::Series(i) => {
+                    let sc = &series_cards[i];
+                    let m = sc.next_episode_item.as_ref().or_else(|| sc.episodes.first())?;
+                    (m, Some(sc.series_key.as_str()), sc.title.as_str())
+                }
             };
-            let (cb, tb) = match b {
-                HomeRecentCard::Movie(m) => (m.created_at, m.title.as_str()),
-                HomeRecentCard::Series { latest_created, card, .. } => (*latest_created, card.title.as_str()),
-            };
-            cb.cmp(&ca).then_with(|| valor_core::path_utils::natural_cmp(ta, tb))
-        });
-
+            let start = positions.get(&m.fingerprint).filter(|p| !p.completed).map_or(0., |p| p.position_secs);
+            Some(crate::showcase::Entry(m, key, title, start, m.duration))
+        };
         let fav_items: Vec<MediaItem> = active_items
             .iter()
             .filter(|i| !i.fingerprint.is_empty() && state.favourites.contains(&i.fingerprint))
             .cloned()
             .collect();
 
-        let all_paths: Vec<PathBuf> = active_items.iter().map(|i| PathBuf::from(&i.file_path)).collect();
+
 
         // --- Hero (Netflix billboard) data ---------------------------------
         // The billboard and its preview always refer to the same file and position.
@@ -7920,7 +7897,7 @@ impl<'a> ShellRenderer<'a> {
                                     start,
                                 ),
                                 true,
-                                hero.take(),
+                                hero.take().filter(|_| state.netflix_detail.is_none()),
                             ) {
                                 action = ShellAction::PlayMediaFromMiniBar {path:item.file_path.clone().into(),start_secs:start,audio_only:false};
                             }
@@ -8264,8 +8241,8 @@ impl<'a> ShellRenderer<'a> {
                                 };
                             }
                         }
-                        if shuffle_clicked && !all_paths.is_empty() {
-                            action = ShellAction::ShufflePlay(all_paths.clone());
+                        if shuffle_clicked && !active_items.is_empty() {
+                            action = ShellAction::ShufflePlay(active_items.iter().map(|i| PathBuf::from(&i.file_path)).collect());
                         }
                         if hero_resp.clicked()
                             && !watch_clicked
@@ -8353,11 +8330,8 @@ impl<'a> ShellRenderer<'a> {
                         if render_section_header(ui, "Recently added", "All library →") {
                             open_all_library(ui, state);
                         }
-                            let entries=recent_items.iter().filter_map(|c|match c {
-                                HomeRecentCard::Series{card,..}=>card.next_episode_item.as_ref().or_else(||card.episodes.first()).map(|e|Entry(e,Some(&card.series_key),&card.title,start(e),e.duration)),
-                                HomeRecentCard::Movie(m)=>Some(Entry(m,None,&m.title,start(m),m.duration)),
-                            }).collect::<Vec<_>>();
-                            lane(ui,state,textures,&mut action,"recent",&entries);
+                            crate::showcase::indexed_lane(ui, state, textures, &mut action, "recent",
+                                recent_items.len(), |i| home_entry(recent_items[i]));
                         }
                         if !fav_items.is_empty(){
                         if render_section_header(ui, "Favourites", "View all →") {
@@ -8536,7 +8510,8 @@ impl<'a> ShellRenderer<'a> {
                             let cx = row_r.min.x + c_idx as f32 * (card_w + card_gap);
                             let card_r = Rect::from_min_size(Pos2::new(cx, row_r.min.y), vec2(card_w, card_h));
                             match entry {
-                                HomeRecentCard::Series { card: sc, .. } => {
+                                HomeCard::Series(i) => {
+                                    let sc = &series_cards[*i];
                                     let thumb_r = Rect::from_min_size(card_r.min, vec2(card_w, thumb_h));
                                     let next_ep = sc.next_episode_item.as_ref().or_else(|| sc.episodes.first());
                                     let resp = ui.interact(
@@ -8603,7 +8578,8 @@ impl<'a> ShellRenderer<'a> {
                                         open_series_page(ui, state, sc.series_key.clone());
                                     }
                                 }
-                                HomeRecentCard::Movie(item) => {
+                                HomeCard::Movie(i) => {
+                                    let item = &active_items[*i];
                                     self.render_home_item(ui, item, None, positions, state, textures, card_r, thumb_h, &mut action, "home_recent");
                                 }
                             }
@@ -8631,74 +8607,11 @@ impl<'a> ShellRenderer<'a> {
 
                     }
                     if netflix {
-                        enum NfCard<'a> {
-                            Series(&'a crate::view_models::SeriesCardViewModel),
-                            Movie(&'a MediaItem),
-                        }
-                        let mut genre_map: std::collections::BTreeMap<String, Vec<NfCard<'_>>> =
-                            std::collections::BTreeMap::new();
-
-                        for sc in series_cards {
-                            if let Some(info) = state.tmdb_info_for(&sc.series_key) {
-                                for g in &info.genres {
-                                    let g_name = g.trim();
-                                    if !g_name.is_empty() {
-                                        genre_map
-                                            .entry(g_name.to_string())
-                                            .or_default()
-                                            .push(NfCard::Series(sc));
-                                    }
-                                }
-                            }
-                        }
-                        for item in active_items {
-                            if item.series_id.is_some() {
-                                continue;
-                            }
-                            if let Some(tele) = state.media_telemetry.get(&item.fingerprint) {
-                                for g in &tele.genres {
-                                    let g_name = g.trim();
-                                    if !g_name.is_empty() {
-                                        genre_map
-                                            .entry(g_name.to_string())
-                                            .or_default()
-                                            .push(NfCard::Movie(item));
-                                    }
-                                }
-                            }
-                        }
-
-                        // Order Thriller & popular genres first
-                        let priority = ["Thriller", "Action", "Crime", "Mystery", "Drama", "Sci-Fi", "Comedy"];
-                        let mut ordered_genres: Vec<String> = Vec::new();
-                        for p in priority {
-                            if let Some(k) = genre_map.keys().find(|k| k.eq_ignore_ascii_case(p)).cloned() {
-                                ordered_genres.push(k);
-                            }
-                        }
-                        for k in genre_map.keys() {
-                            if !ordered_genres.contains(k) {
-                                ordered_genres.push(k.clone());
-                            }
-                        }
-
-                        for genre in ordered_genres {
-                            let Some(cards) = genre_map.get(&genre) else {
-                                continue;
-                            };
-                            if cards.is_empty() {
-                                continue;
-                            }
-                            render_section_header(ui, &genre, "");
-                            let entries=cards.iter().filter_map(|card|{
-                                let (m,key,title)=match card {
-                                    NfCard::Movie(m)=>(*m,None,m.title.as_str()),
-                                    NfCard::Series(sc)=>(sc.next_episode_item.as_ref().or_else(||sc.episodes.first())?,Some(sc.series_key.as_str()),sc.title.as_str()),
-                                };
-                                let start=positions.get(&m.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
-                                Some(crate::showcase::Entry(m,key,title,start,m.duration))
-                            }).collect::<Vec<_>>();
-                            crate::showcase::lane(ui,state,textures,&mut action,&genre,&entries);
+                        let genres = std::sync::Arc::clone(&state.library_cache.genres);
+                        for (genre, cards) in genres.iter() {
+                            render_section_header(ui, genre, "");
+                            crate::showcase::indexed_lane(ui, state, textures, &mut action, genre,
+                                cards.len(), |i| home_entry(cards[i]));
                         }
                     }
 
@@ -8911,7 +8824,7 @@ mod redesign_tests {
     }
 
     #[test]
-    fn playback_notices_stack_below_the_player_header() {
+    fn only_latest_playback_notice_appears_below_the_header() {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::from_skin_id("netflix");
         let icons = IconRegistry::new();
@@ -8931,13 +8844,13 @@ mod redesign_tests {
                     if let egui::Shape::Text(t) = shape.shape {
                         assert!(screen.contains_rect(Rect::from_min_size(t.pos, t.galley.size())));
                         if matches!(t.galley.text(), "Playing from link" | "Marked watched") {
+                            assert_eq!(t.galley.text(), "Marked watched");
                             titles.push(t.pos.y);
                         }
                     }
                 }
-                titles.sort_by(f32::total_cmp);
-                assert_eq!(titles.len(), 2);
-                assert!(titles[0] >= 100. && titles[1] - titles[0] >= 68.);
+                assert_eq!(titles.len(), 1);
+                assert!(titles[0] >= 100.);
             }
         }
     }
@@ -8980,7 +8893,7 @@ mod redesign_tests {
     }
 
     #[test]
-    fn notification_stack_coalesces_duplicates_and_expires() {
+    fn latest_notification_replaces_status_and_expires() {
         let ctx = egui::Context::default();
         let tokens = ShellTokens::default();
         let icons = IconRegistry::new();
@@ -8990,12 +8903,19 @@ mod redesign_tests {
         state.notify("Save failed", "Check permissions");
         state.notify("Save failed", "Check permissions");
         state.notify("Marked watched", "Pilot");
-        assert_eq!(state.notices.len(), 3);
-        state.notices[2].2 -= std::time::Duration::from_secs(6);
+        assert_eq!(state.notices.len(), 1);
+        assert_eq!(state.notices[0].1, "Pilot");
+        state.notices[0].2 -= std::time::Duration::from_secs(6);
         let mut out = ctx.run_ui(Default::default(), |ui| renderer.show_notices(ui, &mut state));
         out.textures_delta.clear();
-        assert_eq!(state.notices.len(), 2);
-        assert_eq!(state.notices[0].1, "Pilot");
+        assert!(state.notices.is_empty());
+        state.notify("Marked watched", "Pilot");
+        state.status_toast = Some(("Offline".into(), std::time::Instant::now()));
+        let mut out = ctx.run_ui(Default::default(), |ui| renderer.show_notices(ui, &mut state));
+        out.textures_delta.clear();
+        assert!(state.notices.is_empty());
+        state.notify("Trakt sync failed", "Saved locally");
+        assert!(state.status_toast.is_none());
     }
 
     #[test]
@@ -10044,7 +9964,8 @@ mod redesign_tests {
                 }
             }
         }
-        assert_eq!(state.selected_series.as_deref(),Some("show"));
+        assert_eq!(state.netflix_detail.as_ref().unwrap().series.as_deref(),Some("show"));
+        assert_eq!(state.selected_nav, NavItem::Home);
     }
 
     #[test]
@@ -10071,7 +9992,7 @@ mod redesign_tests {
         state.settings_reduce_motion=false;
         let mut textures=crate::texture_cache::LruTextureCache::new();
         // Move between cards and verify that only one preview owns the pointer.
-        for time in [0.,0.1,0.4,0.75,0.9,1.0,1.15,1.4,1.65] {
+        for time in [0.,0.1,0.16,0.28,0.4,0.75,0.9,1.0,1.15,1.4,1.65] {
             let mut out=ctx.run_ui(egui::RawInput{
                 time:Some(time),
                 screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(900.,700.))),
@@ -10092,7 +10013,8 @@ mod redesign_tests {
                 _=>None
             }).collect();
             assert!(panels.len()<=1);
-            if time < 0.36 { assert!(panels.is_empty()); }
+            if time < 0.14 { assert!(panels.is_empty()); }
+            if time == 0.28 { assert_eq!(panels.len(), 1); }
             if time==0.75 {assert_eq!(panels[0].left(),10.);}
             if time==1.0 {assert!(panels[0].width()<456.);}
             if time==1.65 {assert_eq!(panels[0].right(),890.);}
@@ -10214,15 +10136,17 @@ mod redesign_tests {
                 }).state.clamped_offset().y;
                 crate::showcase::previews(ui,&mut state,&mut textures,&mut ShellAction::None);
             });
-            if preview {
+            let expanded = out.shapes.iter().any(|s| matches!(&s.shape,
+                egui::Shape::Rect(r) if r.fill == Color32::from_gray(24) && r.rect.width() > 300.));
+            if frame == 3 { assert!(!expanded, "wheel input should dismiss the preview"); }
+            if preview && expanded {
                 assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
                     egui::Shape::LineSegment { points, stroke }
                         if stroke.color == Color32::LIGHT_GRAY
                         && (points[1].x - points[0].x - 180.).abs() < 0.1)),
                     "collapsed progress track leaked under the preview");
             }
-            preview |= out.shapes.iter().any(|s| matches!(&s.shape,
-                egui::Shape::Rect(r) if r.fill == Color32::from_gray(24) && r.rect.width() > 300.));
+            preview |= expanded;
             assert!(!out.shapes.iter().any(|s| matches!(&s.shape,
                 egui::Shape::Text(t) if t.galley.text().contains(" of 60m"))));
             out.textures_delta.clear();
@@ -11045,5 +10969,26 @@ mod redesign_tests {
 #[path = "share_rule.rs"]
 mod share_rule;
 
-#[path = "edge_scroll.rs"]
-mod edge_scroll;
+fn select_sidebar_page(ctx: &egui::Context, state: &mut ShellState, icon: &str) -> ShellAction {
+    let devices = icon == "computer";
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("valor_this_pc_main_view"), devices));
+    state.selected_folder = None;
+    state.selected_series = None;
+    state.selected_series_season = None;
+    state.library_subview = if devices {
+        crate::shell_state::LibrarySubView::Folders
+    } else {
+        crate::shell_state::LibrarySubView::Category
+    };
+    state.selected_nav = match icon {
+        "home" => NavItem::Home,
+        "globe" => NavItem::Servers,
+        "transport.audio" => NavItem::Music,
+        _ => NavItem::Library,
+    };
+    if devices {
+        ShellAction::None
+    } else {
+        ShellAction::SelectNav(state.selected_nav)
+    }
+}

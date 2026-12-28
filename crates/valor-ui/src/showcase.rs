@@ -2,6 +2,7 @@ use crate::{
     design_tokens::paint_cover_image, shell_state::ShellState, texture_cache::LruTextureCache,
 };
 use egui::*;
+use std::sync::Arc;
 use valor_core::models::MediaItem;
 
 pub(crate) fn art(
@@ -97,6 +98,7 @@ pub fn feature(
         ui.add_space(14.);
         ui.allocate_exact_size(vec2(available,(available*0.41).clamp(320.,570.)),Sense::hover()).0
     };
+    if !ui.is_rect_visible(r) { return false; }
     let (w,h) = (r.width(),r.height());
     let cover = if home {
         r
@@ -224,6 +226,20 @@ pub fn feature(
         line(title.to_owned(), (width / 11.).clamp(24., 52.), 1);
     }
     if home && !item.is_missing {
+        let details = Rect::from_center_size(play.right_center() + vec2(68., 0.), vec2(120.,40.));
+        if transition < 0.5 && w > 304. {
+            let button = ui.interact(details, response.id.with("info"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            ui.painter().rect_filled(details,20,Color32::from_white_alpha(if button.hovered(){90}else{48}));
+            ui.painter().text(details.center(),Align2::CENTER_CENTER,"More info",FontId::proportional(16.),Color32::WHITE);
+            if button.clicked() {
+                state.netflix_detail = Some(
+                    crate::netflix_library::details::Selection::new(&item.fingerprint, key, item.season_number)
+                        .with_origin(r),
+                );
+                preview_control_clicked = true;
+            }
+        }
         let (icon,label) = if state.hero_preview_muted {
             ("speaker-simple-slash","Unmute preview")
         } else { ("speaker-simple-high","Mute preview") };
@@ -296,6 +312,7 @@ pub fn lane_range(
     start..(start + cols).min(count)
 }
 
+#[derive(Clone, Copy)]
 pub struct Entry<'a>(
     pub &'a MediaItem,
     pub Option<&'a str>,
@@ -346,15 +363,28 @@ pub fn lane(
     name: &str,
     entries: &[Entry<'_>],
 ) {
+    indexed_lane(ui, state, cache, action, name, entries.len(), |i| Some(entries[i]));
+}
+
+pub(crate) fn indexed_lane<'a>(
+    ui: &mut Ui,
+    state: &mut ShellState,
+    cache: &mut LruTextureCache,
+    action: &mut crate::shell::ShellAction,
+    name: &str,
+    count: usize,
+    entry: impl Fn(usize) -> Option<Entry<'a>>,
+) {
     let stride = 226.;
     let cols = (((ui.available_width() + 16.) / stride).floor() as usize).max(1);
     let w = ((ui.available_width() + 16.) / cols as f32 - 16.).min(380.);
     let h = w * 0.5625;
     let id = ui.scope_id().with(("lane", name));
-    let range = lane_range(ui, id, entries.len(), cols, h);
+    let range = lane_range(ui, id, count, cols, h);
     let (_, row) = ui.allocate_space(vec2(ui.available_width(), h + 18.));
+    if !ui.is_rect_visible(row) { return; }
     for (col, index) in range.enumerate() {
-        let Entry(m, key, title, start, dur) = entries[index];
+        let Some(Entry(m, key, title, start, dur)) = entry(index) else { continue };
         let start = if start > 0. && !state.network_tiles.contains_key(&m.fingerprint) && crate::video_grid::local_clip(m, state) { 0. } else { start };
         let r = Rect::from_min_size(row.min + vec2(col as f32 * (w + 16.), 0.), vec2(w, h));
         let resp = ui
@@ -376,8 +406,12 @@ pub fn lane(
             }
             if m.is_missing {
                 if let Some(key) = key {
-                    state.selected_series = Some(key.to_owned());
-                    state.selected_series_season = m.season_number;
+                    state.netflix_detail = Some(
+                        crate::netflix_library::details::Selection::new(
+                            &m.fingerprint, Some(key), m.season_number,
+                        )
+                        .with_origin(r),
+                    );
                 }
                 continue;
             }
@@ -388,6 +422,20 @@ pub fn lane(
             };
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_card(
+    ui: &Ui, r: Rect, tex: Option<&TextureHandle>, logo: Option<&TextureHandle>,
+    title: &str, bottom: f32, pending: bool, reduced: bool,
+) {
+    ui.painter().rect_filled(r, 12, Color32::from_gray(32));
+    if let Some(t) = tex {
+        paint_cover_image(ui, t, r, CornerRadius::same(12));
+    } else if pending {
+        crate::motion::skeleton(ui, r, reduced);
+    }
+    crate::title_art::paint(ui.painter(), r, tex, logo, title, bottom);
 }
 
 pub fn resume(
@@ -405,7 +453,7 @@ pub fn resume(
         current.duration = duration;
         tile(ui, state, Entry::new(&current, key, title, start), r, response);
         // The preview owns the artwork, badge, clicks and progress until it closes.
-        if ui.ctx().data(|d| d.get_temp::<Tile>(Id::unique("nf_active"))
+        if ui.ctx().data(|d| d.get_temp::<Arc<Tile>>(Id::unique("nf_active"))
             .is_some_and(|active| active.id == response.id)) {
             return false;
         }
@@ -414,20 +462,10 @@ pub fn resume(
     let tex = art(ui, state, cache, &item.fingerprint, key, false);
     let info = crate::title_art::info(state, &item.fingerprint, key);
     let logo = crate::title_art::logo(ui.ctx(), state, cache, info);
-    let draw = |ui: &Ui, r: Rect, tex: Option<&TextureHandle>| {
-        ui.painter().rect_filled(r, 12, Color32::from_gray(32));
-        if let Some(t) = tex {
-            paint_cover_image(ui, t, r, CornerRadius::same(12));
-        }
-        if tex.is_none() && cache.pending() {
-            crate::motion::skeleton(ui, r, state.settings_reduce_motion);
-        }
-        crate::title_art::paint(ui.painter(), r, tex, logo.as_ref(), title, if new.is_some() {r.height()*0.18} else {0.});
-    };
     let hover = ui.ctx().animate_bool_with_time(response.id.with("lift"), response.hovered(),
         if state.settings_reduce_motion { 0. } else { 0.09 });
     let visual = crate::motion::reveal(ui, r.expand(3. * hover));
-    draw(ui, visual, tex.as_ref());
+    paint_card(ui,visual,tex.as_ref(),logo.as_ref(),title,if new.is_some(){visual.height()*0.18}else{0.},cache.pending(),state.settings_reduce_motion);
     if item.is_missing {
         ui.painter().rect_filled(visual, 12, Color32::from_black_alpha(140));
         ui.painter().text(visual.center(), Align2::CENTER_CENTER, "Unavailable",
@@ -507,11 +545,28 @@ fn clip_rows(item: &MediaItem, state: &ShellState) -> Vec<String> {
     rows
 }
 
+fn scrolling(ui: &Ui) -> bool {
+    let (now, active) = ui.input(|i| {
+        (
+            i.time,
+            i.is_scrolling() || i.smooth_scroll_delta.length_sq() > 0.25,
+        )
+    });
+    if active {
+        return true;
+    }
+    let remaining=ui.ctx().data(|d|d.get_temp::<f64>(Id::unique("nf_last_scroll_at")))
+        .map_or(0.,|t|(0.22-(now-t)).max(0.));
+    if remaining>0. {ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(remaining));}
+    remaining>0.
+}
+
 pub fn candidate(ui: &Ui, response: &Response) -> bool {
+    if scrolling(ui) { return false; }
     response.hovered()
         || ui.rect_contains_pointer(response.rect)
         || ui.ctx().data(|d| {
-            d.get_temp::<Tile>(Id::unique("nf_active"))
+            d.get_temp::<Arc<Tile>>(Id::unique("nf_active"))
                 .is_some_and(|v| v.id == response.id)
         })
 }
@@ -524,6 +579,7 @@ pub fn tile(
 ) {
     if !state.settings.skin_id.eq_ignore_ascii_case("netflix")
         || !ui.is_rect_visible(r)
+        || scrolling(ui)
         || state.active_popup.is_some()
         || egui::Popup::is_any_open(ui.ctx())
         || response.secondary_clicked()
@@ -536,8 +592,8 @@ pub fn tile(
     let clip = key.is_none() && crate::video_grid::local_clip(item, state);
     ui.ctx().data_mut(|d| {
         let active = Id::unique("nf_active");
-        if hovered || d.get_temp::<Tile>(active).is_some_and(|v| v.id == id) {
-            let tile = Tile {
+        if hovered || d.get_temp::<Arc<Tile>>(active).is_some_and(|v| v.id == id) {
+            let tile = Arc::new(Tile {
                 id,
                 item: item.clone(),
                 key: key.map(str::to_owned),
@@ -546,11 +602,11 @@ pub fn tile(
                 bounds,
                 start: if clip { 0. } else { start },
                 clip_rows: clip.then(|| clip_rows(item, state)),
-            };
+            });
             if hovered {
                 d.insert_temp(Id::unique("nf_target"), tile.clone());
             }
-            if d.get_temp::<Tile>(active).is_some_and(|v| v.id == id) {
+            if d.get_temp::<Arc<Tile>>(active).is_some_and(|v| v.id == id) {
                 d.insert_temp(active, tile);
             }
         }
@@ -593,10 +649,14 @@ fn expanded(tile: &Tile, screen: Rect) -> Rect {
     )
 }
 
+pub(crate) fn preview_active(ctx: &Context) -> bool {
+    ctx.data(|d|d.get_temp::<Arc<Tile>>(Id::unique("nf_active")).is_some())
+}
+
 pub fn dismiss_preview(ctx: &Context) {
     ctx.data_mut(|d| {
-        d.remove::<Tile>(Id::unique("nf_active"));
-        d.remove::<Tile>(Id::unique("nf_target"));
+        d.remove::<Arc<Tile>>(Id::unique("nf_active"));
+        d.remove::<Arc<Tile>>(Id::unique("nf_target"));
         d.remove::<(Id, f64)>(Id::unique("nf_hover_dwell"));
     });
 }
@@ -610,9 +670,9 @@ pub fn previews(
     let active = Id::unique("nf_active");
     let (previous, target) = ui.ctx().data_mut(|d| {
         let key = Id::unique("nf_target");
-        let target = d.get_temp::<Tile>(key);
-        d.remove::<Tile>(key);
-        (d.get_temp::<Tile>(active), target)
+        let target = d.get_temp::<Arc<Tile>>(key);
+        d.remove::<Arc<Tile>>(key);
+        (d.get_temp::<Arc<Tile>>(active), target)
     });
     let arrow = ui
         .ctx()
@@ -620,7 +680,10 @@ pub fn previews(
     if arrow {
         *action = crate::shell::ShellAction::None;
     }
+    let detail_preview = ui.ctx().data(|d| d.get_temp::<bool>(Id::unique("nf_detail_preview")).unwrap_or(false));
     if arrow
+        || (state.netflix_detail.is_some() && !detail_preview)
+        || scrolling(ui)
         || !state.settings.skin_id.eq_ignore_ascii_case("netflix")
         || state.in_settings()
         || state.active_popup.is_some()
@@ -638,7 +701,7 @@ pub fn previews(
             d.insert_temp(dwell_id, (next.id, since));
             since
         });
-        let delay = 0.36;
+        let delay = 0.14;
         if now - since < delay { ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(delay - (now - since))); }
         now - since >= delay && !ui.input(|i| i.pointer.any_down())
     } else {
@@ -669,7 +732,7 @@ pub fn previews(
         .data(|d| d.get_temp::<(f64, f32, bool)>(timer))
         .filter(|_| previous.is_some())
         .unwrap_or((now, 0., true));
-    let duration = if opening { 0.26 } else { 0.18 };
+    let duration = if opening { 0.16 } else { 0.11 };
     let phase = ((now - since) / duration).clamp(0., 1.) as f32;
     let mut t = egui::lerp(
         from..=if opening { 1. } else { 0. },
@@ -679,7 +742,7 @@ pub fn previews(
         t = if want { 1. } else { 0. };
     }
     if !want && t <= 0. {
-        ui.ctx().data_mut(|d| d.remove::<Tile>(active));
+        ui.ctx().data_mut(|d| d.remove::<Arc<Tile>>(active));
         ui.ctx().request_repaint();
         // Draw the collapsed image for this last frame before the row takes over.
     } else {
@@ -701,12 +764,13 @@ pub fn previews(
         r,
         start,
         ..
-    } = tile;
+    } = tile.as_ref();
     let (r, id, start, key, title) = (*r, *id, *start, key.as_deref(), title.as_str());
     let duration = item.duration.max(start);
     let (pos, size, w) = (end.min, end.size(), end.width());
     let episode_card = key.is_some() && state.selected_series.as_deref() == key;
-    let info = crate::title_art::info(state, &item.fingerprint, key);
+    let info_owned = crate::title_art::info(state, &item.fingerprint, key).cloned();
+    let info = info_owned.as_ref();
     let episode = info.and_then(|i| {
         i.episode_details
             .get(&(item.season_number?, item.episode_number?))
@@ -764,6 +828,14 @@ pub fn previews(
         let ratio = image.aspect_ratio().max(0.001) / aspect;
         let uv = Rect::from_center_size(pos2(0.5, 0.5), vec2(ratio.min(1.), ratio.recip().min(1.)));
         painter.add(shape.with_texture(tex.id(), uv));
+    }
+    if want && t > 0.99 && !item.is_missing {
+        crate::hero_preview::request_overlay(&popup, &painter, image, &item.file_path, start);
+        let mute=Rect::from_center_size(image.right_bottom()-vec2(26.,26.),Vec2::splat(32.));
+        let button=popup.interact(mute,id.with("preview_mute"),Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        painter.circle_filled(mute.center(),16.,Color32::from_black_alpha(150));
+        crate::icons::paint_asset(&painter,mute.shrink(8.),if state.hero_preview_muted{"speaker-simple-slash"}else{"speaker-simple-high"},Color32::WHITE);
+        if button.on_hover_text(if state.hero_preview_muted{"Unmute preview"}else{"Mute preview"}).clicked(){state.hero_preview_muted=!state.hero_preview_muted;}
     }
     let new = if episode_card { None } else { arrival(state, item, key) };
     if !episode_card {
@@ -856,7 +928,7 @@ pub fn previews(
         let button = popup
             .interact(details, id.with("details"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("More details");
+            .on_hover_text(if key.is_some(){"Episodes & Info"}else{"More info"});
         painter.circle_filled(
             details.center(),
             17.,
@@ -868,24 +940,14 @@ pub fn previews(
             "caret-down", Color32::WHITE,
         );
         if button.clicked() || bg_shield.clicked() {
-            state.selected_folder = None;
-            state.selected_nav = crate::shell_state::NavItem::Library;
-            state.library_subview = crate::shell_state::LibrarySubView::Category;
-            state.selected_series = key.map(str::to_owned);
-            state.selected_series_season = item.season_number;
-            state.library_tab = if movie {
-                crate::view_models::LibraryTab::Movies
-            } else {
-                crate::view_models::LibraryTab::Series
-            };
-            state.library_tab_user_picked = true;
-            ui.ctx().data_mut(|d| {
-                d.insert_temp(Id::unique("valor_this_pc_main_view"), false);
-                d.remove::<Tile>(active);
-                if movie {
-                    d.insert_temp(Id::unique("library_movie"), item.fingerprint.clone());
-                }
-            });
+            state.netflix_detail = Some(
+                crate::netflix_library::details::Selection::new(
+                    &item.fingerprint, key, item.season_number,
+                )
+                .with_origin(panel),
+            );
+            dismiss_preview(ui.ctx());
+            ui.ctx().request_repaint();
             *action = crate::shell::ShellAction::None;
             return;
         }
@@ -929,29 +991,56 @@ pub fn previews(
         if let Some(series) = series {
             metadata.push(format!("{} season{}", series.season_count, if series.season_count == 1 { "" } else { "s" }));
         }
-        let duration = if episode_card && item.duration <= 0. { episode.and_then(|d| d.runtime_mins).map_or(duration, |m| m as f64 * 60.) } else { duration };
-        if duration > 0. { metadata.push(crate::shell::format_gallery_duration(duration)); }
+        let duration = if (episode_card || key.is_some()) && item.duration <= 0. {
+            episode.and_then(|d| d.runtime_mins).map_or(duration, |m| m as f64 * 60.)
+        } else {
+            duration
+        };
+        if start > 0. && duration > start {
+            let rem_mins = ((duration - start) / 60.).ceil().max(1.) as u64;
+            metadata.push(format!("{rem_mins}m left"));
+        } else if duration > 0. {
+            metadata.push(crate::shell::format_gallery_duration(duration));
+        }
         if let Some(h) = item.height {
             metadata.push(match h { 2160.. => "4K", 720.. => "HD", _ => "SD" }.into());
         }
         let genres = info.map(|i| i.genres.iter().take(3).cloned().collect::<Vec<_>>().join("  •  ")).unwrap_or_default();
         let specs = metadata.join("   ·   ");
-        let (first, second) = if key.is_some() || start > 0. || genres.is_empty() || specs.is_empty() {
-            (label, if specs.is_empty() { genres } else { specs })
-        } else { (specs, genres) };
+        let ep_title = item.season_number.zip(item.episode_number).and_then(|(sn, en)| {
+            episode
+                .map(|d| d.title.trim())
+                .filter(|t| !t.is_empty())
+                .or_else(|| info.and_then(|i| i.episode_titles.get(&(sn, en)).map(String::as_str)).filter(|t| !t.trim().is_empty()))
+                .or_else(|| (!item.title.trim().is_empty() && item.title != label).then_some(item.title.as_str()))
+        });
+        let partly_or_watched = start > 0. || series.is_some_and(|s| s.watched_count > 0);
+        let (first, second) = if partly_or_watched {
+            let line1 = ep_title.map(str::to_owned).unwrap_or_else(|| label.clone());
+            let line2 = if specs.is_empty() { genres } else { specs };
+            (line1, line2)
+        } else if key.is_some() {
+            (if specs.is_empty() { label.clone() } else { specs }, genres)
+        } else if genres.is_empty() || specs.is_empty() {
+            (label.clone(), if specs.is_empty() { genres } else { specs })
+        } else {
+            (specs, genres)
+        };
         let right = panel.right() - 16.;
         let line = p.y + 57.;
         let reserve = series.map_or(0., |s| crate::netflix_library::series_status(&painter, pos2(right, line), s));
         let mut left = p.x;
         let mut name = first.as_str();
-        if let (Some(sn), Some(en)) = (item.season_number, item.episode_number) {
-            let marker = format!("S{sn}:E{en}");
-            let tag = painter.layout_no_wrap(marker.clone(), FontId::proportional(13.), Color32::WHITE);
-            let rect = Rect::from_min_size(pos2(left,line-10.),vec2(tag.size().x+16.,20.));
-            painter.rect_filled(rect,10,Color32::from_white_alpha(24));
-            painter.galley(pos2(left+8.,line-tag.size().y/2.),tag,Color32::WHITE);
-            left = rect.right()+8.;
-            name = name.strip_prefix(&marker).unwrap_or(name).trim();
+        if partly_or_watched {
+            if let (Some(sn), Some(en)) = (item.season_number, item.episode_number) {
+                let marker = format!("S{sn}:E{en}");
+                let tag = painter.layout_no_wrap(marker.clone(), FontId::proportional(13.), Color32::WHITE);
+                let rect = Rect::from_min_size(pos2(left, line - 10.), vec2(tag.size().x + 16., 20.));
+                painter.rect_filled(rect, 10, Color32::from_white_alpha(24));
+                painter.galley(pos2(left + 8., line - tag.size().y / 2.), tag, Color32::WHITE);
+                left = rect.right() + 8.;
+                name = name.strip_prefix(&marker).unwrap_or(name).trim();
+            }
         }
         for (text,x,y,limit) in [(name,left,line,right-reserve),(second.as_str(),p.x,line+26.,right)] {
             let font = FontId::proportional(14.);
@@ -959,8 +1048,7 @@ pub fn previews(
                 crate::ui_helpers::truncate_text_exact(&painter, text, font.clone(), (limit-x).max(1.)),
                 font, Color32::from_gray(191));
         }
-        let fraction = if start > 0. && duration > 0. { start/duration }
-            else { series.filter(|_| !episode_card).map_or(0., |s| s.progress as f64) };
+        let fraction = if start > 0. && duration > 0. { start/duration } else { 0. };
         if fraction > 0. {
             let bar = pos2(p.x, panel.bottom() - 18.);
             let len = (panel.right() - 16. - bar.x).max(1.);

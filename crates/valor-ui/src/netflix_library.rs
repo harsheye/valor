@@ -18,7 +18,7 @@ use egui::{
     Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::collections::HashMap;
-use valor_core::models::{MediaItem, PlaybackPosition};
+use valor_core::models::PlaybackPosition;
 
 const CRIMSON_FILL: Color32 = Color32::from_rgb(84, 16, 29);
 const CRIMSON_STROKE: Color32 = Color32::from_rgb(225, 41, 59);
@@ -901,7 +901,8 @@ pub(crate) fn render_netflix_movie_card(
                 d.insert_temp(
                     egui::Id::unique("library_movie"),
                     movie.primary_fingerprint.clone(),
-                )
+                );
+                d.insert_temp(egui::Id::unique("library_detail_origin"), visual);
             });
         } else {
             *action = ShellAction::PlayMedia(movie.primary_file_path.clone().into());
@@ -1097,6 +1098,7 @@ pub(crate) fn render_netflix_series_card(
         }
         state.selected_series = Some(item.series_key.clone());
         state.selected_series_season = None;
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("library_detail_origin"), visual));
     }
 }
 
@@ -1358,372 +1360,7 @@ pub(crate) fn render_netflix_cast_strip(
         });
 }
 
-/// Redesigned Widescreen Movie Detail page for the Netflix theme:
-/// full-bleed backdrop hero + `showcase::ambient` lighting + technical pills + Cast (no "More Like This").
-pub(crate) fn render_netflix_movie_detail(
-    ui: &mut Ui,
-    movie: &MediaItem,
-    position: Option<&PlaybackPosition>,
-    state: &mut ShellState,
-    tokens: &ShellTokens,
-    textures: &mut LruTextureCache,
-) -> ShellAction {
-    let mut action = ShellAction::None;
-    let start = position.filter(|p| !p.completed).map_or(0., |p| p.position_secs);
-    let info = state.tmdb_library_details.get(&movie.fingerprint).cloned();
-    let tex = crate::showcase::art(ui, state, textures, &movie.fingerprint, None, false);
-    // Clean top ambient glow that melts seamlessly into deep obsidian beneath Cast (Avengers reference).
-    crate::showcase::ambient(ui, tex.as_ref(), true);
-
-    let detail_id = egui::Id::unique("library_movie");
-    let escape_pressed = !state.in_settings()
-        && !ui.ctx().egui_wants_keyboard_input()
-        && ui.input(|i| i.key_pressed(egui::Key::Escape));
-    if escape_pressed {
-        ui.ctx().data_mut(|d| d.remove::<String>(detail_id));
-        return action;
-    }
-
-    crate::ui_helpers::slim_vscroll(ui, "nf_movie_detail_scroll", |ui| {
-        let avail_w = (ui.available_width() - 28.0).max(320.0);
-        let content_w = (avail_w * 0.62).max(280.0).min(avail_w - 56.0);
-        let title = info
-            .as_ref()
-            .map(|i| i.name.as_str())
-            .filter(|t| !t.is_empty())
-            .unwrap_or(&movie.title);
-        let logo = crate::title_art::logo(ui.ctx(), state, textures, info.as_ref());
-
-        // Pre-measure overlay height top-down so buttons NEVER clip at the bottom of the hero.
-        let title_size = (avail_w * 0.034).clamp(26.0, 42.0);
-        let title_galley = logo.is_none().then(|| {
-            let mut job = egui::text::LayoutJob::simple(
-                title.to_string(),
-                FontId::proportional(title_size),
-                Color32::WHITE,
-                content_w,
-            );
-            job.wrap.max_rows = 2;
-            ui.painter().layout_job(job)
-        });
-        let title_h = if let Some(l) = logo.as_ref() {
-            let max_logo = vec2(content_w.min(340.0), 84.0);
-            let sz = l.size_vec2();
-            let sc = (max_logo.x / sz.x.max(1.0)).min(max_logo.y / sz.y.max(1.0));
-            sz.y * sc
-        } else {
-            title_galley.as_ref().map_or(44.0, |g| g.size().y)
-        };
-        let overview_galley = info
-            .as_ref()
-            .map(|i| i.overview.trim())
-            .filter(|s| !s.is_empty())
-            .map(|ov| {
-                let mut job = egui::text::LayoutJob::simple(
-                    ov.to_string(),
-                    FontId::proportional(14.0),
-                    Color32::from_gray(225),
-                    content_w,
-                );
-                job.wrap.max_rows = 3;
-                ui.painter().layout_job(job)
-            });
-        let overview_h = overview_galley.as_ref().map_or(0.0, |g| g.size().y + 10.0);
-        let director_h = info
-            .as_ref()
-            .filter(|i| !i.directors.is_empty())
-            .map_or(0.0, |_| 22.0);
-        let win_h = ui
-            .ctx()
-            .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::unique("movie_hero_bg")))
-            .map(|(_, r)| r.height())
-            .unwrap_or_else(|| ui.ctx().content_rect().height());
-        // Reserve generous top breathing room above title/buttons so Actors sit right beneath cleanly.
-        let min_hero_h = 74.0 + title_h + 10.0 + 28.0 + 10.0 + overview_h + director_h + 16.0 + 42.0 + 22.0;
-        let cast_reserve = if info.as_ref().is_some_and(|i| !i.cast.is_empty()) {
-            270.0
-        } else {
-            40.0
-        };
-        let target_hero_h = (win_h - cast_reserve).max(min_hero_h);
-        let hero_h = target_hero_h.clamp(380.0, 820.0).max(min_hero_h);
-
-        let (hero_rect, _) = ui.allocate_exact_size(vec2(avail_w, hero_h), Sense::hover());
-        // True full-bleed backdrop painted in the shell slot BELOW the sidebar & top bar,
-        // spanning the entire window edge-to-edge with zero restriction.
-        if let Some(t) = tex.as_ref() {
-            paint_full_bleed_hero_bg(ui, t, hero_rect.bottom());
-        }
-
-        // Top-left borderless back link aligned vertically with the sidebar hamburger icon (rect.top() + 36).
-        let back_label = if state.library_subview == LibrarySubView::Favourites {
-            "← My List"
-        } else if state.library_tab == LibraryTab::Videos {
-            "← All videos"
-        } else {
-            "← All movies"
-        };
-        let back_font = FontId::proportional(13.5);
-        let back_w = ui
-            .painter()
-            .layout_no_wrap(back_label.into(), back_font.clone(), Color32::WHITE)
-            .size()
-            .x
-            + 8.0;
-        let sidebar_menu_y = ui
-            .ctx()
-            .data(|d| d.get_temp::<(egui::layers::ShapeIdx, Rect)>(egui::Id::unique("movie_hero_bg")))
-            .map(|(_, r)| r.top() + 36.0)
-            .unwrap_or(hero_rect.top() + 36.0);
-        let back_rect = Rect::from_center_size(
-            pos2(hero_rect.left() + 28.0 + back_w * 0.5, sidebar_menu_y),
-            vec2(back_w, 28.0),
-        );
-        let back_resp = ui
-            .interact(back_rect, ui.scope_id().with("nf_detail_back"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        let back_hovered = back_resp.hovered() || ui.rect_contains_pointer(back_rect);
-        let back_col = if back_hovered {
-            tokens.accent
-        } else {
-            Color32::from_rgba_unmultiplied(200, 200, 210, 195)
-        };
-        ui.painter().text(
-            pos2(back_rect.left(), back_rect.center().y),
-            Align2::LEFT_CENTER,
-            back_label,
-            back_font,
-            back_col,
-        );
-        if back_resp.clicked() {
-            ui.ctx().data_mut(|d| d.remove::<String>(detail_id));
-        }
-
-        // Bottom-anchored top-down overlay container (guaranteed never to clip bottom buttons)
-        let block_h = title_h + 10.0 + 30.0 + 10.0 + overview_h + director_h + 16.0 + 42.0;
-        let top_y = (hero_rect.bottom() - 26.0 - block_h).max(back_rect.bottom() + 14.0);
-        let overlay_rect = Rect::from_min_max(
-            pos2(hero_rect.left() + 28.0, top_y),
-            pos2(hero_rect.left() + 28.0 + content_w, hero_rect.bottom() - 22.0),
-        );
-        let mut ov = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(overlay_rect)
-                .layout(Layout::top_down(Align::Min)),
-        );
-        ov.set_clip_rect(hero_rect.shrink(4.0));
-
-        // 1. Title / Logo
-        if let Some(l) = logo {
-            let max_logo = vec2(content_w.min(340.0), 84.0);
-            let sz = l.size_vec2();
-            let sc = (max_logo.x / sz.x.max(1.0)).min(max_logo.y / sz.y.max(1.0));
-            ov.add(egui::Image::new(egui::load::SizedTexture::from_handle(&l)).fit_to_exact_size(sz * sc))
-                .on_hover_text(title);
-        } else if let Some(galley) = title_galley {
-            let (tr, _) = ov.allocate_exact_size(galley.size(), Sense::hover());
-            // Subtle shadow + crisp white title
-            ov.painter()
-                .galley(tr.min + vec2(0.0, 2.0), galley.clone(), Color32::from_black_alpha(180));
-            ov.painter().galley(tr.min, galley, Color32::WHITE);
-        }
-
-        ov.add_space(10.0);
-
-        // 2. Metadata + Technical Spec Pills
-        ov.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(7.0, 6.0);
-            let mut summary_parts = Vec::new();
-            if let Some(i) = info.as_ref() {
-                if let Some(rating) = state.display_rating(i) {
-                    summary_parts.push(format!("★ {rating:.1}"));
-                }
-                if !i.release_year.is_empty() {
-                    summary_parts.push(i.release_year.clone());
-                }
-                if !i.certification.is_empty() {
-                    summary_parts.push(i.certification.clone());
-                }
-                for g in i.genres.iter().take(2) {
-                    summary_parts.push(g.clone());
-                }
-            }
-            if movie.duration > 0.0 {
-                summary_parts.push(format_duration_compact(movie.duration));
-            }
-            if !summary_parts.is_empty() {
-                ui.label(
-                    RichText::new(summary_parts.join("  ·  "))
-                        .size(13.5)
-                        .color(Color32::from_gray(225)),
-                );
-                ui.add_space(4.0);
-            }
-
-            if let Some(h) = movie.height {
-                let res_lbl = match h {
-                    2160.. => "4K UHD",
-                    1080.. => "1080p",
-                    720.. => "720p",
-                    _ => "SD",
-                };
-                tech_pill(ui, res_lbl, h >= 2160);
-            }
-            if movie.is_hdr {
-                tech_pill(ui, "HDR", true);
-            }
-            if let Some(codec) = movie.video_codec.as_deref().filter(|s| !s.is_empty()) {
-                tech_pill(ui, &codec.to_uppercase(), false);
-            }
-            if movie.size_bytes > 0 {
-                let size_str = crate::shell::format_file_size(movie.size_bytes);
-                if !size_str.is_empty() {
-                    tech_pill(ui, &size_str, false);
-                }
-            }
-            tech_pill(
-                ui,
-                if card_is_remote(&movie.file_path) {
-                    "REMOTE"
-                } else {
-                    "ON THIS PC"
-                },
-                false,
-            );
-        });
-
-        ov.add_space(10.0);
-
-        // 3. Synopsis & Director
-        if let Some(galley) = overview_galley {
-            let (sr, _) = ov.allocate_exact_size(galley.size(), Sense::hover());
-            ov.painter().galley(sr.min, galley, Color32::from_gray(224));
-            ov.add_space(8.0);
-        }
-        if let Some(i) = info.as_ref().filter(|i| !i.directors.is_empty()) {
-            ov.label(
-                RichText::new(format!("Directed by {}", i.directors.join(", ")))
-                    .size(12.5)
-                    .color(Color32::from_gray(180)),
-            );
-        }
-
-        ov.add_space(16.0);
-
-        // 4. Playback & Action Bar
-        ov.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(10.0, 8.0);
-            let play_label = if start > 0.0 && movie.duration > start {
-                let left = format_duration_compact(movie.duration - start);
-                format!("Resume · {left} left")
-            } else if start > 0.0 {
-                "Resume".to_string()
-            } else {
-                "Play".to_string()
-            };
-            let action_pill = |ui: &mut Ui, icon, label: &str, primary: bool| {
-                let ink = if primary { Color32::BLACK } else { Color32::WHITE };
-                let font = FontId::proportional(if primary { 14.5 } else { 13.5 });
-                let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
-                let width = (galley.size().x + 56.).max(if primary { 120. } else { 94. });
-                let (r, resp) = ui.allocate_exact_size(vec2(width, 40.), Sense::click());
-                let hot = resp.hovered() || resp.has_focus();
-                let bg = match (primary, hot) {
-                    (true, true) => Color32::from_gray(220),
-                    (true, false) => Color32::WHITE,
-                    (false, true) => Color32::from_gray(62),
-                    (false, false) => Color32::from_black_alpha(140),
-                };
-                ui.painter().rect_filled(r, 20, bg);
-                if !primary {
-                    ui.painter().rect_stroke(r, 20, Stroke::new(1., Color32::from_white_alpha(65)), StrokeKind::Inside);
-                }
-                let center = r.center() - vec2(galley.size().x / 2. + 4., 0.);
-                crate::icons::paint_asset(ui.painter(), Rect::from_center_size(center, Vec2::splat(18.)), icon, ink);
-                ui.painter().galley(r.center() + vec2(12., 0.) - galley.size() / 2., galley, ink);
-                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
-                resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
-            };
-            if action_pill(ui, "play", &play_label, true) {
-                if let Some(t) = tex.as_ref() {
-                    crate::motion::origin(ui.ctx(), hero_rect, Some(t));
-                }
-                action = ShellAction::PlayMediaFromMiniBar {
-                    path: movie.file_path.clone().into(),
-                    start_secs: start,
-                    audio_only: false,
-                };
-            }
-
-            if start > 0.0 {
-                if action_pill(ui, "restart", "Restart", false) {
-                    action = ShellAction::PlayMediaFromMiniBar {
-                        path: movie.file_path.clone().into(),
-                        start_secs: 0.0,
-                        audio_only: false,
-                    };
-                }
-            }
-
-            let fav = state.favourites.contains(&movie.fingerprint);
-            let fav_icon = crate::icons::love_icon(fav, false, false);
-            if circle_action_button(
-                ui,
-                ui.scope_id().with("nf_det_fav"),
-                fav_icon,
-                if fav { "Remove from My List" } else { "Add to My List" },
-                fav,
-                if fav { Color32::LIGHT_RED } else { Color32::WHITE },
-            ) {
-                action = ShellAction::ToggleFavourite(movie.fingerprint.clone());
-            }
-
-            let in_playlist = state.playlists.iter().any(|pl| {
-                pl.item_ids
-                    .iter()
-                    .any(|id| id == &movie.file_path || id == &movie.fingerprint)
-            });
-            if circle_action_button(
-                ui,
-                ui.scope_id().with("nf_det_pl"),
-                if in_playlist { "check" } else { "wishlist" },
-                "Add to playlist",
-                in_playlist,
-                Color32::WHITE,
-            ) {
-                action = ShellAction::OpenAddToPlaylistModal(movie.file_path.clone());
-            }
-
-            let queued = state
-                .active_queue_paths
-                .iter()
-                .any(|p| p == std::path::Path::new(&movie.file_path));
-            if circle_action_button(
-                ui,
-                ui.scope_id().with("nf_det_q"),
-                if queued { "check" } else { "queue" },
-                "Add to queue",
-                queued,
-                Color32::WHITE,
-            ) {
-                action = ShellAction::EnqueueMedia(vec![movie.file_path.clone().into()]);
-            }
-
-            crate::media_pages::detail_menu(ui, &movie.fingerprint,
-                Some((movie, position.is_some_and(|p| p.completed))),
-                &mut state.selected_media_info, &mut action);
-        });
-
-        // Below Hero: Cast only (explicitly no "More Like This")
-        if let Some(i) = info.as_ref() {
-            render_netflix_cast_strip(ui, textures, i);
-        }
-        let _ = tokens;
-        ui.add_space(24.0);
-    });
-
-    action
-}
+pub mod details;
 
 #[cfg(test)]
 mod tests {
@@ -1884,7 +1521,61 @@ mod tests {
     }
 
     #[test]
-    fn netflix_movie_detail_renders_hero_without_more_like_this() {
+    fn netflix_series_scroll_is_modal_and_escape_returns_to_home() {
+        let ctx = egui::Context::default();
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        let mut textures = LruTextureCache::new();
+        let mut ep = sample_movie("e1", "Orbit", 1080, false);
+        ep.series_id = Some("Orbit".into());
+        ep.season_number = Some(1);
+        ep.episode_number = Some(1);
+        let positions = HashMap::new();
+        state.ensure_library_models(&[ep], &positions);
+        let key = state.library_cache.series[0].series_key.clone();
+        let mut info = TmdbSeriesInfo::default();
+        info.season_episode_counts.insert(1, 15);
+        info.episode_titles.insert((1,1), "Launch".into());
+        state.tmdb_series_cache.insert(key.clone(), info);
+        state.netflix_detail = Some(details::Selection::new("", Some(&key), Some(1)));
+        let mut moved = false;
+        let mut first_y = None;
+        for frame in 0..9 {
+            let mut events = vec![Event::PointerMoved(pos2(510., 620.))];
+            if frame == 3 {
+                events.push(Event::MouseWheel {
+                    phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Point, delta: vec2(0.,-120.), modifiers: Default::default()
+                });
+            }
+            if frame == 8 {
+                events.push(Event::Key { key: egui::Key::Escape, physical_key: None,
+                    pressed: true, repeat: false, modifiers: Default::default() });
+            }
+            let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 940.))),
+                time: Some(frame as f64 * 0.1), events, ..Default::default()
+            }, |ui| {
+                let background = egui::ScrollArea::vertical().show(ui, |ui| ui.add_space(3000.));
+                assert_eq!(background.state.clamped_offset().y, 0.);
+                details::show(ui.ctx(), &mut state, &positions, &mut textures);
+            });
+            out.textures_delta.clear();
+            for shape in out.shapes {
+                if let egui::Shape::Text(t) = shape.shape {
+                    if t.galley.text() == "Launch" && frame >= 2 {
+                        moved |= t.pos.y < *first_y.get_or_insert(t.pos.y) - 20.;
+                    }
+                }
+            }
+        }
+        assert!(moved, "episode list should scroll inside the modal");
+        assert!(state.netflix_detail.is_none());
+        assert_eq!(state.selected_nav, crate::shell_state::NavItem::Home);
+    }
+
+    #[test]
+    fn netflix_movie_modal_renders_hero_and_tabs() {
         let ctx = egui::Context::default();
         crate::cnx_theme::install_cnx_fonts(&ctx);
         let mut state = ShellState::new();
@@ -1892,6 +1583,7 @@ mod tests {
         let tokens = ShellTokens::from_skin_id("netflix");
         let mut textures = LruTextureCache::new();
         let movie = sample_movie("m1", "Astral Drift", 2160, true);
+        let movie2 = sample_movie("m2", "Solaris Echo", 1080, false);
         state.tmdb_library_details.insert(
             movie.fingerprint.clone(),
             TmdbSeriesInfo {
@@ -1899,15 +1591,25 @@ mod tests {
                 overview: "A stranded research crew navigates an uncharted gravity anomaly.".into(),
                 release_year: "2024".into(),
                 directors: vec!["Marcus Vance".into()],
+                genres: vec!["Sci-Fi".into()],
                 vote_average: 8.5,
                 ..Default::default()
             },
         );
-        let items = vec![movie.clone()];
+        state.tmdb_library_details.insert(
+            movie2.fingerprint.clone(),
+            TmdbSeriesInfo {
+                name: "Solaris Echo".into(),
+                genres: vec!["Sci-Fi".into()],
+                ..Default::default()
+            },
+        );
+        let items = vec![movie.clone(), movie2];
         let positions = HashMap::new();
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("library_movie"), movie.fingerprint.clone()));
 
-        let mut out = ctx.run_ui(
+        state.selected_nav = crate::shell_state::NavItem::Library;
+        let mut render = || ctx.run_ui(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
                 ..Default::default()
@@ -1921,8 +1623,11 @@ mod tests {
                     &tokens,
                     &mut textures,
                 );
+                details::show(ui.ctx(), &mut state, &positions, &mut textures);
             },
         );
+        render().textures_delta.clear();
+        let mut out = render();
         out.textures_delta.clear();
 
         let texts: Vec<String> = out
@@ -1936,7 +1641,7 @@ mod tests {
         assert!(texts.iter().any(|t| t == "Astral Drift"));
         assert!(texts.iter().any(|t| t == "4K UHD"));
         assert!(texts.iter().any(|t| t == "HDR"));
-        assert!(!texts.iter().any(|t| t.eq_ignore_ascii_case("More Like This")));
+        assert!(texts.iter().any(|t| t == "More Like This"));
         let play_rect = out
             .shapes
             .iter()
@@ -2001,5 +1706,225 @@ mod tests {
         assert_eq!(f2.incoming.key, shows);
         assert_eq!(f2.incoming.dx, 0.0);
         assert_eq!(f2.incoming.opacity, 1.0);
+    }
+
+    #[test]
+    fn partly_watched_series_hover_shows_episode_and_remaining_time_and_respects_scroll_cooldown() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        let mut textures = LruTextureCache::new();
+        let mut ep1 = sample_movie("s1e1", "Secret Service", 1080, false);
+        ep1.series_id = Some("Secret Service".into());
+        ep1.season_number = Some(1);
+        ep1.episode_number = Some(1);
+        ep1.duration = 2700.;
+        let mut ep2 = sample_movie("s1e2", "Secret Service", 1080, false);
+        ep2.series_id = Some("Secret Service".into());
+        ep2.season_number = Some(1);
+        ep2.episode_number = Some(2);
+        ep2.duration = 2700.;
+        let mut positions = HashMap::new();
+        positions.insert(
+            ep1.fingerprint.clone(),
+            PlaybackPosition {
+                fingerprint: ep1.fingerprint.clone(),
+                position_secs: 2700.,
+                duration_secs: 2700.,
+                completed: true,
+                updated_at: chrono::Utc::now(),
+            },
+        );
+        positions.insert(
+            ep2.fingerprint.clone(),
+            PlaybackPosition {
+                fingerprint: ep2.fingerprint.clone(),
+                position_secs: 900.,
+                duration_secs: 2700.,
+                completed: false,
+                updated_at: chrono::Utc::now(),
+            },
+        );
+        state.ensure_library_models(&[ep1, ep2.clone()], &positions);
+        let key = state.library_cache.series[0].series_key.clone();
+        let mut info = TmdbSeriesInfo::default();
+        info.episode_titles.insert((1, 2), "The Mole".into());
+        state.tmdb_series_cache.insert(key.clone(), info);
+
+        let tile_rect = Rect::from_min_size(pos2(80., 120.), vec2(220., 124.));
+        // Simulate recent scroll at t=1.0; hover at t=1.05 should be suppressed, hover at t=1.5 should open.
+        ctx.data_mut(|d| d.insert_temp(egui::Id::unique("nf_last_scroll_at"), 1.0_f64));
+        let mut run_frame = |t: f64| {
+            let mut action = ShellAction::None;
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
+                    time: Some(t),
+                    events: vec![Event::PointerMoved(tile_rect.center())],
+                    ..Default::default()
+                },
+                |ui| {
+                    let resp = ui.interact(tile_rect, egui::Id::unique("ss_tile"), egui::Sense::click());
+                    crate::showcase::tile(
+                        ui,
+                        &state,
+                        crate::showcase::Entry::new(&ep2, Some(&key), "Secret Service", 900.),
+                        tile_rect,
+                        &resp,
+                    );
+                    crate::showcase::previews(ui, &mut state, &mut textures, &mut action);
+                },
+            );
+            out.textures_delta.clear();
+            let request=crate::hero_preview::take_overlay(&ctx);
+            if t<1.22 {assert!(request.is_none());}
+            if t==1.75 {
+                let request=request.expect("expanded hover requests autoplay");
+                assert_eq!(request.path,std::path::PathBuf::from(&ep2.file_path));
+                assert_eq!(request.start,900.);
+            }
+            out.shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    egui::Shape::Text(txt) => Some(txt.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let suppressed = run_frame(1.05);
+        assert!(!suppressed.iter().any(|t| t == "The Mole"), "hover should stay suppressed during scroll cooldown");
+
+        let _dwell = run_frame(1.30);
+        let _start_open = run_frame(1.50);
+        let opened = run_frame(1.75);
+        assert!(opened.iter().any(|t| t == "S1:E2"));
+        assert!(opened.iter().any(|t| t == "The Mole"));
+        assert!(opened.iter().any(|t| t.contains("30m left")));
+    }
+
+    #[test]
+    fn netflix_mouse_close_keeps_browse_scroll_and_animates() {
+        for background in [false,true] {
+            let ctx=egui::Context::default();
+            let mut state=ShellState::new();
+            state.settings.skin_id="netflix".into();
+            let movie=sample_movie("close","Orbit",1080,false);
+            let positions=HashMap::new();
+            state.ensure_library_models(&[movie.clone()],&positions);
+            let mut textures=LruTextureCache::new();
+            state.netflix_detail=Some(details::Selection::new(&movie.fingerprint,None,None)
+                .with_origin(Rect::from_min_size(pos2(100.,150.),vec2(220.,124.))));
+            let point=if background{pos2(16.,420.)}else{pos2(1046.,58.)};
+            for (frame,time) in [0.,0.3,0.4,0.45,0.5,0.8].into_iter().enumerate() {
+                let mut events=vec![Event::PointerMoved(point)];
+                if frame==2||frame==3 {events.push(Event::PointerButton{pos:point,button:PointerButton::Primary,pressed:frame==2,modifiers:Default::default()});}
+                let mut output=ctx.run_ui(RawInput{screen_rect:Some(Rect::from_min_size(Pos2::ZERO,vec2(1280.,800.))),time:Some(time),events,..Default::default()},|ui|{
+                    let scroll=egui::ScrollArea::vertical().id_salt("browse").vertical_scroll_offset(240.).show(ui,|ui|ui.add_space(3000.));
+                    assert_eq!(scroll.state.clamped_offset().y,240.);
+                    details::show(ui.ctx(),&mut state,&positions,&mut textures);
+                });
+                output.textures_delta.clear();
+                if frame==3||frame==4{assert!(state.netflix_detail.is_some(),"close must animate, background={background}");}
+            }
+            assert!(state.netflix_detail.is_none(),"close must finish, background={background}");
+            assert_eq!(state.selected_nav,crate::shell_state::NavItem::Home);
+        }
+    }
+
+    #[test]
+    fn netflix_series_episodes_cap_at_ten_and_close_animates_back_to_origin() {
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let mut state = ShellState::new();
+        state.settings.skin_id = "netflix".into();
+        let mut textures = LruTextureCache::new();
+        let mut ep = sample_movie("e1", "Orbit", 1080, false);
+        ep.series_id = Some("Orbit".into());
+        ep.season_number = Some(1);
+        ep.episode_number = Some(1);
+        let positions = HashMap::new();
+        state.ensure_library_models(&[ep], &positions);
+        let key = state.library_cache.series[0].series_key.clone();
+        let mut info = TmdbSeriesInfo::default();
+        info.season_episode_counts.insert(1, 15);
+        state.tmdb_series_cache.insert(key.clone(), info);
+
+        let origin = Rect::from_min_size(pos2(100., 140.), vec2(220., 124.));
+        state.netflix_detail = Some(details::Selection::new("", Some(&key), Some(1)).with_origin(origin));
+
+        // Open past 0.22s animation and check episode 11 is hidden behind the down-chevron.
+        let mut out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 1600.))),
+                time: Some(0.0),
+                ..Default::default()
+            },
+            |ui| { details::show(ui.ctx(), &mut state, &positions, &mut textures); },
+        );
+        out.textures_delta.clear();
+        let mut open_out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 1600.))),
+                time: Some(0.30),
+                events: vec![Event::PointerMoved(pos2(512., 900.)), Event::MouseWheel {
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -750.),
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            },
+            |ui| { details::show(ui.ctx(), &mut state, &positions, &mut textures); },
+        );
+        open_out.textures_delta.clear();
+        let mut after_scroll = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 1600.))),
+                time: Some(0.35),
+                ..Default::default()
+            },
+            |ui| { details::show(ui.ctx(), &mut state, &positions, &mut textures); },
+        );
+        after_scroll.textures_delta.clear();
+        let texts: Vec<_> = after_scroll.shapes.iter().filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        }).collect();
+        assert!(texts.iter().any(|t| t == "Episode 10"));
+        assert!(!texts.iter().any(|t| t == "Episode 11"));
+        assert!(state.netflix_detail.is_some(), "modal should still be open after scroll");
+
+        // Press Escape: closing animates back toward origin before clearing netflix_detail.
+        let mut close_start = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 1600.))),
+                time: Some(0.40),
+                events: vec![Event::Key {
+                    key: egui::Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+                ..Default::default()
+            },
+            |ui| { details::show(ui.ctx(), &mut state, &positions, &mut textures); },
+        );
+        close_start.textures_delta.clear();
+        assert!(state.netflix_detail.is_some(), "should animate closing back to origin");
+
+        let mut close_done = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1024., 1600.))),
+                time: Some(0.65),
+                ..Default::default()
+            },
+            |ui| { details::show(ui.ctx(), &mut state, &positions, &mut textures); },
+        );
+        close_done.textures_delta.clear();
+        assert!(state.netflix_detail.is_none());
     }
 }

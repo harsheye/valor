@@ -30,6 +30,7 @@ pub struct TraktHistoryState {
     pub syncing: bool,
     pub watched_keys: HashSet<String>,
     pub pending: HashSet<String>,
+    pub locally_saved_pending: HashSet<String>,
     pub confirmed_marks: HashSet<String>,
     pub last_cache_refresh: Option<std::time::Instant>,
     pub backoff_until: Option<std::time::Instant>,
@@ -46,6 +47,7 @@ impl TraktHistoryState {
             }
             TraktSyncEvent::MarkSucceeded { fingerprint } => {
                 self.pending.remove(&fingerprint);
+                self.locally_saved_pending.remove(&fingerprint);
                 self.watched_keys.insert(fingerprint.clone());
                 self.confirmed_marks.insert(fingerprint);
                 None
@@ -57,7 +59,11 @@ impl TraktHistoryState {
             }
             TraktSyncEvent::MarkFailed { fingerprint } => {
                 self.pending.remove(&fingerprint);
-                Some("Could not mark watched on Trakt. Try again.".to_string())
+                if self.locally_saved_pending.remove(&fingerprint) {
+                    Some("Marked watched in Valor only. Retry on Trakt.".into())
+                } else {
+                    Some("Could not mark watched on Trakt. Try again.".into())
+                }
             }
             TraktSyncEvent::RatingsUpdated(_) => None,
         }
@@ -74,6 +80,16 @@ impl TraktHistoryState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_sync_distinguishes_local_save_from_manual_mark() {
+        let mut state = TraktHistoryState::default();
+        state.locally_saved_pending.insert("episode".into());
+        let failure = || TraktSyncEvent::MarkFailed { fingerprint: "episode".into() };
+        assert!(state.apply_event(failure()).unwrap().contains("Valor only"));
+        assert!(!state.apply_event(failure()).unwrap().contains("Valor only"));
+        assert!(state.confirmed_marks.is_empty());
+    }
 
     #[test]
     fn only_a_successful_mark_turns_the_icon_black() {

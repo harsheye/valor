@@ -680,6 +680,7 @@ pub struct ShellState {
     pub library_view: crate::view_models::ViewMode,
     /// Unwatched library arrivals, restored from import dates and playback history.
     pub discovered_media: HashSet<String>,
+    pub netflix_detail: Option<crate::netflix_library::details::Selection>,
     pub selected_series: Option<String>,
     pub selected_series_season: Option<u32>,
     pub series_reminders: HashSet<String>,
@@ -844,10 +845,20 @@ pub struct LibraryModelSig {
     pub remote_len: usize,
     pub tmdb_series_len: usize,
     pub tmdb_details_len: usize,
+    pub telemetry_len: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum HomeCard {
+    Movie(usize),
+    Series(usize),
 }
 
 #[derive(Default)]
 pub struct LibraryViewCache {
+    pub(crate) recent: Arc<Vec<HomeCard>>,
+    pub(crate) genres: Arc<Vec<(String, Vec<HomeCard>)>>,
+    pub(crate) fingerprint_index: HashMap<String, usize>,
     pub sig: Option<LibraryModelSig>,
     pub active_items: Arc<Vec<valor_core::models::MediaItem>>,
     pub movies: Arc<Vec<crate::view_models::MovieCardViewModel>>,
@@ -1077,6 +1088,7 @@ impl ShellState {
             series_tiles: false,
             library_view: initial_lib_view,
             discovered_media: HashSet::new(),
+            netflix_detail: None,
             selected_series: None,
             selected_series_season: None,
             series_reminders: HashSet::new(),
@@ -1534,10 +1546,9 @@ impl ShellState {
     }
 
     pub fn notify(&mut self, title: &'static str, body: impl Into<String>) {
-        let body = body.into();
-        self.notices.retain(|(t, b, _)| *t != title || *b != body);
-        self.notices.insert(0, (title, body, std::time::Instant::now()));
-        self.notices.truncate(3);
+        self.status_toast = None;
+        self.notices.clear();
+        self.notices.push((title, body.into(), std::time::Instant::now()));
     }
 
     pub fn persist_settings(&mut self) -> bool {
@@ -1642,6 +1653,7 @@ impl ShellState {
             remote_len: self.all_remote_items.len(),
             tmdb_series_len: self.tmdb_series_cache.len(),
             tmdb_details_len: self.tmdb_library_details.len(),
+            telemetry_len: self.media_telemetry.len(),
         };
         if self.library_cache.sig.as_ref() == Some(&sig) {
             return;
@@ -1851,7 +1863,41 @@ impl ShellState {
         for (idx, s) in series.iter().enumerate() {
             series_index.insert(s.series_key.clone(), idx);
         }
+        // Sort once per catalog revision. Home borrows the indexed items while scrolling.
+        let mut recent = Vec::with_capacity(active.len());
+        for (idx, card) in series.iter().enumerate() {
+            let date = card.episodes.iter().map(|e| e.created_at).max().unwrap_or(card.created_at);
+            recent.push((date, &card.title, HomeCard::Series(idx)));
+        }
+        for (idx, item) in active.iter().enumerate() {
+            if crate::view_models::classify_media_item(item) != crate::view_models::MediaCategory::Series {
+                recent.push((item.created_at, &item.title, HomeCard::Movie(idx)));
+            }
+        }
+        recent.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| valor_core::path_utils::natural_cmp(a.1, b.1)));
+        let mut genres = std::collections::BTreeMap::<String, Vec<HomeCard>>::new();
+        let mut add_genres = |names: &[String], card: HomeCard| {
+            for name in names.iter().map(|g| g.trim()).filter(|g| !g.is_empty()) {
+                genres.entry(name.to_owned()).or_default().push(card);
+            }
+        };
+        for (idx, card) in series.iter().enumerate() {
+            if let Some(info) = self.tmdb_info_for(&card.series_key) {
+                add_genres(&info.genres, HomeCard::Series(idx));
+            }
+        }
+        for (idx, item) in active.iter().enumerate().filter(|(_, m)| m.series_id.is_none()) {
+            if let Some(info) = self.media_telemetry.get(&item.fingerprint) {
+                add_genres(&info.genres, HomeCard::Movie(idx));
+            }
+        }
+        let priority = ["Thriller", "Action", "Crime", "Mystery", "Drama", "Sci-Fi", "Comedy"];
+        let mut genres: Vec<_> = genres.into_iter().collect();
+        genres.sort_by_key(|(name, _)| priority.iter().position(|p| name.eq_ignore_ascii_case(p)).unwrap_or(priority.len()));
         self.library_cache = LibraryViewCache {
+            genres: Arc::new(genres),
+            recent: Arc::new(recent.into_iter().map(|(_, _, card)| card).collect()),
+            fingerprint_index: active.iter().enumerate().rev().map(|(i, m)| (m.fingerprint.clone(), i)).collect(),
             sig: Some(sig),
             path_index: active.iter().enumerate().map(|(idx, item)| (item.file_path.clone(), idx)).collect(),
             active_items: Arc::new(active),

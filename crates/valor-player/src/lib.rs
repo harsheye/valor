@@ -111,6 +111,12 @@ pub struct PlayerSnapshot {
     pub zip_connections: Option<(usize, usize)>,
     #[serde(default)]
     pub ram_ranges: Vec<(f64, f64)>,
+    /// Forward packets for the timeline only. They may lack a seekable keyframe.
+    #[serde(skip)]
+    pub queued_range: Option<(f64, f64)>,
+    /// Start and measured progress of the current decoder cache pause.
+    #[serde(skip)]
+    pub cache_pause: Option<(std::time::Instant, Option<u8>)>,
     /// Bandwidth estimate for `auto` quality (kbps); 0 = unknown.
     pub measured_bw_kbps: u32,
     #[serde(default)]
