@@ -11,6 +11,15 @@ pub struct TransferStats {
     pub estimated: bool,
 }
 
+/// Point-in-time cache statistics. Only the consecutive bytes at the
+/// decoder cursor count toward the ready prefix, never later range islands.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RangeStats {
+    pub ready_bytes: u64,
+    pub cache_hits: u64,
+    pub retries: u64,
+}
+
 /// Count upstream payload only. Group concurrent reads in 50 ms buckets so
 /// the last second is bounded even during high-throughput prefetch.
 #[derive(Default)]
@@ -20,18 +29,49 @@ pub(crate) struct Request<'a>(&'a Meter);
 
 impl Drop for Request<'_> {
     fn drop(&mut self) {
-        self.0.1.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.0 .1.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 #[derive(Default)]
 struct Window {
     total: u64,
+    cache_hits: u64,
+    retries: u64,
     deferred: Option<Instant>,
+    hedged: bool,
     recent: VecDeque<(Instant, u64)>,
 }
 
 impl Meter {
+    pub fn seek(&self) {
+        let mut w = self.0.lock();
+        w.recent.clear();
+        w.hedged = false;
+    }
+    pub fn hedge(&self) -> bool {
+        let mut w = self.0.lock();
+        if w.hedged || w.deferred.is_some_and(|t| t > Instant::now()) {
+            return false;
+        }
+        w.hedged = true;
+        true
+    }
+    pub fn hit(&self) {
+        self.0.lock().cache_hits += 1;
+    }
+    pub fn retry(&self) {
+        self.0.lock().retries += 1;
+    }
+    pub fn ranges(&self, ready_bytes: u64) -> RangeStats {
+        let w = self.0.lock();
+        RangeStats {
+            ready_bytes,
+            cache_hits: w.cache_hits,
+            retries: w.retries,
+        }
+    }
+
     pub fn defer_until(&self, deadline: Instant) {
         let mut w = self.0.lock();
         w.deferred = w.deferred.max(Some(deadline));
@@ -126,4 +166,20 @@ fn overlapping_throttle_responses_keep_the_later_deadline() {
     meter.defer_until(now + Duration::from_secs(1));
     assert_eq!(meter.cooldown(now), Some(Duration::from_secs(4)));
     assert_eq!(meter.cooldown(now + Duration::from_secs(4)), None);
+}
+
+#[test]
+fn seek_forgets_speed_but_keeps_totals_and_throttling() {
+    let meter = Meter::default();
+    meter.record(1234);
+    meter.hit();
+    meter.retry();
+    let now = Instant::now();
+    meter.defer_until(now + Duration::from_secs(60));
+    meter.seek();
+    assert_eq!(meter.stats().bytes_per_second, 0);
+    assert_eq!(meter.stats().bytes, 1234);
+    assert_eq!(meter.ranges(0).cache_hits, 1);
+    assert_eq!(meter.ranges(0).retries, 1);
+    assert!(!meter.hedge());
 }

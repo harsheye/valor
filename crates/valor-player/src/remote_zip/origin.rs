@@ -76,11 +76,12 @@ async fn run_probe(
     let last_modified = header("last-modified");
     let cap = if status == 206 {
         max_bytes
-    } else if status == 403 || (status == 200
-        && content_type.as_deref().is_some_and(|ct| {
-            let ct = ct.to_ascii_lowercase();
-            ct.contains("json") || ct.starts_with("text/plain")
-        }))
+    } else if status == 403
+        || (status == 200
+            && content_type.as_deref().is_some_and(|ct| {
+                let ct = ct.to_ascii_lowercase();
+                ct.contains("json") || ct.starts_with("text/plain")
+            }))
     {
         2048
     } else if status == 200 && !read_only_if_206 {
@@ -132,6 +133,10 @@ fn runtime() -> Result<&'static Runtime> {
 }
 
 const MAX_RANGE: u64 = 8 * 1024 * 1024 + 8192;
+// Only streamed entry reads can exceed the buffered directory limit.
+// A DEFLATE stored block adds five bytes to every 32 KiB of media.
+const MAX_STREAM_RANGE: u64 =
+    crate::range_plan::MAX_REQUEST + (crate::range_plan::MAX_REQUEST / super::BLOCK) * 5;
 
 impl Archive {
     pub(super) fn fetch_metered(
@@ -165,14 +170,16 @@ impl Archive {
     ) -> Result<()> {
         let end = start
             .checked_add(n)
-            .filter(|&x| x <= self.len && n > 0 && n <= MAX_RANGE)
+            .filter(|&x| x <= self.len && n > 0 && n <= MAX_STREAM_RANGE)
             .ok_or(super::BAD)?
             - 1;
         // All readers of this entry observe the same server cooldown. Never
         // occupy a global connection permit or hold the cache lock while idle.
         if let Some(media) = media {
             while let Some(wait) = media.meter.cooldown(std::time::Instant::now()) {
-                if request.cancelled(Some(media)) { return Err(CANCELLED); }
+                if request.cancelled(Some(media)) {
+                    return Err(CANCELLED);
+                }
                 std::thread::sleep(wait.min(Duration::from_millis(50)));
             }
         }
@@ -192,13 +199,25 @@ impl Archive {
         }
         let expected = format!("bytes {start}-{end}/{}", self.len);
         let meter = media.map(|m| m.meter.clone());
+        let access = media.map(|m| m.prefetch.access.clone());
+        let landing = media.is_some_and(|m| {
+            let cursor = m.active_pos.load(std::sync::atomic::Ordering::Relaxed);
+            let at = m.start
+                + cursor
+                + if m.e.method == 8 {
+                    cursor / super::BLOCK * 5
+                } else {
+                    0
+                };
+            at >= start && at <= end && n >= super::PAGE
+        });
         let stop = request.stopped.clone();
         let (tx, rx) = crossbeam_channel::bounded(1);
         runtime()?.spawn(async move {
             let result = tokio::select! {
                 biased;
                 _ = stop.cancelled() => Err(CANCELLED),
-                result = download_stream(req, expected, n as usize, meter, on_chunk) => result,
+                result = download_stream(req, expected, n as usize, meter, access, landing, on_chunk) => result,
             };
             // select drops the losing future, including the response body or
             // pending header exchange, before the permit becomes available.
@@ -209,27 +228,110 @@ impl Archive {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Access {
+    gate: tokio::sync::RwLock<()>,
+    pub(super) denied: std::sync::atomic::AtomicBool,
+    retry_used: std::sync::atomic::AtomicBool,
+}
+
+impl Access {
+    pub(super) fn retry(&self) {
+        use std::sync::atomic::Ordering;
+        self.retry_used.store(false, Ordering::Release);
+        self.denied.store(false, Ordering::Release);
+    }
+}
+
 async fn download_stream(
     req: reqwest::RequestBuilder,
     expected: String,
     size: usize,
     meter: Option<Arc<crate::transfer::Meter>>,
+    access: Option<Arc<Access>>,
+    landing: bool,
     mut on_chunk: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let _active = meter.as_ref().map(|m| m.begin());
-    let response = tokio::time::timeout(Duration::from_secs(20), req.send())
+    use std::sync::atomic::Ordering;
+    let mut shared = match &access {
+        Some(a) => Some(a.gate.read().await),
+        None => None,
+    };
+    if access
+        .as_ref()
+        .is_some_and(|a| a.denied.load(Ordering::Acquire))
+    {
+        return Err(super::ACCESS_DENIED);
+    }
+    // Siblings already in flight when a 403 arrived yield to the one
+    // exclusive retry. A new 403 after that retry is terminal.
+    let after_retry = access
+        .as_ref()
+        .is_some_and(|a| a.retry_used.load(Ordering::Acquire));
+    let mut exclusive = None;
+    let mut retry = req.try_clone();
+    let mut request = req;
+    let mut started = loop {
+        if meter
+            .as_ref()
+            .is_some_and(|m| m.cooldown(std::time::Instant::now()).is_some())
+        {
+            return Err(RANGE);
+        }
+        let _active = meter.as_ref().map(|m| m.begin());
+        let hedge = || {
+            let m = meter.as_ref()?;
+            if !landing || !crate::range_plan::adaptive() || exclusive.is_some() {
+                return None;
+            }
+            let permit = super::scheduler::spare()?;
+            m.hedge().then(|| (permit, m.begin()))
+        };
+        let start = tokio::time::timeout(
+            Duration::from_secs(if landing { 6 } else { 20 }),
+            crate::range_plan::start(request, hedge),
+        )
         .await
         .map_err(|_| RANGE)?
         .map_err(|_| RANGE)?;
+        if start.response.status().as_u16() != 403 {
+            break start;
+        }
+        let Some(a) = &access else {
+            return Err(super::ACCESS_DENIED);
+        };
+        if after_retry || exclusive.is_some() || meter.as_ref().is_none_or(|m| m.stats().bytes == 0)
+        {
+            a.denied.store(true, Ordering::Release);
+            return Err(super::ACCESS_DENIED);
+        }
+        if a.retry_used.swap(true, Ordering::AcqRel) {
+            return Err(if a.denied.load(Ordering::Acquire) {
+                super::ACCESS_DENIED
+            } else {
+                RANGE
+            });
+        }
+        // Drain siblings before retrying once. The write guard remains held
+        // until the retry body finishes or the parent seek cancels this task.
+        drop(start);
+        drop(shared.take());
+        exclusive = Some(a.gate.write().await);
+        request = retry.take().ok_or(super::ACCESS_DENIED)?;
+        if let Some(m) = &meter {
+            m.retry();
+        }
+    };
+    let _active = meter.as_ref().map(|m| m.begin());
+    let response = started.response;
     match response.status().as_u16() {
         401 | 403 => return Err(super::ACCESS_DENIED),
         404 | 410 => return Err(super::LINK_GONE),
         429 | 503 => {
             if let Some(meter) = &meter {
-                let delay = response.headers().get("retry-after")
-                    .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-                    .unwrap_or(1).clamp(1, 60);
-                meter.defer_until(std::time::Instant::now() + Duration::from_secs(delay));
+                let delay =
+                    crate::range_plan::retry_after(&response).unwrap_or(Duration::from_secs(1));
+                meter.defer_until(std::time::Instant::now() + delay.max(Duration::from_secs(1)));
             }
             // The page scheduler retries after releasing the global permit.
             return Err(RANGE);
@@ -238,12 +340,23 @@ async fn download_stream(
     }
     let mut response = validate_zip_response(response, &expected, size)?;
     let mut received = 0usize;
+    if let Some(bytes) = started.first.take() {
+        if bytes.len() > size {
+            return Err(RANGE);
+        }
+        if let Some(m) = &meter {
+            m.record(bytes.len());
+        }
+        on_chunk(&bytes)?;
+        received = bytes.len();
+    }
     while received < size {
         // Bound gaps between chunks without imposing a total transfer
         // deadline on slow connections. Metadata keeps the client timeout.
         let chunk = if meter.is_some() {
             tokio::time::timeout(Duration::from_secs(4), response.chunk())
-                .await.map_err(|_| RANGE)?
+                .await
+                .map_err(|_| RANGE)?
         } else {
             response.chunk().await
         };
@@ -270,9 +383,17 @@ fn validate_zip_response(
         .headers()
         .get("content-range")
         .and_then(|v| v.to_str().ok());
-    let content_length = response.content_length();
+    let content_length = response.headers().get("content-length").map(|v| {
+        v.to_str()
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(u64::MAX)
+    });
     let ok = status == 206
-        && response.headers().get("content-encoding").is_none_or(|v| v == "identity")
+        && response
+            .headers()
+            .get("content-encoding")
+            .is_none_or(|v| v == "identity")
         && content_range == Some(expected)
         && content_length.is_none_or(|len| len == size as u64);
     if !ok {
@@ -282,4 +403,130 @@ fn validate_zip_response(
         return Err(RANGE);
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod landing_tests {
+    use super::*;
+    use crate::transfer::Meter;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::Instant;
+
+    fn accept(listener: &TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(7) =>
+                {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("missing range request: {e}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        let mut input = BufReader::new(&mut socket);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            assert!(input.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        socket
+    }
+
+    const HEAD: &str = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
+
+    fn run(responses: &'static [u16]) -> (Result<()>, Arc<Meter>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/media", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut stalled = None;
+            for &code in responses {
+                let mut socket = accept(&listener);
+                match code {
+                    0 => {
+                        socket.write_all(HEAD.as_bytes()).unwrap();
+                        stalled = Some(socket);
+                    }
+                    206 => write!(socket,"{HEAD}fast").unwrap(),
+                    _ => write!(socket,"HTTP/1.1 {code} Error\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap(),
+                }
+            }
+            if let Some(mut socket) = stalled {
+                match socket.read(&mut [0; 1]) {
+                    Ok(0) => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
+                    other => panic!("losing socket still open: {other:?}"),
+                }
+            }
+        });
+        let meter = Arc::new(Meter::default());
+        meter.record(1);
+        let mut out = Vec::new();
+        let req = client().unwrap().get(url).header("Range", "bytes=0-3");
+        let result = runtime().unwrap().block_on(download_stream(
+            req,
+            "bytes 0-3/4".into(),
+            4,
+            Some(meter.clone()),
+            Some(Arc::default()),
+            true,
+            |bytes| {
+                out.extend_from_slice(bytes);
+                Ok(())
+            },
+        ));
+        server.join().unwrap();
+        (result, meter, out)
+    }
+
+    #[test]
+    fn slow_body_hedges_once_and_closes_loser() {
+        if !crate::range_plan::adaptive() {
+            return;
+        }
+        let t = Instant::now();
+        let (result, meter, out) = run(&[0, 206]);
+        result.unwrap();
+        assert!(t.elapsed() >= Duration::from_secs(2));
+        assert_eq!(out, b"fast");
+        assert_eq!(meter.active(), 0);
+        assert!(!meter.hedge());
+        meter.seek();
+        assert!(meter.hedge());
+    }
+
+    #[test]
+    fn throttle_blocks_hedges_across_seeks() {
+        for code in [&[429][..], &[503][..]] {
+            let (result, meter, out) = run(code);
+            assert_eq!(result, Err(RANGE));
+            assert!(out.is_empty());
+            meter.seek();
+            assert!(meter.cooldown(Instant::now()).unwrap().as_secs() >= 119);
+            assert!(!meter.hedge());
+        }
+    }
+
+    #[test]
+    fn forbidden_after_success_retries_only_once() {
+        let (result, meter, out) = run(&[403, 206]);
+        result.unwrap();
+        assert_eq!(out, b"fast");
+        assert_eq!(meter.ranges(0).retries, 1);
+        let (result, meter, out) = run(&[403, 403]);
+        assert_eq!(result, Err(super::super::ACCESS_DENIED));
+        assert!(out.is_empty());
+        assert_eq!(meter.ranges(0).retries, 1);
+    }
 }

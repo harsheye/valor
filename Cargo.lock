@@ -7168,6 +7168,7 @@ dependencies = [
  "blake3",
  "crossbeam-channel",
  "getrandom 0.3.4",
+ "httpdate",
  "libc",
  "libmpv2",
  "libmpv2-sys",

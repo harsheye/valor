@@ -20,7 +20,7 @@ use valor_core::settings::{NetworkCache, Settings};
 const BLOCK: u64 = 512 * 1024;
 pub(crate) const STARTUP_BYTES: usize = 32 * 1024;
 const SEGMENT: u64 = 8 * 1024 * 1024;
-const MAX_POOL_CONNS: usize = 5;
+const MAX_POOL_CONNS: usize = crate::range_plan::MAX_WORKERS;
 const STALL_TIMEOUT: Duration = Duration::from_secs(4);
 const THROTTLE_RECOVERY: Duration = Duration::from_secs(30);
 const FALLBACK_BITRATE_BPS: f64 = 2.0 * 1024.0 * 1024.0;
@@ -1071,6 +1071,13 @@ impl Session {
         self.shared.pgs_margin.load(Ordering::Relaxed) as f64 / 100.
     }
 
+    pub(crate) fn range_stats(&self) -> Option<(usize, usize, crate::RangeStats)> {
+        let state = self.shared.state.try_lock()?;
+        if state.failed || !state.ranges { return None; }
+        let ready = state.store.as_ref()?.next_gap(state.offset).saturating_sub(state.offset);
+        Some((self.shared.meter.active(), MAX_POOL_CONNS, self.shared.meter.ranges(ready)))
+    }
+
     pub(crate) fn transfer(&self) -> Option<crate::TransferStats> {
         // A failed handshake can redirect mpv to the upstream URL.
         (!self.shared.state.lock().failed).then(|| self.shared.meter.stats())
@@ -1078,6 +1085,10 @@ impl Session {
 
     pub fn issue(&self) -> Option<&'static str> {
         self.shared.state.lock().issue
+    }
+
+    pub fn reset_speed(&self) {
+        self.shared.meter.seek();
     }
 
     pub fn finish_resume(&self) {
@@ -1249,6 +1260,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
         generation
     };
     let mut block = vec![0; 128 * 1024];
+    let mut waited = false;
     while pos < end
         && !shared.stopped.load(Ordering::Acquire)
         && shared.reader.load(Ordering::Acquire) == generation
@@ -1271,6 +1283,8 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
         };
         let len = (end - pos).min(block.len() as u64) as usize;
         let n = store.read(pos, &mut block[..len])?;
+        if n > 0 && pos % BLOCK == 0 && !waited { shared.meter.hit(); }
+        waited = n == 0;
         if n == 0 {
             if s.failed || (!s.ranges && (s.handshake_failed || pos < s.frontier)) {
                 break;
@@ -1737,7 +1751,9 @@ fn compute_window_plan(
     let max_window_end = playhead.saturating_add(limits_ahead).min(end_limit);
     let (window_end, target_conns) = if buffer_secs < 30.0 {
         let win = (30.0 * bitrate).ceil() as u64;
-        let conns = if warmup_elapsed && speed_bps > 0.0 && speed_bps < 1.5 * bitrate {
+        let conns = if buffer_secs < 5. && (!warmup_elapsed || speed_bps > 0.) {
+            MAX_POOL_CONNS
+        } else if warmup_elapsed && speed_bps > 0.0 && speed_bps < 1.5 * bitrate {
             4
         } else {
             2
@@ -1765,7 +1781,7 @@ fn compute_window_plan(
     }
 }
 
-/// Pick the missing, unowned segment (up to 8 MiB) nearest `playhead`
+/// Pick the missing, unowned segment (up to 32 MiB) nearest `playhead`
 /// within `[playhead, window_end)`. Never assigns a block that already has an owner.
 #[allow(clippy::too_many_arguments)]
 fn find_nearest_segment(
@@ -1776,6 +1792,7 @@ fn find_nearest_segment(
     window_end: u64,
     end_limit: u64,
     max_ahead_end: u64,
+    segment: u64,
     now: Instant,
 ) -> Option<(u64, u64, Vec<u64>)> {
     let effective_end = end_limit.min(max_ahead_end);
@@ -1806,7 +1823,7 @@ fn find_nearest_segment(
     let (b, existing) = chosen?;
     let req_start = b * BLOCK + existing;
     let mut blocks = vec![b];
-    for next in b + 1..hard_end_block.min(b + SEGMENT / BLOCK) {
+    for next in b + 1..hard_end_block.min(b + segment / BLOCK) {
         if store.sizes.get(&next).copied().unwrap_or(0) != 0
             || owners.contains_key(&next)
             || retry_after.get(&next).is_some_and(|(until, _)| *until > now)
@@ -1913,11 +1930,11 @@ struct Parallelism {
 }
 
 impl Parallelism {
-    fn target(&mut self, now: Instant, bytes: u64, active: usize, allowed: usize) -> usize {
+    fn target(&mut self, now: Instant, bytes: u64, active: usize, allowed: usize, initial: usize) -> usize {
         if active == 0 || allowed == 1 {
             self.sample = None;
             self.baseline = None;
-            return if self.ceiling == 0 { allowed.min(2) } else { allowed.min(self.ceiling) };
+            return if self.ceiling == 0 { allowed.min(initial) } else { allowed.min(self.ceiling) };
         }
         let (at, previous) = *self.sample.get_or_insert((now, bytes));
         let elapsed = now.saturating_duration_since(at);
@@ -1939,11 +1956,13 @@ impl Parallelism {
                 self.retry = None;
             }
         }
-        if self.ceiling == 0 { allowed } else { allowed.min(self.ceiling) }
+        if self.ceiling == 0 { allowed.min(initial) } else { allowed.min(self.ceiling) }
     }
 }
 
 struct RangePool {
+    generation: u64,
+    frontier: crate::range_plan::Frontier,
     parallel: Parallelism,
     client: reqwest::Client,
     next_req_id: u64,
@@ -1966,6 +1985,8 @@ impl RangePool {
     fn new() -> Option<Self> {
         let (done_tx, done_rx) = crossbeam_channel::unbounded();
         Some(Self {
+            generation: 0,
+            frontier: Default::default(),
             parallel: Parallelism::default(),
             client: direct_http_client()?,
             next_req_id: 1,
@@ -2067,6 +2088,10 @@ impl RangePool {
             if !was_active {
                 // Already cancelled/removed by coordinator; its blocks were already released.
                 continue;
+            }
+            if matches!(&outcome.kind, OutcomeKind::Failed { .. } | OutcomeKind::Throttled { .. }
+                | OutcomeKind::Forbidden { rate_limited: true, .. }) {
+                shared.meter.retry();
             }
             match outcome.kind {
                 OutcomeKind::Unavailable(issue) => {
@@ -2206,6 +2231,17 @@ impl RangePool {
                 s.resuming = false;
                 s.resume_deadline = None;
             }
+            let generation = shared.reader.load(Ordering::Acquire);
+            if generation != self.generation {
+                self.generation = generation;
+                self.frontier = Default::default();
+                self.parallel = Default::default();
+                shared.meter.seek();
+                if s.seek_start.is_some() && crate::range_plan::adaptive() {
+                    self.cancel_all("seek", &mut s.owners);
+                    self.retry_after.clear();
+                }
+            }
             let resuming = s.resuming;
             let playhead = s.offset.min(size);
             let duration_secs = s.duration_secs;
@@ -2280,6 +2316,10 @@ impl RangePool {
                                 self.retry_after.remove(&b);
                             }
                             self.cancel_request(stalled_id, "stall", owners);
+                            if !distant {
+                                self.parallel.ceiling = 2;
+                                self.parallel.retry = Some(now + Duration::from_secs(6));
+                            }
                         } else {
                             stall_wait = Some(STALL_TIMEOUT - elapsed);
                         }
@@ -2296,9 +2336,18 @@ impl RangePool {
                 seek_start, playhead + contiguous, size, duration_secs, speed_bps,
             );
             let scrubbing = shared.scrubbing.load(Ordering::Acquire);
-            let allowed = if landing || scrubbing { 1 } else { plan.target_conns.min(self.conn_limit) };
-            let desired = self.parallel.target(now, stats.bytes, self.active.len(), allowed);
-            let urgent = plan.buffer_secs < 5.0 && first_missing < plan.window_end;
+            let adaptive = crate::range_plan::adaptive();
+            let urgent_seconds = if adaptive { 10. } else { 5. };
+            let urgent = plan.buffer_secs < urgent_seconds && first_missing < plan.window_end;
+            let rate = if duration_secs > 0. { size as f64 / duration_secs } else { 0. };
+            let front = self.frontier.plan(now, playhead, first_missing, rate);
+            let desired = if scrubbing { 1 } else if adaptive && size >= 8 * SEGMENT {
+                let cap = if self.parallel.retry.is_some_and(|t| now < t) {2} else {front.workers};
+                front.workers.min(self.conn_limit).min(cap)
+            } else {
+                let allowed = if landing {3} else {plan.target_conns};
+                self.parallel.target(now, stats.bytes, self.active.len(), allowed.min(self.conn_limit).min(5), 3)
+            };
             let reserve = urgent && pinned.is_none();
             let cap = if urgent { desired } else { self.conn_limit };
             while self.active.len() + usize::from(reserve) > cap {
@@ -2310,7 +2359,8 @@ impl RangePool {
 
             // A moving cursor needs no new speculative transfers. Keep a
             // decoder miss serviceable, including on a long held key.
-            let throttle_ready = (!scrubbing || urgent) && self.throttle_until.is_none_or(|u| now >= u);
+            let throttle_ready = (!scrubbing || urgent) && self.throttle_until.is_none_or(|u| now >= u)
+                && shared.meter.cooldown(now).is_none();
             if throttle_ready {
                 self.throttle_until = None;
                 // Grow a full disk ring by whole blocks. Extending it for
@@ -2318,22 +2368,19 @@ impl RangePool {
                 let max_ahead_end = (plan.playhead / BLOCK * BLOCK)
                     .saturating_add(ahead)
                     .max(plan.playhead.saturating_add(1));
+                let max_ahead_end = if adaptive && urgent {
+                    front.recovery_end(first_block * BLOCK, max_ahead_end)
+                } else { max_ahead_end };
                 // During a head retry delay, leave its slot vacant.
                 let cooling = reserve && self.retry_after.get(&first_block)
                     .is_some_and(|(until, _)| *until > now);
+                let length = if adaptive && size >= 8 * SEGMENT {front.length} else {SEGMENT};
                 while self.active.len() + usize::from(cooling) < desired {
-                    let Some((req_start, req_len, blocks)) = find_nearest_segment(
-                        store,
-                        owners,
-                        &self.retry_after,
-                        plan.playhead,
-                        plan.window_end,
-                        plan.end_limit,
-                        max_ahead_end,
-                        now,
-                    ) else {
-                        break;
-                    };
+                    let nearest = |from| find_nearest_segment(
+                        store, owners, &self.retry_after, from, plan.window_end, plan.end_limit,
+                        max_ahead_end, length, now,
+                    );
+                    let Some((req_start, req_len, blocks)) = nearest(plan.playhead) else { break };
                     let req_id = self.next_req_id;
                     self.next_req_id += 1;
                     for &b in &blocks {
@@ -2477,7 +2524,13 @@ async fn fetch_segment(
     if !validator.is_empty() && !validator.starts_with("W/") {
         req = req.header("If-Range", validator);
     }
-    let mut response = match tokio::time::timeout(Duration::from_secs(15), req.send()).await {
+    let hedge = || {
+        if !crate::range_plan::adaptive() || size < 8 * SEGMENT || active_at_send != 1
+            || shared.meter.active() != 1 || shared.meter.cooldown(Instant::now()).is_some()
+            || !shared.meter.hedge() { return None; }
+        Some(shared.meter.begin())
+    };
+    let mut started = match tokio::time::timeout(Duration::from_secs(15), crate::range_plan::start(req, hedge)).await {
         Ok(Ok(r)) => r,
         Ok(Err(_)) => {
             return Err((
@@ -2496,6 +2549,7 @@ async fn fetch_segment(
             ));
         }
     };
+    let mut response = started.response;
     let status = response.status().as_u16();
     req_state.status.store(status, Ordering::Release);
     if status == 401 {
@@ -2548,9 +2602,8 @@ async fn fetch_segment(
             429 => "http_429",
             _ => "http_503",
         };
-        let retry_after = response.headers().get("retry-after")
-            .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok())
-            .map(|secs| Duration::from_secs(secs.min(60)));
+        let retry_after = crate::range_plan::retry_after(&response);
+        shared.meter.defer_until(Instant::now() + retry_after.unwrap_or(Duration::from_millis(500)));
         return Err((reason, OutcomeKind::Throttled { active_at_send, retry_after }));
     }
     if status != 206 {
@@ -2582,7 +2635,11 @@ async fn fetch_segment(
         if shared.stopped.load(Ordering::Acquire) {
             return Err(("stopped", OutcomeKind::Cancelled));
         }
-        let chunk = match response.chunk().await {
+        let next;
+        let chunk: &[u8] = if let Some(first) = started.first.as_ref() {
+            first
+        } else {
+            next = match response.chunk().await {
             Ok(Some(c)) => c,
             Ok(None) => {
                 let bytes = req_state.bytes.load(Ordering::Acquire);
@@ -2602,6 +2659,8 @@ async fn fetch_segment(
                     },
                 ));
             }
+        };
+            &next
         };
         let need = (limit - pos) as usize;
         let take = chunk.len().min(need);
@@ -2652,6 +2711,7 @@ async fn fetch_segment(
                     shared.meter.record(n as usize);
                     req_state.bytes.fetch_add(n, Ordering::AcqRel);
                 }
+                started.first = None;
                 pos += take as u64;
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {
@@ -3259,7 +3319,7 @@ mod tests {
             let offset = if i == 2 { 1024 } else { 0 };
             store.sizes.insert(i * count, offset);
             let (start, len, blocks) = find_nearest_segment(
-                &store, &owners, &retry, 0, size, size, size, now,
+                &store, &owners, &retry, 0, size, size, size, SEGMENT, now,
             ).unwrap();
             assert_eq!((start, len), (i * SEGMENT + offset, SEGMENT - offset));
             assert_eq!(blocks, (i * count..(i + 1) * count).collect::<Vec<_>>());
@@ -3269,7 +3329,7 @@ mod tests {
         }
         owners.clear();
         store.sizes.insert(0, 4096);
-        assert!(find_nearest_segment(&store, &owners, &retry, 0, 4096, size, size, now).is_none());
+        assert!(find_nearest_segment(&store, &owners, &retry, 0, 4096, size, size, SEGMENT, now).is_none());
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3346,7 +3406,7 @@ mod tests {
         let mut p = Parallelism::default();
         let t = Instant::now();
         let mut target = |secs, bytes, active, cap| {
-            p.target(t + Duration::from_secs(secs), bytes, active, cap)
+            p.target(t + Duration::from_secs(secs), bytes, active, cap, 3)
         };
         assert_eq!(target(0, 0, 2, 2), 2);
         assert_eq!(target(2, 2000, 2, 5), 3);
@@ -3486,7 +3546,7 @@ mod tests {
         );
         assert_eq!(p_mid.target_conns, 3);
         assert_eq!(p_mid.window_end, 60 * 1024 * 1024);
-        // >60s: up to 5 conns, 90s+ window.
+        // >60s: up to 8 conns, 90s+ window.
         let p_high = compute_window_plan(
             0,
             size,
@@ -3499,7 +3559,7 @@ mod tests {
                 warmup_elapsed: true,
             },
         );
-        assert_eq!(p_high.target_conns, 5);
+        assert_eq!(p_high.target_conns, MAX_POOL_CONNS);
         assert!(p_high.window_end >= 90 * 1024 * 1024);
         // Clamp to outro.
         let p_outro = compute_window_plan(

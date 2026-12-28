@@ -4,8 +4,9 @@ pub const MAX_VOLUME: f64 = 200.0;
 pub mod audio_graph;
 mod auto_quality;
 mod remote;
+mod range_plan;
 mod transfer;
-pub use transfer::TransferStats;
+pub use transfer::{RangeStats, TransferStats};
 pub mod disk_cache;
 pub mod download;
 pub mod preview;
@@ -103,7 +104,9 @@ pub struct PlayerSnapshot {
     /// Approximate ZIP playhead in entry bytes, excluding queued packets.
     #[serde(skip)]
     pub zip_byte_position: Option<u64>,
-    /// Active upstream ZIP range requests and the concurrency ceiling.
+    #[serde(skip)]
+    pub range_stats: Option<RangeStats>,
+    /// Active upstream range requests and the concurrency ceiling.
     #[serde(skip)]
     pub zip_connections: Option<(usize, usize)>,
     #[serde(default)]

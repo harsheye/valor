@@ -385,13 +385,31 @@ pub struct NetworkCache {
     pub torrent_cache_gb: i32,
 }
 
+// Only new configurations use the larger desktop budget. Persisted values win.
+fn default_player_ram() -> i32 {
+    static BUDGET: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        let ample = std::process::Command::new("/usr/sbin/sysctl").args(["-n","hw.memsize"])
+            .output().ok().and_then(|out| String::from_utf8(out.stdout).ok())
+            .and_then(|v| v.trim().parse::<u64>().ok()).is_some_and(|n| n >= 8 << 30);
+        #[cfg(target_os = "linux")]
+        let ample = std::fs::read_to_string("/proc/meminfo").unwrap_or_default().lines()
+            .find_map(|line| line.strip_prefix("MemAvailable:")?.split_whitespace().next()?.parse::<u64>().ok())
+            .is_some_and(|kb| kb >= 4 << 20);
+        #[cfg(not(any(target_os = "macos",target_os = "linux")))]
+        let ample = false;
+        if ample { 256 } else { 40 }
+    })
+}
+
 impl Default for NetworkCache {
     fn default() -> Self {
         Self {
             disk_enabled: true,
             disk_mb: 3000,
             disk_forward_pct: 50,
-            ram_mib: 40,
+            ram_mib: default_player_ram(),
             ram_forward_pct: 80,
             retention_minutes: 5,
             torrent_cache_gb: 10,
@@ -715,7 +733,13 @@ mod tests {
     #[test]
     fn network_cache_defaults_limits_and_roundtrip() {
         let mut s: Settings = toml::from_str("version = 1").unwrap();
-        assert_eq!(s.network_cache.ram_split(), (32, 8));
+        match s.network_cache.ram_mib {
+            40 => assert_eq!(s.network_cache.ram_split(), (32, 8)),
+            256 => assert_eq!(s.network_cache.ram_split(), (205, 51)),
+            other => panic!("unexpected default RAM budget {other}"),
+        }
+        let saved: Settings = toml::from_str("version = 1\n[network_cache]\nram_mib = 40").unwrap();
+        assert_eq!(saved.network_cache.ram_split(), (32, 8));
         s.network_cache.disk_enabled = false;
         s.network_cache.ram_mib = 256;
         s.network_cache.ram_forward_pct = 25;

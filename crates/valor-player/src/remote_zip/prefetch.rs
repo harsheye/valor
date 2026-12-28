@@ -63,6 +63,7 @@ type PendingPages = BTreeMap<u64, (Page, Arc<Request>, Option<Arc<BatchSignal>>)
 
 #[derive(Default)]
 pub(super) struct Prefetch {
+    pub access: Arc<super::origin::Access>,
     pub epoch: AtomicU64,
     pub owner: std::sync::OnceLock<std::sync::Weak<Media>>,
     pub generation: std::sync::atomic::AtomicU64,
@@ -72,6 +73,8 @@ pub(super) struct Prefetch {
     pub window: Mutex<Option<Window>>,
     pub streaming: std::sync::atomic::AtomicBool,
     pub reader: AtomicU64,
+    pub seeking: std::sync::atomic::AtomicBool,
+    pub low: std::sync::atomic::AtomicBool,
     pub pressure: std::sync::atomic::AtomicBool,
     pub anchor: Mutex<Option<(f64, u64)>>,
     pub offsets: Mutex<Vec<u64>>,
@@ -107,6 +110,7 @@ pub(super) struct State {
     running_workers: usize,
     // Current concurrency target; starts at 1 and only grows when throughput improves.
     workers: usize,
+    frontier: crate::range_plan::Frontier,
     // Timestamp of the last throughput measurement sample.
     sample: Option<Instant>,
     // Cumulative byte counter at the last sample (used to compute interval throughput).
@@ -132,7 +136,7 @@ impl State {
     const PROBE_COOLDOWN: Duration = Duration::from_secs(10);
 
     fn adjust(&mut self, now: Instant, total_bytes: u64) {
-        // Always start with a single connection so initial loadup never fights itself on slow links.
+        // Keep one worker available even after a reset.
         self.workers = self.workers.max(1);
         let Some(prev_at) = self.sample else {
             self.sample = Some(now);
@@ -177,7 +181,7 @@ impl State {
         if bps >= self.prev_bps.saturating_mul(115) / 100 {
             self.prev_bps = bps;
             self.stagnant = 0;
-            self.workers = (self.workers + 1).min(6).min(CONNECTIONS - 1);
+            self.workers = (self.workers + 1).min(crate::range_plan::MAX_WORKERS).min(CONNECTIONS - 1);
         // Step back down by -1 when adding a connection hurt speed by > 10% (contention/throttling).
         } else if bps.saturating_mul(110) / 100 < self.prev_bps {
             self.prev_bps = bps;
@@ -196,6 +200,8 @@ impl State {
     }
 
     fn failed(&mut self, base: u64, now: Instant) {
+        self.workers = self.workers.saturating_sub(1).max(1);
+        self.probe_cooldown_until = Some(now + Self::PROBE_COOLDOWN);
         self.retry.insert(base, now + Duration::from_secs(5));
     }
 
@@ -207,6 +213,7 @@ impl State {
     ) {
         epoch.fetch_add(1, Ordering::AcqRel);
         // The old throughput sample describes a different read window.
+        self.frontier = Default::default();
         self.workers = 1;
         self.sample = None;
         self.prev_bps = 0;
@@ -330,12 +337,13 @@ fn targets_with_mode(
 
 impl Media {
     pub(super) fn cancel_reads(&self) {
+        self.meter.seek();
         self.prefetch.streaming.store(false, Ordering::Relaxed);
         *self.prefetch.anchor.lock() = None;
         self.prefetch
             .state
             .lock()
-            .reset(&self.prefetch.epoch, &self.prefetch.pending, false);
+            .reset(&self.prefetch.epoch, &self.prefetch.pending, true);
     }
 
     // Leaving playback releases origin work without destroying the warm
@@ -379,15 +387,24 @@ impl Media {
         if window.updated.elapsed() > Duration::from_secs(2) {
             return false;
         }
-        if self.meter.cooldown(now).is_some() { return false; }
+        if self.prefetch.access.denied.load(Ordering::Acquire) { return false; }
+        if self.meter.cooldown(now).is_some() {
+            let mut state = self.prefetch.state.lock();
+            state.workers = 1;
+            state.probe_cooldown_until = Some(now + State::PROBE_COOLDOWN);
+            return false;
+        }
         let mut state = self.prefetch.state.lock();
         let focus = if self.prefetch.streaming.load(Ordering::Relaxed) {
-            window.focus.min(self.active_pos.load(Ordering::Relaxed))
+            let cursor = self.active_pos.load(Ordering::Relaxed);
+            if crate::range_plan::adaptive() { cursor } else { window.focus.min(cursor) }
         } else {
             window.focus
         };
         window.focus = focus / PAGE * PAGE;
-        if state
+        // A fast reader can advance many pages per tick. A new streaming
+        // GET resets its own generation, so don't cancel a healthy batch.
+        if !self.prefetch.streaming.load(Ordering::Relaxed) && state
             .last_focus
             .is_some_and(|last| last.abs_diff(window.focus) > 4 * PAGE)
         {
@@ -398,21 +415,28 @@ impl Media {
         let Some(guard) = self.disk.try_lock() else {
             return false;
         };
-        let Some(disk) = guard.as_ref() else {
-            self.prefetch.offsets.lock().clear();
-            return state.running.is_empty();
+        let disk = guard.as_ref();
+        let config = *self.config.lock();
+        let capacity = match disk {
+            Some(disk) => disk.forward_bytes(),
+            None => {
+                self.prefetch.offsets.lock().clear();
+                if !self.prefetch.streaming.load(Ordering::Relaxed) { return state.running.is_empty(); }
+                let pages = super::ram_budget(config).0 * config.normalized().ram_forward_pct as usize / 100;
+                pages.max(1) as u64 * PAGE
+            }
         };
         if state
             .published
             .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
         {
-            *self.prefetch.offsets.lock() = disk.offsets();
+            if let Some(disk) = disk { *self.prefetch.offsets.lock() = disk.offsets(); }
             state.published = Some(now);
         }
         // Keep forward prefetch within ~180s (min 32 MiB) inside the disk budget
         // so aggressive lookahead does not churn the cache and evict pages at playback.
         let horizon = ((180.0 * window.rate) as u64).max(32 << 20);
-        let end = window.end(disk.forward_bytes().min(horizon), self.e.size);
+        let end = window.end(capacity.min(horizon), self.e.size);
         // A disk eviction can leave a valid RAM page. Skip it until it
         // leaves RAM too, otherwise each tick would submit the same hit.
         let ram = self
@@ -421,12 +445,14 @@ impl Media {
             .iter()
             .map(|(p, _)| *p)
             .collect::<Vec<_>>();
+        let cached = |base| disk.is_some_and(|d| d.contains(base));
         let mut first = window.focus;
-        while first < end && (disk.contains(first) || ram.contains(&first)) {
+        while first < end && (cached(first) || ram.contains(&first)) {
             first += PAGE;
         }
         if first >= end {
-            // Forward window is full: reset concurrency and throughput baseline for the next demand.
+            // A filled window should not carry slow samples into a later miss.
+            state.frontier = Default::default();
             state.workers = 1;
             state.sample = None;
             state.last_bytes = 0;
@@ -435,42 +461,49 @@ impl Media {
             state.probe_cooldown_until = None;
             return state.running.is_empty();
         }
-        // Start with 1 connection and adapt strictly from measured upstream throughput,
-        // rather than immediately jumping to 4+ competing requests at initial loadup.
-        state.adjust(now, self.meter.stats().bytes);
-        let pressure = self.prefetch.pressure.load(Ordering::Relaxed);
-        let workers = if pressure { 1 } else { state.workers };
-        let batch_pages: u64 = if !pressure && self.e.size >= 128 * PAGE
-            && first >= 2 * PAGE
-            && end.saturating_sub(first) >= 2 * PAGE
-        {
-            let bps = self.meter.stats().bytes_per_second;
-            if self.e.size >= 512 * PAGE && state.workers >= 3 && bps >= 1_500_000 {
-                16
-            } else if state.workers >= 2 && bps >= 900_000 {
-                8
-            } else if bps == 0 || bps >= 900_000 {
-                4
+        let small = self.e.size < 128 * PAGE;
+        let adaptive = crate::range_plan::adaptive();
+        let urgent_seconds = if adaptive { 10. } else { 5. };
+        let urgent = window.rate == 0. || self.prefetch.pressure.load(Ordering::Relaxed)
+            || first.saturating_sub(window.focus) < (window.rate * urgent_seconds) as u64;
+        let plan = state.frontier.plan(now, window.focus, first, window.rate);
+        let workers = if adaptive && !small {
+            if state.probe_cooldown_until.is_some_and(|until| now < until) {
+                plan.workers.min(state.workers.max(1))
             } else {
-                2
+                state.workers = plan.workers;
+                plan.workers
             }
         } else {
-            1
+            state.adjust(now, self.meter.stats().bytes);
+            if urgent && !adaptive { 1 } else { state.workers.min(6) }
         };
+        let end = if adaptive && urgent { plan.recovery_end(first, end) } else { end };
+        let length = plan.length;
+        let batch_pages = if small || (!adaptive && !state.retry.is_empty()) {
+            // Adaptive batches stop at each retry boundary below.
+            1
+        } else if !adaptive {
+            if urgent || disk.is_none() { 1 } else { 8 }
+        } else if disk.is_none() {
+            (capacity / PAGE / workers as u64).clamp(1, length / PAGE)
+        } else { length / PAGE };
         if batch_pages > 1 {
-            // Coalesce contiguous missing 512 KiB pages into 2-8 MiB origin range reads
+            // Coalesce contiguous missing 512 KiB pages into 4-32 MiB origin range reads
             // so high-RTT origins/Workers sustain browser-class throughput without
             // sacrificing 512 KiB random-seek granularity.
             let count = workers.saturating_sub(state.running_workers);
             if count == 0 {
                 return false;
             }
-            let mut cursor = first;
+
             let mut batches: Vec<Vec<u64>> = Vec::with_capacity(count);
             let mut pending = self.prefetch.pending.lock();
-            while batches.len() < count && cursor < end {
+            while batches.len() < count {
+                let mut cursor = first;
                 while cursor < end
-                    && (disk.contains(cursor)
+                    && (cached(cursor)
+                        || batches.iter().any(|b| b.contains(&cursor))
                         || ram.contains(&cursor)
                         || pending.contains_key(&cursor)
                         || state.running.contains(&cursor)
@@ -479,12 +512,14 @@ impl Media {
                     cursor += PAGE;
                 }
                 if cursor >= end {
+
                     break;
                 }
                 let mut group = Vec::with_capacity(batch_pages as usize);
                 while (group.len() as u64) < batch_pages
                     && cursor < end
-                    && !disk.contains(cursor)
+                    && !cached(cursor)
+                    && !batches.iter().any(|b| b.contains(&cursor))
                     && !ram.contains(&cursor)
                     && !pending.contains_key(&cursor)
                     && !state.running.contains(&cursor)
@@ -510,7 +545,7 @@ impl Media {
                         let page = Page::default();
                         let sig = Arc::new(BatchSignal::default());
                         pending.insert(b, (page.clone(), req.clone(), Some(sig.clone())));
-                        pages.push(page);
+                        pages.push(Arc::downgrade(&page));
                         sigs.push(sig);
                     }
                     to_spawn.push((bases, Some((pages, req, sigs))));
@@ -532,6 +567,7 @@ impl Media {
                         state.running.retain(|p| !bases_job.contains(p));
                         state.running_workers = state.running_workers.saturating_sub(1);
                         if let Err(failed_at) = result {
+                            media.meter.retry();
                             state.failed(failed_at, Instant::now());
                         }
                     } else {
@@ -553,7 +589,7 @@ impl Media {
                         for (&b, page) in bases.iter().zip(pages.iter()) {
                             if pending
                                 .get(&b)
-                                .is_some_and(|(p, _, _)| Arc::ptr_eq(p, page))
+                                .is_some_and(|(p, _, _)| page.ptr_eq(&Arc::downgrade(p)))
                             {
                                 pending.remove(&b);
                             }
@@ -584,7 +620,7 @@ impl Media {
             &state.running,
             true,
             |p| {
-                disk.contains(p)
+                cached(p)
                     || ram.contains(&p)
                     || pending.contains_key(&p)
                     || state.retry.contains_key(&p)

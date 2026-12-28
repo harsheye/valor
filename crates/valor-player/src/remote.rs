@@ -57,7 +57,7 @@ impl Remote {
         // Allow a quick start after a ZIP seek. Keep the longer recovery
         // threshold once the connection has actually stalled.
         if self.stalls == 0 && self.zip_buffer.is_some() {
-            return 0.2;
+            return if crate::range_plan::adaptive() {1.5} else {0.2};
         }
         // A marker can shrink the read window while mpv is already stalled.
         self.zip_buffer.map_or(wait, |(_, seconds)| wait.min(seconds as f64 - 0.5))
@@ -107,6 +107,8 @@ impl Remote {
         }
     }
     pub fn seek(&mut self) {
+        if let Some(session) = &self.disk { session.reset_speed(); }
+        self.last_rate_sample = None;
         self.switch = None;
         self.sample = None;
         self.last_profile = None;
@@ -156,7 +158,7 @@ impl Remote {
             self.stalled = false;
             if self.last_profile != Some(u8::MAX) {
                 self.last_profile = Some(u8::MAX);
-                let _ = m.set_property("cache-pause-wait", 0.2_f64);
+                let _ = m.set_property("cache-pause-wait", if crate::range_plan::adaptive() { self.pause_wait(remaining) } else { 0.2 });
             }
             return Some(false);
         }

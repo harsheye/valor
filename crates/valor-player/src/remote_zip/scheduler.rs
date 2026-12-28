@@ -92,6 +92,19 @@ impl Counts {
     }
 }
 
+pub(super) fn spare() -> Option<Permit<'static>> {
+    let mut counts = ORIGIN.counts.lock();
+    if !counts.admits(false) {
+        return None;
+    }
+    counts.active += 1;
+    counts.speculative += 1;
+    Some(Permit {
+        gate: &ORIGIN,
+        speculative: true,
+    })
+}
+
 impl Gate {
     fn wake(&self) {
         let _guard = self.counts.lock();
@@ -118,7 +131,8 @@ impl Gate {
             }
             // Multi-link probes can be cancelled by a sibling outside
             // this gate, so their token may change without a notification.
-            self.changed.wait_for(&mut counts, std::time::Duration::from_millis(100));
+            self.changed
+                .wait_for(&mut counts, std::time::Duration::from_millis(100));
             if demand {
                 counts.waiting -= 1;
                 if counts.waiting == 0 {

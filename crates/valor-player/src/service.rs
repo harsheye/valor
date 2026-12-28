@@ -625,6 +625,8 @@ impl PlayerService {
                     snap.seek_blocked = is_remote_stream_path(&path);
                     snap.buffered_seek = None; snap.ram_ranges.clear(); snap.disk_ranges.clear();
                     snap.transfer = None;
+                    snap.zip_connections = None;
+                    snap.range_stats = None;
                     snap.path = Some(path);
                     snap.title = Some(title);
                     snap.position_secs = start_position_secs.max(0.0);
@@ -849,7 +851,7 @@ impl PlayerService {
         let Some(mut core) = self.core.try_lock() else { return };
         if core.token != token || core.remote.zip_buffer.is_none() { return; }
         let config = *self.network_cache.read();
-        let seconds = zip_ahead_seconds(config, until_skip);
+        let seconds = zip_ahead_seconds(config, until_skip, core.queue.items.len() > 1);
         if core.remote.zip_buffer != Some((config, seconds)) {
             let PlayerCore { mpv, remote, standby, .. } = &mut *core;
             if let Some(mpv) = mpv.as_ref() {
@@ -2766,6 +2768,7 @@ impl PlayerCore {
                     let now = Instant::now();
                     self.remote.timeline_sample = Some(now);
                     let transfer = self.remote.transfer(mpv, now);
+                    let ranges = self.remote.disk.as_ref().and_then(|d| d.range_stats());
                     let playback_byte = (self.remote.zip_buffer.is_some() || self.remote.disk.is_some())
                         .then_some(()).and_then(|_| {
                         if mpv.get_property::<bool>("seeking").unwrap_or(false) {
@@ -2785,6 +2788,8 @@ impl PlayerCore {
                     let mut snap = self.snapshot.write();
                     if snap.token == self.token && snap.state != PlaybackState::Loading {
                         snap.transfer = transfer;
+                        snap.zip_connections = ranges.map(|(active, limit, _)| (active, limit));
+                        snap.range_stats = ranges.map(|(_,_,stats)| stats);
                         snap.zip_byte_position = if snap.seek_in_progress || self.remote.zip_buffer.is_none() {
                             None
                         } else {
@@ -4569,8 +4574,11 @@ fn configure_local_buffer(mpv: &Mpv) {
     let _ = mpv.set_property("demuxer-max-back-bytes", 16_i64 * 1_048_576);
 }
 
-fn zip_ahead_seconds(config: NetworkCache, until_skip: Option<f64>) -> u32 {
-    let normal = if config.disk_enabled { 30 } else { 180 };
+fn zip_ahead_seconds(config: NetworkCache, until_skip: Option<f64>, playlist: bool) -> u32 {
+    // Leave room above the 30 s staging threshold between packet samples.
+    let normal = if !config.disk_enabled { 180 }
+        else if playlist && crate::range_plan::adaptive() { 40 }
+        else { 30 };
     // Leave room for decoding and cache-pause recovery at the boundary.
     until_skip.map_or(normal, |secs| (secs.floor() as u32).clamp(2, normal))
 }
@@ -4593,9 +4601,9 @@ fn configure_stream_buffer(mpv: &Mpv, config: NetworkCache, remote: &mut crate::
     remote.zip_buffer = zip.then(|| {
         // Avoid filling the whole buffer before the first bookmark lookup, and
         // start playback as soon as buffered frames arrive.
-        let _ = mpv.set_property("cache-pause-initial", "no");
+        let _ = mpv.set_property("cache-pause-initial", if crate::range_plan::adaptive() {"yes"} else {"no"});
         configure_zip_buffer(mpv, config, 2);
-        let _ = mpv.set_property("cache-pause-wait", 0.2_f64);
+        let _ = mpv.set_property("cache-pause-wait", if crate::range_plan::adaptive() {1.5_f64} else {0.2});
         (config, 2)
     });
     if !zip {
@@ -5119,6 +5127,16 @@ mod tests {
     }
 
     #[test]
+    fn zip_queue_can_reach_staging_threshold_before_the_marker() {
+        use super::{zip_ahead_seconds, NetworkCache};
+        let config = NetworkCache::default();
+        let limit = if crate::range_plan::adaptive() { 40 } else { 30 };
+        assert_eq!(zip_ahead_seconds(config, None, true), limit);
+        assert_eq!(zip_ahead_seconds(config, Some(11.), true), 11);
+        assert_eq!(zip_ahead_seconds(config, None, false), 30);
+    }
+
+    #[test]
     fn zip_buffer_follows_marker_and_restores_live_ram_split() {
         use super::*;
         let player = PlayerService::spawn(None);
@@ -5209,6 +5227,107 @@ mod tests {
         assert_eq!(snap.seek_target(0.), 18.);
         assert_eq!(snap.seek_target(34.), 34.);
         assert_eq!(snap.seek_target(600.), 49.);
+    }
+
+    #[test]
+    #[ignore = "requires VALOR_PLAYBACK_SOURCE pointing to a private text file with a seekable video or ZIP URL"]
+    fn live_remote_playback_and_seeks() {
+        use super::*;
+        use crate::remote_zip::{inspect_source, InspectedSource, Opening, Source};
+        let input = std::fs::read_to_string(std::env::var_os("VALOR_PLAYBACK_SOURCE").unwrap()).unwrap();
+        let config = NetworkCache { ram_mib: 256, disk_mb: 256, retention_minutes: 0, ..Default::default() };
+        let start = Instant::now();
+        let (url, proxy) = match inspect_source(input.trim().into()).unwrap() {
+            InspectedSource::Direct(media) => (media.url, None),
+            InspectedSource::List(col) => {
+                let Source::Play(stream) = col.select_with_cache(0, config).unwrap() else { panic!() };
+                (stream.url.clone(), Some(stream))
+            }
+        };
+        println!("inspected in {:.2}s", start.elapsed().as_secs_f64());
+        crate::range_plan::trial_ms();
+        let player = PlayerService::spawn(None);
+        player.set_network_cache(config);
+        player.send(PlayerCommand::Open {
+            paths: vec![url.clone().into()], start_index: 0, start_position_secs: 0.,
+            origin: Default::default(), server_started: false,
+        }).unwrap();
+        let mut token = 0;
+        let mut peak = 0;
+        let mut report = Instant::now();
+        let sustain = std::env::var("VALOR_PLAYBACK_SECONDS").ok().and_then(|s| s.parse::<f64>().ok()).unwrap_or(5.);
+        for (target, advance) in [(0., 3.), (73., 2.), (8., 2.), (58., sustain)] {
+            println!("begin target={target} ms={}",crate::range_plan::trial_ms());
+            let since = Instant::now();
+            if target > 0. {
+                player.send(PlayerCommand::Seek {token, seconds:target, exact:true}).unwrap();
+            }
+            let mut landed = None;
+            let mut stalls = 0;
+            let mut was_buffering = false;
+            let mut first_clock = None;
+            let mut last_motion = Instant::now();
+            let mut last_pts = -1.;
+            let mut longest_gap = Duration::ZERO;
+            loop {
+                player.pump();
+                let s = player.snapshot().read().clone();
+                assert!(!matches!(s.state, PlaybackState::Error | PlaybackState::Finished), "unexpected state at {target}: {:?}", s.state);
+                let mut stats = s.transfer;
+                peak = peak.max(s.zip_connections.unwrap_or_default().0);
+                if let Some(stream) = &proxy {
+                    stream.update_playback(&url, &s, None, false, false, &Opening::default());
+                    player.update_zip_buffer(s.token, None);
+                    let ahead = stream.buffered(&url, s.duration_secs).into_iter()
+                        .filter(|&(a,b)| a <= s.position_secs && b >= s.position_secs)
+                        .map(|(_,b)| b-s.position_secs).fold(0., f64::max);
+                    player.set_zip_disk_ahead(s.token, ahead);
+                    stats = stream.transfer(&url);
+                    peak = peak.max(stream.connections(&url).unwrap_or_default().0);
+                }
+                let (pts, width, paused, seeking) = {
+                    let core = player.core.lock();
+                    let m = core.mpv.as_ref().unwrap();
+                    (m.get_property::<f64>("time-pos").unwrap_or(-1.),
+                     m.get_property::<i64>("video-out-params/w").unwrap_or(0),
+                     m.get_property::<bool>("paused-for-cache").unwrap_or(false),
+                     m.get_property::<bool>("seeking").unwrap_or(true))
+                };
+                if report.elapsed() >= Duration::from_secs(5) {
+                    println!("target={target} state={:?} pts={pts:.2} paused={paused} MB/s={:.2} peak={peak}",
+                        s.state, stats.unwrap_or_default().bytes_per_second as f64 / 1e6);
+                    report = Instant::now();
+                }
+                if landed.is_some() && pts > last_pts {
+                    longest_gap = longest_gap.max(last_motion.elapsed());
+                    last_motion = Instant::now();
+                    last_pts = pts;
+                }
+                if landed.is_some() && paused && !was_buffering {stalls += 1;}
+                was_buffering = paused;
+                if s.state == PlaybackState::Playing && !s.seek_in_progress && !seeking && !paused && width > 0 && pts >= target - 0.1 {
+                    if landed.is_none() && pts < target + 3. {
+                        let first = first_clock.get_or_insert(pts);
+                        if pts <= *first + 0.01 {
+                            assert!(since.elapsed().as_secs_f64() < 45.);
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
+                        token = s.token;
+                        landed = Some(pts);
+                        last_motion = Instant::now();
+                        last_pts = pts;
+                        println!("target={target} first_pts={pts:.3} width={width} landed={:.2}s",since.elapsed().as_secs_f64());
+                    }
+                    if landed.is_some_and(|p| pts >= p + advance) {
+                        println!("advanced to {pts:.3}s, stalls={stalls}, longest_gap_ms={}, elapsed={:.2}s",longest_gap.as_millis(),since.elapsed().as_secs_f64());
+                        break;
+                    }
+                }
+                assert!(since.elapsed().as_secs_f64() < advance + 45., "target={target}, pts={pts}, state={:?}",s.state);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[test]

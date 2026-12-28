@@ -953,7 +953,9 @@ pub(crate) fn ram_budget(config: NetworkCache) -> (usize, i32, i32) {
     ((pages as u64 * (2 << 20) / PAGE) as usize, ahead - forward * 2, back - (pages - forward) * 2)
 }
 
-type Page = Arc<std::sync::OnceLock<Result<Vec<u8>>>>;
+type PageData = std::sync::OnceLock<Result<Vec<u8>>>;
+type Page = Arc<PageData>;
+type WeakPage = std::sync::Weak<PageData>;
 use valor_core::settings::NetworkCache;
 
 struct Media {
@@ -1091,9 +1093,11 @@ impl Media {
             if epoch.is_some_and(|e| e != self.epoch()) {
                 return Err(CANCELLED);
             }
+            if delay > 0 { self.meter.retry(); }
             let (page, request, batch) = {
                 let mut pending = self.prefetch.pending.lock();
                 if let Some((_, page)) = self.cache.lock().iter().find(|(p, _)| *p == base) {
+                    if demand { self.meter.hit(); }
                     return Ok(page.clone());
                 }
                 pending
@@ -1119,6 +1123,7 @@ impl Media {
                         return Ok(data);
                     }
                     if let Some(cached) = self.disk.lock().as_mut().and_then(|d| d.read(base)) {
+                        if demand { self.meter.hit(); }
                         return Ok(cached);
                     }
                     let data = self.read(base, PAGE.min(self.e.size - base), &request)?;
@@ -1160,10 +1165,12 @@ impl Media {
         Err(RANGE)
     }
 
+    // Pending entries own pages. Batches keep weak references so completed
+    // pages can be evicted while the rest of a 32 MiB range is in flight.
     fn fetch_page_batch(
         self: &Arc<Self>,
         bases: &[u64],
-        pages: &[Page],
+        pages: &[WeakPage],
         request: &Arc<Request>,
         sigs: &[Arc<prefetch::BatchSignal>],
         epoch: u64,
@@ -1172,7 +1179,7 @@ impl Media {
         struct CleanupGuard<'a> {
             media: &'a Media,
             bases: &'a [u64],
-            pages: &'a [Page],
+            pages: &'a [WeakPage],
             sigs: &'a [Arc<prefetch::BatchSignal>],
             published: &'a std::sync::atomic::AtomicUsize,
         }
@@ -1187,10 +1194,10 @@ impl Media {
                     .zip(self.sigs.iter())
                     .skip(done)
                 {
-                    let _ = page.set(Err(RANGE));
+                    if let Some(page) = page.upgrade() { let _ = page.set(Err(RANGE)); }
                     if pending
                         .get(&b)
-                        .is_some_and(|(p, _, _)| Arc::ptr_eq(p, page))
+                        .is_some_and(|(p, _, _)| page.ptr_eq(&Arc::downgrade(p)))
                     {
                         pending.remove(&b);
                     }
@@ -1230,7 +1237,7 @@ impl Media {
                 return Err(CANCELLED);
             }
             let b = bases_owned[idx];
-            let page = &pages_owned[idx];
+            let page = pages_owned[idx].upgrade().ok_or(CANCELLED)?;
             let sig = &sigs_owned[idx];
             let focus = media.disk_focus();
             if let Some(disk) = media.disk.lock().as_mut() {
@@ -1240,14 +1247,14 @@ impl Media {
                 disk.write(b, &slice, focus);
             }
             let _ = page.set(Ok(slice));
-            if b >= focus && b <= focus.saturating_add(8 * PAGE) {
+            if b >= focus && (b <= focus.saturating_add(8 * PAGE) || media.disk.lock().is_none()) {
                 media.remember(b, focus, page.clone());
             }
             {
                 let mut pending = media.prefetch.pending.lock();
                 if pending
                     .get(&b)
-                    .is_some_and(|(p, _, _)| Arc::ptr_eq(p, page))
+                    .is_some_and(|(p, _, _)| Arc::ptr_eq(p, &page))
                 {
                     pending.remove(&b);
                 }
@@ -1499,6 +1506,32 @@ fn merge_byte_pages(offsets: &[u64], page_size: u64, total_size: u64) -> Vec<(u6
 }
 
 impl Stream {
+    pub fn retry_access(&self, url: &str) {
+        let current = self.playlist.current.lock();
+        if url.ends_with(&current.0) {
+            current.1.prefetch.access.retry();
+        }
+    }
+
+    pub fn access_denied(&self, url: &str) -> bool {
+        self.playlist.current.try_lock().is_some_and(|m| {
+            url.ends_with(&m.0) && m.1.prefetch.access.denied.load(Ordering::Acquire)
+        })
+    }
+
+    pub fn range_stats(&self, url: &str) -> Option<crate::RangeStats> {
+        let current = self.playlist.current.try_lock()?;
+        if !url.ends_with(&current.0) { return None; }
+        let media = &current.1;
+        let cursor = media.active_pos.load(Ordering::Relaxed);
+        let mut offsets = media.prefetch.offsets.try_lock()?.clone();
+        offsets.extend(media.cache.try_lock()?.iter().map(|(base, _)| *base));
+        offsets.sort_unstable();
+        let ready = merge_byte_pages(&offsets, PAGE, media.e.size).into_iter()
+            .find(|&(a,b)| a <= cursor && cursor < b).map_or(0, |(_,b)| b-cursor);
+        Some(media.meter.ranges(ready))
+    }
+
     pub fn connections(&self, url: &str) -> Option<(usize, usize)> {
         let current = self.playlist.current.try_lock()?;
         url.ends_with(&current.0).then(|| {
@@ -1571,6 +1604,7 @@ impl Stream {
         let Some(current) = self.playlist.current.try_lock() else { return };
         if !url.ends_with(&current.0) || !(0. < end && end < duration) { return; }
         let media = current.1.clone();
+        if media.prefetch.low.load(Ordering::Acquire) { return; }
         let base = ((end / duration * media.e.size as f64) as u64 / PAGE) * PAGE;
         if media.prefetch.landing.lock().replace(base) == Some(base) { return; }
         let count = (ram_budget(*media.config.lock()).0 / 2).clamp(1, 6);
@@ -1602,8 +1636,9 @@ impl Stream {
         let ready = matches!(snapshot.state, PlaybackState::Playing | PlaybackState::Buffering | PlaybackState::Paused)
             && !snapshot.seek_in_progress && duration.is_finite() && duration > 1.
             && snapshot.position_secs.is_finite();
-        let seeking = snapshot.seek_in_progress && media.prefetch.window.lock().take().is_some();
-        if seeking {
+        let was_seeking = media.prefetch.seeking.swap(snapshot.seek_in_progress, Ordering::Relaxed);
+        if snapshot.seek_in_progress && !was_seeking {
+            media.prefetch.window.lock().take();
             media.cancel_reads();
             *media.prefetch.landing.lock() = None;
         }
@@ -1611,6 +1646,11 @@ impl Stream {
             .filter(|(a, b)| *a <= snapshot.position_secs && *b > snapshot.position_secs)
             .map(|(_, b)| *b - snapshot.position_secs)
             .fold(0.0, f64::max);
+        if crate::range_plan::adaptive() {
+            let low = buffered < 10. || pressure;
+            media.prefetch.low.store(low, Ordering::Release);
+            if low { media.prefetch.landing.lock().take(); }
+        }
         // Only a terminal skip shortens the episode. Never warm a queue
         // neighbor in place of a recap, intro or post-credits scene.
         let remaining = if terminal { until_skip.unwrap_or(duration - snapshot.position_secs) }
@@ -1636,12 +1676,15 @@ impl Stream {
         // mpv can drop the reported packet window at EOF. Fully resident
         // entries no longer compete with the next episode for bandwidth.
         let can_start = ready && snapshot.state == PlaybackState::Playing
+            && (!crate::range_plan::adaptive() || (buffered >= 30. && !snapshot.remote_starving))
             && (remaining <= 0.1
                 || (!snapshot.remote_starving && buffered >= remaining.min(8.))
                 || media.cache.try_lock().is_some_and(|pages| {
                     pages.len() as u64 == media.e.size.div_ceil(PAGE)
                 }));
         if next.as_ref().map(|n| n.route.as_str()) != candidate
+            || (crate::range_plan::adaptive() && !can_start
+                && next.as_ref().is_some_and(|n| n.header.is_none() || !n.running.is_empty()))
             || (!can_start && next.as_ref().is_some_and(|n| n.reservation.is_none()))
         {
             prefetch::Next::cancel(&mut next);
@@ -1652,15 +1695,34 @@ impl Stream {
             });
         }
         if let Some(next) = next.as_mut() {
-            if terminal && remaining <= 0.1 && can_start {
+            if terminal && remaining <= 0.1 && (can_start || next.header.is_some()) {
                 next.handoff.get_or_insert_with(std::time::Instant::now);
             }
             next.enabled = can_start;
-            next.prepare = remaining <= 30.;
+            next.prepare = if crate::range_plan::adaptive() {
+                next.prepare || (remaining <= 35. && buffered >= 30.)
+            } else { remaining <= 30. };
             next.opening.clone_from(opening);
         }
         drop(next);
         media.near_skip.store(!ready || until_skip.is_some_and(|s| s <= buffered + 20.), Ordering::Relaxed);
+        // During a seek the UI clock can still refer to the old playback window.
+        // Refill only from a live decoder read, never from that estimated clock.
+        if snapshot.seek_in_progress {
+            if media.prefetch.streaming.load(Ordering::Relaxed) {
+                let rate = if duration.is_finite() && duration > 1. { media.e.size as f64 / duration } else { 0. };
+                *media.prefetch.window.lock() = Some(prefetch::Window {
+                    focus: media.active_pos.load(Ordering::Relaxed), rate, until_skip: None,
+                    updated: std::time::Instant::now(),
+                });
+            }
+            return;
+        }
+        if !ready && media.prefetch.streaming.load(Ordering::Relaxed)
+            && matches!(snapshot.state, PlaybackState::Loading | PlaybackState::Buffering)
+        {
+            return; // Keep the bounded initial GET window until duration arrives.
+        }
         *media.prefetch.window.lock() = ready.then(|| {
             let rate = media.e.size as f64 / duration;
             let streaming = media.prefetch.streaming.load(Ordering::Relaxed);
@@ -2273,6 +2335,26 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         m.prefetch.reader.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     });
     let superseded = || reader.is_some_and(|id| m.prefetch.reader.load(Ordering::Acquire) != id);
+    if reader.is_some() && crate::range_plan::adaptive() && size >= 128 * PAGE && end - pos + 1 >= 4 * PAGE {
+        // The actual decoder offset supersedes any old time estimate. Claim
+        // the entire first batch before the reader can issue a tiny page GET.
+        let rate = m.prefetch.window.lock().map_or(0., |w| w.rate);
+        m.cancel_reads();
+        let focus = pos / PAGE * PAGE;
+        m.active_pos.store(focus, Ordering::Relaxed);
+        m.prefetch.streaming.store(true, Ordering::Relaxed);
+        *m.prefetch.window.lock() = Some(prefetch::Window {
+            focus, rate, until_skip: None, updated: std::time::Instant::now(),
+        });
+        m.fill();
+    } else if reader.is_some() && end + 1 == size && size - pos > 4 * PAGE {
+        // MPV has requested a real stream. Do not download on preview or index probes.
+        m.prefetch.window.lock().get_or_insert(prefetch::Window {
+            focus: pos / PAGE * PAGE, rate: 0., until_skip: None, updated: std::time::Instant::now(),
+        });
+    }
+    #[cfg(test)]
+    let mut prefix = (pos, blake3::Hasher::new());
     let mut ahead = pos / PAGE * PAGE;
     while pos <= end && !stop.load(Ordering::Relaxed) && !m.prefetch.retired.load(Ordering::Acquire) {
         let base = pos / PAGE * PAGE;
@@ -2292,6 +2374,17 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         let a = (pos - base) as usize;
         let b = ((end - base + 1) as usize).min(data.len());
         socket.write_all(&data[a..b])?;
+        #[cfg(test)]
+        if reader.is_some() && std::env::var_os("VALOR_TRIAL").is_some() {
+            let left = (8_u64 << 20).saturating_sub(pos - prefix.0) as usize;
+            if left > 0 {
+                prefix.1.update(&data[a..b.min(a + left)]);
+                if b - a >= left {
+                    println!("ordered offset={} hash={} ms={}", prefix.0, prefix.1.finalize(),
+                        crate::range_plan::trial_ms());
+                }
+            }
+        }
         pos = base + b as u64;
         if pos > end || stop.load(Ordering::Relaxed) {
             break;
@@ -2301,7 +2394,7 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         // on page 0 so page 1 pipelines while mpv reads headers.
         if generation.is_some() && !m.prefetch.promoted.load(Ordering::Acquire) { continue; }
         let disk_active = m.disk.try_lock().is_some_and(|g| g.is_some());
-        if disk_active && (m.prefetch.window.lock().is_some() || base > 0 || !streaming_read) {
+        if m.prefetch.window.lock().is_some() || (disk_active && (base > 0 || !streaming_read)) {
             continue;
         }
         ahead = ahead.max(base + PAGE);
@@ -2620,7 +2713,11 @@ mod tests {
         let start = std::time::Instant::now();
         let (decoder, token) = loop {
             player.pump();
-            let snapshot = player.snapshot().read().clone();
+            // This four-second fixture exercises decoder handoff. Supply the
+            // eligibility signal separately from the short fixture timeline.
+            let mut snapshot = player.snapshot().read().clone();
+            snapshot.ram_ranges = vec![(0., 40.)];
+            snapshot.remote_starving = false;
             assert!(
                 start.elapsed() < Duration::from_secs(6) && snapshot.queue_index == 0,
                 "preparation missed transition {:?} {} {} {:?}",
@@ -3422,6 +3519,11 @@ mod tests {
         stream.update_playback(url, &snap, Some(18.), true, true, &Opening::default());
         assert!(media.prefetch.next.lock().is_none());
         snap.shuffle = false;
+        if crate::range_plan::adaptive() {
+            stream.update_playback(url, &snap, Some(18.), true, true, &Opening::default());
+            assert!(media.prefetch.next.lock().is_none(), "only 20 seconds ready");
+        }
+        snap.ram_ranges = vec![(790., 831.)];
         media.page(0).unwrap();
         media.page(PAGE).unwrap();
         seen.lock().clear();
@@ -3497,7 +3599,7 @@ mod tests {
             state: crate::PlaybackState::Playing,
             duration_secs: 4000.,
             position_secs: 3800.,
-            ram_ranges: vec![(3790., 3820.)],
+            ram_ranges: vec![(3790., 3831.)],
             queue: [url, "http://127.0.0.1:1234/next"]
                 .map(|path| crate::PlayerQueueEntry {
                     path: path.into(),
