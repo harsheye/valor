@@ -1676,11 +1676,9 @@ impl Stream {
             .filter(|(a, b)| *a <= snapshot.position_secs && *b > snapshot.position_secs)
             .map(|(_, b)| *b - snapshot.position_secs)
             .fold(0.0, f64::max);
-        if crate::range_plan::adaptive() {
-            let low = buffered < 10. || pressure;
-            media.prefetch.low.store(low, Ordering::Release);
-            if low { media.prefetch.landing.lock().take(); }
-        }
+        let low = buffered < 10. || pressure;
+        media.prefetch.low.store(low, Ordering::Release);
+        if low { media.prefetch.landing.lock().take(); }
         // Only a terminal skip shortens the episode. Never warm a queue
         // neighbor in place of a recap, intro or post-credits scene.
         let remaining = if terminal { until_skip.unwrap_or(duration - snapshot.position_secs) }
@@ -1706,14 +1704,14 @@ impl Stream {
         // mpv can drop the reported packet window at EOF. Fully resident
         // entries no longer compete with the next episode for bandwidth.
         let can_start = ready && snapshot.state == PlaybackState::Playing
-            && (!crate::range_plan::adaptive() || (buffered >= 30. && !snapshot.remote_starving))
+            && buffered >= 30. && !snapshot.remote_starving
             && (remaining <= 0.1
                 || (!snapshot.remote_starving && buffered >= remaining.min(8.))
                 || media.cache.try_lock().is_some_and(|pages| {
                     pages.len() as u64 == media.e.size.div_ceil(PAGE)
                 }));
         if next.as_ref().map(|n| n.route.as_str()) != candidate
-            || (crate::range_plan::adaptive() && !can_start
+            || (!can_start
                 && next.as_ref().is_some_and(|n| n.header.is_none() || !n.running.is_empty()))
             || (!can_start && next.as_ref().is_some_and(|n| n.reservation.is_none()))
         {
@@ -1729,9 +1727,7 @@ impl Stream {
                 next.handoff.get_or_insert_with(std::time::Instant::now);
             }
             next.enabled = can_start;
-            next.prepare = if crate::range_plan::adaptive() {
-                next.prepare || (remaining <= 35. && buffered >= 30.)
-            } else { remaining <= 30. };
+            next.prepare = next.prepare || (remaining <= 35. && buffered >= 30.);
             next.opening.clone_from(opening);
         }
         drop(next);
@@ -2365,7 +2361,7 @@ fn serve(mut socket: TcpStream, playlist: &Playlist, stop: &AtomicBool) -> std::
         m.prefetch.reader.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     });
     let superseded = || reader.is_some_and(|id| m.prefetch.reader.load(Ordering::Acquire) != id);
-    if reader.is_some() && crate::range_plan::adaptive() && size >= 128 * PAGE && end - pos + 1 >= 4 * PAGE {
+    if reader.is_some() && size >= 128 * PAGE && end - pos + 1 >= 4 * PAGE {
         // The actual decoder offset supersedes any old time estimate. Claim
         // the entire first batch before the reader can issue a tiny page GET.
         let rate = m.prefetch.window.lock().map_or(0., |w| w.rate);
@@ -3548,10 +3544,8 @@ mod tests {
         stream.update_playback(url, &snap, Some(18.), true, true, &Opening::default());
         assert!(media.prefetch.next.lock().is_none());
         snap.shuffle = false;
-        if crate::range_plan::adaptive() {
-            stream.update_playback(url, &snap, Some(18.), true, true, &Opening::default());
-            assert!(media.prefetch.next.lock().is_none(), "only 20 seconds ready");
-        }
+        stream.update_playback(url, &snap, Some(18.), true, true, &Opening::default());
+        assert!(media.prefetch.next.lock().is_none(), "only 20 seconds ready");
         snap.ram_ranges = vec![(790., 831.)];
         media.page(0).unwrap();
         media.page(PAGE).unwrap();

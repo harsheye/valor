@@ -872,11 +872,7 @@ impl PlayerService {
                     let _ = mpv.set_property("demuxer-max-bytes", i64::from(ahead-s.reserved(ahead))*1_048_576);
                 }
                 remote.zip_buffer = Some((config, seconds));
-                if crate::range_plan::adaptive() {
-                    remote.apply_wait(mpv, until_skip.unwrap_or_default(), 0.);
-                } else {
-                    let _ = mpv.set_property("cache-pause-wait", remote.pause_wait(until_skip.unwrap_or_default()));
-                }
+                remote.apply_wait(mpv, until_skip.unwrap_or_default(), 0.);
             }
         }
     }
@@ -4615,7 +4611,7 @@ fn configure_local_buffer(mpv: &Mpv) {
 fn zip_ahead_seconds(config: NetworkCache, until_skip: Option<f64>, playlist: bool) -> u32 {
     // Leave room above the 30 s staging threshold between packet samples.
     let normal = if !config.disk_enabled { 180 }
-        else if playlist && crate::range_plan::adaptive() { 40 }
+        else if playlist { 40 }
         else { 30 };
     // Leave room for decoding and cache-pause recovery at the boundary.
     until_skip.map_or(normal, |secs| (secs.floor() as u32).clamp(2, normal))
@@ -4639,12 +4635,9 @@ fn configure_stream_buffer(mpv: &Mpv, config: NetworkCache, remote: &mut crate::
     remote.zip_buffer = zip.then(|| {
         // Avoid filling the whole buffer before the first bookmark lookup, and
         // start playback as soon as buffered frames arrive.
-        let _ = mpv.set_property("cache-pause-initial", if crate::range_plan::adaptive() {"yes"} else {"no"});
-        let window = if crate::range_plan::adaptive() { 6 } else { 2 };
+        let _ = mpv.set_property("cache-pause-initial", "yes");
+        let window = 6;
         configure_zip_buffer(mpv, config, window);
-        if !crate::range_plan::adaptive() {
-            let _ = mpv.set_property("cache-pause-wait", 0.2_f64);
-        }
         (config, window)
     });
     if !zip {
@@ -5174,7 +5167,7 @@ mod tests {
     fn zip_queue_can_reach_staging_threshold_before_the_marker() {
         use super::{zip_ahead_seconds, NetworkCache};
         let config = NetworkCache::default();
-        let limit = if crate::range_plan::adaptive() { 40 } else { 30 };
+        let limit = 40;
         assert_eq!(zip_ahead_seconds(config, None, true), limit);
         assert_eq!(zip_ahead_seconds(config, Some(11.), true), 11);
         assert_eq!(zip_ahead_seconds(config, None, false), 30);
@@ -5196,7 +5189,7 @@ mod tests {
             assert_eq!(m.get_property::<f64>("cache-secs").unwrap(), expected);
             assert_eq!(m.get_property::<f64>("demuxer-readahead-secs").unwrap(), expected.min(20.));
         };
-        check(if crate::range_plan::adaptive() {6.} else {2.});
+        check(6.);
         player.update_zip_buffer(0, Some(9.5));
         check(9.);
         player.update_zip_buffer(0, Some(0.));

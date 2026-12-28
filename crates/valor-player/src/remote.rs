@@ -8,11 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const STALL_PAUSE_WAIT_SECS: [f64; 3] = [2.0, 10.0, 15.0];
+pub(crate) const STALL_PAUSE_WAIT_SECS: [f64; 3] = [5.0, 10.0, 15.0];
 
 pub(crate) fn pause_wait_for_stalls(stalls: u8, remaining: f64) -> f64 {
-    let base = if crate::range_plan::adaptive() { [5., 10., 15.] } else { STALL_PAUSE_WAIT_SECS };
-    let base = base[usize::from(stalls).min(2)];
+    let base = STALL_PAUSE_WAIT_SECS[usize::from(stalls).min(2)];
     if remaining > 0.0 && remaining.is_finite() {
         base.min((remaining - 0.5).max(1.0))
     } else {
@@ -46,9 +45,7 @@ pub(crate) struct Remote {
     pub zip_disk_ahead: f64,
     stalls: u8,
     stalled: bool,
-    buffer: f64,
     starving: bool,
-    last_profile: Option<u8>,
     last_wait: Option<f64>,
     trace: Option<(Instant, u64)>,
     pub frame: bool,
@@ -64,10 +61,6 @@ fn playback_pressure(previous: bool, stalled: bool, ahead: f64, remaining: f64) 
 impl Remote {
     pub fn pause_wait(&self, remaining: f64) -> f64 {
         let wait = pause_wait_for_stalls(self.stalls, remaining);
-        // Preserve the original quick-start policy in conservative mode.
-        if !crate::range_plan::adaptive() && self.stalls == 0 && self.zip_buffer.is_some() {
-            return 0.2;
-        }
         // A marker can shrink the read window while mpv is already stalled.
         self.zip_buffer.map_or(wait, |(_, seconds)| wait.min(seconds as f64 - 0.5))
     }
@@ -137,10 +130,8 @@ impl Remote {
         self.last_rate_sample = None;
         self.switch = None;
         self.sample = None;
-        self.last_profile = None;
         self.last_wait = None;
         self.zip_disk_ahead = 0.;
-        self.buffer = 0.;
         self.stalls = 0;
         self.stalled = false;
         self.mark("seek");
@@ -167,29 +158,12 @@ impl Remote {
         let buf = buffered.unwrap_or_default();
         let stalled = m.get_property::<bool>("paused-for-cache").unwrap_or(false);
         let disk_backed = !stalled && buf >= 1.0 && disk_ahead.max(self.zip_disk_ahead) >= 5.0;
-        let stalled_disk_ready = stalled && buf >= 2.0 && disk_ahead.max(self.zip_disk_ahead) >= 5.0;
         // A live stream may never expose a cache duration. Missing telemetry
         // alone must not suspend a background save indefinitely.
         self.starving = !disk_backed && (stalled || buffered.is_some_and(|seconds| {
             let speed = m.get_property::<f64>("speed").unwrap_or(1.).clamp(0.1, 4.);
             playback_pressure(self.starving, false, seconds / speed, remaining / speed)
         }));
-        // Shorten recovery when contiguous packets are arriving rapidly or when
-        // the disk cache already holds >= 5s ahead and >= 2s are decoded.
-        let recovering = stalled_disk_ready
-            || (stalled && self.stalled && buf >= 2.0
-                && elapsed.is_some_and(|d| buf - self.buffer >= 1.5 * d.as_secs_f64()));
-        self.buffer = buf;
-        let adaptive = crate::range_plan::adaptive();
-        if disk_backed && !adaptive {
-            self.stalls = 0;
-            self.stalled = false;
-            if self.last_profile != Some(u8::MAX) {
-                self.last_profile = Some(u8::MAX);
-                let _ = m.set_property("cache-pause-wait", 0.2_f64);
-            }
-            return Some(false);
-        }
         // A completed pause raises the target for the next recovery.
         if self.stalled && !stalled {
             self.stalls = (self.stalls + 1).min(2);
@@ -201,16 +175,7 @@ impl Remote {
             let int = |name: &str| m.get_property::<i64>(name).unwrap_or(-1);
             eprintln!("remote open={id} ms={} buffer_s={buf:.2} forward_bytes={} bytes_s={} stalled={stalled} dropped={} avsync_s={:.3}",start.elapsed().as_millis(),forward_bytes(m).unwrap_or(-1),int("cache-speed"),int("decoder-frame-drop-count"),m.get_property::<f64>("avsync").unwrap_or_default());
         }
-        if adaptive {
-            self.apply_wait(m, remaining, buf);
-            return Some(self.starving);
-        }
-        let profile = if recovering { 3 } else { self.stalls };
-        if self.last_profile != Some(profile) || (stalled && remaining > 0.0 && remaining < 16.0) {
-            self.last_profile = Some(profile);
-            let wait = self.pause_wait(remaining);
-            let _ = m.set_property("cache-pause-wait", if recovering { wait.min(2.) } else { wait });
-        }
+        self.apply_wait(m, remaining, buf);
         Some(self.starving)
     }
 }
@@ -402,7 +367,7 @@ fn zip_recovery_fits_the_active_read_window() {
 
 #[test]
 fn remote_stall_recovery_waits_ten_to_fifteen_seconds() {
-    assert_eq!(pause_wait_for_stalls(0, 120.0), if crate::range_plan::adaptive() {5.} else {2.});
+    assert_eq!(pause_wait_for_stalls(0, 120.0), 5.);
     assert_eq!(pause_wait_for_stalls(1, 120.0), 10.0);
     assert_eq!(pause_wait_for_stalls(2, 120.0), 15.0);
     assert_eq!(pause_wait_for_stalls(5, 120.0), 15.0);
@@ -511,7 +476,7 @@ fn seek_resets_stall_profile_to_initial_wait() {
     r.seek();
     assert_eq!(r.stalls, 0);
     assert!(!r.stalled);
-    assert_eq!(r.pause_wait(120.0), if crate::range_plan::adaptive() {5.} else {2.});
+    assert_eq!(r.pause_wait(120.0), 5.);
     r.sample_with_disk(&m, 120.0, 0.0);
     assert_eq!(r.stalls, 0);
 }

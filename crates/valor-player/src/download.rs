@@ -68,7 +68,7 @@ pub fn worker_budget(snapshot: &crate::PlayerSnapshot) -> usize {
     match snapshot.state {
         Loading | Seeking | Buffering => 0,
         Playing if snapshot.seek_in_progress || snapshot.remote_starving => 0,
-        Playing if crate::range_plan::adaptive() && snapshot.duration_secs > 0.
+        Playing if snapshot.duration_secs > 0.
             && !snapshot.ram_ranges.iter().any(|&(a,b)| a <= snapshot.position_secs
                 && b >= snapshot.position_secs + 10.) => 0,
         Playing => 1,
@@ -328,7 +328,7 @@ fn download_budget_yields_to_remote_open_seek_and_starvation() {
     assert_eq!(worker_budget(&s), 1);
     s.duration_secs = 120.;
     s.ram_ranges = vec![(0., 9.9)];
-    assert_eq!(worker_budget(&s), usize::from(!crate::range_plan::adaptive()));
+    assert_eq!(worker_budget(&s), 0);
     s.ram_ranges = vec![(0., 10.)];
     assert_eq!(worker_budget(&s), 1);
     s.seek_in_progress = true;

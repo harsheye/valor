@@ -5,15 +5,6 @@ pub(crate) const MAX_WORKERS: usize = 8;
 const MIB: u64 = 1 << 20;
 pub(crate) const MAX_REQUEST: u64 = 32 * MIB;
 
-pub(crate) fn adaptive() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| match std::env::var("VALOR_ADAPTIVE_RANGES").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => cfg!(any(debug_assertions, test)),
-    })
-}
-
 #[derive(Default)]
 pub(crate) struct Frontier {
     sample: Option<(Instant, u64)>,

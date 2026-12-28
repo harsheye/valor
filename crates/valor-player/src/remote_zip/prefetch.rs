@@ -405,8 +405,7 @@ impl Media {
         }
         let mut state = self.prefetch.state.lock();
         let focus = if self.prefetch.streaming.load(Ordering::Relaxed) {
-            let cursor = self.active_pos.load(Ordering::Relaxed);
-            if crate::range_plan::adaptive() { cursor } else { window.focus.min(cursor) }
+            self.active_pos.load(Ordering::Relaxed)
         } else {
             window.focus
         };
@@ -472,12 +471,11 @@ impl Media {
         }
         let end = state.prioritize(first, end);
         let small = self.e.size < 128 * PAGE;
-        let adaptive = crate::range_plan::adaptive();
-        let urgent_seconds = if adaptive { 10. } else { 5. };
+        let urgent_seconds = 10.;
         let urgent = window.rate == 0. || self.prefetch.pressure.load(Ordering::Relaxed)
             || first.saturating_sub(window.focus) < (window.rate * urgent_seconds) as u64;
         let plan = state.frontier.plan(now, window.focus, first, window.rate);
-        let workers = if adaptive && !small {
+        let workers = if !small {
             if state.probe_cooldown_until.is_some_and(|until| now < until) {
                 plan.workers.min(state.workers.max(1))
             } else {
@@ -486,9 +484,9 @@ impl Media {
             }
         } else {
             state.adjust(now, self.meter.stats().bytes);
-            if urgent && !adaptive { 1 } else { state.workers.min(6) }
+            state.workers.min(6)
         };
-        let end = if adaptive && urgent { plan.recovery_end(first, end) } else { end };
+        let end = if urgent { plan.recovery_end(first, end) } else { end };
         // A failed head may have lost its slot to speculative work.
         if state.running_workers >= workers && !state.running.contains(&first) {
             let pending = self.prefetch.pending.lock();
@@ -499,11 +497,9 @@ impl Media {
             }
         }
         let length = plan.length;
-        let batch_pages = if small || (!adaptive && !state.retry.is_empty()) {
+        let batch_pages = if small {
             // Adaptive batches stop at each retry boundary below.
             1
-        } else if !adaptive {
-            if urgent || disk.is_none() { 1 } else { 8 }
         } else if disk.is_none() {
             (capacity / PAGE / workers as u64).clamp(1, length / PAGE)
         } else { length / PAGE };

@@ -281,7 +281,7 @@ async fn download_stream(
         let _active = meter.as_ref().map(|m| m.begin());
         let hedge = || {
             let m = meter.as_ref()?;
-            if !landing || !crate::range_plan::adaptive() || exclusive.is_some() {
+            if !landing || exclusive.is_some() {
                 return None;
             }
             let permit = super::scheduler::spare()?;
@@ -492,9 +492,6 @@ mod landing_tests {
 
     #[test]
     fn slow_body_hedges_once_and_closes_loser() {
-        if !crate::range_plan::adaptive() {
-            return;
-        }
         let t = Instant::now();
         let (result, meter, out) = run(&[0, 206]);
         result.unwrap();

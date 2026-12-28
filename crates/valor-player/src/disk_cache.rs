@@ -2415,7 +2415,7 @@ impl RangePool {
                 self.frontier = Default::default();
                 self.parallel = Default::default();
                 shared.meter.seek();
-                if s.seek_start.is_some() && crate::range_plan::adaptive() {
+                if s.seek_start.is_some() {
                     self.cancel_all("seek", &mut s.owners);
                     self.retry_after.clear();
                 }
@@ -2515,12 +2515,11 @@ impl RangePool {
                 seek_start, playhead + contiguous, size, duration_secs, speed_bps,
             );
             let scrubbing = shared.scrubbing.load(Ordering::Acquire);
-            let adaptive = crate::range_plan::adaptive();
-            let urgent_seconds = if adaptive { 10. } else { 5. };
+            let urgent_seconds = 10.;
             let urgent = plan.buffer_secs < urgent_seconds && first_missing < plan.window_end;
             let rate = if duration_secs > 0. { size as f64 / duration_secs } else { 0. };
             let front = self.frontier.plan(now, playhead, first_missing, rate);
-            let desired = if scrubbing { 1 } else if adaptive && size >= 8 * SEGMENT {
+            let desired = if scrubbing { 1 } else if size >= 8 * SEGMENT {
                 let cap = if self.parallel.retry.is_some_and(|t| now < t) {2} else {front.workers};
                 front.workers.min(self.conn_limit).min(cap)
             } else {
@@ -2548,13 +2547,13 @@ impl RangePool {
                     .saturating_add(ahead)
                     .max(plan.playhead.saturating_add(1));
                 let max_ahead_end = crate::range_plan::gap_limit(first_block * BLOCK, max_ahead_end);
-                let max_ahead_end = if adaptive && urgent {
+                let max_ahead_end = if urgent {
                     front.recovery_end(first_block * BLOCK, max_ahead_end)
                 } else { max_ahead_end };
                 // During a head retry delay, leave its slot vacant.
                 let cooling = reserve && self.retry_after.get(&first_block)
                     .is_some_and(|(until, _)| *until > now);
-                let length = if adaptive && size >= 8 * SEGMENT {front.length} else {SEGMENT};
+                let length = if size >= 8 * SEGMENT {front.length} else {SEGMENT};
                 while self.active.len() + usize::from(cooling) < desired {
                     let nearest = |from| find_nearest_segment(
                         store, owners, &self.retry_after, from, plan.window_end, plan.end_limit,
@@ -2705,7 +2704,7 @@ async fn fetch_segment(
         req = req.header("If-Range", validator);
     }
     let hedge = || {
-        if !crate::range_plan::adaptive() || size < 8 * SEGMENT || active_at_send != 1
+        if size < 8 * SEGMENT || active_at_send != 1
             || shared.meter.active() != 1 || shared.meter.cooldown(Instant::now()).is_some()
             || !shared.meter.hedge() { return None; }
         Some(shared.meter.begin())
