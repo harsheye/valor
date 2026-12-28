@@ -2780,6 +2780,11 @@ impl PlayerCore {
                     });
                     let duration = self.snapshot.read().duration_secs;
                     if let Some(cache) = &self.remote.disk {
+                        let (state, seeking, pos) = {
+                            let snap = self.snapshot.read();
+                            (snap.state, snap.seek_in_progress, snap.position_secs)
+                        };
+                        cache.observe_playback(state, seeking, pos);
                         cache.protect_playhead(playback_byte);
                     }
                     let disk = self.remote.disk.as_ref().map(|cache| cache.timeline(duration)).unwrap_or_default();

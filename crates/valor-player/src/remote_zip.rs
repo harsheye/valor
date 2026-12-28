@@ -1034,7 +1034,8 @@ impl Media {
 
     fn remember(&self, base: u64, focus: u64, page: Page) {
         if self.disk.try_lock().is_some_and(|g| g.is_some()) {
-            let hot_pages = ram_budget(*self.config.lock()).0.min(32);
+            let budget = ram_budget(*self.config.lock()).0;
+            let hot_pages = if self.prefetch.hold.lock().active() { budget } else { budget.min(32) };
             let mut cache = self.cache.lock();
             if let Some(pos) = cache.iter().position(|(b, _)| *b == base) {
                 cache.remove(pos);
@@ -1062,6 +1063,11 @@ impl Media {
         });
         let mut cache = self.cache.lock();
         if !cache.iter().any(|(b, _)| *b == base) {
+            if self.prefetch.hold.lock().active() && cache.len() + reserved >= ram_budget(config).0 {
+                // Demand readers still own their page. Do not evict the old
+                // window for speculation while waiting for a decoded frame.
+                return;
+            }
             self.trim_ram(&mut cache, config, focus, 1 + reserved);
             cache.push_back((base, page));
         }
@@ -1143,6 +1149,7 @@ impl Media {
                             if request.cancelled(Some(self)) {
                                 return Err(CANCELLED);
                             }
+                            disk.hold = *self.prefetch.hold.lock();
                             if !disk.write(base, &data, focus) {
                                 slot.take();
                                 self.prefetch.offsets.lock().clear();
@@ -1255,7 +1262,10 @@ impl Media {
                 if req_chk.cancelled(Some(&media)) || media.epoch() != epoch {
                     return Err(CANCELLED);
                 }
-                if slot.as_mut().is_some_and(|disk| !disk.write(b, &slice, focus)) {
+                if slot.as_mut().is_some_and(|disk| {
+                    disk.hold = *media.prefetch.hold.lock();
+                    !disk.write(b, &slice, focus)
+                }) {
                     slot.take();
                     media.prefetch.offsets.lock().clear();
                 }
@@ -1651,7 +1661,13 @@ impl Stream {
             && !snapshot.seek_in_progress && duration.is_finite() && duration > 1.
             && snapshot.position_secs.is_finite();
         let was_seeking = media.prefetch.seeking.swap(snapshot.seek_in_progress, Ordering::Relaxed);
-        if snapshot.seek_in_progress && !was_seeking {
+        let entering = snapshot.seek_in_progress && !was_seeking;
+        {
+            let mut hold = media.prefetch.hold.lock();
+            if entering { hold.begin(); }
+            hold.observe(snapshot.state, snapshot.seek_in_progress, snapshot.position_secs);
+        }
+        if entering {
             media.prefetch.window.lock().take();
             media.cancel_reads();
             *media.prefetch.landing.lock() = None;

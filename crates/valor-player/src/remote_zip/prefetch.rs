@@ -73,6 +73,7 @@ pub(super) struct Prefetch {
     pub window: Mutex<Option<Window>>,
     pub streaming: std::sync::atomic::AtomicBool,
     pub reader: AtomicU64,
+    pub hold: Mutex<crate::disk_cache::SeekHold>,
     pub seeking: std::sync::atomic::AtomicBool,
     pub low: std::sync::atomic::AtomicBool,
     pub pressure: std::sync::atomic::AtomicBool,

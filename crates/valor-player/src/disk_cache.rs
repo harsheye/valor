@@ -45,6 +45,27 @@ impl From<NetworkCache> for Limits {
     }
 }
 
+// Keep the old working set while a seek is pending. A Playing event alone
+// can precede the first decoded frame, so require the clock to advance too.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SeekHold {
+    active: bool,
+    first: Option<f64>,
+}
+
+impl SeekHold {
+    pub fn begin(&mut self) { self.active = true; self.first = None; }
+    pub fn active(&self) -> bool { self.active }
+    pub fn observe(&mut self, state: crate::PlaybackState, seeking: bool, pos: f64) {
+        if !self.active { return; }
+        if seeking || state != crate::PlaybackState::Playing || !pos.is_finite() {
+            self.first = None;
+        } else if pos > *self.first.get_or_insert(pos) {
+            self.active = false;
+        }
+    }
+}
+
 const DISK_RESERVE: u64 = 512 << 20;
 const RAM_SLOTS: usize = 64;
 
@@ -359,6 +380,7 @@ thread_local! {
 }
 
 struct Store {
+    hold: SeekHold,
     // RAM blocks have the same prefix semantics but are never persisted.
     ram: BTreeMap<u64, Vec<u8>>,
     memory_only: bool,
@@ -384,6 +406,7 @@ impl Store {
         }
         let guard = lock_wait(&dir, Duration::from_secs(2))?;
         let mut store = Self {
+            hold: SeekHold::default(),
             ram: BTreeMap::new(),
             memory_only: false,
             _guard: guard,
@@ -524,7 +547,9 @@ impl Store {
                       is_owned: impl Fn(u64) -> bool) -> io::Result<()> {
         let i = pos / BLOCK;
         if !self.sizes.contains_key(&i) {
-            while self.sizes.len() + self.older.len() >= self.limits.slots {
+            // A finite landing window prevents a paused seek growing forever.
+            let extra = if self.hold.active() { (64 << 20) / BLOCK as usize } else { 0 };
+            while self.sizes.len() + self.older.len() >= self.limits.slots + extra {
                 if let Some(path) = self.older.pop() {
                     fs::remove_file(path)?;
                 } else {
@@ -616,6 +641,7 @@ impl Drop for Store {
 }
 
 pub(crate) struct PageCache {
+    pub hold: SeekHold,
     _guard: File,
     staged: Option<Box<PageCache>>,
     dir: PathBuf,
@@ -666,6 +692,7 @@ impl PageCache {
         let manifest_matches = Manifest::load(&meta_path)
             .is_some_and(|m| m.key == key && m.size == total_size && m.ranges && m.etag == etag);
         let mut cache = Self {
+            hold: SeekHold::default(),
             _guard: guard,
             staged: None,
             dir,
@@ -779,6 +806,7 @@ impl PageCache {
             let valid = Manifest::load(&meta).as_ref() == Some(&manifest);
             let Ok(guard) = self._guard.try_clone() else { return false };
             let mut staged = Box::new(Self {
+                hold: SeekHold::default(),
                 _guard: guard, dir: self.dir.clone(),
                 key, meta_path: meta, page_size: self.page_size, total_size: size,
                 pages: BTreeMap::new(), older: Vec::new(), staged: None,
@@ -868,6 +896,12 @@ impl PageCache {
 
     fn trim(&mut self, focus: u64, incoming: u64) -> bool {
         let budget = self.limits.slots as u64 * BLOCK;
+        if self.hold.active() && incoming > 0 {
+            let used = self.pages.values().sum::<u64>()
+                + self.older.iter().map(|(_, n)| n).sum::<u64>()
+                + self.staged.as_ref().map_or(0, |s| s.pages.values().sum::<u64>());
+            if used + incoming <= budget + (64 << 20) { return true; }
+        }
         let back_budget = budget.saturating_sub(self.limits.ahead);
         let focus_index = focus / self.page_size;
         let mut back_used: u64 = self
@@ -1208,8 +1242,14 @@ impl Session {
         self.shared.state.lock().issue
     }
 
+    pub fn observe_playback(&self, state: crate::PlaybackState, seeking: bool, pos: f64) {
+        let Some(mut s) = self.shared.state.try_lock() else { return };
+        if let Some(store) = &mut s.store { store.hold.observe(state, seeking, pos); }
+    }
+
     pub fn reset_speed(&self) {
         self.shared.meter.seek();
+        if let Some(store) = &mut self.shared.state.lock().store { store.hold.begin(); }
     }
 
     pub fn finish_resume(&self) {
@@ -3892,6 +3932,27 @@ mod tests {
         assert_eq!(session.cached_span_at(80., 65.), Some((60., 70.)));
         assert_eq!(session.cached_span_at(80., 50.), None);
         drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seek_preserves_pages_until_playback_advances() {
+        use crate::PlaybackState::*;
+        let dir = test_dir();
+        let mut cache = PageCache::open_in(dir.clone(), meta_path(&dir, "hold"),
+            "abc-".into(), 6 * BLOCK, "v1", BLOCK, limits(2)).unwrap();
+        let data = vec![1; BLOCK as usize];
+        cache.write(0, &data, 0);
+        cache.hold.begin();
+        cache.hold.observe(Buffering, false, 50.);
+        cache.hold.observe(Playing, false, 50.);
+        cache.write(4 * BLOCK, &data, 4 * BLOCK);
+        cache.write(5 * BLOCK, &data, 4 * BLOCK);
+        assert!(cache.contains(0));
+        cache.hold.observe(Playing, false, 50.1);
+        cache.trim(4 * BLOCK, 0);
+        assert!(!cache.contains(0));
+        drop(cache);
         fs::remove_dir_all(dir).unwrap();
     }
 
