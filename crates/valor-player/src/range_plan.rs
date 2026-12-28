@@ -28,6 +28,10 @@ pub(crate) struct Plan {
     pub length: u64,
 }
 
+pub fn gap_limit(first: u64, end: u64) -> u64 {
+    end.min(first.saturating_add(64 * MIB))
+}
+
 impl Plan {
     // A fast helper must not keep running farther ahead of a blocked
     // landing. Bound all outstanding work to one adjacent recovery wave.

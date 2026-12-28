@@ -2348,8 +2348,8 @@ impl RangePool {
                 let allowed = if landing {3} else {plan.target_conns};
                 self.parallel.target(now, stats.bytes, self.active.len(), allowed.min(self.conn_limit).min(5), 3)
             };
-            let reserve = urgent && pinned.is_none();
-            let cap = if urgent { desired } else { self.conn_limit };
+            let reserve = first_missing < plan.window_end && pinned.is_none();
+            let cap = if urgent || reserve { desired } else { self.conn_limit };
             while self.active.len() + usize::from(reserve) > cap {
                 let Some(furthest_id) = self.furthest_active(plan.playhead, pinned) else {
                     break;
@@ -2368,6 +2368,7 @@ impl RangePool {
                 let max_ahead_end = (plan.playhead / BLOCK * BLOCK)
                     .saturating_add(ahead)
                     .max(plan.playhead.saturating_add(1));
+                let max_ahead_end = crate::range_plan::gap_limit(first_block * BLOCK, max_ahead_end);
                 let max_ahead_end = if adaptive && urgent {
                     front.recovery_end(first_block * BLOCK, max_ahead_end)
                 } else { max_ahead_end };

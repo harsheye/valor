@@ -3239,7 +3239,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_page_does_not_pause_other_downloads() {
+    fn failed_head_retries_first_after_origin_cooldown() {
         let (media, seen, stop, server) = fixture_media(8 * PAGE, Duration::ZERO, vec![], true);
         enable_test_disk(&media);
         let started = std::time::Instant::now();
@@ -3251,13 +3251,12 @@ mod tests {
                 updated: std::time::Instant::now(),
             });
             media.fill();
-            if media.disk.lock().as_ref().unwrap().contains(2 * PAGE) {
-                break;
-            }
+            if seen.lock().len() >= 2 { break; }
             assert!(started.elapsed() < Duration::from_secs(3));
             thread::sleep(Duration::from_millis(5));
         }
-        assert_eq!(seen.lock().iter().filter(|&&p| p == 0).count(), 1);
+        assert!(started.elapsed() >= Duration::from_secs(1));
+        assert_eq!(&seen.lock()[..2], &[0, 0]);
         stop.store(true, Ordering::Relaxed);
         server.join().unwrap();
     }

@@ -199,6 +199,13 @@ impl State {
         }
     }
 
+    fn prioritize(&mut self, first: u64, end: u64) -> u64 {
+        // Only bypass the local page retry timer. fill checks the origin
+        // deadline before taking this lock, and the HTTP layer checks again.
+        self.retry.remove(&first);
+        crate::range_plan::gap_limit(first, end)
+    }
+
     fn failed(&mut self, base: u64, now: Instant) {
         self.workers = self.workers.saturating_sub(1).max(1);
         self.probe_cooldown_until = Some(now + Self::PROBE_COOLDOWN);
@@ -461,6 +468,7 @@ impl Media {
             state.probe_cooldown_until = None;
             return state.running.is_empty();
         }
+        let end = state.prioritize(first, end);
         let small = self.e.size < 128 * PAGE;
         let adaptive = crate::range_plan::adaptive();
         let urgent_seconds = if adaptive { 10. } else { 5. };
@@ -479,6 +487,15 @@ impl Media {
             if urgent && !adaptive { 1 } else { state.workers.min(6) }
         };
         let end = if adaptive && urgent { plan.recovery_end(first, end) } else { end };
+        // A failed head may have lost its slot to speculative work.
+        if state.running_workers >= workers && !state.running.contains(&first) {
+            let pending = self.prefetch.pending.lock();
+            if !pending.contains_key(&first) {
+                if let Some((_, request, _)) = pending.range(first..).next_back().map(|(_,v)| v) {
+                    request.cancel_speculative();
+                }
+            }
+        }
         let length = plan.length;
         let batch_pages = if small || (!adaptive && !state.retry.is_empty()) {
             // Adaptive batches stop at each retry boundary below.
@@ -803,6 +820,18 @@ impl Next {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_gap_ignores_page_backoff_and_bounds_speculation() {
+        let mut state = State::default();
+        let now = Instant::now();
+        state.failed(PAGE, now);
+        state.failed(2 * PAGE, now);
+        assert_eq!(state.prioritize(PAGE, u64::MAX), PAGE + (64 << 20));
+        assert!(!state.retry.contains_key(&PAGE));
+        assert!(state.retry.contains_key(&(2 * PAGE)));
+        assert_eq!(state.prioritize(PAGE, PAGE * 3), PAGE * 3);
+    }
 
     #[test]
     fn near_skip_keeps_complete_lead_in_pages_without_crossing_marker() {
