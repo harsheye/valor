@@ -10745,12 +10745,12 @@ mod redesign_tests {
                     egui::Shape::Text(t) => Some(t.galley.text()),
                     _ => None,
                 }).collect();
-                for selected in ["Folder", "Anyone on this network", "Always"] {
+                for selected in ["Folder", "Network", "Always"] {
                     assert!(labels.contains(&selected), "{labels:?}");
                 }
                 assert!(labels.contains(&"Library"));
-                for option in ["Require password", "1 day"] {
-                    assert!(!labels.contains(&option), "Closed dropdown exposed {option}");
+                for option in ["Password", "1 day"] {
+                    assert!(labels.contains(&option), "Missing segment {option}");
                 }
             }
         }

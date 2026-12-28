@@ -136,22 +136,3 @@ pub(crate) fn select<T: Copy + PartialEq>(
         });
     picked
 }
-
-pub(crate) fn select_row<T: Copy + PartialEq>(ui:&mut Ui,title:&str,current:T,choices:&[(&str,T)],width:f32)->T {
-    let mut next = current;
-    ui.separator();
-    let mut button = |ui:&mut Ui| {
-        let (_,response) = ui.allocate_exact_size(vec2(width.min(ui.available_width()),34.),Sense::click());
-        if let Some(v) = select(ui,&response,current,choices) { next = v; }
-    };
-    if ui.available_width() < width + 144. {
-        ui.label(title);
-        button(ui);
-    } else {
-        ui.horizontal(|ui| {
-            ui.label(title);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),button);
-        });
-    }
-    next
-}

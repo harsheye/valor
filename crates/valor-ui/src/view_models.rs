@@ -2118,3 +2118,12 @@ mod tests {
         assert_eq!(cards[0].episode_count, 2);
     }
 }
+
+/// Shared by the scope picker and the server so the preview and access checks agree.
+pub fn share_category(item: &MediaItem) -> &'static str {
+    match classify_media_item(item) {
+        MediaCategory::Movie => "movies",
+        MediaCategory::Series => "shows",
+        MediaCategory::OtherMedia => "videos",
+    }
+}

@@ -82,7 +82,7 @@ fn header(ui: &mut Ui, state: &mut ShellState, t: &ShellTokens, action: &mut She
             match i {
                 0=>*action=ShellAction::OpenNetworkStreamDialog,
                 1=>{state.network_syncing_all=true; *action=ShellAction::SyncAllServers;}
-                _=>state.open_share_modal("folder",""),
+                _=>state.open_share_modal("movies", ""),
             }
         }
     }

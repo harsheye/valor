@@ -1,5 +1,5 @@
 use super::{MediaItem, ShellAction, ShellState, ShellTokens};
-use crate::ui_kit::dialog_surface;
+use crate::dialog_style as style;
 use crate::shell_state::ShareModalState;
 use egui::{
     vec2, Align, Align2, Button, Color32, FontId, Frame, Id, Layout, Modal, Rect, RichText,
@@ -49,71 +49,66 @@ fn candidates(state: &ShellState, items: &[MediaItem], files: bool) -> Vec<(Stri
 }
 
 const ROSE: Color32 = Color32::from_rgb(233, 120, 144);
-fn options<T: Copy + PartialEq>(ui: &mut Ui, title: &str, value: T, choices: &[(T, &str)]) -> T {
-    let labels: Vec<_> = choices.iter().map(|&(value,label)| (label,value)).collect();
-    crate::more::select_row(ui,title,value,&labels,218.)
-}
+const EDGE: Color32 = style::EDGE;
+const LIBRARY: [(&str, &str); 4] = [
+    ("movies", "Movies"),
+    ("shows", "Shows"),
+    ("videos", "Videos"),
+    ("all", "Entire library"),
+];
 
-const EDGE: Color32 = Color32::from_rgba_premultiplied(36,36,36,36);
-
-fn scopes(ui: &mut Ui, selected: &str) -> String {
-    let mut next = selected.to_owned();
-    let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::hover());
-    ui.painter()
-        .rect_filled(bar, 14, Color32::from_rgb(15, 12, 14));
-    let width = (bar.width() - 6.) / 3.;
-    for (i, (key, title, icon)) in [
-        ("all", "Library", "books"),
-        ("folder", "Folder", "folder"),
-        ("item", "File", "film-strip"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let r = Rect::from_min_size(bar.min + vec2(3. + width * i as f32, 3.), vec2(width, 38.));
-        let resp = ui.interact(r, ui.scope_id().with(("share_scope", key)), Sense::click());
-        let active = selected == key;
-        resp.widget_info(|| {
-            egui::WidgetInfo::selected(egui::Role::RadioButton, true, active, title)
-        });
-        if active || resp.hovered() || resp.has_focus() {
+fn segments<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str)]) -> T {
+    let mut next = current;
+    let w = ui.available_width();
+    let (bar, _) = ui.allocate_exact_size(vec2(w, 44.), Sense::hover());
+    ui.painter().rect_filled(bar, 13, style::FIELD);
+    let width = (w - 8.) / choices.len() as f32;
+    for (i, &(value, title)) in choices.iter().enumerate() {
+        let r = Rect::from_min_size(bar.min + vec2(4. + i as f32 * width, 4.), vec2(width, 36.));
+        let resp = ui.interact(r, ui.scope_id().with(("segment", title)), Sense::click());
+        let selected = value == current;
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, selected, title));
+        if selected || resp.hovered() || resp.has_focus() {
             ui.painter().rect(
                 r,
                 10,
-                crate::ui_kit::page_colors(ui.ctx()).1,
-                Stroke::new(1., ROSE),
+                style::SELECTED,
+                Stroke::new(1., style::PRIMARY),
                 egui::StrokeKind::Inside,
             );
         }
-        let ink = if active {
-            Color32::WHITE
-        } else {
-            Color32::from_gray(184)
-        };
-        let offset = if width >= 90. { 12. } else { 0. };
-        if offset > 0. {
-            crate::icons::paint_asset(
-                ui.painter(),
-                Rect::from_center_size(r.center() - vec2(25., 0.), vec2(16., 16.)),
-                icon,
-                ink,
-            );
-        }
         ui.painter().text(
-            r.center() + vec2(offset, 0.),
+            r.center(),
             Align2::CENTER_CENTER,
             title,
-            FontId::proportional(13.),
-            ink,
+            FontId::proportional(if width < 90. { 12. } else { 14. }),
+            if selected { Color32::WHITE } else { style::MUTED },
         );
-        if resp
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .clicked()
-        {
-            next = key.into();
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            next = value;
         }
     }
     next
+}
+
+fn library_choices(ui: &mut Ui, draft: &mut ShareModalState, items: &[MediaItem], state: &ShellState) {
+    let mut counts = [0usize; 4];
+    for item in items.iter().filter(|i| {
+        !i.is_missing && !i.file_path.contains("://") && !state.is_path_excluded(Path::new(&i.file_path))
+    }) {
+        let kind = crate::view_models::share_category(item);
+        if let Some(i) = LIBRARY.iter().position(|(key, _)| *key == kind) {
+            counts[i] += 1;
+        }
+        counts[3] += 1;
+    }
+    for ((key, title), count) in LIBRARY.into_iter().zip(counts) {
+        let detail = format!("{count} local {}", if count == 1 { "file" } else { "files" });
+        if style::choice(ui, title, Some(&detail), draft.scope_kind == key) {
+            draft.scope_kind = key.into();
+            draft.error_msg = None;
+        }
+    }
 }
 
 fn choose(
@@ -156,7 +151,7 @@ fn choose(
             });
         }
         Frame::new()
-            .fill(Color32::from_rgb(15,12,14))
+            .fill(style::FIELD)
             .stroke(Stroke::new(1., if focused { ROSE } else { tokens.divider }))
             .inner_margin(egui::Margin::symmetric(12, 5))
             .corner_radius(22)
@@ -458,38 +453,44 @@ fn choose(
 }
 
 fn settings(ui: &mut Ui, draft: &mut ShareModalState) {
-    let access = options(
+    ui.colored_label(style::MUTED, "Who can access");
+    let access = segments(
         ui,
-        "Who can access",
         draft.access.as_str(),
-        &[
-            ("open", "Anyone on this network"),
-            ("password", "Require password"),
-            ("private", "Direct requests only"),
-        ],
+        &[("open", "Network"), ("password", "Password"), ("private", "Direct")],
     );
     if draft.access != access {
         draft.access = access.to_owned();
         draft.error_msg = None;
     }
-    (draft.one_play_only, draft.duration_mins) = options(
+    if draft.access == "open" {
+        ui.small("Anyone on this network can play this media.");
+    }
+    ui.add_space(6.);
+    ui.colored_label(style::MUTED, "For how long");
+    let value = (draft.one_play_only, draft.duration_mins);
+    let first = segments(
         ui,
-        "For how long",
-        (draft.one_play_only, draft.duration_mins),
+        value,
         &[
             ((false, 0), "Always"),
-            ((true, 0), "One play"),
             ((false, 60), "1 hour"),
-            ((false, 360), "6 hours"),
             ((false, 1440), "1 day"),
+        ],
+    );
+    let next = segments(
+        ui,
+        first,
+        &[
+            ((true, 0), "One play"),
+            ((false, 360), "6 hours"),
             ((false, 10080), "7 days"),
         ],
     );
+    (draft.one_play_only, draft.duration_mins) = next;
     if draft.access == "password" {
         ui.columns(2, |cols| {
-            cols[0].add(
-                egui::TextEdit::singleline(&mut draft.username).hint_text("Username (optional)"),
-            );
+            cols[0].add(egui::TextEdit::singleline(&mut draft.username).hint_text("Username (optional)"));
             cols[1].add(
                 egui::TextEdit::singleline(&mut draft.password)
                     .password(true)
@@ -511,26 +512,24 @@ pub(super) fn show(
     let Some(mut draft) = state.share_modal.take() else {
         return;
     };
-    let palette = crate::music_eq::palette(
-        tokens,
-        state.settings.skin_id.eq_ignore_ascii_case("netflix"),
-    );
+    let palette = crate::music_eq::palette(tokens, state.settings.skin_id.eq_ignore_ascii_case("netflix"));
     let tokens = &palette;
     let mut close = false;
     let modal = Modal::new(Id::unique("share_rule_editor"))
-        .frame(Frame::new().fill(Color32::TRANSPARENT).stroke(Stroke::new(1., tokens.divider))
-            .inner_margin(22).corner_radius(20))
+        .frame(style::panel())
         .show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 72.).clamp(230., 568.));
+            ui.set_width((ctx.content_rect().width() - 72.).clamp(224., 446.));
 
-            let bg=ui.painter().add(egui::Shape::Noop);
+
             ui.visuals_mut().override_text_color=Some(Color32::WHITE);
             let mut scope = draft.scope_kind.clone();
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(vec2(ui.available_width()-52.,44.),Layout::top_down(Align::Min),|ui|{
-                    scope = scopes(ui,&draft.scope_kind);
+                    let active = if matches!(draft.scope_kind.as_str(),"folder"|"item") {draft.scope_kind.as_str()} else {"all"};
+                    let tab=segments(ui,active,&[("all","Library"),("folder","Folder"),("item","File")]);
+                    if tab!=active {scope=if tab=="all" {"movies"} else {tab}.to_owned();}
                 });
-                close=ui.add_sized([36.,36.],Button::new("×").fill(Color32::from_rgb(15,12,14)).corner_radius(18)).on_hover_text("Close").clicked();
+                close=ui.add_sized([36.,36.],Button::new("×").fill(style::FIELD).corner_radius(18)).on_hover_text("Close").clicked();
             });
             ui.add_space(12.);
             ScrollArea::vertical().id_salt("rule_form").auto_shrink([false,true]).max_height((ctx.content_rect().height()-224.).max(100.))
@@ -553,9 +552,11 @@ pub(super) fn show(
                         draft.query.clear();
                         draft.candidates = None;
                         draft.error_msg = None;
-                        draft.choosing = draft.scope_kind != "all";
+                        draft.choosing = matches!(draft.scope_kind.as_str(),"folder"|"item");
                     }
-                    if draft.scope_kind != "all" {
+                    if !matches!(draft.scope_kind.as_str(),"folder"|"item") {
+                        library_choices(ui,&mut draft,items,state);
+                    } else {
                         ui.add_space(5.);
                         choose(ui, &mut draft, state, items, action, tokens);
                     }
@@ -565,15 +566,16 @@ pub(super) fn show(
                 });
             ui.add_space(20.);
             ui.vertical_centered(|ui| {
-                let ready = !draft.choosing && (draft.scope_kind == "all" || !draft.target_path.is_empty());
+                let category=LIBRARY.iter().find(|(key,_)|*key==draft.scope_kind);
+                let ready = !draft.choosing && (category.is_some() || !draft.target_path.is_empty());
                 if ui.add_enabled(ready, Button::new(RichText::new("Create rule").size(16.).strong().color(Color32::WHITE))
-                    .fill(Color32::from_rgb(200,39,35)).min_size(vec2(ui.available_width().min(240.),48.)).corner_radius(24)).clicked() {
-                    if draft.scope_kind != "all" && state.is_path_excluded(Path::new(&draft.target_path)) {
+                    .fill(style::PRIMARY).min_size(vec2(ui.available_width().min(240.),48.)).corner_radius(24)).clicked() {
+                    if category.is_none() && state.is_path_excluded(Path::new(&draft.target_path)) {
                         draft.error_msg = Some("This location is excluded. Include it in your library first or choose another folder.".into());
                     } else if draft.access == "password" && draft.password.trim().is_empty() {
                         draft.error_msg = Some("Enter a password for protected sharing.".into());
                     } else {
-                        let label = if draft.scope_kind == "all" { "Entire Library".to_owned() } else {
+                        let label = if let Some((_,name))=category { (*name).to_owned() } else {
                             Path::new(&draft.target_path).file_name().and_then(|s| s.to_str())
                                 .unwrap_or(&draft.target_path).to_owned()
                         };
@@ -590,9 +592,9 @@ pub(super) fn show(
                 if draft.choosing && !draft.target_path.is_empty() && ui.button("Keep selection").clicked() {
                     draft.choosing = false;
                 }
-                close |= ui.add_sized([88.,34.],Button::new("Cancel").frame(false)).clicked();
+                close |= ui.add_sized([88.,34.],Button::new(RichText::new("Cancel").color(style::LINK)).frame(false)).clicked();
             });
-            ui.painter().set(bg,dialog_surface(ui.ctx(),ui.min_rect().expand(22.),20.));
+
         });
     if !close && !modal.should_close() {
         state.share_modal = Some(draft);

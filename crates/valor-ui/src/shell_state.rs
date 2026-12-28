@@ -1526,7 +1526,7 @@ impl ShellState {
             password: String::new(),
             duration_mins: 0,
             one_play_only: false,
-            choosing: scope_kind != "all" && target_path.is_empty(),
+            choosing: matches!(scope_kind, "folder" | "item") && target_path.is_empty(),
             query: String::new(),
             candidates: None,
             error_msg: None,

@@ -4,16 +4,46 @@ use std::sync::mpsc::Receiver;
 use valor_ui::ui_helpers::truncate_text_exact;
 
 use egui::{pos2, Pos2};
-use valor_ui::{
-    media_pages::paint_tile_media_icons,
-    motion::skeleton_rad,
-    shell_state::ShellState,
-};
-use stream_ui::RED;
-const LINK: Color32 = Color32::from_rgb(212, 216, 226);
-const MUTED: Color32 = Color32::from_rgb(179, 179, 179);
-const LINE: Color32 = Color32::from_gray(46);
+use valor_ui::dialog_style as style;
+use valor_ui::shell_state::ShellState;
+const LINK: Color32 = Color32::from_rgb(238, 123, 132);
+const RED: Color32 = LINK;
+const PRIMARY: Color32 = Color32::from_rgb(184, 59, 71);
+const INK: Color32 = Color32::from_rgb(241, 242, 244);
+const MUTED: Color32 = Color32::from_rgb(180, 183, 191);
+const LINE: Color32 = Color32::from_rgb(56, 59, 67);
 const ROW: f32 = 60.;
+const PLACEHOLDER: Color32 = LINE;
+
+fn focus_ring(ui: &Ui, resp: &egui::Response, radius: u8) {
+    if resp.has_focus() && ui.input(|i| !i.pointer.any_down()) {
+        ui.painter().rect_stroke(
+            resp.rect.expand(2.),
+            radius,
+            Stroke::new(2., INK),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+// Treat the virtualized list as one tab stop. Its children may disappear
+// during scrolling, so the keyboard cursor lives on the list itself.
+fn focus_cycle(ui: &Ui, controls: &[&str]) {
+    let ids: Vec<_> = controls.iter().map(|key| ui.scope_id().with(*key)).collect();
+    let (tab, back) = ui.input(|i| (i.key_pressed(egui::Key::Tab), i.modifiers.shift));
+    ui.memory_mut(|m| {
+        let current = ids.iter().position(|id| m.focused() == Some(*id));
+        if tab || current.is_none() {
+            let next = match current {
+                None => 0,
+                Some(i) if back => (i + ids.len() - 1) % ids.len(),
+                Some(i) => (i + 1) % ids.len(),
+            };
+            m.move_focus(egui::FocusDirection::None);
+            m.request_focus(ids[next]);
+        }
+    });
+}
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct TmdbMatchItem {
@@ -34,6 +64,9 @@ pub(super) struct SelectorUiState {
     pub results: Vec<TmdbMatchItem>,
     pub active_match: Option<TmdbMatchItem>,
     pub status: String,
+    chosen: Option<usize>,
+    order: Vec<usize>,
+    pub(super) total_bytes: Option<u64>,
     initialized: bool,
     auto_searched: bool,
     auto: bool,
@@ -63,10 +96,12 @@ fn close_button(ui: &mut Ui, close_rect: Rect, salt: &str, tooltip: &str) -> boo
         .on_hover_text(tooltip);
     ui.painter().circle_filled(
         close_rect.center(),
-        14.,
-        Color32::from_gray(if close_resp.hovered() { 68 } else { 42 }),
+        18.,
+        if close_resp.hovered() { LINE } else { style::FIELD },
     );
-    let xs = Stroke::new(1.6, Color32::WHITE);
+    close_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tooltip));
+    focus_ring(ui, &close_resp, 20);
+    let xs = Stroke::new(1.6, MUTED);
     ui.painter().line_segment(
         [
             close_rect.center() + vec2(-4.2, -4.2),
@@ -132,12 +167,16 @@ impl SelectorUiState {
             // Don't make the episode poster wait for unrelated movie results.
             if auto {
                 posters.sort_by_key(|(kind, id, _)| {
-                    !results.iter().any(|hit| hit.id == *id && hit.media_type == *kind
-                        && hit.title.eq_ignore_ascii_case(&query))
+                    !results.iter().any(|hit| {
+                        hit.id == *id && hit.media_type == *kind && hit.title.eq_ignore_ascii_case(&query)
+                    })
                 });
             }
-            tracing::debug!(elapsed_ms = started.elapsed().as_millis() as u64,
-                count = results.len(), "Selector metadata ready");
+            tracing::debug!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                count = results.len(),
+                "Selector metadata ready"
+            );
             // Results remain selectable even if the image CDN is slow.
             if tx.send(Some(results)).is_err() {
                 return;
@@ -182,12 +221,7 @@ impl SelectorUiState {
             .collect();
         let mut by_key = HashMap::new();
         for (fp, pos) in positions {
-            if let Some(key) = state
-                .library_cache
-                .source_key_by_fp
-                .get(fp)
-                .filter(|k| !k.is_empty())
-            {
+            if let Some(key) = state.library_cache.source_key_by_fp.get(fp).filter(|k| !k.is_empty()) {
                 let prev = by_key.entry(key).or_insert(pos);
                 if pos.updated_at > prev.updated_at {
                     *prev = pos;
@@ -196,16 +230,8 @@ impl SelectorUiState {
         }
         for item in items {
             let fp = &item.fingerprint;
-            if let Some(pos) = state
-                .library_cache
-                .source_key_by_fp
-                .get(fp)
-                .and_then(|k| by_key.get(k))
-            {
-                if positions
-                    .get(fp)
-                    .is_none_or(|old| old.updated_at < pos.updated_at)
-                {
+            if let Some(pos) = state.library_cache.source_key_by_fp.get(fp).and_then(|k| by_key.get(k)) {
+                if positions.get(fp).is_none_or(|old| old.updated_at < pos.updated_at) {
                     self.history.insert(fp.clone(), (*pos).clone());
                 }
             }
@@ -224,10 +250,9 @@ impl SelectorUiState {
                 .tmdb_library_details
                 .get(fp)
                 .filter(|d| id.is_none_or(|i| i == d.tmdb_id));
-            let show = series.and_then(|s| state.tmdb_info_for(s)).filter(|d| {
-                id.or_else(|| details.map(|v| v.tmdb_id))
-                    .is_none_or(|i| i == d.tmdb_id)
-            });
+            let show = series
+                .and_then(|s| state.tmdb_info_for(s))
+                .filter(|d| id.or_else(|| details.map(|v| v.tmdb_id)).is_none_or(|i| i == d.tmdb_id));
             let info = details.or(show);
             let season = ov
                 .and_then(|o| o.season_number)
@@ -266,10 +291,7 @@ impl SelectorUiState {
                 .unwrap_or(&parsed.title);
             let tv = ov
                 .map(|o| o.series_title.is_some() || o.episode_number.is_some())
-                .or_else(|| {
-                    info.filter(|d| !d.media_type.is_empty())
-                        .map(|d| d.media_type == "tv")
-                })
+                .or_else(|| info.filter(|d| !d.media_type.is_empty()).map(|d| d.media_type == "tv"))
                 .unwrap_or(series.is_some() || episode.is_some());
             self.active_match = Some(TmdbMatchItem {
                 id,
@@ -434,6 +456,8 @@ fn link(ui: &mut Ui, at: Pos2, label: &str, width: f32) -> bool {
     let resp = ui
         .interact(rect.expand(3.), ui.scope_id().with(label), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    focus_ring(ui, &resp, 4);
     if resp.hovered() {
         ui.painter().line_segment(
             [pos2(rect.left(), rect.bottom()), pos2(rect.right(), rect.bottom())],
@@ -447,8 +471,7 @@ fn synopsis(ui: &Ui, rect: Rect, value: &str) {
     if value.is_empty() || rect.height() < 16. {
         return;
     }
-    let mut job =
-        egui::text::LayoutJob::simple(value.to_owned(), FontId::proportional(12.5), MUTED, rect.width());
+    let mut job = egui::text::LayoutJob::simple(value.to_owned(), FontId::proportional(12.5), MUTED, rect.width());
     job.wrap.max_rows = (rect.height() / 16.) as usize;
     let g = ui.painter().layout_job(job);
     ui.painter_at(rect).galley(rect.min, g, MUTED);
@@ -460,51 +483,41 @@ struct Preview {
     details: Rect,
     section: Rect,
     list: Rect,
+    play: Rect,
     body: Rect,
     compact: bool,
 }
 impl Preview {
-    fn new(ui: &mut Ui, zip: bool, rows: usize) -> Self {
-        let width = stream_ui::width(ui.ctx(), if zip { 640. } else { 540. });
+    fn new(ui: &mut Ui, zip: bool) -> Self {
+        let width = stream_ui::width(ui.ctx(), 446.);
         ui.set_width(width);
-        ui.spacing_mut().item_spacing.y = 12.;
-        let compact = width < 455.;
-        let h = (ui.ctx().content_rect().height() - 158.).clamp(
-            196.,
-            if zip {
-                250. + ROW * rows.clamp(2, 4) as f32
-            } else if compact {
-                232.
-            } else {
-                304.
-            },
-        );
-        let (header, _) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
-        let (body, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
-        let divider = header.left_bottom() + vec2(0., 5.);
-        ui.painter().line_segment([divider, divider + vec2(width, 0.)], Stroke::new(1., LINE));
-        let max_poster = if zip {
-            (h - 158.).clamp(108., 204.)
+        let compact = width < 380.;
+        let height = ui.ctx().content_rect().height();
+        let short = zip && height < 540.;
+        let gap = if short { 8. } else { 24. };
+        ui.spacing_mut().item_spacing.y = gap;
+        let ph = if short { 76. } else { 99. };
+        // Reserve the same five-row viewport before and after inspection.
+        let max_h = (height - 66. - 12. - 36. - gap * 2. - 24.).max(ph + 30. + ROW + 52.);
+        let h = if zip {
+            (ph + 42. + ROW * 5. + 20. + 52.).min(max_h)
         } else {
-            (h - 76.).min(228.)
+            ph + 28. + 52.
         };
-        let ph = max_poster.min(if compact { 156. } else { 228. });
-        let poster = Rect::from_min_size(body.min, vec2(ph * 2. / 3., ph));
+        let (header, _) = ui.allocate_exact_size(vec2(width, 36.), Sense::hover());
+        let (body, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
+        let play = Rect::from_min_size(body.left_bottom() - vec2(0., 52.), vec2(width, 52.));
+        let art_width = (width * 0.395).min(176.).min(ph * 16. / 9.);
+        let art_h = art_width * 9. / 16.;
+        let poster = Rect::from_min_size(body.min + vec2(0., (ph - art_h) / 2.), vec2(art_width, art_h));
         let details = Rect::from_min_max(
-            poster.right_top() + vec2(if compact { 14. } else { 24. }, 0.),
-            pos2(body.right(), poster.bottom()),
+            body.min + vec2(art_width + if compact { 12. } else { 20. }, 0.),
+            pos2(body.right(), body.top() + ph),
         );
-        let section = Rect::from_min_size(body.min + vec2(0., ph + 10.), vec2(width, 32.));
+        let section = Rect::from_min_size(body.min + vec2(0., ph), vec2(width, if short { 26. } else { 42. }));
         let list = Rect::from_min_max(
-            pos2(
-                body.left(),
-                if zip {
-                    section.bottom()
-                } else {
-                    poster.bottom() + 18.
-                },
-            ),
-            body.max,
+            section.left_bottom(),
+            play.right_top() - vec2(0., if short { 6. } else { 20. }),
         );
         Self {
             header,
@@ -513,22 +526,100 @@ impl Preview {
             details,
             section,
             list,
+            play,
             compact,
         }
     }
     fn close(&self) -> Rect {
-        Rect::from_center_size(self.header.right_center() - vec2(15., 0.), vec2(30., 30.))
+        Rect::from_center_size(self.header.right_center() - vec2(18., 0.), vec2(36., 36.))
     }
 }
-fn footer(ui: &mut Ui, remember: Option<&mut bool>, reduced: bool) {
-    ui.separator();
-    if let Some(remember) = remember {
-        ui.visuals_mut().selection.bg_fill = stream_ui::RED;
-        ui.checkbox(remember, "Remember links on this device");
-    } else {
-        let (r, _) = ui.allocate_exact_size(vec2(190., 16.), Sense::hover());
-        skeleton_rad(ui, r, 2.0, reduced);
+fn skeleton_rad(ui: &Ui, r: Rect, radius: f32, reduced: bool) {
+    if !r.is_positive() {
+        return;
     }
+    if reduced {
+        ui.painter().rect_filled(r, radius as u8, PLACEHOLDER);
+        return;
+    }
+    // One clamped, rounded highlight strip travels across the whole card.
+    let id = egui::Id::unique("preview_shimmer");
+    let texture = ui.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let pixels = (0..=64)
+            .map(|i| {
+                let k = (1. - ((i as f32 - 32.) / 32.).abs()) * 0.10;
+                PLACEHOLDER.lerp_to_gamma(INK, k)
+            })
+            .collect();
+        let tex = ui.ctx().load_texture(
+            "preview sheen",
+            egui::ColorImage::new([65, 1], pixels),
+            egui::TextureOptions::LINEAR,
+        );
+        ui.data_mut(|d| d.insert_temp(id, tex.clone()));
+        tex
+    });
+    let phase = ui.input(|i| (i.time / 1.4).fract() as f32);
+    let x = ui.min_rect().left() - 180. + phase * (ui.min_rect().width() + 180.);
+    let uv = Rect::from_min_max(pos2((r.left() - x) / 180., 0.), pos2((r.right() - x) / 180., 1.));
+    ui.painter()
+        .add(egui::epaint::RectShape::filled(r, radius as u8, Color32::WHITE).with_texture(texture.id(), uv));
+    ui.ctx().request_repaint();
+}
+
+fn footer(ui: &mut Ui, remember: Option<&mut bool>, reduced: bool) {
+    let remember_id = ui.scope_id().with("remember");
+    ui.vertical_centered(|ui| {
+        if let Some(remember) = remember {
+            let label = "Remember links on this device";
+            let font = FontId::proportional(if ui.available_width() < 244. { 12. } else { 14. });
+            let g = ui
+                .painter()
+                .layout(label.to_owned(), font, MUTED, (ui.available_width() - 26.).max(1.));
+            let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 26., 24.), Sense::hover());
+            let response = ui.interact(r, remember_id, Sense::click());
+            focus_ring(ui, &response, 5);
+            if response.clicked() {
+                *remember = !*remember;
+            }
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, *remember, label));
+            let check = Rect::from_center_size(r.left_center() + vec2(9., 0.), vec2(18., 18.));
+            ui.painter().rect(
+                check,
+                5,
+                if *remember { PRIMARY } else { style::FIELD },
+                Stroke::new(
+                    1.,
+                    if response.hovered() || response.has_focus() {
+                        LINK
+                    } else {
+                        LINE
+                    },
+                ),
+                egui::StrokeKind::Inside,
+            );
+            if *remember {
+                valor_ui::icons::paint_asset(ui.painter(), check.shrink(2.), "check", Color32::WHITE);
+            }
+            ui.painter()
+                .galley(r.left_center() + vec2(26., -g.size().y / 2.), g, MUTED);
+            response.on_hover_cursor(egui::CursorIcon::PointingHand);
+        } else {
+            let (r, _) = ui.allocate_exact_size(vec2(218., 24.), Sense::hover());
+            skeleton_rad(
+                ui,
+                Rect::from_min_size(r.min + vec2(0., 3.), vec2(18., 18.)),
+                5.,
+                reduced,
+            );
+            skeleton_rad(
+                ui,
+                Rect::from_min_size(r.min + vec2(28., 5.), vec2(190., 14.)),
+                7.,
+                reduced,
+            );
+        }
+    });
 }
 /// Filename metadata is provisional. Only the verified ZIP directory can
 /// supply playable entries, fingerprints and saved matches.
@@ -549,20 +640,28 @@ impl ZipPreview {
         path.set_query(None);
         path.set_fragment(None);
         let leaf = path.path_segments()?.next_back()?;
-        if !leaf.to_ascii_lowercase().ends_with(".zip") { return None; }
-        let name = valor_player::display_name_from_url(path.as_str());
-        let (media, extension) = name.rsplit_once('.')?;
-        if !extension.eq_ignore_ascii_case("zip") { return None; }
-        let info = identify(media);
-        if info.episode.is_none() || info.title.trim().is_empty()
-            || valor_player::is_generic_or_opaque_remote_title(&info.title) {
+        if !leaf.to_ascii_lowercase().ends_with(".zip") {
             return None;
         }
-        Some(Self { info, lookup: SelectorUiState::default() })
+        let name = valor_player::display_name_from_url(path.as_str());
+        let (media, extension) = name.rsplit_once('.')?;
+        if !extension.eq_ignore_ascii_case("zip") {
+            return None;
+        }
+        let info = identify(media);
+        if info.episode.is_none()
+            || info.title.trim().is_empty()
+            || valor_player::is_generic_or_opaque_remote_title(&info.title)
+        {
+            return None;
+        }
+        Some(Self {
+            info,
+            lookup: SelectorUiState::default(),
+        })
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, reduced: bool, token: &str,
-        textures: &mut valor_ui::LruTextureCache) -> bool {
+    pub(super) fn show(&mut self, ui: &mut Ui, reduced: bool, token: &str) -> bool {
         let lookup = &mut self.lookup;
         if !lookup.auto_searched && !token.trim().is_empty() {
             lookup.auto_searched = true;
@@ -573,15 +672,18 @@ impl ZipPreview {
         }
         lookup.poll(true, self.info.year);
         lookup.poll_artwork();
-        loading_layout(ui, false, reduced, Some((self, textures)))
+        show_loading(ui, false, reduced)
     }
 
     pub(super) fn reconcile(self, items: &[SelectorItem], target: &mut SelectorUiState) {
         let Some(first) = items.first() else { return };
         let actual = identify(&first.raw_name);
-        if target.active_match.is_some() || !self.lookup.auto_searched
+        if target.active_match.is_some()
+            || !self.lookup.auto_searched
             || !actual.title.eq_ignore_ascii_case(&self.info.title)
-            || actual.episode.is_none() || actual.year != self.info.year {
+            || actual.episode.is_none()
+            || actual.year != self.info.year
+        {
             return;
         }
         // Retain the prepared episode map and watch history. Reuse both
@@ -601,95 +703,50 @@ impl ZipPreview {
 }
 
 pub(in crate::shell_app) fn show_loading(ui: &mut Ui, direct: bool, reduced: bool) -> bool {
-    loading_layout(ui, direct, reduced, None)
-}
-
-fn loading_layout(ui: &mut Ui, direct: bool, reduced: bool,
-    preview: Option<(&ZipPreview, &mut valor_ui::LruTextureCache)>) -> bool {
-    let layout = Preview::new(ui, !direct, 4);
+    let layout = Preview::new(ui, !direct);
+    focus_cycle(ui, &["close_preview"]);
     let block = |r, rad| skeleton_rad(ui, r, rad, reduced);
-    if let Some((preview, textures)) = preview {
-        let info = &preview.info;
-        let matched = preview.lookup.active_match.as_ref();
-        text(ui, layout.header.left_center(), "CHECKING ZIP", 14., MUTED, layout.header.width() - 40.);
-        poster(ui, layout.poster, matched, None, textures, preview.lookup.pending.is_some(), reduced);
-        let d = layout.details;
-        text(ui, d.min + vec2(0., 14.), &info.title, if layout.compact { 17. } else { 22. }, Color32::WHITE, d.width());
-        let mut episode = format!("S{:02}E{:02}", info.season.unwrap_or(1), info.episode.unwrap_or_default());
-        if let Some(res) = &info.resolution {
-            episode.push_str(&format!("  ·  {res}"));
-        }
-        text(ui, d.min + vec2(0., 40.), &episode, 13., MUTED, d.width());
-        if let Some(m) = matched {
-            text(ui, d.min + vec2(0., 62.), &facts(m), 14., RED, d.width());
-            synopsis(ui, Rect::from_min_max(d.min + vec2(0., 80.), d.max), &m.overview);
-        } else if preview.lookup.pending.is_some() {
-            block(Rect::from_min_size(d.min + vec2(0., 58.), vec2(d.width() * 0.5, 12.)), 2.);
-        }
-    } else {
+    {
         block(
-            Rect::from_min_size(layout.header.min + vec2(0., 6.), vec2(134., 16.)),
-            2.0,
+            Rect::from_min_size(layout.header.left_center() - vec2(0., 7.), vec2(96., 14.)),
+            7.,
         );
-        block(layout.poster, 4.0);
-        for (i, factor) in [0.78, 0.42, 0.62].iter().enumerate() {
-            let at = layout.details.min + vec2(0., 8. + i as f32 * 24.);
+        block(layout.poster, 14.);
+        for (i, fraction) in [0.58, 0.96, 0.42].iter().enumerate() {
+            let y = [0.12, 0.46, 0.74][i] * layout.details.height();
             block(
                 Rect::from_min_size(
-                    at,
-                    vec2(layout.details.width() * factor, if i == 0 { 22. } else { 12. }),
+                    layout.details.min + vec2(0., y),
+                    vec2(layout.details.width() * fraction, if i == 0 { 22. } else { 14. }),
                 ),
-                2.0,
+                7.,
             );
         }
-        let pill_y = layout.details.min.y + 84.;
-        if pill_y + 14. <= layout.details.bottom() {
-            let mut px = layout.details.min.x;
-            for pw in [42., 48., 44.] {
-                if px + pw <= layout.details.right() {
-                    block(Rect::from_min_size(pos2(px, pill_y), vec2(pw, 14.)), 2.0);
-                    px += pw + 8.;
-                }
+    }
+    if !direct {
+        let mut row = layout.list.min;
+        while row.y + ROW <= layout.list.bottom() {
+            for (y, f) in [(10., 0.42), (30., 0.62)] {
+                block(
+                    Rect::from_min_size(row + vec2(14., y), vec2(layout.list.width() * f, 12.)),
+                    6.,
+                );
             }
+            block(
+                Rect::from_min_size(row + vec2(layout.list.width() - 32., 17.), vec2(18., 18.)),
+                6.,
+            );
+            row.y += ROW;
         }
     }
-    if direct {
-        block(
-            Rect::from_min_size(
-                layout.list.min,
-                vec2(layout.list.width(), layout.list.height().min(50.)),
-            ),
-            4.0,
-        );
-    } else {
-        block(
-            Rect::from_min_size(layout.section.min + vec2(0., 8.), vec2(112., 14.)),
-            2.0,
-        );
-        let mut row = Rect::from_min_size(
-            layout.list.min + vec2(0., 6.),
-            vec2(layout.list.width(), ROW - 12.),
-        );
-        while row.bottom() <= layout.list.bottom() {
-            let mut left = row.left();
-            if row.width() >= 430. {
-                block(Rect::from_min_size(row.min, vec2(84., 48.)), 4.);
-                left += 96.;
-            }
-            let width = row.right() - left;
-            for (y, fraction) in [(8., 0.58), (28., 0.38)] {
-                block(Rect::from_min_size(pos2(left, row.top() + y), vec2(width * fraction, 11.)), 2.);
-            }
-            block(Rect::from_center_size(row.right_center() - vec2(28., 0.), vec2(50., 12.)), 2.);
-            row = row.translate(vec2(0., ROW));
-        }
-    }
+    block(layout.play, 26.);
     footer(ui, None, reduced);
-    close_button(ui, layout.close(), "zip_skel_close", "Cancel (Esc)")
+    close_button(ui, layout.close(), "close_preview", "Cancel (Esc)")
         || ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
+
 fn poster(
     ui: &Ui,
     rect: Rect,
@@ -702,13 +759,18 @@ fn poster(
     let path = m.and_then(|m| m.poster_path.as_ref());
     let (texture, pending) = valor_ui::media_pages::tile_art(ui, textures, path, fingerprint);
     if let Some(tex) = texture {
-        valor_ui::design_tokens::paint_cover_image(ui, &tex, rect, CornerRadius::same(4));
+        valor_ui::design_tokens::paint_cover_image(
+            ui,
+            &tex,
+            rect,
+            CornerRadius::same(if rect.width() > 90. { 14 } else { 6 }),
+        );
     } else if loading || pending {
-        skeleton_rad(ui, rect, 4.0, reduced);
+        skeleton_rad(ui, rect, 14.0, reduced);
     } else {
-        ui.painter().rect_filled(rect, 4, Color32::from_rgb(0x18, 0x18, 0x1C));
+        ui.painter().rect_filled(rect, 14, style::FIELD);
         ui.painter()
-            .rect_stroke(rect, 4, Stroke::new(1., LINE), egui::StrokeKind::Inside);
+            .rect_stroke(rect, 14, Stroke::new(1., LINE), egui::StrokeKind::Inside);
         triangle(ui, rect.center(), 9., MUTED);
     }
 }
@@ -795,8 +857,7 @@ fn match_search(
         if wait <= 0. {
             trigger = true
         } else {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_secs_f64(wait));
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
         }
     }
     if trigger && !q.is_empty() {
@@ -808,9 +869,7 @@ fn match_search(
     } else if !sel.status.is_empty() {
         ui.colored_label(RED, &sel.status);
     } else if sel.results.is_empty() {
-        ui.label(
-            egui::RichText::new("Search by title or numeric TMDB ID, then select a result.").color(MUTED),
-        );
+        ui.label(egui::RichText::new("Search by title or numeric TMDB ID, then select a result.").color(MUTED));
     } else {
         egui::ScrollArea::vertical()
             .id_salt(("match_hits", &sel.requested))
@@ -835,6 +894,10 @@ fn match_search(
                             if resp.hovered() { 0x28 } else { 0x1E },
                         ),
                     );
+                    focus_ring(ui, &resp, 5);
+                    if resp.gained_focus() {
+                        resp.scroll_to_me(None);
+                    }
                     if active {
                         p.rect_stroke(r, 4, Stroke::new(1., RED), egui::StrokeKind::Inside);
                     }
@@ -874,7 +937,7 @@ fn match_search(
 
 fn state_label(pos: Option<&PlaybackPosition>) -> (String, Color32) {
     match pos {
-        Some(p) if p.completed => ("✓ Played".into(), Color32::from_rgb(123, 214, 172)),
+        Some(p) if p.completed => ("✓ Watched".into(), Color32::from_rgb(123, 214, 172)),
         Some(p) if p.position_secs > 0. => {
             let t = p.position_secs as u64;
             let time = if t >= 3600 {
@@ -891,78 +954,163 @@ fn progress(ui: &Ui, r: Rect, pos: Option<&PlaybackPosition>) {
     if let Some(p) = pos.filter(|p| !p.completed && p.position_secs > 0. && p.duration_secs > 0.) {
         ui.painter().rect_filled(r, 2, Color32::from_gray(65));
         let frac = (p.position_secs / p.duration_secs).clamp(0., 1.) as f32;
-        ui.painter().rect_filled(
-            Rect::from_min_size(r.min, vec2(r.width() * frac, r.height())),
-            2,
-            RED,
-        );
+        ui.painter()
+            .rect_filled(Rect::from_min_size(r.min, vec2(r.width() * frac, r.height())), 2, RED);
     }
 }
-#[allow(clippy::too_many_arguments)]
+// Index into the original archive throughout. A visual sort must never
+// change the entry handed to the player or its history fingerprint.
+fn order_entries(items: &[SelectorItem], sel: &mut SelectorUiState) {
+    if sel.order.len() == items.len() {
+        return;
+    }
+    if !sel.initialized {
+        for item in items {
+            let parsed = identify(&item.raw_name);
+            if let Some(n) = parsed.episode {
+                sel.numbers
+                    .entry(item.fingerprint.clone())
+                    .or_insert((parsed.season.unwrap_or(1), n));
+            }
+        }
+    }
+    sel.order = (0..items.len()).collect();
+    sel.order.sort_by(|&a, &b| {
+        let (a, b) = (&items[a], &items[b]);
+        let key = |item: &SelectorItem| {
+            sel.numbers
+                .get(&item.fingerprint)
+                .copied()
+                .unwrap_or((u32::MAX, u32::MAX))
+        };
+        key(a)
+            .cmp(&key(b))
+            .then_with(|| valor_core::path_utils::natural_cmp(&a.raw_name, &b.raw_name))
+    });
+}
+fn next_entry(
+    items: &[SelectorItem],
+    sel: &SelectorUiState,
+    positions: &HashMap<String, PlaybackPosition>,
+) -> Option<usize> {
+    let playable = sel.order.iter().copied().filter(|&i| items[i].supported);
+    let pos = |i: usize| sel.position(positions, &items[i].fingerprint);
+    sel.chosen
+        .filter(|&i| items.get(i).is_some_and(|e| e.supported))
+        .or_else(|| {
+            playable
+                .clone()
+                .filter_map(|i| {
+                    pos(i)
+                        .filter(|p| !p.completed && p.position_secs > 0.)
+                        .map(|p| (p.updated_at, i))
+                })
+                .max_by_key(|&(time, _)| time)
+                .map(|(_, i)| i)
+        })
+        .or_else(|| playable.clone().find(|&i| !pos(i).is_some_and(|p| p.completed)))
+        .or_else(|| playable.into_iter().next())
+}
+
+fn play_button(ui: &Ui, r: Rect, label: &str) -> bool {
+    let resp = ui
+        .interact(r, ui.scope_id().with("play"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    let p = ui.painter();
+    p.rect_filled(
+        r,
+        26,
+        if resp.hovered() {
+            Color32::from_rgb(202, 65, 79)
+        } else {
+            PRIMARY
+        },
+    );
+    focus_ring(ui, &resp, 28);
+    let g = p.layout_no_wrap(
+        label.into(),
+        FontId::proportional(if r.width() < 300. { 14. } else { 16. }),
+        INK,
+    );
+    let at = r.center() - g.size() * 0.5 + vec2(10., 0.);
+    triangle(ui, pos2(at.x - 12., r.center().y), 6.5, INK);
+    p.galley(at, g, INK);
+    resp.clicked()
+}
+
 fn episode_row(
     ui: &Ui,
-    textures: &mut valor_ui::LruTextureCache,
-    reduced: bool,
     r: Rect,
-    e: &SelectorItem,
+    number: Option<u32>,
     label: &str,
     detail: &str,
     pos: Option<&PlaybackPosition>,
+    supported: bool,
+    selected: bool,
     hover: bool,
 ) {
-    let compact = r.width() < 430.;
-    let icon = r.right_center() - vec2(if compact { 14. } else { 65. }, 0.);
-    let sx = icon.x - if compact { 112. } else { 146. };
-
-    if hover && e.supported {
-        ui.painter()
-            .rect_filled(r.shrink(1.), 4, Color32::from_rgb(0x22, 0x22, 0x26));
+    let p = ui.painter();
+    if selected || hover {
+        p.rect(
+            r.shrink(2.),
+            12,
+            if selected { style::SELECTED } else { LINE },
+            if selected {
+                Stroke::new(1., PRIMARY)
+            } else {
+                Stroke::NONE
+            },
+            egui::StrokeKind::Inside,
+        );
     }
-    ui.painter()
-        .line_segment([r.left_bottom(), r.right_bottom()], Stroke::new(1., LINE));
-    let mut left = r.left_center() + vec2(5., 0.);
-    if !compact {
-        let thumb = Rect::from_min_size(r.min + vec2(4., 6.), vec2(84., 48.));
-        let (frame, pending) = valor_ui::media_pages::tile_art(ui, textures, None, [e.fingerprint.as_str()]);
-        if let Some(tex) = frame {
-            valor_ui::design_tokens::paint_cover_image(ui, &tex, thumb, CornerRadius::same(4));
-            left.x += 96.;
-        } else if pending {
-            skeleton_rad(ui, thumb, 4., reduced);
-            left.x += 96.;
-        }
+    let mut left = r.left_center() + vec2(14., 0.);
+    if let Some(n) = number {
+        let index = text(ui, left, &n.to_string(), 14., MUTED, 42.);
+        left.x += (index.width() + 12.).max(34.);
     }
-    let w = sx - left.x - 7.;
+    let icon = r.right_center() - vec2(23., 0.);
+    let (status, tint) = if !supported {
+        ("Unsupported".into(), MUTED)
+    } else if selected && !pos.is_some_and(|v| v.completed || v.position_secs > 0.) {
+        ("Up next".into(), LINK)
+    } else {
+        state_label(pos)
+    };
+    let status_width = p
+        .layout_no_wrap(status.clone(), FontId::proportional(12.), tint)
+        .size()
+        .x;
+    let w = icon.x - left.x - 23.;
     text(
         ui,
-        left - vec2(0., 9.),
+        left - vec2(0., 10.),
         label,
-        if compact { 13. } else { 15. },
-        Color32::WHITE,
+        15.,
+        if supported { INK } else { MUTED },
         w,
     );
-    text(ui, left + vec2(0., 11.), detail, 12., MUTED, w);
-    let (status, tint) = if e.supported {
-        state_label(pos)
-    } else {
-        ("Unsupported".into(), MUTED)
-    };
+    let detail_rect = text(
+        ui,
+        left + vec2(0., 10.),
+        detail,
+        12.,
+        MUTED,
+        (w - status_width - 16.).max(1.),
+    );
     text(
         ui,
-        pos2(sx, r.center().y),
+        detail_rect.right_center() + vec2(10., 0.),
         &status,
-        if compact { 11.5 } else { 13. },
+        12.,
         tint,
-        icon.x - sx - 10.,
+        status_width + 4.,
     );
-    if e.supported {
-        triangle(ui, icon, 6., RED);
-        if !compact {
-            text(ui, icon + vec2(13., 0.), "Play", 14., RED, 48.);
-        }
+    if supported {
+        triangle(ui, icon, 6., if selected || hover { LINK } else { MUTED });
         progress(
             ui,
-            Rect::from_min_size(pos2(sx, r.bottom() - 9.), vec2(r.right() - sx - 8., 3.)),
+            Rect::from_min_size(pos2(left.x, r.bottom() - 7.), vec2(w.min(210.), 3.)),
             pos,
         );
     }
@@ -997,6 +1145,9 @@ pub(super) fn show_with_tmdb(
     } else {
         base.as_str()
     };
+    if is_zip {
+        order_entries(items, sel);
+    }
     let episodic = info.episode.is_some() || !sel.numbers.is_empty();
     sel.poll(episodic, info.year);
     sel.poll_artwork();
@@ -1026,7 +1177,7 @@ pub(super) fn show_with_tmdb(
             }
         }
     }
-    let layout = Preview::new(ui, is_zip, items.len());
+    let layout = Preview::new(ui, is_zip || sel.show_search);
     let h = layout.header;
     let close = layout.close();
     if sel.show_search {
@@ -1063,55 +1214,62 @@ pub(super) fn show_with_tmdb(
             base
         });
     let count = items.len();
-    let kind = match (is_zip, tv) {
-        (true, true) => "SERIES ZIP",
-        (true, false) => "ZIP",
-        (false, true) => "EPISODE",
-        _ => "MOVIE",
-    };
+    let match_label = if m.is_some() { "Change match" } else { "Find match" };
+    let mut controls = vec!["close_preview", match_label];
+    if is_zip {
+        controls.push("+ Add part");
+    }
+    if items.iter().any(|e| e.supported) {
+        if is_zip {
+            controls.push("episodes");
+        }
+        controls.push("play");
+    }
+    controls.push("remember");
+    focus_cycle(ui, &controls);
     text(
         ui,
         h.left_center(),
-        "READY TO PLAY",
-        if layout.compact { 14. } else { 17. },
-        Color32::WHITE,
+        if is_zip {
+            "Ready to play · ZIP"
+        } else {
+            "Ready to play"
+        },
+        15.,
+        MUTED,
         h.width() - 40.,
     );
-    if !layout.compact {
-        let badge = if is_zip {
-            format!("{kind}   ·   {count} {}", if tv { "EPISODES" } else { "FILES" })
-        } else {
-            kind.into()
-        };
-        ui.painter().text(
-            close.left_center() - vec2(18., 0.),
-            Align2::RIGHT_CENTER,
-            badge,
-            FontId::proportional(13.),
-            MUTED,
-        );
-    }
     action.close = close_button(ui, close, "close_preview", "Close (Esc)");
     let loading = sel.pending.is_some() || action.search_tmdb.is_some();
-    poster(ui, layout.poster, m, Some(&first.fingerprint), textures, loading, reduced);
+    poster(
+        ui,
+        layout.poster,
+        m,
+        Some(&first.fingerprint),
+        textures,
+        loading,
+        reduced,
+    );
     let d = layout.details;
-    let tight = d.height() < 155.;
-    let step = if tight { 19. } else { 24. };
-    let top = d.min + vec2(0., if tight { 10. } else { 14. });
-    let line = |n: f32, s: &str, size, color| text(ui, top + vec2(0., step * n), s, size, color, d.width());
+    let tight = layout.compact;
+    let line = |y: f32, s: &str, size, color| text(ui, d.min + vec2(0., y), s, size, color, d.width());
     let title_rect = line(
-        0.,
+        if tv { d.height() * 0.23 } else { 12. },
         title,
-        if layout.compact || tight { 17. } else { 22. },
-        Color32::WHITE,
+        if tight { 18. } else { 24. },
+        INK,
     );
     ui.interact(title_rect, ui.scope_id().with("title"), Sense::hover())
         .on_hover_text(title);
-    let mut year = m.map(facts).unwrap_or_default();
-    if year.is_empty() {
-        year = info.year.map(|y| y.to_string()).unwrap_or_else(|| if is_zip && m.is_none() { "Unmatched".into() } else { kind.into() });
-    }
-    line(1.1, &year, 14., RED);
+    let year = m
+        .map(facts)
+        .filter(|s| !s.is_empty())
+        .or_else(|| info.year.map(|year| year.to_string()));
+    let size = first
+        .detail
+        .split(" · ")
+        .find(|s| s.ends_with(" GB") || s.ends_with(" MB") || s.ends_with(" KB"))
+        .unwrap_or_default();
     let quality = [info.source.as_deref(), info.resolution.as_deref()]
         .into_iter()
         .flatten()
@@ -1124,67 +1282,79 @@ pub(super) fn show_with_tmdb(
             (false, 1) => "file",
             _ => "files",
         };
-        format!(
-            "{count} {noun}  ·  ZIP{}",
-            if parts > 1 {
-                format!("  ·  {parts} parts")
-            } else {
-                String::new()
+        let season = sel
+            .numbers
+            .values()
+            .next()
+            .map(|v| v.0)
+            .or(info.season)
+            .filter(|&n| tv && sel.numbers.values().all(|&(season, _)| season == n));
+        let mut label = season.map_or_else(String::new, |n| format!("Season {n}  ·  "));
+        label.push_str(&format!("{count} {noun}"));
+        if let Some(size) = sel.total_bytes.filter(|&size| size > 0) {
+            label.push_str(&format!("  ·  {}", super::formatted_size(size)));
+        }
+        label
+    } else if tv {
+        let mut label = sel
+            .numbers
+            .get(&first.fingerprint)
+            .copied()
+            .or_else(|| info.episode.map(|ep| (info.season.unwrap_or(1), ep)))
+            .map(|(season, ep)| format!("Season {season}  ·  Episode {ep}"))
+            .unwrap_or_default();
+        if !size.is_empty() {
+            if !label.is_empty() {
+                label.push_str("  ·  ");
             }
-        )
-    } else if let Some(ep) = info.episode.filter(|_| tv) {
-        format!("Season {}  ·  Episode {ep:02}", info.season.unwrap_or(1))
+            label.push_str(size);
+        }
+        label
     } else if quality.is_empty() {
         "Direct stream".into()
     } else {
         quality
     };
 
-    let is_4k = info.resolution.as_deref().is_some_and(|r| r.contains("4K") || r.contains("2160"))
-        || first.detail.contains("2160")
-        || first.detail.contains("4K");
-    let is_hdr = first.raw_name.to_ascii_uppercase().contains("HDR") || first.detail.contains("HDR");
-    let icons = paint_tile_media_icons(
-        ui.painter(),
-        pos2(d.right() - 2., top.y + step * 2.2 - 7.),
-        is_4k,
-        is_hdr,
-        true,
-    );
-    text(ui, top + vec2(0., step * 2.2), &summary, 13., MUTED, (d.width() - icons - 8.).max(0.));
-    let extra = if is_zip {
-        m.filter(|m| m.id > 0)
-            .map(|m| format!("TMDB ID {}", m.id))
-            .unwrap_or_default()
-    } else {
-        first
-            .detail
-            .split(" · ")
-            .find(|s| s.contains("GB"))
-            .unwrap_or_default()
-            .to_owned()
-    };
-    if !extra.is_empty() {
-        line(3.2, &extra, 13., MUTED);
-    }
-    let y = if extra.is_empty() { 3.35 } else { 4.35 };
-    let at = top + vec2(0., step * y);
-    let edit = link(
-        ui,
-        at,
-        if m.is_some() { "Change match" } else { "Find match" },
-        d.width(),
-    );
-    let notes = Rect::from_min_max(at + vec2(0., 16.), d.max);
-    if !sel.status.is_empty() {
-        if notes.height() >= 16. {
-            synopsis(ui, notes, &sel.status);
-        } else {
-            ui.interact(d, ui.scope_id().with("lookup_error"), Sense::hover())
-                .on_hover_text(&sel.status);
+    let mut y = d.height() * 0.54;
+    if !tv {
+        y = 32.;
+        if let Some(year) = &year {
+            line(y, year, 12., MUTED);
+            y += 16.;
         }
-    } else if let Some(m) = m {
-        synopsis(ui, notes, &m.overview);
+    }
+    let summary_rect = if tight && tv {
+        let g = ui
+            .painter()
+            .layout(summary.clone(), FontId::proportional(11.), MUTED, d.width());
+        let r = Rect::from_min_size(pos2(d.left(), d.center().y + 2. - g.size().y / 2.), g.size());
+        ui.painter().galley(pos2(d.left(), r.top()), g, MUTED);
+        r
+    } else {
+        line(y, &summary, if tight { 11. } else { 13. }, MUTED)
+    };
+    ui.interact(summary_rect, ui.scope_id().with("summary"), Sense::hover())
+        .on_hover_text(&summary);
+    if !tv && !is_zip && !size.is_empty() {
+        line(y + 17., size, 13., MUTED);
+    }
+    let at = d.min + vec2(0., d.height() - if tv { 17. } else { 10. });
+    let edit = link(ui, at, match_label, d.width());
+    if !sel.status.is_empty() {
+        let err = text(
+            ui,
+            layout.header.left_center() + vec2(150., 0.),
+            "Match issue",
+            12.,
+            LINK,
+            layout.header.width() - 188.,
+        );
+        ui.interact(err, ui.scope_id().with("lookup_error"), Sense::hover())
+            .on_hover_text(&sel.status);
+    } else if let Some(m) = m.filter(|m| !m.overview.is_empty()) {
+        ui.interact(layout.poster, ui.scope_id().with("synopsis"), Sense::hover())
+            .on_hover_text(&m.overview);
     }
     if edit {
         sel.show_search = true;
@@ -1206,95 +1376,159 @@ pub(super) fn show_with_tmdb(
         let section = layout.section;
         ui.painter()
             .line_segment([section.left_top(), section.right_top()], Stroke::new(1., LINE));
-        text(
-            ui,
-            section.left_center(),
-            if tv { "EPISODES" } else { "FILES" },
-            13.,
-            Color32::WHITE,
-            95.,
-        );
-        if !layout.compact {
-            let hint = if count as f32 * ROW > layout.list.height() {
-                "  ·  Scroll for more"
-            } else {
-                ""
-            };
+        if parts > 1 {
+            text(ui, section.left_center(), &format!("{parts} parts"), 12., MUTED, 90.);
+        }
+        if let Some(m) = sel.active_match.as_ref().filter(|m| m.id > 0) {
+            let x = if parts > 1 { 80. } else { 0. };
             text(
                 ui,
-                section.left_center() + vec2(105., 0.),
-                &format!("{count} files{hint}"),
+                section.left_center() + vec2(x, 0.),
+                &format!("TMDB ID {}", m.id),
                 12.,
                 MUTED,
-                section.width() - 205.,
+                section.width() - x - 94.,
             );
         }
         action.add_part = link(ui, section.right_center() - vec2(82., 0.), "+ Add part", 82.);
+        let list_id = ui.scope_id().with("episodes");
+        let list = ui.interact(layout.list, list_id, Sense::focusable_noninteractive());
+        let mut selected = next_entry(items, sel, positions);
+        let mut reveal = sel.chosen.is_none() || list.gained_focus();
+        if list.has_focus() {
+            use egui::Key;
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            let pressed = |key| ui.input(|i| i.key_pressed(key));
+            let forward = pressed(Key::ArrowDown) || pressed(Key::End);
+            if forward || pressed(Key::ArrowUp) || pressed(Key::Home) {
+                let playable: Vec<_> = sel.order.iter().copied().filter(|&i| items[i].supported).collect();
+                if let Some(idx) = playable.iter().position(|&i| Some(i) == selected) {
+                    let last = playable.len() - 1;
+                    let idx = if pressed(Key::Home) {
+                        0
+                    } else if pressed(Key::End) {
+                        last
+                    } else if forward {
+                        (idx + 1).min(last)
+                    } else {
+                        idx.saturating_sub(1)
+                    };
+                    selected = Some(playable[idx]);
+                    reveal = true;
+                }
+            }
+            if pressed(Key::Enter) || pressed(Key::Space) {
+                action.pick = selected;
+            }
+        }
+        sel.chosen = selected;
+        focus_ring(ui, &list, 10);
+        if let Some(i) = selected {
+            let e = &items[i];
+            let pos = sel.position(positions, &e.fingerprint);
+            let verb = match pos {
+                Some(p) if p.completed => "Replay",
+                Some(p) if p.position_secs > 0. => "Resume",
+                _ => "Play",
+            };
+            let label = if let Some((_, n)) = sel.numbers.get(&e.fingerprint).filter(|_| tv) {
+                format!("{verb} episode {n}")
+            } else if count == 1 && !tv {
+                format!("{verb} movie")
+            } else {
+                format!(
+                    "{verb} file {}",
+                    sel.order.iter().position(|&idx| idx == i).unwrap_or(0) + 1
+                )
+            };
+            list.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBox, true, &label));
+            if play_button(ui, layout.play, &label) {
+                action.pick = Some(i);
+            }
+        } else {
+            text(
+                ui,
+                layout.play.left_center(),
+                "No supported files in this ZIP",
+                14.,
+                LINK,
+                layout.play.width(),
+            );
+        }
         let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(layout.list));
         ui.spacing_mut().item_spacing.y = 0.;
-        egui::ScrollArea::vertical()
-            .id_salt("zip_videos")
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("zip_videos", &first.fingerprint));
+        if reveal {
+            if let Some(idx) = sel.order.iter().position(|&i| Some(i) == selected) {
+                scroll = scroll.vertical_scroll_offset(
+                    ((idx as f32 + 0.5) * ROW - layout.list.height() / 2.)
+                        .clamp(0., (count as f32 * ROW - layout.list.height()).max(0.)),
+                );
+            }
+        }
+        scroll
             .max_height(layout.list.height())
             .min_scrolled_height(30.)
             .show_rows(ui, ROW, count, |ui, range| {
-                for i in range {
+                for idx in range {
+                    let i = sel.order[idx];
                     let e = &items[i];
-                    let parsed = identify(&e.raw_name);
-                    let (s, n) = sel
-                        .numbers
-                        .get(&e.fingerprint)
-                        .copied()
-                        .unwrap_or((parsed.season.unwrap_or(1), parsed.episode.unwrap_or(i as u32 + 1)));
-                    let title = if tv {
+                    let number = sel.numbers.get(&e.fingerprint).copied().filter(|_| tv);
+                    let label = if let Some((_, n)) = number {
                         sel.episode_names
                             .get(&e.fingerprint)
                             .cloned()
                             .unwrap_or_else(|| format!("Episode {n}"))
                     } else {
-                        e.display_name.clone()
+                        e.raw_name.rsplit(['/', '\\']).next().unwrap_or(&e.raw_name).to_owned()
                     };
-                    let label = if tv {
-                        format!("{:02}   {title}", i + 1)
-                    } else if count == 1 {
-                        "Play movie".into()
-                    } else {
-                        title
-                    };
-                    let detail = if tv {
-                        format!("S{s:02}E{n:02}  ·  {}", e.detail)
-                    } else {
-                        e.detail.clone()
-                    };
+                    let detail = e
+                        .detail
+                        .split(" · ")
+                        .find(|s| s.ends_with(" GB") || s.ends_with(" MB") || s.ends_with(" KB"))
+                        .unwrap_or(&e.detail);
                     let (r, resp) = ui.allocate_exact_size(
                         vec2(layout.list.width() - 10., ROW),
-                        if e.supported {
-                            Sense::click()
-                        } else {
-                            Sense::hover()
-                        },
+                        if e.supported { Sense::click() } else { Sense::hover() },
                     );
+                    let icon = Rect::from_min_size(r.right_top() - vec2(46., 0.), vec2(46., r.height()));
                     episode_row(
                         ui,
-                        textures,
-                        reduced,
                         r,
-                        e,
+                        number.map(|(_, n)| n),
                         &label,
-                        &detail,
+                        detail,
                         sel.position(positions, &e.fingerprint),
+                        e.supported,
+                        selected == Some(i),
                         resp.hovered() || resp.has_focus(),
                     );
-                    let resp = resp.on_hover_text(&e.raw_name);
-                    if e.supported && resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        action.pick = Some(i);
+                    resp.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::Role::ListBoxOption,
+                            e.supported,
+                            selected == Some(i),
+                            &label,
+                        )
+                    });
+                    let resp = resp.on_hover_text(format!("{}\n{}", e.raw_name, e.detail));
+                    if e.supported {
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if resp.clicked() || resp.double_clicked() {
+                            list.request_focus();
+                            if resp.double_clicked()
+                                || resp.interact_pointer_pos().is_none_or(|p| icon.contains(p))
+                            {
+                                action.pick = Some(i);
+                            } else {
+                                sel.chosen = Some(i);
+                            }
+                        }
                     }
                 }
             });
     } else {
-        let r = Rect::from_min_size(
-            layout.list.min,
-            vec2(layout.list.width(), layout.list.height().min(56.)),
-        );
+        let r = layout.play;
         let pos = sel.position(positions, &first.fingerprint);
         let verb = match pos {
             Some(p) if p.completed => "Replay",
@@ -1303,34 +1537,15 @@ pub(super) fn show_with_tmdb(
         };
         let mut label = format!("{verb} {}", if tv { "episode" } else { "movie" });
         if verb == "Resume" {
-            label.push_str(&format!(
-                "  ·  {}",
-                state_label(pos).0.trim_start_matches("Resume ")
-            ));
+            label.push_str(&format!("  ·  {}", state_label(pos).0.trim_start_matches("Resume ")));
         }
-        let resp = ui
-            .interact(r, ui.scope_id().with("play_direct"), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let p = ui.painter();
-        p.rect_filled(
-            r,
-            4,
-            if resp.hovered() {
-                Color32::from_rgb(0xF4, 0x06, 0x12)
-            } else {
-                RED
-            },
-        );
-        let g = p.layout_no_wrap(label, FontId::proportional(15.5), Color32::WHITE);
-        let at = r.center() - g.size() * 0.5 + vec2(11., 0.);
-        triangle(ui, pos2(at.x - 17., r.center().y), 6.5, Color32::WHITE);
-        p.galley(at, g, Color32::WHITE);
+        let clicked = play_button(ui, r, &label);
         progress(
             ui,
             Rect::from_min_size(r.left_bottom() + vec2(12., -5.), vec2(r.width() - 24., 3.)),
             pos,
         );
-        if resp.clicked() {
+        if clicked && first.supported {
             action.pick = Some(0);
         }
     }
@@ -1340,6 +1555,7 @@ pub(super) fn show_with_tmdb(
     footer(ui, Some(remember), reduced);
     action
 }
+
 #[test]
 fn direct_movie_selector_displays_clean_title_without_episode_tags_or_add_part() {
     let ctx = egui::Context::default();
@@ -1430,7 +1646,7 @@ fn direct_movie_selector_displays_clean_title_without_episode_tags_or_add_part()
 fn single_zip_episode_and_movie_show_distinct_actions() {
     for width in [360., 960.] {
         for (name, expected) in [
-            ("Show.S02E03.mkv", ["01   Episode 3", "S02E03  ·  1.25 GB", "Find match"]),
+            ("Show.S02E03.mkv", ["Episode 3", "1.25 GB", "Find match"]),
             ("Film.2024.1080p.mkv", ["2024", "Play movie", "Find match"]),
         ] {
             let ctx = egui::Context::default();
@@ -1509,12 +1725,7 @@ fn loading_skeleton_fits_without_status_text() {
                         .shapes
                         .iter()
                         .filter_map(|s| match &s.shape {
-                            egui::Shape::Rect(r)
-                                if r.fill == Color32::from_rgb(0x1E, 0x1E, 0x1E)
-                                    || r.fill == Color32::from_rgb(0x22, 0x22, 0x22) =>
-                            {
-                                Some(r.rect)
-                            }
+                            egui::Shape::Rect(r) if r.fill == PLACEHOLDER => Some(r.rect),
                             _ => None,
                         })
                         .collect();
@@ -1572,10 +1783,10 @@ fn series_list_keeps_episode_rows_between_metadata_and_footer() {
             if frame == 3 {
                 let mut bottom = 0.;
                 for label in [
-                    "READY TO PLAY",
-                    "8 episodes  ·  ZIP",
-                    "01   Episode 1",
-                    "02   Episode 2",
+                    "Ready to play · ZIP",
+                    "Season 2  ·  8 episodes",
+                    "Episode 1",
+                    "Episode 2",
                     "Remember links on this device",
                 ] {
                     let rect = out
@@ -1584,10 +1795,7 @@ fn series_list_keeps_episode_rows_between_metadata_and_footer() {
                         .find_map(|s| match &s.shape {
                             egui::Shape::Text(t) if t.galley.text() == label => {
                                 let rect = Rect::from_min_size(t.pos, t.galley.size());
-                                assert!(
-                                    screen.intersect(s.clip_rect).contains_rect(rect),
-                                    "{label} {rect:?}"
-                                );
+                                assert!(screen.intersect(s.clip_rect).contains_rect(rect), "{label} {rect:?}");
                                 Some(rect)
                             }
                             _ => None,
@@ -1605,7 +1813,7 @@ fn series_list_keeps_episode_rows_between_metadata_and_footer() {
 mod matching_tests {
     use super::*;
     #[test]
-    fn zip_preview_shows_episode_before_io_and_rejects_different_contents() {
+    fn zip_preview_prefetches_behind_skeleton_and_rejects_different_contents() {
         let link = "https://example.org/signed/Walking%20on%20Thin%20Ice%20S01E01%20Korean%201080p%20WEB-DL%20ESub%20[BollyFlix].mkv.zip?bytes=1401665304";
         let mut preview = ZipPreview::from_link(link).unwrap();
         assert_eq!(preview.info.title, "Walking on Thin Ice");
@@ -1613,17 +1821,19 @@ mod matching_tests {
         assert!(ZipPreview::from_link("https://example.org/opaque.zip").is_none());
         assert!(ZipPreview::from_link(&format!("{link}\n{link}")).is_none());
         let ctx = egui::Context::default();
-        let mut cache = valor_ui::LruTextureCache::new();
         let mut out = ctx.run_ui(Default::default(), |ui| {
-            preview.show(ui, true, "", &mut cache);
+            preview.show(ui, true, "");
         });
         out.textures_delta.clear();
-        let labels: Vec<_> = out.shapes.iter().filter_map(|s| match &s.shape {
-            egui::Shape::Text(t) => Some(t.galley.text()), _ => None,
-        }).collect();
-        assert!(labels.contains(&"Walking on Thin Ice"), "{labels:?}");
-        assert!(labels.iter().any(|s| s.contains("S01E01")));
-        assert!(!labels.contains(&"READY TO PLAY"));
+        let labels: Vec<_> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        assert!(labels.is_empty(), "{labels:?}");
         preview.lookup.auto_searched = true;
         let mut state = SelectorUiState::default();
         preview.reconcile(&[row("Another.Show.S01E01.mkv", "other")], &mut state);
@@ -1676,12 +1886,294 @@ mod matching_tests {
         }
     }
     #[test]
+    fn ordering_and_resume_keep_original_archive_indices() {
+        let items = [
+            row("Z.S01E10.mkv", "ten"),
+            row("A.S01E04.mkv", "four"),
+            row("X.S01E02.mkv", "two"),
+            row("clip10.mkv", "a"),
+            row("clip2.mkv", "b"),
+        ];
+        let mut sel = SelectorUiState::default();
+        order_entries(&items, &mut sel);
+        assert_eq!(sel.order, [2, 1, 0, 4, 3]);
+        let mut pos = HashMap::new();
+        assert_eq!(next_entry(&items, &sel, &pos), Some(2));
+        for fp in ["ten", "four"] {
+            pos.insert(
+                fp.into(),
+                PlaybackPosition {
+                    fingerprint: fp.into(),
+                    position_secs: 20.,
+                    duration_secs: 60.,
+                    completed: false,
+                    updated_at: chrono::Utc::now() - chrono::Duration::seconds(if fp == "ten" { 100 } else { 0 }),
+                },
+            );
+        }
+        assert_eq!(next_entry(&items, &sel, &pos), Some(1));
+        pos.get_mut("four").unwrap().completed = true;
+        assert_eq!(next_entry(&items, &sel, &pos), Some(0));
+        sel.chosen = Some(2);
+        assert_eq!(next_entry(&items, &sel, &pos), Some(2));
+    }
+
+    #[test]
+    fn loading_and_preview_share_dimensions_and_close_target() {
+        for zip in [false, true] {
+            let ctx = egui::Context::default();
+            let mut sel = SelectorUiState::default();
+            let mut textures = valor_ui::LruTextureCache::default();
+            let items = [row("Gift.S01E08.mkv", "a"), row("Gift.S01E10.mkv", "b")];
+            let mut prev = None;
+            for frame in 0..6 {
+                let mut rect = Rect::NOTHING;
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960., 800.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        stream_ui::contents(ui, true, |ui| {
+                            if frame < 3 {
+                                show_loading(ui, !zip, true);
+                            } else {
+                                show_with_tmdb(
+                                    ui,
+                                    &items[..if zip { 2 } else { 1 }],
+                                    1,
+                                    zip,
+                                    true,
+                                    &HashMap::new(),
+                                    &mut true,
+                                    &mut sel,
+                                    &mut textures,
+                                    false,
+                                );
+                            }
+                            rect = ui.min_rect();
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+                if frame >= 2 {
+                    let close = out
+                        .shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Circle(c) if c.radius == 18. => Some(c.center),
+                            _ => None,
+                        })
+                        .unwrap();
+                    assert!(out
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.size()==vec2(176.,99.))));
+                    assert!(out
+                        .shapes
+                        .iter()
+                        .any(|s| matches!(&s.shape,egui::Shape::Rect(r) if r.rect.size()==vec2(446.,52.))));
+                    if let Some(last) = prev {
+                        assert_eq!((rect, close), last);
+                    }
+                    prev = Some((rect, close));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn keyboard_cycles_and_plays_sorted_episode() {
+        use egui::Key::*;
+        let ctx = egui::Context::default();
+        let mut sel = SelectorUiState::default();
+        let mut textures = valor_ui::LruTextureCache::default();
+        let items = [row("Gift.S01E08.mkv", "a"), row("Gift.S01E02.mkv", "b")];
+        let mut remember = false;
+        for (frame, key) in [
+            None,
+            None,
+            None,
+            Some(Tab),
+            Some(Tab),
+            Some(Tab),
+            Some(ArrowDown),
+            Some(Enter),
+            Some(Tab),
+            Some(Tab),
+            Some(Space),
+            Some(Tab),
+            Some(Escape),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 800.))),
+                ..Default::default()
+            };
+            if let Some(key) = key {
+                for pressed in [true, false] {
+                    input.events.push(egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: Default::default(),
+                    });
+                }
+            }
+            let mut action = Action::default();
+            let mut closed = false;
+            let mut out = ctx.run_ui(input, |ui| {
+                let _ = ui.button("background");
+                let modal = stream_ui::contents(ui, true, |ui| {
+                    action = show_with_tmdb(
+                        ui,
+                        &items,
+                        1,
+                        true,
+                        true,
+                        &HashMap::new(),
+                        &mut remember,
+                        &mut sel,
+                        &mut textures,
+                        false,
+                    );
+                    let expected = match frame {
+                        3 => "Find match",
+                        4 => "+ Add part",
+                        5..=7 => "episodes",
+                        8 => "play",
+                        9..=10 => "remember",
+                        _ => "close_preview",
+                    };
+                    if (2..12).contains(&frame) {
+                        assert!(
+                            ui.memory(|m| m.has_focus(ui.scope_id().with(expected))),
+                            "frame {frame} expected {expected}"
+                        );
+                    }
+                });
+                closed = modal.should_close() || action.close;
+            });
+            out.textures_delta.clear();
+            assert_eq!(closed, frame == 12);
+            assert_eq!(action.pick, (frame == 7).then_some(0), "frame {frame}");
+            assert_eq!(remember, frame >= 10);
+        }
+    }
+
+    #[test]
+    fn row_icon_plays_original_index_without_confirmation() {
+        let ctx = egui::Context::default();
+        let mut sel = SelectorUiState::default();
+        let mut textures = valor_ui::LruTextureCache::default();
+        let items = [row("Gift.S01E10.mkv", "a"), row("Gift.S01E02.mkv", "b")];
+        let mut point = Pos2::ZERO;
+        for frame in 0..5 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 720.))),
+                ..Default::default()
+            };
+            if frame >= 3 {
+                input.events = vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed: frame == 3,
+                        modifiers: Default::default(),
+                    },
+                ];
+            }
+            let mut action = Action::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                stream_ui::contents(ui, true, |ui| {
+                    action = show_with_tmdb(
+                        ui,
+                        &items,
+                        1,
+                        true,
+                        true,
+                        &HashMap::new(),
+                        &mut true,
+                        &mut sel,
+                        &mut textures,
+                        false,
+                    );
+                    point = pos2(
+                        ui.min_rect().right() - 33.,
+                        ui.min_rect().top() + 36. + 24. + 99. + 42. + ROW * 1.5,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            assert_eq!(sel.chosen, Some(1));
+            assert_eq!(action.pick, (frame == 4).then_some(0));
+        }
+    }
+
+    #[test]
+    fn zip_row_selects_and_primary_plays_the_selected_entry() {
+        let ctx = egui::Context::default();
+        let mut sel = SelectorUiState::default();
+        let mut textures = valor_ui::LruTextureCache::default();
+        let items = [row("Gift.S01E01.mkv", "a"), row("Gift.S01E02.mkv", "b")];
+        let mut point = Pos2::ZERO;
+        for frame in 0..10 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(720., 600.))),
+                ..Default::default()
+            };
+            if matches!(frame, 3 | 4 | 8 | 9) {
+                input.events = vec![
+                    egui::Event::PointerMoved(point),
+                    egui::Event::PointerButton {
+                        pos: point,
+                        button: egui::PointerButton::Primary,
+                        pressed: frame == 3 || frame == 8,
+                        modifiers: Default::default(),
+                    },
+                ];
+            }
+            let mut action = Action::default();
+            let mut out = ctx.run_ui(input, |ui| {
+                stream_ui::contents(ui, true, |ui| {
+                    action = show_with_tmdb(
+                        ui,
+                        &items,
+                        1,
+                        true,
+                        true,
+                        &HashMap::new(),
+                        &mut true,
+                        &mut sel,
+                        &mut textures,
+                        false,
+                    );
+                });
+            });
+            out.textures_delta.clear();
+            if frame == 2 || frame == 7 {
+                let label = if frame == 2 { "Episode 2" } else { "Play episode 2" };
+                point = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing {label}"));
+            }
+            assert_eq!(action.pick, (frame == 9).then_some(1));
+        }
+    }
+
+    #[test]
     fn typo_suggestions_are_optional_and_respect_ids() {
         let titles = vec!["Ghost Soldier".into(), "Anatomy of a Fall".into()];
-        assert_eq!(
-            suggestion("Ghsot Solider", &titles).as_deref(),
-            Some("Ghost Soldier")
-        );
+        assert_eq!(suggestion("Ghsot Solider", &titles).as_deref(), Some("Ghost Soldier"));
         assert_eq!(
             suggestion("Anatmy of a Fall", &titles).as_deref(),
             Some("Anatomy of a Fall")
@@ -1823,7 +2315,7 @@ mod matching_tests {
                     "Ghost Soldier",
                     "TMDB ID 42",
                     "Change match",
-                    "✓ Played",
+                    "✓ Watched",
                     "Resume 18:42",
                     "Unplayed",
                 ] {
@@ -1907,7 +2399,7 @@ mod matching_tests {
                 if frame == 6 {
                     assert!(!sel.show_search);
                     assert_eq!(sel.active_match.as_ref().unwrap().id, 42);
-                    assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==if zip{"EPISODES"}else{"Play movie"})));
+                    assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==if zip{"Play episode 1"}else{"Play movie"})));
                 }
             }
         }

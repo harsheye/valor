@@ -43,6 +43,7 @@ pub mod texture_cache;
 pub mod theme;
 pub mod ui_helpers;
 pub mod ui_kit;
+pub mod dialog_style;
 pub mod view_models;
 
 pub use badge::{Badge, BadgeKind};

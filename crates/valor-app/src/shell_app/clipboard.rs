@@ -1,3 +1,4 @@
+use valor_ui::dialog_style as style;
 use valor_player::remote_zip::split_links;
 use super::stream_ui;
 use std::path::Path;
@@ -174,22 +175,21 @@ impl StreamBar {
         let id = Id::unique("network_stream_bar");
         let mut close = false;
         let mut submit = false;
-        let surface = Color32::from_rgb(14, 12, 14);
-        let border = Color32::from_white_alpha(26);
-        let mut dialog=stream_ui::dialog(id);
-        dialog.frame=dialog.frame.map(|f|f.corner_radius(20));
+        let surface = style::FIELD;
+        let border = style::EDGE;
+        let dialog=stream_ui::dialog(id).frame(style::panel());
         let modal = dialog.show(ctx, |ui| {
-                let width = stream_ui::width(ctx, 552.);
+                let width = stream_ui::width(ctx, 430.);
                 let roomy = ctx.content_rect().height() >= 640. && self.extra.is_empty();
                 ui.set_width(width);
-                ui.spacing_mut().item_spacing = vec2(8., 8.);
+                ui.spacing_mut().item_spacing = vec2(8., if ctx.content_rect().height()<480. {4.} else {8.});
                 ui.visuals_mut().override_text_color = Some(Color32::WHITE);
-                let muted = Color32::from_gray(165);
+                let muted = style::MUTED;
 
-                let bg=ui.painter().add(egui::Shape::Noop);
-                close=stream_ui::stream_header(ui,if self.resume{"Resume playback"}else{"Open a stream"},false);
+
+                close=stream_ui::stream_header(ui,if self.resume{"Resume playback"}else{"Open a stream"});
                 ui.vertical_centered(|ui|{
-                    ui.label(RichText::new(if self.resume{"Paste the original ZIP to resume or a new link to open it."}else{"Paste a link and press play."}).size(14.).color(muted));
+                    ui.label(RichText::new(if self.resume{"Paste the original ZIP to resume or a new link to open it."}else{"Paste a video, playlist, torrent or ZIP link."}).size(14.).color(muted));
                 });
                 ui.add_space(if roomy {22.}else{6.});
 
@@ -277,9 +277,9 @@ impl StreamBar {
                     );
                     p.text(paste_r.center(), egui::Align2::CENTER_CENTER, "Paste", egui::FontId::proportional(10.5), Color32::WHITE);
                     if paste_resp.clicked() {
-                        if let Ok(clip) = read() {
-                            *self = Self::with_parts(&clip, self.resume, false);
-                            self.error = None;
+                        match read().and_then(|clip|pasted_link(&clip)) {
+                            Ok(clip)=>*self=Self::with_parts(&clip,self.resume,false),
+                            Err(code)=>self.error=Some(code),
                         }
                     }
                     let clear_resp = ui
@@ -308,7 +308,7 @@ impl StreamBar {
                     let field_frame = Frame::new()
                         .fill(surface)
                         .corner_radius(CornerRadius::same(23))
-                        .stroke(Stroke::new(1., if active { Color32::from_rgb(223,110,135) } else { border }))
+                        .stroke(Stroke::new(1., if active || self.error.is_some() { style::PRIMARY } else { border }))
                         .inner_margin(Margin { left: 46, right: 44, top: 14, bottom: 14 });
                     let field = field_frame
                         .show(ui, |ui| {
@@ -318,7 +318,7 @@ impl StreamBar {
                                     .desired_width(f32::INFINITY)
                                     .frame(Frame::NONE)
                                     .font(egui::FontId::proportional(13.0))
-                                    .hint_text("https://…  (paste a stream or ZIP link)"),
+                                    .hint_text("https://…"),
                             )
                         })
                         .inner;
@@ -409,58 +409,52 @@ impl StreamBar {
 
                 if let Some(code) = self.error {
                     let (_, title, help) = valor_ui::playback_dialog::explain(code);
-                    let msg = format!("{title} · {help}");
+                    let msg = if code=="VAL-118" {
+                        "Check the link and try again. For a multipart ZIP, paste one complete link per line.".to_owned()
+                    } else {format!("{title}. {help}")};
                     Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(244, 67, 54, 28))
-                        .stroke(Stroke::new(1., Color32::from_rgba_unmultiplied(244, 67, 54, 90)))
+                        .fill(Color32::from_rgb(59,50,36))
+                        .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(9))
                         .inner_margin(Margin::symmetric(10, 7))
                         .show(ui, |ui| {
-                            ui.colored_label(Color32::from_rgb(255, 165, 156), msg);
+                            ui.set_width(width-20.);
+                            ui.colored_label(Color32::from_rgb(248,212,146), msg);
                         });
                 }
 
                 ui.add_space(6.);
-                let enabled = !self.input.trim().is_empty();
+                let enabled = self.error.is_none() && !self.input.trim().is_empty() && self.extra.iter().all(|part| !part.trim().is_empty());
                 let valid = enabled && pasted_link(self.input.trim()).is_ok();
-                let hint=if valid{RichText::new("Link detected").size(12.).color(Color32::from_rgb(106,222,144))}
-                    else{RichText::new("Paste a video, playlist, torrent or ZIP link").size(12.).color(muted)};
-                ui.horizontal(|ui|{ui.add_space(16.);ui.label(hint);});
-                if roomy {ui.add_space(14.);}
-                if width>=300. && ctx.content_rect().height()>480. {
+                if self.extra.len()<15 && ui.add(Button::new(RichText::new("+ Add part").size(14.).color(style::LINK)).frame(false)).clicked(){
+                    self.extra.push(String::new());
+                    self.error=None;
+                }
+                if roomy {ui.add_space(10.);}
+                if width>=300. && ctx.content_rect().height()>480. && (self.error.is_none() || ctx.content_rect().height()>575.) {
                     let url=self.input.trim().to_ascii_lowercase();
-                    let kind=if valor_player::remote_zip::url_hints_zip(&url)||!self.extra.is_empty(){3}
-                        else if url.starts_with("magnet:")||url.contains(".torrent"){2}
-                        else if url.contains(".m3u")||url.contains(".pls"){1}else{0};
+                    let path=url.split(['?', '#']).next().unwrap_or_default();
+                    let kind=if valor_player::remote_zip::url_hints_zip(&url)||!self.extra.is_empty(){Some(3)}
+                        else if url.starts_with("magnet:")||path.ends_with(".torrent"){Some(2)}
+                        else if [".m3u",".m3u8",".pls"].iter().any(|suffix|path.ends_with(suffix)){Some(1)}
+                        else if [".mp4",".mkv",".mov",".avi",".webm",".m4v",".ts"].iter().any(|suffix|path.ends_with(suffix)){Some(0)}
+                        else{None};
                     let (bar,_)=ui.allocate_exact_size(vec2(width,48.),egui::Sense::hover());
                     ui.painter().rect_filled(bar,12,surface);
                     for (i,label) in ["Video","Playlist","Torrent","ZIP"].iter().enumerate(){
                         let r=egui::Rect::from_min_size(bar.min+vec2(i as f32*width/4.,0.),vec2(width/4.,48.)).shrink(3.);
-                        let active=valid&&kind==i;
-                        if active{ui.painter().rect(r,9,valor_ui::ui_kit::page_colors(ui.ctx()).1,Stroke::new(1.,Color32::from_rgb(224,115,138)),egui::StrokeKind::Inside);}
+                        let active=valid&&kind==Some(i);
+                        if active{ui.painter().rect(r,9,style::SELECTED,Stroke::new(1.,Color32::from_rgb(224,115,138)),egui::StrokeKind::Inside);}
                         let ink=if active{Color32::WHITE}else{muted};
-                        let offset=if width>=390.{12.}else{0.};
-                        if offset>0. {kind_icon(ui.painter(),r.center()-vec2(25.,0.),i,ink);}
-                        ui.painter().text(r.center()+vec2(offset,0.),egui::Align2::CENTER_CENTER,*label,egui::FontId::proportional(13.),ink);
+                        ui.painter().text(r.center(),egui::Align2::CENTER_CENTER,*label,egui::FontId::proportional(14.),ink);
                     }
                 }
-                if roomy {ui.add_space(24.);}
+                if roomy {ui.add_space(18.);}
                 ui.vertical_centered(|ui|{
-                    let cta=stream_ui::button(if self.resume{"Resume"}else{"Play"},true,width.min(254.)).fill(Color32::from_rgb(199,40,35)).corner_radius(26).min_size(vec2(width.min(254.),if roomy{52.}else{40.}));
-                    let play=ui.add_enabled(enabled,cta).on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let c=play.rect.center()-vec2(if self.resume{39.}else{29.},0.);
-                    ui.painter().add(egui::Shape::convex_polygon(vec![c+vec2(-4.,-7.),c+vec2(7.,0.),c+vec2(-4.,7.)],if enabled{Color32::WHITE}else{muted},Stroke::NONE));
+                    let cta=stream_ui::primary(if self.resume{"Resume"}else{"Play"},width.min(240.),if roomy{52.}else{40.});
+                    let play=ui.add_enabled(enabled,cta);
                     submit=enabled&&(play.clicked()||field_enter||(show_card&&ui.input(|i|i.key_pressed(Key::Enter))));
                 });
-                if self.extra.len()<15 {
-                    if roomy {ui.add_space(6.);}
-                    ui.vertical_centered(|ui|{
-                        if ui.add(egui::Button::new(RichText::new("+ Add part").size(15.).color(Color32::from_gray(198))).frame(false)).clicked(){
-                            self.extra.push(String::new());
-                        }
-                    });
-                }
-                stream_ui::stream_background(ui,bg);
                 if ctx.current_pass_index()==0 && ui.min_rect().center().distance(ctx.content_rect().center())>1. {
                     ctx.request_discard("Center resized stream form");
                 }
@@ -499,21 +493,6 @@ fn link_icon(p:&egui::Painter,c:egui::Pos2){
         p.add(egui::Shape::line([(1.,3.),(-1.,3.),(-3.,1.),(-3.,-2.),(1.,-6.),(4.,-7.),(7.,-4.),(6.,-1.),(4.,1.)].map(|(x,y)|c+vec2(x*k,y*k)).to_vec(),pen));
     }
 }
-fn kind_icon(p:&egui::Painter,c:egui::Pos2,i:usize,ink:Color32){
-    let pen=Stroke::new(1.4,ink);
-    match i {
-        0|1=>{valor_ui::icons::paint_asset(p,egui::Rect::from_center_size(c,vec2(17.,17.)),if i==0{"film-strip"}else{"queue"},ink);}
-        2=>{
-            p.add(egui::Shape::line([(-6.,-6.),(-6.,2.),(-4.,5.),(0.,7.),(4.,5.),(6.,2.),(6.,-6.),(3.,-6.),(3.,2.),(0.,4.),(-3.,2.),(-3.,-6.),(-6.,-6.)].map(|(x,y)|c+vec2(x,y)).to_vec(),pen));
-            for x in [-6.,3.] {p.line_segment([c+vec2(x,-3.),c+vec2(x+3.,-3.)],pen);}
-        }
-        _=>{
-            p.add(egui::Shape::closed_line([(-5.,-7.),(1.,-7.),(5.,-3.),(5.,7.),(-5.,7.)].map(|(x,y)|c+vec2(x,y)).to_vec(),pen));
-            for y in [-5.,-2.,1.,4.] {p.circle_filled(c+vec2(-2.,y),0.9,ink);}
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +554,27 @@ mod tests {
         assert_eq!(format!("{}\n{}", bar.input, bar.extra[0]), links);
         assert!(visible);
     }
+    #[test]
+    fn invalid_paste_keeps_recovery_inside_the_window() {
+        for multipart in [false,true] {
+            let ctx=egui::Context::default();
+            let mut bar=StreamBar::default();
+            if multipart { bar.extra.push(String::new()); }
+            bar.error=Some("VAL-118");
+            let screen=egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(360.,400.));
+            for frame in 0..4 {
+                let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{bar.show(ui.ctx());});
+                out.textures_delta.clear();
+                if frame==3 {
+                    for label in ["Open a stream","Check the link","+ Add part","Play"] {
+                        assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)
+                            if t.galley.text().starts_with(label) && screen.contains(t.pos))),"{label} multipart={multipart}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn paired_zip_paste() {
         let opaque = "https://a/download/123\nhttps://b/download/456";

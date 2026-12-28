@@ -367,7 +367,7 @@ pub(super) fn rules(
                         )
                         .clicked()
                         {
-                            state.open_share_modal("folder", "");
+                            state.open_share_modal("movies", "");
                         }
                     });
                 });

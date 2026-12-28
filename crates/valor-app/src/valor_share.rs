@@ -1240,6 +1240,8 @@ fn file_rule_index(settings: &ValorShareSettings, items: &[MediaItem]) -> HashMa
 pub fn rule_matches_item(rule: &ValorShareRule, item: &MediaItem) -> bool {
     match rule.scope_kind.as_str() {
         "all" => true,
+        kind @ ("movies" | "shows" | "videos") => !item.is_missing
+            && !item.file_path.contains("://") && valor_ui::view_models::share_category(item)==kind,
         "folder" => {
             if rule.target_path.trim().is_empty() {
                 return false;
@@ -1375,6 +1377,7 @@ pub fn rule_specificity(rule: &ValorShareRule) -> (u8, usize) {
     match rule.scope_kind.as_str() {
         "item" => (3, norm_cmp_path(&rule.target_path).len()),
         "folder" => (2, norm_cmp_path(&rule.target_path).len()),
+        "movies" | "shows" | "videos" => (1, 1),
         "all" => (1, 0),
         _ => (0, 0),
     }
@@ -4533,6 +4536,25 @@ pub(crate) mod tests {
         assert!(!replay.handle.is_alive());
         drop(map);
         assert!(fetch(&restored.replace("master.m3u8", "seg_00000.ts")).starts_with("HTTP/1.1 200"));
+    }
+
+    #[test]
+    fn category_rules_only_grant_matching_local_files() {
+        let mut movie = mk_item("Film 2024","/media/Film.2024.1080p.mp4");
+        movie.duration=7000.;
+        let show = mk_item("Series","/media/Series.S01E02.mkv");
+        let mut clip=mk_item("Clip","/media/Clip.mp4");
+        clip.duration=20.;
+        let media=[movie,show,clip];
+        for (i,kind) in ["movies","shows","videos"].into_iter().enumerate(){
+            let rule=ValorShareRule{scope_kind:kind.into(),..Default::default()};
+            for (j,item) in media.iter().enumerate(){
+                assert_eq!(rule_matches_item(&rule,item),i==j,"{kind} / {}",item.title);
+            }
+            let mut remote=media[i].clone();
+            remote.file_path="https://example.org/file".into();
+            assert!(!rule_matches_item(&rule,&remote));
+        }
     }
 
     #[test]

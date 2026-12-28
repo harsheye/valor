@@ -1,4 +1,14 @@
 pub(super) mod selector;
+
+fn formatted_size(size: u64) -> String {
+    if size < 1_000_000 {
+        format!("{:.1} KB", size as f64 / 1e3)
+    } else if size < 1_000_000_000 {
+        format!("{:.1} MB", size as f64 / 1e6)
+    } else {
+        format!("{:.2} GB", size as f64 / 1e9)
+    }
+}
 use super::*;
 use valor_player::remote_zip::{self, DirectMedia, InspectedSource, Source, Stream};
 type BackgroundCheck = (String, Arc<String>, mpsc::Receiver<Result<Source, &'static str>>);
@@ -1671,7 +1681,7 @@ impl ValorShellApp {
             match &net.result {
                 None => {
                     cancel = if let Some(preview) = &mut net.zip_preview {
-                        preview.show(ui, reduced, &self.tmdb_token, &mut self.textures)
+                        preview.show(ui, reduced, &self.tmdb_token)
                     } else {
                         selector::show_loading(ui, !net.loading_zip, reduced)
                     };
@@ -1697,13 +1707,7 @@ impl ValorShellApp {
                         .iter()
                         .map(|e| {
                             let info = identify(&e.name);
-                            let mut detail = if e.size < 1_000_000 {
-                                format!("{:.1} KB", e.size as f64 / 1e3)
-                            } else if e.size < 1_000_000_000 {
-                                format!("{:.1} MB", e.size as f64 / 1e6)
-                            } else {
-                                format!("{:.2} GB", e.size as f64 / 1e9)
-                            };
+                            let mut detail = formatted_size(e.size);
                             if parts > 1 {
                                 detail = format!("Part {} · {detail}", e.part + 1);
                             }
@@ -1719,6 +1723,7 @@ impl ValorShellApp {
                             }
                         })
                         .collect();
+                    net.selector_ui.total_bytes = a.entries.iter().map(|e|e.size).try_fold(0u64,u64::checked_add);
                     net.selector_ui.prepare(&items, &self.state, &self.positions);
                     if let Some(preview) = net.zip_preview.take() {
                         preview.reconcile(&items, &mut net.selector_ui);

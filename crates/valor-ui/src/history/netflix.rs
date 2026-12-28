@@ -509,6 +509,50 @@ pub fn render_history_page(
         if fres.clicked() {
             state.history_ui.filters_open = !state.history_ui.filters_open;
         }
+        let mut open = state.history_ui.filters_open;
+        egui::Popup::from_response(&fres)
+            .open_bool(&mut open)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .frame(crate::dialog_style::panel().corner_radius(10).inner_margin(8))
+            .gap(5.)
+            .show(|ui| {
+                ui.set_width(avail.min(274.).min(ui.ctx().content_rect().width()-36.));
+                ui.spacing_mut().item_spacing.y = 2.;
+                ui.horizontal(|ui| {
+                    ui.strong("Filters");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Close filters").clicked() { ui.close(); }
+                        if ui.add_enabled(active_count > 0, egui::Button::new("Reset").frame(false)).clicked() {
+                            state.history_ui.status_filter = StatusFilter::Any;
+                            state.history_ui.min_duration_secs = 0;
+                            state.history_selected_day = None;
+                        }
+                    });
+                });
+                egui::ScrollArea::vertical().id_salt("filter_choices")
+                    .max_height((ui.ctx().content_rect().height()-105.).max(90.)).show(ui, |ui| {
+                    if let Some(day) = state.history_selected_day {
+                        if ui.button(format!("{}   ×",day.format("%d %b %Y"))).clicked() {
+                            state.history_selected_day = None;
+                        }
+                    }
+                    ui.separator();
+                    ui.colored_label(MUTED,"Playback status");
+                    for (label, status) in [("Any status",StatusFilter::Any), ("Completed",StatusFilter::Completed), ("In progress", StatusFilter::InProgress)] {
+                        if crate::dialog_style::choice(ui,label,None,state.history_ui.status_filter==status) {
+                            state.history_ui.status_filter=status;
+                        }
+                    }
+                    ui.separator();
+                    ui.colored_label(MUTED,"Minimum watch time");
+                    for (label, seconds) in [("Any",0),("5 minutes",300),("15 minutes",900),("30 minutes",1800),("1 hour",3600)] {
+                        if crate::dialog_style::choice(ui,label,None,state.history_ui.min_duration_secs==seconds) {
+                            state.history_ui.min_duration_secs=seconds;
+                        }
+                    }
+                });
+            });
+        state.history_ui.filters_open=open;
         rx += filt_w + gap8;
 
         // Sort dropdown (context menu)
@@ -562,44 +606,6 @@ pub fn render_history_page(
         crate::ui_helpers::slim_vscroll(ui, "history_entries_scroll", |ui| {
                 ui.set_width(main_w);
                 let avail = main_w;
-                // Filters panel (expanded)
-                if state.history_ui.filters_open {
-                    let status_opts: [(&str, StatusFilter); 3] = [
-                        ("Any status", StatusFilter::Any),
-                        ("Completed", StatusFilter::Completed),
-                        ("In progress", StatusFilter::InProgress),
-                    ];
-                    let dur_opts: [(&str, u32); 5] =
-                        [("Any", 0), ("5m+", 300), ("15m+", 900), ("30m+", 1800), ("1h+", 3600)];
-                    crate::more::frame().corner_radius(6).inner_margin(10).show(ui, |ui| {
-                            ui.set_width(ui.available_width().min(342.));
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("Filters").strong().color(TEXT));
-                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                    if ui.add(egui::Button::new("Done").corner_radius(crate::more::CONTROL_RADIUS).min_size(vec2(72.,36.)).fill(CONTROL)).clicked() {
-                                        state.history_ui.filters_open = false;
-                                    }
-                                    if ui.add_enabled(active_count > 0, egui::Button::new("Reset").corner_radius(crate::more::CONTROL_RADIUS).min_size(vec2(68.,36.)).frame(false)).clicked() {
-                                        state.history_ui.status_filter = StatusFilter::Any;
-                                        state.history_ui.min_duration_secs = 0;
-                                        state.history_selected_day = None;
-                                    }
-                                });
-                            });
-                            state.history_ui.status_filter = crate::more::select_row(ui, "Playback status",
-                                state.history_ui.status_filter, &status_opts, 146.);
-                            state.history_ui.min_duration_secs = crate::more::select_row(ui, "Minimum watch time",
-                                state.history_ui.min_duration_secs, &dur_opts, 146.);
-                            if let Some(day) = state.history_selected_day {
-                                ui.add_space(8.0);
-                                if ui.button(format!("{}   ×", day.format("%d %b %Y"))).clicked() {
-                                    state.history_selected_day = None;
-                                }
-                            }
-                        });
-                    ui.add_space(10.0);
-                }
-
                 // ---- Filter + group ----
                 let media_filter = state.history_ui.media_filter;
                 let status_filter = state.history_ui.status_filter;
@@ -1120,7 +1126,7 @@ mod layout_tests {
             state.history_ui.filters_open = true;
             let mut textures = LruTextureCache::new();
             let bounds = Rect::from_min_size(pos2(240.0, 0.0), vec2(width, 900.0));
-            let mut output = ctx.run_ui(
+            let mut render = || ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_max(egui::Pos2::ZERO, bounds.max)),
                     ..Default::default()
@@ -1130,6 +1136,9 @@ mod layout_tests {
                     render_history_page(&mut content, &mut textures, &mut state, &[], &[]);
                 },
             );
+            // Popups measure their bounds on the first pass.
+            render().textures_delta.clear();
+            let mut output = render();
             output.textures_delta.clear();
             let mut labels = Vec::new();
             for shape in output.shapes {
@@ -1144,7 +1153,8 @@ mod layout_tests {
                 }
             }
             assert_eq!(labels.iter().any(|l| l == "Items watched"), width >= 624.);
-            for required in ["Watch history", "Playback status", "Minimum watch time", "Any status", "Any", "Done"] {
+            assert!(!labels.iter().any(|l| l=="Done"));
+            for required in ["Watch history", "Playback status", "Minimum watch time", "Any status", "Any", "Completed", "15 minutes"] {
                 assert!(labels.iter().any(|l| l == required), "{required} missing at {width}");
             }
         }
@@ -1224,6 +1234,23 @@ mod layout_tests {
             }
             action
         }
+    }
+
+    #[test]
+    fn filter_list_applies_both_choices_and_resets_without_done() {
+        let mut state=ShellState::new();
+        let mut click=history_clicks(1280., &[]);
+        click(&mut state,"Filters");
+        assert!(state.history_ui.filters_open);
+        click(&mut state,"In progress");
+        assert_eq!(state.history_ui.status_filter,StatusFilter::InProgress);
+        click(&mut state,"15 minutes");
+        assert_eq!(state.history_ui.min_duration_secs,900);
+        click(&mut state,"Reset");
+        assert_eq!(state.history_ui.status_filter,StatusFilter::Any);
+        assert_eq!(state.history_ui.min_duration_secs,0);
+        click(&mut state,"×");
+        assert!(!state.history_ui.filters_open);
     }
 
     #[test]
