@@ -11,12 +11,21 @@ use std::{
 pub(crate) const STALL_PAUSE_WAIT_SECS: [f64; 3] = [2.0, 10.0, 15.0];
 
 pub(crate) fn pause_wait_for_stalls(stalls: u8, remaining: f64) -> f64 {
-    let base = STALL_PAUSE_WAIT_SECS[(stalls as usize).min(STALL_PAUSE_WAIT_SECS.len() - 1)];
+    let base = if crate::range_plan::adaptive() { [5., 10., 15.] } else { STALL_PAUSE_WAIT_SECS };
+    let base = base[usize::from(stalls).min(2)];
     if remaining > 0.0 && remaining.is_finite() {
         base.min((remaining - 0.5).max(1.0))
     } else {
         base
     }
+}
+
+// Leave room for the last packet and variation in the local bitrate.
+fn capacity_wait(target: f64, seconds: f64, bytes: f64, rate: f64) -> f64 {
+    let mut wait = target;
+    if seconds.is_finite() && seconds > 0. { wait = wait.min(seconds - 0.5); }
+    if bytes > 0. && rate > 0. && rate.is_finite() { wait = wait.min(0.9 * bytes / rate); }
+    wait.max(0.01)
 }
 
 #[derive(Default)]
@@ -40,6 +49,7 @@ pub(crate) struct Remote {
     buffer: f64,
     starving: bool,
     last_profile: Option<u8>,
+    last_wait: Option<f64>,
     trace: Option<(Instant, u64)>,
     pub frame: bool,
     audio: bool,
@@ -54,13 +64,29 @@ fn playback_pressure(previous: bool, stalled: bool, ahead: f64, remaining: f64) 
 impl Remote {
     pub fn pause_wait(&self, remaining: f64) -> f64 {
         let wait = pause_wait_for_stalls(self.stalls, remaining);
-        // Allow a quick start after a ZIP seek. Keep the longer recovery
-        // threshold once the connection has actually stalled.
-        if self.stalls == 0 && self.zip_buffer.is_some() {
-            return if crate::range_plan::adaptive() {1.5} else {0.2};
+        // Preserve the original quick-start policy in conservative mode.
+        if !crate::range_plan::adaptive() && self.stalls == 0 && self.zip_buffer.is_some() {
+            return 0.2;
         }
         // A marker can shrink the read window while mpv is already stalled.
         self.zip_buffer.map_or(wait, |(_, seconds)| wait.min(seconds as f64 - 0.5))
+    }
+
+    pub fn apply_wait(&mut self, m: &Mpv, remaining: f64, buffered: f64) {
+        let average = match (m.get_property::<i64>("file-size"), m.get_property::<f64>("duration")) {
+            (Ok(size), Ok(duration)) if size > 0 && duration > 0. => size as f64 / duration,
+            _ => 0.,
+        };
+        let observed = if buffered >= 0.5 {
+            forward_bytes(m).unwrap_or_default() as f64 / buffered
+        } else { 0. };
+        let wait = capacity_wait(self.pause_wait(remaining),
+            m.get_property::<f64>("cache-secs").unwrap_or_default(),
+            m.get_property::<i64>("demuxer-max-bytes").unwrap_or_default() as f64,
+            average.max(observed));
+        if self.last_wait != Some(wait) && m.set_property("cache-pause-wait", wait).is_ok() {
+            self.last_wait = Some(wait);
+        }
     }
 
     pub fn detach_disk(&mut self) {
@@ -112,6 +138,7 @@ impl Remote {
         self.switch = None;
         self.sample = None;
         self.last_profile = None;
+        self.last_wait = None;
         self.zip_disk_ahead = 0.;
         self.buffer = 0.;
         self.stalls = 0;
@@ -153,17 +180,17 @@ impl Remote {
             || (stalled && self.stalled && buf >= 2.0
                 && elapsed.is_some_and(|d| buf - self.buffer >= 1.5 * d.as_secs_f64()));
         self.buffer = buf;
-        if disk_backed {
+        let adaptive = crate::range_plan::adaptive();
+        if disk_backed && !adaptive {
             self.stalls = 0;
             self.stalled = false;
             if self.last_profile != Some(u8::MAX) {
                 self.last_profile = Some(u8::MAX);
-                let _ = m.set_property("cache-pause-wait", if crate::range_plan::adaptive() { self.pause_wait(remaining) } else { 0.2 });
+                let _ = m.set_property("cache-pause-wait", 0.2_f64);
             }
             return Some(false);
         }
-        // Escalate stall recovery threshold after a stall completes so the first
-        // stall after open or seek uses the 2s threshold rather than jumping to 10s.
+        // A completed pause raises the target for the next recovery.
         if self.stalled && !stalled {
             self.stalls = (self.stalls + 1).min(2);
         } else if !stalled && buf > 15. {
@@ -173,6 +200,10 @@ impl Remote {
         if let Some((start, id)) = self.trace {
             let int = |name: &str| m.get_property::<i64>(name).unwrap_or(-1);
             eprintln!("remote open={id} ms={} buffer_s={buf:.2} forward_bytes={} bytes_s={} stalled={stalled} dropped={} avsync_s={:.3}",start.elapsed().as_millis(),forward_bytes(m).unwrap_or(-1),int("cache-speed"),int("decoder-frame-drop-count"),m.get_property::<f64>("avsync").unwrap_or_default());
+        }
+        if adaptive {
+            self.apply_wait(m, remaining, buf);
+            return Some(self.starving);
         }
         let profile = if recovering { 3 } else { self.stalls };
         if self.last_profile != Some(profile) || (stalled && remaining > 0.0 && remaining < 16.0) {
@@ -337,6 +368,14 @@ fn cache_state<T>(m: &Mpv, read: impl FnOnce(&sys::mpv_node) -> Option<T>) -> Op
 }
 
 #[test]
+fn adaptive_wait_is_capped_by_the_forward_packet_budget() {
+    assert_eq!(capacity_wait(15., 30., 20e6, 4e6), 4.5);
+    assert_eq!(capacity_wait(10., 6., 100e6, 4e6), 5.5);
+    assert_eq!(capacity_wait(5., 30., 100e6, 4e6), 5.);
+    assert_eq!(capacity_wait(10., 30., 100e6, 0.), 10.);
+}
+
+#[test]
 fn zip_recovery_fits_the_active_read_window() {
     let mut remote = Remote { stalls: 2, ..Default::default() };
     for (seconds, expected) in [(2, 1.5), (9, 8.5), (30, 15.)] {
@@ -347,7 +386,7 @@ fn zip_recovery_fits_the_active_read_window() {
 
 #[test]
 fn remote_stall_recovery_waits_ten_to_fifteen_seconds() {
-    assert_eq!(pause_wait_for_stalls(0, 120.0), 2.0);
+    assert_eq!(pause_wait_for_stalls(0, 120.0), if crate::range_plan::adaptive() {5.} else {2.});
     assert_eq!(pause_wait_for_stalls(1, 120.0), 10.0);
     assert_eq!(pause_wait_for_stalls(2, 120.0), 15.0);
     assert_eq!(pause_wait_for_stalls(5, 120.0), 15.0);
@@ -441,7 +480,7 @@ fn download_pressure_has_separate_pause_and_resume_thresholds() {
 }
 
 #[test]
-fn seek_resets_stall_profile_and_first_stall_stays_two_seconds() {
+fn seek_resets_stall_profile_to_initial_wait() {
     let m = Mpv::with_initializer(|init| {
         init.set_option("vo", "null")?;
         init.set_option("ao", "null")?;
@@ -456,7 +495,7 @@ fn seek_resets_stall_profile_and_first_stall_stays_two_seconds() {
     r.seek();
     assert_eq!(r.stalls, 0);
     assert!(!r.stalled);
-    assert_eq!(r.pause_wait(120.0), 2.0);
+    assert_eq!(r.pause_wait(120.0), if crate::range_plan::adaptive() {5.} else {2.});
     r.sample_with_disk(&m, 120.0, 0.0);
     assert_eq!(r.stalls, 0);
 }

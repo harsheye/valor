@@ -861,7 +861,11 @@ impl PlayerService {
                     let _ = mpv.set_property("demuxer-max-bytes", i64::from(ahead-s.reserved(ahead))*1_048_576);
                 }
                 remote.zip_buffer = Some((config, seconds));
-                let _ = mpv.set_property("cache-pause-wait", remote.pause_wait(until_skip.unwrap_or_default()));
+                if crate::range_plan::adaptive() {
+                    remote.apply_wait(mpv, until_skip.unwrap_or_default(), 0.);
+                } else {
+                    let _ = mpv.set_property("cache-pause-wait", remote.pause_wait(until_skip.unwrap_or_default()));
+                }
             }
         }
     }
@@ -4607,9 +4611,12 @@ fn configure_stream_buffer(mpv: &Mpv, config: NetworkCache, remote: &mut crate::
         // Avoid filling the whole buffer before the first bookmark lookup, and
         // start playback as soon as buffered frames arrive.
         let _ = mpv.set_property("cache-pause-initial", if crate::range_plan::adaptive() {"yes"} else {"no"});
-        configure_zip_buffer(mpv, config, 2);
-        let _ = mpv.set_property("cache-pause-wait", if crate::range_plan::adaptive() {1.5_f64} else {0.2});
-        (config, 2)
+        let window = if crate::range_plan::adaptive() { 6 } else { 2 };
+        configure_zip_buffer(mpv, config, window);
+        if !crate::range_plan::adaptive() {
+            let _ = mpv.set_property("cache-pause-wait", 0.2_f64);
+        }
+        (config, window)
     });
     if !zip {
         let _ = mpv.set_property("cache-pause-initial", "yes");
@@ -4626,7 +4633,7 @@ fn set_packet_limits(mpv: &Mpv, config: NetworkCache) {
 fn configure_remote_buffer(mpv: &Mpv, config: NetworkCache, disk: bool) {
     set_packet_limits(mpv, config);
     let _ = mpv.set_property("cache-secs", if disk { 30_f64 } else { 180_f64 });
-    let _ = mpv.set_property("cache-pause-wait", crate::remote::STALL_PAUSE_WAIT_SECS[0]);
+    let _ = mpv.set_property("cache-pause-wait", crate::remote::pause_wait_for_stalls(0, 0.));
     let _ = mpv.set_property("network-timeout", 90.0_f64);
     let _ = mpv.set_property("demuxer-readahead-secs", if disk { 20_f64 } else { 60_f64 });
     let _ = mpv.set_property("hr-seek", "no");
@@ -5157,7 +5164,7 @@ mod tests {
             assert_eq!(m.get_property::<f64>("cache-secs").unwrap(), expected);
             assert_eq!(m.get_property::<f64>("demuxer-readahead-secs").unwrap(), expected.min(20.));
         };
-        check(2.);
+        check(if crate::range_plan::adaptive() {6.} else {2.});
         player.update_zip_buffer(0, Some(9.5));
         check(9.);
         player.update_zip_buffer(0, Some(0.));
