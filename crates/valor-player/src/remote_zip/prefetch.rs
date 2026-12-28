@@ -209,6 +209,7 @@ impl State {
     fn failed(&mut self, base: u64, now: Instant) {
         self.workers = self.workers.saturating_sub(1).max(1);
         self.probe_cooldown_until = Some(now + Self::PROBE_COOLDOWN);
+        eprintln!("cache_miss source=zip offset={base} cause=prefetch_failed");
         self.retry.insert(base, now + Duration::from_secs(5));
     }
 
@@ -559,6 +560,7 @@ impl Media {
                     let mut pages = Vec::with_capacity(bases.len());
                     let mut sigs = Vec::with_capacity(bases.len());
                     for &b in &bases {
+                        eprintln!("cache_miss source=zip offset={b} cause=batch_uncached");
                         let page = Page::default();
                         let sig = Arc::new(BatchSignal::default());
                         pending.insert(b, (page.clone(), req.clone(), Some(sig.clone())));

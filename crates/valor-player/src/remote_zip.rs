@@ -1100,6 +1100,9 @@ impl Media {
                     if demand { self.meter.hit(); }
                     return Ok(page.clone());
                 }
+                if demand && pending.contains_key(&base) {
+                    eprintln!("cache_miss source=zip offset={base} cause=in_flight");
+                }
                 pending
                     .entry(base)
                     .or_insert_with(|| {
@@ -1126,6 +1129,9 @@ impl Media {
                         if demand { self.meter.hit(); }
                         return Ok(cached);
                     }
+                    let cause = if self.meter.cooldown(std::time::Instant::now()).is_some() { "throttled" }
+                        else if delay > 0 { "retry" } else { "uncached" };
+                    eprintln!("cache_miss source=zip offset={base} cause={cause}");
                     let data = self.read(base, PAGE.min(self.e.size - base), &request)?;
                     if request.cancelled(Some(self)) {
                         return Err(CANCELLED);

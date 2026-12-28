@@ -159,6 +159,9 @@ impl Manifest {
     }
 
     fn save(&self, path: &Path) -> io::Result<()> {
+        self.save_inner(path).inspect_err(|e| cache_write_error("manifest", 0, e))
+    }
+    fn save_inner(&self, path: &Path) -> io::Result<()> {
         if !valid_cache_key(&self.key)
             || self.size == 0
             || self.etag.chars().any(char::is_control)
@@ -298,6 +301,19 @@ fn start_cleanup() {
             thread::spawn(cleanup_worker);
         }
     }
+}
+
+// Keep signed URLs, file paths and provider response bodies out of diagnostics.
+fn cache_write_error(kind: &str, offset: u64, err: &io::Error) {
+    eprintln!("cache_write_error source={kind} offset={offset} kind={:?} errno={:?}",
+        err.kind(), err.raw_os_error());
+    #[cfg(test)]
+    WRITE_ERRORS.with(|n| n.set(n.get()+1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static WRITE_ERRORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct Store {
@@ -445,6 +461,11 @@ impl Store {
         anchor: Option<u64>,
         is_owned: impl Fn(u64) -> bool,
     ) -> io::Result<()> {
+        self.append_checked(pos, bytes, anchor, is_owned)
+            .inspect_err(|e| cache_write_error("direct", pos, e))
+    }
+    fn append_checked(&mut self, pos: u64, bytes: &[u8], anchor: Option<u64>,
+                      is_owned: impl Fn(u64) -> bool) -> io::Result<()> {
         let i = pos / BLOCK;
         if !self.sizes.contains_key(&i) {
             while self.sizes.len() + self.older.len() >= self.limits.slots {
@@ -824,8 +845,16 @@ impl PageCache {
         }
         let index = base / self.page_size;
         let expected = *self.pages.get(&index)?;
-        let data = fs::read(self.path(index)).ok()?;
+        let data = match fs::read(self.path(index)) {
+            Ok(data) => data,
+            Err(e) => {
+                eprintln!("cache_miss source=zip offset={base} cause=read_error kind={:?}", e.kind());
+                self.pages.remove(&index);
+                return None;
+            }
+        };
         if data.len() as u64 != expected {
+            eprintln!("cache_miss source=zip offset={base} cause=short_page");
             self.pages.remove(&index);
             return None;
         }
@@ -836,27 +865,31 @@ impl PageCache {
     }
 
     pub fn write(&mut self, base: u64, data: &[u8], focus: u64) {
+        if let Err(e) = self.write_checked(base, data, focus) {
+            cache_write_error("zip", base, &e);
+        }
+    }
+    fn write_checked(&mut self, base: u64, data: &[u8], focus: u64) -> io::Result<()> {
         if !base.is_multiple_of(self.page_size) || base >= self.total_size {
-            return;
+            return Err(io::ErrorKind::InvalidInput.into());
         }
         let expected = self.page_size.min(self.total_size - base);
         if data.len() as u64 != expected {
-            return;
+            return Err(io::ErrorKind::InvalidData.into());
         }
         let index = base / self.page_size;
         if !self.pages.contains_key(&index) && !self.trim(focus, expected) {
-            return;
+            return Err(io::ErrorKind::StorageFull.into());
         }
         let dest = self.path(index);
         let tmp = self.dir.join(format!("{}{index}.part.tmp", self.key));
-        if fs::write(&tmp, data).is_ok() && fs::rename(&tmp, &dest).is_ok() {
-            self.pages.insert(index, expected);
-            if self.heartbeat.elapsed() > Duration::from_secs(10) {
-                self.touch();
-            }
-        } else {
+        if let Err(e) = fs::write(&tmp, data).and_then(|_| fs::rename(&tmp, &dest)) {
             let _ = fs::remove_file(tmp);
+            return Err(e);
         }
+        self.pages.insert(index, expected);
+        if self.heartbeat.elapsed() > Duration::from_secs(10) { self.touch(); }
+        Ok(())
     }
 
     pub fn forward_bytes(&self) -> u64 {
@@ -1261,6 +1294,7 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
     };
     let mut block = vec![0; 128 * 1024];
     let mut waited = false;
+    let mut last_miss = None;
     while pos < end
         && !shared.stopped.load(Ordering::Acquire)
         && shared.reader.load(Ordering::Acquire) == generation
@@ -1282,7 +1316,21 @@ fn serve(mut stream: TcpStream, shared: &Shared, route: &str, url: &str) -> io::
             continue;
         };
         let len = (end - pos).min(block.len() as u64) as usize;
-        let n = store.read(pos, &mut block[..len])?;
+        let n = store.read(pos, &mut block[..len]).inspect_err(|e| {
+            eprintln!("cache_miss source=direct offset={pos} cause=read_error kind={:?}", e.kind());
+        })?;
+        if n == 0 && !waited {
+            let cause = if shared.meter.cooldown(Instant::now()).is_some() { "throttled" }
+                else if s.owners.contains_key(&(pos / BLOCK)) { "in_flight" }
+                else if store.sizes.contains_key(&(pos / BLOCK)) { "partial" }
+                else { "uncached" };
+            // A single 512 KiB page can arrive in many socket fragments.
+            let miss = (pos / BLOCK, cause);
+            if last_miss != Some(miss) {
+                eprintln!("cache_miss source=direct page={} offset={pos} cause={cause}", miss.0);
+                last_miss = Some(miss);
+            }
+        }
         if n > 0 && pos % BLOCK == 0 && !waited { shared.meter.hit(); }
         waited = n == 0;
         if n == 0 {
@@ -1644,6 +1692,7 @@ fn write_span_to_store(
         let piece = &data[..take];
         let existing = store.sizes.get(&block).copied().unwrap_or(0);
         if in_block > existing {
+            cache_write_error("direct_gap", pos, &io::ErrorKind::InvalidData.into());
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "write gap or evicted block",
@@ -1682,6 +1731,7 @@ fn write_pool_span(
         let piece = &data[..take];
         let existing = store.sizes.get(&block).copied().unwrap_or(0);
         if in_block != existing {
+            cache_write_error("direct_gap", pos, &io::ErrorKind::InvalidData.into());
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "write gap or evicted block",
@@ -3753,6 +3803,20 @@ mod tests {
         assert_eq!(session.cached_span_at(80., 65.), Some((60., 70.)));
         assert_eq!(session.cached_span_at(80., 50.), None);
         drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_page_write_is_reported_and_never_published() {
+        let dir = test_dir();
+        let mut cache = PageCache::open_in(dir.clone(), meta_path(&dir, "write"),
+            "abc-".into(), BLOCK, "v1", BLOCK, limits(2)).unwrap();
+        fs::create_dir(cache.path(0)).unwrap();
+        let before = WRITE_ERRORS.with(|n| n.get());
+        cache.write(0, &vec![7; BLOCK as usize], 0);
+        assert_eq!(WRITE_ERRORS.with(|n| n.get()), before + 1);
+        assert!(!cache.contains(0));
+        drop(cache);
         fs::remove_dir_all(dir).unwrap();
     }
 
