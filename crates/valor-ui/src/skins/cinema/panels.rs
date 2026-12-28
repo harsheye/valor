@@ -1697,11 +1697,17 @@ pub fn render_stats_panel(
                     if let Some((active, limit)) = snapshot.zip_connections {
                         kv(ui, "Connections", format!("{active} / {limit}"), None);
                     }
+                    if let Some(stats) = snapshot.range_stats {
+                        kv(ui, "Contiguous cache", if stats.ready_bytes == 0 { "0 B".into() }
+                            else { crate::media_stats::fmt_bytes(stats.ready_bytes) }, None);
+                        kv(ui, "Cache hits", stats.cache_hits.to_string(), None);
+                        kv(ui, "Range retries", stats.retries.to_string(), None);
+                    }
                     let buffered_ahead = snapshot
                         .ram_ranges
                         .iter()
-                        .chain(snapshot.disk_ranges.iter())
-                        .filter(|(s, e)| *s <= snapshot.position_secs + 1.0 && *e >= snapshot.position_secs)
+                        .chain(snapshot.disk_ranges.iter().filter(|_| snapshot.range_stats.is_none()))
+                        .filter(|(s, e)| *s <= snapshot.position_secs + 0.01 && *e >= snapshot.position_secs)
                         .map(|(_, e)| (e - snapshot.position_secs).max(0.0))
                         .fold(0.0_f64, f64::max);
                     kv(

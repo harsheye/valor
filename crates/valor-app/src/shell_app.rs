@@ -4110,8 +4110,13 @@ impl eframe::App for ValorShellApp {
         let torrent_playback = torrent_hash.is_some();
         if source.starts_with("http://127.0.0.1:") && source.contains("/valor-zip/") {
             if let Some(stream) = &self.network.stream {
+                if stream.access_denied(source) {
+                    snapshot.state = PlaybackState::Error;
+                    snapshot.error_message = Some("VAL-102".into());
+                }
                 snapshot.transfer = stream.transfer(source);
                 snapshot.zip_connections = stream.connections(source);
+                snapshot.range_stats = stream.range_stats(source);
                 let cache_id = egui::Id::unique("valor_zip_disk_ranges_cache");
                 let cached = ctx.data(|d| {
                     d.get_temp::<(u64, std::time::Instant, Vec<(f64, f64)>)>(cache_id)
@@ -5095,6 +5100,11 @@ impl eframe::App for ValorShellApp {
                 use valor_ui::playback_dialog::Choice;
                 match stream_ui::remote_issue(ui, stream_reduced, raw, stream_ui::Recovery::Retry) {
                     Some(Choice::Retry) => {
+                        if let Some(stream) = &self.network.stream {
+                            if let Some(url) = snapshot.path.as_deref().and_then(|p| p.to_str()) {
+                                stream.retry_access(url);
+                            }
+                        }
                         send(PlayerCommand::Retry { token: snapshot.token });
                         action.retry_playback = true;
                     }
