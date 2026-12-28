@@ -45,6 +45,48 @@ impl From<NetworkCache> for Limits {
     }
 }
 
+const DISK_RESERVE: u64 = 512 << 20;
+const RAM_SLOTS: usize = 64;
+
+#[cfg(unix)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: name is NUL-terminated and statvfs initializes info on success.
+    unsafe {
+        if libc::statvfs(name.as_ptr(), info.as_mut_ptr()) != 0 { return None; }
+        let info = info.assume_init();
+        Some((info.f_bavail as u64).saturating_mul(info.f_frsize as u64))
+    }
+}
+
+#[cfg(windows)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(path: *const u16, available: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+    }
+    let name: Vec<_> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut available = 0;
+    // SAFETY: valid terminated path and writable output, unused outputs are optional.
+    unsafe { (GetDiskFreeSpaceExW(name.as_ptr(), &mut available, std::ptr::null_mut(),
+        std::ptr::null_mut()) != 0).then_some(available) }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn free_space(_: &Path) -> Option<u64> { None }
+
+#[cfg(test)]
+thread_local! { static FORCED_FREE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) }; }
+
+fn can_store(dir: &Path, bytes: u64) -> bool {
+    #[cfg(test)]
+    if let Some(n) = FORCED_FREE.with(|v| v.get()) { return n >= DISK_RESERVE.saturating_add(bytes); }
+    free_space(dir).is_some_and(|n| n >= DISK_RESERVE.saturating_add(bytes))
+}
+
 const TICK: Duration = Duration::from_secs(2);
 
 #[cfg(not(test))]
@@ -317,6 +359,9 @@ thread_local! {
 }
 
 struct Store {
+    // RAM blocks have the same prefix semantics but are never persisted.
+    ram: BTreeMap<u64, Vec<u8>>,
+    memory_only: bool,
     _guard: File,
     dir: PathBuf,
     key: String,
@@ -339,6 +384,8 @@ impl Store {
         }
         let guard = lock_wait(&dir, Duration::from_secs(2))?;
         let mut store = Self {
+            ram: BTreeMap::new(),
+            memory_only: false,
             _guard: guard,
             dir,
             key,
@@ -444,8 +491,7 @@ impl Store {
                 std::cmp::Reverse(index.abs_diff(cursor).saturating_mul(weight)))
         });
         for victim in candidates.into_iter().take(remove) {
-            fs::remove_file(self.path(victim))?;
-            self.sizes.remove(&victim);
+            self.remove_block(victim)?;
         }
         Ok(())
     }
@@ -464,6 +510,16 @@ impl Store {
         self.append_checked(pos, bytes, anchor, is_owned)
             .inspect_err(|e| cache_write_error("direct", pos, e))
     }
+    fn remove_block(&mut self, index: u64) -> io::Result<()> {
+        if self.ram.remove(&index).is_none() { fs::remove_file(self.path(index))?; }
+        self.sizes.remove(&index);
+        Ok(())
+    }
+
+    fn forward_limit(&self, requested: u64) -> u64 {
+        if self.memory_only { requested.min((RAM_SLOTS as u64 / 2) * BLOCK) } else { requested }
+    }
+
     fn append_checked(&mut self, pos: u64, bytes: &[u8], anchor: Option<u64>,
                       is_owned: impl Fn(u64) -> bool) -> io::Result<()> {
         let i = pos / BLOCK;
@@ -487,8 +543,7 @@ impl Store {
                             k.abs_diff(target),
                         ))
                         .ok_or(io::ErrorKind::StorageFull)?;
-                    fs::remove_file(self.path(victim))?;
-                    self.sizes.remove(&victim);
+                    self.remove_block(victim)?;
                 }
             }
         }
@@ -497,11 +552,35 @@ impl Store {
         {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.path(i))?;
-        file.write_all(bytes)?;
+        if offset == 0 && !self.memory_only && !can_store(&self.dir, BLOCK) {
+            eprintln!("cache_fallback source=direct cause=low_disk");
+            self.memory_only = true;
+        }
+        if !self.memory_only && !self.ram.contains_key(&i) {
+            let write = OpenOptions::new().create(true).append(true).open(self.path(i))
+                .and_then(|mut file| file.write_all(bytes));
+            if let Err(e) = write {
+                cache_write_error("direct", pos, &e);
+                self.memory_only = true;
+            }
+        }
+        if self.memory_only || self.ram.contains_key(&i) {
+            if !self.ram.contains_key(&i) {
+                if self.ram.len() >= RAM_SLOTS {
+                    let cursor = anchor.unwrap_or(i);
+                    let victim = self.ram.keys().copied()
+                        .filter(|&k| k != cursor && !is_owned(k))
+                        .max_by_key(|k| k.abs_diff(cursor)).ok_or(io::ErrorKind::StorageFull)?;
+                    self.remove_block(victim)?;
+                }
+                let mut prefix = vec![0; offset as usize];
+                if offset > 0 { File::open(self.path(i))?.read_exact(&mut prefix)?; }
+                // A partially written tail must never be reused by a later session.
+                let _ = fs::remove_file(self.path(i));
+                self.ram.insert(i, prefix);
+            }
+            self.ram.get_mut(&i).unwrap().extend_from_slice(bytes);
+        }
         self.sizes.insert(i, offset + bytes.len() as u64);
         Ok(())
     }
@@ -512,6 +591,9 @@ impl Store {
             .is_some_and(|len| *len > pos % BLOCK)
         {
             return Ok(0);
+        }
+        if let Some(bytes) = self.ram.get(&(pos / BLOCK)) {
+            return (&bytes[(pos % BLOCK) as usize..]).read(buf);
         }
         let mut file = File::open(self.path(pos / BLOCK))?;
         file.seek(SeekFrom::Start(pos % BLOCK))?;
@@ -864,10 +946,16 @@ impl PageCache {
         Some(data)
     }
 
-    pub fn write(&mut self, base: u64, data: &[u8], focus: u64) {
+    pub fn write(&mut self, base: u64, data: &[u8], focus: u64) -> bool {
+        if !can_store(&self.dir, data.len() as u64) {
+            eprintln!("cache_fallback source=zip offset={base} cause=low_disk");
+            return false;
+        }
         if let Err(e) = self.write_checked(base, data, focus) {
             cache_write_error("zip", base, &e);
+            return false;
         }
+        true
     }
     fn write_checked(&mut self, base: u64, data: &[u8], focus: u64) -> io::Result<()> {
         if !base.is_multiple_of(self.page_size) || base >= self.total_size {
@@ -2324,6 +2412,7 @@ impl RangePool {
             } else {
                 limits.ahead
             };
+            let ahead = store.forward_limit(ahead);
             let contiguous = store.next_gap(playhead).min(size).saturating_sub(playhead);
             let plan = compute_window_plan(
                 playhead,
@@ -3150,7 +3239,7 @@ fn download(shared: &Arc<Shared>, url: &str, dir: &Path, meta: &Path, limits: Li
             retry_at = None;
         }
         let gap = store.next_gap(offset);
-        if gap >= size || gap >= offset.saturating_add(limits.ahead)
+        if gap >= size || gap >= offset.saturating_add(store.forward_limit(limits.ahead))
             || (shared.scrubbing.load(Ordering::Acquire) && gap > offset)
         {
             shared.wake.wait_for(&mut s, Duration::from_millis(250));
@@ -3803,6 +3892,31 @@ mod tests {
         assert_eq!(session.cached_span_at(80., 65.), Some((60., 70.)));
         assert_eq!(session.cached_span_at(80., 50.), None);
         drop(session);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn low_disk_uses_bounded_ram_without_writing_pages() {
+        let dir = test_dir();
+        let mut store = Store::open(dir.clone(), "abc-".into(), limits(100)).unwrap();
+        FORCED_FREE.with(|v| v.set(Some(DISK_RESERVE)));
+        for i in 0..70 {
+            store.append(i * BLOCK, &[i as u8]).unwrap();
+        }
+        FORCED_FREE.with(|v| v.set(None));
+        assert_eq!(store.ram.len(), RAM_SLOTS);
+        assert!(!store.path(69).exists());
+        let mut out = [0];
+        assert_eq!(store.read(69 * BLOCK, &mut out).unwrap(), 1);
+        assert_eq!(out, [69]);
+        drop(store);
+        let mut zip = PageCache::open_in(dir.clone(), meta_path(&dir, "low"),
+            "abc-".into(), BLOCK, "v1", BLOCK, limits(2)).unwrap();
+        FORCED_FREE.with(|v| v.set(Some(DISK_RESERVE + BLOCK - 1)));
+        let wrote = zip.write(0, &vec![0; BLOCK as usize], 0);
+        FORCED_FREE.with(|v| v.set(None));
+        assert!(!wrote && !zip.contains(0));
+        drop(zip);
         fs::remove_dir_all(dir).unwrap();
     }
 

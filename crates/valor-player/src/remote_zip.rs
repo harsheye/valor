@@ -1138,11 +1138,15 @@ impl Media {
                     }
                     if !self.store_staged(base, &data)? {
                         let focus = self.disk_focus();
-                        if let Some(disk) = self.disk.lock().as_mut() {
+                        let mut slot = self.disk.lock();
+                        if let Some(disk) = slot.as_mut() {
                             if request.cancelled(Some(self)) {
                                 return Err(CANCELLED);
                             }
-                            disk.write(base, &data, focus);
+                            if !disk.write(base, &data, focus) {
+                                slot.take();
+                                self.prefetch.offsets.lock().clear();
+                            }
                         }
                     }
                     Ok(data)
@@ -1246,11 +1250,15 @@ impl Media {
             let page = pages_owned[idx].upgrade().ok_or(CANCELLED)?;
             let sig = &sigs_owned[idx];
             let focus = media.disk_focus();
-            if let Some(disk) = media.disk.lock().as_mut() {
+            {
+                let mut slot = media.disk.lock();
                 if req_chk.cancelled(Some(&media)) || media.epoch() != epoch {
                     return Err(CANCELLED);
                 }
-                disk.write(b, &slice, focus);
+                if slot.as_mut().is_some_and(|disk| !disk.write(b, &slice, focus)) {
+                    slot.take();
+                    media.prefetch.offsets.lock().clear();
+                }
             }
             let _ = page.set(Ok(slice));
             if b >= focus && (b <= focus.saturating_add(8 * PAGE) || media.disk.lock().is_none()) {
