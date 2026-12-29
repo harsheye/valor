@@ -372,9 +372,27 @@ impl MusicEq {
     pub const HZ: [u32; 10] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Downloader {
+    #[default]
+    Adaptive,
+    Conservative,
+}
+
+impl Downloader {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Adaptive => "Buffer-based",
+            Self::Conservative => "Throughput-based",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkCache {
+    pub downloader: Downloader,
+    pub lock_downloader: bool,
     pub disk_enabled: bool,
     pub disk_mb: i32,
     pub disk_forward_pct: i32,
@@ -406,6 +424,8 @@ fn default_player_ram() -> i32 {
 impl Default for NetworkCache {
     fn default() -> Self {
         Self {
+            downloader: Downloader::Adaptive,
+            lock_downloader: false,
             disk_enabled: true,
             disk_mb: 3000,
             disk_forward_pct: 50,
@@ -706,7 +726,7 @@ impl Settings {
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{Downloader, Settings};
 
     #[test]
     fn settings_replace_valid_files_and_preserve_unreadable_config() {
@@ -740,6 +760,10 @@ mod tests {
         }
         let saved: Settings = toml::from_str("version = 1\n[network_cache]\nram_mib = 40").unwrap();
         assert_eq!(saved.network_cache.ram_split(), (32, 8));
+        assert_eq!(saved.network_cache.downloader, Downloader::Adaptive);
+        assert!(!saved.network_cache.lock_downloader);
+        s.network_cache.downloader = Downloader::Conservative;
+        s.network_cache.lock_downloader = true;
         s.network_cache.disk_enabled = false;
         s.network_cache.ram_mib = 256;
         s.network_cache.ram_forward_pct = 25;

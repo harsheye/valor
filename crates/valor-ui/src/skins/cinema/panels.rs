@@ -1698,6 +1698,15 @@ pub fn render_stats_panel(
                         kv(ui, "Connections", format!("{active} / {limit}"), None);
                     }
                     if let Some(stats) = snapshot.range_stats {
+                        if let Some(mode) = stats.downloader {
+                            kv(ui, "Downloader", mode.label().into(), None);
+                        }
+                        if stats.media_bytes_per_second > 0 {
+                            kv(ui, "Media average", format!("{}/s", crate::media_stats::fmt_bytes(stats.media_bytes_per_second)), None);
+                        }
+                        if stats.cooldown_secs > 0 {
+                            kv(ui, "Retry wait", format!("{}s", stats.cooldown_secs), None);
+                        }
                         kv(ui, "Contiguous cache", if stats.ready_bytes == 0 { "0 B".into() }
                             else { crate::media_stats::fmt_bytes(stats.ready_bytes) }, None);
                         kv(ui, "Cache hits", stats.cache_hits.to_string(), None);

@@ -184,3 +184,90 @@ fn preserves_resolved_title_for_temporary_stream_key() {
         Some("Dune Part Two (2024)")
     );
 }
+
+/// Match the entire release title while allowing filename separators and TMDB punctuation.
+pub(super) fn title_pattern(title: &str) -> Option<regex::Regex> {
+    let words: Vec<_> = title
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(regex::escape)
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let sep = r"[^\p{L}\p{N}]";
+    regex::Regex::new(&format!(
+        r"(?i)\A{sep}*{}{sep}*\z",
+        words.join(&format!("{sep}+"))
+    ))
+    .ok()
+}
+
+fn remote_hit(
+    results: &[serde_json::Value],
+    pattern: &regex::Regex,
+    year: Option<u32>,
+) -> Option<u64> {
+    let mut hits = results
+        .iter()
+        .filter(|hit| {
+            ["title", "name", "original_title", "original_name"]
+                .iter()
+                .filter_map(|key| hit[*key].as_str())
+                .any(|s| pattern.is_match(s))
+                && year.is_none_or(|y| {
+                    ["release_date", "first_air_date"]
+                        .iter()
+                        .filter_map(|key| hit[*key].as_str()?.get(..4)?.parse::<u32>().ok())
+                        .any(|v| v == y)
+                })
+        })
+        .filter_map(|hit| hit["id"].as_u64().filter(|id| *id > 0));
+    let first = hits.next()?;
+    hits.all(|id| id == first).then_some(first)
+}
+
+pub(super) fn search_id(token: &str, kind: &str, title: &str, year: Option<u32>) -> Option<u64> {
+    if valor_player::is_generic_or_opaque_remote_title(title) {
+        return None;
+    }
+    let pattern = title_pattern(title)?;
+    let mut url = format!(
+        "https://api.themoviedb.org/3/search/{kind}?query={}",
+        url_encode_query(title)
+    );
+    if let Some(year) = year {
+        let field = if kind == "tv" {
+            "first_air_date_year"
+        } else {
+            "primary_release_year"
+        };
+        url.push_str(&format!("&{field}={year}"));
+    }
+    let search = tmdb_get_json(token, &url)?;
+    remote_hit(search["results"].as_array()?, &pattern, year)
+}
+
+#[test]
+fn remote_match_requires_unique_full_title_and_year() {
+    use serde_json::json;
+    let hits = [
+        json!({"id":1,"title":"Dark Matter Returns","popularity":1000}),
+        json!({"id":2,"name":"Dark Matter","first_air_date":"2015-06-12"}),
+        json!({"id":3,"name":"Other","original_name":"Dark: Matter","first_air_date":"2024-05-08"}),
+    ];
+    let pattern = title_pattern("DARK.matter").unwrap();
+    assert_eq!(remote_hit(&hits, &pattern, Some(2024)), Some(3));
+    assert_eq!(remote_hit(&hits, &pattern, None), None);
+    assert_eq!(remote_hit(&hits, &pattern, Some(2000)), None);
+    assert_eq!(remote_hit(&hits[..1], &pattern, None), None);
+    assert!(!title_pattern("It").unwrap().is_match("Titanic"));
+    assert!(title_pattern("...").is_none());
+}
+
+// ZIP inspection uses the entry name as the lookup path before a stream exists.
+pub(super) fn is_remote(item: &valor_core::models::MediaItem) -> bool {
+    valor_core::network_history::is_network(&item.file_path)
+        || item.fingerprint.starts_with("zip-")
+        || item.fingerprint.starts_with("torrent-")
+}

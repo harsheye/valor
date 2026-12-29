@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-1.2.0-E50914" alt="Valor v1.2.0">
+  <img src="https://img.shields.io/badge/Version-1.2.1-E50914" alt="Valor v1.2.1">
   <img src="https://img.shields.io/badge/Rust-2021-orange?logo=rust" alt="Rust 2021">
   <img src="https://img.shields.io/badge/UI-eframe%20%2F%20egui-blue" alt="eframe / egui">
   <img src="https://img.shields.io/badge/Video-libmpv-green" alt="libmpv">
@@ -19,25 +19,19 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/harsheye/valor/releases/tag/v1.2.0"><strong>Download v1.2.0</strong></a> ·
-  <a href="docs/releases/v1.2.0.md">Release Notes</a> ·
+  <a href="https://github.com/harsheye/valor/releases/tag/v1.2.1"><strong>Download v1.2.1</strong></a> ·
+  <a href="docs/releases/v1.2.1.md">Release Notes</a> ·
   <a href="#-how-to-use">How to Use</a> ·
   <a href="#-quick-start">Build from Source</a>
 </p>
 
 ---
 
-## What’s new in 1.2.0
+## What’s new in 1.2.1 for macOS
 
-**Paste a link to get started.** Valor checks whether it points to a video or an archive. Preview the movie, pick an episode or correct a TMDB match before playing. You can paste a new video into Resume without carrying over another title’s position.
+In the Netflix theme, paste a video or ZIP link to preview the title, resume playback or choose an episode. Remote videos, ZIPs and torrents now share the same loading layout. Valor checks the full title and year before selecting a match.
 
-| Task | Where to go |
-| --- | --- |
-| Play a folder | Open **This Mac** or **This PC** and press the play button on a folder card. |
-| Correct a series title | Choose **Change match** in the ZIP preview. Search by title or TMDB ID and select a result for all episodes. |
-| Find a recent session | Open **History**, choose a day and narrow the list by media type or playback status. |
-| Keep resume points without a viewing log | Turn off **Keep watch history** and leave **Save playback progress** on in Settings. |
-| Share one local video | In the Cast panel choose **Share this file**, then **Copy link**. Anyone on the local network with the link can play it until you stop sharing or end playback. |
+Open **Settings → Playback → Downloader tester** to compare Adaptive and Conservative on your link. You can set a preferred downloader or lock your choice. Direct and ZIP streams can fall back to a limited memory cache when disk space runs low.
 
 ## Screenshots
 
@@ -92,11 +86,9 @@ Captured in Valor 1.2.0 on macOS with a sample library. Select any screenshot to
 ## 🧭 How to Use
 
 ### 1. Download &amp; Install
-Grab the latest builds from [**Releases (v1.2.0)**](https://github.com/harsheye/valor/releases/tag/v1.2.0):
-- **Apple Silicon Mac:** Open `Valor.dmg` and drag **Valor** into **Applications**. (Ad hoc signed, not notarized.)
-- **Windows x64 (Installer):** Run `Valor-Setup.exe`. Choose **Install** on a fresh PC, or **Update** if Valor is already in `%LOCALAPPDATA%\Valor` (quit from the system tray first — your library, history, and settings stay intact).
-- **Windows x64 (Portable):** Extract `Valor-Windows-x64-Portable.zip` and run `valor-app.exe` keeping `libmpv-2.dll` and `tools\` beside it.
-- Verify downloads using the attached `SHA256SUMS`.
+- **Apple Silicon Mac** — [Download Valor v1.2.1](https://github.com/harsheye/valor/releases/download/v1.2.1/Valor.dmg). Open the DMG and drag Valor into Applications. The app is signed locally and has not been notarized by Apple.
+- **Windows x64** — [Download the v1.2.0 installer or portable ZIP](https://github.com/harsheye/valor/releases/tag/v1.2.0). Quit Valor from the system tray before updating. For the portable build, extract the whole archive and run `valor-app.exe`.
+- Verify downloads using the `SHA256SUMS` file attached to the corresponding release.
 
 ### 2. Enable the Netflix Theme &amp; Cinema Player
 1. Open **Settings → Appearance** and select the **Netflix** theme.
@@ -248,7 +240,7 @@ CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs formatting, cli
 
 ## 📖 Documentation
 
-- [`docs/releases/v1.2.0.md`](docs/releases/v1.2.0.md) — latest release notes.
+- [`docs/releases/v1.2.1.md`](docs/releases/v1.2.1.md) — latest release notes.
 - [`docs/REMOTE_ZIP_PLAYBACK.md`](docs/REMOTE_ZIP_PLAYBACK.md) — remote ZIP archive streaming architecture and tests.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — toolkit decisions, database schema, HDR analysis, benchmarks.
 - [`docs/SHELL_SPEC.md`](docs/SHELL_SPEC.md) — shell layout, surfaces, typography, and spacing tokens.

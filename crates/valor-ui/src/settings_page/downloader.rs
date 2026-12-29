@@ -1,0 +1,729 @@
+use super::{action_button, ButtonVariant, ShellTokens, Ui};
+use std::{
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use valor_core::settings::{Downloader, NetworkCache};
+
+use egui::{pos2, vec2, Align2, FontId, RichText, Sense, Stroke};
+use valor_player::downloader_test::Reading;
+const MODES: [Downloader; 2] = [Downloader::Adaptive, Downloader::Conservative];
+
+#[derive(Default, Clone)]
+struct Run {
+    link: String,
+    duration: String,
+    samples: [Vec<(f64, f64)>; 2],
+    results: [Option<Reading>; 2],
+}
+#[derive(Default)]
+pub(crate) struct Tester {
+    run: Run,
+    history: Vec<Run>,
+    pending: Option<mpsc::Receiver<(usize, Reading)>>,
+    cancel: Option<mpsc::Sender<()>>,
+    draft: Option<(Downloader, bool)>,
+    current: Option<usize>,
+    paste: bool,
+}
+fn trial(
+    link: &str,
+    mode: Downloader,
+    duration: f64,
+    cancel: &mpsc::Receiver<()>,
+    send: impl Fn(Reading) + Send,
+) -> std::io::Result<String> {
+    // The parent owns the scratch folder so even cancelling a stuck worker cleans up its cache.
+    let dir = tempfile::tempdir()?;
+    let mut cmd = Command::new(std::env::current_exe()?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .arg("--valor-downloader-test")
+        .arg(format!("{mode:?}").to_ascii_lowercase())
+        .arg(duration.to_string())
+        .arg("--json")
+        .env("TMPDIR", dir.path())
+        .env("TEMP", dir.path())
+        .env("TMP", dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let start = Instant::now();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut finished = false;
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(value) = serde_json::from_str::<Reading>(&line) {
+                    finished |= !matches!(value, Reading::Sample { .. });
+                    send(value);
+                }
+            }
+            finished
+        });
+        let result = (|| {
+            writeln!(child.stdin.take().unwrap(), "{link}")?;
+            loop {
+                if let Some(status) = child.try_wait()? {
+                    return Ok(if status.success() {
+                        String::new()
+                    } else {
+                        "Test unavailable".into()
+                    });
+                }
+                if start.elapsed() > Duration::from_secs(50) {
+                    return Ok("Timed out".into());
+                }
+                if !matches!(
+                    cancel.recv_timeout(Duration::from_millis(100)),
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                ) {
+                    return Ok("Cancelled".into());
+                }
+            }
+        })();
+        let _ = child.kill();
+        let _ = child.wait();
+        if !reader.join().unwrap_or(false) && matches!(&result,Ok(v) if v.is_empty()) {
+            return Ok("No readings received".into());
+        }
+        result
+    })
+}
+impl Tester {
+    fn start(&mut self, modes: Vec<usize>, duration: f64, ctx: egui::Context) {
+        let link = self.run.link.trim().to_owned();
+        let (tx, rx) = mpsc::channel();
+        let (stop, cancel) = mpsc::channel();
+        self.cancel = Some(stop);
+        self.pending = Some(rx);
+        self.current = modes.first().copied();
+        self.run.results = Default::default();
+        self.run.samples = Default::default();
+        std::thread::spawn(move || {
+            for i in modes {
+                if !matches!(cancel.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    break;
+                }
+                let send = |value| {
+                    let _ = tx.send((i, value));
+                    ctx.request_repaint();
+                };
+                send(Reading::Sample {
+                    seconds: 0.,
+                    mbps: 0.,
+                });
+                let error = trial(&link, MODES[i], duration, &cancel, send)
+                    .unwrap_or_else(|_| "Could not start test".into());
+                if !error.is_empty() {
+                    send(Reading::Failed(error));
+                }
+            }
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.pending else { return };
+        loop {
+            match rx.try_recv() {
+                Ok((i, Reading::Sample { seconds, mbps })) => {
+                    self.current = Some(i);
+                    self.run.samples[i].push((seconds, mbps));
+                }
+                Ok((i, value)) => self.run.results[i] = Some(value),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(_) => {
+                    self.pending = None;
+                    self.current = None;
+                    self.cancel = None;
+                    self.history.insert(0, self.run.clone());
+                    self.history.truncate(12);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        t: &ShellTokens,
+        cache: &mut NetworkCache,
+        items: &[crate::shell_state::ServerMediaItem],
+    ) {
+        self.poll();
+        let busy = self.pending.is_some();
+        ui.spacing_mut().item_spacing.y = 8.;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Downloader tester")
+                    .size(23.)
+                    .strong()
+                    .color(t.text_primary),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    egui::ComboBox::from_id_salt("download_history")
+                        .selected_text("History")
+                        .show_ui(ui, |ui| {
+                            if self.history.is_empty() {
+                                ui.label("No tests this session");
+                            }
+                            for (i, run) in self.history.iter().enumerate() {
+                                let host = crate::media_stats::inspect_url(&run.link).host;
+                                let speeds = run
+                                    .results
+                                    .iter()
+                                    .filter_map(|v| match v {
+                                        Some(Reading::Complete { mbps, .. }) => {
+                                            Some(format!("{mbps:.2}"))
+                                        }
+                                        _ => None,
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(" / ");
+                                if ui
+                                    .button(format!(
+                                        "#{}   {host}   {speeds} MB/s",
+                                        self.history.len() - i
+                                    ))
+                                    .clicked()
+                                {
+                                    self.run = run.clone();
+                                    ui.close();
+                                }
+                            }
+                            if !self.history.is_empty() && ui.button("Clear history").clicked() {
+                                self.history.clear();
+                                ui.close();
+                            }
+                        });
+                });
+            });
+        });
+        let old = self.run.link.clone();
+        if self.paste {
+            if let Some(s) = ui.input_mut(|i| {
+                let at = i
+                    .events
+                    .iter()
+                    .position(|v| matches!(v, egui::Event::Paste(_)))?;
+                match i.events.remove(at) {
+                    egui::Event::Paste(s) => Some(s),
+                    _ => None,
+                }
+            }) {
+                self.run.link = s.trim().to_owned();
+                self.paste = false;
+            }
+        }
+        let narrow = ui.available_width() < 640.;
+        let mut compare = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!busy, |ui| {
+                let width = (ui.available_width() - if narrow { 100. } else { 260. }).max(95.);
+                let id = ui.make_persistent_id("test_url");
+                let field_width = (width - 65.).max(60.);
+                let url = crate::media_stats::inspect_url(&self.run.link);
+                if !url.host.is_empty()
+                    && !self.run.link.is_empty()
+                    && !ui.memory(|m| m.has_focus(id))
+                {
+                    let title = items
+                        .iter()
+                        .find(|m| m.stream_url == self.run.link)
+                        .map(|m| m.title.as_str());
+                    let display = title
+                        .map_or_else(|| url.host.clone(), |v| format!("{}   /   {v}", url.host));
+                    if ui
+                        .add_sized(
+                            [field_width + 16., 36.],
+                            egui::Button::new(RichText::new(display).color(t.text_primary))
+                                .fill(t.field_fill)
+                                .stroke(Stroke::new(1., t.field_border))
+                                .truncate(),
+                        )
+                        .on_hover_text("Edit link")
+                        .clicked()
+                    {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
+                } else {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.run.link)
+                            .id(id)
+                            .desired_width(field_width)
+                            .hint_text("Paste a media URL")
+                            .password(true)
+                            .margin(egui::Margin::symmetric(8, 10)),
+                    );
+                    if edit.lost_focus() {
+                        self.paste = false;
+                    }
+                }
+                egui::ComboBox::from_id_salt("source_links")
+                    .width(27.)
+                    .selected_text("")
+                    .show_ui(ui, |ui| {
+                        let mut count = 0;
+                        for m in items.iter().filter(|m| m.server_kind == "network-direct") {
+                            count += 1;
+                            let host = crate::media_stats::inspect_url(&m.stream_url).host;
+                            if ui
+                                .selectable_label(
+                                    self.run.link == m.stream_url,
+                                    format!("{} · {host}", m.title),
+                                )
+                                .clicked()
+                            {
+                                self.run.link = m.stream_url.clone();
+                                ui.close();
+                            }
+                        }
+                        if count == 0 {
+                            ui.label("No saved direct links");
+                        }
+                    });
+                if action_button(ui, "Paste", ButtonVariant::Default, t).clicked() {
+                    ui.memory_mut(|m| m.request_focus(id));
+                    self.paste = true;
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+            });
+            if busy {
+                if action_button(ui, "Cancel", ButtonVariant::Default, t).clicked() {
+                    self.cancel = None;
+                    self.pending = None;
+                    self.current = None;
+                }
+            } else if action_button(ui, "▶  Compare both", ButtonVariant::Primary, t).clicked() {
+                compare = true;
+            }
+        });
+        if old != self.run.link {
+            self.run = Run {
+                link: self.run.link.trim().to_owned(),
+                ..Default::default()
+            };
+        }
+        let link = self.run.link.trim();
+        let known = items
+            .iter()
+            .find(|m| m.stream_url == link && m.duration_secs > 0.)
+            .map(|m| m.duration_secs);
+        let valid = (link.starts_with("https://") || link.starts_with("http://"))
+            && !link.contains(char::is_whitespace);
+        let mut single = None;
+        ui.horizontal_wrapped(|ui| {
+            if busy {
+                ui.spinner();
+                if let Some(i) = self.current {
+                    ui.label(format!("Testing {}…", MODES[i].label()));
+                }
+            } else {
+                if valid {
+                    ui.label(
+                        RichText::new(crate::media_stats::inspect_url(link).host)
+                            .color(t.text_secondary),
+                    );
+                }
+                ui.label("Runtime (min)");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.run.duration)
+                            .desired_width(66.)
+                            .hint_text(
+                                known.map_or("Optional".into(), |s| format!("{:.1}", s / 60.)),
+                            ),
+                    )
+                    .changed()
+                {
+                    self.run.results = Default::default();
+                    self.run.samples = Default::default();
+                }
+                ui.menu_button("Test one", |ui| {
+                    for (i, m) in MODES.iter().enumerate() {
+                        if ui.button(m.label()).clicked() {
+                            single = Some(i);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+        let duration = if self.run.duration.is_empty() {
+            Some(known.unwrap_or_default())
+        } else {
+            self.run
+                .duration
+                .parse::<f64>()
+                .ok()
+                .map(|m| m * 60.)
+                .filter(|s| s.is_finite() && *s > 0.)
+        };
+        if !valid && (!link.is_empty() || compare || single.is_some()) {
+            ui.colored_label(t.warning, "Paste one HTTP or HTTPS link.");
+        } else if duration.is_none() {
+            ui.colored_label(t.warning, "Enter a positive runtime or leave it blank.");
+        } else if valid && (compare || single.is_some()) {
+            self.start(
+                single.map_or_else(|| vec![0, 1], |i| vec![i]),
+                duration.unwrap_or_default(),
+                ui.ctx().clone(),
+            );
+        }
+        if busy {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+        }
+        chart(ui, t, &self.run);
+        let saved = (cache.downloader, cache.lock_downloader);
+        let mut draft = self.draft.unwrap_or(saved);
+        table(ui, t, &self.run, &mut draft.0);
+        for (i, result) in self.run.results.iter().enumerate() {
+            if let Some(Reading::Failed(msg)) = result {
+                ui.colored_label(t.warning, format!("{} · {msg}", MODES[i].label()));
+            }
+        }
+        if self
+            .run
+            .results
+            .iter()
+            .any(|v| matches!(v, Some(Reading::Complete { small: true, .. })))
+        {
+            ui.weak("Small files use the same scheduler in both modes.");
+        }
+        ui.horizontal_wrapped(|ui| {
+            super::toggle(
+                ui,
+                egui::Id::unique("lock_downloader"),
+                &mut draft.1,
+                "Use only the selected downloader",
+                t,
+            );
+            ui.label("Use only the selected downloader");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Save default").strong().color(t.window_bg),
+                        )
+                        .fill(t.text_primary)
+                        .min_size(vec2(128., 36.))
+                        .corner_radius(7),
+                    )
+                    .clicked()
+                {
+                    (cache.downloader, cache.lock_downloader) = draft;
+                }
+            });
+        });
+        self.draft = (draft != (cache.downloader, cache.lock_downloader)).then_some(draft);
+        ui.weak(
+            "Each run reads up to 64 MiB plus prefetch. ZIP tests use the largest playable entry.",
+        );
+    }
+}
+
+fn chart(ui: &mut Ui, t: &ShellTokens, run: &Run) {
+    let (outer, _) = ui.allocate_exact_size(vec2(ui.available_width(), 195.), Sense::hover());
+    let r = egui::Rect::from_min_max(outer.min + vec2(64., 10.), outer.max - vec2(12., 25.));
+    if r.width() < 40. {
+        return;
+    }
+    let p = ui.painter_at(outer);
+    let demand = run.results.iter().find_map(|v| match v {
+        Some(Reading::Complete { playback, .. }) => *playback,
+        _ => None,
+    });
+    let peak = run
+        .samples
+        .iter()
+        .flatten()
+        .map(|v| v.1)
+        .fold(demand.unwrap_or(0.), f64::max);
+    let top = if peak > 0. {
+        (peak * 1.1 / 4.).ceil() * 4.
+    } else {
+        12.
+    };
+    let longest = run
+        .samples
+        .iter()
+        .filter_map(|s| s.last())
+        .map(|s| s.0)
+        .fold(0., f64::max);
+    let step = if longest == 0. {
+        5.
+    } else {
+        (longest / 4.).ceil().max(1.)
+    };
+    let point = |x: f64, y: f64| {
+        pos2(
+            r.left() + r.width() * (x / (step * 4.)).clamp(0., 1.) as f32,
+            r.bottom() - r.height() * (y / top) as f32,
+        )
+    };
+    p.rect_filled(r, 4, t.card_fill);
+    for i in 0..=4 {
+        let value = top * i as f64 / 4.;
+        let y = point(0., value).y;
+        let x = point(i as f64 * step, 0.).x;
+        p.hline(r.x_range(), y, Stroke::new(1., t.divider_strong));
+        p.vline(x, r.y_range(), Stroke::new(1., t.divider));
+        p.text(
+            pos2(r.left() - 6., y),
+            Align2::RIGHT_CENTER,
+            format!("{value:.0} MB/s"),
+            FontId::proportional(11.),
+            t.text_secondary,
+        );
+        p.text(
+            pos2(x, r.bottom() + 7.),
+            Align2::CENTER_TOP,
+            format!("{}s", i as f64 * step),
+            FontId::proportional(11.),
+            t.text_secondary,
+        );
+    }
+    if let Some(rate) = demand {
+        let y = point(0., rate).y;
+        p.extend(egui::Shape::dashed_line(
+            &[pos2(r.left(), y), pos2(r.right(), y)],
+            Stroke::new(1., t.text_secondary),
+            4.,
+            4.,
+        ));
+        p.text(
+            pos2(r.right() - 6., y - 3.),
+            Align2::RIGHT_BOTTOM,
+            format!("Playback {rate:.1} MB/s"),
+            FontId::proportional(12.),
+            t.text_secondary,
+        );
+    }
+    for (line, color) in run.samples.iter().zip([t.accent, t.text_primary]) {
+        if line.len() > 1 {
+            p.add(egui::Shape::line(
+                line.iter().map(|&(x, y)| point(x, y)).collect(),
+                Stroke::new(2.3, color),
+            ));
+        }
+    }
+    if run.samples.iter().all(Vec::is_empty) {
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            "Run a test to compare speeds",
+            FontId::proportional(14.),
+            t.text_secondary,
+        );
+    }
+}
+
+fn table(ui: &mut Ui, t: &ShellTokens, run: &Run, default: &mut Downloader) {
+    egui::ScrollArea::horizontal()
+        .id_salt("downloader_results")
+        .show(ui, |ui| {
+            let w = ui.available_width().max(590.);
+            let (r, _) = ui.allocate_exact_size(vec2(w, 132.), Sense::hover());
+            let p = ui.painter_at(r);
+            p.rect_filled(r, 8, t.card_fill);
+            p.rect_filled(
+                egui::Rect::from_min_size(r.min, vec2(w, 40.)),
+                egui::CornerRadius {
+                    nw: 8,
+                    ne: 8,
+                    ..Default::default()
+                },
+                t.hover_fill,
+            );
+            p.rect_stroke(
+                r,
+                8,
+                Stroke::new(1., t.card_border),
+                egui::StrokeKind::Inside,
+            );
+            let x =
+                |i: usize| r.left() + [14., w * 0.36, w * 0.515, w * 0.68, w * 0.82, w * 0.94][i];
+            for (i, h) in [
+                "Downloader",
+                "Avg speed",
+                "First data",
+                "Connections",
+                "Retries",
+                "Default",
+            ]
+            .iter()
+            .enumerate()
+            {
+                p.text(
+                    pos2(x(i), r.top() + 20.),
+                    if i == 0 {
+                        Align2::LEFT_CENTER
+                    } else {
+                        Align2::CENTER_CENTER
+                    },
+                    h,
+                    FontId::proportional(13.),
+                    t.text_primary,
+                );
+            }
+            for (i, m) in MODES.iter().enumerate() {
+                let y = r.top() + 40. + 46. * i as f32;
+                p.hline(r.x_range(), y, Stroke::new(1., t.divider_strong));
+                let row = egui::Rect::from_min_size(pos2(r.left(), y), vec2(w, 46.));
+                let response = ui
+                    .interact(
+                        row,
+                        ui.scope_id().with(("default_downloader", i)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand);
+                if response.hovered() {
+                    p.rect_filled(row.shrink(2.), 5, t.hover_fill);
+                }
+                if response.clicked() {
+                    *default = *m;
+                }
+                let cy = row.center().y;
+                p.hline(
+                    x(0)..=x(0) + 20.,
+                    cy,
+                    Stroke::new(3., [t.accent, t.text_primary][i]),
+                );
+                p.text(
+                    pos2(x(0) + 28., cy),
+                    Align2::LEFT_CENTER,
+                    m.label(),
+                    FontId::proportional(13.),
+                    t.text_primary,
+                );
+                let mut cells: [String; 4] = std::array::from_fn(|_| "—".into());
+                if let Some(Reading::Complete {
+                    mbps,
+                    first,
+                    peak,
+                    retries,
+                    ..
+                }) = &run.results[i]
+                {
+                    cells[0] = format!("{mbps:.2} MB/s");
+                    cells[1] = format!("{first:.2} s");
+                    if let Some(n) = peak {
+                        cells[2] = n.to_string();
+                    }
+                    if let Some(n) = retries {
+                        cells[3] = n.to_string();
+                    }
+                }
+                for (j, v) in cells.iter().enumerate() {
+                    p.text(
+                        pos2(x(j + 1), cy),
+                        Align2::CENTER_CENTER,
+                        v,
+                        FontId::proportional(13.),
+                        t.text_primary,
+                    );
+                }
+                let c = pos2(x(5), cy);
+                p.circle_stroke(c, 9., Stroke::new(1.5, t.text_primary));
+                if *default == *m {
+                    p.circle_filled(c, 8., t.accent);
+                    p.circle_filled(c, 3.5, t.text_primary);
+                }
+            }
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn live_samples_results_and_default_selection() {
+        let mut tester = Tester::default();
+        let (tx, rx) = mpsc::channel();
+        tester.pending = Some(rx);
+        tx.send((
+            0,
+            Reading::Sample {
+                seconds: 1.,
+                mbps: 3.25,
+            },
+        ))
+        .unwrap();
+        tester.poll();
+        assert_eq!(tester.run.samples[0], vec![(1., 3.25)]);
+        tx.send((
+            0,
+            Reading::Complete {
+                mbps: 3.25,
+                first: 0.93,
+                peak: Some(3),
+                retries: Some(1),
+                playback: Some(4.),
+                small: false,
+            },
+        ))
+        .unwrap();
+        drop(tx);
+        tester.poll();
+        assert_eq!(tester.history.len(), 1);
+        let mut cache = NetworkCache::default();
+        let ctx = egui::Context::default();
+        crate::cnx_theme::install_cnx_fonts(&ctx);
+        let t = ShellTokens::from_skin_id("netflix");
+        let mut frame = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(1000., 800.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    tester.show(ui, &t, &mut cache, &[]);
+                },
+            );
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => {
+                        Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let labels = frame(vec![]);
+        for text in ["3.25 MB/s", "0.93 s", "Playback 4.0 MB/s"] {
+            assert!(labels.iter().any(|(s, _)| s == text), "{labels:?}");
+        }
+        for label in ["Throughput-based", "Save default"] {
+            let labels = frame(vec![]);
+            let pos = labels.iter().find(|(s, _)| s == label).unwrap().1;
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+        }
+        assert_eq!(cache.downloader, Downloader::Conservative);
+    }
+}

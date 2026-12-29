@@ -8,6 +8,7 @@ mod range_plan;
 mod transfer;
 pub use transfer::{RangeStats, TransferStats};
 pub mod disk_cache;
+pub mod downloader_test;
 pub mod download;
 pub mod preview;
 pub mod queue;

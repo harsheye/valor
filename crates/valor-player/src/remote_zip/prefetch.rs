@@ -112,6 +112,7 @@ pub(super) struct State {
     // Current concurrency target; starts at 1 and only grows when throughput improves.
     workers: usize,
     frontier: crate::range_plan::Frontier,
+    selector: crate::range_plan::Selector,
     // Timestamp of the last throughput measurement sample.
     sample: Option<Instant>,
     // Cumulative byte counter at the last sample (used to compute interval throughput).
@@ -223,6 +224,7 @@ impl State {
         epoch.fetch_add(1, Ordering::AcqRel);
         // The old throughput sample describes a different read window.
         self.frontier = Default::default();
+        self.selector.interrupt();
         self.workers = 1;
         self.sample = None;
         self.prev_bps = 0;
@@ -399,6 +401,7 @@ impl Media {
         if self.prefetch.access.denied.load(Ordering::Acquire) { return false; }
         if self.meter.cooldown(now).is_some() {
             let mut state = self.prefetch.state.lock();
+            state.selector.interrupt();
             state.workers = 1;
             state.probe_cooldown_until = Some(now + State::PROBE_COOLDOWN);
             return false;
@@ -461,6 +464,7 @@ impl Media {
         if first >= end {
             // A filled window should not carry slow samples into a later miss.
             state.frontier = Default::default();
+            state.selector.interrupt();
             state.workers = 1;
             state.sample = None;
             state.last_bytes = 0;
@@ -475,7 +479,20 @@ impl Media {
         let urgent = window.rate == 0. || self.prefetch.pressure.load(Ordering::Relaxed)
             || first.saturating_sub(window.focus) < (window.rate * urgent_seconds) as u64;
         let plan = state.frontier.plan(now, window.focus, first, window.rate);
-        let workers = if !small {
+        let bytes = self.meter.stats().bytes;
+        let eligible = !small && state.retry.is_empty();
+        let previous = state.selector.policy();
+        state.selector.configure(config.downloader, config.lock_downloader);
+        let policy = state.selector.observe(now, bytes, first, window.rate, eligible);
+        self.meter.scheduling((!small).then_some(policy), window.rate);
+        if policy != previous {
+            state.sample = None;
+            state.prev_bps = 0;
+            state.stagnant = 0;
+            state.workers = 1;
+        }
+        let conservative = !small && policy == crate::range_plan::Policy::Conservative;
+        let workers = if !small && !conservative {
             if state.probe_cooldown_until.is_some_and(|until| now < until) {
                 plan.workers.min(state.workers.max(1))
             } else {
@@ -483,8 +500,8 @@ impl Media {
                 plan.workers
             }
         } else {
-            state.adjust(now, self.meter.stats().bytes);
-            state.workers.min(6)
+            state.adjust(now, bytes);
+            if conservative && urgent { 1 } else { state.workers.min(6) }
         };
         let end = if urgent { plan.recovery_end(first, end) } else { end };
         // A failed head may have lost its slot to speculative work.
@@ -497,9 +514,11 @@ impl Media {
             }
         }
         let length = plan.length;
-        let batch_pages = if small {
+        let batch_pages = if small || (conservative && !state.retry.is_empty()) {
             // Adaptive batches stop at each retry boundary below.
             1
+        } else if conservative {
+            if urgent || disk.is_none() { 1 } else { 8 }
         } else if disk.is_none() {
             (capacity / PAGE / workers as u64).clamp(1, length / PAGE)
         } else { length / PAGE };

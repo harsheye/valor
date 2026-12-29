@@ -7060,7 +7060,7 @@ dependencies = [
 
 [[package]]
 name = "valor-app"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "arboard",
  "axum",
@@ -7082,6 +7082,7 @@ dependencies = [
  "nom-exif",
  "parking_lot 0.12.5",
  "raw-window-handle",
+ "regex",
  "rfd",
  "ring",
  "rustls",
@@ -7107,7 +7108,7 @@ dependencies = [
 
 [[package]]
 name = "valor-cast"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "flate2",
  "libc",
@@ -7125,7 +7126,7 @@ dependencies = [
 
 [[package]]
 name = "valor-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -7145,7 +7146,7 @@ dependencies = [
 
 [[package]]
 name = "valor-library"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -7163,7 +7164,7 @@ dependencies = [
 
 [[package]]
 name = "valor-player"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "blake3",
  "crossbeam-channel",
@@ -7187,7 +7188,7 @@ dependencies = [
 
 [[package]]
 name = "valor-skins"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "regex",
  "serde",
@@ -7195,7 +7196,7 @@ dependencies = [
 
 [[package]]
 name = "valor-ui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "chrono",
  "directories 5.0.1",
@@ -7205,6 +7206,7 @@ dependencies = [
  "resvg",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "valor-cast",
  "valor-core",
@@ -7214,7 +7216,7 @@ dependencies = [
 
 [[package]]
 name = "valor-walkthrough"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "egui",
 ]

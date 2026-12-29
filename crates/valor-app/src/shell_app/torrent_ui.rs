@@ -49,6 +49,7 @@ fn torrent_item(col: &TorrentCollection, e: &TorrentEntry, url: String) -> Item 
     r.season_number = parsed.season;
     r.episode_number = parsed.episode;
     r.year = parsed.year;
+    r.tmdb_id = parsed.tmdb_id.map(u64::from);
     r.kind = if e.kind == TorrentEntryKind::Audio {
         "music"
     } else if is_series {
@@ -293,6 +294,9 @@ impl ValorShellApp {
         };
 
         self.persist_torrent_catalog(col);
+        if selected.kind == TorrentEntryKind::Video && !self.tmdb_token.trim().is_empty() {
+            self.refresh_matches(vec![torrent_item(col, selected, selected.stream_url.clone()).media_item()]);
+        }
         self.torrent_ui.picker_open = false;
         self.resolving_magnet = None;
         self.player_error = None;

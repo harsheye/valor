@@ -10,6 +10,39 @@ use valor_app::{ipc, shell_app::ValorShellApp};
 fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
 
+    if args.first().is_some_and(|arg| arg == "--valor-downloader-test") {
+        use valor_core::settings::Downloader;
+        let policy = match args.get(1).map(String::as_str) {
+            Some("adaptive") => Downloader::Adaptive,
+            Some("conservative") => Downloader::Conservative,
+            _ => return Ok(()),
+        };
+        let duration = args.get(2).and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.).unwrap_or_default();
+        let mut link = String::new();
+        if let Ok(dir) = tempfile::tempdir() {
+            if std::io::stdin().read_line(&mut link).is_ok() {
+                let stream = args.iter().any(|v| v == "--json");
+                let emit = |reading: valor_player::downloader_test::Reading| {
+                    if stream {
+                        use std::io::Write;
+                        if let Ok(line) = serde_json::to_string(&reading) {
+                            println!("{line}");
+                            let _ = std::io::stdout().flush();
+                        }
+                    }
+                };
+                match valor_player::downloader_test::run(link.trim().into(), policy, dir.path().to_owned(), duration, emit) {
+                    Ok(result) if !stream => println!("{result}"),
+                    Ok(_) => {}
+                    Err(message) if stream => emit(valor_player::downloader_test::Reading::Failed(message.into())),
+                    Err(message) => println!("Failed · {message}"),
+                }
+            }
+        }
+        return Ok(());
+    }
+
     if args == ["--valor-playback-cache-cleanup"] {
         valor_player::disk_cache::cleanup_worker();
         return Ok(());

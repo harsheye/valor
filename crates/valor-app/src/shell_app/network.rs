@@ -1,4 +1,6 @@
 pub(super) mod selector;
+mod direct;
+mod picker;
 
 fn formatted_size(size: u64) -> String {
     if size < 1_000_000 {
@@ -10,6 +12,7 @@ fn formatted_size(size: u64) -> String {
     }
 }
 use super::*;
+use valor_ui::netflix_library::details::{Archive, ArchiveAction};
 use valor_player::remote_zip::{self, DirectMedia, InspectedSource, Source, Stream};
 type BackgroundCheck = (String, Arc<String>, mpsc::Receiver<Result<Source, &'static str>>);
 type ProbeResult = (usize, Result<(u32, u32), &'static str>);
@@ -117,7 +120,15 @@ pub(super) struct SavedLinkStat {
     pub(super) added_unix: i64,
 }
 
+enum PickerIntent {
+    Library,
+    Inspect,
+    PlayDirect(DirectMedia),
+}
+
 struct SourcePicker {
+    view: picker::View,
+    intent: PickerIntent,
     canonical_key: String,
     title: String,
     resume_secs: f64,
@@ -133,6 +144,8 @@ pub(super) struct Network {
     archive_hint: Option<mpsc::Receiver<()>>,
     loading_zip: bool,
     zip_preview: Option<selector::ZipPreview>,
+    pub(super) archive: Option<Archive>,
+    pub(super) detail_action: Option<ShellAction>,
     pending_since: Option<std::time::Instant>,
     result: Option<Outcome>,
     pub(super) stream: Option<Stream>,
@@ -146,6 +159,7 @@ pub(super) struct Network {
     resume: Option<(String, f64)>,
     bg_check: Option<BackgroundCheck>,
     source_picker: Option<SourcePicker>,
+    picked_link: bool,
     selector_ui: selector::SelectorUiState,
     pub(super) link_stats: HashMap<String, SavedLinkStat>,
     last_stat_saved_at: Option<std::time::Instant>,
@@ -288,14 +302,26 @@ impl Network {
     // archive entry can be resumed. Retries use exactly the same probe.
     pub(super) fn submit(&mut self, input: String) {
         self.remember = true;
+        self.picked_link = false;
+        self.source_picker = None;
+        let links = direct::links(&input);
+        let input = links.join("\n");
         self.input = input.clone();
         self.loading_zip = remote_zip::url_hints_zip(&input) || remote_zip::split_links(&input).len() > 1;
         let (tx, rx) = mpsc::channel();
         self.archive_hint = Some(rx);
         self.entries.clear();
         self.zip_preview = selector::ZipPreview::from_link(&input);
+        self.archive = None;
         self.selector_ui = selector::SelectorUiState::default();
         self.opening = false;
+        if links.len() > 1 && (links.iter().any(|link| remote_zip::is_direct_stream_fast_path(link))
+            || direct::same_file_links(&links)) {
+            self.result = None;
+            self.pending = None;
+            self.source_picker = Some(direct::picker(links));
+            return;
+        }
         self.run(move || {
             remote_zip::inspect_with_archive_hint(input, || { let _ = tx.send(()); }).map(|res| match res {
                 InspectedSource::Direct(d) => NetOutcome::DirectPreview(d),
@@ -390,7 +416,7 @@ fn direct_item(
         r.episode_number = tmdb.and_then(|o| o.episode_number).or(parsed.episode);
     }
     r.year = tmdb.and_then(|o| o.year).or(parsed.year);
-    r.tmdb_id = tmdb_id;
+    r.tmdb_id = tmdb_id.or(parsed.tmdb_id.map(u64::from));
     r.kind = if series { "episode" } else { "movie" }.into();
     r.media_kind = Some(if series { "series" } else { "movie" }.into());
     r.server_kind = "network-direct".into();
@@ -447,6 +473,22 @@ fn parse_resolution_height(res: &str) -> Option<u32> {
         "720P" | "HD" => Some(720),
         "480P" | "SD" => Some(480),
         _ => None,
+    }
+}
+
+fn apply_archive_metadata(r: &mut Item, state: &ShellState) {
+    if let Some(ov) = state.tmdb_overrides.get(&r.fingerprint) {
+        if let Some(title) = &ov.title { r.title = title.clone(); }
+        r.series_name = ov.series_title.clone();
+        r.season_number = ov.season_number;
+        r.episode_number = ov.episode_number;
+        r.year = ov.year.or(r.year);
+        let tv = r.series_name.is_some();
+        r.kind = if tv { "episode" } else { "movie" }.into();
+        r.media_kind = Some(if tv { "series" } else { "movie" }.into());
+    }
+    if let Some(id) = state.media_telemetry.get(&r.fingerprint).and_then(|t| t.tmdb_id) {
+        r.tmdb_id = Some(id);
     }
 }
 
@@ -536,14 +578,7 @@ impl ValorShellApp {
     }
 
     fn register_direct_item(&mut self, media: &DirectMedia) -> Item {
-        let fp = valor_core::network_history::key(&media.url);
-        let ov = self.state.tmdb_overrides.get(&fp).cloned();
-        let tmdb_id = self
-            .state
-            .media_telemetry
-            .get(&fp)
-            .and_then(|t| t.tmdb_id);
-        let mut r = direct_item(media, ov.as_ref(), tmdb_id);
+        let mut r = direct::row(media, &self.state);
         if let Some(pos) = self.positions.get(&r.fingerprint) {
             r.duration_secs = pos.duration_secs;
         }
@@ -590,19 +625,7 @@ impl ValorShellApp {
             if let Some(pos) = self.positions.get(&r.fingerprint) {
                 r.duration_secs = pos.duration_secs;
             }
-            if let Some(ov) = self.state.tmdb_overrides.get(&r.fingerprint) {
-                if let Some(title) = &ov.title { r.title = title.clone(); }
-                r.series_name = ov.series_title.clone();
-                r.season_number = ov.season_number;
-                r.episode_number = ov.episode_number;
-                r.year = ov.year.or(r.year);
-                let tv = r.series_name.is_some();
-                r.kind = if tv { "episode" } else { "movie" }.into();
-                r.media_kind = Some(if tv { "series" } else { "movie" }.into());
-            }
-            if let Some(id) = self.state.media_telemetry.get(&r.fingerprint).and_then(|t| t.tmdb_id) {
-                r.tmdb_id = Some(id);
-            }
+            apply_archive_metadata(&mut r, &self.state);
             self.state.set_server_connected(&r.server_id, true);
             self.state
                 .all_remote_items
@@ -1029,39 +1052,15 @@ impl ValorShellApp {
         } else {
             self.resume_secs_for(path)
         };
-        let (tx, rx) = mpsc::channel();
-        for (idx, opt) in options.iter_mut().enumerate() {
-            if opt.is_local {
-                continue;
-            }
-            let probe_url = if opt.url_or_path.contains("/valor-zip/") {
-                self.network
-                    .saved
-                    .get(&opt.fingerprint)
-                    .map(|s| s.as_ref().split_whitespace().next().unwrap_or_default().to_owned())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| opt.url_or_path.clone())
-            } else {
-                opt.url_or_path.clone()
-            };
-            if !probe_url.starts_with("http://") && !probe_url.starts_with("https://") {
-                continue;
-            }
-            opt.probe_state = valor_ui::media_stats::SourceProbeState::Checking;
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let res = probe_source_speed(&probe_url);
-                let _ = tx.send((idx, res));
-            });
-        }
-        drop(tx);
         self.network.source_picker = Some(SourcePicker {
+            view: Default::default(),
+            intent: PickerIntent::Library,
             canonical_key,
             title,
             resume_secs,
             audio_only,
             options,
-            probe_rx: Some(rx),
+            probe_rx: None,
         });
         true
     }
@@ -1079,6 +1078,7 @@ impl ValorShellApp {
                             opt.speed_kbps = Some(kbps);
                             opt.latency_ms = Some(latency_ms);
                             opt.probe_state = valor_ui::media_stats::SourceProbeState::Ready;
+                            if !matches!(picker.intent, PickerIntent::Library) || picker.view.added.contains(&idx) { continue; }
                             let entry = self
                                 .network
                                 .link_stats
@@ -1107,6 +1107,8 @@ impl ValorShellApp {
                         if let Some(opt) = picker.options.get_mut(idx) {
                             opt.probe_state =
                                 valor_ui::media_stats::SourceProbeState::Failed(err.into());
+                            opt.speed_kbps = None;
+                            opt.latency_ms = None;
                             if let Some(entry) = self.network.link_stats.get_mut(&opt.url_or_path) {
                                 entry.last_ok = false;
                                 self.persist_link_stats();
@@ -1128,16 +1130,6 @@ impl ValorShellApp {
             }
         }
 
-        let mut chosen: Option<valor_ui::media_stats::MediaSourceOption> = None;
-        let mut cancel = false;
-        let accent = egui::Color32::from_rgb(229, 9, 20);
-        let best_speed_idx = picker
-            .options
-            .iter()
-            .enumerate()
-            .filter_map(|(i, o)| o.speed_kbps.map(|s| (i, s)))
-            .max_by_key(|&(_, s)| s)
-            .map(|(i, _)| i);
         let lookup_stat = |opt: &valor_ui::media_stats::MediaSourceOption| -> Option<&SavedLinkStat> {
             self.network
                 .link_stats
@@ -1187,316 +1179,89 @@ impl ValorShellApp {
             .filter_map(|(i, o)| lookup_last_played(o).map(|t| (i, t)))
             .max_by_key(|&(_, t)| t)
             .map(|(i, _)| i);
-        let modal = egui::Modal::new(egui::Id::unique("source_picker_modal"))
-            .backdrop_color(egui::Color32::from_black_alpha(170))
-            .frame(
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(20, 20, 20))
-                    .stroke(egui::Stroke::new(1., egui::Color32::from_rgb(48, 48, 48)))
-                    .inner_margin(egui::Margin::same(24))
-                    .corner_radius(egui::CornerRadius::same(4)),
-            )
-            .show(ctx, |ui| {
-                let w = (ctx.content_rect().width() - 72.).clamp(300., 580.);
-                ui.set_width(w);
-                ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 3.;
-                        ui.label(
-                            egui::RichText::new("CHOOSE SOURCE")
-                                .size(10.5)
-                                .strong()
-                                .color(accent),
-                        );
-                        ui.label(egui::RichText::new(&picker.title).size(19.).strong());
-                        let sub = if picker.resume_secs > 0. {
-                            format!(
-                                "{} sources · Resume at {}:{:02}",
-                                picker.options.len(),
-                                picker.resume_secs as u64 / 60,
-                                picker.resume_secs as u64 % 60
-                            )
-                        } else {
-                            format!("{} sources available", picker.options.len())
-                        };
-                        ui.label(
-                            egui::RichText::new(sub)
-                                .size(12.5)
-                                .color(egui::Color32::from_gray(168)),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        let (cr, resp) = ui.allocate_exact_size(egui::vec2(32., 32.), egui::Sense::click());
-                        let p = ui.painter();
-                        p.circle_filled(
-                            cr.center(),
-                            15.,
-                            egui::Color32::from_gray(if resp.hovered() || resp.has_focus() { 66 } else { 38 }),
-                        );
-                        let c = cr.center();
-                        let s = egui::Stroke::new(1.7, egui::Color32::WHITE);
-                        p.line_segment([c + egui::vec2(-5., -5.), c + egui::vec2(5., 5.)], s);
-                        p.line_segment([c + egui::vec2(-5., 5.), c + egui::vec2(5., -5.)], s);
-                        if resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Close (Esc)")
-                            .clicked()
-                        {
-                            cancel = true;
-                        }
-                    });
-                });
-                ui.add_space(12.);
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.content_rect().height() * 0.55).max(200.))
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 8.;
-                        let now = chrono::Utc::now().timestamp();
-                        for (i, opt) in picker.options.iter().enumerate() {
-                            let is_best = best_speed_idx == Some(i) && !opt.is_local;
-                            let is_last_used = last_used_idx == Some(i);
-                            let saved_stat = lookup_stat(opt);
-                            let last_played_unix = lookup_last_played(opt);
-                            let added_unix = saved_stat.map(|s| s.added_unix).filter(|&t| t > 0);
-                            let display_url = if opt.url_or_path.contains("/valor-zip/") {
-                                self.network
-                                    .saved
-                                    .get(&opt.fingerprint)
-                                    .map(|s| {
-                                        s.as_ref()
-                                            .lines()
-                                            .map(str::trim)
-                                            .find(|l| !l.is_empty())
-                                            .unwrap_or_default()
-                                            .to_owned()
-                                    })
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| opt.url_or_path.clone())
-                            } else {
-                                opt.url_or_path.clone()
-                            };
-                            let display_host = valor_ui::media_stats::inspect_url(&display_url).host;
-                            let (rect, resp) = ui.allocate_exact_size(
-                                egui::vec2(ui.available_width(), 84.),
-                                egui::Sense::click(),
-                            );
-                            let resp = resp.on_hover_text(&display_url);
-                            let p = ui.painter_at(rect);
-                            let fill = if resp.hovered() {
-                                egui::Color32::from_rgb(42, 42, 46)
-                            } else if is_best {
-                                egui::Color32::from_rgb(20, 32, 26)
-                            } else {
-                                egui::Color32::from_rgb(26, 26, 30)
-                            };
-                            let stroke = if is_best {
-                                egui::Stroke::new(1.2, egui::Color32::from_rgb(78, 204, 128))
-                            } else if is_last_used {
-                                egui::Stroke::new(1.2, egui::Color32::from_rgb(88, 156, 240))
-                            } else {
-                                egui::Stroke::new(1., egui::Color32::from_rgb(48, 48, 54))
-                            };
-                            p.rect_filled(rect, 8, fill);
-                            p.rect_stroke(rect, 8, stroke, egui::StrokeKind::Inside);
-
-                            let left_x = rect.left() + 14.;
-                            let left_w = (rect.width() - 154.).max(120.);
-                            // Top line: Quality + HDR + codec + size + optional LAST USED pill
-                            let title_font = egui::FontId::proportional(14.5);
-                            let short_title = valor_ui::ui_helpers::truncate_text_exact(
-                                &p,
-                                &opt.label,
-                                title_font.clone(),
-                                if is_last_used { (left_w - 84.).max(60.) } else { left_w },
-                            );
-                            let tg = p.layout_no_wrap(short_title, title_font, egui::Color32::WHITE);
-                            let title_w = tg.size().x;
-                            p.galley(egui::pos2(left_x, rect.top() + 12.), tg, egui::Color32::WHITE);
-                            if is_last_used {
-                                let badge = egui::Rect::from_min_size(
-                                    egui::pos2(left_x + title_w + 10., rect.top() + 12.),
-                                    egui::vec2(72., 18.),
-                                );
-                                p.rect_filled(badge, 4, egui::Color32::from_rgb(36, 98, 178));
-                                p.text(
-                                    badge.center(),
-                                    egui::Align2::CENTER_CENTER,
-                                    "LAST USED",
-                                    egui::FontId::proportional(9.5),
-                                    egui::Color32::WHITE,
-                                );
-                            }
-                            // Middle line: Added date + Used relative age + real host
-                            let mut sub_parts = Vec::new();
-                            if let Some(ts) = added_unix {
-                                if let Some(dt) = chrono::DateTime::from_timestamp(ts, 0) {
-                                    sub_parts.push(format!("Added {}", dt.format("%b %d, %Y")));
-                                }
-                            }
-                            if let Some(t) = last_played_unix {
-                                let ago = (now - t).max(0);
-                                let age = if ago < 60 {
-                                    "just now".into()
-                                } else if ago < 3600 {
-                                    format!("{}m ago", ago / 60)
-                                } else if ago < 86400 {
-                                    format!("{}h ago", ago / 3600)
-                                } else {
-                                    format!("{}d ago", ago / 86400)
-                                };
-                                sub_parts.push(format!("Used {age}"));
-                            } else {
-                                sub_parts.push("Never played".into());
-                            }
-                            if !display_host.is_empty() {
-                                sub_parts.push(display_host);
-                            } else if !opt.host.is_empty() {
-                                sub_parts.push(opt.host.clone());
-                            }
-                            if opt.is_tokenized {
-                                sub_parts.push("Tokenized".into());
-                            }
-                            if let Some(exp) = opt.expires_at_unix {
-                                let delta = exp - now;
-                                if delta <= 0 {
-                                    sub_parts.push("Expired".into());
-                                } else if delta < 3600 {
-                                    sub_parts.push(format!("{}m left", delta / 60));
-                                } else {
-                                    sub_parts.push(format!("{}h left", delta / 3600));
-                                }
-                            }
-                            let meta_font = egui::FontId::proportional(11.5);
-                            let short_sub = valor_ui::ui_helpers::truncate_text_exact(
-                                &p,
-                                &sub_parts.join("  ·  "),
-                                meta_font.clone(),
-                                left_w,
-                            );
-                            p.text(
-                                egui::pos2(left_x, rect.top() + 43.),
-                                egui::Align2::LEFT_CENTER,
-                                short_sub,
-                                meta_font,
-                                egui::Color32::from_gray(172),
-                            );
-                            // Bottom line: the real origin link itself
-                            let url_font = egui::FontId::monospace(10.5);
-                            let short_url = valor_ui::ui_helpers::truncate_text_exact(
-                                &p,
-                                &display_url,
-                                url_font.clone(),
-                                left_w,
-                            );
-                            p.text(
-                                egui::pos2(left_x, rect.top() + 64.),
-                                egui::Align2::LEFT_CENTER,
-                                short_url,
-                                url_font,
-                                egui::Color32::from_gray(132),
-                            );
-
-                            // Right side: live speed / latency probe result
-                            let right_x = rect.right() - 14.;
-                            match &opt.probe_state {
-                                valor_ui::media_stats::SourceProbeState::Checking => {
-                                    let sr = egui::Rect::from_center_size(
-                                        egui::pos2(right_x - 80., rect.center().y),
-                                        egui::Vec2::splat(14.),
-                                    );
-                                    egui::Spinner::new().color(accent).paint_at(ui, sr);
-                                    p.text(
-                                        egui::pos2(right_x, rect.center().y),
-                                        egui::Align2::RIGHT_CENTER,
-                                        "Testing…",
-                                        egui::FontId::proportional(11.5),
-                                        egui::Color32::from_gray(180),
-                                    );
-                                }
-                                valor_ui::media_stats::SourceProbeState::Ready => {
-                                    if opt.is_local {
-                                        p.text(
-                                            egui::pos2(right_x, rect.center().y),
-                                            egui::Align2::RIGHT_CENTER,
-                                            "Instant · Local",
-                                            egui::FontId::proportional(12.5),
-                                            egui::Color32::from_rgb(138, 224, 162),
-                                        );
-                                    } else {
-                                        let spd = opt
-                                            .speed_kbps
-                                            .map(valor_ui::media_stats::fmt_speed_kbps)
-                                            .unwrap_or_else(|| "Ready".into());
-                                        let lat = opt
-                                            .latency_ms
-                                            .map(|ms| format!("{ms} ms"))
-                                            .unwrap_or_default();
-                                        p.text(
-                                            egui::pos2(right_x, rect.center().y - 9.),
-                                            egui::Align2::RIGHT_CENTER,
-                                            if is_best { format!("Fastest · {spd}") } else { spd },
-                                            egui::FontId::proportional(12.5),
-                                            if is_best {
-                                                egui::Color32::from_rgb(138, 224, 162)
-                                            } else {
-                                                egui::Color32::WHITE
-                                            },
-                                        );
-                                        if !lat.is_empty() {
-                                            p.text(
-                                                egui::pos2(right_x, rect.center().y + 10.),
-                                                egui::Align2::RIGHT_CENTER,
-                                                lat,
-                                                egui::FontId::proportional(11.),
-                                                egui::Color32::from_gray(165),
-                                            );
-                                        }
-                                    }
-                                }
-                                valor_ui::media_stats::SourceProbeState::Failed(msg) => {
-                                    p.text(
-                                        egui::pos2(right_x, rect.center().y),
-                                        egui::Align2::RIGHT_CENTER,
-                                        msg,
-                                        egui::FontId::proportional(11.5),
-                                        egui::Color32::from_rgb(255, 130, 120),
-                                    );
-                                }
-                                valor_ui::media_stats::SourceProbeState::Idle => {}
-                            }
-
-                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                chosen = Some(opt.clone());
-                            }
-                        }
-                    });
-            });
-        if let Some(opt) = chosen {
-            let url = opt.url_or_path;
-            let secs = picker.resume_secs;
-            let audio_only = picker.audio_only;
-            if url.starts_with("http://") || url.starts_with("https://") {
-                let matched = self
-                    .state
-                    .all_remote_items
+        if !picker.view.initialized {
+            picker.view.initialized = true;
+            if let Ok(Some(saved)) = self.db.get_kv(&picker.preference_key()) {
+                if let Some(index) = picker
+                    .options
                     .iter()
-                    .find(|r| r.matches_stream(&url))
-                    .cloned();
-                let title = matched.as_ref().map(|r| r.playback_title()).unwrap_or_default();
-                self.begin_opening(if title.is_empty() {
-                    "Connecting to server…".into()
-                } else {
-                    title
-                });
-                self.open_remote_media(url, secs, matched);
-            } else {
-                self.player_ui.audio_only = audio_only;
-                self.start_playback(PathBuf::from(url));
+                    .position(|o| picker::identity(o) == saved)
+                {
+                    picker.view.selected = index;
+                    picker.view.remember = true;
+                }
             }
-        } else if !cancel && !modal.should_close() {
-            self.network.source_picker = Some(picker);
+            if matches!(picker.intent, PickerIntent::Library) {
+                picker.probe(&self.network);
+            }
         }
+        match picker.show(ctx, &self.tokens, &self.network, last_used_idx) {
+            picker::Action::Close => return,
+            picker::Action::Test => {
+                picker.probe(&self.network);
+                ctx.request_repaint();
+            }
+            picker::Action::Wait => {}
+            picker::Action::Confirm => {
+                let index = picker.view.selected;
+                let opt = &picker.options[index];
+                let choice = if picker.view.remember {
+                    picker::identity(opt)
+                } else {
+                    String::new()
+                };
+                if let Err(err) = self.db.set_kv(&picker.preference_key(), &choice) {
+                    self.persistence_error("Could not save the source preference", err);
+                }
+                let url = opt.url_or_path.clone();
+                let secs = picker.resume_secs;
+                if picker.view.added.contains(&index) {
+                    self.network.open(url);
+                    self.network.picked_link = true;
+                    ctx.request_repaint();
+                    return;
+                }
+                match picker.intent {
+                    PickerIntent::Inspect => {
+                        self.network.open(url);
+                        self.network.picked_link = true;
+                        ctx.request_repaint();
+                        return;
+                    }
+                    PickerIntent::PlayDirect(media) => {
+                        if url == media.url {
+                            self.play_direct(media, secs);
+                            return;
+                        }
+                    }
+                    PickerIntent::Library => {}
+                }
+                let audio_only = picker.audio_only;
+                if url.starts_with("http://") || url.starts_with("https://") {
+                    let matched = self
+                        .state
+                        .all_remote_items
+                        .iter()
+                        .find(|r| r.matches_stream(&url))
+                        .cloned();
+                    let title = matched
+                        .as_ref()
+                        .map(|r| r.playback_title())
+                        .unwrap_or_default();
+                    self.begin_opening(if title.is_empty() {
+                        "Connecting to server…".into()
+                    } else {
+                        title
+                    });
+                    self.open_remote_media(url, secs, matched);
+                } else {
+                    self.player_ui.audio_only = audio_only;
+                    self.start_playback(PathBuf::from(url));
+                }
+                return;
+            }
+        }
+        self.network.source_picker = Some(picker);
     }
 
     pub(super) fn poll_network(&mut self, parent: &egui::Ui) {
@@ -1571,6 +1336,16 @@ impl ValorShellApp {
                             archive = net.loading_zip, "Remote inspection complete");
                     }
                     let outcome = r.unwrap_or(Err("Unable to inspect this stream."));
+                    if outcome.is_err() {
+                        let links = direct::links(&net.input);
+                        if links.len() > 1 && links.iter().any(|l| !remote_zip::url_hints_zip(l)) {
+                            net.source_picker = Some(direct::picker(links));
+                            net.zip_preview = None;
+                            self.opening_media = None;
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
                     if let Err(error) = &outcome {
                         let input = net.input.clone();
                         net.reject_saved_link(&input, error, &mut self.state);
@@ -1677,117 +1452,159 @@ impl ValorShellApp {
         let mut search_tmdb = None;
         let mut apply_tmdb: Option<selector::TmdbMatchItem> = None;
         let has_tmdb_key = !self.tmdb_token.trim().is_empty();
-        let modal = stream_ui::contents(parent, reduced, |ui| {
-            match &net.result {
-                None => {
-                    cancel = if let Some(preview) = &mut net.zip_preview {
-                        preview.show(ui, reduced, &self.tmdb_token)
-                    } else {
-                        selector::show_loading(ui, !net.loading_zip, reduced)
-                    };
+        let mut start_secs = None;
+        if net.archive.is_none() {
+            if let Some(Ok(NetOutcome::DirectPreview(media))) = &net.result {
+                if self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+                    let (preview, item) = direct::preview(media, &mut self.state, &self.positions);
+                    net.archive = Some(preview);
+                    if has_tmdb_key { self.refresh_matches(vec![item]); }
                 }
-                Some(Err(e)) => {
-                    let failed_host = net.input.lines().map(str::trim)
-                        .find(|line| !line.is_empty())
-                        .map(|line| valor_ui::media_stats::inspect_url(line).host)
-                        .unwrap_or_default();
-                    let (retry, paste_new, change, dismiss) = stream_ui::error_dialog(ui, e, &failed_host);
-                    if let Some(page) = remote_zip::provider_page(&net.input) {
-                        ui.hyperlink_to("Open file page in browser", page);
-                    }
-                    retry_open = retry;
-                    paste_retry = paste_new;
-                    edit = change;
-                    cancel = dismiss;
+            } else if let Some(Ok(NetOutcome::List(collection))) = &net.result {
+                let mut rows: Vec<_> = collection.entries.iter().enumerate()
+                    .filter(|(_, e)| e.supported)
+                    .map(|(index,e)| {
+                        let mut row = item(&e.name, e.size, format!("http://127.0.0.1:0/valor-zip/{index}"));
+                        apply_archive_metadata(&mut row, &self.state);
+                        (index, row)
+                    }).collect();
+                let items: Vec<_> = rows.iter().map(|(_,r)| selector::SelectorItem {
+                    raw_name: r.file_name.clone().unwrap_or_default(),
+                    display_name: r.title.clone(),
+                    fingerprint: r.fingerprint.clone(),
+                    detail: String::new(),
+                    supported: true,
+                }).collect();
+                net.selector_ui.prepare(&items, &self.state, &self.positions);
+                if let Some(preview) = net.zip_preview.take() {
+                    preview.reconcile(&items, &mut net.selector_ui);
                 }
-                Some(Ok(NetOutcome::List(a))) => {
-                    let parts = a.entries.iter().map(|e| e.part + 1).max().unwrap_or_default();
-                    let items: Vec<_> = a
-                        .entries
-                        .iter()
-                        .map(|e| {
-                            let info = identify(&e.name);
-                            let mut detail = formatted_size(e.size);
-                            if parts > 1 {
-                                detail = format!("Part {} · {detail}", e.part + 1);
-                            }
-                            if let Some(res) = info.resolution.filter(|s| !s.is_empty()) {
-                                detail.push_str(&format!(" · {res}"));
-                            }
-                            selector::SelectorItem {
-                                raw_name: e.name.clone(),
-                                display_name: info.title,
-                                fingerprint: item(&e.name, e.size, String::new()).fingerprint,
-                                detail,
-                                supported: e.supported,
-                            }
-                        })
-                        .collect();
-                    net.selector_ui.total_bytes = a.entries.iter().map(|e|e.size).try_fold(0u64,u64::checked_add);
-                    net.selector_ui.prepare(&items, &self.state, &self.positions);
-                    if let Some(preview) = net.zip_preview.take() {
-                        preview.reconcile(&items, &mut net.selector_ui);
+                let mut history = HashMap::new();
+                let mut refresh = Vec::new();
+                let mut entries = Vec::new();
+                for (index, row) in &mut rows {
+                    if let Some(pos) = net.selector_ui.position(&self.positions, &row.fingerprint) {
+                        row.duration_secs = pos.duration_secs;
+                        history.insert(row.fingerprint.clone(), pos.clone());
                     }
-                    let action = selector::show_with_tmdb(
-                        ui,
-                        &items,
-                        parts,
-                        true,
-                        reduced,
-                        &self.positions,
-                        &mut net.remember,
-                        &mut net.selector_ui,
-                        &mut self.textures,
-                        has_tmdb_key,
-                    );
-                    cancel = action.close;
-                    edit = action.add_part;
-                    pick = action.pick;
-                    search_tmdb = action.search_tmdb;
-                    apply_tmdb = action.apply_tmdb;
+                    let mut media = row.media_item();
+                    entries.push((*index, media.clone()));
+                    media.file_path = collection.entries[*index].name.clone();
+                    refresh.push(media);
                 }
-                Some(Ok(NetOutcome::DirectPreview(media))) => {
-                    let raw_name = media
-                        .raw_name
-                        .clone()
-                        .or_else(|| media.file_name.clone())
-                        .unwrap_or_else(|| valor_player::display_name_from_url(&media.url));
-                    let info = identify(&raw_name);
-                    let mut detail_parts = Vec::new();
-                    if let Some(sz) = media.size_bytes.filter(|&s| s > 0) {
-                        detail_parts.push(format!("{:.2} GB", sz as f64 / 1e9));
-                    }
-                    if let Some(res) = info.resolution.filter(|s| !s.is_empty()) {
-                        detail_parts.push(res);
-                    }
-                    let one = [selector::SelectorItem {
-                        raw_name,
-                        display_name: media.file_name.clone().unwrap_or_default(),
-                        fingerprint: valor_core::network_history::key(&media.url),
-                        detail: detail_parts.join(" · "),
-                        supported: true,
-                    }];
-                    net.selector_ui.prepare(&one, &self.state, &self.positions);
-                    let action = selector::show_with_tmdb(
-                        ui,
-                        &one,
-                        1,
-                        false,
-                        reduced,
-                        &self.positions,
-                        &mut net.remember,
-                        &mut net.selector_ui,
-                        &mut self.textures,
-                        has_tmdb_key,
-                    );
-                    cancel = action.close;
-                    pick = action.pick;
-                    search_tmdb = action.search_tmdb;
-                    apply_tmdb = action.apply_tmdb;
+                net.archive = Archive::new(entries, history);
+                if net.archive.is_none() {
+                    net.result = Some(Err("No playable titles found in this archive."));
+                } else if has_tmdb_key {
+                    self.refresh_matches(refresh);
                 }
-                _ => {}
             }
-        });
+        }
+        let net = &mut self.network;
+        if let Some(archive) = net.archive.as_mut().filter(|_| !net.selector_ui.show_search) {
+            match archive.show(ctx, &mut self.state, &self.positions, &mut self.textures, &mut net.remember) {
+                ArchiveAction::None => return,
+                ArchiveAction::Close => cancel = true,
+                ArchiveAction::AddPart => edit = true,
+                ArchiveAction::ChangeMatch(title) => {
+                    net.selector_ui.change_match(title, has_tmdb_key);
+                    if has_tmdb_key && !net.selector_ui.query.is_empty() {
+                        net.selector_ui.search(ctx.clone(), self.tmdb_token.clone(), net.selector_ui.query.clone());
+                    }
+                    ctx.request_repaint();
+                    return;
+                }
+                ArchiveAction::Play(index, seconds) => {
+                    pick = Some(index);
+                    start_secs = Some(seconds);
+                }
+                ArchiveAction::Library(action) => {
+                    net.detail_action = Some(action);
+                    if !archive.closed() { return; }
+                    cancel = true;
+                }
+            }
+        } else if net.result.is_none() && self.state.settings.skin_id.eq_ignore_ascii_case("netflix") {
+            if let Some(preview) = &mut net.zip_preview {
+                preview.prefetch(ctx, &self.tmdb_token);
+            }
+            cancel = valor_ui::netflix_library::details::show_loading(ctx, reduced, None);
+        } else {
+            let modal = stream_ui::contents(parent, reduced, |ui| {
+                match &net.result {
+                    None => {
+                        cancel = if let Some(preview) = &mut net.zip_preview {
+                            preview.show(ui, reduced, &self.tmdb_token)
+                        } else {
+                            selector::show_loading(ui, !net.loading_zip, reduced)
+                        };
+                    }
+                    Some(Err(e)) => {
+                        let failed_host = net.input.lines().map(str::trim)
+                            .find(|line| !line.is_empty())
+                            .map(|line| valor_ui::media_stats::inspect_url(line).host)
+                            .unwrap_or_default();
+                        let (retry, paste_new, change, dismiss) = stream_ui::error_dialog(ui, e, &failed_host);
+                        if let Some(page) = remote_zip::provider_page(&net.input) {
+                            ui.hyperlink_to("Open file page in browser", page);
+                        }
+                        retry_open = retry;
+                        paste_retry = paste_new;
+                        edit = change;
+                        cancel = dismiss;
+                    }
+                    Some(Ok(NetOutcome::List(_) | NetOutcome::DirectPreview(_))) if net.selector_ui.show_search => {
+                        let action = selector::show_match_search(
+                            ui, &mut net.selector_ui, &mut self.textures,
+                            has_tmdb_key, reduced, &mut net.remember,
+                        );
+                        search_tmdb = action.search_tmdb;
+                        apply_tmdb = action.apply_tmdb;
+                    }
+                    Some(Ok(NetOutcome::DirectPreview(media))) => {
+                        let raw_name = media
+                            .raw_name
+                            .clone()
+                            .or_else(|| media.file_name.clone())
+                            .unwrap_or_else(|| valor_player::display_name_from_url(&media.url));
+                        let info = identify(&raw_name);
+                        let mut detail_parts = Vec::new();
+                        if let Some(sz) = media.size_bytes.filter(|&s| s > 0) {
+                            detail_parts.push(format!("{:.2} GB", sz as f64 / 1e9));
+                        }
+                        if let Some(res) = info.resolution.filter(|s| !s.is_empty()) {
+                            detail_parts.push(res);
+                        }
+                        let one = [selector::SelectorItem {
+                            raw_name,
+                            display_name: media.file_name.clone().unwrap_or_default(),
+                            fingerprint: valor_core::network_history::key(&media.url),
+                            detail: detail_parts.join(" · "),
+                            supported: true,
+                        }];
+                        net.selector_ui.prepare(&one, &self.state, &self.positions);
+                        let action = selector::show_with_tmdb(
+                            ui,
+                            &one,
+                            1,
+                            false,
+                            reduced,
+                            &self.positions,
+                            &mut net.remember,
+                            &mut net.selector_ui,
+                            &mut self.textures,
+                            has_tmdb_key,
+                        );
+                        cancel = action.close;
+                        pick = action.pick;
+                        search_tmdb = action.search_tmdb;
+                        apply_tmdb = action.apply_tmdb;
+                    }
+                    _ => {}
+                }
+            });
+            cancel |= modal.should_close();
+        }
         if let Some(query) = search_tmdb {
             net.selector_ui.search(ctx.clone(), self.tmdb_token.clone(), query);
         }
@@ -1807,6 +1624,7 @@ impl ValorShellApp {
                     self.persistence_error("Could not save the metadata match", error);
                     return;
                 }
+                net.archive = None;
                 net.selector_ui.selected(matched.clone());
                 for ov in &overrides {
                     for row in self.state.all_remote_items.iter_mut().filter(|r| r.fingerprint == ov.fingerprint) {
@@ -1852,11 +1670,14 @@ impl ValorShellApp {
             self.stream_bar = Some(clipboard::StreamBar::with_parts(
                 &net.input,
                 net.resume.is_some(),
-                matches!(net.result, Some(Ok(NetOutcome::List(_)))),
+                matches!(net.result, Some(Ok(NetOutcome::List(_) | NetOutcome::DirectPreview(_)))),
             ));
             cancel = true;
         }
-        if cancel || modal.should_close() {
+        if cancel || pick.is_some() {
+            net.archive = None;
+        }
+        if cancel {
             if !edit {
                 net.resume = None;
             }
@@ -1875,49 +1696,59 @@ impl ValorShellApp {
                     net.entries = a.entries.clone();
                     let e = &a.entries[i];
                     let fp = item(&e.name, e.size, String::new()).fingerprint;
-                    let seconds = net.selector_ui.position(&self.positions, &fp)
-                        .filter(|p| !p.completed).map_or(0., |p| p.position_secs);
+                    let seconds = start_secs.unwrap_or_default();
                     net.resume = Some((fp, seconds));
                     net.opening = true;
                     let cache = self.state.settings.network_cache;
                     net.run(move || a.select_with_cache(i, cache).map(NetOutcome::from));
                 }
                 Some(Ok(NetOutcome::DirectPreview(media))) => {
-                    let reg = self.register_direct_item(&media);
-                    let display_title = self
-                        .state
-                        .tmdb_overrides
-                        .get(&reg.fingerprint)
-                        .and_then(|o| o.title.as_deref())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(&reg.title)
-                        .to_owned();
-                    if let Some(title_hint) = media
-                        .file_name
-                        .as_deref()
-                        .or(media.raw_name.as_deref())
-                        .map(valor_player::clean_remote_media_title)
-                        .filter(|s| !valor_player::is_generic_or_opaque_remote_title(s))
-                    {
-                        self.remote_name_cache
-                            .entry(media.url.clone())
-                            .or_insert(Some(title_hint.clone()));
-                        self.remote_name_cache
-                            .entry(reg.fingerprint.clone())
-                            .or_insert(Some(title_hint));
+                    let seconds = start_secs.unwrap_or_else(|| self.resume_secs_for(std::path::Path::new(&media.url)));
+                    if !self.network.picked_link {
+                        if let Some(picker) = direct::alternatives(&media, &self.state, seconds) {
+                            self.network.source_picker = Some(picker);
+                            ctx.request_repaint();
+                            return;
+                        }
                     }
-                    self.network.stream = None;
-                    self.network.stream_idle_since = None;
-                    self.network.refresh_availability(&mut self.state);
-                    self.player_error = None;
-                    self.playback_started_at = chrono::Utc::now();
-                    self.begin_opening(display_title);
-                    let resume_secs = self.resume_secs_for(std::path::Path::new(&media.url));
-                    self.open_remote_media(media.url, resume_secs, Some(reg));
+                    self.play_direct(media, seconds);
                 }
                 _ => {}
             }
         }
+    }
+
+    fn play_direct(&mut self, media: DirectMedia, resume_secs: f64) {
+        let reg = self.register_direct_item(&media);
+        let display_title = self
+            .state
+            .tmdb_overrides
+            .get(&reg.fingerprint)
+            .and_then(|o| o.title.as_deref())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&reg.title)
+            .to_owned();
+        if let Some(title_hint) = media
+            .file_name
+            .as_deref()
+            .or(media.raw_name.as_deref())
+            .map(valor_player::clean_remote_media_title)
+            .filter(|s| !valor_player::is_generic_or_opaque_remote_title(s))
+        {
+            self.remote_name_cache
+                .entry(media.url.clone())
+                .or_insert(Some(title_hint.clone()));
+            self.remote_name_cache
+                .entry(reg.fingerprint.clone())
+                .or_insert(Some(title_hint));
+        }
+        self.network.stream = None;
+        self.network.stream_idle_since = None;
+        self.network.refresh_availability(&mut self.state);
+        self.player_error = None;
+        self.playback_started_at = chrono::Utc::now();
+        self.begin_opening(display_title);
+        self.open_remote_media(media.url, resume_secs, Some(reg));
     }
 }
 
@@ -1956,6 +1787,66 @@ mod tests {
         assert!(matches!(&net.result, Some(Ok(NetOutcome::DirectPreview(media)))
             if media.url == url && media.size_bytes == Some(4)));
         server.join().unwrap();
+    }
+
+    #[test]
+    fn archive_details_play_original_entry_and_unfinished_position() {
+        use egui::{Event, PointerButton, RawInput};
+        use valor_core::models::PlaybackPosition;
+        let entry = |n, name| (n, item(name, 123, format!("http://127.0.0.1:0/valor-zip/{n}")).media_item());
+        let movie = entry(4, "Closer.2004.1080p.mkv");
+        let first = entry(9, "Secret.Service.S01E01.1080p.mkv");
+        let next = entry(2, "Secret.Service.S01E02.1080p.mkv");
+        for (entries, completed, seconds, index, expected) in [
+            (vec![movie.clone()], false, 0., 4, 0.),
+            (vec![movie], false, 76., 4, 76.),
+            (vec![next.clone()], false, 0., 2, 0.),
+            (vec![next.clone(),first.clone()], false, 0., 9, 0.),
+            (vec![next.clone(),first.clone()], true, 300., 2, 0.),
+            (vec![next,first], false, 81., 9, 81.),
+        ] {
+            let ctx = egui::Context::default();
+            valor_ui::cnx_theme::install_cnx_fonts(&ctx);
+            let mut state = ShellState::new();
+            state.settings.skin_id = "netflix".into();
+            let mut textures = valor_ui::LruTextureCache::new();
+            let mut positions = HashMap::new();
+            if seconds > 0. {
+                let fp = entries.last().unwrap().1.fingerprint.clone();
+                positions.insert(fp.clone(), PlaybackPosition {
+                    fingerprint: fp, position_secs: seconds, duration_secs: 300.,
+                    completed, updated_at: chrono::Utc::now(),
+                });
+            }
+            let mut archive = Archive::new(entries, positions).unwrap();
+            assert_eq!(archive.selected_series().is_some(), index != 4);
+            let mut clicked = None;
+            let mut frame = |time, events| {
+                let mut out = ctx.run_ui(RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1100.,920.))),
+                time: Some(time), events, ..Default::default()
+            }, |ui| {
+                if let ArchiveAction::Play(i, secs) = archive.show(ui.ctx(), &mut state, &Default::default(), &mut textures, &mut true) {
+                    clicked = Some((i, secs));
+                }
+            });
+                out.textures_delta.clear();
+                out
+            };
+            let _ = frame(0., vec![]);
+            let out = frame(0.5, vec![]);
+            let label = if expected > 0. { "Resume" } else { "Play" };
+            let pos = out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size()/2.),
+                _ => None
+            }).expect("primary action");
+            for pressed in [true, false] {
+                let _ = frame(if pressed { 0.6 } else { 0.7 }, vec![Event::PointerMoved(pos),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }]);
+            }
+            assert_eq!(clicked, Some((index, expected)));
+            assert!(state.netflix_detail.is_none());
+        }
     }
 
     #[test]

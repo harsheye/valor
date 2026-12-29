@@ -325,6 +325,20 @@ impl SelectorUiState {
                 .take(1500),
         );
     }
+    pub(super) fn change_match(&mut self, title: String, has_key: bool) {
+        self.show_search = true;
+        self.focus = true;
+        self.auto_searched = true;
+        self.auto = false;
+        self.correction = suggestion(&title, &self.words);
+        self.query = title;
+        self.pending = None;
+        self.status.clear();
+        if has_key {
+            self.requested = self.query.clone();
+            self.results.clear();
+        }
+    }
     pub fn selected(&mut self, m: TmdbMatchItem) {
         self.active_match = Some(m);
         self.show_search = false;
@@ -384,10 +398,11 @@ impl SelectorUiState {
                     }
                 }
             } else {
+                let pattern = crate::shell_app::network_titles::title_pattern(&self.requested);
                 let mut exact = list.iter().filter(|m| {
-                    m.title.eq_ignore_ascii_case(&self.requested)
+                    pattern.as_ref().is_some_and(|p| p.is_match(&m.title))
                         && (m.media_type == "tv") == tv
-                        && year.is_none_or(|y| tv || m.year == y.to_string())
+                        && year.is_none_or(|y| m.year == y.to_string())
                 });
                 if let Some(m) = exact.next().filter(|_| exact.next().is_none()) {
                     self.active_match = Some(m.clone());
@@ -662,17 +677,21 @@ impl ZipPreview {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, reduced: bool, token: &str) -> bool {
+        self.prefetch(ui.ctx(), token);
+        show_loading(ui, false, reduced)
+    }
+
+    pub(super) fn prefetch(&mut self, ctx: &egui::Context, token: &str) {
         let lookup = &mut self.lookup;
         if !lookup.auto_searched && !token.trim().is_empty() {
             lookup.auto_searched = true;
             lookup.auto = true;
             lookup.query = self.info.title.clone();
             lookup.requested = lookup.query.clone();
-            lookup.search(ui.ctx().clone(), token.to_owned(), lookup.query.clone());
+            lookup.search(ctx.clone(), token.to_owned(), lookup.query.clone());
         }
         lookup.poll(true, self.info.year);
         lookup.poll_artwork();
-        show_loading(ui, false, reduced)
     }
 
     pub(super) fn reconcile(self, items: &[SelectorItem], target: &mut SelectorUiState) {
@@ -791,6 +810,39 @@ fn facts(m: &TmdbMatchItem) -> String {
     }
     parts.join("   ·   ")
 }
+pub(super) fn show_match_search(
+    ui: &mut Ui,
+    sel: &mut SelectorUiState,
+    textures: &mut valor_ui::LruTextureCache,
+    has_tmdb_key: bool,
+    reduced: bool,
+    remember: &mut bool,
+) -> Action {
+    sel.poll(false, None);
+    sel.poll_artwork();
+    let mut action = Action::default();
+    let layout = Preview::new(ui, true);
+    let h = layout.header;
+    let close = layout.close();
+    if link(ui, h.left_center(), "‹  Back", 80.) || close_button(ui, close, "back", "Back to preview") {
+        sel.show_search = false;
+        sel.pending = None;
+        sel.typed_at = None;
+        sel.status.clear();
+    }
+    text(
+        ui,
+        h.left_center() + vec2(82., 0.),
+        "TMDB search",
+        17.,
+        Color32::WHITE,
+        h.width() - 120.,
+    );
+    match_search(ui, &layout, sel, &mut action, textures, has_tmdb_key, reduced);
+    footer(ui, Some(remember), reduced);
+    action
+}
+
 fn match_search(
     ui: &mut Ui,
     layout: &Preview,
@@ -1177,28 +1229,12 @@ pub(super) fn show_with_tmdb(
             }
         }
     }
-    let layout = Preview::new(ui, is_zip || sel.show_search);
+    if sel.show_search {
+        return show_match_search(ui, sel, textures, has_tmdb_key, reduced, remember);
+    }
+    let layout = Preview::new(ui, is_zip);
     let h = layout.header;
     let close = layout.close();
-    if sel.show_search {
-        if link(ui, h.left_center(), "‹  Back", 80.) || close_button(ui, close, "back", "Back to preview") {
-            sel.show_search = false;
-            sel.pending = None;
-            sel.typed_at = None;
-            sel.status.clear();
-        }
-        text(
-            ui,
-            h.left_center() + vec2(82., 0.),
-            "TMDB search",
-            17.,
-            Color32::WHITE,
-            h.width() - 120.,
-        );
-        match_search(ui, &layout, sel, &mut action, textures, has_tmdb_key, reduced);
-        footer(ui, Some(remember), reduced);
-        return action;
-    }
     let m = sel.active_match.as_ref();
     let tv = m.map_or(episodic, |m| m.media_type == "tv");
     let title = m

@@ -1,3 +1,4 @@
+pub(crate) mod downloader;
 use egui::{
     pos2, vec2, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontFamily, FontId,
     Frame, Id, Key, Layout, Mesh, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind,
@@ -591,7 +592,7 @@ pub fn render(
 
 // Keep the index free of credentials, paths and other user data.
 const SEARCH_TERMS: [&str; 9] = [
-    "Always on top|Skip step|Play next episode|Skip intros|Skip outros|Resume playback|Media keys|Confirm quit|Queue end repeat|Keyboard shortcuts|Network cache RAM disk retention torrent",
+    "Always on top|Skip step|Play next episode|Skip intros|Skip outros|Resume playback|Media keys|Confirm quit|Queue end repeat|Keyboard shortcuts|Downloader tester adaptive conservative speed test|Network cache RAM disk retention torrent",
     "HDR tone mapping|Hardware decode decoder|Timeline previews|Ambient glow|Display output",
     "Equalizer EQ preset|Boost|Output device|Default volume|Start muted|Preferred audio language",
     "Show subtitles|Preferred subtitle language|Font|Text size|Text color colour|Backdrop",
@@ -1688,6 +1689,8 @@ fn reset_section(s: &mut valor_core::settings::Settings, section: &str) {
     match section {
         "playback" => {
             s.always_on_top = d.always_on_top;
+            s.network_cache.downloader = d.network_cache.downloader;
+            s.network_cache.lock_downloader = d.network_cache.lock_downloader;
             s.skip_secs = d.skip_secs;
             s.auto_next = d.auto_next;
             s.auto_skip_intro = d.auto_skip_intro;
@@ -1907,6 +1910,8 @@ fn render_playback_tab(
             }
         }
     });
+    ui.add_space(14.);
+    ui.scope(|ui| state.downloader_test.show(ui, tokens, &mut settings.network_cache, &state.all_remote_items));
     ui.add_space(14.);
     network_cache_controls(
         ui,
@@ -4059,7 +4064,7 @@ fn render_general_tab(
                 ui.ctx().data_mut(|d| d.insert_temp(whats_new_id, true));
             }
             if whats_new_open {
-                // Published notes: docs/releases/v1.2.0.md and the v1.2.0 package tag.
+                // Published notes: docs/releases/v1.2.1.md and the v1.2.1 package tag.
                 let mut close = false;
                 let bounds = ui.ctx().content_rect();
                 let modal = egui::Modal::new(Id::unique("valor_whats_new_modal"))
@@ -4074,13 +4079,13 @@ fn render_general_tab(
                                 close = ui.button("×").on_hover_text("Dismiss").clicked();
                             });
                         });
-                        ui.colored_label(tokens.text_secondary, "Version 1.2.0   ·   December 27, 2026");
+                        ui.colored_label(tokens.text_secondary, "Version 1.2.1   ·   December 29, 2026");
                         ui.add_space(14.);
                         egui::ScrollArea::vertical().max_height((bounds.height()-210.).max(80.)).show(ui, |ui| {
                             Frame::new().fill(tokens.card_fill).inner_margin(16).corner_radius(8).show(ui, |ui| {
                                 ui.colored_label(tokens.accent, RichText::new("NEW").strong());
-                                group_heading(ui,"One paste for videos and ZIPs",tokens);
-                                ui.label("Paste a video or archive link to preview the title, correct the match and choose where to start.");
+                                group_heading(ui,"Remote previews in the Netflix theme",tokens);
+                                ui.label("Direct links and ZIPs open in the full title view. Videos, ZIPs and torrents share the same loading layout.");
                                 ui.add_space(8.);
                                 if ui.link("Explore Playback →").clicked() {
                                     state.settings_section = 0;
@@ -4088,10 +4093,10 @@ fn render_general_tab(
                                 }
                             });
                             for (kind,detail) in [
-                                ("Improved", "Browse local folders as cards with file counts, sizes and playback controls."),
-                                ("Improved", "Filter watch history and review your activity by day."),
-                                ("New", "Check for updates and read release notes in Settings."),
-                                ("Fixed", "Pasting a direct video into Resume no longer forces it through the ZIP reader."),
+                                ("Improved", "Match the full title and release year to avoid picking the wrong remake."),
+                                ("Improved", "Choose a source when several links point to the same video."),
+                                ("New", "Compare Adaptive and Conservative in the downloader tester."),
+                                ("Fixed", "Playback can fall back to a memory cache when disk space runs low."),
                             ] {
                                 ui.add_space(10.);
                                 ui.label(RichText::new(kind).strong().color(tokens.text_primary));

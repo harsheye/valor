@@ -301,8 +301,9 @@ pub fn pixeldrain_file(input: &str) -> Option<String> {
     let path = url.path().trim_matches('/');
     let id = if let Some(rest) = path.strip_prefix("u/") {
         rest
-    } else if let Some(rest) = path.strip_prefix("api/file/").filter(|_| is_mirror) {
-        rest
+    } else if path.starts_with("api/file/") {
+        // An explicit API URL already identifies the user's chosen host and query.
+        return None;
     } else if is_mirror && !path.contains('/') {
         path
     } else {
@@ -2560,7 +2561,10 @@ mod tests {
         }
         assert_eq!(pixeldrain_file("https://pixeldrain.dev/u/6EEZetek").as_deref(),
             Some("https://pixeldrain.dev/api/file/6EEZetek?download"));
-        for link in [direct, "https://pixeldrain.com/l/abc", "https://pixeldrain.com/u/",
+        for link in [direct, "https://cdn35.pixeldrain.eu.cc/api/file/test?download",
+                     "https://cdn.pixeldrain.eu.cc/api/file/test?download",
+                     "https://pixeldrain.dev/api/file/test?token=abc",
+                     "https://pixeldrain.com/l/abc", "https://pixeldrain.com/u/",
                      "https://pixeldrain.com/u/a/b", "https://pixeldrain.com.example/u/abc",
                      "https://user@pixeldrain.com/u/abc", "https://pixeldrain.com/u/a%2Fb"] {
             assert_eq!(pixeldrain_file(link), None);

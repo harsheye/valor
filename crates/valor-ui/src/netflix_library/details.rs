@@ -10,6 +10,9 @@ use egui::*;
 use std::collections::{BTreeSet, HashMap};
 use valor_core::models::{MediaItem, PlaybackPosition};
 
+mod archive;
+pub use archive::{Archive, ArchiveAction};
+
 type Positions = HashMap<String, PlaybackPosition>;
 const BG: Color32 = Color32::from_rgb(24, 24, 24);
 const MUTED: Color32 = Color32::from_gray(162);
@@ -115,6 +118,62 @@ pub(crate) fn show(
     positions: &Positions,
     cache: &mut LruTextureCache,
 ) -> ShellAction {
+    show_inner(ctx, state, positions, cache, None)
+}
+
+mod loading;
+pub use loading::show_loading;
+
+fn detail_rect(screen: Rect) -> Rect {
+    let size = (screen.size() - vec2(40., 48.))
+        .min(vec2(880., 1080.))
+        .max(vec2(260., 220.));
+    Rect::from_center_size(screen.center(), size)
+}
+
+fn hero_height(width: f32, height: f32) -> f32 {
+    (width * 0.5625).min(height * 0.56).max(200.)
+}
+
+fn detail_modal(modal_rect: Rect, backdrop_alpha: u8) -> Modal {
+    Modal::new(Id::unique("netflix-title"))
+        .area(
+            Area::new(Id::unique("netflix-title-area"))
+                .order(Order::Middle)
+                .fixed_pos(modal_rect.min),
+        )
+        .backdrop_color(Color32::from_black_alpha(backdrop_alpha))
+        .frame(Frame::NONE.fill(BG).corner_radius(10))
+}
+
+fn close_button(ui: &mut Ui, origin: Pos2, modal_rect: Rect) -> bool {
+    let x = Rect::from_center_size(
+        origin + vec2(modal_rect.width() - 34., 34.),
+        Vec2::splat(36.),
+    );
+    let response = ui
+        .interact(x, ui.scope_id().with("close"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    ui.painter().circle_filled(
+        x.center(),
+        18.,
+        if response.hovered() {
+            Color32::from_gray(58)
+        } else {
+            Color32::from_rgba_unmultiplied(24, 24, 24, 220)
+        },
+    );
+    crate::icons::paint_asset(ui.painter(), x.shrink(9.), "close", Color32::WHITE);
+    response.on_hover_text("Close (Esc)").clicked()
+}
+
+fn show_inner(
+    ctx: &Context,
+    state: &mut ShellState,
+    positions: &Positions,
+    cache: &mut LruTextureCache,
+    mut preview: Option<&mut archive::Controls<'_>>,
+) -> ShellAction {
     let Some(mut selection) = state.netflix_detail.take() else {
         return ShellAction::None;
     };
@@ -124,11 +183,17 @@ pub(crate) fn show(
         .and_then(|k| state.library_cache.series_index.get(k))
         .copied();
     let catalog_series = std::sync::Arc::clone(&state.library_cache.series);
-    let series = series_idx.map(|i| &catalog_series[i]);
+    let series = if let Some(p) = &preview {
+        p.archive.series.iter().find(|s| Some(&s.series_key) == selection.series.as_ref())
+    } else {
+        series_idx.map(|i| &catalog_series[i])
+    };
     let item_clone = if let Some(s) = series {
         crate::view_models::series_play_target(&s.episodes, positions)
             .or_else(|| s.episodes.first())
             .cloned()
+    } else if let Some(p) = &preview {
+        p.archive.entries.iter().find(|(_,m)| m.fingerprint == selection.fp).map(|(_,m)| m.clone())
     } else {
         state
             .library_cache
@@ -154,10 +219,8 @@ pub(crate) fn show(
         .to_owned();
 
     let screen = ctx.content_rect();
-    let size = (screen.size() - vec2(40., 48.))
-        .min(vec2(880., 1080.))
-        .max(vec2(260., 220.));
-    let target_rect = Rect::from_center_size(screen.center(), size);
+    let target_rect = detail_rect(screen);
+    let size = target_rect.size();
     // Preserve a return destination for recommendations and titles opened without a tile.
     let return_rect = selection.origin.or_else(|| {
         let mut previous = selection.previous.as_deref();
@@ -208,14 +271,7 @@ pub(crate) fn show(
     let mut close = false;
     let mut back = false;
     let backdrop_alpha = (195. * ease).round() as u8;
-    let modal = Modal::new(Id::unique("netflix-title"))
-        .area(
-            Area::new(Id::unique("netflix-title-area"))
-                .order(Order::Middle)
-                .fixed_pos(modal_rect.min),
-        )
-        .backdrop_color(Color32::from_black_alpha(backdrop_alpha))
-        .frame(Frame::NONE.fill(BG).corner_radius(10))
+    let modal = detail_modal(modal_rect, backdrop_alpha)
         .show(ctx, |ui| {
             ui.set_clip_rect(modal_rect.intersect(screen));
             if animating {
@@ -236,7 +292,7 @@ pub(crate) fn show(
             }
             let scrolled = crate::ui_helpers::slim_vscroll(ui, scroll_id, |ui| {
                 let width = ui.available_width();
-                let h = (width * 0.5625).min(size.y * 0.56).max(200.);
+                let h = hero_height(width, size.y);
                 let (r, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
                 let hero_rad = CornerRadius {
                     nw: 10,
@@ -439,7 +495,8 @@ pub(crate) fn show(
                             ),
                             ("restart", "Restart", false, play(item, 0.)),
                         ] {
-                            if ui.available_width() < 88.
+                            if (preview.is_some() && item.fingerprint.starts_with("zip-") && matches!(icon, "folder-plus" | "queue"))
+                                || ui.available_width() < 88.
                                 || (icon == "restart" && sec <= 0.)
                                 || (!playable && !active)
                             {
@@ -456,20 +513,24 @@ pub(crate) fn show(
                                 action = command
                             }
                         }
-                        crate::media_pages::detail_menu(
-                            ui,
-                            &item.fingerprint,
-                            series.is_none().then(|| {
-                                (
-                                    item,
-                                    positions
-                                        .get(&item.fingerprint)
-                                        .is_some_and(|p| p.completed),
-                                )
-                            }),
-                            &mut file_info,
-                            &mut action,
-                        );
+                        if let Some(p) = &mut preview {
+                            p.menu(ui, &title);
+                        } else {
+                            crate::media_pages::detail_menu(
+                                ui,
+                                &item.fingerprint,
+                                series.is_none().then(|| {
+                                    (
+                                        item,
+                                        positions
+                                            .get(&item.fingerprint)
+                                            .is_some_and(|p| p.completed),
+                                    )
+                                }),
+                                &mut file_info,
+                                &mut action,
+                            );
+                        }
                     }
                 }
 
@@ -514,7 +575,7 @@ pub(crate) fn show(
                         ui.spacing_mut().item_spacing.y = 12.;
                         let resume_secs = start(item, positions);
                         let continuing =
-                            series.is_some_and(|s| s.watched_count > 0) || resume_secs > 0.;
+                            series.is_some_and(|s| preview.is_some() || s.watched_count > 0) || resume_secs > 0.;
                         let episode = info.and_then(|i| {
                             i.episode_details
                                 .get(&(item.season_number?, item.episode_number?))
@@ -696,6 +757,9 @@ pub(crate) fn show(
                         }
 
                         ui.add_space(22.);
+                        if let Some(p) = &preview {
+                            p.titles(ui, &mut selection);
+                        }
                         similar(
                             ui,
                             state,
@@ -781,24 +845,7 @@ pub(crate) fn show(
                     crate::icons::paint_asset(ui.painter(), r.shrink(9.), "back", Color32::WHITE);
                     back = b.on_hover_text("Back").clicked();
                 }
-                let x = Rect::from_center_size(
-                    origin + vec2(modal_rect.width() - 34., 34.),
-                    Vec2::splat(36.),
-                );
-                let response = ui
-                    .interact(x, ui.scope_id().with("close"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand);
-                ui.painter().circle_filled(
-                    x.center(),
-                    18.,
-                    if response.hovered() {
-                        Color32::from_gray(58)
-                    } else {
-                        Color32::from_rgba_unmultiplied(24, 24, 24, 220)
-                    },
-                );
-                crate::icons::paint_asset(ui.painter(), x.shrink(9.), "close", Color32::WHITE);
-                close = response.on_hover_text("Close (Esc)").clicked();
+                close = close_button(ui, origin, modal_rect);
             }
         });
 

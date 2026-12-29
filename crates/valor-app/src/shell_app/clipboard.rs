@@ -340,7 +340,9 @@ impl StreamBar {
                 }
                 self.raw_edit = raw_edit;
 
-                // Multi-part ZIP rows
+                // A second URL can be an alternate source or another archive part.
+                let zip_parts = valor_player::remote_zip::url_hints_zip(self.input.trim());
+                let row_label = if zip_parts { "Part" } else { "Link" };
                 let mut remove = None;
                 if !self.extra.is_empty() {
                     ui.add_space(2.);
@@ -354,7 +356,7 @@ impl StreamBar {
                                     ui.add_sized(
                                         vec2(48., 34.),
                                         egui::Label::new(
-                                            RichText::new(format!("Part {}", i + 1))
+                                            RichText::new(format!("{row_label} {}", i + 1))
                                                 .size(11.5)
                                                 .color(Color32::from_gray(175)),
                                         ),
@@ -372,7 +374,7 @@ impl StreamBar {
                                                 .desired_width(f32::INFINITY)
                                                 .frame(Frame::NONE)
                                                 .font(egui::FontId::proportional(12.0))
-                                                .hint_text("Paste ZIP part URL"));
+                                                .hint_text(if zip_parts { "Paste ZIP part URL" } else { "Paste media link" }));
                                             if i == 0 && !self.focused {
                                                 field.request_focus();
                                                 self.focused = true;
@@ -389,7 +391,7 @@ impl StreamBar {
                                             .corner_radius(CornerRadius::same(8))
                                             .min_size(vec2(28., 28.)),
                                         )
-                                        .on_hover_text("Remove part")
+                                        .on_hover_text("Remove link")
                                         .on_hover_cursor(egui::CursorIcon::PointingHand);
                                     if rm.clicked() {
                                         remove = Some(i);
@@ -410,7 +412,7 @@ impl StreamBar {
                 if let Some(code) = self.error {
                     let (_, title, help) = valor_ui::playback_dialog::explain(code);
                     let msg = if code=="VAL-118" {
-                        "Check the link and try again. For a multipart ZIP, paste one complete link per line.".to_owned()
+                        "Check the link and try again. Paste one complete link per line.".to_owned()
                     } else {format!("{title}. {help}")};
                     Frame::new()
                         .fill(Color32::from_rgb(59,50,36))
@@ -426,7 +428,7 @@ impl StreamBar {
                 ui.add_space(6.);
                 let enabled = self.error.is_none() && !self.input.trim().is_empty() && self.extra.iter().all(|part| !part.trim().is_empty());
                 let valid = enabled && pasted_link(self.input.trim()).is_ok();
-                if self.extra.len()<15 && ui.add(Button::new(RichText::new("+ Add part").size(14.).color(style::LINK)).frame(false)).clicked(){
+                if self.extra.len()<15 && ui.add(Button::new(RichText::new(if zip_parts { "+ Add part" } else { "+ Add link" }).size(14.).color(style::LINK)).frame(false)).clicked(){
                     self.extra.push(String::new());
                     self.error=None;
                 }
@@ -434,7 +436,7 @@ impl StreamBar {
                 if width>=300. && ctx.content_rect().height()>480. && (self.error.is_none() || ctx.content_rect().height()>575.) {
                     let url=self.input.trim().to_ascii_lowercase();
                     let path=url.split(['?', '#']).next().unwrap_or_default();
-                    let kind=if valor_player::remote_zip::url_hints_zip(&url)||!self.extra.is_empty(){Some(3)}
+                    let kind=if zip_parts {Some(3)}
                         else if url.starts_with("magnet:")||path.ends_with(".torrent"){Some(2)}
                         else if [".m3u",".m3u8",".pls"].iter().any(|suffix|path.ends_with(suffix)){Some(1)}
                         else if [".mp4",".mkv",".mov",".avi",".webm",".m4v",".ts"].iter().any(|suffix|path.ends_with(suffix)){Some(0)}
@@ -566,7 +568,7 @@ mod tests {
                 let mut out=ctx.run_ui(egui::RawInput{screen_rect:Some(screen),..Default::default()},|ui|{bar.show(ui.ctx());});
                 out.textures_delta.clear();
                 if frame==3 {
-                    for label in ["Open a stream","Check the link","+ Add part","Play"] {
+                    for label in ["Open a stream","Check the link","+ Add link","Play"] {
                         assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)
                             if t.galley.text().starts_with(label) && screen.contains(t.pos))),"{label} multipart={multipart}");
                     }

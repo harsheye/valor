@@ -3904,7 +3904,7 @@ impl eframe::App for ValorShellApp {
                 if !missing.is_empty() { self.refresh_matches(missing); }
             }
             let now_unix = chrono::Utc::now().timestamp();
-            let detail = self.state.netflix_detail.as_ref();
+            let detail = self.network.archive.as_ref().and_then(|a| a.selection()).or(self.state.netflix_detail.as_ref());
             let open_series = detail.and_then(|d| d.series.clone()).or_else(|| self.state.selected_series.clone());
             let open_season = detail.and_then(|d| d.season).or(self.state.selected_series_season);
             let tmdb_sig = (self.state.data_revision, self.items.len() + self.state.all_remote_items.len() + self.state.network_tiles.len(), open_series.clone(), open_season, now_unix / 60);
@@ -3919,6 +3919,9 @@ impl eframe::App for ValorShellApp {
                     &self.positions,
                     &self.state.tmdb_overrides,
                 );
+                if let Some(card) = self.network.archive.as_ref().and_then(|a| a.selected_series()) {
+                    series_cards.insert(0, card.clone());
+                }
                 series_cards.sort_by_key(|c| open_series.as_ref() != Some(&c.series_key));
                 for card in series_cards {
                     let open = open_series.as_ref() == Some(&card.series_key);
@@ -3958,6 +3961,8 @@ impl eframe::App for ValorShellApp {
                         ep.peer_metadata.and_then(|p|p.tmdb_id).or_else(|| self.state.media_telemetry.get(&ep.fingerprint).and_then(|t| t.tmdb_id))
                             .or_else(|| valor_library::parser::parse_media_filename(&ep.file_path).tmdb_id.map(u64::from))
                     });
+                    let remote = card.episodes.iter().any(network_titles::is_remote);
+                    let year = card.episodes.iter().find_map(|ep| ep.peer_metadata?.year);
                     let seasons: Vec<u32> = card
                         .episodes
                         .iter()
@@ -3967,7 +3972,13 @@ impl eframe::App for ValorShellApp {
                     let repaint = ctx.clone();
                     std::thread::spawn(move || {
                         if open { FRESH_TMDB.set(true); }
-                        let mut info = fetch_tmdb_series_info(&token, &title, known, &seasons, tmdb_get_json, |partial| {
+                        let lookup = || if remote {
+                            if known.is_some() { return None; }
+                            network_titles::search_id(&token, "tv", &title, year)
+                        } else {
+                            search_tmdb_id(&token, "tv", &title, None)
+                        };
+                        let mut info = fetch_tmdb_series_info(&token, &title, known, lookup, &seasons, tmdb_get_json, |partial| {
                             let _ = tx.send((key.clone(), false, Some(partial.clone())));
                             repaint.request_repaint();
                         });
@@ -4598,7 +4609,7 @@ impl eframe::App for ValorShellApp {
                     std::thread::spawn(move || {
                         let kind = if episode.is_some() || season.is_some() { "tv" } else { "movie" };
                         if direct && stream_title.is_some() && lookup.tmdb.is_none() && !tmdb_token.is_empty() {
-                            lookup.tmdb = search_tmdb_id(&tmdb_token,kind,&parsed.title,parsed.year);
+                            lookup.tmdb = network_titles::search_id(&tmdb_token, kind, &parsed.title, parsed.year);
                         }
                         let artwork_id = lookup
                             .tmdb
@@ -5510,6 +5521,17 @@ impl eframe::App for ValorShellApp {
                     _ => "Connecting to peers…".to_string(),
                 }
             } else { String::new() };
+            if netflix && self.resolving_magnet.is_some() {
+                if valor_ui::netflix_library::details::show_loading(&ctx, stream_reduced, Some(&status_line)) {
+                    self.opening_token = self.opening_token.wrapping_add(1);
+                    self.opening_media = None;
+                    self.resolving_magnet = None;
+                    self.torrent_ui.pending = None;
+                    self.torrent_ui.pending_resume = None;
+                    ctx.request_repaint();
+                }
+                return;
+            }
             let poster = snapshot.path.as_deref().and_then(|path| {
                 if !self.opening_poster.as_ref().is_some_and(|(since, cached, _)| *since == self.opening_since && cached == path) {
                     self.opening_poster = Some((self.opening_since, path.to_owned(), self.fingerprint_for_path(path)));
@@ -5540,10 +5562,6 @@ impl eframe::App for ValorShellApp {
                         }
                         valor_ui::spinner::playback_spinner(ui, center, radius, stream_ui::RED,
                             self.state.settings.prefers_reduced_motion);
-                        if netflix && self.resolving_magnet.is_some() {
-                            ui.painter().text(center + egui::vec2(0., radius + 26.), egui::Align2::CENTER_CENTER,
-                                &status_line, egui::FontId::proportional(14.), stream_ui::SECONDARY);
-                        }
                     }
                 });
             if self.state.settings.prefers_reduced_motion {
@@ -5964,6 +5982,7 @@ impl eframe::App for ValorShellApp {
             }
         }
         // The player and opening screens return before this shell-only point.
+        let action = self.network.detail_action.take().unwrap_or(action);
         let action = if action == ShellAction::None && snapshot.state == PlaybackState::Idle
             && self.opening_media.is_none() && self.matcher.is_none() && self.pending_remove.is_none() && self.file_op.is_none()
             && self.file_dialog.is_none() && self.stream_bar.is_none() && !self.network.busy()
@@ -7848,15 +7867,13 @@ fn fetch_tmdb_series_info(
     token: &str,
     title: &str,
     known: Option<u64>,
+    lookup: impl FnOnce() -> Option<u64>,
     local_seasons: &[u32],
     get: impl Fn(&str, &str) -> Option<serde_json::Value>,
     publish: impl Fn(&valor_ui::shell_state::TmdbSeriesInfo),
 ) -> Option<valor_ui::shell_state::TmdbSeriesInfo> {
     let details = |id| get(token, &format!("https://api.themoviedb.org/3/tv/{id}?append_to_response=credits,release_dates,content_ratings"));
-    let detail_json = known.and_then(details).or_else(|| {
-        let id = search_tmdb_id(token, "tv", title, None)?;
-        details(id)
-    })?;
+    let detail_json = known.and_then(details).or_else(|| lookup().and_then(details))?;
     let tmdb_id = detail_json["id"].as_u64()?;
     let mut info = valor_ui::shell_state::TmdbSeriesInfo {
         tmdb_id,
@@ -9260,9 +9277,11 @@ fn resolve_library_tmdb_and_recommendations(
     for item in items.iter().filter(|i| !i.is_missing) {
         use valor_ui::view_models::{classify_media_item, MediaCategory};
         let network = valor_core::network_history::is_network(&item.file_path);
+        let remote = network_titles::is_remote(item);
+        let peer = item.peer_metadata.as_ref().filter(|_| remote);
         if network && item.title == "Network media" { continue; }
-        let parsed_stream = network.then(|| network_titles::parse(&item.title));
-        let kind = if network {
+        let parsed_stream = (network && peer.is_none()).then(|| network_titles::parse(&item.title));
+        let kind = if remote {
             if item.episode_number.is_some() { "tv" } else { "movie" }
         } else if FRESH_TMDB.get() { "movie" } else { match classify_media_item(item) {
             MediaCategory::Series => "tv",
@@ -9284,13 +9303,18 @@ fn resolve_library_tmdb_and_recommendations(
         let title = if let Some(stream) = &parsed_stream { &stream.title }
             else if kind == "movie" { &item.title } else { item.series_id.as_deref().unwrap_or(&item.title) };
         let known = tele.get(&item.fingerprint).and_then(|t| t.tmdb_id)
+            .or_else(|| peer.and_then(|p| p.tmdb_id))
             .or_else(|| parsed_stream.clone().unwrap_or_else(|| valor_library::parser::parse_media_filename(&item.file_path)).tmdb_id.map(u64::from));
-        let year = if let Some(stream) = &parsed_stream { stream.year } else if kind == "movie" {
+        let year = if let Some(peer) = peer { peer.year } else if let Some(stream) = &parsed_stream { stream.year } else if kind == "movie" {
             valor_library::parser::parse_media_filename(&item.file_path).year
         } else { None };
-        let cache_key = (kind, title.to_owned(), known, year);
+        let cache_key = (remote, kind, title.to_owned(), known, year);
         let details = details_cache.entry(cache_key).or_insert_with(|| {
-            let id = known.or_else(|| search_tmdb_id(token, kind, title, year))?;
+            let id = known.or_else(|| if remote {
+                network_titles::search_id(token, kind, title, year)
+            } else {
+                search_tmdb_id(token, kind, title, year)
+            })?;
             let preview = FRESH_TMDB.get().then_some((item.fingerprint.as_str(), tx));
             fetch_title_details(token, kind, id, preview)
 
@@ -10410,7 +10434,7 @@ mod tmdb_metadata_tests {
             .collect();
         let mut local = vec![16; 20];
         local.push(15);
-        let info = fetch_tmdb_series_info("fixture", "File", Some(42), &local, |_, url| {
+        let info = fetch_tmdb_series_info("fixture", "File", Some(42), || panic!("known series"), &local, |_, url| {
             if url.contains("/tv/42?") {
                 return Some(json!({
                     "id":42, "name":"Example", "first_air_date":"2010-01-01",

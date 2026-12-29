@@ -15,6 +15,10 @@ pub struct TransferStats {
 /// decoder cursor count toward the ready prefix, never later range islands.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RangeStats {
+    pub downloader: Option<valor_core::settings::Downloader>,
+    pub media_bytes_per_second: u64,
+    pub cooldown_secs: u64,
+    pub peak_connections: usize,
     pub ready_bytes: u64,
     pub cache_hits: u64,
     pub retries: u64,
@@ -23,7 +27,7 @@ pub struct RangeStats {
 /// Count upstream payload only. Group concurrent reads in 50 ms buckets so
 /// the last second is bounded even during high-throughput prefetch.
 #[derive(Default)]
-pub(crate) struct Meter(Mutex<Window>, std::sync::atomic::AtomicUsize);
+pub(crate) struct Meter(Mutex<Window>, std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicUsize);
 
 pub(crate) struct Request<'a>(&'a Meter);
 
@@ -35,6 +39,8 @@ impl Drop for Request<'_> {
 
 #[derive(Default)]
 struct Window {
+    downloader: Option<valor_core::settings::Downloader>,
+    media_bytes_per_second: u64,
     total: u64,
     cache_hits: u64,
     retries: u64,
@@ -63,12 +69,22 @@ impl Meter {
     pub fn retry(&self) {
         self.0.lock().retries += 1;
     }
+    pub fn scheduling(&self, downloader: Option<crate::range_plan::Policy>, media_rate: f64) {
+        let mut w = self.0.lock();
+        w.downloader = downloader;
+        w.media_bytes_per_second = media_rate as u64;
+    }
+
     pub fn ranges(&self, ready_bytes: u64) -> RangeStats {
         let w = self.0.lock();
         RangeStats {
             ready_bytes,
             cache_hits: w.cache_hits,
             retries: w.retries,
+            peak_connections: self.2.load(std::sync::atomic::Ordering::Relaxed),
+            downloader: w.downloader,
+            media_bytes_per_second: w.media_bytes_per_second,
+            cooldown_secs: w.deferred.map_or(0, |t| t.saturating_duration_since(Instant::now()).as_secs_f64().ceil() as u64),
         }
     }
 
@@ -82,7 +98,8 @@ impl Meter {
     }
 
     pub fn begin(&self) -> Request<'_> {
-        self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let active = self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.2.fetch_max(active, std::sync::atomic::Ordering::Relaxed);
         Request(self)
     }
 

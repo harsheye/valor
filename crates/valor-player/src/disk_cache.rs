@@ -26,6 +26,8 @@ const THROTTLE_RECOVERY: Duration = Duration::from_secs(30);
 const FALLBACK_BITRATE_BPS: f64 = 2.0 * 1024.0 * 1024.0;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Limits {
+    downloader: crate::range_plan::Policy,
+    locked: bool,
     slots: usize,
     ahead: u64,
     ttl: Duration,
@@ -38,6 +40,8 @@ impl From<NetworkCache> for Limits {
         let slots = c.disk_mb as u64 * 990_000 / BLOCK;
         let forward = ((slots * c.disk_forward_pct as u64 + 50) / 100).clamp(1, slots - 1);
         Self {
+            downloader: c.downloader,
+            locked: c.lock_downloader,
             slots: slots as usize,
             ahead: forward * BLOCK,
             ttl: Duration::from_secs(c.retention_minutes as u64 * 60),
@@ -112,7 +116,7 @@ const TICK: Duration = Duration::from_secs(2);
 
 #[cfg(not(test))]
 fn root() -> PathBuf {
-    crate::service::valor_cache_root().join("playback-v1")
+    crate::downloader_test::root().unwrap_or_else(|| crate::service::valor_cache_root().join("playback-v1"))
 }
 #[cfg(test)]
 pub(crate) fn test_root_lock() -> parking_lot::MutexGuard<'static, ()> {
@@ -336,6 +340,7 @@ pub fn recover_on_startup() {
 }
 
 fn start_cleanup() {
+    if crate::downloader_test::isolated() { return; }
     #[cfg(not(test))]
     if let Ok(exe) = std::env::current_exe() {
         use std::process::{Command, Stdio};
@@ -2141,6 +2146,7 @@ impl Parallelism {
 struct RangePool {
     generation: u64,
     frontier: crate::range_plan::Frontier,
+    selector: crate::range_plan::Selector,
     parallel: Parallelism,
     client: reqwest::Client,
     next_req_id: u64,
@@ -2165,6 +2171,7 @@ impl RangePool {
         Some(Self {
             generation: 0,
             frontier: Default::default(),
+            selector: Default::default(),
             parallel: Parallelism::default(),
             client: direct_http_client()?,
             next_req_id: 1,
@@ -2209,6 +2216,7 @@ impl RangePool {
     }
 
     fn record_throttle(&mut self, active_at_send: usize, now: Instant) {
+        self.selector.interrupt();
         // Avoid double-decrementing past the lowest failing concurrency in the same wave.
         let same_wave = self
             .last_throttle_at
@@ -2413,6 +2421,7 @@ impl RangePool {
             if generation != self.generation {
                 self.generation = generation;
                 self.frontier = Default::default();
+                self.selector.interrupt();
                 self.parallel = Default::default();
                 shared.meter.seek();
                 if s.seek_start.is_some() {
@@ -2496,6 +2505,7 @@ impl RangePool {
                             }
                             self.cancel_request(stalled_id, "stall", owners);
                             if !distant {
+                                self.selector.interrupt();
                                 self.parallel.ceiling = 2;
                                 self.parallel.retry = Some(now + Duration::from_secs(6));
                             }
@@ -2519,7 +2529,22 @@ impl RangePool {
             let urgent = plan.buffer_secs < urgent_seconds && first_missing < plan.window_end;
             let rate = if duration_secs > 0. { size as f64 / duration_secs } else { 0. };
             let front = self.frontier.plan(now, playhead, first_missing, rate);
-            let desired = if scrubbing { 1 } else if size >= 8 * SEGMENT {
+            let large = size >= 8 * SEGMENT;
+            let eligible = large && !scrubbing && !resuming && !landing
+                && first_missing < plan.window_end && self.conn_limit > 1
+                && self.throttle_until.is_none_or(|until| now >= until)
+                && shared.meter.cooldown(now).is_none()
+                && self.retry_after.get(&first_block).is_none_or(|(until, _)| now >= *until);
+            let previous = self.selector.policy();
+            self.selector.configure(limits.downloader, limits.locked);
+            let policy = self.selector.observe(now, stats.bytes, first_missing, rate, eligible);
+            shared.meter.scheduling(large.then_some(policy), rate);
+            if previous != policy {
+                self.parallel.sample = None;
+                self.parallel.baseline = None;
+            }
+            let adaptive = large && policy == crate::range_plan::Policy::Adaptive;
+            let desired = if scrubbing { 1 } else if adaptive {
                 let cap = if self.parallel.retry.is_some_and(|t| now < t) {2} else {front.workers};
                 front.workers.min(self.conn_limit).min(cap)
             } else {
@@ -2553,7 +2578,7 @@ impl RangePool {
                 // During a head retry delay, leave its slot vacant.
                 let cooling = reserve && self.retry_after.get(&first_block)
                     .is_some_and(|(until, _)| *until > now);
-                let length = if size >= 8 * SEGMENT {front.length} else {SEGMENT};
+                let length = if adaptive {front.length} else {SEGMENT};
                 while self.active.len() + usize::from(cooling) < desired {
                     let nearest = |from| find_nearest_segment(
                         store, owners, &self.retry_after, from, plan.window_end, plan.end_limit,
@@ -4009,7 +4034,7 @@ mod tests {
     #[test]
     fn page_cache_trim_enforces_backward_budget_below_total_capacity() {
         let dir = test_dir();
-        let limits = Limits { slots: 4, ahead: 3 * BLOCK, ttl: Duration::from_secs(60) };
+        let limits = Limits { slots: 4, ahead: 3 * BLOCK, ttl: Duration::from_secs(60), ..limits(4) };
         let mut cache = PageCache::open_in(
             dir.clone(),
             meta_path(&dir, "back"),

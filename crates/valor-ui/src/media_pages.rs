@@ -2848,13 +2848,7 @@ fn detail_back(ui: &mut Ui, text: &str) -> bool {
     response.clicked() || (response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
 }
 
-pub(crate) fn detail_menu(
-    ui: &mut Ui,
-    fp: &str,
-    movie: Option<(&MediaItem, bool)>,
-    selected_info: &mut Option<String>,
-    action: &mut ShellAction,
-) {
+pub(crate) fn detail_popup(ui: &mut Ui) -> egui::Popup<'_> {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(40.), Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "More options"));
@@ -2865,7 +2859,17 @@ pub(crate) fn detail_menu(
     ui.painter().circle_stroke(r.center(), 19.5,
         Stroke::new(1., Color32::from_white_alpha(if active { 115 } else { 65 })));
     crate::icons::paint_asset(ui.painter(), r.shrink(9.), "more-horizontal", Color32::WHITE);
-    popup.width(224.).frame(crate::more::frame()).show(|ui| {
+    popup.width(224.).frame(crate::more::frame())
+}
+
+pub(crate) fn detail_menu(
+    ui: &mut Ui,
+    fp: &str,
+    movie: Option<(&MediaItem, bool)>,
+    selected_info: &mut Option<String>,
+    action: &mut ShellAction,
+) {
+    detail_popup(ui).show(|ui| {
         crate::more::begin(ui,224.,if movie.is_some(){166.}else{36.});
         let row=crate::more::row;
         if let Some((item, watched)) = movie {

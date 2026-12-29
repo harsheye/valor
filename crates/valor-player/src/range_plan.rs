@@ -1,5 +1,7 @@
 //! Choose work by progress of the first missing byte, including bytes already
 //! consumed by the reader. Out-of-order traffic never advances this clock.
+mod switching;
+pub(crate) use switching::{Policy, Selector};
 use std::time::{Duration, Instant};
 pub(crate) const MAX_WORKERS: usize = 8;
 const MIB: u64 = 1 << 20;

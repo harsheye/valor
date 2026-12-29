@@ -123,7 +123,7 @@ impl ServerMediaItem {
 
     pub fn peer_metadata(&self) -> Option<valor_core::models::PeerMetadata> {
         use valor_core::models::{MediaCategory, PeerMetadata};
-        if !matches!(self.server_kind.as_str(),"valor"|"network-zip"|"network-direct") { return None; }
+        if !matches!(self.server_kind.as_str(),"valor"|"network-zip"|"network-direct"|"network-torrent") { return None; }
         let category = match self.media_kind.as_deref().unwrap_or(&self.kind).trim().to_ascii_lowercase().as_str() {
             "movie" => MediaCategory::Movie,
             "series" | "episode" => MediaCategory::Series,
@@ -608,6 +608,7 @@ pub struct ShellState {
     pub folder_counts: std::collections::HashMap<String, usize>,
     pub scan_status: std::collections::HashMap<PathBuf, String>,
     pub torrent_cache_bytes: u64,
+    pub(crate) downloader_test: crate::settings_page::downloader::Tester,
     /// In-memory map from `temporary-stream:<hash>` to `(live_url, expires_at_unix)`
     /// so unexpired temporary streams stay resumable in History without persisting credentials.
     pub live_temp_links: std::collections::HashMap<String, (String, Option<i64>)>,
@@ -1021,6 +1022,7 @@ impl ShellState {
             folder_counts: std::collections::HashMap::new(),
             scan_status: std::collections::HashMap::new(),
             torrent_cache_bytes: 0,
+            downloader_test: Default::default(),
             live_temp_links: std::collections::HashMap::new(),
             saved_torrent_links: std::collections::HashMap::new(),
             excluded_paths: Vec::new(),
