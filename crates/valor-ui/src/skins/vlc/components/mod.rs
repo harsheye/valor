@@ -821,7 +821,9 @@ pub(crate) fn input_field(
         );
     }
     let inner = rect.shrink2(vec2(12.0, (height - 18.0).max(4.0) * 0.5));
-    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner)
+        .layout(egui::Layout::left_to_right(egui::Align::Center)));
+    child.spacing_mut().interact_size.y = inner.height();
     let response = child.add(
         TextEdit::singleline(text)
             .password(password)

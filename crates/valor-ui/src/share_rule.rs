@@ -619,9 +619,10 @@ pub(super) fn show(
                     Rect::from_center_size(cancel.left_center() - vec2(64., 0.), vec2(112., 36.))
                 };
                 let ready = !draft.choosing && (LIBRARY.iter().any(|(key,_)| *key == draft.scope_kind) || !draft.target_path.is_empty());
-                let mut actions = ui.new_child(egui::UiBuilder::new().max_rect(create));
+                let mut actions = ui.new_child(egui::UiBuilder::new().max_rect(create)
+                    .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)));
                 submit = actions.add_enabled(ready, crate::playback_dialog::vlc_button(tk, "Create rule", true)
-                    .min_size(create.size())).clicked();
+                    .min_size(vec2(96., 34.))).clicked();
                 let mut r = bar;
                 r.max.x = if narrow { cancel.left() } else { create.left() } - 8.;
                 let handle = ui.interact(r, id.with("drag"), Sense::drag());
@@ -654,7 +655,7 @@ pub(super) fn show(
                 if theme.is_none() { close = style::dismiss_cross(ui); }
             });
             ui.add_space(12.);
-            ScrollArea::vertical().id_salt("rule_form").auto_shrink([false,true]).max_height((ctx.content_rect().height()-if theme.is_some() { 208. } else { 224. }).max(100.))
+            ScrollArea::vertical().id_salt("rule_form").auto_shrink([false,true]).max_height((ctx.content_rect().height()-if theme.is_some() { 184. } else { 224. }).max(100.))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.;
@@ -685,6 +686,7 @@ pub(super) fn show(
                     ui.add_space(5.);
                     settings(ui,&mut draft);
                     if let Some(error) = &draft.error_msg { ui.colored_label(tokens.danger_text, error); }
+                    if theme.is_some() { ui.add_space(16.); }
                 });
             if theme.is_none() { ui.add_space(20.); }
             ui.vertical_centered(|ui| {
