@@ -820,6 +820,7 @@ pub struct PlayerUiAction {
     pub vlc_toggle_top: bool,
     pub vlc_url: Option<String>,
     pub download_clicked: bool,
+    pub leave_to_home: bool,
     pub leave: bool,
     pub toggle_fullscreen: Option<bool>,
     pub toggle_pip: bool,

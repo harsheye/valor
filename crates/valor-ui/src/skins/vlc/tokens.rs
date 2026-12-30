@@ -210,8 +210,8 @@ impl VlcThemeTokens {
 
     pub const LIGHT: Self = Self {
         is_dark: false,
-        fg_1: raw::LIGHT_FG_1,
-        fg_2: raw::LIGHT_FG_2,
+        fg_1: raw::LIGHT_FG_B1,
+        fg_2: raw::LIGHT_FG_A2,
         fg_a1: raw::LIGHT_FG_A1,
         fg_a2: raw::LIGHT_FG_A2,
         fg_a3: raw::LIGHT_FG_A3,
@@ -227,7 +227,7 @@ impl VlcThemeTokens {
         bg_a2: raw::LIGHT_BG_A2,
         bg_a3: raw::LIGHT_BG_A3,
         bg_a4: raw::LIGHT_BG_A4,
-        bg_a5: raw::LIGHT_BG_A5,
+        bg_a5: raw::LIGHT_BG_A3,
         bg_b1: raw::LIGHT_BG_B1,
         bg_b2: raw::LIGHT_BG_B2,
         bg_a3_transparent: raw::LIGHT_BG_A3_TRANSPARENT,
@@ -287,9 +287,9 @@ impl VlcPalette {
             / 1000
             > 150
         {
-            tk.fg_b1
+            raw::LIGHT_FG_B1
         } else {
-            tk.fg_1
+            raw::DARK_FG_1
         };
         let (accent_dim, accent_soft) = if accent == tk.accent_main {
             (tk.bg_accent_bright, tk.bg_accent_dark)

@@ -1415,13 +1415,7 @@ pub fn render_audio_subtitles_panel(
     panel_rect
 }
 
-fn stats_buffer_ahead(snapshot: &valor_player::PlayerSnapshot) -> f64 {
-    snapshot.ram_ranges.iter()
-        .chain(snapshot.disk_ranges.iter())
-        .filter(|(s, e)| *s <= snapshot.position_secs + 1.0 && *e >= snapshot.position_secs)
-        .map(|(_, e)| (e - snapshot.position_secs).max(0.0))
-        .fold(0.0_f64, f64::max)
-}
+use crate::media_stats::stats_buffer_ahead;
 
 #[test]
 fn stats_buffer_ahead_includes_disk_for_range_downloads() {
@@ -1488,12 +1482,7 @@ pub fn render_stats_panel(
 
     let mut download_clicked = false;
     let download = controller.ui_state();
-    let can_save = snapshot.path.as_deref().and_then(|p| p.to_str()).is_some_and(|url| {
-        let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
-        (path.starts_with("https://") || path.starts_with("http://"))
-            && !path.ends_with(".m3u8") && !path.ends_with(".mpd") && !path.ends_with(".m3u")
-            && !path.contains("/api/valor/hls/")
-    });
+    let can_save = crate::media_stats::can_download(snapshot);
     egui::Area::new(Id::unique("cinema_panel_stats"))
         .fade_in(false)
         .order(Order::Foreground)

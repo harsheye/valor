@@ -125,6 +125,7 @@ enum ScanUiEvent {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingLeave {
     Back,
+    Home,
     Close,
 }
 
@@ -5977,9 +5978,12 @@ impl eframe::App for ValorShellApp {
             }
             if action.leave {
                 if self.needs_sequential_leave_warning(&snapshot) {
-                    self.pending_leave_confirm = Some(PendingLeave::Back);
+                    self.pending_leave_confirm = Some(if action.leave_to_home { PendingLeave::Home } else { PendingLeave::Back });
                 } else {
                     self.leave_video(&ctx, &snapshot);
+                    if action.leave_to_home {
+                        valor_ui::shell::vlc_home(&ctx, &mut self.state);
+                    }
                 }
             }
             if let Some(pending) = self.pending_leave_confirm {
@@ -5993,6 +5997,10 @@ impl eframe::App for ValorShellApp {
                     if matches!(choice, valor_ui::playback_dialog::LeaveChoice::Leave) {
                         match pending {
                             PendingLeave::Back => self.leave_video(&ctx, &snapshot),
+                            PendingLeave::Home => {
+                                self.leave_video(&ctx, &snapshot);
+                                valor_ui::shell::vlc_home(&ctx, &mut self.state);
+                            }
                             PendingLeave::Close => self.request_quit(&ctx),
                         }
                     }

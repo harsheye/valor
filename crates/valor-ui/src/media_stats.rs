@@ -64,6 +64,23 @@ pub(crate) fn transfer_labels(snapshot: &PlayerSnapshot) -> (String, String) {
     (format!("{prefix}{}", format(stats.bytes)), format!("{}/s", format(stats.bytes_per_second)))
 }
 
+pub(crate) fn stats_buffer_ahead(snapshot: &valor_player::PlayerSnapshot) -> f64 {
+    snapshot.ram_ranges.iter()
+        .chain(snapshot.disk_ranges.iter())
+        .filter(|(s, e)| *s <= snapshot.position_secs + 1.0 && *e >= snapshot.position_secs)
+        .map(|(_, e)| (e - snapshot.position_secs).max(0.0))
+        .fold(0.0_f64, f64::max)
+}
+
+pub(crate) fn can_download(snapshot: &PlayerSnapshot) -> bool {
+    snapshot.path.as_deref().and_then(|p| p.to_str()).is_some_and(|url| {
+        let path = url.split(['?', '#']).next().unwrap_or_default().to_ascii_lowercase();
+        (path.starts_with("https://") || path.starts_with("http://"))
+            && !path.ends_with(".m3u8") && !path.ends_with(".mpd") && !path.ends_with(".m3u")
+            && !path.contains("/api/valor/hls/")
+    })
+}
+
 pub fn fmt_speed_kbps(kbps: u32) -> String {
     if kbps == 0 {
         return "—".into();

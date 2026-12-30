@@ -941,24 +941,24 @@ pub fn pane_header(
     let w = ui.available_width().max(120.0);
     let (rect, _) = ui.allocate_exact_size(vec2(w, 54.0), Sense::hover());
     ui.painter().text(
-        pos2(rect.left() + 62.0, rect.center().y),
+        pos2(rect.left() + if w >= 680. { 32. } else { 14. }, rect.center().y),
         Align2::LEFT_CENTER,
         title,
         crate::cnx_theme::font_outfit_medium(14.5),
         pal.text_label,
     );
-    let close_r = Rect::from_center_size(pos2(rect.left() + 41.0, rect.center().y), vec2(28.0, 28.0));
+    let close_r = Rect::from_center_size(pos2(rect.right() - 28.0, rect.center().y), vec2(28.0, 28.0));
     let resp = ui
         .interact(close_r, Id::unique("settings_pane_close"), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Back");
+        .on_hover_text("Close settings");
     if resp.hovered() {
         ui.painter().rect_filled(close_r, CornerRadius::same(5), pal.surface_hover);
     }
     if resp.has_focus() {
         paint_focus_ring(ui, close_r, 5, pal.accent);
     }
-    crate::skins::vlc::icons::draw_svg_icon(ui.painter(), close_r.center(), 20., pal.text_label, "arrow-left");
+    crate::skins::vlc::icons::draw_svg_icon(ui.painter(), close_r.center(), 20., pal.text_label, "close");
     if resp.clicked() {
         close_clicked = true;
     }
