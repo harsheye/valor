@@ -13,8 +13,6 @@ use crate::skins::vlc::{
 };
 pub(super) const HEADER: f32 = 40.;
 const ACCENT: Color32 = crate::skins::vlc::tokens::raw::DARK_ACCENT_MAIN;
-const WHITE: Color32 = Color32::WHITE;
-const MUTED: Color32 = Color32::from_gray(164);
 type Positions = HashMap<String, PlaybackPosition>;
 
 fn inset(_: f32) -> f32 {
@@ -122,9 +120,19 @@ fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut Shell
     ui.painter().rect_filled(bar, 0, tk.bg_a3_transparent);
     let x = bar.left() + if mac { 99. } else { 25. };
     let y = bar.center().y;
+    let home = ui.interact(Rect::from_center_size(pos2(x,y), vec2(32.,32.)),
+        Id::unique("vlc_header_home"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Home");
+    if home.hovered() || home.has_focus() {
+        ui.painter().rect_filled(home.rect, 4, tk.bg_a1);
+    }
     app_icon(ui, pos2(x,y));
-    if !state.in_settings() {
-        let collapsed = state.settings.vlc_sidebar_collapsed;
+    if home.clicked() {
+        select_page(ui.ctx(), state, NavItem::Home, None);
+        *action = ShellAction::SelectNav(NavItem::Home);
+    }
+    if !state.in_settings() || bar.width() >= 836. {
+        let collapsed = rail_collapsed(ui, state, bar.width());
         let rect = Rect::from_center_size(pos2(x+80.,y),vec2(32.,32.));
         let resp = ui.interact(rect, Id::unique("vlc_sidebar_toggle"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand)
@@ -132,8 +140,12 @@ fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut Shell
         if resp.hovered() { ui.painter().rect_filled(rect, 4, tk.bg_a1); }
         draw_svg_icon(ui.painter(), rect.center(), 20., tk.fg_a1, if collapsed { "expand-sidebar" } else { "collapse-sidebar" });
         if resp.clicked() {
-            state.settings.vlc_sidebar_collapsed = !collapsed;
-            state.persist_settings();
+            if state.in_settings() {
+                ui.data_mut(|d| d.insert_temp(Id::unique("vlc_settings_rail_collapsed"), !collapsed));
+            } else {
+                state.settings.vlc_sidebar_collapsed = !collapsed;
+                state.persist_settings();
+            }
         }
     }
     ui.painter().text(
@@ -194,22 +206,48 @@ fn navigation(ui: &mut Ui, bar: Rect, state: &mut ShellState, action: &mut Shell
     let _ = action;
 }
 
+pub(super) fn select_page(ctx: &egui::Context, state: &mut ShellState, nav: NavItem, tab: Option<LibraryTab>) {
+    state.leave_settings();
+    state.close_popup();
+    state.selected_folder = None;
+    state.selected_series = None;
+    state.selected_series_season = None;
+    state.selected_playlist_id = None;
+    state.library_subview = LibrarySubView::Category;
+    state.selected_nav = nav;
+    if let Some(t) = tab {
+        state.library_tab = t;
+        state.library_tab_user_picked = true;
+    }
+    ctx.data_mut(|d| {
+        d.remove::<String>(Id::unique("library_movie"));
+        d.insert_temp(Id::unique("valor_this_pc_main_view"), false);
+    });
+}
+
+fn rail_collapsed(ui: &Ui, state: &ShellState, width: f32) -> bool {
+    if state.in_settings() {
+        // Leave room for the 200-point categories and the responsive settings pane.
+        width < 836. || ui.data(|d| d.get_temp::<bool>(Id::unique("vlc_settings_rail_collapsed"))).unwrap_or(false)
+    } else {
+        state.settings.vlc_sidebar_collapsed
+    }
+}
+
 pub(super) fn rail(
     ui: &mut Ui,
     body: Rect,
     state: &mut ShellState,
     action: &mut ShellAction,
 ) -> Rect {
-    if state.in_settings() {
-        return body;
-    }
     let pal = shell_palette(ui, state);
     let tk = pal.tokens;
-    let collapsed = state.settings.vlc_sidebar_collapsed;
+    let collapsed = rail_collapsed(ui, state, body.width());
     let w = if collapsed { 60. } else { 216. };
     let panel = Rect::from_min_size(body.min, vec2(w, body.height()));
     ui.painter().rect_filled(panel, 0, tk.bg_a5);
-    ui.painter().vline(panel.right(), panel.y_range(), Stroke::new(1., tk.divider_dim));
+    // Keep the separator inside the rail so the adjacent pane cannot cover it.
+    ui.painter().vline(panel.right() - 0.5, panel.y_range(), Stroke::new(1., tk.divider_bright));
     let mut child = ui.new_child(
         UiBuilder::new().max_rect(panel.shrink2(vec2(if w > 60. { 10. } else { 4. }, 12.))),
     );
@@ -286,21 +324,7 @@ pub(super) fn rail(
                         *action = ShellAction::OpenFilePicker;
                         continue;
                     }
-                    state.close_popup();
-                    state.selected_folder = None;
-                    state.selected_series = None;
-                    state.selected_series_season = None;
-                    state.selected_playlist_id = None;
-                    state.library_subview = LibrarySubView::Category;
-                    state.selected_nav = nav;
-                    if let Some(t) = tab {
-                        state.library_tab = t;
-                        state.library_tab_user_picked = true;
-                    }
-                    ui.data_mut(|d| {
-                        d.remove::<String>(Id::unique("library_movie"));
-                        d.insert_temp(Id::unique("valor_this_pc_main_view"), false);
-                    });
+                    select_page(ui.ctx(), state, nav, tab);
                     *action = ShellAction::SelectNav(nav);
                 }
             }
@@ -374,7 +398,7 @@ pub(super) fn page(
             Align2::CENTER_CENTER,
             msg,
             bold(ui, 25.),
-            WHITE,
+            crate::skins::vlc::palette(ui).text_primary,
         );
         if action_button(
             ui,
@@ -672,7 +696,11 @@ impl<'a> Card<'a> {
     }
 }
 fn column_count(w: f32, pad: f32, max_cols: usize) -> usize {
-    (((w - 2. * pad + 17.) / 216.).floor() as usize).clamp(1, max_cols)
+    let available = (w - 2. * pad + 17.).max(1.);
+    let target = (available / 216.).floor() as usize;
+    // Wide windows gain columns instead of stretching a fixed number of cards.
+    let max_width = if max_cols >= 6 { 216. } else { 320. };
+    target.clamp(1, max_cols).max((available / (max_width + 16.)).ceil() as usize)
 }
 fn shelf_heading(ui: &mut Ui, width: f32, pad: f32, title: &str) {
     let (rect, _) = ui.allocate_exact_size(vec2(width, 47.), Sense::hover());
@@ -683,7 +711,7 @@ fn shelf_heading(ui: &mut Ui, width: f32, pad: f32, title: &str) {
         title,
         20.,
         true,
-        WHITE,
+        crate::skins::vlc::palette(ui).text_primary,
     );
 }
 fn grid(
@@ -783,11 +811,11 @@ fn grid(
                 let position = r.right_bottom() - vec2(10., 10.);
                 let galley =
                     ui.painter()
-                        .layout_no_wrap(duration, FontId::proportional(12.), WHITE);
+                        .layout_no_wrap(duration, FontId::proportional(12.), Color32::WHITE);
                 let badge = Rect::from_min_max(position - galley.size() - vec2(12., 6.), position);
                 ui.painter()
                     .rect_filled(badge, 5, Color32::from_black_alpha(190));
-                ui.painter().galley(badge.min + vec2(6., 3.), galley, WHITE);
+                ui.painter().galley(badge.min + vec2(6., 3.), galley, Color32::WHITE);
             }
             let progress = card.progress();
             if progress > 0. || matches!(card, Card::Show(_)) {
@@ -810,7 +838,7 @@ fn grid(
                 card.title(),
                 15.,
                 true,
-                WHITE,
+                crate::skins::vlc::palette(ui).text_primary,
             );
             text(
                 ui,
@@ -819,7 +847,7 @@ fn grid(
                 &card.info(s),
                 13.,
                 false,
-                MUTED,
+                crate::skins::vlc::palette(ui).text_secondary,
             );
         }
     }
@@ -837,11 +865,11 @@ fn view_toggle_icons(ui: &mut Ui, right_x: f32, cy: f32, is_grid: bool) -> Optio
         let active = is_grid == grid_mode;
         if active { ui.painter().rect_filled(r, 5, crate::skins::vlc::palette(ui).tokens.bg_accent_bright); }
         let col = if active {
-            ACCENT
-        } else if resp.hovered() {
-            WHITE
+            crate::skins::vlc::palette(ui).accent
+        } else if resp.hovered() || resp.has_focus() {
+            crate::skins::vlc::palette(ui).accent
         } else {
-            MUTED
+            crate::skins::vlc::palette(ui).text_secondary
         };
         draw_svg_icon(
             ui.painter(),
@@ -887,7 +915,7 @@ fn videos_page(
         &format!("Videos ({})", movies.len()),
         20.,
         true,
-        WHITE,
+        crate::skins::vlc::palette(ui).text_primary,
     );
 
     let is_grid = s.library_view != crate::view_models::ViewMode::List;
@@ -905,7 +933,7 @@ fn videos_page(
         ui.painter(),
         sort_r.center(),
         24.,
-        WHITE,
+        crate::skins::vlc::palette(ui).text_primary,
         if sort_mode == 0 {
             "sort"
         } else {
@@ -913,10 +941,10 @@ fn videos_page(
         },
     );
     egui::Popup::menu(&sort_resp)
-        .frame(crate::more::frame())
+        .frame(crate::skins::vlc::components::popup_frame(ui))
         .show(|ui| {
             for (mode, label) in [(0, "Date added"), (1, "Name"), (2, "Duration")] {
-                if ui.selectable_label(sort_mode == mode, label).clicked() {
+                if crate::skins::vlc::components::choice(ui, sort_mode == mode, label).clicked() {
                     sort_mode = mode;
                     ui.data_mut(|d| d.insert_temp(sort_id, mode));
                     ui.close();
@@ -1019,7 +1047,7 @@ pub(crate) fn folder_header(
             }
             ui.label(RichText::new("›").size(13.).color(tk.fg_a3));
             let folders_btn = ui
-                .add(egui::Button::new(RichText::new("Folders").size(13.).color(MUTED)).frame(false))
+                .add(egui::Button::new(RichText::new("Folders").size(13.).color(crate::skins::vlc::palette(ui).text_secondary)).frame(false))
                 .on_hover_cursor(CursorIcon::PointingHand);
             if folders_btn.clicked() {
                 state.selected_folder = None;
@@ -1027,7 +1055,7 @@ pub(crate) fn folder_header(
             }
             if let Some((label, _)) = segs.get(1) {
                 ui.label(RichText::new("›").size(13.).color(tk.fg_a3));
-                ui.label(RichText::new(label).size(13.).color(WHITE));
+                ui.label(RichText::new(label).size(13.).color(crate::skins::vlc::palette(ui).text_primary));
             }
         } else {
             // Nested folders: show "… › current folder" and open a themed parent list on click.
@@ -1085,7 +1113,7 @@ pub(crate) fn folder_header(
                 });
             ui.label(RichText::new("›").size(13.).color(tk.fg_a3));
             if let Some((current, _)) = segs.last() {
-                ui.label(RichText::new(current).size(13.).color(WHITE));
+                ui.label(RichText::new(current).size(13.).color(crate::skins::vlc::palette(ui).text_primary));
             }
         }
     });
@@ -1116,7 +1144,7 @@ pub(crate) fn folder_header(
         title,
         28.,
         true,
-        WHITE,
+        crate::skins::vlc::palette(ui).text_primary,
     );
     text(
         ui,
@@ -1125,7 +1153,7 @@ pub(crate) fn folder_header(
         &sub,
         12.5,
         false,
-        MUTED,
+        crate::skins::vlc::palette(ui).text_secondary,
     );
 
     let add_r = Rect::from_min_size(
@@ -1169,7 +1197,7 @@ pub(crate) fn folder_header(
             ui.painter(),
             Rect::from_center_size(shuf_r.center(), vec2(18., 18.)),
             "shuffle",
-            if shuf_resp.hovered() { WHITE } else { MUTED },
+            if shuf_resp.hovered() { crate::skins::vlc::palette(ui).text_primary } else { crate::skins::vlc::palette(ui).text_secondary },
         );
         if shuf_resp.clicked() {
             action = ShellAction::ShufflePlay(all_scope_paths.to_vec());
@@ -1185,7 +1213,7 @@ pub(crate) fn folder_header(
             ui.painter(),
             Rect::from_center_size(q_r.center(), vec2(18., 18.)),
             "queue",
-            if q_resp.hovered() { WHITE } else { MUTED },
+            if q_resp.hovered() { crate::skins::vlc::palette(ui).text_primary } else { crate::skins::vlc::palette(ui).text_secondary },
         );
         if q_resp.clicked() {
             action = ShellAction::EnqueueMedia(all_scope_paths.to_vec());
@@ -1217,7 +1245,7 @@ pub(crate) fn folder_header(
     };
     let sort_w = ui
         .painter()
-        .layout_no_wrap(sort_label.into(), FontId::proportional(13.), MUTED)
+        .layout_no_wrap(sort_label.into(), FontId::proportional(13.), crate::skins::vlc::palette(ui).text_secondary)
         .size()
         .x
         + 18.;
@@ -1233,10 +1261,10 @@ pub(crate) fn folder_header(
         Align2::CENTER_CENTER,
         sort_label,
         FontId::proportional(13.),
-        if sort_resp.hovered() { WHITE } else { MUTED },
+        if sort_resp.hovered() { crate::skins::vlc::palette(ui).text_primary } else { crate::skins::vlc::palette(ui).text_secondary },
     );
     egui::Popup::menu(&sort_resp)
-        .frame(crate::more::frame())
+        .frame(crate::skins::vlc::components::popup_frame(ui))
         .show(|ui| {
             for (field, name) in [
                 (ThisPcSortField::Name, "Name"),
@@ -1246,10 +1274,8 @@ pub(crate) fn folder_header(
                 (ThisPcSortField::Type, "Type"),
                 (ThisPcSortField::Quality, "Quality"),
             ] {
-                if ui
-                    .selectable_value(&mut state.this_pc_sort, field, name)
-                    .clicked()
-                {
+                if crate::skins::vlc::components::choice(ui, state.this_pc_sort == field, name).clicked() {
+                    state.this_pc_sort = field;
                     ui.close();
                 }
             }
@@ -1310,7 +1336,7 @@ fn network_or_folders(
         let items = s.dedupe_visible_items(items);
         crate::ui_helpers::slim_vscroll(&mut child, "vlc_folders", |ui| {
             let w = ui.available_width();
-            let cols = (((w + 20.) / 280.) as usize).clamp(1, 3);
+            let cols = ((w + 20.) / 340.).ceil().max(1.) as usize;
             let width = (w + 20.) / cols as f32 - 20.;
             let height = (width * 1.2).clamp(320., 420.);
             ui.add_space(8.);
@@ -1325,7 +1351,7 @@ fn network_or_folders(
                         .interact(r, Id::unique(("vlc_root", i)), Sense::click())
                         .on_hover_cursor(CursorIcon::PointingHand);
                     let edge = if response.hovered() {
-                        ACCENT
+                        crate::skins::vlc::palette(ui).accent
                     } else {
                         Color32::from_gray(37)
                     };
@@ -1375,7 +1401,7 @@ fn network_or_folders(
                         title,
                         (width * 0.095).min(33.),
                         true,
-                        WHITE,
+                        crate::skins::vlc::palette(ui).text_primary,
                     );
                     text(
                         ui,
@@ -1384,7 +1410,7 @@ fn network_or_folders(
                         &sub,
                         13.,
                         false,
-                        MUTED,
+                        crate::skins::vlc::palette(ui).text_secondary,
                     );
                     let clicked = action_button(
                         ui,
@@ -1426,6 +1452,61 @@ fn network_or_folders(
         });
     }
     action
+}
+
+#[test]
+fn vlc_tiles_stay_bounded_on_wide_displays() {
+    for w in [640., 1064., 1920., 3440., 5120.] {
+        for (limit, cap) in [(4, 320.), (5, 320.), (6, 216.)] {
+            let cols = column_count(w, 20., limit);
+            let width = (w - 40. + 16.) / cols as f32 - 16.;
+            assert!(width > 0. && width <= cap);
+        }
+    }
+    assert_eq!(column_count(1064., 20., 4), 4);
+}
+
+#[test]
+fn vlc_settings_retains_rail_and_home_in_light_mode() {
+    let ctx = egui::Context::default();
+    let mut state = ShellState::new();
+    state.settings.skin_id = "vlc".into();
+    state.settings.vlc_appearance = "light".into();
+    state.settings.vlc_sidebar_collapsed = true;
+    state.settings_reduce_motion = true;
+    state.open_settings();
+    state.settings_section = 7;
+    let tokens = ShellTokens::from_skin_id("vlc");
+    let icons = crate::icons::IconRegistry::new();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280.,720.));
+    let pos = pos2(99.,20.);
+    for press in [None,Some(true),Some(false)] {
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if let Some(pressed) = press {
+            events.push(egui::Event::PointerButton {pos,pressed,button:egui::PointerButton::Primary,modifiers:Default::default()});
+        }
+        let mut out = ctx.run_ui(egui::RawInput {screen_rect:Some(screen),events,..Default::default()}, |ui| {
+            let pal = shell_palette(ui, &state);
+            assert!(!pal.is_dark && pal.tokens.fg_1.r() < pal.surface.r());
+            let mut action = ShellAction::None;
+            let body = Rect::from_min_max(pos2(0.,HEADER), screen.max);
+            let content = rail(ui, body, &mut state, &mut action);
+            assert_eq!(content.left(),216.);
+            assert_eq!(content.height(),body.height());
+            let mut pane = ui.new_child(UiBuilder::new().max_rect(content));
+            crate::settings_page::render(&mut pane, &mut state, &tokens, &icons);
+            navigation(ui, Rect::from_min_size(Pos2::ZERO, vec2(1280.,HEADER)), &mut state, &mut action, true);
+        });
+        out.textures_delta.clear();
+        if press == Some(true) {
+            for label in ["Home", "General", "Global Settings", "Window"] {
+                assert!(out.shapes.iter().any(|shape| matches!(&shape.shape,
+                    egui::Shape::Text(t) if t.galley.text() == label)), "missing {label}");
+            }
+        }
+    }
+    assert_eq!(state.selected_nav, NavItem::Home);
+    assert!(state.settings.vlc_sidebar_collapsed);
 }
 
 #[test]
@@ -1478,10 +1559,7 @@ pub(crate) fn back_button(ui: &mut Ui, label: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, tk.fg_a1);
     let total_w = (16. + 8. + galley.size().x + 16.).max(64.);
     let (r, resp) = ui.allocate_exact_size(vec2(total_w, 28.), Sense::click());
-    let color = if resp.hovered() { tk.accent_main } else { tk.fg_1 };
-    if resp.hovered() {
-        ui.painter().rect_filled(r, 6, Color32::from_black_alpha(120));
-    }
+    let color = if resp.hovered() || resp.has_focus() { tk.accent_main } else { tk.fg_1 };
     draw_svg_icon(
         ui.painter(),
         pos2(r.left() + 14., r.center().y),
@@ -1506,7 +1584,6 @@ pub(crate) fn page_back(ui: &mut Ui, label: &str) -> bool {
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, Color32::WHITE);
     let pill_w = (16. + 8. + galley.size().x + 20.).max(72.);
     let pill = Rect::from_min_size(pos2(slot.left() + 20., slot.center().y - 14.), vec2(pill_w, 28.));
-    ui.painter().rect_filled(pill, 14, Color32::from_black_alpha(135));
     let mut header = ui.new_child(UiBuilder::new().max_rect(pill));
     back_button(&mut header, label)
 }

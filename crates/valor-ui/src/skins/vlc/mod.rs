@@ -552,6 +552,23 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             );
         }
 
+        // Reserve space before laying out the seek bar, including compact layouts.
+        let mut bar_rect = bar_rect;
+        if controller.snapshot().path.as_deref().is_some_and(valor_player::is_network_source) {
+            let button = Rect::from_center_size(bar_rect.right_center() - egui::vec2(24., 0.), Vec2::splat(32.));
+            bar_rect.max.x -= 44.;
+            let hit = ui.interact(button, Id::unique("vlc_net_info_btn"), egui::Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Stream Stats");
+            if hit.hovered() || hit.has_focus() {
+                ui.painter().rect_filled(button, 6, pal.hover);
+            }
+            icons::draw_svg_icon(ui.painter(), button.center(), 24.,
+                if hit.hovered() || hit.has_focus() || controller.ui_state().downloading { pal.accent } else { pal.icon_default }, "stream-stats");
+            if hit.clicked() {
+                state.dialog = Some(menus::Dialog::Info);
+            }
+        }
         let cur_pos = if inline_seek && !state.compact {
             state
                 .seek_preview
@@ -571,6 +588,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         (state.advanced, state.compact) = saved_layout;
     }
     menus::modal(&ctx, controller, &mut state);
+    controller.ui_state_mut().stats_open = state.dialog == Some(menus::Dialog::Info);
     opened |= modal_open && state.dialog.is_none();
 
     if state.quick_panel_open {
@@ -800,20 +818,61 @@ fn cycle_subtitles(controller: &mut PlayerController<'_>) {
 }
 
 #[test]
+fn vlc_remote_download_opens_and_dispatches() {
+    let tokens = crate::shell_tokens::ShellTokens::from_skin_id("vlc");
+    let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
+    for (busy, resumable, label) in [(false,false,"Download"), (true,true,"Pause download"), (true,false,"Cancel download")] {
+        let ctx = egui::Context::default();
+        let snap = valor_player::PlayerSnapshot {
+            path: Some("https://example.org/video.mkv".into()),
+            state: valor_player::PlaybackState::Playing,
+            duration_secs: 600.,
+            ..Default::default()
+        };
+        let mut state = crate::player_ui::PlayerUiState {
+            downloading: busy, download_is_resumable: resumable, ..Default::default()
+        };
+        let mut pos = Pos2::new(1256., 693.);
+        let mut clicked = false;
+        for frame in 0..9 {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if matches!(frame, 1|2|7|8) {
+                events.push(egui::Event::PointerButton {pos, pressed: matches!(frame,1|7),
+                    button: egui::PointerButton::Primary, modifiers: Default::default()});
+            }
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), events, ..Default::default() }, |ui| {
+                let mut send = |_| {};
+                let mut c = PlayerController::new(&snap, &tokens, None, &mut state, None, &mut send);
+                render_vlc(ui, &mut c);
+                clicked |= c.action_mut().download_clicked;
+            });
+            out.textures_delta.clear();
+            if frame == 5 {
+                assert!(state.stats_open, "Remote timeline button did not open stats");
+                for expected in ["Stream Stats", "Network & buffer", "Download speed", "Buffer ahead"] {
+                    assert!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == expected)), "Missing {expected}");
+                }
+                pos = out.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() / 2.),
+                    _ => None,
+                }).expect("missing shared download control");
+            }
+        }
+        assert!(clicked, "{label} did not dispatch");
+    }
+}
+
+#[test]
 fn vlc_toolbar_opens_options_and_tracks() {
     let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280., 720.));
     let tokens = crate::shell_tokens::ShellTokens::default();
     let snapshot = valor_player::PlayerSnapshot::default();
-    for (slot, expected_tab, is_context) in
-        [(169., 5u8, false), (127., 6u8, false), (0., 0u8, true)]
+    for (control, expected_tab, is_context) in
+        [("audio", 5u8, false), ("subtitles", 6u8, false), ("", 0u8, true)]
     {
         let ctx = egui::Context::default();
         let mut state = crate::player_ui::PlayerUiState::default();
-        let pos = if is_context {
-            rect.center()
-        } else {
-            Pos2::new(rect.right() - slot, rect.bottom() - 28.)
-        };
+        let mut pos = rect.center();
         let button = if is_context {
             egui::PointerButton::Secondary
         } else {
@@ -850,6 +909,10 @@ fn vlc_toolbar_opens_options_and_tracks() {
                 },
             );
             output.textures_delta.clear();
+            if press.is_none() && !is_context {
+                let index = bar::default_custom_controls().iter().position(|id| id == control).unwrap();
+                pos = ctx.read_response(Id::unique(("vlc_ubar", index, control))).unwrap().rect.center();
+            }
         }
         if is_context {
             assert!(egui::Popup::is_any_open(&ctx));
@@ -865,12 +928,12 @@ fn vlc_toolbar_opens_options_and_tracks() {
 }
 
 #[test]
-fn header_menu_opens_all_eight_submenus() {
+fn header_and_context_menus_expose_all_eight_categories() {
     let snapshot = valor_player::PlayerSnapshot::default();
     let tokens = crate::shell_tokens::ShellTokens::default();
     for (name, expected) in menus::HEADERS.into_iter().zip([
-        "Open file…",
-        "Stop",
+        "Open File(s)",
+        "Speed",
         "Audio track",
         "Take snapshot…",
         "Add subtitle file…",
@@ -882,7 +945,9 @@ fn header_menu_opens_all_eight_submenus() {
         let mut state = crate::player_ui::PlayerUiState::default();
         let mut commands = Vec::new();
         let mut targets = std::collections::HashMap::new();
-        let mut path: Vec<&str> = vec!["__menu__", name];
+        let context = matches!(name, "Playback" | "Audio" | "Video" | "Subtitle");
+        let mut path = vec!["__menu__"];
+        if name != "Media" { path.push(name); }
         if name == "Tools" {
             path.push("Track synchronization…");
             path.push("Apply");
@@ -892,7 +957,7 @@ fn header_menu_opens_all_eight_submenus() {
         }
         for &label in &path {
             let mut target = if label == "__menu__" {
-                Pos2::new(65., 20.)
+                if context { Pos2::new(320., 140.) } else { Pos2::new(98., 20.) }
             } else {
                 targets.get(label).copied().unwrap_or(Pos2::ZERO)
             };
@@ -903,7 +968,7 @@ fn header_menu_opens_all_eight_submenus() {
                     events.push(egui::Event::PointerButton {
                         pos: target,
                         pressed,
-                        button: egui::PointerButton::Primary,
+                        button: if context && label == "__menu__" { egui::PointerButton::Secondary } else { egui::PointerButton::Primary },
                         modifiers: Default::default(),
                     });
                 }
@@ -939,7 +1004,7 @@ fn header_menu_opens_all_eight_submenus() {
                     }
                 }
             }
-            if label == name {
+            if label == name || name == "Media" {
                 assert!(
                     visible.iter().any(|s| s.contains(expected)),
                     "{name} menu: {visible:?}"

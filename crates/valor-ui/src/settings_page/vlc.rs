@@ -152,22 +152,18 @@ pub(super) fn appearance_with_icons(
     action
 }
 
-fn settings_frame(window: Rect) -> Rect {
-    let available = (window.size() - vec2(32., 32.)).max(egui::Vec2::ZERO);
-    Rect::from_center_size(window.center(), available.min(vec2(1048., 865.)))
+fn tab_content(pane: Rect) -> Rect {
+    // SettingsDialog.qml reserves 200 of its 1048 points for categories.
+    Rect::from_center_size(pane.center(), vec2(pane.width().min(848.), pane.height()))
 }
 
 #[test]
-fn vlc_settings_stay_centered_and_bounded() {
-    for (size, expected) in [
-        (vec2(3440., 1440.), vec2(1048., 865.)),
-        (vec2(1280., 720.), vec2(1048., 688.)),
-        (vec2(600., 480.), vec2(568., 448.)),
-    ] {
-        let window = Rect::from_min_size(pos2(8., 24.), size);
-        let frame = settings_frame(window);
-        assert_eq!(frame.center(), window.center());
-        assert_eq!(frame.size(), expected);
+fn vlc_tab_content_only_caps_width() {
+    for width in [3440., 1280., 640., 360.] {
+        let pane = Rect::from_min_size(pos2(416., 40.), vec2(width, 1080.));
+        let content = tab_content(pane);
+        assert_eq!(content.center(), pane.center());
+        assert_eq!(content.size(), vec2(width.min(848.), 1080.));
     }
 }
 
@@ -244,10 +240,8 @@ pub(super) fn render(
     pal.accent_tint = tk.bg_accent_bright;
     pal.apply_to_shell_tokens(&mut page_tokens);
     let mt = &page_tokens;
-    let frame_rect = settings_frame(window_rect);
-    let window_cr = 12;
-    ui.painter().rect_filled(window_rect, 0, tk.bg_b2);
-    ui.painter().rect_filled(frame_rect, window_cr, tk.bg_b1);
+    let frame_rect = window_rect;
+    ui.painter().rect_filled(frame_rect, 0, tk.bg_b1);
     let wide = frame_rect.width() >= 620.;
     let sidebar_w = 200.;
     let (sidebar_rect, right_rect) = if wide {
@@ -268,18 +262,9 @@ pub(super) fn render(
 
     // Left Sidebar panel matching Screenshots 0–18.
     if let Some(s_rect) = sidebar_rect {
-        ui.painter().rect_filled(
-            s_rect,
-            CornerRadius {
-                nw: window_cr,
-                sw: window_cr,
-                ne: 0,
-                se: 0,
-            },
-            pal.sidebar_bg,
-        );
+        ui.painter().rect_filled(s_rect, 0, pal.sidebar_bg);
         ui.painter()
-            .vline(s_rect.right(), s_rect.y_range(), Stroke::new(1.0, pal.divider));
+            .vline(s_rect.right() - 0.5, s_rect.y_range(), Stroke::new(1.0, tk.divider_bright));
 
         let mut s_ui = ui.new_child(egui::UiBuilder::new().max_rect(s_rect));
         s_ui.set_clip_rect(s_rect.intersect(ui.clip_rect()));
@@ -406,7 +391,7 @@ pub(super) fn render(
         });
     }
 
-    ui.painter().rect_stroke(frame_rect, window_cr, (1., pal.border), egui::StrokeKind::Outside);
+    let right_rect = tab_content(right_rect);
     // Right pane: Header bar + scrollable category content.
     let mut inner_ui = ui.new_child(egui::UiBuilder::new().max_rect(right_rect));
     inner_ui.set_clip_rect(right_rect.intersect(ui.clip_rect()));
@@ -2448,17 +2433,15 @@ fn render_general_tab(
         Some("Adjust interface typography scaling."),
         36.0,
         |ui, w| {
-            let vals = [120u8, 110, 100, 90];
+            let vals = [150u8, 140, 130, 120, 110, 100, 90, 80];
             let labels = [
-                "Extra Large (120%)",
-                "Large (110%)",
-                "Medium (Recommended)",
-                "Small (90%)",
+                "150%", "140%", "130%", "Extra Large (120%)", "Large (110%)",
+                "Medium (100%)", "Small (90%)", "80%",
             ];
             let idx = vals
                 .iter()
                 .position(|v| *v == state.settings.text_scale_pct)
-                .unwrap_or(2);
+                .unwrap_or(5);
             if let Some(i) = dark_select(
                 ui,
                 Id::unique("set_interface_text_size"),

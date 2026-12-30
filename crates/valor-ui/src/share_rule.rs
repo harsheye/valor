@@ -58,10 +58,11 @@ const LIBRARY: [(&str, &str); 4] = [
 ];
 
 fn segments<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str)]) -> T {
+    let theme = crate::playback_dialog::vlc_theme(ui.ctx());
     let mut next = current;
     let w = ui.available_width();
     let (bar, _) = ui.allocate_exact_size(vec2(w, 44.), Sense::hover());
-    ui.painter().rect_filled(bar, 13, style::FIELD);
+    ui.painter().rect_filled(bar, if theme.is_some() { 6 } else { 13 }, theme.map_or(style::FIELD, |t| t.bg_b2));
     let width = (w - 8.) / choices.len() as f32;
     for (i, &(value, title)) in choices.iter().enumerate() {
         let r = Rect::from_min_size(bar.min + vec2(4. + i as f32 * width, 4.), vec2(width, 36.));
@@ -71,9 +72,9 @@ fn segments<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str)])
         if selected || resp.hovered() || resp.has_focus() {
             ui.painter().rect(
                 r,
-                10,
-                style::SELECTED,
-                Stroke::new(1., style::PRIMARY),
+                if theme.is_some() { 4 } else { 10 },
+                theme.map_or(style::SELECTED, |t| if selected { t.bg_accent_bright } else { t.bg_a1 }),
+                Stroke::new(1., theme.map_or(style::PRIMARY, |t| if selected { t.accent_main } else { t.divider_bright })),
                 egui::StrokeKind::Inside,
             );
         }
@@ -82,7 +83,7 @@ fn segments<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &str)])
             Align2::CENTER_CENTER,
             title,
             FontId::proportional(if width < 90. { 12. } else { 14. }),
-            if selected { Color32::WHITE } else { style::MUTED },
+            theme.map_or(if selected { Color32::WHITE } else { style::MUTED }, |t| if selected { t.fg_1 } else { t.fg_a1 }),
         );
         if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             next = value;
@@ -104,7 +105,14 @@ fn library_choices(ui: &mut Ui, draft: &mut ShareModalState, items: &[MediaItem]
     }
     for ((key, title), count) in LIBRARY.into_iter().zip(counts) {
         let detail = format!("{count} local {}", if count == 1 { "file" } else { "files" });
-        if style::choice(ui, title, Some(&detail), draft.scope_kind == key) {
+        let active = draft.scope_kind == key;
+        let clicked = if let Some(tk) = crate::playback_dialog::vlc_theme(ui.ctx()) {
+            use crate::skins::vlc::components::{option_row, OptionRight, OptionState};
+            option_row(ui, &tk, ui.available_width(), 36., None, false, title, None,
+                OptionRight::Text(&detail), if active { OptionState::Selected } else { OptionState::Default },
+                None, 4).clicked()
+        } else { style::choice(ui, title, Some(&detail), active) };
+        if clicked {
             draft.scope_kind = key.into();
             draft.error_msg = None;
         }
@@ -119,6 +127,7 @@ fn choose(
     action: &mut ShellAction,
     tokens: &ShellTokens,
 ) {
+    let theme = crate::playback_dialog::vlc_theme(ui.ctx());
     let files = draft.scope_kind == "item";
     let id = ui.make_persistent_id("share_path_search");
     let cursor = id.with("cursor");
@@ -151,10 +160,10 @@ fn choose(
             });
         }
         Frame::new()
-            .fill(style::FIELD)
-            .stroke(Stroke::new(1., if focused { ROSE } else { tokens.divider }))
+            .fill(theme.map_or(style::FIELD, |t| t.bg_b2))
+            .stroke(Stroke::new(1., if focused { theme.map_or(ROSE, |t| t.accent_main) } else { tokens.divider }))
             .inner_margin(egui::Margin::symmetric(12, 5))
-            .corner_radius(22)
+            .corner_radius(if theme.is_some() { 6 } else { 22 })
             .show(ui, |ui| {
                 ui.set_width((width - 26.).max(44.));
                 ui.horizontal(|ui| {
@@ -163,13 +172,13 @@ fn choose(
                         ui.painter(),
                         icon,
                         "magnifying-glass",
-                        Color32::LIGHT_GRAY,
+                        theme.map_or(Color32::LIGHT_GRAY, |t| t.fg_a2),
                     );
                     let w = (ui.available_width() - 60. - if files { 0. } else { 110. }).max(12.);
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut draft.query)
                             .id(id)
-                            .text_color(Color32::WHITE)
+                            .text_color(theme.map_or(Color32::WHITE, |t| t.fg_1))
                             .frame(Frame::NONE)
                             .margin(egui::Margin::ZERO)
                             .desired_width(w)
@@ -214,7 +223,7 @@ fn choose(
                                             "Browse…"
                                         })
                                         .strong()
-                                        .color(Color32::WHITE),
+                                        .color(theme.map_or(Color32::WHITE, |t| t.fg_1)),
                                     )
                                     .frame(false),
                                 )
@@ -265,7 +274,22 @@ fn choose(
     let mut list = ScrollArea::vertical()
         .id_salt("share_matches")
         .max_height(146.);
-    if grid && !matches.is_empty() {
+    if let Some(tk) = theme {
+        use crate::skins::vlc::components::{option_row, OptionRight, OptionState};
+        if moved { list = list.vertical_scroll_offset(index.saturating_sub(1) as f32 * (36. + ui.spacing().item_spacing.y)); }
+        list.show_rows(ui, 36., matches.len(), |ui, range| {
+            for i in range {
+                let path = &matches[i].1;
+                let name = Path::new(path).file_name().and_then(|n| n.to_str()).unwrap_or(path);
+                let selected = if draft.choosing { index == i } else { draft.target_path == *path };
+                let state = if selected { OptionState::Selected } else { OptionState::Default };
+                let response = option_row(ui, &tk, ui.available_width(), 36.,
+                    Some(if files { "file" } else { "folder" }), false, name, None,
+                    OptionRight::Check, state, None, 4);
+                if response.on_hover_text(path).clicked() { picked = Some(i); }
+            }
+        });
+    } else if grid && !matches.is_empty() {
         let cols = if ui.available_width() < 365. { 2 } else { 3 };
         let w = (ui.available_width() - 10. * (cols - 1) as f32) / cols as f32;
         let height = (w * 0.36).clamp(54., 68.);
@@ -386,7 +410,7 @@ fn choose(
                     );
                     for (text, size, y, ink) in [
                         (name, 14., -9., Color32::WHITE),
-                        (path.as_str(), 11., 9., Color32::LIGHT_GRAY),
+                        (path.as_str(), 11., 9., theme.map_or(Color32::LIGHT_GRAY, |t| t.fg_a2)),
                     ] {
                         let font = FontId::proportional(size);
                         let line = crate::ui_helpers::truncate_text_exact(
@@ -453,7 +477,7 @@ fn choose(
 }
 
 fn settings(ui: &mut Ui, draft: &mut ShareModalState) {
-    ui.colored_label(style::MUTED, "Who can access");
+    ui.colored_label(crate::playback_dialog::vlc_theme(ui.ctx()).map_or(style::MUTED, |t| t.fg_a2), "Who can access");
     let access = segments(
         ui,
         draft.access.as_str(),
@@ -467,7 +491,7 @@ fn settings(ui: &mut Ui, draft: &mut ShareModalState) {
         ui.small("Anyone on this network can play this media.");
     }
     ui.add_space(6.);
-    ui.colored_label(style::MUTED, "For how long");
+    ui.colored_label(crate::playback_dialog::vlc_theme(ui.ctx()).map_or(style::MUTED, |t| t.fg_a2), "For how long");
     let value = (draft.one_play_only, draft.duration_mins);
     let first = segments(
         ui,
@@ -490,6 +514,13 @@ fn settings(ui: &mut Ui, draft: &mut ShareModalState) {
     (draft.one_play_only, draft.duration_mins) = next;
     if draft.access == "password" {
         ui.columns(2, |cols| {
+            if let Some(tk) = crate::playback_dialog::vlc_theme(cols[0].ctx()) {
+                use crate::skins::vlc::components::input_field;
+                let width = cols[0].available_width();
+                input_field(&mut cols[0], &tk, width, 36., &mut draft.username, "Username (optional)", true, false);
+                input_field(&mut cols[1], &tk, width, 36., &mut draft.password, "Password (required)", true, true);
+                return;
+            }
             cols[0].add(egui::TextEdit::singleline(&mut draft.username).hint_text("Username (optional)"));
             cols[1].add(
                 egui::TextEdit::singleline(&mut draft.password)
@@ -502,6 +533,43 @@ fn settings(ui: &mut Ui, draft: &mut ShareModalState) {
     }
 }
 
+#[test]
+fn vlc_share_title_drags_the_dialog() {
+    let ctx = egui::Context::default();
+    let tk = crate::skins::vlc::tokens::VlcThemeTokens::for_dark(true);
+    ctx.data_mut(|d| d.insert_temp(Id::unique("vlc_dialog_theme"), Some(tk)));
+    let mut state = ShellState::new();
+    state.open_share_modal("movies", "");
+    let tokens = ShellTokens::from_skin_id("vlc");
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(1200., 900.));
+    let mut start = screen.center();
+    let id = Id::unique("share_rule_editor");
+    for frame in 0..8 {
+        let pos = start + vec2(if frame >= 5 { 80. } else { 0. }, 0.);
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        if matches!(frame, 4 | 6) {
+            events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary,
+                pressed: frame == 4, modifiers: Default::default() });
+        }
+        let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+            show(ui.ctx(), &mut state, &[], &tokens, &mut ShellAction::None);
+        });
+        output.textures_delta.clear();
+        let bounds = egui::AreaState::load(&ctx, id).unwrap().rect();
+        if frame == 3 {
+            start = output.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Share to network" => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).expect("share title");
+        }
+        if frame == 7 {
+            assert!((bounds.center().x - screen.center().x - 80.).abs() < 2., "{bounds:?}");
+            assert!(screen.contains_rect(bounds));
+        }
+    }
+    assert!(state.share_modal.is_some());
+}
+
 pub(super) fn show(
     ctx: &egui::Context,
     state: &mut ShellState,
@@ -512,27 +580,81 @@ pub(super) fn show(
     let Some(mut draft) = state.share_modal.take() else {
         return;
     };
-    let palette = crate::music_eq::palette(tokens, state.settings.skin_id.eq_ignore_ascii_case("netflix"));
+    let theme = crate::playback_dialog::vlc_theme(ctx);
+    let mut palette = crate::music_eq::palette(tokens, state.settings.skin_id.eq_ignore_ascii_case("netflix"));
+    if let Some(tk) = theme {
+        palette.field_fill = tk.bg_b2;
+        palette.divider = tk.divider_dim;
+        palette.accent = tk.accent_main;
+    }
     let tokens = &palette;
     let mut close = false;
-    let modal = Modal::new(Id::unique("share_rule_editor"))
-        .frame(style::panel())
+    let id = Id::unique("share_rule_editor");
+    let modal = if let Some(tk) = theme {
+        let offset = ctx.data(|d| d.get_temp::<egui::Vec2>(id.with("offset"))).unwrap_or_default();
+        Modal::new(id).area(Modal::default_area(id).anchor(Align2::CENTER_CENTER, offset).constrain(true))
+            .frame(Frame::new().fill(tk.bg_a3).stroke(Stroke::new(1., tk.divider_bright))
+                .corner_radius(8).inner_margin(20))
+    } else { Modal::new(id).frame(style::panel()) };
+    let modal = modal
         .show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 72.).clamp(224., 446.));
 
 
-            ui.visuals_mut().override_text_color=Some(Color32::WHITE);
+            ui.visuals_mut().override_text_color=Some(theme.map_or(Color32::WHITE, |t| t.fg_1));
+            let mut submit = false;
+            if let Some(tk) = theme {
+                let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
+                let cancel = Rect::from_center_size(bar.right_center() - vec2(20., 0.), vec2(40., 40.));
+                let hit = ui.interact(cancel, id.with("cancel"), Sense::click());
+                if hit.hovered() || hit.has_focus() {
+                    ui.painter().rect_filled(cancel, 6, tk.bg_a2);
+                }
+                crate::skins::vlc::icons::draw_svg_icon(ui.painter(), cancel.center(), 32., tokens.danger_text, "close");
+                close = hit.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Cancel").clicked();
+                let narrow = bar.width() < 320.;
+                let create = if narrow {
+                    ui.allocate_exact_size(vec2(bar.width(), 36.), Sense::hover()).0
+                } else {
+                    Rect::from_center_size(cancel.left_center() - vec2(64., 0.), vec2(112., 36.))
+                };
+                let ready = !draft.choosing && (LIBRARY.iter().any(|(key,_)| *key == draft.scope_kind) || !draft.target_path.is_empty());
+                let mut actions = ui.new_child(egui::UiBuilder::new().max_rect(create));
+                submit = actions.add_enabled(ready, crate::playback_dialog::vlc_button(tk, "Create rule", true)
+                    .min_size(create.size())).clicked();
+                let mut r = bar;
+                r.max.x = if narrow { cancel.left() } else { create.left() } - 8.;
+                let handle = ui.interact(r, id.with("drag"), Sense::drag());
+                ui.painter().text(r.left_center(), Align2::LEFT_CENTER, "Share to network",
+                    crate::skins::vlc::fonts::inter_medium(16.), tk.fg_1);
+                let handle = handle.on_hover_and_drag_cursor(egui::CursorIcon::Grab);
+                if handle.dragged() {
+                    if let Some(area) = egui::AreaState::load(ctx, id) {
+                        let limit = ((ctx.content_rect().size() - area.rect().size()) * 0.5).max(egui::Vec2::ZERO);
+                        let delta = handle.total_drag_delta().unwrap_or_default();
+                        let current = area.rect().center() - ctx.content_rect().center();
+                        ctx.data_mut(|d| {
+                            let origin = id.with("drag_origin");
+                            if handle.drag_started() { d.insert_temp(origin, current); }
+                            let start = d.get_temp::<egui::Vec2>(origin).unwrap_or(current);
+                            d.insert_temp(id.with("offset"), (start + delta).clamp(-limit, limit));
+                        });
+                        ctx.request_repaint();
+                    }
+                }
+                ui.add_space(8.);
+            }
             let mut scope = draft.scope_kind.clone();
             ui.horizontal(|ui| {
-                ui.allocate_ui_with_layout(vec2(ui.available_width()-52.,44.),Layout::top_down(Align::Min),|ui|{
+                ui.allocate_ui_with_layout(vec2(ui.available_width()-if theme.is_some() { 0. } else { 52. },44.),Layout::top_down(Align::Min),|ui|{
                     let active = if matches!(draft.scope_kind.as_str(),"folder"|"item") {draft.scope_kind.as_str()} else {"all"};
                     let tab=segments(ui,active,&[("all","Library"),("folder","Folder"),("item","File")]);
                     if tab!=active {scope=if tab=="all" {"movies"} else {tab}.to_owned();}
                 });
-                close=style::dismiss_cross(ui);
+                if theme.is_none() { close = style::dismiss_cross(ui); }
             });
             ui.add_space(12.);
-            ScrollArea::vertical().id_salt("rule_form").auto_shrink([false,true]).max_height((ctx.content_rect().height()-224.).max(100.))
+            ScrollArea::vertical().id_salt("rule_form").auto_shrink([false,true]).max_height((ctx.content_rect().height()-if theme.is_some() { 208. } else { 224. }).max(100.))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.spacing_mut().item_spacing.y = 8.;
@@ -564,12 +686,13 @@ pub(super) fn show(
                     settings(ui,&mut draft);
                     if let Some(error) = &draft.error_msg { ui.colored_label(tokens.danger_text, error); }
                 });
-            ui.add_space(20.);
+            if theme.is_none() { ui.add_space(20.); }
             ui.vertical_centered(|ui| {
                 let category=LIBRARY.iter().find(|(key,_)|*key==draft.scope_kind);
                 let ready = !draft.choosing && (category.is_some() || !draft.target_path.is_empty());
-                if ui.add_enabled(ready, Button::new(RichText::new("Create rule").size(16.).strong().color(Color32::WHITE))
-                    .fill(style::PRIMARY).min_size(vec2(ui.available_width().min(240.),48.)).corner_radius(24)).clicked() {
+                let create = Button::new(RichText::new("Create rule").size(16.).strong().color(Color32::WHITE))
+                    .fill(style::PRIMARY).min_size(vec2(ui.available_width().min(240.),48.)).corner_radius(24);
+                if ready && submit || (theme.is_none() && ui.add_enabled(ready, create).clicked()) {
                     if category.is_none() && state.is_path_excluded(Path::new(&draft.target_path)) {
                         draft.error_msg = Some("This location is excluded. Include it in your library first or choose another folder.".into());
                     } else if draft.access == "password" && draft.password.trim().is_empty() {
@@ -592,11 +715,61 @@ pub(super) fn show(
                 if draft.choosing && !draft.target_path.is_empty() && ui.button("Keep selection").clicked() {
                     draft.choosing = false;
                 }
-                close |= ui.add_sized([88.,34.],Button::new(RichText::new("Cancel").color(style::LINK)).frame(false)).clicked();
+                close |= theme.is_none() && ui.add_sized([88.,34.],Button::new(RichText::new("Cancel").color(theme.map_or(style::LINK, |t| t.fg_a2))).frame(false)).clicked();
             });
 
         });
     if !close && !modal.should_close() {
         state.share_modal = Some(draft);
+    }
+}
+
+#[test]
+fn vlc_share_actions_and_password_masking() {
+    for cancel in [false, true] {
+        let ctx = egui::Context::default();
+        let tk = crate::skins::vlc::tokens::VlcThemeTokens::for_dark(true);
+        ctx.data_mut(|d| d.insert_temp(Id::unique("vlc_dialog_theme"), Some(tk)));
+        let mut state = ShellState::new();
+        state.open_share_modal("movies", "");
+        let draft = state.share_modal.as_mut().unwrap();
+        draft.access = "password".into();
+        draft.password = "test-mask".into();
+        let tokens = ShellTokens::from_skin_id("vlc");
+        let mut action = ShellAction::None;
+        let mut pos = egui::Pos2::ZERO;
+        for frame in 0..6 {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if frame >= 4 {
+                events.push(egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed: frame == 4,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 800.))),
+                events, ..Default::default()
+            }, |ui| show(ui.ctx(), &mut state, &[], &tokens, &mut action));
+            output.textures_delta.clear();
+            if frame == 3 {
+                let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text(), t.pos + t.galley.size() * 0.5)),
+                    _ => None,
+                }).collect();
+                assert!(!labels.iter().any(|(s, _)| s.contains("test-mask") || *s == "Cancel"));
+                let create = labels.iter().find(|(s, _)| *s == "Create rule").unwrap().1;
+                let title = labels.iter().find(|(s, _)| *s == "Share to network").unwrap().1;
+                assert!((create.y - title.y).abs() < 3.);
+                pos = if cancel {
+                    ctx.read_response(Id::unique("share_rule_editor").with("cancel")).unwrap().rect.center()
+                } else { create };
+            }
+        }
+        assert!(state.share_modal.is_none());
+        if cancel {
+            assert!(matches!(action, ShellAction::None));
+        } else {
+            assert!(matches!(action, ShellAction::AddValorShareRule { password, .. } if password == "test-mask"));
+        }
     }
 }

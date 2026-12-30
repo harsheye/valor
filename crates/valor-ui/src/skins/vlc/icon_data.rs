@@ -1,4 +1,4 @@
-// Auto-generated from crates/valor-ui/assets/vlc/icons/*.svg (209 Figma SVG exports).
+// Auto-generated from crates/valor-ui/assets/vlc/icons/*.svg (209 Figma SVG exports and one player icon).
 // Do not redraw paths or add substitute icons here.
 
 pub const ALL_SVG_ICONS: &[&str] = &[
@@ -88,6 +88,7 @@ pub const ALL_SVG_ICONS: &[&str] = &[
     "hotkeys",
     "info-two-tone",
     "info",
+    "stream-stats",
     "interface-active",
     "interface",
     "link-active",
@@ -302,6 +303,7 @@ pub fn svg_bytes(name: &str) -> Option<&'static [u8]> {
         "hotkeys-two-tone" => Some(include_bytes!("../../../assets/vlc/icons/hotkeys-two-tone.svg")),
         "hotkeys" => Some(include_bytes!("../../../assets/vlc/icons/hotkeys.svg")),
         "info-two-tone" => Some(include_bytes!("../../../assets/vlc/icons/info-two-tone.svg")),
+        "stream-stats" => Some(include_bytes!("../../../assets/vlc/icons/stream-stats.svg")),
         "info" => Some(include_bytes!("../../../assets/vlc/icons/info.svg")),
         "interface-active" => Some(include_bytes!("../../../assets/vlc/icons/interface-active.svg")),
         "interface" => Some(include_bytes!("../../../assets/vlc/icons/interface.svg")),

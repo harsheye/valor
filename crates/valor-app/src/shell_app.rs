@@ -122,6 +122,40 @@ enum ScanUiEvent {
     Finished(PathBuf, Result<ScanProgress, String>),
 }
 
+fn vlc_library_zoom(ctx: &egui::Context, current: u8) -> u8 {
+    use egui::{Key, Modifiers};
+    ctx.input_mut(|input| {
+        for modifier in [Modifiers::COMMAND, Modifiers::CTRL] {
+            if input.consume_key(modifier, Key::Plus) || input.consume_key(modifier, Key::Equals) {
+                return current.saturating_add(10).min(150);
+            }
+            if input.consume_key(modifier, Key::Minus) {
+                return current.saturating_sub(10).max(80);
+            }
+            if input.consume_key(modifier, Key::Num0) { return 100; }
+        }
+        current
+    })
+}
+
+#[test]
+fn vlc_library_zoom_persists_across_frames() {
+    use egui::{Event, Key, Modifiers};
+    let ctx = egui::Context::default();
+    let mut scale = 100;
+    for (key, expected) in [(Some(Key::Plus),110), (None,110), (Some(Key::Equals),120),
+        (Some(Key::Minus),110), (Some(Key::Num0),100)] {
+        let events = key.into_iter().map(|key| Event::Key {
+            key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::CTRL,
+        }).collect();
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            scale = vlc_library_zoom(ui.ctx(), scale);
+        });
+        output.textures_delta.clear();
+        assert_eq!(scale, expected);
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingLeave {
     Back,
@@ -4195,7 +4229,11 @@ impl eframe::App for ValorShellApp {
                     }
                 }
                 PlayerEvent::Toast(message) => {
-                    tracing::info!("Player: {message}");
+                    if self.state.settings.skin_id == "vlc" && message.starts_with("Stream failed to load — retrying") {
+                        tracing::debug!("Stream retry in progress");
+                        continue;
+                    }
+                    tracing::info!("Player notification received");
                     self.player_ui.playback_notice = Some((
                         message,
                         std::time::Instant::now() + std::time::Duration::from_secs(3),
@@ -4314,7 +4352,8 @@ impl eframe::App for ValorShellApp {
                     estimated: false,
                 }));
         }
-        if snapshot.state == PlaybackState::Playing && snapshot.path.as_deref().is_some_and(valor_player::is_network_source) {
+        if self.state.settings.skin_id != "vlc" && snapshot.state == PlaybackState::Playing
+            && snapshot.path.as_deref().is_some_and(valor_player::is_network_source) {
             let id = egui::Id::unique("valor_link_notice");
             if ctx.data_mut(|d| {
                 let changed = d.get_temp::<u64>(id) != Some(snapshot.token);
@@ -6238,6 +6277,13 @@ impl eframe::App for ValorShellApp {
             tt
         };
         self.tokens = target_tokens;
+        if self.state.settings.skin_id == "vlc" {
+            let scale = vlc_library_zoom(&ctx, self.state.settings.text_scale_pct);
+            if scale != self.state.settings.text_scale_pct {
+                self.state.settings.text_scale_pct = scale;
+                self.state.persist_settings();
+            }
+        }
         let text_scale = (self.state.settings.text_scale_pct.clamp(80, 150) as f32) / 100.0;
         if (ctx.zoom_factor() - text_scale).abs() > 0.001 {
             ctx.set_zoom_factor(text_scale);

@@ -405,7 +405,7 @@ mod tests {
 
     #[test]
     fn all_exports_rasterize_cleanly() {
-        assert_eq!(ALL_SVG_ICONS.len(), 209);
+        assert_eq!(ALL_SVG_ICONS.len(), 210);
         for name in ALL_SVG_ICONS {
             let (img, _mono) =
                 rasterize_svg(svg_bytes(name).unwrap(), 40).unwrap_or_else(|e| panic!("{name}: {e}"));

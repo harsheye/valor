@@ -181,24 +181,34 @@ fn dialog(ctx: &Context, raw: &str, clipboard: bool, retry: bool, netflix: bool,
         return cinema_error(ctx, code, title, help, retry, browser);
     }
     if let Some(tk) = vlc_theme(ctx) {
+        use crate::skins::vlc::{fonts, icons::draw_svg_icon};
         let modal = Modal::new(Id::unique("valor_playback_issue"))
-            .frame(Frame::new().fill(tk.bg_a4).stroke(Stroke::new(1.,tk.divider_bright)).corner_radius(6).inner_margin(20))
+            .frame(Frame::new().fill(tk.bg_a3).stroke(Stroke::new(1.,tk.divider_bright))
+                .corner_radius(8).inner_margin(20))
             .show(ctx, |ui| {
-                ui.set_width((ctx.content_rect().width()-72.).clamp(180.,420.));
-                ui.spacing_mut().item_spacing.y = 12.;
+                ui.set_width((ctx.content_rect().width()-72.).clamp(164.,400.));
+                ui.spacing_mut().item_spacing = vec2(8., 12.);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(title).size(16.).color(tk.fg_2));
-                    ui.with_layout(Layout::right_to_left(Align::Center),|ui| {
-                        ui.label(RichText::new(code).size(12.).color(tk.fg_a2));
-                    });
+                    let (icon, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
+                    draw_svg_icon(ui.painter(), icon.center(), 22., tk.accent_main, "info");
+                    ui.add_sized([ui.available_width() - 36., 28.], Label::new(
+                        RichText::new(title).font(fonts::inter_medium(16.)).color(tk.fg_1))
+                        .wrap().halign(Align::Min));
+                    let (rect, hit) = ui.allocate_exact_size(Vec2::splat(28.), Sense::click());
+                    draw_svg_icon(ui.painter(), rect.center(), 18.,
+                        if hit.hovered() || hit.has_focus() { tk.accent_main } else { tk.fg_a2 }, "close");
+                    if hit.on_hover_text("Close").clicked() { choice = Some(Choice::Back); }
                 });
-                ui.label(RichText::new(help).size(14.).color(tk.fg_a1));
-                ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(help).font(fonts::inter_regular(14.)).color(tk.fg_a1));
+                ui.separator();
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                    let terminal = !retry && browser.is_none();
                     if let Some(open) = browser.as_mut() {
                         if ui.add(vlc_button(tk,"Open in browser",true)).clicked() {open();}
                     }
                     if retry && ui.add(vlc_button(tk,if clipboard {"Paste again"}else{"Retry"},true)).clicked() {choice=Some(Choice::Retry);}
-                    if ui.add(vlc_button(tk,if clipboard {"Dismiss"}else{"Back"},false)).clicked() {choice=Some(Choice::Back);}
+                    if ui.add(vlc_button(tk,if clipboard {"Dismiss"}else{"Go back"},terminal)).clicked() {choice=Some(Choice::Back);}
+                    ui.label(RichText::new(code).font(fonts::inter_regular(12.)).color(tk.fg_a3));
                 });
             });
         return choice.or_else(||modal.should_close().then_some(Choice::Back));

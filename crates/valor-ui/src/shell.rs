@@ -1,4 +1,8 @@
 pub(crate) mod vlc;
+
+pub fn vlc_home(ctx: &egui::Context, state: &mut ShellState) {
+    vlc::select_page(ctx, state, NavItem::Home, None);
+}
 use crate::icons::IconRegistry;
 use crate::layout;
 use crate::shell_state::{
@@ -4953,8 +4957,19 @@ impl<'a> ShellRenderer<'a> {
                         });
                 }
                 ActivePopupMenu::File => {
-                    let file_menu_w = 290.0;
-                    let row_h = 28.0;
+                    let vlc_menu = state.settings.skin_id.eq_ignore_ascii_case("vlc").then(|| vlc::shell_palette(ui, state));
+                    let mut menu_tokens = self.tokens.clone();
+                    if let Some(p) = vlc_menu {
+                        menu_tokens.window_bg = p.panel;
+                        menu_tokens.divider = p.divider;
+                        menu_tokens.hover_fill = p.hover;
+                        menu_tokens.accent = p.accent;
+                        menu_tokens.text_primary = p.text_primary;
+                        menu_tokens.text_secondary = p.text_secondary;
+                        menu_tokens.text_muted = p.text_muted;
+                    }
+                    let file_menu_w = if vlc_menu.is_some() { 320. } else { 290. };
+                    let row_h = if vlc_menu.is_some() { 36. } else { 28. };
                     let sep_h = 9.0;
                     let menu_h = 10.0 * row_h + 2.0 * sep_h + (dimensions::POPUP_PADDING * 2.0);
                     let mut origin = state.file_menu_pos;
@@ -4971,13 +4986,13 @@ impl<'a> ShellRenderer<'a> {
                             let (rect, _) = ui.allocate_exact_size(menu_rect.size(), Sense::hover());
                             ui.painter().rect_filled(
                                 rect,
-                                CornerRadius::same(radii::PANELS),
-                                self.tokens.window_bg,
+                                CornerRadius::same(if vlc_menu.is_some() { 10 } else { radii::PANELS }),
+                                menu_tokens.window_bg,
                             );
                             ui.painter().rect_stroke(
                                 rect,
-                                CornerRadius::same(radii::PANELS),
-                                Stroke::new(1.0, self.tokens.divider),
+                                CornerRadius::same(if vlc_menu.is_some() { 10 } else { radii::PANELS }),
+                                Stroke::new(1.0, menu_tokens.divider),
                                 StrokeKind::Inside,
                             );
 
@@ -5098,7 +5113,7 @@ impl<'a> ShellRenderer<'a> {
                                         ui.painter().hline(
                                             (rect.min.x + 8.0)..=(rect.max.x - 8.0),
                                             sep_y,
-                                            Stroke::new(1.0, self.tokens.divider),
+                                            Stroke::new(1.0, menu_tokens.divider),
                                         );
                                         item_y += sep_h;
                                     }
@@ -5115,19 +5130,37 @@ impl<'a> ShellRenderer<'a> {
                                             vec2(file_menu_w - dimensions::POPUP_PADDING * 2.0, row_h),
                                         );
                                         let resp = ui.allocate_rect(item_rect, Sense::click());
-                                        if resp.hovered() {
+                                        if resp.hovered() || resp.has_focus() {
                                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                             ui.painter().rect_filled(
                                                 item_rect,
                                                 CornerRadius::same(radii::CONTROLS),
-                                                self.tokens.hover_fill,
+                                                menu_tokens.hover_fill,
                                             );
                                             state.recent_submenu_open = has_submenu;
                                         }
                                         if has_submenu {
                                             recent_row_rect = item_rect;
                                         }
-                                        if checked {
+                                        if let Some(p) = vlc_menu {
+                                            let name = if checked { "check-active" } else {
+                                                match icon {
+                                                    Some("nav.select_media") => "file",
+                                                    Some("nav.library") => "videos",
+                                                    Some("folder-open") => "folder",
+                                                    Some("folder-plus") => "new-folder",
+                                                    Some("nav.stream") => "streaming",
+                                                    Some("globe") => "streaming-active",
+                                                    Some("play") => "play",
+                                                    Some("history") => "recent",
+                                                    Some("close") => "quit",
+                                                    _ => "stop",
+                                                }
+                                            };
+                                            crate::skins::vlc::icons::draw_svg_icon(ui.painter(),
+                                                item_rect.left_center() + vec2(16.,0.), 18.,
+                                                if checked || resp.hovered() || resp.has_focus() { p.accent } else { p.icon_default }, name);
+                                        } else if checked {
                                             self.icons.paint_icon(
                                                 ui,
                                                 "check",
@@ -5135,7 +5168,7 @@ impl<'a> ShellRenderer<'a> {
                                                     Pos2::new(item_rect.min.x + 6.0, item_rect.center().y - 7.0),
                                                     vec2(14.0, 14.0),
                                                 ),
-                                                self.tokens.accent,
+                                                menu_tokens.accent,
                                             );
                                         } else if let Some(icon_name) = icon {
                                             self.icons.paint_icon(
@@ -5145,18 +5178,18 @@ impl<'a> ShellRenderer<'a> {
                                                     Pos2::new(item_rect.min.x + 6.0, item_rect.center().y - 7.0),
                                                     vec2(14.0, 14.0),
                                                 ),
-                                                self.tokens.text_secondary,
+                                                menu_tokens.text_secondary,
                                             );
                                         }
                                         ui.painter().text(
-                                            Pos2::new(item_rect.min.x + 28.0, item_rect.center().y),
+                                            Pos2::new(item_rect.min.x + if vlc_menu.is_some() { 36. } else { 28. }, item_rect.center().y),
                                             Align2::LEFT_CENTER,
                                             label,
-                                            FontId::proportional(typography::BODY),
+                                            if vlc_menu.is_some() { crate::skins::vlc::fonts::inter_regular(13.) } else { FontId::proportional(typography::BODY) },
                                             if resp.hovered() {
-                                                self.tokens.text_primary
+                                                menu_tokens.text_primary
                                             } else {
-                                                self.tokens.text_secondary
+                                                menu_tokens.text_secondary
                                             },
                                         );
                                         if !shortcut.is_empty() {
@@ -5167,15 +5200,15 @@ impl<'a> ShellRenderer<'a> {
                                                     shortcut.replace("Ctrl+", "⌘").replace("Shift+", "⇧")
                                                 } else { shortcut.to_owned() },
                                                 FontId::proportional(11.5),
-                                                self.tokens.text_muted,
+                                                menu_tokens.text_muted,
                                             );
                                         } else if has_submenu {
                                             ui.painter().text(
                                                 Pos2::new(item_rect.max.x - 10.0, item_rect.center().y),
                                                 Align2::RIGHT_CENTER,
-                                                "▶",
-                                                FontId::proportional(9.5),
-                                                self.tokens.text_muted,
+                                                if vlc_menu.is_some() { "›" } else { "▶" },
+                                                FontId::proportional(if vlc_menu.is_some() { 18. } else { 9.5 }),
+                                                menu_tokens.text_muted,
                                             );
                                         }
                                         if resp.clicked() {
@@ -5207,13 +5240,13 @@ impl<'a> ShellRenderer<'a> {
                                         let (srect, _) = ui.allocate_exact_size(sub_rect.size(), Sense::hover());
                                         ui.painter().rect_filled(
                                             srect,
-                                            CornerRadius::same(radii::PANELS),
-                                            self.tokens.window_bg,
+                                            CornerRadius::same(if vlc_menu.is_some() { 10 } else { radii::PANELS }),
+                                            menu_tokens.window_bg,
                                         );
                                         ui.painter().rect_stroke(
                                             srect,
-                                            CornerRadius::same(radii::PANELS),
-                                            Stroke::new(1.0, self.tokens.divider),
+                                            CornerRadius::same(if vlc_menu.is_some() { 10 } else { radii::PANELS }),
+                                            Stroke::new(1.0, menu_tokens.divider),
                                             StrokeKind::Inside,
                                         );
                                         let mut sy = srect.min.y + dimensions::POPUP_PADDING;
@@ -5227,7 +5260,7 @@ impl<'a> ShellRenderer<'a> {
                                                 Align2::LEFT_CENTER,
                                                 "No recent media",
                                                 FontId::proportional(typography::BODY),
-                                                self.tokens.text_muted,
+                                                menu_tokens.text_muted,
                                             );
                                         } else {
                                             for (r_idx, entry) in recent_entries.iter().enumerate() {
@@ -5241,7 +5274,7 @@ impl<'a> ShellRenderer<'a> {
                                                     ui.painter().rect_filled(
                                                         r,
                                                         CornerRadius::same(radii::CONTROLS),
-                                                        self.tokens.hover_fill,
+                                                        menu_tokens.hover_fill,
                                                     );
                                                 }
                                                 let title = crate::ui_helpers::truncate_text_exact(
@@ -5256,9 +5289,9 @@ impl<'a> ShellRenderer<'a> {
                                                     title,
                                                     FontId::proportional(typography::BODY),
                                                     if r_resp.hovered() {
-                                                        self.tokens.text_primary
+                                                        menu_tokens.text_primary
                                                     } else {
-                                                        self.tokens.text_secondary
+                                                        menu_tokens.text_secondary
                                                     },
                                                 );
                                                 if r_resp.clicked() {
@@ -10128,7 +10161,12 @@ mod redesign_tests {
 
     #[test]
     fn share_rule_scope_cards_and_search_accept_keyboard_selection() {
+        for vlc in [false, true] {
         let ctx = egui::Context::default();
+        if vlc {
+            let tk = crate::skins::vlc::tokens::VlcThemeTokens::for_dark(true);
+            ctx.data_mut(|d| d.insert_temp(egui::Id::unique("vlc_dialog_theme"), Some(tk)));
+        }
         let mut state = ShellState::new();
         state.open_share_modal("folder", "");
         let files = [
@@ -10169,6 +10207,7 @@ mod redesign_tests {
         let draft = state.share_modal.as_ref().unwrap();
         assert_eq!(draft.target_path, "Movies/Drama Two");
         assert!(!draft.choosing);
+        }
     }
 
     #[test]

@@ -224,7 +224,7 @@ pub fn option_row(
     radius: u8,
 ) -> Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let effective_state = if state == OptionState::Default && resp.hovered() {
+    let effective_state = if state == OptionState::Default && (resp.hovered() || resp.has_focus()) {
         OptionState::Hover
     } else {
         state
@@ -253,7 +253,7 @@ pub fn option_row(
         let right_reserve = match right {
             OptionRight::None => 14.0,
             OptionRight::Check | OptionRight::Icon(_) => 14.0 + 24.0 + 10.0,
-            OptionRight::Text(_) => 14.0 + 120.0,
+            OptionRight::Text(text) => 24. + p.layout_no_wrap(text.to_owned(), fonts::inter_regular(14.), tk.fg_a2).size().x,
         };
         let max_text_w = (rect.right() - right_reserve - x).max(20.0);
         let galley = layout_clipped(p, label, fonts::inter_regular(14.0), text_color, max_text_w);
@@ -801,6 +801,13 @@ pub fn text_input(
     placeholder: &str,
     with_border: bool,
 ) -> Response {
+    input_field(ui, tk, width, height, text, placeholder, with_border, false)
+}
+
+pub(crate) fn input_field(
+    ui: &mut Ui, tk: &VlcThemeTokens, width: f32, height: f32,
+    text: &mut String, placeholder: &str, with_border: bool, password: bool,
+) -> Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let radius = if with_border { 6 } else { 2 };
     ui.painter()
@@ -815,8 +822,11 @@ pub fn text_input(
     }
     let inner = rect.shrink2(vec2(12.0, (height - 18.0).max(4.0) * 0.5));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner));
-    child.add(
+    let response = child.add(
         TextEdit::singleline(text)
+            .password(password)
+            .align(Align2::LEFT_CENTER)
+            .margin(egui::Margin::ZERO)
             .frame(egui::Frame::NONE)
             .font(fonts::inter_regular(14.0))
             .text_color(tk.fg_a2)
@@ -826,7 +836,13 @@ pub fn text_input(
                     .color(tk.fg_a3),
             )
             .desired_width(inner.width()),
-    )
+    );
+    if with_border && (response.has_focus() || response.hovered()) {
+        ui.painter().rect_stroke(rect, radius, Stroke::new(1., if response.has_focus() {
+            tk.accent_main
+        } else { tk.divider_bright }), StrokeKind::Inside);
+    }
+    response
 }
 
 /// Read-only value pill box (`bg=Dark/BG/B2`, r6, centered text).
@@ -892,4 +908,31 @@ pub fn color_hex_box(
     swatch: Color32,
 ) -> Response {
     color_hex_box_w(ui, tk, 116.0, hex, swatch)
+}
+
+pub(crate) fn choice(ui: &mut Ui, selected: bool, label: impl AsRef<str>) -> Response {
+    menu_entry(ui, label.as_ref(), None, OptionRight::Check, selected)
+}
+
+pub(crate) fn menu_entry(
+    ui: &mut Ui, label: &str, icon: Option<&str>, right: OptionRight<'_>, selected: bool,
+) -> Response {
+    let tk = super::palette(ui).tokens;
+    let width = ui.available_width().clamp(204., 284.);
+    let state = if selected { OptionState::Selected } else { OptionState::Default };
+    let response = option_row(ui, &tk, width, 36., icon, false, label, None, right, state, None, 6);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+pub(crate) fn submenu(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
+    let response = menu_entry(ui, label, None, OptionRight::Icon("chevron-right"), false);
+    egui::containers::menu::SubMenu::new().show(ui, &response, |ui| {
+        super::bar::menu_style(ui);
+        add(ui);
+    });
+}
+
+pub(crate) fn popup_frame(ui: &Ui) -> egui::Frame {
+    super::bar::menu_frame(&super::palette(ui))
 }

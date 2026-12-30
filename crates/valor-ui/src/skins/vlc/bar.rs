@@ -109,10 +109,11 @@ pub(super) fn header(
     crate::shell::vlc::app_icon(&top, logo_r.center());
     if logo_resp
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("About Valor")
+        .on_hover_text("Home")
         .clicked()
     {
-        s.dialog = Some(menus::Dialog::About);
+        c.action_mut().leave_to_home = true;
+        c.exit();
     }
 
     // Sidebar toggle (placed to the left of the three-dots menu button)
@@ -426,49 +427,13 @@ pub(super) fn icon_menu_item(
     ui: &mut Ui,
     label: &str,
     icon: VlcIcon,
-    icon_color: Color32,
+    _icon_color: Color32,
     hint: &str,
 ) -> bool {
-    let pal = palette(ui);
-    let w = ui.available_width().clamp(204.,284.);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.), Sense::click());
-    if resp.hovered() {
-        ui.painter().rect_filled(rect, 5, pal.hover);
-    }
-    let base_col = if icon_color == pal.accent {
-        pal.text_secondary
-    } else {
-        icon_color
-    };
-    crate::skins::vlc::icons::draw_vlc_icon_two_tone(
-        ui.painter(),
-        rect.left_center() + vec2(14., 0.),
-        16.,
-        if icon_color == pal.accent {
-            pal.accent
-        } else {
-            base_col
-        },
-        pal.accent,
-        icon,
-    );
-    ui.painter().text(
-        rect.left_center() + vec2(34., 0.),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.),
-        pal.text_primary,
-    );
-    if !hint.is_empty() {
-        ui.painter().text(
-            rect.right_center() - vec2(10., 0.),
-            Align2::RIGHT_CENTER,
-            if cfg!(target_os="macos") { hint.replace("Ctrl + ", "⌘") } else { hint.to_owned() },
-            FontId::proportional(12.),
-            pal.text_muted,
-        );
-    }
-    let clicked = resp.on_hover_cursor(CursorIcon::PointingHand).clicked();
+    use super::components::{menu_entry, OptionRight};
+    let shortcut = if cfg!(target_os="macos") { hint.replace("Ctrl + ", "⌘") } else { hint.to_owned() };
+    let right = if hint.is_empty() { OptionRight::None } else { OptionRight::Text(&shortcut) };
+    let clicked = menu_entry(ui, label, Some(icon.svg_name()), right, false).clicked();
     if clicked {
         ui.close();
     }
@@ -480,49 +445,11 @@ fn icon_submenu(
     ui: &mut Ui,
     label: &str,
     icon: VlcIcon,
-    icon_color: Color32,
+    _icon_color: Color32,
     add_contents: impl FnOnce(&mut Ui),
 ) {
-    let pal = palette(ui);
-    let w = ui.available_width().clamp(204.,284.);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.), Sense::click());
-    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-    let is_open = egui::Popup::is_id_open(ui.ctx(), resp.id.with("submenu"));
-    if resp.hovered() || is_open {
-        ui.painter().rect_filled(rect, 5, pal.hover);
-    }
-    let base_col = if icon_color == pal.accent {
-        pal.text_secondary
-    } else {
-        icon_color
-    };
-    crate::skins::vlc::icons::draw_vlc_icon_two_tone(
-        ui.painter(),
-        rect.left_center() + vec2(14., 0.),
-        16.,
-        if icon_color == pal.accent {
-            pal.accent
-        } else {
-            base_col
-        },
-        pal.accent,
-        icon,
-    );
-    ui.painter().text(
-        rect.left_center() + vec2(34., 0.),
-        Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(13.),
-        pal.text_primary,
-    );
-    draw_vlc_icon(
-        ui.painter(),
-        rect.right_center() - vec2(14., 0.),
-        12.,
-        1.5,
-        pal.text_muted,
-        VlcIcon::ChevronRight,
-    );
+    use super::components::{menu_entry, OptionRight};
+    let resp = menu_entry(ui, label, Some(icon.svg_name()), OptionRight::Icon("chevron-right"), false);
     egui::containers::menu::SubMenu::new()
         .show(ui, &resp, |ui| {
             menu_style(ui);
@@ -1231,102 +1158,6 @@ pub(super) fn controls(
                 vlc_tk.seek_h = if wide { 28. } else { 20. };
                 let _ = slider_bar::show(ui, track_r, c, s, &pal, &vlc_tk);
 
-                // Network info / download icon beside the timeline for remote streams
-                let net_url = c
-                    .snapshot()
-                    .path
-                    .as_deref()
-                    .filter(|p| valor_player::is_network_source(p))
-                    .map(|p| p.to_string_lossy().into_owned());
-                if let Some(url) = net_url {
-                    let net_btn_r = Rect::from_center_size(
-                        pos2(t_right.right() + 18., row_y),
-                        vec2(26., 26.),
-                    );
-                    if net_btn_r.right() <= slot_rect.right() + 2. {
-                        let net_resp = ui
-                            .interact(net_btn_r, Id::unique("vlc_net_info_btn"), Sense::click())
-                            .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text("Network & download info");
-                        let net_open = egui::Popup::is_id_open(ui.ctx(), net_resp.id);
-                        if net_resp.hovered() || net_open {
-                            ui.painter().rect_filled(net_btn_r, 5, pal.hover);
-                        }
-                        icons::draw_svg_icon(
-                            ui.painter(),
-                            net_btn_r.center(),
-                            16.,
-                            if net_open { pal.accent } else { tk.fg_a2 },
-                            "download",
-                        );
-                        egui::Popup::menu(&net_resp)
-                            .frame(menu_frame(&pal))
-                            .show(|ui| {
-                                menu_style(ui);
-                                ui.set_width(300.);
-                                let snap = c.snapshot();
-                                let fmt_bytes = |b: u64| {
-                                    if b >= 1_073_741_824 {
-                                        format!("{:.2} GB", b as f64 / 1_073_741_824.0)
-                                    } else if b >= 1_048_576 {
-                                        format!("{:.1} MB", b as f64 / 1_048_576.0)
-                                    } else if b >= 1024 {
-                                        format!("{:.0} KB", b as f64 / 1024.0)
-                                    } else {
-                                        format!("{b} B")
-                                    }
-                                };
-                                ui.label(
-                                    egui::RichText::new("Network & Cache")
-                                        .font(fonts::inter_medium(13.5))
-                                        .color(tk.fg_1),
-                                );
-                                ui.add_space(4.);
-                                let short_url = crate::cnx_player::elide_middle(
-                                    ui.ctx(),
-                                    &url,
-                                    fonts::inter_regular(12.),
-                                    280.,
-                                );
-                                let (url_r, _) = ui.allocate_exact_size(vec2(280., short_url.size().y), Sense::hover());
-                                ui.painter().galley(url_r.min, short_url, tk.fg_a3);
-                                ui.add_space(6.);
-                                if snap.file_size_bytes > 0 {
-                                    ui.label(format!("Size: {}", fmt_bytes(snap.file_size_bytes)));
-                                }
-                                if let Some(rs) = snap.range_stats {
-                                    ui.label(format!("Ready cache: {}", fmt_bytes(rs.ready_bytes)));
-                                    ui.label(format!("Peak connections: {}", rs.peak_connections));
-                                    if rs.retries > 0 {
-                                        ui.label(format!("Retries: {}", rs.retries));
-                                    }
-                                    if rs.cooldown_secs > 0 {
-                                        ui.label(format!("Cooldown: {}s", rs.cooldown_secs));
-                                    }
-                                }
-                                if let Some(tr) = snap.transfer {
-                                    ui.label(format!(
-                                        "Speed: {}/s",
-                                        fmt_bytes(tr.bytes_per_second)
-                                    ));
-                                }
-                                if let Some((active_c, max_c)) = snap.zip_connections {
-                                    ui.label(format!("Connections: {active_c}/{max_c}"));
-                                }
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    if ui.button("Copy URL").clicked() {
-                                        ui.ctx().copy_text(url.clone());
-                                        ui.close();
-                                    }
-                                    if ui.button("Open / Download").clicked() {
-                                        let _ = ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
-                                        ui.close();
-                                    }
-                                });
-                            });
-                    }
-                }
                 // Duration / Remaining TimeBox
                 let r_resp = ui
                     .interact(t_right, Id::unique("vlc_dur_toggle"), Sense::click())
@@ -1644,8 +1475,7 @@ fn render_unified_control(
             child.menu_button(format!("{}×", c.speed), |ui| {
                 menu_style(ui);
                 for rate in [0.25, 0.5, 0.75, 1., 1.25, 1.5, 2., 3., 4.] {
-                    if ui
-                        .selectable_label(rate == c.speed, format!("{rate}×"))
+                    if super::components::choice(ui, rate == c.speed, format!("{rate}×"))
                         .clicked()
                     {
                         c.set_speed(rate);
@@ -1817,7 +1647,10 @@ fn render_unified_control(
             }
             "quit" => c.action_mut().vlc_action = Some(crate::shell::ShellAction::QuitApplication),
             "settings" => s.dialog = Some(menus::Dialog::Preferences),
-            "go_home" => c.exit(),
+            "go_home" => {
+                c.action_mut().leave_to_home = true;
+                c.exit();
+            }
             "properties" => s.dialog = Some(menus::Dialog::Info),
             "replay" => c.seek(0.),
             "chapters" => {

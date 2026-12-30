@@ -114,8 +114,7 @@ fn recent_submenu(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette) {
 
 pub(super) fn tracks(ui: &mut Ui, c: &mut PlayerController<'_>, sub: bool) {
     if sub
-        && ui
-            .selectable_label(c.active_subtitle.is_none(), "Disable")
+        && components::choice(ui, c.active_subtitle.is_none(), "Disable")
             .clicked()
     {
         c.set_subtitle(None);
@@ -136,8 +135,7 @@ pub(super) fn tracks(ui: &mut Ui, c: &mut PlayerController<'_>, sub: bool) {
         .max_height(315.)
         .show(ui, |ui| {
             for track in list {
-                if ui
-                    .selectable_label(active == Some(track.id), label(track))
+                if components::choice(ui, active == Some(track.id), label(track))
                     .clicked()
                 {
                     pick = Some(track.id);
@@ -158,7 +156,7 @@ pub(super) fn tracks(ui: &mut Ui, c: &mut PlayerController<'_>, sub: bool) {
 }
 
 fn item(ui: &mut Ui, name: &str) -> bool {
-    let hit = ui.button(name).clicked();
+    let hit = components::menu_entry(ui, name, None, components::OptionRight::None, false).clicked();
     if hit {
         ui.close();
     }
@@ -212,10 +210,10 @@ pub(super) fn app_menu(
     if bar::icon_menu_item(ui, "Open Location from Clipboard", VlcIcon::Network, pal.icon_default, "Ctrl + V") {
         c.action_mut().vlc_action = Some(ShellAction::OpenLocationFromClipboard);
     }
-    ui.menu_button("Open Recent", |ui| {
+    components::submenu(ui, "Open Recent", |ui| {
         recent_submenu(ui, c, &pal);
     });
-    ui.menu_button("More Open Options", |ui| {
+    components::submenu(ui, "More Open Options", |ui| {
         bar::menu_style(ui);
         ui.set_min_width(220.);
         for (name, icon, hint, action) in [
@@ -240,7 +238,7 @@ pub(super) fn app_menu(
     // Playback / Video / Audio / Subtitle / Profile live exclusively in the context menu;
     // Tools / View / Help live exclusively here so nothing is duplicated.
     for name in ["Tools", "View", "Help"] {
-        ui.menu_button(name, |ui| {
+        components::submenu(ui, name, |ui| {
             bar::menu_style(ui);
             menu(ui, name, c, s, opened);
         });
@@ -288,7 +286,7 @@ pub(super) fn menu_playback_compact(
     ui.set_min_width(196.);
     ui.spacing_mut().interact_size.y = 32.;
     let token = c.snapshot().token;
-    ui.menu_button("Chapter", |ui| {
+    components::submenu(ui, "Chapter", |ui| {
         ui.set_min_width(240.);
         if c.snapshot().chapters.is_empty() {
             ui.weak("No chapters");
@@ -305,11 +303,10 @@ pub(super) fn menu_playback_compact(
     if item(ui, "Renderer…") {
         c.action_mut().open_cast_picker = true;
     }
-    ui.menu_button("Speed", |ui| {
+    components::submenu(ui, "Speed", |ui| {
         ui.set_min_width(130.);
         for rate in [0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 3., 4.] {
-            if ui
-                .selectable_label(c.speed == rate, format!("{rate}×"))
+            if components::choice(ui, c.speed == rate, format!("{rate}×"))
                 .clicked()
             {
                 c.set_speed(rate);
@@ -393,10 +390,9 @@ pub(super) fn menu(
             if item(ui, "Next") {
                 c.next();
             }
-            ui.menu_button("Title", |ui| {
+            components::submenu(ui, "Title", |ui| {
                 for (index, entry) in c.snapshot().queue.clone().iter().enumerate() {
-                    if ui
-                        .selectable_label(index == c.snapshot().queue_index, &entry.title)
+                    if components::choice(ui, index == c.snapshot().queue_index, &entry.title)
                         .clicked()
                     {
                         c.raw_command(Cmd::JumpToQueue { token, index });
@@ -404,7 +400,7 @@ pub(super) fn menu(
                     }
                 }
             });
-            ui.menu_button("Chapter", |ui| {
+            components::submenu(ui, "Chapter", |ui| {
                 ui.set_min_width(240.);
                 if c.snapshot().chapters.is_empty() {
                     ui.weak("No chapters");
@@ -455,11 +451,10 @@ pub(super) fn menu(
             if item(ui, "Renderer…") {
                 c.action_mut().open_cast_picker = true;
             }
-            ui.menu_button("Speed", |ui| {
+            components::submenu(ui, "Speed", |ui| {
                 ui.set_min_width(130.);
                 for rate in [0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 3., 4.] {
-                    if ui
-                        .selectable_label(c.speed == rate, format!("{rate}×"))
+                    if components::choice(ui, c.speed == rate, format!("{rate}×"))
                         .clicked()
                     {
                         c.set_speed(rate);
@@ -522,11 +517,10 @@ pub(super) fn menu(
             }
         }
         "Audio" => {
-            ui.menu_button("Audio track", |ui| tracks(ui, c, false));
-            ui.menu_button("Audio device", |ui| {
+            components::submenu(ui, "Audio track", |ui| tracks(ui, c, false));
+            components::submenu(ui, "Audio device", |ui| {
                 for device in c.snapshot().audio_devices.clone() {
-                    if ui
-                        .selectable_label(
+                    if components::choice(ui,
                             device.name == c.snapshot().audio_device,
                             device.description,
                         )
@@ -541,20 +535,19 @@ pub(super) fn menu(
                     }
                 }
             });
-            ui.menu_button("Visualizations", |ui| {
-                if ui.selectable_label(!s.meter, "Off").clicked() {
+            components::submenu(ui, "Visualizations", |ui| {
+                if components::choice(ui, !s.meter, "Off").clicked() {
                     s.meter = false;
                     ui.close();
                 }
-                if ui.selectable_label(s.meter, "Audio level").clicked() {
+                if components::choice(ui, s.meter, "Audio level").clicked() {
                     s.meter = true;
                     ui.close();
                 }
             });
-            ui.menu_button("Stereo mode", |ui| {
+            components::submenu(ui, "Stereo mode", |ui| {
                 for mode in ["auto", "stereo", "mono"] {
-                    if ui
-                        .selectable_label(c.ui_state().audio_downmix == mode, mode)
+                    if components::choice(ui, c.ui_state().audio_downmix == mode, mode)
                         .clicked()
                     {
                         c.ui_state_mut().audio_downmix = mode.into();
@@ -588,19 +581,19 @@ pub(super) fn menu(
             }
         }
         "Video" => {
-            ui.menu_button("Video track", |ui| {
+            components::submenu(ui, "Video track", |ui| {
                 ui.set_min_width(180.);
                 if c.ui_state().vlc_video_tracks.is_empty() {
                     ui.weak("No video tracks");
                 }
                 for t in c.ui_state().vlc_video_tracks.clone() {
-                    if ui.selectable_label(t.selected, label(&t)).clicked() {
+                    if components::choice(ui, t.selected, label(&t)).clicked() {
                         c.action_mut().vlc_video = Some(t.id);
                         ui.close();
                     }
                 }
             });
-            ui.menu_button("Deinterlace", |ui| {
+            components::submenu(ui, "Deinterlace", |ui| {
                 ui.set_min_width(120.);
                 for (name, on) in [("On", true), ("Off", false)] {
                     if item(ui, name) {
@@ -618,7 +611,7 @@ pub(super) fn menu(
                 st.view_panscan = 0.;
                 view(c);
             }
-            ui.menu_button("Zoom", |ui| {
+            components::submenu(ui, "Zoom", |ui| {
                 ui.set_min_width(120.);
                 for z in [0.5_f64, 1., 1.25, 1.5, 2.] {
                     if item(ui, &format!("{z}×")) {
@@ -628,7 +621,7 @@ pub(super) fn menu(
                 }
             });
             for kind in ["Aspect ratio", "Crop"] {
-                ui.menu_button(kind, |ui| {
+                components::submenu(ui, kind, |ui| {
                     ui.set_min_width(120.);
                     for ratio in ["auto", "16:9", "4:3", "21:9", "1:1"] {
                         if item(ui, ratio) {
@@ -646,7 +639,7 @@ pub(super) fn menu(
                     }
                 });
             }
-            ui.menu_button("Rotate", |ui| {
+            components::submenu(ui, "Rotate", |ui| {
                 ui.set_min_width(120.);
                 for angle in [0,90,180,270] {
                     if item(ui,&format!("{angle}°")) {
@@ -668,7 +661,7 @@ pub(super) fn menu(
             if item(ui, "Add subtitle file…") {
                 c.action_mut().choose_subtitle = true;
             }
-            ui.menu_button("Subtitle track", |ui| tracks(ui, c, true));
+            components::submenu(ui, "Subtitle track", |ui| tracks(ui, c, true));
             if item(ui, "Subtitle appearance…") {
                 s.quick_panel_tab = 3;
                 s.quick_panel_open = true;
@@ -700,7 +693,7 @@ pub(super) fn menu(
             }
         }
         "View" => {
-            if ui.selectable_label(s.status, "Status bar").clicked() {
+            if components::choice(ui, s.status, "Status bar").clicked() {
                 s.status = !s.status;
                 ui.close();
             }
@@ -758,6 +751,88 @@ pub(super) fn menu(
     }
 }
 
+fn media_information(ui: &mut Ui, c: &mut PlayerController<'_>, pal: &VlcPalette) {
+    use crate::media_stats::{can_download, fmt_bytes, stats_buffer_ahead, transfer_labels};
+    let snap = c.snapshot();
+    let player = c.ui_state();
+    let meta = player.stats_meta.as_ref();
+    let remote = snap.path.as_deref().is_some_and(valor_player::is_network_source);
+    let heading = |ui: &mut Ui, title: &str| {
+        ui.label(RichText::new(title).font(fonts::inter_medium(15.)).color(pal.text_primary));
+    };
+    let row = |ui: &mut Ui, key: &str, value: &str| {
+        ui.horizontal_top(|ui| {
+            ui.add_sized([ui.available_width().min(144.), 20.],
+                egui::Label::new(RichText::new(key).color(pal.text_muted)).halign(egui::Align::Min));
+            ui.add(egui::Label::new(RichText::new(value).color(pal.text_primary)).wrap());
+        });
+    };
+    heading(ui, if remote { "Stream Stats" } else { "Media information" });
+    ui.separator();
+    let mut download = false;
+    egui::ScrollArea::vertical().id_salt(("vlc_media_info",snap.token))
+        .max_height((ui.ctx().content_rect().height() - 184.).clamp(80., 580.))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.;
+            ui.label(RichText::new(valor_player::resolve_snapshot_title(snap, player.remote_title.as_deref()))
+                .font(fonts::inter_medium(14.)).color(pal.text_primary));
+            if remote {
+                ui.add_space(6.);
+                heading(ui, "Network & buffer");
+                if let Some(m) = meta {
+                    if !m.url.host.is_empty() { row(ui, "Source", &m.url.host); }
+                    if let Some(part) = &m.archive_info { row(ui, "Archive", part); }
+                }
+                let size = snap.file_size_bytes.max(meta.map_or(0, |m| m.file_size_bytes));
+                row(ui, "File size", &fmt_bytes(size));
+                let (used, speed) = transfer_labels(snap);
+                row(ui, "Bandwidth used", &used);
+                row(ui, "Download speed", &speed);
+                if let Some((active, limit)) = snap.zip_connections {
+                    row(ui, "Connections", &format!("{active} / {limit}"));
+                }
+                if let Some(stats) = snap.range_stats {
+                    if let Some(mode) = stats.downloader { row(ui, "Downloader", mode.label()); }
+                    if stats.media_bytes_per_second > 0 {
+                        row(ui, "Media average", &format!("{}/s", fmt_bytes(stats.media_bytes_per_second)));
+                    }
+                    row(ui, "Contiguous cache", &if stats.ready_bytes == 0 { "0 B".into() } else { fmt_bytes(stats.ready_bytes) });
+                    row(ui, "Cache hits", &stats.cache_hits.to_string());
+                    row(ui, "Range retries", &stats.retries.to_string());
+                    if stats.cooldown_secs > 0 { row(ui, "Retry wait", &format!("{}s", stats.cooldown_secs)); }
+                }
+                let ahead = stats_buffer_ahead(snap);
+                row(ui, "Buffer ahead", &if snap.remote_starving && ahead == 0. { "Starving".into() } else { format!("{ahead:.1}s") });
+                ui.horizontal_wrapped(|ui| {
+                    if can_download(snap) || player.downloading {
+                        let name = if !player.downloading { "Download" } else if player.download_is_resumable { "Pause download" } else { "Cancel download" };
+                        download = components::button(ui, &pal.tokens, 180., Some(if player.downloading { "stop" } else { "download" }), name, false).clicked();
+                    }
+                    if let Some(m) = meta.filter(|m| m.url.is_remote && !m.original_url.is_empty()) {
+                        if components::button(ui, &pal.tokens, 112., None, "Copy URL", false)
+                            .on_hover_text("Copy original link, including any access token").clicked() {
+                            ui.ctx().copy_text(m.original_url.clone());
+                        }
+                    }
+                });
+                if !player.download_message.is_empty() { ui.label(&player.download_message); }
+            }
+            ui.add_space(6.);
+            heading(ui, "Media tracks");
+            if snap.video_width > 0 {
+                row(ui, "Video", &format!("{} × {} · {:.2} fps", snap.video_width, snap.video_height, snap.video_fps));
+                if let Some(codec) = &snap.video_codec { row(ui, "Codec", codec); }
+            }
+            for track in &snap.tracks {
+                let kind = match track.kind.as_str() { "audio" => "Audio", "sub" => "Subtitles", "video" => "Video", other => other };
+                row(ui, kind, &label(track));
+            }
+            if snap.tracks.is_empty() && snap.video_width == 0 { ui.label("Track details unavailable"); }
+        });
+    if download { c.action_mut().download_clicked = true; }
+}
+
 pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut VlcState) {
     let Some(dialog) = s.dialog else { return };
     let pal = palette_from_ctx(ctx);
@@ -809,6 +884,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
         Dialog::Customize => 1048_f32,
         Dialog::Help | Dialog::Welcome => 760_f32,
         Dialog::Network | Dialog::NewPlaylist => 640_f32,
+        Dialog::Info => 520_f32,
         _ => 420_f32,
     }
     .min(ctx.content_rect().width() - 40.);
@@ -1314,28 +1390,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                     ui.label(RichText::new("Playback powered by mpv").color(pal.text_secondary));
                 });
             }
-            Dialog::Info => {
-                ui.heading("Media information");
-                let snap = c.snapshot();
-                ui.label(valor_player::resolve_snapshot_title(
-                    snap,
-                    c.ui_state().remote_title.as_deref(),
-                ));
-                ui.label(format!(
-                    "{} × {}   ·   {:.2} fps   ·   {}",
-                    snap.video_width,
-                    snap.video_height,
-                    snap.video_fps,
-                    snap.video_codec.as_deref().unwrap_or("—")
-                ));
-                egui::ScrollArea::vertical()
-                    .max_height(225.)
-                    .show(ui, |ui| {
-                        for track in &snap.tracks {
-                            ui.label(format!("{}   {}", track.kind, label(track)));
-                        }
-                    });
-            }
+            Dialog::Info => media_information(ui, c, &pal),
             Dialog::Messages => {
                 ui.heading("Playback status");
                 ui.label(format!(

@@ -2248,17 +2248,17 @@ pub fn render_library(
             }
             let start = positions.get(&movie.fingerprint).filter(|p|!p.completed).map_or(0.,|p|p.position_secs);
             let mut file_info = None;
-            if state.settings.skin_id == "vlc" {
-                let label = match state.library_tab {
-                    LibraryTab::Videos => "All videos",
-                    LibraryTab::Series => "All series",
-                    _ => "All movies",
-                };
-                if crate::shell::vlc::page_back(ui, label) {
-                    ui.ctx().data_mut(|d| d.remove::<String>(id));
-                }
-            }
             crate::ui_helpers::slim_vscroll(ui,"movie_feature",|ui|{
+                if state.settings.skin_id == "vlc" {
+                    let label = match state.library_tab {
+                        LibraryTab::Videos => "All videos",
+                        LibraryTab::Series => "All series",
+                        _ => "All movies",
+                    };
+                    if crate::shell::vlc::page_back(ui, label) {
+                        ui.ctx().data_mut(|d| d.remove::<String>(id));
+                    }
+                }
                 let info = state.tmdb_library_details.get(&movie.fingerprint);
                 let cinematic = state.settings.skin_id == "vlc";
                 let tex = crate::showcase::art(ui,state,textures,&movie.fingerprint,None,!cinematic);
@@ -3052,14 +3052,14 @@ fn render_series_detail_page(
     }
 
     let vlc_header = state.settings.skin_id == "vlc";
-    if vlc_header && crate::shell::vlc::page_back(ui, "All series") {
-        state.selected_series = None;
-        state.selected_series_season = None;
-    }
     crate::ui_helpers::slim_vscroll(
         ui,
         ("series_hero_detail_scroll", &item.series_key),
         |ui| {
+            if vlc_header && crate::shell::vlc::page_back(ui, "All series") {
+                state.selected_series = None;
+                state.selected_series_season = None;
+            }
             egui::Frame::new()
                 .inner_margin(egui::Margin {
                     right: 24,
@@ -3571,7 +3571,18 @@ fn render_series_detail_page(
                 if multi {
                     let labels: Vec<_> = seasons_present.iter().copied().map(season_label).collect();
                     let choices: Vec<_> = labels.iter().map(String::as_str).collect();
-                    if let Some(i) = crate::cnx_kit::cnx_select(ui, ui.make_persistent_id("series_season"), 150., 34., &label, &choices, false) {
+                    let id = ui.make_persistent_id(("series_season", &item.series_key));
+                    let picked = if vlc_header {
+                        use crate::skins::vlc::components::{dropdown, DropdownItem};
+                        let tk = crate::skins::vlc::palette(ui).tokens;
+                        let options: Vec<_> = choices.iter().map(|s| DropdownItem::text(s)).collect();
+                        let mut index = seasons_present.iter().position(|n| *n == active_season).unwrap_or(0);
+                        let above = ui.next_widget_position().y > ui.ctx().content_rect().center().y;
+                        dropdown(ui, &tk, id, 150., &options, &mut index, above, false).then_some(index)
+                    } else {
+                        crate::cnx_kit::cnx_select(ui, id, 150., 34., &label, &choices, false)
+                    };
+                    if let Some(i) = picked {
                         state.selected_series_season=Some(seasons_present[i]);
                         state.tmdb_attempted_at.remove(&item.series_key);
                     }
