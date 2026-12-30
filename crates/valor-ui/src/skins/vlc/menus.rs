@@ -825,6 +825,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
             let synced = ctx.data(|d| d.get_temp::<bool>(synced_id)).unwrap_or(false);
             if !synced {
                 let prefs = &c.ui_state().vlc_preferences;
+                // General
                 global.theme_idx = match prefs.appearance.as_str() {
                     "light" => 1,
                     "system" => 2,
@@ -833,6 +834,26 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 global.show_confirm_dialogs = prefs.confirm;
                 global.check_updates_auto = prefs.updates;
                 global.developer_mode = prefs.stats_overlay;
+                // Interface
+                all.interface.always_on_top = prefs.top;
+                all.interface.show_file_in_title = prefs.show_file_in_title;
+                all.interface.start_compact = prefs.start_compact;
+                all.interface.show_controls_fullscreen = prefs.show_controls_in_fullscreen;
+                // Privacy
+                all.privacy.save_recent = prefs.history;
+                all.privacy.remember_pos = prefs.progress;
+                all.privacy.fetch_metadata = prefs.metadata;
+                all.privacy.submit_lastfm = prefs.trakt;
+                // Controls
+                all.controls.skip_short = prefs.skip.to_string();
+                // Playback
+                all.playback.autoplay_on_open = prefs.autoplay;
+                all.playback.show_thumb_scrub = prefs.preview;
+                all.playback.default_audio_track = prefs.language.clone();
+                all.playback.default_sub_track = prefs.sub_language.clone();
+                // Subtitles
+                all.subtitles.enable_subs = prefs.subtitles;
+                all.subtitles.font = prefs.sub_font.clone();
                 ctx.data_mut(|d| d.insert_temp(synced_id, true));
             }
             let query = global.search.trim().to_lowercase();
@@ -963,7 +984,7 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                                                 active,
                                                 &mut global,
                                                 &mut all,
-                                            ) && active == settings::SettingsPage::General;
+                                            );
                                         }
                                     });
                                 });
@@ -972,9 +993,10 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                     },
                 );
             });
-            // Persist real Global preferences whenever changed
+            // Persist real Global + Player preferences whenever any mapped control changes
             if changed_global {
                 let mut prefs = c.ui_state().vlc_preferences.clone();
+                // General
                 prefs.appearance = match global.theme_idx {
                     1 => "light",
                     2 => "system",
@@ -984,6 +1006,30 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 prefs.confirm = global.show_confirm_dialogs;
                 prefs.updates = global.check_updates_auto;
                 prefs.stats_overlay = global.developer_mode;
+                // Interface
+                prefs.top = all.interface.always_on_top;
+                prefs.show_file_in_title = all.interface.show_file_in_title;
+                prefs.start_compact = all.interface.start_compact;
+                prefs.show_controls_in_fullscreen = all.interface.show_controls_fullscreen;
+                // Privacy
+                prefs.history = all.privacy.save_recent;
+                prefs.progress = all.privacy.remember_pos;
+                prefs.metadata = all.privacy.fetch_metadata;
+                prefs.trakt = all.privacy.submit_lastfm;
+                // Controls
+                if let Ok(secs) = all.controls.skip_short.trim().parse::<u32>() {
+                    if secs > 0 {
+                        prefs.skip = secs;
+                    }
+                }
+                // Playback
+                prefs.autoplay = all.playback.autoplay_on_open;
+                prefs.preview = all.playback.show_thumb_scrub;
+                prefs.language = all.playback.default_audio_track.clone();
+                prefs.sub_language = all.playback.default_sub_track.clone();
+                // Subtitles
+                prefs.subtitles = all.subtitles.enable_subs;
+                prefs.sub_font = all.subtitles.font.clone();
                 if prefs != c.ui_state().vlc_preferences {
                     c.ui_state_mut().vlc_preferences = prefs.clone();
                     c.action_mut().vlc_settings = Some(prefs);
