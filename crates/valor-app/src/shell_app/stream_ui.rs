@@ -296,7 +296,14 @@ pub(super) fn remote_issue(
     raw: &str,
     mut recovery: Recovery<'_>,
 ) -> Option<valor_ui::playback_dialog::Choice> {
-    use valor_ui::playback_dialog::{explain, Choice};
+    use valor_ui::playback_dialog::{self, explain, Choice};
+    if vlc_theme(parent.ctx()).is_some() {
+        return match recovery {
+            Recovery::Retry => playback_dialog::themed(parent.ctx(), raw, false),
+            Recovery::Browser(open) => playback_dialog::browser_issue(parent.ctx(), raw, false, open),
+            Recovery::Back => playback_dialog::terminal(parent.ctx(), raw, false),
+        };
+    }
     let (code, title, help) = explain(raw);
     let modal = contents(parent, reduced, |ui| {
         ui.set_width(width(ui.ctx(), 540.));
@@ -310,14 +317,14 @@ pub(super) fn remote_issue(
                 Recovery::Browser(_) => "Open in browser",
                 Recovery::Back => "Go back",
             };
-            if ui.add(vlc_theme(ui.ctx()).map_or_else(||primary(label,w,44.), |tk| vlc_button(tk,label,true))).clicked() {
+            if ui.add(primary(label,w,44.)).clicked() {
                 match &mut recovery {
                     Recovery::Retry => choice = Some(Choice::Retry),
                     Recovery::Browser(open) => open(),
                     Recovery::Back => choice = Some(Choice::Back),
                 }
             }
-            if !matches!(recovery, Recovery::Back) && ui.add(vlc_theme(ui.ctx()).map_or_else(||secondary("Go back"), |tk| vlc_button(tk,"Go back",false))).clicked() {
+            if !matches!(recovery, Recovery::Back) && ui.add(secondary("Go back")).clicked() {
                 choice = Some(Choice::Back);
             }
             ui.colored_label(style::MUTED, code);
@@ -430,8 +437,13 @@ mod tests {
     #[test]
     fn remote_recovery_dispatches_only_the_selected_action() {
         use valor_ui::playback_dialog::Choice;
+        for vlc in [false, true] {
         for label in ["Open in browser", "Retry", "Go back"] {
             let ctx = Context::default();
+            if vlc {
+                let tk = valor_ui::skins::vlc::tokens::VlcThemeTokens::for_dark(true);
+                ctx.data_mut(|d| d.insert_temp(Id::unique("vlc_dialog_theme"), Some(tk)));
+            }
             let mut opened = 0;
             let mut pos = egui::Pos2::ZERO;
             for frame in 0..5 {
@@ -469,6 +481,7 @@ mod tests {
                 assert_eq!(matches!(choice, Some(Choice::Retry)), frame == 4 && label == "Retry");
                 assert_eq!(matches!(choice, Some(Choice::Back)), frame == 4 && label == "Go back");
             }
+        }
         }
     }
 
