@@ -37,6 +37,58 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
+    pub const ALL: [Self; 13] = [
+        Self::General,
+        Self::Interface,
+        Self::Privacy,
+        Self::Controls,
+        Self::Playback,
+        Self::Video,
+        Self::Audio,
+        Self::Subtitles,
+        Self::Library,
+        Self::Network,
+        Self::Performance,
+        Self::Recording,
+        Self::Extensions,
+    ];
+
+    pub const fn icon(self) -> &'static str {
+        match self {
+            Self::General => "settings",
+            Self::Interface => "interface",
+            Self::Privacy => "privacy",
+            Self::Controls => "hotkeys",
+            Self::Playback => "playback",
+            Self::Video => "video",
+            Self::Audio => "audio",
+            Self::Subtitles => "subtitles",
+            Self::Library => "folder",
+            Self::Network => "streaming",
+            Self::Performance => "speed",
+            Self::Recording => "record",
+            Self::Extensions => "plugins",
+        }
+    }
+
+    pub const fn icon_active(self) -> &'static str {
+        match self {
+            Self::General => "settings-active",
+            Self::Interface => "interface-active",
+            Self::Privacy => "privacy",
+            Self::Controls => "hotkeys",
+            Self::Playback => "playback-settings-active",
+            Self::Video => "videos-active",
+            Self::Audio => "audio-active",
+            Self::Subtitles => "subtitles",
+            Self::Library => "folder-selected",
+            Self::Network => "streaming-active",
+            Self::Performance => "speed-active",
+            Self::Recording => "record",
+            Self::Extensions => "plugins",
+        }
+    }
+
     pub const fn title(self) -> &'static str {
         match self {
             Self::General => "Global Settings",

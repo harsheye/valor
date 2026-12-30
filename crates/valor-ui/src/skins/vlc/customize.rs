@@ -32,26 +32,55 @@ pub(super) fn show(
     let (panel, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
     let p = ui.painter().clone();
     let start = panel.min;
-    p.rect_filled(panel, 14, t.bg_b1_transparent);
-    p.rect_filled(Rect::from_min_size(start, vec2(width, 94.)), 14, t.bg_b2);
-    p.text(
-        start + vec2(19., 25.),
-        Align2::LEFT_CENTER,
-        "Customize Player",
-        fonts::inter_regular(14.),
-        t.fg_a2,
-    );
-    let desc=p.layout("Drag items around and out of the box below to re-order them. Drag items into the box to remove them from the player.".into(),fonts::inter_regular(14.),t.fg_a3,width-38.);
-    p.galley(start + vec2(19., 69. - desc.size().y / 2.), desc, t.fg_a3);
-    let close = Rect::from_min_size(start + vec2(width - 41., 9.), vec2(32., 32.));
-    icons::draw_svg_icon(&p, close.center(), 24., t.fg_a2, "close");
-    if ui
-        .interact(close, ui.scope_id().with("close"), Sense::click())
-        .clicked()
-    {
+    if ui.input(|i| i.key_pressed(Key::Escape)) {
         return Some(false);
     }
-    let grid = Rect::from_min_max(start + vec2(0., 94.), panel.max - vec2(0., 72.));
+    p.rect_filled(panel, 14, t.bg_b1_transparent);
+    p.rect_filled(Rect::from_min_size(start, vec2(width, 64.)), 14, t.bg_b2);
+    // Header bar inspired by "Edit layout" reference: title + hint + Reset all / Cancel / Done
+    p.text(
+        start + vec2(20., 24.),
+        Align2::LEFT_CENTER,
+        "Edit layout",
+        fonts::inter_medium(15.),
+        t.fg_1,
+    );
+    p.text(
+        start + vec2(20., 46.),
+        Align2::LEFT_CENTER,
+        "Drag buttons to reorder them or drop in the hide box; Esc cancels.",
+        fonts::inter_regular(12.5),
+        t.fg_a3,
+    );
+    let reset_r = Rect::from_min_size(start + vec2(width - 284., 16.), vec2(84., 32.));
+    if ui
+        .interact(reset_r, ui.scope_id().with("reset_all"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .clicked()
+    {
+        *draft = bar::default_custom_controls();
+    }
+    p.rect_filled(reset_r, 6, t.bg_a4);
+    p.text(reset_r.center(), Align2::CENTER_CENTER, "Reset all", fonts::inter_regular(13.), t.fg_a2);
+    for (save, x, label) in [(false, width - 192., "Cancel"), (true, width - 104., "Done")] {
+        let r = Rect::from_min_size(start + vec2(x, 16.), vec2(84., 32.));
+        p.rect_filled(r, 6, if save { t.accent_main } else { t.bg_a3 });
+        p.text(
+            r.center(),
+            Align2::CENTER_CENTER,
+            label,
+            fonts::inter_medium(13.5),
+            if save { Color32::WHITE } else { t.fg_a2 },
+        );
+        if ui
+            .interact(r, ui.scope_id().with(label), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            return Some(save);
+        }
+    }
+    let grid = Rect::from_min_max(start + vec2(0., 68.), panel.max - vec2(0., 96.));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(grid));
     child.set_clip_rect(grid);
     let mut drop = None;
@@ -163,24 +192,20 @@ pub(super) fn show(
             }
         }
     }
-    for (save, x, label) in [(false, 20., "Cancel"), (true, width - 120., "Save")] {
-        let r = Rect::from_min_size(panel.left_bottom() + vec2(x, -52.), vec2(100., 32.));
-        p.rect_filled(r, 6, if save { t.bg_accent_bright } else { t.bg_a3 });
-        p.text(
-            r.center(),
-            Align2::CENTER_CENTER,
-            label,
-            fonts::inter_semibold(14.),
-            if save { t.accent_main } else { t.fg_a2 },
-        );
-        if ui
-            .interact(r, ui.scope_id().with(label), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .clicked()
-        {
-            return Some(save);
-        }
-    }
+    // Red dashed "Drop here to hide" trash zone on the bottom-right.
+    let hide_zone = Rect::from_min_size(panel.right_bottom() - vec2(168., 78.), vec2(148., 60.));
+    let hide_col = Color32::from_rgb(0xE0, 0x52, 0x52);
+    p.rect_filled(hide_zone, 8, Color32::from_rgba_unmultiplied(0xE0, 0x52, 0x52, 24));
+    crate::design_tokens::paint_dashed_border(&p, hide_zone, 8., 4., Stroke::new(1.2, hide_col));
+    icons::draw_svg_icon(&p, hide_zone.center() - vec2(0., 9.), 18., hide_col, "remove");
+    p.text(
+        hide_zone.center() + vec2(0., 14.),
+        Align2::CENTER_CENTER,
+        "Drop here to hide",
+        fonts::inter_regular(12.),
+        hide_col,
+    );
+    let _ = &hide_zone;
     None
 }
 

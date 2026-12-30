@@ -583,19 +583,6 @@ pub(super) fn context(
 
     ui.separator();
 
-    icon_submenu(
-        ui,
-        "More Settings",
-        VlcIcon::Settings,
-        pal.icon_default,
-        |ui| {
-            menus::menu(ui, "Tools", c, s, opened);
-            ui.separator();
-            menus::menu(ui, "View", c, s, opened);
-            ui.separator();
-            menus::menu(ui, "Help", c, s, opened);
-        },
-    );
     icon_submenu(ui, "Playlist", VlcIcon::Playlist, pal.accent, |ui| {
         let queue_len = c.snapshot().queue.len();
         if icon_menu_item(

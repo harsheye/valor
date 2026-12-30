@@ -3,6 +3,7 @@ use crate::shell::ShellAction;
 use egui::{vec2, RichText};
 use valor_player::{queue::RepeatMode, PlayerCommand as Cmd};
 
+#[cfg(test)]
 pub(super) const HEADERS: [&str; 8] = [
     "Media", "Playback", "Audio", "Video", "Subtitle", "Tools", "View", "Help",
 ];
@@ -236,17 +237,9 @@ pub(super) fn app_menu(
         }
     });
     ui.separator();
-    let active_prof = if s.profile_name.is_empty() {
-        "Movies"
-    } else {
-        s.profile_name.as_str()
-    };
-    ui.menu_button(format!("Profile ({active_prof})"), |ui| {
-        bar::menu_style(ui);
-        profiles(ui, c, s);
-    });
-    // Omit duplicate "Media" submenu; unique actions live in "More Open Options".
-    for name in ["Playback", "Audio", "Video", "Subtitle", "Tools", "View", "Help"] {
+    // Playback / Video / Audio / Subtitle / Profile live exclusively in the context menu;
+    // Tools / View / Help live exclusively here so nothing is duplicated.
+    for name in ["Tools", "View", "Help"] {
         ui.menu_button(name, |ui| {
             bar::menu_style(ui);
             menu(ui, name, c, s, opened);
@@ -767,27 +760,11 @@ pub(super) fn menu(
 
 pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut VlcState) {
     let Some(dialog) = s.dialog else { return };
-    if dialog == Dialog::Preferences {
-        let section = match s.preferences_tab.take() {
-            Some(0) => 0,
-            Some(1) => 2,
-            Some(2) => 1,
-            Some(3) => 3,
-            _ => 7,
-        };
-        if section < 4 {
-            let key = ["settings_playback_advanced","settings_video_advanced","settings_audio_advanced","settings_subtitles_advanced"][section];
-            ctx.data_mut(|d| d.insert_temp(egui::Id::unique(key), true));
-        }
-        c.action_mut().vlc_open_settings = Some(section);
-        s.dialog = None;
-        return;
-    }
     let pal = palette_from_ctx(ctx);
     let token = c.snapshot().token;
     let mut close = false;
     let width = match dialog {
-        Dialog::Preferences => unreachable!(),
+        Dialog::Preferences => 920_f32,
         Dialog::Customize => 1048_f32,
         Dialog::Help | Dialog::Welcome => 760_f32,
         Dialog::Network | Dialog::NewPlaylist => 640_f32,
@@ -814,6 +791,106 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
         bar::theme(ui);
         ui.set_width(width);
         ui.spacing_mut().item_spacing.y = 10.;
+        if dialog == Dialog::Preferences {
+            let page_id = Id::unique("vlc_prefs_modal_page");
+            let global_id = Id::unique("vlc_prefs_modal_global");
+            let all_id = Id::unique("vlc_prefs_modal_all");
+            if let Some(tab) = s.preferences_tab.take() {
+                let initial = match tab {
+                    0 => settings::SettingsPage::Playback,
+                    1 => settings::SettingsPage::Audio,
+                    2 => settings::SettingsPage::Video,
+                    3 => settings::SettingsPage::Subtitles,
+                    _ => settings::SettingsPage::General,
+                };
+                ctx.data_mut(|d| d.insert_temp(page_id, initial));
+            }
+            let mut active = ctx
+                .data(|d| d.get_temp::<settings::SettingsPage>(page_id))
+                .unwrap_or(settings::SettingsPage::General);
+            let mut global = ctx
+                .data(|d| d.get_temp::<settings::GlobalSettingsState>(global_id))
+                .unwrap_or_default();
+            let mut all = ctx
+                .data(|d| d.get_temp::<settings_pages::AllSettingsLocalState>(all_id))
+                .unwrap_or_default();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Settings").font(fonts::inter_medium(16.)).color(pal.tokens.fg_1));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if panels::close_icon_button(ui, &pal) {
+                        close = true;
+                    }
+                });
+            });
+            ui.separator();
+            let body_h = (ctx.content_rect().height() - 190.).clamp(280., 560.);
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(196., body_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("vlc_prefs_nav")
+                            .max_height(body_h)
+                            .show(ui, |ui| {
+                                for page in settings::SettingsPage::ALL {
+                                    let sel = active == page;
+                                    if components::setting_category(
+                                        ui,
+                                        &pal.tokens,
+                                        188.,
+                                        page.icon(),
+                                        page.icon_active(),
+                                        page.label(),
+                                        sel,
+                                    )
+                                    .clicked()
+                                    {
+                                        active = page;
+                                    }
+                                }
+                            });
+                    },
+                );
+                ui.separator();
+                ui.allocate_ui_with_layout(
+                    vec2((width - 224.).max(260.), body_h),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("vlc_prefs_body")
+                            .max_height(body_h)
+                            .show(ui, |ui| {
+                                let _ = settings::render_settings_page(
+                                    ui,
+                                    &pal.tokens,
+                                    active,
+                                    &mut global,
+                                    &mut all,
+                                );
+                            });
+                    },
+                );
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if components::button(ui, &pal.tokens, 168., None, "Open full settings", false).clicked() {
+                    c.action_mut().vlc_open_settings = Some(7);
+                    close = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if components::button(ui, &pal.tokens, 88., None, "Done", true).clicked() {
+                        close = true;
+                    }
+                });
+            });
+            ctx.data_mut(|d| {
+                d.insert_temp(page_id, active);
+                d.insert_temp(global_id, global);
+                d.insert_temp(all_id, all);
+            });
+            return;
+        }
         match dialog {
             Dialog::Network => {
                 ui.horizontal(|ui| {
