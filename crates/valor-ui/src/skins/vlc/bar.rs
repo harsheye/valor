@@ -48,6 +48,7 @@ pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
     ("volume", "Volume Slider", "volume-high", 24.),
     ("video", "Video Tracks", "video", 24.),
     ("seek", "Seek Bar", "progress", 24.),
+    ("pip_inside", "In-Player PiP", "pip", 24.),
 ];
 
 pub(super) fn default_custom_controls() -> Vec<String> {
@@ -133,8 +134,8 @@ pub(super) fn header(
     draw_vlc_icon(
         top.painter(),
         sidebar_r.center(),
-        28.,
-        1.,
+        16.,
+        1.5,
         if s.sidebar_open {
             pal.accent
         } else if sidebar_resp.hovered() {
@@ -161,8 +162,8 @@ pub(super) fn header(
     draw_vlc_icon(
         top.painter(),
         more_r.center(),
-        28.,
-        1.,
+        16.,
+        1.5,
         if more_resp.hovered() {
             pal.text_primary
         } else {
@@ -190,8 +191,8 @@ pub(super) fn header(
         draw_vlc_icon(
             top.painter(),
             back_r.left_center() + vec2(14., 0.),
-            28.,
-            1.,
+            16.,
+            1.5,
             if back_resp.hovered() {
                 pal.text_primary
             } else {
@@ -1569,6 +1570,7 @@ fn render_unified_control(
         "record" => c.ui_state().vlc_recording,
         "right_sidebar" => s.playlist_open,
         "sidebar" => s.sidebar_open,
+        "pip_inside" => s.inside_pip_open,
         "hdr" => c.ui_state().hdr_tm_enabled,
         "video" => s.quick_panel_open && s.quick_panel_tab == 4,
         "audio" => s.quick_panel_open && s.quick_panel_tab == 5,
@@ -1688,6 +1690,7 @@ fn render_unified_control(
             "record" => c.action_mut().vlc_record = true,
             "snapshot" => c.action_mut().vlc_snapshot = true,
             "pip" => c.action_mut().toggle_pip = true,
+            "pip_inside" => s.inside_pip_open = !s.inside_pip_open,
             "hdr" => {
                 let next = !c.ui_state().hdr_tm_enabled;
                 c.ui_state_mut().hdr_tm_enabled = next;

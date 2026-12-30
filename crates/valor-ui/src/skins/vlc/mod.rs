@@ -90,6 +90,10 @@ struct VlcState {
     shortcut_editor: Option<shortcuts::Editor>,
     welcome_step: u8,
     last_tracks: Option<(u64, Option<i64>, Option<i64>)>,
+    last_playing: Option<bool>,
+    play_osd: Option<(bool, Instant)>,
+    inside_pip_open: bool,
+    inside_pip_offset: Vec2,
     skipped: Option<(f64, Instant)>,
     osd: Option<(String, Instant)>,
 }
@@ -586,6 +590,228 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     if state.status != controller.ui_state().vlc_preferences.stats_overlay {
         controller.ui_state_mut().vlc_preferences.stats_overlay = state.status;
         controller.action_mut().vlc_settings = Some(controller.ui_state().vlc_preferences.clone());
+    }
+
+    // Track play/pause transitions for the crisp VLC-redesign play/pause triangle OSD.
+    if let Some(prev_playing) = state.last_playing {
+        if prev_playing != controller.playing && controller.snapshot().token != 0 {
+            state.play_osd = Some((controller.playing, Instant::now()));
+        }
+    }
+    state.last_playing = Some(controller.playing);
+
+    // Top-right timestamp OSD during seeking / skipping (matches VLC redesign: "02:46 / 12:42")
+    let show_time_osd = state.is_dragging_seek
+        || state
+            .skipped
+            .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(1400));
+    if show_time_osd && controller.duration > 0.0 {
+        let cur = state
+            .seek_preview
+            .or_else(|| state.seek_hold.map(|(p, _)| p))
+            .unwrap_or(controller.current_time)
+            .clamp(0.0, controller.duration);
+        let text = format!("{} / {}", fmt_time(cur), fmt_time(controller.duration));
+        let top_y = canvas.top() + if fullscreen { 18. } else { 14. };
+        let anchor_pos = Pos2::new(canvas.right() - 22., top_y);
+        let font = fonts::inter_medium(26.);
+        let p = ui.painter();
+        p.text(
+            anchor_pos + Vec2::new(1.5, 1.5),
+            Align2::RIGHT_TOP,
+            &text,
+            font.clone(),
+            Color32::from_black_alpha(185),
+        );
+        p.text(anchor_pos, Align2::RIGHT_TOP, text, font, Color32::WHITE);
+        if !state.is_dragging_seek {
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+    }
+
+    // Brief play/pause icon OSD on toggle (matches VLC redesign triangle overlay)
+    if let Some((is_playing, ts)) = state.play_osd {
+        let age = ts.elapsed().as_secs_f32();
+        if age < 0.72 {
+            let opacity = if controller.ui_state().prefers_reduced_motion {
+                1.0
+            } else {
+                (1.0 - (age / 0.72).powi(2)).clamp(0.0, 1.0)
+            };
+            let center = Pos2::new(canvas.right() - 78., canvas.top() + 86.);
+            let alpha = (opacity * 235.0) as u8;
+            let shadow = Color32::from_black_alpha((opacity * 150.0) as u8);
+            let col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+            let icon = if is_playing { "play" } else { "pause" };
+            icons::draw_svg_icon(ui.painter(), center + Vec2::new(1.5, 1.5), 42., shadow, icon);
+            icons::draw_svg_icon(ui.painter(), center, 42., col, icon);
+            ctx.request_repaint_after(Duration::from_millis(32));
+        } else {
+            state.play_osd = None;
+        }
+    }
+
+    // In-Player PiP floating mini card (matches PIPPlayer.qml inside the player window,
+    // separate from standalone OS PiP `toggle_pip`).
+    if state.inside_pip_open {
+        let card_size = Vec2::new(320., 180.);
+        let margin = 16.;
+        let default_min = Pos2::new(
+            (canvas.right() - card_size.x - margin).max(canvas.left() + margin),
+            (bar_rect.top() - card_size.y - margin).max(canvas.top() + margin),
+        );
+        let min_x = (default_min.x + state.inside_pip_offset.x)
+            .clamp(canvas.left() + 8., (canvas.right() - card_size.x - 8.).max(canvas.left() + 8.));
+        let min_y = (default_min.y + state.inside_pip_offset.y)
+            .clamp(canvas.top() + 8., (bar_rect.top() - card_size.y - 8.).max(canvas.top() + 8.));
+        let card_rect = Rect::from_min_size(Pos2::new(min_x, min_y), card_size);
+
+        let area_resp = egui::Area::new(Id::unique("vlc_inside_pip"))
+            .order(Order::Foreground)
+            .fade_in(false)
+            .fixed_pos(card_rect.min)
+            .show(&ctx, |ui| {
+                let (rect, drag_resp) = ui.allocate_exact_size(card_size, Sense::click_and_drag());
+                if drag_resp.dragged() {
+                    state.inside_pip_offset += drag_resp.drag_delta();
+                }
+                let hot = drag_resp.hovered() || ui.rect_contains_pointer(rect);
+                let p = ui.painter();
+                // Shadow + card frame
+                p.rect_filled(
+                    rect.expand(2.),
+                    10,
+                    Color32::from_black_alpha(120),
+                );
+                p.rect(
+                    rect,
+                    8,
+                    pal.tokens.bg_a3,
+                    Stroke::new(1., pal.tokens.divider_bright),
+                    StrokeKind::Inside,
+                );
+                // Top preview area
+                let video_r = Rect::from_min_size(rect.min + Vec2::new(6., 6.), Vec2::new(rect.width() - 12., 122.));
+                p.rect_filled(video_r, 6, Color32::from_rgb(12, 12, 14));
+                p.rect_stroke(video_r, 6, Stroke::new(1., pal.tokens.bg_b2), StrokeKind::Inside);
+
+                // Play/pause center button
+                let play_r = Rect::from_center_size(video_r.center(), Vec2::splat(42.));
+                let play_resp = ui
+                    .interact(play_r, Id::unique("ipip_play"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                p.circle_filled(
+                    play_r.center(),
+                    20.,
+                    if play_resp.hovered() {
+                        pal.accent
+                    } else {
+                        Color32::from_black_alpha(150)
+                    },
+                );
+                icons::draw_svg_icon(
+                    p,
+                    play_r.center(),
+                    20.,
+                    Color32::WHITE,
+                    if controller.playing { "pause" } else { "play" },
+                );
+                if play_resp.clicked() {
+                    controller.toggle();
+                }
+
+                // Prev / Next around center on hover
+                if hot {
+                    for (dx, icon, is_next) in [(-56., "previous", false), (56., "next", true)] {
+                        let br = Rect::from_center_size(video_r.center() + Vec2::new(dx, 0.), Vec2::splat(30.));
+                        let resp = ui
+                            .interact(br, Id::unique(("ipip_nav", is_next)), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        if resp.hovered() {
+                            p.circle_filled(br.center(), 14., Color32::from_black_alpha(160));
+                        }
+                        icons::draw_svg_icon(p, br.center(), 16., Color32::WHITE, icon);
+                        if resp.clicked() {
+                            if is_next {
+                                controller.next();
+                            } else {
+                                controller.prev();
+                            }
+                        }
+                    }
+                }
+
+                // Top-left: pop out to Standalone OS PiP; Top-right: close In-Player PiP
+                let pop_r = Rect::from_center_size(video_r.min + Vec2::new(18., 18.), Vec2::splat(26.));
+                let pop_resp = ui
+                    .interact(pop_r, Id::unique("ipip_popout"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Pop out to standalone PiP");
+                if pop_resp.hovered() {
+                    p.circle_filled(pop_r.center(), 12., Color32::from_black_alpha(170));
+                }
+                icons::draw_svg_icon(p, pop_r.center(), 14., Color32::WHITE, "pip");
+                if pop_resp.clicked() {
+                    state.inside_pip_open = false;
+                    controller.action_mut().toggle_pip = true;
+                }
+
+                let close_r = Rect::from_center_size(video_r.right_top() + Vec2::new(-18., 18.), Vec2::splat(26.));
+                let close_resp = ui
+                    .interact(close_r, Id::unique("ipip_close"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Close in-player PiP");
+                if close_resp.hovered() {
+                    p.circle_filled(close_r.center(), 12., Color32::from_black_alpha(170));
+                }
+                icons::draw_svg_icon(p, close_r.center(), 13., Color32::WHITE, "close");
+                if close_resp.clicked() {
+                    state.inside_pip_open = false;
+                }
+
+                // Mini orange progress bar
+                let prog_r = Rect::from_min_size(
+                    Pos2::new(video_r.left(), video_r.bottom() + 6.),
+                    Vec2::new(video_r.width(), 4.),
+                );
+                p.rect_filled(prog_r, 2, pal.tokens.bg_b2);
+                if controller.duration > 0. {
+                    let frac = (controller.current_time / controller.duration).clamp(0., 1.) as f32;
+                    p.rect_filled(
+                        Rect::from_min_size(prog_r.min, Vec2::new(prog_r.width() * frac, 4.)),
+                        2,
+                        pal.accent,
+                    );
+                }
+
+                // Title + timestamp footer
+                let title = valor_player::resolve_snapshot_title(
+                    controller.snapshot(),
+                    controller.ui_state().remote_title.as_deref(),
+                );
+                let title_g = crate::cnx_player::elide_middle(
+                    ui.ctx(),
+                    if title.trim().is_empty() { "Now Playing" } else { &title },
+                    fonts::inter_medium(12.5),
+                    rect.width() - 92.,
+                );
+                p.galley(
+                    Pos2::new(rect.left() + 10., prog_r.bottom() + 9.),
+                    title_g,
+                    pal.tokens.fg_a1,
+                );
+                p.text(
+                    Pos2::new(rect.right() - 10., prog_r.bottom() + 16.),
+                    Align2::RIGHT_CENTER,
+                    fmt_time(controller.current_time),
+                    fonts::inter_regular(11.5),
+                    pal.tokens.fg_a3,
+                );
+                if drag_resp.double_clicked() {
+                    state.inside_pip_open = false;
+                }
+            });
+        let _ = area_resp;
     }
 
     if let Some((text, ts)) = state.osd.clone() {

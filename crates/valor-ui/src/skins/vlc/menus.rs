@@ -713,7 +713,17 @@ pub(super) fn menu(
             if item(ui, "Mini player") {
                 c.ui_state_mut().mini_player = true;
             }
-            if item(ui, "Picture in picture") {
+            if item(
+                ui,
+                if s.inside_pip_open {
+                    "Close In-Player PiP"
+                } else {
+                    "In-Player PiP"
+                },
+            ) {
+                s.inside_pip_open = !s.inside_pip_open;
+            }
+            if item(ui, "Picture in picture (Standalone)") {
                 c.action_mut().toggle_pip = true;
             }
             if item(ui, "Fullscreen interface") {
