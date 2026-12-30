@@ -3113,16 +3113,13 @@ pub(super) fn quick_panel(
                                 )
                                 .clicked()
                                 {
-                                    if !tracks {
-                                        s.quick_advanced = Some(s.quick_panel_tab);
-                                        return;
-                                    }
                                     s.preferences_tab = Some(match s.quick_panel_tab {
                                         0 => 0,
                                         1 | 4 => 2,
                                         2 | 5 => 1,
                                         _ => 3,
                                     });
+                                    s.quick_advanced = None;
                                     s.quick_panel_open = false;
                                     s.dialog = Some(menus::Dialog::Preferences);
                                 }

@@ -601,6 +601,8 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
     state.last_playing = Some(controller.playing);
 
     // Top-right timestamp OSD during seeking / skipping (matches VLC redesign: "02:46 / 12:42")
+    let top_y = canvas.top() + if fullscreen { 18. } else { 14. };
+    let mut osd_y = top_y;
     let show_time_osd = state.is_dragging_seek
         || state
             .skipped
@@ -611,9 +613,29 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             .or_else(|| state.seek_hold.map(|(p, _)| p))
             .unwrap_or(controller.current_time)
             .clamp(0.0, controller.duration);
-        let text = format!("{} / {}", fmt_time(cur), fmt_time(controller.duration));
-        let top_y = canvas.top() + if fullscreen { 18. } else { 14. };
-        let anchor_pos = Pos2::new(canvas.right() - 22., top_y);
+        let skip_prefix = state
+            .skipped
+            .filter(|(_, t)| t.elapsed() < Duration::from_millis(1400) && !state.is_dragging_seek)
+            .map(|(delta, _)| {
+                if delta >= 0.0 {
+                    format!("+{:.0}s  ·  ", delta)
+                } else {
+                    format!("{:.0}s  ·  ", delta)
+                }
+            })
+            .unwrap_or_default();
+        let text = format!("{skip_prefix}{} / {}", fmt_time(cur), fmt_time(controller.duration));
+        let alpha = if state.is_dragging_seek {
+            1.0_f32
+        } else {
+            let age = state.skipped.map(|(_, t)| t.elapsed().as_secs_f32()).unwrap_or(0.0);
+            if controller.ui_state().prefers_reduced_motion {
+                1.0
+            } else {
+                ((1.4 - age) / 0.25).clamp(0.0, 1.0)
+            }
+        };
+        let anchor_pos = Pos2::new(canvas.right() - 22., osd_y);
         let font = fonts::inter_medium(26.);
         let p = ui.painter();
         p.text(
@@ -621,11 +643,51 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             Align2::RIGHT_TOP,
             &text,
             font.clone(),
-            Color32::from_black_alpha(185),
+            Color32::from_black_alpha((alpha * 185.0) as u8),
         );
-        p.text(anchor_pos, Align2::RIGHT_TOP, text, font, Color32::WHITE);
+        p.text(
+            anchor_pos,
+            Align2::RIGHT_TOP,
+            text,
+            font,
+            Color32::from_rgba_unmultiplied(255, 255, 255, (alpha * 255.0) as u8),
+        );
+        osd_y += 34.;
         if !state.is_dragging_seek {
-            ctx.request_repaint_after(Duration::from_millis(80));
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+    }
+
+    // Unified top-right text OSD for track changes, speed, volume, etc. (old dark pill OSD removed)
+    if let Some((text, ts)) = state.osd.clone() {
+        let age = ts.elapsed().as_secs_f32();
+        if age < 1.8 {
+            let opacity = if controller.ui_state().prefers_reduced_motion {
+                1.0
+            } else {
+                (age / 0.12).min((1.8 - age) / 0.28).clamp(0.0, 1.0)
+            };
+            let anchor_pos = Pos2::new(canvas.right() - 22., osd_y);
+            let font = fonts::inter_medium(22.);
+            let p = ui.painter();
+            p.text(
+                anchor_pos + Vec2::new(1.5, 1.5),
+                Align2::RIGHT_TOP,
+                &text,
+                font.clone(),
+                Color32::from_black_alpha((opacity * 185.0) as u8),
+            );
+            p.text(
+                anchor_pos,
+                Align2::RIGHT_TOP,
+                text,
+                font,
+                Color32::from_rgba_unmultiplied(255, 255, 255, (opacity * 255.0) as u8),
+            );
+            osd_y += 30.;
+            ctx.request_repaint_after(Duration::from_millis(40));
+        } else {
+            state.osd = None;
         }
     }
 
@@ -638,7 +700,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             } else {
                 (1.0 - (age / 0.72).powi(2)).clamp(0.0, 1.0)
             };
-            let center = Pos2::new(canvas.right() - 78., canvas.top() + 86.);
+            let center = Pos2::new(canvas.right() - 78., osd_y + 36.);
             let alpha = (opacity * 235.0) as u8;
             let shadow = Color32::from_black_alpha((opacity * 150.0) as u8);
             let col = Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
@@ -651,37 +713,53 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    // In-Player PiP floating mini card (matches PIPPlayer.qml inside the player window,
-    // separate from standalone OS PiP `toggle_pip`).
-    if state.inside_pip_open {
-        let card_size = Vec2::new(320., 180.);
+    // In-Player PiP floating mini card with smooth open/close scale+slide+fade & hover fade
+    // (matches PIPPlayer.qml inside the player window; separate from standalone OS PiP `toggle_pip`).
+    let ipip_dur = if controller.ui_state().prefers_reduced_motion { 0.0 } else { 0.22 };
+    let ipip_raw = ctx.animate_bool_with_time(Id::unique("vlc_ipip_anim"), state.inside_pip_open, ipip_dur);
+    if ipip_raw > 0.005 {
+        let ease = 1.0 - (1.0 - ipip_raw).powi(3);
+        let scale = 0.90 + 0.10 * ease;
+        let slide_y = (1.0 - ease) * 18.0;
+        let card_size = Vec2::new(320., 180.) * scale;
         let margin = 16.;
         let default_min = Pos2::new(
-            (canvas.right() - card_size.x - margin).max(canvas.left() + margin),
-            (bar_rect.top() - card_size.y - margin).max(canvas.top() + margin),
+            (canvas.right() - 320. - margin).max(canvas.left() + margin),
+            (bar_rect.top() - 180. - margin).max(canvas.top() + margin),
         );
-        let min_x = (default_min.x + state.inside_pip_offset.x)
-            .clamp(canvas.left() + 8., (canvas.right() - card_size.x - 8.).max(canvas.left() + 8.));
-        let min_y = (default_min.y + state.inside_pip_offset.y)
-            .clamp(canvas.top() + 8., (bar_rect.top() - card_size.y - 8.).max(canvas.top() + 8.));
-        let card_rect = Rect::from_min_size(Pos2::new(min_x, min_y), card_size);
+        // Gently clamp offset back inside window bounds when resizing.
+        let target_x = (default_min.x + state.inside_pip_offset.x)
+            .clamp(canvas.left() + 8., (canvas.right() - 320. - 8.).max(canvas.left() + 8.));
+        let target_y = (default_min.y + state.inside_pip_offset.y)
+            .clamp(canvas.top() + 8., (bar_rect.top() - 180. - 8.).max(canvas.top() + 8.));
+        state.inside_pip_offset += (Vec2::new(target_x - default_min.x, target_y - default_min.y)
+            - state.inside_pip_offset)
+            * 0.35;
+        let card_center = Pos2::new(target_x + 160., target_y + 90. + slide_y);
+        let card_rect = Rect::from_center_size(card_center, card_size);
 
-        let area_resp = egui::Area::new(Id::unique("vlc_inside_pip"))
+        egui::Area::new(Id::unique("vlc_inside_pip"))
             .order(Order::Foreground)
             .fade_in(false)
             .fixed_pos(card_rect.min)
             .show(&ctx, |ui| {
+                ui.multiply_opacity(ease);
                 let (rect, drag_resp) = ui.allocate_exact_size(card_size, Sense::click_and_drag());
                 if drag_resp.dragged() {
                     state.inside_pip_offset += drag_resp.drag_delta();
                 }
                 let hot = drag_resp.hovered() || ui.rect_contains_pointer(rect);
+                let hover_a = ctx.animate_bool_with_time(
+                    Id::unique("vlc_ipip_hover"),
+                    hot,
+                    if controller.ui_state().prefers_reduced_motion { 0.0 } else { 0.14 },
+                );
                 let p = ui.painter();
-                // Shadow + card frame
+                // Smooth shadow + card frame
                 p.rect_filled(
-                    rect.expand(2.),
-                    10,
-                    Color32::from_black_alpha(120),
+                    rect.expand(3.),
+                    11,
+                    Color32::from_black_alpha((120. * ease) as u8),
                 );
                 p.rect(
                     rect,
@@ -691,46 +769,59 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                     StrokeKind::Inside,
                 );
                 // Top preview area
-                let video_r = Rect::from_min_size(rect.min + Vec2::new(6., 6.), Vec2::new(rect.width() - 12., 122.));
+                let video_r = Rect::from_min_size(
+                    rect.min + Vec2::new(6., 6.),
+                    Vec2::new(rect.width() - 12., (rect.height() - 58.).max(60.)),
+                );
                 p.rect_filled(video_r, 6, Color32::from_rgb(12, 12, 14));
                 p.rect_stroke(video_r, 6, Stroke::new(1., pal.tokens.bg_b2), StrokeKind::Inside);
 
-                // Play/pause center button
-                let play_r = Rect::from_center_size(video_r.center(), Vec2::splat(42.));
+                // Subtle hover scrim
+                if hover_a > 0.01 {
+                    p.rect_filled(video_r, 6, Color32::from_black_alpha((hover_a * 115.) as u8));
+                }
+
+                // Play/pause center button (always subtly visible, brightens on hover)
+                let center_a = (0.65 + 0.35 * hover_a).clamp(0.0, 1.0);
+                let play_r = Rect::from_center_size(video_r.center(), Vec2::splat(42. * scale));
                 let play_resp = ui
                     .interact(play_r, Id::unique("ipip_play"), Sense::click())
                     .on_hover_cursor(CursorIcon::PointingHand);
                 p.circle_filled(
                     play_r.center(),
-                    20.,
+                    20. * scale,
                     if play_resp.hovered() {
                         pal.accent
                     } else {
-                        Color32::from_black_alpha(150)
+                        Color32::from_black_alpha((150. * center_a) as u8)
                     },
                 );
                 icons::draw_svg_icon(
                     p,
                     play_r.center(),
-                    20.,
-                    Color32::WHITE,
+                    20. * scale,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, (255. * center_a) as u8),
                     if controller.playing { "pause" } else { "play" },
                 );
                 if play_resp.clicked() {
                     controller.toggle();
                 }
 
-                // Prev / Next around center on hover
-                if hot {
+                // Prev / Next + Pop-out + Close fade smoothly on hover
+                if hover_a > 0.02 {
+                    let h_col = Color32::from_rgba_unmultiplied(255, 255, 255, (255. * hover_a) as u8);
                     for (dx, icon, is_next) in [(-56., "previous", false), (56., "next", true)] {
-                        let br = Rect::from_center_size(video_r.center() + Vec2::new(dx, 0.), Vec2::splat(30.));
+                        let br = Rect::from_center_size(
+                            video_r.center() + Vec2::new(dx * scale, 0.),
+                            Vec2::splat(30. * scale),
+                        );
                         let resp = ui
                             .interact(br, Id::unique(("ipip_nav", is_next)), Sense::click())
                             .on_hover_cursor(CursorIcon::PointingHand);
                         if resp.hovered() {
-                            p.circle_filled(br.center(), 14., Color32::from_black_alpha(160));
+                            p.circle_filled(br.center(), 14. * scale, Color32::from_black_alpha((160. * hover_a) as u8));
                         }
-                        icons::draw_svg_icon(p, br.center(), 16., Color32::WHITE, icon);
+                        icons::draw_svg_icon(p, br.center(), 16. * scale, h_col, icon);
                         if resp.clicked() {
                             if is_next {
                                 controller.next();
@@ -739,34 +830,35 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                             }
                         }
                     }
-                }
 
-                // Top-left: pop out to Standalone OS PiP; Top-right: close In-Player PiP
-                let pop_r = Rect::from_center_size(video_r.min + Vec2::new(18., 18.), Vec2::splat(26.));
-                let pop_resp = ui
-                    .interact(pop_r, Id::unique("ipip_popout"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Pop out to standalone PiP");
-                if pop_resp.hovered() {
-                    p.circle_filled(pop_r.center(), 12., Color32::from_black_alpha(170));
-                }
-                icons::draw_svg_icon(p, pop_r.center(), 14., Color32::WHITE, "pip");
-                if pop_resp.clicked() {
-                    state.inside_pip_open = false;
-                    controller.action_mut().toggle_pip = true;
-                }
+                    // Top-left: pop out to Standalone OS PiP
+                    let pop_r = Rect::from_center_size(video_r.min + Vec2::new(18., 18.), Vec2::splat(26.));
+                    let pop_resp = ui
+                        .interact(pop_r, Id::unique("ipip_popout"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Pop out to standalone PiP");
+                    if pop_resp.hovered() {
+                        p.circle_filled(pop_r.center(), 12., Color32::from_black_alpha((170. * hover_a) as u8));
+                    }
+                    icons::draw_svg_icon(p, pop_r.center(), 14., h_col, "pip");
+                    if pop_resp.clicked() {
+                        state.inside_pip_open = false;
+                        controller.action_mut().toggle_pip = true;
+                    }
 
-                let close_r = Rect::from_center_size(video_r.right_top() + Vec2::new(-18., 18.), Vec2::splat(26.));
-                let close_resp = ui
-                    .interact(close_r, Id::unique("ipip_close"), Sense::click())
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text("Close in-player PiP");
-                if close_resp.hovered() {
-                    p.circle_filled(close_r.center(), 12., Color32::from_black_alpha(170));
-                }
-                icons::draw_svg_icon(p, close_r.center(), 13., Color32::WHITE, "close");
-                if close_resp.clicked() {
-                    state.inside_pip_open = false;
+                    // Top-right: close In-Player PiP
+                    let close_r = Rect::from_center_size(video_r.right_top() + Vec2::new(-18., 18.), Vec2::splat(26.));
+                    let close_resp = ui
+                        .interact(close_r, Id::unique("ipip_close"), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text("Close in-player PiP");
+                    if close_resp.hovered() {
+                        p.circle_filled(close_r.center(), 12., Color32::from_black_alpha((170. * hover_a) as u8));
+                    }
+                    icons::draw_svg_icon(p, close_r.center(), 13., h_col, "close");
+                    if close_resp.clicked() {
+                        state.inside_pip_open = false;
+                    }
                 }
 
                 // Mini orange progress bar
@@ -811,50 +903,6 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
                     state.inside_pip_open = false;
                 }
             });
-        let _ = area_resp;
-    }
-
-    if let Some((text, ts)) = state.osd.clone() {
-        let age = ts.elapsed().as_secs_f32();
-        if age < 2.2 {
-            let opacity = if controller.ui_state().prefers_reduced_motion {
-                1.
-            } else {
-                (age / 0.14).min((2.2 - age) / 0.22).clamp(0., 1.)
-            };
-            let top_offset = if fullscreen { 56. } else { 52. };
-            egui::Area::new(Id::unique("vlc_osd"))
-                .order(Order::Tooltip)
-                .fade_in(false)
-                .interactable(false)
-                .anchor(
-                    Align2::CENTER_TOP,
-                    Vec2::new(0., top_offset - 4. * (1. - opacity)),
-                )
-                .show(&ctx, |ui| {
-                    ui.multiply_opacity(opacity);
-                    egui::Frame::new()
-                        .fill(pal.tokens.bg_a3)
-                        .stroke(Stroke::new(1., pal.tokens.divider_bright))
-                        .inner_margin(egui::Margin::symmetric(14, 8))
-                        .corner_radius(18)
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 8.;
-                                let (dot, _) = ui.allocate_exact_size(Vec2::splat(6.), Sense::hover());
-                                ui.painter().circle_filled(dot.center(), 3., pal.accent);
-                                ui.label(
-                                    egui::RichText::new(text)
-                                        .font(fonts::inter_medium(13.5))
-                                        .color(pal.tokens.fg_1),
-                                );
-                            });
-                        });
-                });
-            ctx.request_repaint_after(Duration::from_millis(60));
-        } else {
-            state.osd = None;
-        }
     }
 
     if (controller.buffering || seeking) && controller.error().is_none() {
