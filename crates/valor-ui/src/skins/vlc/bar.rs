@@ -1230,6 +1230,103 @@ pub(super) fn controls(
                 let mut vlc_tk = VlcTokens::for_viewport(r, pal.accent);
                 vlc_tk.seek_h = if wide { 28. } else { 20. };
                 let _ = slider_bar::show(ui, track_r, c, s, &pal, &vlc_tk);
+
+                // Network info / download icon beside the timeline for remote streams
+                let net_url = c
+                    .snapshot()
+                    .path
+                    .as_deref()
+                    .filter(|p| valor_player::is_network_source(p))
+                    .map(|p| p.to_string_lossy().into_owned());
+                if let Some(url) = net_url {
+                    let net_btn_r = Rect::from_center_size(
+                        pos2(t_right.right() + 18., row_y),
+                        vec2(26., 26.),
+                    );
+                    if net_btn_r.right() <= slot_rect.right() + 2. {
+                        let net_resp = ui
+                            .interact(net_btn_r, Id::unique("vlc_net_info_btn"), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Network & download info");
+                        let net_open = egui::Popup::is_id_open(ui.ctx(), net_resp.id);
+                        if net_resp.hovered() || net_open {
+                            ui.painter().rect_filled(net_btn_r, 5, pal.hover);
+                        }
+                        icons::draw_svg_icon(
+                            ui.painter(),
+                            net_btn_r.center(),
+                            16.,
+                            if net_open { pal.accent } else { tk.fg_a2 },
+                            "download",
+                        );
+                        egui::Popup::menu(&net_resp)
+                            .frame(menu_frame(&pal))
+                            .show(|ui| {
+                                menu_style(ui);
+                                ui.set_width(300.);
+                                let snap = c.snapshot();
+                                let fmt_bytes = |b: u64| {
+                                    if b >= 1_073_741_824 {
+                                        format!("{:.2} GB", b as f64 / 1_073_741_824.0)
+                                    } else if b >= 1_048_576 {
+                                        format!("{:.1} MB", b as f64 / 1_048_576.0)
+                                    } else if b >= 1024 {
+                                        format!("{:.0} KB", b as f64 / 1024.0)
+                                    } else {
+                                        format!("{b} B")
+                                    }
+                                };
+                                ui.label(
+                                    egui::RichText::new("Network & Cache")
+                                        .font(fonts::inter_medium(13.5))
+                                        .color(tk.fg_1),
+                                );
+                                ui.add_space(4.);
+                                let short_url = crate::cnx_player::elide_middle(
+                                    ui.ctx(),
+                                    &url,
+                                    fonts::inter_regular(12.),
+                                    280.,
+                                );
+                                let (url_r, _) = ui.allocate_exact_size(vec2(280., short_url.size().y), Sense::hover());
+                                ui.painter().galley(url_r.min, short_url, tk.fg_a3);
+                                ui.add_space(6.);
+                                if snap.file_size_bytes > 0 {
+                                    ui.label(format!("Size: {}", fmt_bytes(snap.file_size_bytes)));
+                                }
+                                if let Some(rs) = snap.range_stats {
+                                    ui.label(format!("Ready cache: {}", fmt_bytes(rs.ready_bytes)));
+                                    ui.label(format!("Peak connections: {}", rs.peak_connections));
+                                    if rs.retries > 0 {
+                                        ui.label(format!("Retries: {}", rs.retries));
+                                    }
+                                    if rs.cooldown_secs > 0 {
+                                        ui.label(format!("Cooldown: {}s", rs.cooldown_secs));
+                                    }
+                                }
+                                if let Some(tr) = snap.transfer {
+                                    ui.label(format!(
+                                        "Speed: {}/s",
+                                        fmt_bytes(tr.bytes_per_second)
+                                    ));
+                                }
+                                if let Some((active_c, max_c)) = snap.zip_connections {
+                                    ui.label(format!("Connections: {active_c}/{max_c}"));
+                                }
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    if ui.button("Copy URL").clicked() {
+                                        ui.ctx().copy_text(url.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("Open / Download").clicked() {
+                                        let _ = ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+                                        ui.close();
+                                    }
+                                });
+                            });
+                    }
+                }
                 // Duration / Remaining TimeBox
                 let r_resp = ui
                     .interact(t_right, Id::unique("vlc_dur_toggle"), Sense::click())
@@ -1621,7 +1718,7 @@ fn render_unified_control(
         "mute" if c.muted || c.volume <= 0.5 => "volume-muted".into(),
         "mute" if c.volume < 55. => "volume-low".into(),
         "mute" => "volume-high".into(),
-        "fullscreen" if c.fullscreen => "fullscreen-exit".into(),
+        "fullscreen" if c.fullscreen => "fullscreen-active".into(),
         "audio" if active => "audio-active".into(),
         "subtitles" if active => "subtitles-active".into(),
         "playback_settings" if active => "playback-settings-active".into(),

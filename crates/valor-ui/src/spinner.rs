@@ -69,10 +69,11 @@ pub fn buffering_loader(ui: &Ui, viewport: egui::Rect, color: Color32, reduced: 
 }
 
 pub fn playback_spinner(ui: &Ui, center: Pos2, radius: f32, color: Color32, reduced: bool) {
-    let time = if reduced { 0. } else {
-        ui.ctx().request_repaint();
-        ui.input(|i| i.time)
-    };
+    ui.ctx().request_repaint();
+    let raw = ui.input(|i| i.time);
+    // Keep buffering/loading visibly alive across all themes even when Reduce motion is on;
+    // calm slow spin instead of a frozen static frame.
+    let time = if reduced { raw * 0.18 } else { raw };
     draw_arc(ui, center, radius, color, time);
 }
 

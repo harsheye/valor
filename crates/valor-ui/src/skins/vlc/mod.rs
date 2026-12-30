@@ -611,18 +611,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             .or_else(|| state.seek_hold.map(|(p, _)| p))
             .unwrap_or(controller.current_time)
             .clamp(0.0, controller.duration);
-        let skip_prefix = state
-            .skipped
-            .filter(|(_, t)| t.elapsed() < Duration::from_millis(1400) && !state.is_dragging_seek)
-            .map(|(delta, _)| {
-                if delta >= 0.0 {
-                    format!("+{:.0}s  ·  ", delta)
-                } else {
-                    format!("{:.0}s  ·  ", delta)
-                }
-            })
-            .unwrap_or_default();
-        let text = format!("{skip_prefix}{} / {}", fmt_time(cur), fmt_time(controller.duration));
+        let text = format!("{} / {}", fmt_time(cur), fmt_time(controller.duration));
         let alpha = if state.is_dragging_seek {
             1.0_f32
         } else {
@@ -711,7 +700,17 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
     }
 
-    if (controller.buffering || seeking) && controller.error().is_none() {
+    // Suppress buffering spinner for short skips landing inside cached RAM/disk ranges.
+    let cached_skip = state
+        .skipped
+        .is_some_and(|(_, t)| t.elapsed() < Duration::from_millis(1200))
+        && state.seek_hold.is_some_and(|(target, _)| {
+            let snap = controller.snapshot();
+            snap.playable_landing(target)
+                || snap.ram_ranges.iter().any(|&(a, b)| a <= target && b >= target)
+                || snap.disk_ranges.iter().any(|&(a, b)| a <= target && b >= target)
+        });
+    if (controller.buffering || seeking) && !cached_skip && controller.error().is_none() {
         crate::spinner::buffering_loader(
             ui,
             win_rect,
@@ -784,11 +783,6 @@ fn trigger_skip(controller: &mut PlayerController<'_>, state: &mut VlcState, del
         + target
         - base;
     state.skipped = Some((total, Instant::now()));
-    state.osd_push(format!(
-        "{} {:.0} s",
-        if delta > 0. { "Forward" } else { "Back" },
-        total.abs()
-    ));
 }
 
 fn cycle_subtitles(controller: &mut PlayerController<'_>) {

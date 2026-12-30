@@ -932,10 +932,15 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 "Search settings…",
             );
 
-            let total_h = (ctx.content_rect().height() - 168.).clamp(320., 740.);
+            let total_h = (ctx.content_rect().height() - 168.).clamp(420., 620.);
             let body_h = total_h;
             let mut changed_global = false;
-            ui.horizontal_top(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(width, body_h),
+                egui::Layout::left_to_right(egui::Align::Min),
+                |ui| {
+                ui.set_min_height(body_h);
+                ui.set_max_height(body_h);
                 ui.spacing_mut().item_spacing.x = 0.;
                 // Left category rail (Global + Player settings clearly separated)
                 ui.allocate_ui_with_layout(
