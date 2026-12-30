@@ -562,7 +562,8 @@ pub(super) fn context(
         s.toggle_chrome(c);
     }
     icon_submenu(ui, "Playback", VlcIcon::Playback, pal.icon_default, |ui| {
-        menus::menu(ui, "Playback", c, s, opened);
+        // Omit Pause/Stop/Prev/Next/Record already shown directly in this context menu.
+        menus::menu_playback_compact(ui, c, s);
     });
     icon_submenu(ui, "Video", VlcIcon::Video, pal.icon_default, |ui| {
         menus::menu(ui, "Video", c, s, opened);
@@ -696,9 +697,6 @@ pub(super) fn context(
         ) {
             menus::repeat(c);
         }
-    });
-    icon_submenu(ui, "Open Media", VlcIcon::File, pal.icon_default, |ui| {
-        menus::menu(ui, "Media", c, s, opened);
     });
     icon_submenu(ui,"Profile",VlcIcon::Profile,pal.icon_default,|ui| menus::profiles(ui,c,s));
 

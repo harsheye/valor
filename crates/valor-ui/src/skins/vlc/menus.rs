@@ -196,34 +196,44 @@ pub(super) fn app_menu(
     opened: &mut bool,
 ) {
     let pal = palette(ui);
-    ui.set_width(290.);
-    for (name, icon, hint, action) in [
-        ("Open File(s)", VlcIcon::File, "Ctrl + O", ShellAction::OpenFilePicker),
-        ("Open Folder", VlcIcon::Folder, "Ctrl + F", ShellAction::OpenFolderPicker),
-    ] {
-        if bar::icon_menu_item(ui, name, icon, pal.icon_default, hint) {
-            c.action_mut().vlc_action = Some(action);
-        }
+    ui.set_width(276.);
+    if bar::icon_menu_item(ui, "Open File(s)", VlcIcon::File, pal.icon_default, "Ctrl + O") {
+        c.action_mut().vlc_action = Some(ShellAction::OpenFilePicker);
     }
-    if bar::icon_menu_item(ui, "Open Location from Clipboard", VlcIcon::Network, pal.icon_default, "Ctrl + V") {
-        c.action_mut().vlc_action = Some(ShellAction::OpenLocationFromClipboard);
+    if bar::icon_menu_item(ui, "Open Folder", VlcIcon::Folder, pal.icon_default, "Ctrl + F") {
+        c.action_mut().vlc_action = Some(ShellAction::OpenFolderPicker);
     }
     if bar::icon_menu_item(ui, "Open Network Stream", VlcIcon::Network, pal.icon_default, "Ctrl + N") {
         s.url.clear();
         s.network_playlist_name.clear();
         s.dialog = Some(Dialog::Network);
     }
-    for (name, icon, hint, action) in [
-        ("Open Disc", VlcIcon::Disc, "Ctrl + D", ShellAction::OpenDiscDialog),
-        ("Open Capture Device", VlcIcon::CaptureDevice, "Ctrl + C", ShellAction::OpenCaptureDeviceDialog),
-        ("Convert", VlcIcon::Swap, "Ctrl + R", ShellAction::ConvertSaveDialog),
-    ] {
-        if bar::icon_menu_item(ui, name, icon, pal.icon_default, hint) {
-            c.action_mut().vlc_action = Some(action);
-        }
+    if bar::icon_menu_item(ui, "Open Location from Clipboard", VlcIcon::Network, pal.icon_default, "Ctrl + V") {
+        c.action_mut().vlc_action = Some(ShellAction::OpenLocationFromClipboard);
     }
     ui.menu_button("Open Recent", |ui| {
         recent_submenu(ui, c, &pal);
+    });
+    ui.menu_button("More Open Options", |ui| {
+        bar::menu_style(ui);
+        ui.set_min_width(220.);
+        for (name, icon, hint, action) in [
+            ("Open Disc", VlcIcon::Disc, "Ctrl + D", ShellAction::OpenDiscDialog),
+            ("Open Capture Device", VlcIcon::CaptureDevice, "Ctrl + C", ShellAction::OpenCaptureDeviceDialog),
+            ("Convert / Save…", VlcIcon::Swap, "Ctrl + R", ShellAction::ConvertSaveDialog),
+            ("Stream…", VlcIcon::Network, "", ShellAction::StreamDialog),
+            ("Save Playlist…", VlcIcon::Save, "", ShellAction::SavePlaylistToFile),
+        ] {
+            if bar::icon_menu_item(ui, name, icon, pal.icon_default, hint) {
+                c.action_mut().vlc_action = Some(action);
+            }
+        }
+        if item(ui, "Return to Library") {
+            c.exit();
+        }
+        if item(ui, "Quit Valor") {
+            c.action_mut().vlc_action = Some(ShellAction::QuitApplication);
+        }
     });
     ui.separator();
     let active_prof = if s.profile_name.is_empty() {
@@ -233,9 +243,10 @@ pub(super) fn app_menu(
     };
     ui.menu_button(format!("Profile ({active_prof})"), |ui| {
         bar::menu_style(ui);
-        profiles(ui,c,s);
+        profiles(ui, c, s);
     });
-    for name in HEADERS {
+    // Omit duplicate "Media" submenu; unique actions live in "More Open Options".
+    for name in ["Playback", "Audio", "Video", "Subtitle", "Tools", "View", "Help"] {
         ui.menu_button(name, |ui| {
             bar::menu_style(ui);
             menu(ui, name, c, s, opened);
@@ -243,7 +254,7 @@ pub(super) fn app_menu(
     }
     ui.separator();
     if bar::icon_menu_item(ui, "Keyboard Shortcuts", VlcIcon::Hotkeys, pal.icon_default, "") {
-        s.shortcut_editor=None;
+        s.shortcut_editor = None;
         s.dialog = Some(Dialog::Help);
     }
     if bar::icon_menu_item(ui, "Customize Player", VlcIcon::Paint, pal.icon_default, "") {
@@ -253,7 +264,7 @@ pub(super) fn app_menu(
     if bar::icon_menu_item(ui, "Settings", VlcIcon::Settings, pal.icon_default, "Ctrl + P") {
         s.dialog = Some(Dialog::Preferences);
     }
-    if bar::icon_menu_item(ui, "About VLC", VlcIcon::Info, pal.icon_default, "Shift + F1") {
+    if bar::icon_menu_item(ui, "About Valor", VlcIcon::Info, pal.icon_default, "Shift + F1") {
         s.dialog = Some(Dialog::About);
     }
 }
@@ -273,6 +284,70 @@ pub(super) fn profiles(ui: &mut Ui, c: &mut PlayerController<'_>, s: &mut VlcSta
             c.ui_state_mut().panel=None;
             s.osd_push(format!("Profile · {name}"));
         }
+    }
+}
+
+pub(super) fn menu_playback_compact(
+    ui: &mut Ui,
+    c: &mut PlayerController<'_>,
+    s: &mut VlcState,
+) {
+    ui.set_min_width(196.);
+    ui.spacing_mut().interact_size.y = 32.;
+    let token = c.snapshot().token;
+    ui.menu_button("Chapter", |ui| {
+        ui.set_min_width(240.);
+        if c.snapshot().chapters.is_empty() {
+            ui.weak("No chapters");
+        }
+        for ch in c.snapshot().chapters.clone() {
+            if item(ui, &format!("{}   {}", fmt_time(ch.start_secs), ch.title)) {
+                c.seek(ch.start_secs);
+            }
+        }
+    });
+    if item(ui, "Bookmarks…") {
+        s.dialog = Some(Dialog::Bookmarks);
+    }
+    if item(ui, "Renderer…") {
+        c.action_mut().open_cast_picker = true;
+    }
+    ui.menu_button("Speed", |ui| {
+        ui.set_min_width(130.);
+        for rate in [0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 3., 4.] {
+            if ui
+                .selectable_label(c.speed == rate, format!("{rate}×"))
+                .clicked()
+            {
+                c.set_speed(rate);
+                ui.close();
+            }
+        }
+    });
+    ui.add_enabled_ui(c.can_seek(), |ui| {
+        if item(ui, "Go to time…") {
+            s.destination = c.current_time;
+            s.dialog = Some(Dialog::Time);
+        }
+        if item(ui, "Previous frame") {
+            c.raw_command(Cmd::FrameBack { token });
+        }
+        if item(ui, "Next frame") {
+            c.raw_command(Cmd::FrameStep { token });
+        }
+    });
+    if item(ui, &format!("Repeat · {:?}", c.snapshot().repeat)) {
+        repeat(c);
+    }
+    if item(
+        ui,
+        if c.snapshot().shuffle {
+            "Disable shuffle"
+        } else {
+            "Shuffle"
+        },
+    ) {
+        shuffle(c);
     }
 }
 
@@ -337,11 +412,13 @@ pub(super) fn menu(
                 }
             });
             ui.menu_button("Chapter", |ui| {
+                ui.set_min_width(240.);
                 if c.snapshot().chapters.is_empty() {
                     ui.weak("No chapters");
                 }
                 for ch in c.snapshot().chapters.clone() {
-                    if item(ui, &format!("{}   {}", fmt_time(ch.start_secs), ch.title)) {
+                    let lbl = format!("{}   {}", fmt_time(ch.start_secs), ch.title);
+                    if item(ui, &lbl) {
                         c.seek(ch.start_secs);
                     }
                 }
@@ -386,6 +463,7 @@ pub(super) fn menu(
                 c.action_mut().open_cast_picker = true;
             }
             ui.menu_button("Speed", |ui| {
+                ui.set_min_width(130.);
                 for rate in [0.25, 0.5, 0.75, 1., 1.25, 1.5, 1.75, 2., 3., 4.] {
                     if ui
                         .selectable_label(c.speed == rate, format!("{rate}×"))
@@ -558,6 +636,7 @@ pub(super) fn menu(
             });
             for kind in ["Aspect ratio", "Crop"] {
                 ui.menu_button(kind, |ui| {
+                    ui.set_min_width(120.);
                     for ratio in ["auto", "16:9", "4:3", "21:9", "1:1"] {
                         if item(ui, ratio) {
                             if kind == "Crop" {
@@ -575,6 +654,7 @@ pub(super) fn menu(
                 });
             }
             ui.menu_button("Rotate", |ui| {
+                ui.set_min_width(120.);
                 for angle in [0,90,180,270] {
                     if item(ui,&format!("{angle}°")) {
                         c.ui_state_mut().view_rotate=angle;
