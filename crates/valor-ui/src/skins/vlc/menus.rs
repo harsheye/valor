@@ -710,18 +710,8 @@ pub(super) fn menu(
             if item(ui, "Always on top") {
                 c.action_mut().vlc_toggle_top = true;
             }
-            if item(ui, "Mini player") {
+            if item(ui, "In-Player PiP") {
                 c.ui_state_mut().mini_player = true;
-            }
-            if item(
-                ui,
-                if s.inside_pip_open {
-                    "Close In-Player PiP"
-                } else {
-                    "In-Player PiP"
-                },
-            ) {
-                s.inside_pip_open = !s.inside_pip_open;
             }
             if item(ui, "Picture in picture (Standalone)") {
                 c.action_mut().toggle_pip = true;

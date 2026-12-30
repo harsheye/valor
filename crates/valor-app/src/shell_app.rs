@@ -4430,12 +4430,13 @@ impl eframe::App for ValorShellApp {
             }
         }
         let cinema_video = self.state.settings.skin_id.eq_ignore_ascii_case("netflix");
+        let corner_video = cinema_video || self.state.settings.skin_id.eq_ignore_ascii_case("vlc");
         let available = !self.is_pip && snapshot.state != PlaybackState::Idle;
         let reduced = self.state.settings.prefers_reduced_motion;
         let stream_reduced = stream_ui::reduced_motion(&self.state);
         let mini_requested = available && self.player_ui.mini_player;
         let mini_t = player_transition(&ctx, "video_corner", mini_requested,
-            reduced || !available || !cinema_video);
+            reduced || !available || !corner_video);
         let trim = player_transition(&ctx, "cinema_trim",
             self.player_ui.cinema_zoom != CinemaZoom::Off, reduced);
         let fill = player_transition(&ctx, "cinema_fill",

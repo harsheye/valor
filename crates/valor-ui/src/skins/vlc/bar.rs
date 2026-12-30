@@ -1570,7 +1570,7 @@ fn render_unified_control(
         "record" => c.ui_state().vlc_recording,
         "right_sidebar" => s.playlist_open,
         "sidebar" => s.sidebar_open,
-        "pip_inside" => s.inside_pip_open,
+        "pip_inside" => c.ui_state().mini_player,
         "hdr" => c.ui_state().hdr_tm_enabled,
         "video" => s.quick_panel_open && s.quick_panel_tab == 4,
         "audio" => s.quick_panel_open && s.quick_panel_tab == 5,
@@ -1690,7 +1690,9 @@ fn render_unified_control(
             "record" => c.action_mut().vlc_record = true,
             "snapshot" => c.action_mut().vlc_snapshot = true,
             "pip" => c.action_mut().toggle_pip = true,
-            "pip_inside" => s.inside_pip_open = !s.inside_pip_open,
+            "pip_inside" => {
+                c.ui_state_mut().mini_player = true;
+            }
             "hdr" => {
                 let next = !c.ui_state().hdr_tm_enabled;
                 c.ui_state_mut().hdr_tm_enabled = next;
