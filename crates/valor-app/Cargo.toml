@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+percent-encoding = "2"
 raw-window-handle = "0.6"
 discord-rich-presence = "1.2"
 strsim = "0.11"
