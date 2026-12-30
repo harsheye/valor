@@ -260,12 +260,12 @@ pub(super) fn show(
     let bg_col = pal.tokens.bg_b2;
     p.rect_filled(track, 6, bg_col);
 
-    // 2. Real cached byte ranges
+    // 2. Subtle cached byte ranges (reference SliderBar.qml keeps the track clean)
     crate::cnx_player::paint_cache_ranges(
         ui,
         track.shrink(INSET),
         c.snapshot(),
-        0.22,
+        0.06,
         egui::CornerRadius::same(4),
     );
 
@@ -386,13 +386,16 @@ pub(super) fn show(
         }
     }
 
-    // 7. Bookmark tick marks
+    // 7. Bookmark tick marks (kept strictly inside track bounds)
     if has_dur {
         for bm in &c.ui_state().bookmarks {
             let bx = track.left() + track.width() * (bm.start_secs / max_pos).clamp(0.0, 1.0) as f32;
             p.line_segment(
-                [pos2(bx, track.top() - 2.0), pos2(bx, track.bottom() + 2.0)],
-                Stroke::new(2.0, pal.accent.gamma_multiply(0.7)),
+                [
+                    pos2(bx, track.top() + INSET),
+                    pos2(bx, track.bottom() - INSET),
+                ],
+                Stroke::new(2.0, pal.accent.gamma_multiply(0.8)),
             );
         }
     }

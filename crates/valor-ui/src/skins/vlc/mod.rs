@@ -251,9 +251,10 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             0.18
         },
     );
-    tk.bar_h = 44. + expanded * if state.advanced { 46. } else { 12. };
+    let inline_seek = !state.compact && state.active_controls().iter().any(|id| id == "seek");
+    tk.bar_h = 44. + expanded * if state.advanced && !inline_seek { 46. } else { 12. };
     if win_rect.width() >= 900. && !state.compact {
-        tk.bar_h = if state.advanced { 108. } else { 54. };
+        tk.bar_h = if state.advanced && !inline_seek { 108. } else { 54. };
     }
     controller.fullscreen = crate::player_ui::fullscreen_layout(&ctx, controller.fullscreen);
     let fullscreen = controller.fullscreen;
@@ -548,8 +549,16 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
             );
         }
 
-        let seek_rect = bar::seek_rect_for(bar_rect, &state);
-        let cur_pos = slider_bar::show(ui, seek_rect, controller, &mut state, &pal, &tk);
+        let cur_pos = if inline_seek && !state.compact {
+            state
+                .seek_preview
+                .or_else(|| state.seek_hold.map(|(p, _)| p))
+                .unwrap_or(controller.current_time)
+                .clamp(0.0, controller.duration.max(controller.current_time.max(1.0)))
+        } else {
+            let seek_rect = bar::seek_rect_for(bar_rect, &state);
+            slider_bar::show(ui, seek_rect, controller, &mut state, &pal, &tk)
+        };
 
         bar::controls(ui, bar_rect, controller, &mut state, cur_pos, &mut opened);
     }

@@ -47,6 +47,7 @@ pub(super) const ALL_CUSTOM_CONTROLS: &[(&str, &str, &str, f32)] = &[
     ("sidebar", "Left Sidebar", "sidebar", 24.),
     ("volume", "Volume Slider", "volume-high", 24.),
     ("video", "Video Tracks", "video", 24.),
+    ("seek", "Seek Bar", "progress", 24.),
 ];
 
 pub(super) fn default_custom_controls() -> Vec<String> {
@@ -54,10 +55,7 @@ pub(super) fn default_custom_controls() -> Vec<String> {
         "prev",
         "play",
         "next",
-        "back10",
-        "fwd10",
-        "pip",
-        "spacer",
+        "seek",
         "mute",
         "volume",
         "audio",
@@ -1054,92 +1052,92 @@ pub(super) fn controls(
     }
 
     // Unified draggable bottom bar (ControlBar.qml + PlayerControlLayout.qml):
-    // When `advanced` is active, render the full-width bottom row strictly from
+    // When `advanced` is active, render the bottom bar strictly from
     // `s.active_controls()`, with no hardcoded duplicate buttons.
+    // If `"seek"` is in the list (default), it renders inline as a single 54px row
+    // matching PositionWidget.qml; otherwise it uses the 2-row 108px layout.
     if advanced {
-        let seek_r = seek_rect_for(r, s);
-        let time_y = seek_r.center().y;
+        let items = s.active_controls();
+        let inline_seek = items.iter().any(|id| id == "seek");
+        let tk = pal.tokens;
         let time_long = |secs: f64| {
             let n = secs.max(0.) as u64;
             format!("{:02}:{:02}:{:02}", n / 3600, n / 60 % 60, n % 60)
         };
-        let p = ui.painter();
-        let (elapsed_str, dur_str) = if wide {
-            (
-                time_long(position),
-                if c.duration <= 0. {
-                    "LIVE".into()
-                } else if s.show_remaining {
-                    format!("−{}", time_long(c.duration - position))
-                } else {
-                    time_long(c.duration)
-                },
-            )
+        let elapsed_str = if wide { time_long(position) } else { fmt_time(position) };
+        let dur_str = if c.duration <= 0. {
+            "LIVE".into()
+        } else if s.show_remaining {
+            if wide {
+                format!("−{}", time_long(c.duration - position))
+            } else {
+                format!("−{}", fmt_time((c.duration - position).max(0.)))
+            }
+        } else if wide {
+            time_long(c.duration)
         } else {
-            (
-                fmt_time(position),
-                if c.duration <= 0. {
-                    "LIVE".into()
-                } else if s.show_remaining {
-                    format!("−{}", fmt_time((c.duration - position).max(0.)))
-                } else {
-                    fmt_time(c.duration)
-                },
-            )
+            fmt_time(c.duration)
         };
-        let end_pos = if wide {
-            seek_r.right_center() + vec2(46., 0.)
-        } else {
-            pos2(right - 16., time_y)
-        };
-        let end_hit = if wide {
-            Rect::from_center_size(end_pos, vec2(76., 28.))
-        } else {
-            Rect::from_center_size(end_pos + vec2(-28., 0.), vec2(58., 20.))
-        };
-        if ui
-            .interact(end_hit, Id::unique("vlc_dur_toggle"), Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text("Toggle remaining / total time")
-            .clicked()
-        {
-            s.show_remaining = !s.show_remaining;
-        }
-        let time_font = if wide {
-            fonts::inter_regular(15.)
-        } else {
-            FontId::proportional(12.)
-        };
-        let time_col = if wide {
-            pal.tokens.fg_a2
-        } else {
-            pal.text_secondary
-        };
-        if wide {
-            p.text(
-                seek_r.left_center() - vec2(46., 0.),
-                Align2::CENTER_CENTER,
-                elapsed_str,
-                time_font.clone(),
-                time_col,
-            );
-            p.text(end_pos, Align2::CENTER_CENTER, dur_str, time_font, time_col);
-        } else {
-            p.text(
-                pos2(left + 16., time_y),
-                Align2::LEFT_CENTER,
-                elapsed_str,
-                time_font.clone(),
-                time_col,
-            );
-            p.text(end_pos, Align2::RIGHT_CENTER, dur_str, time_font, time_col);
+
+        if !inline_seek {
+            let seek_r = seek_rect_for(r, s);
+            let time_y = seek_r.center().y;
+            let p = ui.painter();
+            let end_pos = if wide {
+                seek_r.right_center() + vec2(46., 0.)
+            } else {
+                pos2(right - 16., time_y)
+            };
+            let end_hit = if wide {
+                Rect::from_center_size(end_pos, vec2(76., 28.))
+            } else {
+                Rect::from_center_size(end_pos + vec2(-28., 0.), vec2(58., 20.))
+            };
+            if ui
+                .interact(end_hit, Id::unique("vlc_dur_toggle"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Toggle remaining / total time")
+                .clicked()
+            {
+                s.show_remaining = !s.show_remaining;
+            }
+            let time_font = if wide {
+                fonts::inter_regular(15.)
+            } else {
+                FontId::proportional(12.)
+            };
+            let time_col = if wide {
+                tk.fg_a2
+            } else {
+                pal.text_secondary
+            };
+            if wide {
+                p.text(
+                    seek_r.left_center() - vec2(46., 0.),
+                    Align2::CENTER_CENTER,
+                    elapsed_str.clone(),
+                    time_font.clone(),
+                    time_col,
+                );
+                p.text(end_pos, Align2::CENTER_CENTER, dur_str.clone(), time_font, time_col);
+            } else {
+                p.text(
+                    pos2(left + 16., time_y),
+                    Align2::LEFT_CENTER,
+                    elapsed_str.clone(),
+                    time_font.clone(),
+                    time_col,
+                );
+                p.text(end_pos, Align2::RIGHT_CENTER, dur_str.clone(), time_font, time_col);
+            }
         }
 
         // Right-clicking empty area of the bottom bar offers "Customize Player…"
-        let row_pad_x = if wide { 20. } else { 12. };
+        let row_y = if inline_seek { r.center().y } else { y };
+        let row_pad_x = if wide { 16. } else { 12. };
         let row_rect = Rect::from_min_max(
-            pos2(left + row_pad_x, y - 18.),
-            pos2(right - row_pad_x, y + 18.),
+            pos2(left + row_pad_x, row_y - 18.),
+            pos2(right - row_pad_x, row_y + 18.),
         );
         let bg_resp = ui.interact(row_rect, Id::unique("vlc_unified_bar_bg"), Sense::click());
         bg_resp.context_menu(|ui| {
@@ -1150,13 +1148,15 @@ pub(super) fn controls(
             }
         });
 
-        let items = s.active_controls();
         let item_gap = if wide { 6. } else { 4. };
-        let spacer_count = items.iter().filter(|id| id.as_str() == "spacer").count();
+        let flex_count = items
+            .iter()
+            .filter(|id| matches!(id.as_str(), "spacer" | "seek"))
+            .count();
         let fixed_w: f32 = items
             .iter()
             .map(|id| match id.as_str() {
-                "spacer" => 0.,
+                "spacer" | "seek" => 0.,
                 "divider" => 12.,
                 "play" => if wide { 54. } else { 38. },
                 "volume" => if wide { 96. } else { 68. },
@@ -1171,8 +1171,8 @@ pub(super) fn controls(
             0.
         };
         let free_w = (row_rect.width() - fixed_w - gaps_w).max(0.);
-        let spacer_w = if spacer_count > 0 {
-            free_w / spacer_count as f32
+        let flex_w = if flex_count > 0 {
+            free_w / flex_count as f32
         } else {
             0.
         };
@@ -1180,7 +1180,7 @@ pub(super) fn controls(
         let mut x = row_rect.left();
         for (idx, item_id) in items.iter().enumerate() {
             let slot_w = match item_id.as_str() {
-                "spacer" => spacer_w,
+                "spacer" | "seek" => flex_w,
                 "divider" => 12.,
                 "play" => if wide { 54. } else { 38. },
                 "volume" => if wide { 96. } else { 68. },
@@ -1188,7 +1188,7 @@ pub(super) fn controls(
                 "file_name" | "folder_name" => 120.,
                 _ => if wide { 34. } else { 30. },
             };
-            let slot_rect = Rect::from_min_size(pos2(x, y - 16.), vec2(slot_w.max(0.), 32.));
+            let slot_rect = Rect::from_min_size(pos2(x, row_y - 16.), vec2(slot_w.max(0.), 32.));
             x += slot_w + item_gap;
             if slot_rect.left() > row_rect.right() + 2. {
                 break;
@@ -1196,10 +1196,63 @@ pub(super) fn controls(
             if item_id == "spacer" {
                 continue;
             }
+            if item_id == "seek" {
+                // Inline PositionWidget.qml: [TimeBox] [SliderBar 28px] [TimeBox]
+                let time_w = if wide { 76. } else { 52. };
+                let inner_gap = if wide { 8. } else { 4. };
+                let pad_side = if wide { 14. } else { 6. };
+                let area = slot_rect.shrink2(vec2(pad_side, 0.));
+                let t_left = Rect::from_min_size(pos2(area.left(), row_y - 14.), vec2(time_w, 28.));
+                let t_right = Rect::from_min_size(pos2(area.right() - time_w, row_y - 14.), vec2(time_w, 28.));
+                let track_r = Rect::from_min_max(
+                    pos2(t_left.right() + inner_gap, row_y - 14.),
+                    pos2((t_right.left() - inner_gap).max(t_left.right() + inner_gap + 24.), row_y + 14.),
+                );
+                let time_font = if wide {
+                    fonts::inter_regular(15.)
+                } else {
+                    FontId::proportional(11.5)
+                };
+                // Current TimeBox
+                let l_resp = ui.interact(t_left, Id::unique("vlc_time_cur"), Sense::hover());
+                if l_resp.hovered() {
+                    ui.painter().rect_filled(t_left, 6, tk.bg_b2);
+                }
+                ui.painter().text(
+                    t_left.center(),
+                    Align2::CENTER_CENTER,
+                    elapsed_str.clone(),
+                    time_font.clone(),
+                    tk.fg_a2,
+                );
+                // Inline SliderBar.qml
+                let mut vlc_tk = VlcTokens::for_viewport(r, pal.accent);
+                vlc_tk.seek_h = if wide { 28. } else { 20. };
+                let _ = slider_bar::show(ui, track_r, c, s, &pal, &vlc_tk);
+                // Duration / Remaining TimeBox
+                let r_resp = ui
+                    .interact(t_right, Id::unique("vlc_dur_toggle"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text("Toggle remaining / total time");
+                if r_resp.hovered() {
+                    ui.painter().rect_filled(t_right, 6, tk.bg_b2);
+                }
+                if r_resp.clicked() {
+                    s.show_remaining = !s.show_remaining;
+                }
+                ui.painter().text(
+                    t_right.center(),
+                    Align2::CENTER_CENTER,
+                    dur_str.clone(),
+                    time_font,
+                    tk.fg_a2,
+                );
+                continue;
+            }
             if item_id == "divider" {
                 ui.painter().vline(
                     slot_rect.center().x,
-                    (y - 10.)..=(y + 10.),
+                    (row_y - 10.)..=(row_y + 10.),
                     Stroke::new(1., pal.divider),
                 );
                 continue;
