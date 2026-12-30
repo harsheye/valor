@@ -286,6 +286,15 @@ fn post_watch(token: &str, tmdb_token: &str, payload: &mut TraktMarkPayload) -> 
         ("trakt-api-key", cid.as_str()),
         ("User-Agent", VALOR_USER_AGENT),
     ];
+    tracing::info!(
+        "Trakt POST https://api.trakt.tv/sync/history request={} title='{}' (s={:?}, e={:?}, tmdb={:?}, imdb={:?})",
+        body_text,
+        payload.title,
+        payload.season_number,
+        payload.episode_number,
+        payload.tmdb_id,
+        payload.imdb_id
+    );
     let (status, response, reached) = curl_http_json(
         "POST",
         "https://api.trakt.tv/sync/history",
@@ -295,12 +304,17 @@ fn post_watch(token: &str, tmdb_token: &str, payload: &mut TraktMarkPayload) -> 
     let key = if episode { "episodes" } else { "movies" };
     if reached && (200..300).contains(&status) {
         if let Some(json) = response.as_ref() {
-            if json["added"][key].as_u64().unwrap_or(0) > 0 {
+            let added = json["added"][key].as_u64().unwrap_or(0);
+            let existing = json["existing"][key].as_u64().unwrap_or(0);
+            tracing::info!(
+                "Trakt POST /sync/history status={status} added={added} existing={existing} response={json}"
+            );
+            if added > 0 || existing > 0 {
                 return true;
             }
             // Log Trakt's exact `added`/`not_found` payload so unmatched titles are diagnosable.
             tracing::warn!(
-                "Trakt sync/history did not add '{}' (s={:?}, e={:?}, tmdb={:?}, imdb={:?}): {}",
+                "Trakt sync/history did not confirm '{}' (s={:?}, e={:?}, tmdb={:?}, imdb={:?}): {}",
                 payload.title,
                 payload.season_number,
                 payload.episode_number,
