@@ -772,9 +772,13 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
                 ui.set_min_size(screen.size());
                 ui.painter().rect_filled(screen, 0, Color32::from_rgba_unmultiplied(0, 0, 0, 128));
                 let card_w = 1048_f32.min((screen.width() - 32.).max(320.));
-                let bar_h = 108.;
+                let bar_h = if s.custom_controls_draft.iter().any(|k| k == "seek") {
+                    54.
+                } else {
+                    108.
+                };
                 let avail_h = (screen.height() - bar_h - 32.).max(260.);
-                let card_h = avail_h.min(620.);
+                let card_h = avail_h.min(650.);
                 let card_rect = Rect::from_center_size(
                     egui::pos2(screen.center().x, screen.top() + 16. + avail_h * 0.5),
                     vec2(card_w, card_h),

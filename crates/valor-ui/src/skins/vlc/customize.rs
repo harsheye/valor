@@ -28,11 +28,18 @@ pub(super) fn show(
     }
 
     let screen = ui.ctx().content_rect();
-    let bar_h = if live { 108. } else { 0. };
+    let inline_seek = draft.iter().any(|k| k == "seek");
+    let bar_h = if !live {
+        0.
+    } else if inline_seek {
+        54.
+    } else {
+        108.
+    };
     let top_margin = 16.;
     let avail_h = (screen.height() - bar_h - top_margin * 2.).max(260.);
     let width = ui.available_width().min(1048.).min((screen.width() - 32.).max(320.));
-    let height = if live { avail_h.min(620.) } else { 620. };
+    let height = if live { avail_h.min(650.) } else { 650. };
 
     // Determine drag state early using a persisted temp ID so the card and bar both react cleanly.
     let drag_id = Id::unique("vlc_customize_drag_state");
@@ -390,7 +397,8 @@ pub(super) fn show(
         active_drag = Some(d);
     }
 
-    // Full-width bottom live control bar overlay (ToolbarEditor.qml: 2 rows x 54px = 108px)
+    // Live bottom bar overlay: WYSIWYG single 54px row when "seek" is in the layout,
+    // or 2-row 108px preview when "seek" is removed from the row (matching ControlBar.qml).
     if live {
         let bar_rect = Rect::from_min_size(
             pos2(screen.left(), screen.bottom() - bar_h),
@@ -400,214 +408,348 @@ pub(super) fn show(
         bar_ui.set_clip_rect(bar_rect);
         let bui = &mut bar_ui;
         let overlay_p = bui.painter();
-                overlay_p.rect_filled(bar_rect, 0, t.bg_a3);
-                overlay_p.hline(
-                    bar_rect.x_range(),
-                    bar_rect.top(),
-                    Stroke::new(1., t.divider_dim),
-                );
-                overlay_p.hline(
-                    bar_rect.x_range(),
-                    bar_rect.top() + 54.,
-                    Stroke::new(1., t.divider_dim),
-                );
+        overlay_p.rect_filled(bar_rect, 0, t.bg_a3);
+        overlay_p.hline(
+            bar_rect.x_range(),
+            bar_rect.top(),
+            Stroke::new(1., t.divider_dim),
+        );
 
-                // Top row: full-width Seek Bar preview inside dashed frame (EditorPositionPreview)
-                let seek_box = Rect::from_min_size(
-                    bar_rect.min + vec2(20., 9.),
-                    vec2((bar_rect.width() - 40.).max(80.), 36.),
-                );
-                crate::design_tokens::paint_dashed_border(
-                    overlay_p,
-                    seek_box,
-                    6.,
-                    4.,
-                    Stroke::new(1., t.fg_a3),
-                );
-                let bar_y = seek_box.center().y;
-                overlay_p.text(
-                    pos2(seek_box.left() + 18., bar_y),
-                    Align2::LEFT_CENTER,
-                    "00:02:10",
-                    fonts::inter_regular(12.5),
-                    t.fg_a3,
-                );
-                overlay_p.text(
-                    pos2(seek_box.right() - 18., bar_y),
-                    Align2::RIGHT_CENTER,
-                    "00:25:40",
-                    fonts::inter_regular(12.5),
-                    t.fg_a3,
-                );
-                let track_r = Rect::from_min_max(
-                    pos2(seek_box.left() + 92., bar_y - 4.),
-                    pos2(seek_box.right() - 92., bar_y + 4.),
-                );
-                overlay_p.rect_filled(track_r, 4, t.bg_b1);
-                let fill_x = track_r.left() + track_r.width() * 0.22;
-                overlay_p.rect_filled(
-                    Rect::from_min_max(track_r.min, pos2(fill_x, track_r.bottom())),
-                    4,
-                    t.accent_main.gamma_multiply(0.55),
-                );
-                overlay_p.rect_filled(
-                    Rect::from_center_size(pos2(fill_x, bar_y), vec2(6., 18.)),
-                    2,
-                    t.accent_main,
-                );
+        let paint_seek_preview = |p: &egui::Painter, seek_box: Rect| {
+            crate::design_tokens::paint_dashed_border(
+                p,
+                seek_box,
+                6.,
+                4.,
+                Stroke::new(1., t.fg_a3),
+            );
+            let by = seek_box.center().y;
+            p.text(
+                pos2(seek_box.left() + 14., by),
+                Align2::LEFT_CENTER,
+                "00:02:10",
+                fonts::inter_regular(12.),
+                t.fg_a3,
+            );
+            p.text(
+                pos2(seek_box.right() - 14., by),
+                Align2::RIGHT_CENTER,
+                "00:25:40",
+                fonts::inter_regular(12.),
+                t.fg_a3,
+            );
+            let track_l = seek_box.left() + 78.;
+            let track_r_x = (seek_box.right() - 78.).max(track_l + 24.);
+            let track_r = Rect::from_min_max(pos2(track_l, by - 4.), pos2(track_r_x, by + 4.));
+            p.rect_filled(track_r, 4, t.bg_b1);
+            let fill_x = track_r.left() + track_r.width() * 0.22;
+            p.rect_filled(
+                Rect::from_min_max(track_r.min, pos2(fill_x, track_r.bottom())),
+                4,
+                t.accent_main.gamma_multiply(0.55),
+            );
+            p.rect_filled(
+                Rect::from_center_size(pos2(fill_x, by), vec2(6., 18.)),
+                2,
+                t.accent_main,
+            );
+        };
 
-                // Bottom row: full editable controls strip with drag-to-reorder and drag-to-add
-                let strip = Rect::from_min_size(
-                    pos2(bar_rect.left() + 20., bar_rect.top() + 54. + 8.),
-                    vec2((bar_rect.width() - 40.).max(60.), 38.),
-                );
-                let slot_count = draft.len().max(1);
-                let slot_w = (strip.width() / bar::MAX_CUSTOM_CONTROLS as f32).clamp(40., 68.);
+        let strip_top = if inline_seek {
+            bar_rect.top() + 8.
+        } else {
+            overlay_p.hline(
+                bar_rect.x_range(),
+                bar_rect.top() + 54.,
+                Stroke::new(1., t.divider_dim),
+            );
+            let seek_box = Rect::from_min_size(
+                bar_rect.min + vec2(20., 9.),
+                vec2((bar_rect.width() - 40.).max(80.), 36.),
+            );
+            paint_seek_preview(overlay_p, seek_box);
+            bar_rect.top() + 54. + 8.
+        };
 
-                if draft.is_empty() {
-                    crate::design_tokens::paint_dashed_border(
-                        overlay_p,
-                        strip,
-                        6.,
-                        4.,
-                        Stroke::new(1., t.fg_a3),
-                    );
-                    overlay_p.text(
-                        strip.center(),
-                        Align2::CENTER_CENTER,
-                        "Drop controls here",
-                        fonts::inter_regular(13.),
-                        t.fg_a3,
-                    );
-                } else {
-                    for (i, key) in draft.iter().enumerate() {
-                        let slot = Rect::from_min_size(
-                            strip.min + vec2(i as f32 * slot_w, 2.),
-                            vec2((slot_w - 8.).max(28.), 34.),
-                        );
-                        let resp = bui
-                            .interact(slot, bui.scope_id().with(("bar_slot", i)), Sense::click_and_drag())
-                            .on_hover_cursor(CursorIcon::Grab);
-                        let hot = resp.hovered();
-                        overlay_p.rect_filled(slot, 4, if hot { t.bg_a1 } else { t.bg_b2 });
+        // Editable controls strip with drag-to-reorder and drag-to-add
+        let strip = Rect::from_min_size(
+            pos2(bar_rect.left() + 16., strip_top),
+            vec2((bar_rect.width() - 32.).max(60.), 38.),
+        );
+        let slot_gap = 6_f32;
+        let slot_w = (strip.width() / bar::MAX_CUSTOM_CONTROLS as f32).clamp(40., 68.);
+        let mut slot_bounds: Vec<(usize, Rect)> = Vec::with_capacity(draft.len());
+
+        if draft.is_empty() {
+            crate::design_tokens::paint_dashed_border(
+                overlay_p,
+                strip,
+                6.,
+                4.,
+                Stroke::new(1., t.fg_a3),
+            );
+            overlay_p.text(
+                strip.center(),
+                Align2::CENTER_CENTER,
+                "Drop controls here",
+                fonts::inter_regular(13.),
+                t.fg_a3,
+            );
+        } else if inline_seek {
+            let flex_count = draft
+                .iter()
+                .filter(|k| matches!(k.as_str(), "spacer" | "seek"))
+                .count();
+            let fixed_w: f32 = draft
+                .iter()
+                .map(|k| match k.as_str() {
+                    "spacer" | "seek" => 0.,
+                    "divider" => 18.,
+                    "play" => 52.,
+                    "volume" => 72.,
+                    _ => 36.,
+                })
+                .sum();
+            let gaps_w = (draft.len().saturating_sub(1)) as f32 * slot_gap;
+            let free_w = (strip.width() - fixed_w - gaps_w).max(0.);
+            let flex_w = if flex_count > 0 {
+                free_w / flex_count as f32
+            } else {
+                0.
+            };
+            let mut sx = strip.left();
+            for (i, key) in draft.iter().enumerate() {
+                let w = match key.as_str() {
+                    "spacer" | "seek" => flex_w.max(40.),
+                    "divider" => 18.,
+                    "play" => 52.,
+                    "volume" => 72.,
+                    _ => 36.,
+                };
+                let slot = Rect::from_min_size(pos2(sx, strip.top() + 1.), vec2(w, 36.));
+                sx += w + slot_gap;
+                slot_bounds.push((i, slot));
+                let resp = bui
+                    .interact(slot, bui.scope_id().with(("bar_slot", i)), Sense::click_and_drag())
+                    .on_hover_cursor(CursorIcon::Grab);
+                let hot = resp.hovered();
+                if key == "seek" {
+                    paint_seek_preview(overlay_p, slot);
+                    if hot {
                         crate::design_tokens::paint_dashed_border(
                             overlay_p,
                             slot,
+                            6.,
                             4.,
-                            3.,
-                            Stroke::new(1., if hot { t.accent_main } else { t.fg_a3 }),
+                            Stroke::new(1.5, t.accent_main),
                         );
-                        let icon_name = bar::custom_control_meta(key).1;
-                        match key.as_str() {
-                            "spacer" => {
-                                overlay_p.text(
-                                    slot.center(),
-                                    Align2::CENTER_CENTER,
-                                    "↔",
-                                    fonts::inter_regular(14.),
-                                    t.fg_a3,
-                                );
-                            }
-                            "divider" => {
-                                overlay_p.line_segment(
-                                    [slot.center() - vec2(0., 8.), slot.center() + vec2(0., 8.)],
-                                    Stroke::new(1.2, t.fg_a2),
-                                );
-                            }
-                            "volume" => {
-                                let w_rect = Rect::from_center_size(slot.center(), vec2((slot.width() - 10.).clamp(16., 34.), 10.));
-                                let pts = vec![
-                                    pos2(w_rect.left(), w_rect.center().y - 2.),
-                                    pos2(w_rect.right(), w_rect.top()),
-                                    pos2(w_rect.right(), w_rect.bottom()),
-                                    pos2(w_rect.left(), w_rect.center().y + 2.),
-                                ];
-                                overlay_p.add(egui::Shape::convex_polygon(
-                                    pts,
-                                    t.accent_main.gamma_multiply(0.75),
-                                    Stroke::NONE,
-                                ));
-                            }
-                            "play" => {
-                                overlay_p.rect_filled(slot.shrink(2.), 4, t.accent_main);
-                                icons::draw_svg_icon(
-                                    overlay_p,
-                                    slot.center(),
-                                    18.,
-                                    Color32::WHITE,
-                                    icon_name,
-                                );
-                            }
-                            _ => {
-                                icons::draw_svg_icon(
-                                    overlay_p,
-                                    slot.center(),
-                                    18.,
-                                    if hot { t.fg_1 } else { t.fg_a2 },
-                                    icon_name,
-                                );
-                            }
-                        }
-                        if resp.drag_started() || (resp.dragged() && active_drag.is_none()) {
-                            active_drag = Some((key.clone(), Some(i)));
-                        }
                     }
-                    // Show subtle drop hint slot at the end when dragging from palette
-                    if active_drag.is_some() && draft.len() < bar::MAX_CUSTOM_CONTROLS {
-                        let next_slot = Rect::from_min_size(
-                            strip.min + vec2(slot_count as f32 * slot_w, 2.),
-                            vec2((slot_w - 8.).max(28.), 34.),
-                        );
-                        if next_slot.right() <= strip.right() {
-                            crate::design_tokens::paint_dashed_border(
-                                overlay_p,
-                                next_slot,
-                                4.,
-                                3.,
-                                Stroke::new(1., t.accent_main),
+                } else {
+                    overlay_p.rect_filled(slot, 4, if hot { t.bg_a1 } else { t.bg_b2 });
+                    crate::design_tokens::paint_dashed_border(
+                        overlay_p,
+                        slot,
+                        4.,
+                        3.,
+                        Stroke::new(1., if hot { t.accent_main } else { t.fg_a3 }),
+                    );
+                    let icon_name = bar::custom_control_meta(key).1;
+                    match key.as_str() {
+                        "spacer" => {
+                            overlay_p.text(
+                                slot.center(),
+                                Align2::CENTER_CENTER,
+                                "↔",
+                                fonts::inter_regular(14.),
+                                t.fg_a3,
                             );
                         }
-                    }
-                }
-
-                // Handle drop on pointer release
-                if let Some((key, from)) = active_drag.clone() {
-                    if let Some(pos) = pointer_pos {
-                        if pointer_released || !pointer_down {
-                            if bar_rect.contains(pos) {
-                                let idx = (((pos.x - strip.left()) / slot_w).floor() as isize).max(0) as usize;
-                                place(draft, &key, from, Some(idx));
-                            } else if panel.contains(pos) {
-                                place(draft, &key, from, None);
-                            }
-                            active_drag = None;
-                        } else {
-                            // Ghost dragged tile following pointer
-                            let drag_p = bui.ctx().layer_painter(egui::LayerId::new(
-                                Order::Tooltip,
-                                Id::unique("drag_control"),
+                        "divider" => {
+                            overlay_p.line_segment(
+                                [slot.center() - vec2(0., 8.), slot.center() + vec2(0., 8.)],
+                                Stroke::new(1.2, t.fg_a2),
+                            );
+                        }
+                        "volume" => {
+                            let w_rect = Rect::from_center_size(
+                                slot.center(),
+                                vec2((slot.width() - 16.).clamp(24., 54.), 12.),
+                            );
+                            let pts = vec![
+                                pos2(w_rect.left(), w_rect.center().y - 2.),
+                                pos2(w_rect.right(), w_rect.top()),
+                                pos2(w_rect.right(), w_rect.bottom()),
+                                pos2(w_rect.left(), w_rect.center().y + 2.),
+                            ];
+                            overlay_p.add(egui::Shape::convex_polygon(
+                                pts,
+                                t.accent_main.gamma_multiply(0.75),
+                                Stroke::NONE,
                             ));
-                            let ghost = Rect::from_center_size(pos, vec2(38., 38.));
-                            drag_p.rect_filled(ghost, 6, t.bg_a3);
-                            crate::design_tokens::paint_dashed_border(
-                                &drag_p,
-                                ghost,
-                                6.,
-                                3.5,
-                                Stroke::new(1.5, t.accent_main),
-                            );
+                        }
+                        "play" => {
+                            overlay_p.rect_filled(slot.shrink(2.), 4, t.accent_main);
                             icons::draw_svg_icon(
-                                &drag_p,
-                                pos,
-                                20.,
-                                t.accent_main,
-                                bar::custom_control_meta(&key).1,
+                                overlay_p,
+                                slot.center(),
+                                18.,
+                                Color32::WHITE,
+                                icon_name,
                             );
                         }
-                    } else if !pointer_down {
-                        active_drag = None;
+                        _ => {
+                            icons::draw_svg_icon(
+                                overlay_p,
+                                slot.center(),
+                                18.,
+                                if hot { t.fg_1 } else { t.fg_a2 },
+                                icon_name,
+                            );
+                        }
                     }
                 }
+                if resp.drag_started() || (resp.dragged() && active_drag.is_none()) {
+                    active_drag = Some((key.clone(), Some(i)));
+                }
+            }
+        } else {
+            let slot_count = draft.len().max(1);
+            for (i, key) in draft.iter().enumerate() {
+                let slot = Rect::from_min_size(
+                    strip.min + vec2(i as f32 * slot_w, 2.),
+                    vec2((slot_w - 8.).max(28.), 34.),
+                );
+                slot_bounds.push((i, slot));
+                let resp = bui
+                    .interact(slot, bui.scope_id().with(("bar_slot", i)), Sense::click_and_drag())
+                    .on_hover_cursor(CursorIcon::Grab);
+                let hot = resp.hovered();
+                overlay_p.rect_filled(slot, 4, if hot { t.bg_a1 } else { t.bg_b2 });
+                crate::design_tokens::paint_dashed_border(
+                    overlay_p,
+                    slot,
+                    4.,
+                    3.,
+                    Stroke::new(1., if hot { t.accent_main } else { t.fg_a3 }),
+                );
+                let icon_name = bar::custom_control_meta(key).1;
+                match key.as_str() {
+                    "spacer" => {
+                        overlay_p.text(
+                            slot.center(),
+                            Align2::CENTER_CENTER,
+                            "↔",
+                            fonts::inter_regular(14.),
+                            t.fg_a3,
+                        );
+                    }
+                    "divider" => {
+                        overlay_p.line_segment(
+                            [slot.center() - vec2(0., 8.), slot.center() + vec2(0., 8.)],
+                            Stroke::new(1.2, t.fg_a2),
+                        );
+                    }
+                    "volume" => {
+                        let w_rect = Rect::from_center_size(slot.center(), vec2((slot.width() - 10.).clamp(16., 34.), 10.));
+                        let pts = vec![
+                            pos2(w_rect.left(), w_rect.center().y - 2.),
+                            pos2(w_rect.right(), w_rect.top()),
+                            pos2(w_rect.right(), w_rect.bottom()),
+                            pos2(w_rect.left(), w_rect.center().y + 2.),
+                        ];
+                        overlay_p.add(egui::Shape::convex_polygon(
+                            pts,
+                            t.accent_main.gamma_multiply(0.75),
+                            Stroke::NONE,
+                        ));
+                    }
+                    "play" => {
+                        overlay_p.rect_filled(slot.shrink(2.), 4, t.accent_main);
+                        icons::draw_svg_icon(
+                            overlay_p,
+                            slot.center(),
+                            18.,
+                            Color32::WHITE,
+                            icon_name,
+                        );
+                    }
+                    _ => {
+                        icons::draw_svg_icon(
+                            overlay_p,
+                            slot.center(),
+                            18.,
+                            if hot { t.fg_1 } else { t.fg_a2 },
+                            icon_name,
+                        );
+                    }
+                }
+                if resp.drag_started() || (resp.dragged() && active_drag.is_none()) {
+                    active_drag = Some((key.clone(), Some(i)));
+                }
+            }
+            if active_drag.is_some() && draft.len() < bar::MAX_CUSTOM_CONTROLS {
+                let next_slot = Rect::from_min_size(
+                    strip.min + vec2(slot_count as f32 * slot_w, 2.),
+                    vec2((slot_w - 8.).max(28.), 34.),
+                );
+                if next_slot.right() <= strip.right() {
+                    crate::design_tokens::paint_dashed_border(
+                        overlay_p,
+                        next_slot,
+                        4.,
+                        3.,
+                        Stroke::new(1., t.accent_main),
+                    );
+                }
+            }
+        }
+
+        // Handle drop on pointer release
+        if let Some((key, from)) = active_drag.clone() {
+            if let Some(pos) = pointer_pos {
+                if pointer_released || !pointer_down {
+                    if bar_rect.contains(pos) {
+                        let idx = if inline_seek && !slot_bounds.is_empty() {
+                            slot_bounds
+                                .iter()
+                                .find(|(_, sr)| pos.x <= sr.center().x)
+                                .map(|(i, _)| *i)
+                                .unwrap_or(draft.len())
+                        } else {
+                            (((pos.x - strip.left()) / slot_w).floor() as isize).max(0) as usize
+                        };
+                        place(draft, &key, from, Some(idx));
+                    } else if panel.contains(pos) {
+                        place(draft, &key, from, None);
+                    }
+                    active_drag = None;
+                } else {
+                    // Ghost dragged tile following pointer
+                    let drag_p = bui.ctx().layer_painter(egui::LayerId::new(
+                        Order::Tooltip,
+                        Id::unique("drag_control"),
+                    ));
+                    let ghost = Rect::from_center_size(pos, vec2(38., 38.));
+                    drag_p.rect_filled(ghost, 6, t.bg_a3);
+                    crate::design_tokens::paint_dashed_border(
+                        &drag_p,
+                        ghost,
+                        6.,
+                        3.5,
+                        Stroke::new(1.5, t.accent_main),
+                    );
+                    icons::draw_svg_icon(
+                        &drag_p,
+                        pos,
+                        20.,
+                        t.accent_main,
+                        bar::custom_control_meta(&key).1,
+                    );
+                }
+            } else if !pointer_down {
+                active_drag = None;
+            }
+        }
     } else if !pointer_down {
         active_drag = None;
     }
