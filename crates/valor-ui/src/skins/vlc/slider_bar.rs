@@ -129,7 +129,9 @@ pub(super) fn show(
                 "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "wma"
             )
         });
-    let waveform = c.ui_state().waveform_enabled || (is_audio_file && c.ui_state().vlc_preferences.waveform_seekbar);
+    // Match SliderBar.qml: waveform bars are for music/audio playback only, never video.
+    let waveform = is_audio_file
+        && (c.ui_state().waveform_enabled || c.ui_state().vlc_preferences.waveform_seekbar);
     let handle_w: f32 = if waveform { 4.0 } else { 8.0 };
 
     let bar_h = tk.seek_h.max(if seek_rect.height() >= 26.0 { 28.0 } else { 18.0 });

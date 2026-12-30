@@ -109,13 +109,28 @@ impl VlcState {
     }
 
     fn active_controls(&self) -> Vec<String> {
-        self.custom_controls
-            .clone()
-            .unwrap_or_else(bar::default_custom_controls)
+        let controls = self
+            .custom_controls
+            .as_ref()
+            .filter(|list| !is_legacy_partial_controls(list))
+            .cloned()
+            .unwrap_or_else(bar::default_custom_controls);
+        controls
             .into_iter()
             .take(bar::MAX_CUSTOM_CONTROLS)
             .collect()
     }
+}
+
+/// Old saved `vlc_custom_controls` only held left-side extras (e.g. pip, speed,
+/// back10, fwd10, quit) because transport/volume/utility buttons were hardcoded.
+/// Detect those partial lists so users don't lose Play/Pause/Volume/etc.
+fn is_legacy_partial_controls(list: &[String]) -> bool {
+    if list.is_empty() {
+        return true;
+    }
+    const CORE: &[&str] = &["play", "prev", "next", "volume", "mute", "audio", "subtitles", "fullscreen"];
+    !list.iter().any(|id| CORE.contains(&id.as_str()))
 }
 
 pub struct VlcSkin;
@@ -1406,8 +1421,20 @@ fn vlc_custom_controls_capped_and_accent_swatches_ordered() {
     assert_eq!(panels::ACCENT_SWATCHES[0].1, [211, 121, 24]);
     assert_eq!(panels::ACCENT_SWATCHES[8].1, [128, 128, 128]);
 
+    let legacy = VlcState {
+        custom_controls: Some(vec!["pip".into(), "speed".into(), "back10".into(), "fwd10".into(), "quit".into()]),
+        ..Default::default()
+    };
+    assert!(legacy.active_controls().contains(&"play".to_string()));
+    assert!(legacy.active_controls().contains(&"volume".to_string()));
+    assert!(legacy.active_controls().contains(&"fullscreen".to_string()));
+
     let oversized = VlcState {
-        custom_controls: Some((0..bar::MAX_CUSTOM_CONTROLS + 5).map(|i| format!("ctrl_{i}")).collect()),
+        custom_controls: Some(
+            std::iter::once("play".to_string())
+                .chain((0..bar::MAX_CUSTOM_CONTROLS + 5).map(|i| format!("ctrl_{i}")))
+                .collect(),
+        ),
         ..Default::default()
     };
     assert_eq!(oversized.active_controls().len(), bar::MAX_CUSTOM_CONTROLS);
