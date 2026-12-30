@@ -209,6 +209,7 @@ pub(super) fn rail(
     let w = if collapsed { 60. } else { 216. };
     let panel = Rect::from_min_size(body.min, vec2(w, body.height()));
     ui.painter().rect_filled(panel, 0, tk.bg_a5);
+    ui.painter().vline(panel.right(), panel.y_range(), Stroke::new(1., tk.divider_dim));
     let mut child = ui.new_child(
         UiBuilder::new().max_rect(panel.shrink2(vec2(if w > 60. { 10. } else { 4. }, 12.))),
     );
@@ -738,12 +739,14 @@ fn grid(
             if let Some(tex) = art.as_ref() {
                 crate::design_tokens::paint_cover_image(ui, tex, r, CornerRadius::same(9));
             } else {
-                ui.painter().rect_filled(r, 9, Color32::from_gray(24));
-                draw_svg_icon(ui.painter(), r.center(), 36., MUTED, "play");
+                let tk = shell_palette(ui, s).tokens;
+                ui.painter().rect_filled(r, 8, tk.bg_a4);
+                draw_svg_icon(ui.painter(), r.center(), 32., tk.fg_a3, "play");
             }
             if !videos && (resp.hovered() || resp.has_focus()) {
+                let accent = shell_palette(ui, s).accent;
                 ui.painter()
-                    .rect_stroke(r, 9, Stroke::new(2., ACCENT), StrokeKind::Outside);
+                    .rect_stroke(r, 8, Stroke::new(2., accent), StrokeKind::Outside);
             }
             if resp.clicked() {
                 crate::motion::origin(ui.ctx(), r, art.as_ref());
@@ -788,15 +791,16 @@ fn grid(
             }
             let progress = card.progress();
             if progress > 0. || matches!(card, Card::Show(_)) {
+                let pal = shell_palette(ui, s);
                 ui.painter().hline(
                     r.x_range(),
                     r.bottom() + 9.,
-                    Stroke::new(3., Color32::from_gray(40)),
+                    Stroke::new(3., pal.tokens.fg_a4),
                 );
                 ui.painter().hline(
                     r.left()..=r.left() + width * progress,
                     r.bottom() + 9.,
-                    Stroke::new(3., ACCENT),
+                    Stroke::new(3., pal.accent),
                 );
             }
             text(
@@ -1255,15 +1259,16 @@ pub(crate) fn folder_header(
 }
 
 pub(crate) fn row(ui: &mut Ui, title: &str, sub: &str, label: &str, r: Rect) -> bool {
+    let tk = crate::skins::vlc::palette(ui).tokens;
     let width = r.width() - if label.is_empty() { 0. } else { 128. };
     text(
         ui,
         r.left_center() - vec2(0., 9.),
         width,
         title,
-        16.5,
+        16.,
         true,
-        WHITE,
+        tk.fg_1,
     );
     text(
         ui,
@@ -1272,17 +1277,17 @@ pub(crate) fn row(ui: &mut Ui, title: &str, sub: &str, label: &str, r: Rect) -> 
         sub,
         13.,
         false,
-        MUTED,
+        tk.fg_a2,
     );
     ui.painter().hline(
         r.x_range(),
         r.bottom(),
-        Stroke::new(1., Color32::from_gray(32)),
+        Stroke::new(1., tk.divider_dim),
     );
     !label.is_empty()
         && action_button(
             ui,
-            Rect::from_center_size(r.right_center() - vec2(54., 0.), vec2(108., 48.)),
+            Rect::from_center_size(r.right_center() - vec2(54., 0.), vec2(108., 32.)),
             label,
             false,
         )
