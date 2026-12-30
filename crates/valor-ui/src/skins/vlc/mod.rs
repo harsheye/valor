@@ -13,6 +13,7 @@ mod quick;
 pub(crate) mod shortcuts;
 pub mod settings;
 pub mod settings_pages;
+mod slider_bar;
 pub mod tokens;
 
 use self::icons::{draw_vlc_icon, VlcIcon};
@@ -38,6 +39,7 @@ struct VlcState {
     seek_hold: Option<(f64, Instant)>,
     is_dragging_seek: bool,
     seek_preview: Option<f64>,
+    seek_points_last_hover: Option<Instant>,
     last_mouse_move: Option<Instant>,
     fs_top_bar_last_hover: Option<Instant>,
     playlist_open: bool,
@@ -532,202 +534,7 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         }
 
         let seek_rect = bar::seek_rect_for(bar_rect, &state);
-        let seek_hit = Rect::from_min_max(
-            Pos2::new(
-                seek_rect.left(),
-                seek_rect.center().y - tk.px(10.0).max(8.0),
-            ),
-            Pos2::new(
-                seek_rect.right(),
-                seek_rect.center().y + tk.px(10.0).max(8.0),
-            ),
-        );
-        let can_seek = controller.can_seek() && controller.duration > 0.;
-        let seek_resp = ui.allocate_rect(
-            seek_hit,
-            if can_seek {
-                Sense::click_and_drag()
-            } else {
-                Sense::hover()
-            },
-        );
-        let has_dur = controller.duration.is_finite() && controller.duration > 0.0;
-        let max_pos = if has_dur {
-            controller.duration
-        } else {
-            controller.current_time.max(1.)
-        };
-        let cur_pos = state
-            .seek_preview
-            .or_else(|| state.seek_hold.map(|(p, _)| p))
-            .unwrap_or(controller.current_time)
-            .clamp(0.0, max_pos);
-        let was_dragging = state.is_dragging_seek;
-        if (can_seek && seek_resp.hovered()) || seek_resp.dragged() {
-            ctx.set_cursor_icon(CursorIcon::PointingHand);
-            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-                let frac = ((p.x - seek_hit.left()) / seek_hit.width().max(1.0)).clamp(0.0, 1.0);
-                state.seek_preview = Some(f64::from(frac) * max_pos);
-                if seek_resp.dragged() {
-                    state.is_dragging_seek = true;
-                }
-            }
-        } else if !state.is_dragging_seek {
-            state.seek_preview = None;
-        }
-        if was_dragging && !seek_resp.dragged() {
-            state.is_dragging_seek = false;
-            if let Some(target) = state.seek_preview.take() {
-                state.seek_hold = Some((target, Instant::now()));
-                controller.seek(target);
-            }
-        }
-        if seek_resp.clicked() {
-            if let Some(p) = ctx.input(|i| i.pointer.interact_pos()) {
-                let frac = ((p.x - seek_hit.left()) / seek_hit.width().max(1.0)).clamp(0.0, 1.0);
-                let target = f64::from(frac) * max_pos;
-                controller.seek(target);
-            }
-        }
-
-        // Paint Figma recessed pill seek bar (`Controls` sheet):
-        // dark recessed track + subtle border + accent_dim fill + bright vertical pill playhead
-        let seek_h = if (can_seek && seek_resp.hovered()) || state.is_dragging_seek {
-            tk.seek_hover_h
-        } else {
-            tk.seek_h
-        };
-        let track = Rect::from_min_max(
-            Pos2::new(seek_rect.left(), seek_rect.center().y - seek_h * 0.5),
-            Pos2::new(seek_rect.right(), seek_rect.center().y + seek_h * 0.5),
-        );
-        ui.painter().rect_filled(track, 5, pal.input_bg);
-        ui.painter()
-            .rect_stroke(track, 5, Stroke::new(1., pal.border), StrokeKind::Inside);
-        crate::cnx_player::paint_cache_ranges(
-            ui,
-            track.shrink(1.),
-            controller.snapshot(),
-            0.22,
-            egui::CornerRadius::same(4),
-        );
-        let frac = if has_dur {
-            (cur_pos / max_pos).clamp(0.0, 1.0) as f32
-        } else {
-            0.
-        };
-        let fill_x = track.left() + track.width() * frac;
-        if frac > 0.0 {
-            ui.painter().rect_filled(
-                Rect::from_min_max(
-                    track.min + egui::vec2(1., 1.),
-                    Pos2::new(fill_x, track.bottom() - 1.),
-                ),
-                4,
-                pal.tokens.bg_accent_bright,
-            );
-        }
-        let ui_st = controller.ui_state();
-        if has_dur && ui_st.sub_timeline_enabled && !ui_st.sub_timeline_cues.is_empty() {
-            let cue_col = if !pal.is_dark {
-                Color32::from_rgba_unmultiplied(18, 92, 168, 86)
-            } else {
-                Color32::from_rgba_unmultiplied(235, 235, 240, 62)
-            };
-            let cue_active = pal.accent.gamma_multiply(0.55);
-            let inner_top = track.top() + 2.0;
-            let inner_bot = track.bottom() - 2.0;
-            for &(cs, ce) in &ui_st.sub_timeline_cues {
-                let x0 = track.left() + track.width() * (cs / max_pos).clamp(0.0, 1.0) as f32;
-                let x1 = (track.left() + track.width() * (ce / max_pos).clamp(0.0, 1.0) as f32)
-                    .max(x0 + 1.5);
-                if x1 < track.left() || x0 > track.right() {
-                    continue;
-                }
-                let col = if x0 <= fill_x { cue_active } else { cue_col };
-                ui.painter().rect_filled(
-                    Rect::from_min_max(
-                        Pos2::new(x0.max(track.left() + 1.0), inner_top),
-                        Pos2::new(x1.min(track.right() - 1.0), inner_bot),
-                    ),
-                    1.5,
-                    col,
-                );
-            }
-        }
-        if has_dur && ui_st.waveform_enabled && !ui_st.waveform_peaks.is_empty() {
-            let peaks = &ui_st.waveform_peaks;
-            let n = peaks.len();
-            let inner_w = (track.width() - 4.0).max(1.0);
-            let step = inner_w / n as f32;
-            let bar_w = (step * 0.62).clamp(1.0, 3.0);
-            let max_half = (track.height() * 0.42).max(2.0);
-            let cy = track.center().y;
-            let wave_muted = pal.text_muted.gamma_multiply(0.42);
-            let wave_played = pal.accent.gamma_multiply(0.88);
-            for (i, &pk) in peaks.iter().enumerate() {
-                let x = track.left() + 2.0 + (i as f32 + 0.5) * step;
-                let hh = (pk.clamp(0.08, 1.0) * max_half).max(1.2);
-                let col = if x <= fill_x { wave_played } else { wave_muted };
-                ui.painter().rect_filled(
-                    Rect::from_center_size(Pos2::new(x, cy), Vec2::new(bar_w, hh * 2.0)),
-                    1.0,
-                    col,
-                );
-            }
-        }
-        if has_dur {
-            for bm in &controller.ui_state().bookmarks {
-                let x =
-                    track.left() + track.width() * (bm.start_secs / max_pos).clamp(0.0, 1.0) as f32;
-                ui.painter().line_segment(
-                    [
-                        Pos2::new(x, track.top() - 2.0),
-                        Pos2::new(x, track.bottom() + 2.0),
-                    ],
-                    Stroke::new(2.0, pal.accent.gamma_multiply(0.7)),
-                );
-            }
-        }
-        // Vertical pill playhead handle (matches Figma Controls sheet)
-        if has_dur {
-            let pill_h = if seek_resp.hovered() || state.is_dragging_seek {
-                20.0
-            } else {
-                18.0
-            };
-            ui.painter().rect_filled(
-                Rect::from_center_size(
-                    Pos2::new(fill_x, track.center().y),
-                    if seek_h == 28. {
-                        Vec2::new(8., 24.)
-                    } else {
-                        Vec2::new(4.5, pill_h)
-                    },
-                ),
-                3,
-                pal.accent,
-            );
-        }
-        if (can_seek && seek_resp.hovered()) || state.is_dragging_seek {
-            if let Some(preview) = state.seek_preview {
-                let tip = fmt_time(preview);
-                let g =
-                    ui.painter()
-                        .layout_no_wrap(tip, FontId::proportional(11.5), Color32::WHITE);
-                let tr = Rect::from_center_size(
-                    Pos2::new(
-                        fill_x.clamp(track.left() + 20., track.right() - 20.),
-                        track.top() - 16.0,
-                    ),
-                    g.size() + Vec2::new(12.0, 5.0),
-                );
-                ui.painter()
-                    .rect_filled(tr, 4, Color32::from_rgba_unmultiplied(0, 0, 0, 215));
-                ui.painter()
-                    .galley(tr.center() - g.size() * 0.5, g, Color32::WHITE);
-            }
-        }
+        let cur_pos = slider_bar::show(ui, seek_rect, controller, &mut state, &pal, &tk);
 
         bar::controls(ui, bar_rect, controller, &mut state, cur_pos, &mut opened);
     }
