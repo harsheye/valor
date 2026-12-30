@@ -281,8 +281,8 @@ fn render_vlc(ui: &mut Ui, controller: &mut PlayerController<'_>) {
         Rect::from_min_max(win_rect.min + egui::vec2(0., 40.), bar_rect.right_top())
     };
     let sidebar = if state.sidebar_open && !fullscreen && !state.hide_chrome {
-        let width = (win_rect.width() * 0.24)
-            .clamp(210., 340.)
+        let width = (win_rect.width() * 0.26)
+            .clamp(288., 380.)
             .min(win_rect.width() * 0.58);
         let rect = Rect::from_min_max(
             canvas.min,

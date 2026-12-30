@@ -473,6 +473,7 @@ pub(super) fn saved_playlists(
                 ui.spacing_mut().item_spacing.x = 2.;
                 let can_back = !s.sidebar_nav_back.is_empty()
                     || s.sidebar_folder.is_some()
+                    || s.sidebar_playlist.is_some()
                     || s.sidebar_music_view.is_some();
                 if can_back && borderless_icon_button(ui, &pal, VlcIcon::Back, 15., false, "Back") {
                     if let Some(ref cur) = s.sidebar_folder.clone() {
@@ -500,6 +501,8 @@ pub(super) fn saved_playlists(
                         } else {
                             s.sidebar_folder = None;
                         }
+                    } else if s.sidebar_playlist.is_some() {
+                        s.sidebar_playlist = None;
                     } else if s.sidebar_music_group.is_some() {
                         s.sidebar_music_group = None;
                     } else if s.sidebar_music_view.is_some() {
@@ -541,7 +544,9 @@ pub(super) fn saved_playlists(
                     }
                 }
                 ui.add_space(2.);
-                let crumb = if let Some(ref dir) = s.sidebar_folder {
+                let crumb = if let Some((_, ref pl_name)) = s.sidebar_playlist {
+                    format!("Playlists  ›  {pl_name}")
+                } else if let Some(ref dir) = s.sidebar_folder {
                     let name = dir
                         .file_name()
                         .unwrap_or_default()
@@ -637,40 +642,56 @@ pub(super) fn saved_playlists(
             });
 
             // Count + Sort / View / Search icon row (Figma sheets 14–19)
+            let fmt_items = |n: usize| {
+                if n == 1 {
+                    "1 item".to_owned()
+                } else {
+                    format!("{n} items")
+                }
+            };
             let count_text = match s.sidebar_section {
-                255 => format!(
-                    "{} items",
+                255 => fmt_items(
                     c.ui_state().vlc_library.files.len()
                         + c.ui_state().vlc_library.playlists.len()
-                        + c.ui_state().vlc_library.folders.len()
+                        + c.ui_state().vlc_library.folders.len(),
                 ),
-                1 => format!(
-                    "{} items",
+                1 => fmt_items(
                     c.ui_state()
                         .vlc_library
                         .files
                         .iter()
                         .filter(|e| !e.audio)
-                        .count()
+                        .count(),
                 ),
                 2 => {
                     if s.sidebar_music_view.is_none() {
                         "4 items".into()
                     } else {
-                        format!(
-                            "{} items",
+                        fmt_items(
                             c.ui_state()
                                 .vlc_library
                                 .files
                                 .iter()
                                 .filter(|e| e.audio)
-                                .count()
+                                .count(),
                         )
                     }
                 }
-                3 => format!("{} items", c.ui_state().vlc_library.network.len() + 2),
-                4 => format!("{} items", c.ui_state().vlc_library.recent.len()),
-                _ => format!("{} items", c.ui_state().vlc_library.playlists.len()),
+                3 => fmt_items(c.ui_state().vlc_library.network.len() + 2),
+                4 => fmt_items(c.ui_state().vlc_library.recent.len()),
+                _ => {
+                    if let Some((ref open_id, _)) = s.sidebar_playlist {
+                        let n = c
+                            .ui_state()
+                            .vlc_library
+                            .playlist_items
+                            .get(open_id)
+                            .map_or(0, Vec::len);
+                        fmt_items(n)
+                    } else {
+                        fmt_items(c.ui_state().vlc_library.playlists.len())
+                    }
+                }
             };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(count_text).size(11.5).color(pal.text_muted));
@@ -1058,9 +1079,71 @@ pub(super) fn saved_playlists(
                     let cur_dir = s.sidebar_folder.clone();
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 2.;
-                        if sidebar_action_row(ui, &pal, VlcIcon::Add, "Add") {
-                            pending_action = Some(ShellAction::AddFolderPicker);
+                        let (add_r, add_resp) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), 32.),
+                            Sense::click(),
+                        );
+                        let add_resp = add_resp.on_hover_cursor(CursorIcon::PointingHand);
+                        if add_resp.hovered() {
+                            ui.painter().rect_filled(add_r, 5, pal.hover);
                         }
+                        draw_vlc_icon(
+                            ui.painter(),
+                            add_r.left_center() + vec2(14., 0.),
+                            14.,
+                            1.5,
+                            pal.text_secondary,
+                            VlcIcon::Add,
+                        );
+                        ui.painter().text(
+                            add_r.left_center() + vec2(32., 0.),
+                            Align2::LEFT_CENTER,
+                            "Add",
+                            FontId::proportional(13.),
+                            pal.text_primary,
+                        );
+                        egui::Popup::menu(&add_resp)
+                            .frame(bar::menu_frame(&pal))
+                            .show(|ui| {
+                                bar::menu_style(ui);
+                                ui.set_width(220.);
+                                if bar::icon_menu_item(
+                                    ui,
+                                    "Add folder to library…",
+                                    VlcIcon::Folder,
+                                    pal.icon_default,
+                                    "",
+                                ) {
+                                    pending_action = Some(ShellAction::AddFolderPicker);
+                                }
+                                if bar::icon_menu_item(
+                                    ui,
+                                    "File…",
+                                    VlcIcon::Video,
+                                    pal.icon_default,
+                                    "",
+                                ) {
+                                    pending_action = Some(ShellAction::OpenFilePicker);
+                                }
+                                if bar::icon_menu_item(
+                                    ui,
+                                    "Folder…",
+                                    VlcIcon::Folder,
+                                    pal.icon_default,
+                                    "",
+                                ) {
+                                    pending_action = Some(ShellAction::AddFolderPicker);
+                                }
+                                if bar::icon_menu_item(
+                                    ui,
+                                    "Network stream…",
+                                    VlcIcon::Network,
+                                    pal.icon_default,
+                                    "",
+                                ) {
+                                    s.dialog = Some(menus::Dialog::Network);
+                                }
+                            });
                         if cur_dir.is_none() && query.is_empty() {
                             // Root folder list
                             let mut shown_dirs = Vec::new();
@@ -1723,7 +1806,7 @@ pub(super) fn saved_playlists(
                 }
                 _ => {
                     // Open playlist detail view when user clicks a playlist row
-                    if let Some((open_id, open_name)) = s.sidebar_playlist.clone() {
+                    if let Some((open_id, _)) = s.sidebar_playlist.clone() {
                         let mut pl_items = c
                             .ui_state()
                             .vlc_library
@@ -1739,22 +1822,13 @@ pub(super) fn saved_playlists(
                             0 => pl_items.sort_by_key(|e| (e.watched, e.title.to_lowercase())),
                             _ => {}
                         }
-                        ui.horizontal(|ui| {
-                            if borderless_icon_button(ui, &pal, VlcIcon::Back, 16., false, "Back to playlists") {
-                                s.sidebar_playlist = None;
-                            }
-                            ui.label(RichText::new(&open_name).strong().color(pal.text_primary));
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if accent_button(ui, &pal, "Play", !pl_items.is_empty()) {
-                                    c.action_mut().vlc_action = Some(ShellAction::PlayPlaylist(open_id.clone()));
-                                }
-                            });
-                        });
-                        ui.separator();
                         let mut play_item = None;
+                        if !pl_items.is_empty() && sidebar_action_row(ui, &pal, VlcIcon::Play, "Play all") {
+                            c.action_mut().vlc_action = Some(ShellAction::PlayPlaylist(open_id.clone()));
+                        }
+                        let mut shown = 0usize;
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 2.;
-                            let mut shown = 0usize;
                             for entry in &pl_items {
                                 if !entry.title.to_lowercase().contains(&query) {
                                     continue;
@@ -1781,10 +1855,17 @@ pub(super) fn saved_playlists(
                                 }
                             }
                             if shown == 0 {
-                                ui.weak(if query.is_empty() {
-                                    "No items in this playlist"
-                                } else {
-                                    "No matching items"
+                                ui.add_space((ui.available_height() * 0.35).max(40.));
+                                ui.centered_and_justified(|ui| {
+                                    ui.label(
+                                        RichText::new(if query.is_empty() {
+                                            "Nothing here yet."
+                                        } else {
+                                            "No matching items."
+                                        })
+                                        .size(13.)
+                                        .color(pal.text_muted),
+                                    );
                                 });
                             }
                         });
