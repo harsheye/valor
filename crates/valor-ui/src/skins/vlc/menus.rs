@@ -763,6 +763,43 @@ pub(super) fn modal(ctx: &egui::Context, c: &mut PlayerController<'_>, s: &mut V
     let pal = palette_from_ctx(ctx);
     let token = c.snapshot().token;
     let mut close = false;
+    if dialog == Dialog::Customize {
+        let screen = ctx.content_rect();
+        egui::Area::new(Id::unique("vlc_customize_root"))
+            .order(Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_min_size(screen.size());
+                ui.painter().rect_filled(screen, 0, Color32::from_rgba_unmultiplied(0, 0, 0, 128));
+                let card_w = 1048_f32.min((screen.width() - 32.).max(320.));
+                let bar_h = 108.;
+                let avail_h = (screen.height() - bar_h - 32.).max(260.);
+                let card_h = avail_h.min(620.);
+                let card_rect = Rect::from_center_size(
+                    egui::pos2(screen.center().x, screen.top() + 16. + avail_h * 0.5),
+                    vec2(card_w, card_h),
+                );
+                let mut card_ui = ui.new_child(egui::UiBuilder::new().max_rect(card_rect));
+                match customize::show(&mut card_ui, &pal.tokens, &mut s.custom_controls_draft, true) {
+                    Some(true) => {
+                        let draft = s.custom_controls_draft.clone();
+                        s.advanced = !draft.is_empty();
+                        s.custom_controls = Some(draft.clone());
+                        let mut prefs = c.ui_state().vlc_preferences.clone();
+                        prefs.custom_controls = Some(draft);
+                        c.ui_state_mut().vlc_preferences = prefs.clone();
+                        c.action_mut().vlc_settings = Some(prefs);
+                        close = true;
+                    }
+                    Some(false) => close = true,
+                    None => {}
+                }
+            });
+        if close {
+            s.dialog = None;
+        }
+        return;
+    }
     let width = match dialog {
         Dialog::Preferences => 1048_f32,
         Dialog::Customize => 1048_f32,
